@@ -137,8 +137,9 @@ interface TicketExpansionProps {
   onExpandedChange?: (expanded: boolean) => void;
 }
 
-// An expanded ticket moves its properties into a right-hand column once the panel is this wide.
-const TWO_COLUMN_MIN_WIDTH_PX = 960;
+// An expanded ticket moves its properties into a right-hand column once the panel is this wide,
+// which a 1280 px window reaches with the sidebar open.
+const TWO_COLUMN_MIN_WIDTH_PX = 900;
 
 /** Whether the panel shows its aside as a right-hand column. */
 const PanelColumnsContext = createContext(false);

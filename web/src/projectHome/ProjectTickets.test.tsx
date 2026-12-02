@@ -2065,7 +2065,7 @@ describe("Project ticket board", () => {
     });
 
     it("keeps one column when an expanded panel is narrow", async () => {
-      panelWidth = 900;
+      panelWidth = 880;
       renderBoard(
         <ProjectTicketPanel
           projectName="Shipping"
