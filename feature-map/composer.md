@@ -349,9 +349,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (numbers increment) and ends it after an empty item. Tab on a list item nests
   it under the item above (a nested numbered item starts at 1), and Shift+Tab
   moves a nested item back to its parent's level, continuing that list. The
-  caret and focus stay put. Tab on a list's first item, Shift+Tab on a
-  top-level item, and either key outside a list keep their usual meaning
-  (focus, or the permission-mode step). An open slash or "@" menu takes Tab first.
+  item's own nested lines move with it, and the caret and focus stay put. Tab
+  on a list's first item, Shift+Tab on a top-level item, and either key outside
+  a list (including list-like lines in code) keep their usual meaning (focus,
+  or the permission-mode step). An open slash or "@" menu takes Tab first.
 - `focus-hotkey`: Ctrl+Shift+L focuses the in-session message box from anywhere
   in the session view (not on mobile).
 - `new-session-hotkey`: ⌘+Shift+O on macOS or Ctrl+Shift+O on Windows/Linux
@@ -1150,8 +1151,11 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
 - **`send-shortcut`:**
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_submit_with_mod_enter_persists_and_is_the_only_send_gesture`,
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`
-- **`list-formatting`, both composers:** no browser-level coverage; the list
-  cases in `web/src/components/composer/ChatComposer.test.tsx`
+- **`list-formatting`, both composers:** browser-level coverage for
+  indentation only, in
+  `tests/browser_ui/chat/test_composer_list_indent.py` (Tab off a list moves
+  focus; Tab nests, Shift+Tab outdents, and the sent text keeps the nesting).
+  Otherwise the list cases in `web/src/components/composer/ChatComposer.test.tsx`
   (`pnpm --dir web test`). Manually: type `1.` then Space and expect ` 1.`;
   type an item, press Shift+Enter and expect ` 2.` on the next line; press
   Shift+Enter on the empty item and expect the marker removed. With Enter as

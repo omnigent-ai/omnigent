@@ -1,9 +1,33 @@
 // Tab and Shift+Tab on a Markdown list item in the composer: nest it under the item
 // above, or move it back out to its parent's level.
 
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
+
 const LIST_ITEM = /^([ \t]*)([-*•]|\d+[.)])([ \t]+)/;
 
 const TAB_STOP = 4;
+
+// Stands in for the text of an empty item, which Markdown can otherwise read as a paragraph
+// continuation or a heading underline, though the user is about to type into it.
+const EMPTY_ITEM_PLACEHOLDER = "x";
+
+const parser = unified().use(remarkParse).use(remarkGfm);
+
+/** The parts of a parsed tree this reads. */
+interface MarkdownNode {
+  type: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+  children?: MarkdownNode[];
+}
+
+/** A list item with the list holding it and that list's own parent. */
+interface PlacedListItem {
+  item: MarkdownNode;
+  list: MarkdownNode;
+  listParent: MarkdownNode;
+}
 
 interface ListItemPrefix {
   marker: string;
@@ -37,23 +61,23 @@ function columnAfter(text: string, column = 0): number {
 function listItemPrefix(line: string): ListItemPrefix | null {
   const match = line.match(LIST_ITEM);
   if (!match) return null;
-  const [, indent, marker, spacing] = match;
+  const [whole, indent, marker, spacing] = match;
   const column = columnAfter(indent!);
+  const markerEnd = columnAfter(marker!, column);
+  const textColumn = columnAfter(spacing!, markerEnd);
+  // An empty item, or text set five columns out (indented code), starts one past the marker.
+  const startsPastMarker = line.length === whole!.length || textColumn - markerEnd > TAB_STOP;
   return {
     marker: marker!,
     spacing: spacing!,
     column,
-    contentColumn: columnAfter(marker! + spacing!, column),
+    contentColumn: startsPastMarker ? markerEnd + 1 : textColumn,
     prefixLength: indent!.length + marker!.length,
   };
 }
 
 function leadingWhitespace(line: string): string {
   return line.match(/^[ \t]*/)![0];
-}
-
-function indentColumn(line: string): number {
-  return columnAfter(leadingWhitespace(line));
 }
 
 function isOrderedMarker(marker: string): boolean {
@@ -65,66 +89,71 @@ function followingMarker(marker: string): string {
   return isOrderedMarker(marker) ? `${Number.parseInt(marker, 10) + 1}${marker.at(-1)}` : marker;
 }
 
+/** The list item whose marker starts at *offset*, with its list and that list's parent. */
+function listItemAt(root: MarkdownNode, offset: number): PlacedListItem | null {
+  const visit = (node: MarkdownNode, parent: MarkdownNode): PlacedListItem | null => {
+    for (const child of node.children ?? []) {
+      const start = child.position?.start.offset;
+      const end = child.position?.end.offset;
+      if (start === undefined || end === undefined || offset < start || offset >= end) continue;
+      if (child.type === "listItem" && start === offset) {
+        return { item: child, list: node, listParent: parent };
+      }
+      return visit(child, node);
+    }
+    return null;
+  };
+  return visit(root, root);
+}
+
 /**
- * The prefix nesting *item* under the previous item at its level: indented to that item's
- * content column, or continuing its existing child list. Null for a list's first item.
+ * The prefix of the item at *node*, or null unless its marker opens a line of *value*
+ * (an item after a quote marker or another item's marker on the same line).
  */
-function nestedPrefix(linesAbove: string[], item: ListItemPrefix): string | null {
-  let child: { column: number; marker: string } | null = null;
-  for (const line of linesAbove) {
-    if (!line.trim()) continue;
-    const lineColumn = indentColumn(line);
-    const other = listItemPrefix(line);
-    if (!other) {
-      // Unindented text ends the list; indented text continues an item.
-      if (lineColumn === 0) return null;
-      continue;
-    }
-    if (lineColumn > item.column) {
-      if (child === null || lineColumn < child.column)
-        child = { column: lineColumn, marker: other.marker };
-      continue;
-    }
-    if (lineColumn < item.column) return null;
-    if (child !== null) return " ".repeat(child.column) + followingMarker(child.marker);
-    const marker = isOrderedMarker(item.marker) ? `1${item.marker.at(-1)}` : item.marker;
-    return " ".repeat(other.contentColumn) + marker;
+function linePrefix(value: string, node: MarkdownNode | undefined): ListItemPrefix | null {
+  const offset = node?.position?.start.offset;
+  if (offset === undefined) return null;
+  const lineStart = value.lastIndexOf("\n", offset - 1) + 1;
+  const lineEnd = value.indexOf("\n", offset);
+  const line = value.slice(lineStart, lineEnd < 0 ? value.length : lineEnd);
+  const prefix = listItemPrefix(line);
+  return prefix && lineStart + leadingWhitespace(line).length === offset ? prefix : null;
+}
+
+/**
+ * The prefix nesting the item under the item before it in its list: indented to that
+ * item's content column, or continuing its child list. Null for a list's first item.
+ */
+function nestedPrefix(value: string, placed: PlacedListItem, item: ListItemPrefix): string | null {
+  const siblings = placed.list.children ?? [];
+  const index = siblings.indexOf(placed.item);
+  if (index < 1) return null;
+  const previous = siblings[index - 1]!;
+  const childList = previous.children?.at(-1);
+  if (childList?.type === "list") {
+    const child = linePrefix(value, childList.children?.at(-1));
+    return child && " ".repeat(child.column) + followingMarker(child.marker);
   }
-  return null;
+  const sibling = linePrefix(value, previous);
+  if (!sibling) return null;
+  const marker = isOrderedMarker(item.marker) ? `1${item.marker.at(-1)}` : item.marker;
+  return " ".repeat(sibling.contentColumn) + marker;
 }
 
 /**
  * The prefix that moves a nested item to its parent's level, continuing the parent's list.
- * Null for an item with no parent above it.
+ * Null for an item that isn't nested in another.
  */
-function parentLevelPrefix(linesAbove: string[], item: ListItemPrefix): string | null {
-  for (const line of linesAbove) {
-    if (!line.trim()) continue;
-    const other = listItemPrefix(line);
-    if (!other) {
-      if (indentColumn(line) === 0) return null;
-      continue;
-    }
-    if (other.column < item.column) return " ".repeat(other.column) + followingMarker(other.marker);
-  }
-  return null;
-}
-
-/** The lines after an item that belong to it (deeper lines, and blank lines between them). */
-function itemBody(linesBelow: string[], item: ListItemPrefix): string[] {
-  let count = 0;
-  for (const [index, line] of linesBelow.entries()) {
-    if (!line.trim()) continue;
-    if (indentColumn(line) <= item.column) break;
-    count = index + 1;
-  }
-  return linesBelow.slice(0, count);
+function parentLevelPrefix(value: string, placed: PlacedListItem): string | null {
+  if (placed.listParent.type !== "listItem") return null;
+  const parent = linePrefix(value, placed.listParent);
+  return parent && " ".repeat(parent.column) + followingMarker(parent.marker);
 }
 
 /**
  * The edit Tab (or Shift+Tab when *outdent*) makes on the list item holding the selection,
  * or null when the key should keep its usual meaning: no list item, a selection across
- * lines, the first item of a list, or a top-level item.
+ * lines, the first item of a list, or a top-level item. The item's nested lines move with it.
  */
 export function composerListIndentEdit(
   value: string,
@@ -136,41 +165,48 @@ export function composerListIndentEdit(
   const lineEndIndex = value.indexOf("\n", selectionStart);
   const lineEnd = lineEndIndex < 0 ? value.length : lineEndIndex;
   if (selectionEnd > lineEnd) return null;
-  const item = listItemPrefix(value.slice(lineStart, lineEnd));
+  const line = value.slice(lineStart, lineEnd);
+  const item = listItemPrefix(line);
   if (!item) return null;
-  const linesAbove =
-    lineStart === 0
-      ? []
-      : value
-          .slice(0, lineStart - 1)
-          .split("\n")
-          .reverse();
-  const prefix = outdent ? parentLevelPrefix(linesAbove, item) : nestedPrefix(linesAbove, item);
-  if (prefix === null) return null;
-  const shift = prefix.length - item.prefixLength;
   const contentOffset = item.prefixLength + item.spacing.length;
+  const placeholder = line.length === contentOffset ? EMPTY_ITEM_PLACEHOLDER : "";
+  const parsed = value.slice(0, lineEnd) + placeholder + value.slice(lineEnd);
+  const placed = listItemAt(
+    parser.parse(parsed) as MarkdownNode,
+    lineStart + leadingWhitespace(line).length,
+  );
+  if (!placed) return null;
+  const prefix = outdent ? parentLevelPrefix(parsed, placed) : nestedPrefix(parsed, placed, item);
+  if (prefix === null) return null;
+
+  const shift = prefix.length - item.prefixLength;
   // A caret inside the marker lands where the item's text starts.
   const moved = (position: number) =>
     position - lineStart < contentOffset ? lineStart + contentOffset + shift : position + shift;
   const selection = { selectionStart: moved(selectionStart), selectionEnd: moved(selectionEnd) };
-  const body = lineEndIndex < 0 ? [] : itemBody(value.slice(lineEnd + 1).split("\n"), item);
-  if (body.length === 0) {
+  const itemEnd = (placed.item.position?.end.offset ?? 0) - placeholder.length;
+  if (itemEnd <= lineEnd) {
     return { start: lineStart, end: lineStart + item.prefixLength, text: prefix, ...selection };
   }
-  // The item's own nested lines move with it, keeping their place under its text.
-  const columnShift = columnAfter(item.spacing, prefix.length) - item.contentColumn;
+  // The item's later lines keep their place under its text.
+  const bodyEndIndex = value.indexOf("\n", itemEnd);
+  const bodyEnd = bodyEndIndex < 0 ? value.length : bodyEndIndex;
+  const rewritten = listItemPrefix(prefix + line.slice(item.prefixLength))!;
+  const columnShift = rewritten.contentColumn - item.contentColumn;
   const minimumColumn = prefix.length - prefix.trimStart().length + 1;
-  const bodyText = body.map((line) => {
-    if (!line.trim()) return line;
-    const indent = leadingWhitespace(line);
-    const column = Math.max(minimumColumn, columnAfter(indent) + columnShift);
-    return " ".repeat(column) + line.slice(indent.length);
-  });
-  const bodyLength = body.reduce((length, line) => length + 1 + line.length, 0);
+  const body = value
+    .slice(lineEnd + 1, bodyEnd)
+    .split("\n")
+    .map((bodyLine) => {
+      if (!bodyLine.trim()) return bodyLine;
+      const indent = leadingWhitespace(bodyLine);
+      const column = Math.max(minimumColumn, columnAfter(indent) + columnShift);
+      return " ".repeat(column) + bodyLine.slice(indent.length);
+    });
   return {
     start: lineStart,
-    end: lineEnd + bodyLength,
-    text: [prefix + value.slice(lineStart + item.prefixLength, lineEnd), ...bodyText].join("\n"),
+    end: bodyEnd,
+    text: [prefix + value.slice(lineStart + item.prefixLength, lineEnd), ...body].join("\n"),
     ...selection,
   };
 }

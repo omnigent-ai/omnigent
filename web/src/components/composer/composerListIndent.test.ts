@@ -28,7 +28,10 @@ describe("composerListIndentEdit", () => {
     ["across a blank line", "  - a\n\n  - b|", "  - a\n\n    - b|"],
     ["a second level", "- a\n  - b\n  - c|", "- a\n  - b\n    - c|"],
     ["with the caret before the marker", "  - a\n|  - b", "  - a\n    - |b"],
-    ["tab-indented item, indenting with spaces", "\t- a\n\t- b|", "\t- a\n      - b|"],
+    ["tab-indented item, indenting with spaces", "- a\n\t- b\n\t- c|", "- a\n\t- b\n      - c|"],
+    ["item whose marker is followed by a tab", "-\ta\n-\tb|", "-\ta\n    -\tb|"],
+    ["past a lazy continuation line", "  - a\nIntro\n  - b|", "  - a\nIntro\n    - b|"],
+    ["blank item under a paragraph", "  - a\n  - |", "  - a\n    - |"],
     [
       "item with its children",
       "  - a\n  - b|\n    - c\n      - d\n  - e",
@@ -47,7 +50,10 @@ describe("composerListIndentEdit", () => {
   it.each([
     ["the first item of a list", "  - |"],
     ["the first child under its parent", "- a\n  - |"],
-    ["an item after a paragraph", "  - a\nIntro\n  - b|"],
+    ["an item after a paragraph", "  - a\n\nIntro\n  - b|"],
+    ["a line in a fenced code block", "```text\n- a\n- b|\n```"],
+    ["a line in an indented code block", "    - a\n    - b|"],
+    ["a line in a code block inside an item", "- a\n  ```\n  - x\n  - y|\n  ```"],
     ["plain text", "hello|"],
     ["a marker without a space", "-|"],
     ["an empty draft", "|"],
@@ -61,6 +67,7 @@ describe("composerListIndentEdit", () => {
     ["past nested siblings", "- a\n  - x\n    - deep\n  - y|", "- a\n  - x\n    - deep\n- y|"],
     ["a bullet into a numbered parent list", "1. a\n   - b|", "1. a\n2. b|"],
     ["tab-indented item", "- a\n\t- b|", "- a\n- b|"],
+    ["blank item under a paragraph", "  - a\n    - |", "  - a\n  - |"],
     [
       "item with its children",
       "  - a\n    - b|\n      - c\n  - d",
@@ -73,7 +80,9 @@ describe("composerListIndentEdit", () => {
   it.each([
     ["a top-level item", "  - a\n  - b|"],
     ["an indented item with no parent", "    - a|"],
-    ["an item after a paragraph", "- a\nIntro\n  - b|"],
+    ["an item after a paragraph", "- a\n\nIntro\n  - b|"],
+    ["an item short of the numbered item's text", "10. a\n   - b|"],
+    ["a line in a fenced code block", "```\n- a\n  - b|\n```"],
     ["plain text", "  indented text|"],
   ])("leaves Shift+Tab alone on %s", (_case, draft) => {
     expect(press(draft, true)).toBeNull();
