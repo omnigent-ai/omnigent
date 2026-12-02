@@ -333,7 +333,7 @@ export function TicketLoadError({
   );
 }
 
-/** "Needs you" in the strong accent, someone else's ask in quiet grey. */
+/** "Needs your input" in the strong accent, someone else's ask in quiet grey. */
 function NeedsWhomBadge({ whom, question }: { whom: NeedsWhom; question?: string }) {
   if (whom?.kind === "you")
     return (
@@ -343,7 +343,7 @@ function NeedsWhomBadge({ whom, question }: { whom: NeedsWhom; question?: string
         // The accent darkened per theme for AA contrast with white text; see index.css.
         className="needs-you-tag"
       >
-        Needs you
+        Needs your input
       </NeedsResponseBadge>
     );
   if (whom?.kind === "other")

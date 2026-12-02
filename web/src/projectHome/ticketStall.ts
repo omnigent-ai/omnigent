@@ -1,5 +1,3 @@
-import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
-import { useSyncExternalStore } from "react";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 
 /** `?stalled=1` narrows the board's lanes to their stalled cards. */
@@ -40,30 +38,4 @@ export function wakeRouterComment(routerName: string, idleFor: string, waitingOn
     ? `has been ${waitingOn.charAt(0).toLowerCase()}${waitingOn.slice(1)} for ${idleFor}`
     : `has had no one on it for ${idleFor}`;
   return `@${routerName} this ticket ${why}. Please find out why and get it moving.`;
-}
-
-const NO_IDS: string[] = [];
-
-/**
- * The stalled cards among the board lanes already loaded, read from their queries'
- * cache, so the chip adds no requests of its own. *mine* matches the lanes' filter.
- */
-export function useStalledTicketIds(projectId: string | null, mine: boolean, nowMs: number) {
-  const client = useQueryClient();
-  const cache = client.getQueryCache();
-  const snapshot = useSyncExternalStore(
-    (onChange) => cache.subscribe(onChange),
-    () => {
-      if (!projectId) return "";
-      const ids = new Set<string>();
-      for (const query of cache.findAll({ queryKey: ["project-tickets", projectId, "board"] })) {
-        if (query.queryKey.includes("mine") !== mine) continue;
-        const data = query.state.data as InfiniteData<{ data: ProjectTicket[] }> | undefined;
-        for (const page of data?.pages ?? [])
-          for (const ticket of page.data) if (ticketStalled(ticket, nowMs)) ids.add(ticket.id);
-      }
-      return [...ids].sort().join(",");
-    },
-  );
-  return snapshot ? snapshot.split(",") : NO_IDS;
 }

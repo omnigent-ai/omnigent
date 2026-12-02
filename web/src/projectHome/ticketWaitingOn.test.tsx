@@ -50,11 +50,11 @@ describe("needsWhom", () => {
 describe("the needs-human tag", () => {
   const labels = [{ key: "needs-human", value: null }];
 
-  it("reads Needs you in the strong accent, or the person it waits on in grey", () => {
+  it("reads Needs your input in the strong accent, or the person it waits on in grey", () => {
     const { unmount } = render(
       <TicketLabels labels={labels} compact waitingOn={ask(["kasey@example.com"])} />,
     );
-    expect(screen.getByTestId("needs-you")).toHaveTextContent("Needs you");
+    expect(screen.getByTestId("needs-you")).toHaveTextContent("Needs your input");
     expect(screen.getByTestId("needs-you")).toHaveClass("needs-you-tag");
     unmount();
     render(<TicketLabels labels={labels} compact waitingOn={ask(["corey@example.com"])} />);

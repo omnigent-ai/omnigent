@@ -58,8 +58,8 @@ import { TicketAgentIcons, TicketAgentIconsSpace } from "./TicketAgentIcons";
 import { OttoDoneMark, TidePoolScene } from "@/components/TidePool";
 import { usePlayfulTouches } from "@/lib/playfulTouchesPreferences";
 import { TicketBoardRequesterFilter, useBoardRequesterFilter } from "./TicketBoardRequesterFilter";
-import { NEEDS_YOU_PARAM } from "./needsYouFilter";
-import { STALLED_PARAM, ticketStalled } from "./ticketStall";
+import { type BoardCardFilter, matchesCardFilter, NEEDS_INPUT_PARAM } from "./boardCardFilter";
+import { STALLED_PARAM } from "./ticketStall";
 import { TicketCardStatus, TicketCardStatusSpace } from "./TicketCardStatus";
 import { ticketPanelSearch } from "./projectHomeNavigation";
 import { needsWhom } from "./ticketWaitingOn";
@@ -86,10 +86,10 @@ export function ProjectTicketBoard({
   ticketIds = NO_TICKET_FILTER,
   isNewTicket = NOT_NEW,
   requesterFilterInHeader = false,
-  stalledOnly = false,
+  cardFilter = null,
 }: {
-  /** Lanes show only their stalled cards. */
-  stalledOnly?: boolean;
+  /** Lanes show only their cards that need input, or only their stalled ones. */
+  cardFilter?: BoardCardFilter | null;
   /** The page shows the All tickets / Yours filter in its tab row, so the board doesn't. */
   requesterFilterInHeader?: boolean;
   projectName: string;
@@ -116,7 +116,7 @@ export function ProjectTicketBoard({
         overlayClearance={overlayClearance}
         ticketIds={ticketIds}
         requesterFilterInHeader={requesterFilterInHeader}
-        stalledOnly={stalledOnly && ticketIds.length === 0}
+        cardFilter={ticketIds.length === 0 ? cardFilter : null}
       />
     </NewTicketContext.Provider>
   );
@@ -129,7 +129,7 @@ function TicketBoard({
   overlayClearance,
   ticketIds,
   requesterFilterInHeader,
-  stalledOnly,
+  cardFilter,
 }: {
   projectId: string | null;
   projectName: string;
@@ -137,7 +137,7 @@ function TicketBoard({
   overlayClearance?: string;
   ticketIds: string[];
   requesterFilterInHeader: boolean;
-  stalledOnly: boolean;
+  cardFilter: BoardCardFilter | null;
 }) {
   const [search] = useSearchParams();
   const [selectionLimit, setSelectionLimit] = useState(25);
@@ -152,7 +152,7 @@ function TicketBoard({
   const selectionPending = selected.some((query) => query.isPending);
   const unfilteredSearch = new URLSearchParams(search);
   unfilteredSearch.delete("tickets");
-  unfilteredSearch.delete(NEEDS_YOU_PARAM);
+  unfilteredSearch.delete(NEEDS_INPUT_PARAM);
   unfilteredSearch.delete(STALLED_PARAM);
   const [mine, setMine] = useBoardRequesterFilter(projectId);
   const [grouping, setGrouping] = useBoardGrouping(projectId);
@@ -299,7 +299,7 @@ function TicketBoard({
             stages={stages}
             grouping={groupedBy}
             mine={mine}
-            stalledOnly={stalledOnly}
+            cardFilter={cardFilter}
             phoneStageId={isPhone ? phoneLane : undefined}
             onShownCountChange={isPhone ? reportShownCount : undefined}
             // The board's own collapsed columns; width doesn't collapse them here, since
@@ -353,7 +353,7 @@ function TicketBoard({
                 }
                 selectionPending={selectionPending}
                 mine={mine}
-                stalledOnly={stalledOnly}
+                cardFilter={cardFilter}
                 projectEmpty={projectEmpty}
                 onCountChange={reportLaneCount}
               />
@@ -438,7 +438,7 @@ function GroupedTicketBoard({
   stages,
   grouping,
   mine,
-  stalledOnly,
+  cardFilter,
   phoneStageId,
   onShownCountChange,
   collapsedStageIds,
@@ -456,7 +456,7 @@ function GroupedTicketBoard({
   stages: TicketStage[];
   grouping: Exclude<BoardGrouping, "none">;
   mine: boolean;
-  stalledOnly: boolean;
+  cardFilter: BoardCardFilter | null;
   /** Phones show one stage, picked from the lane tabs. */
   phoneStageId?: string;
   onShownCountChange?: (stageId: string, count: string) => void;
@@ -483,13 +483,15 @@ function GroupedTicketBoard({
   const shownStages = phoneStageId ? stages.filter((stage) => stage.id === phoneStageId) : stages;
   const stageTickets = (stageId: string) => {
     const tickets = loads[stageId]?.tickets ?? [];
-    return stalledOnly ? tickets.filter((ticket) => ticketStalled(ticket, now)) : tickets;
+    return cardFilter
+      ? tickets.filter((ticket) => matchesCardFilter(ticket, cardFilter, now))
+      : tickets;
   };
   const stageCount = (stage: TicketStage) => {
     const load = loads[stage.id];
     if (!load?.tickets) return null;
-    if (!stalledOnly && !mine && load.total !== null) return String(load.total);
-    return `${stageTickets(stage.id).length}${load.hasNextPage && !stalledOnly ? "+" : ""}`;
+    if (!cardFilter && !mine && load.total !== null) return String(load.total);
+    return `${stageTickets(stage.id).length}${load.hasNextPage && !cardFilter ? "+" : ""}`;
   };
   useEffect(() => {
     if (!onShownCountChange) return;
@@ -889,7 +891,7 @@ function TicketColumn({
   filteredTickets,
   selectionPending,
   mine,
-  stalledOnly,
+  cardFilter,
   projectEmpty = false,
   onCountChange,
   phone,
@@ -913,8 +915,8 @@ function TicketColumn({
   selectionPending: boolean;
   /** Only the viewer's tickets. */
   mine: boolean;
-  /** Only the lane's stalled cards, among those loaded. */
-  stalledOnly: boolean;
+  /** Only the lane's cards that need input, or only its stalled ones, among those loaded. */
+  cardFilter: BoardCardFilter | null;
   /** The project has no tickets at all. */
   projectEmpty?: boolean;
   /** This lane's ticket count, or null while unknown or filtered. */
@@ -929,18 +931,18 @@ function TicketColumn({
   const now = useNow();
   const query = useTickets(projectId, stage.id, filteredTickets === undefined, mine);
   const loaded = filteredTickets ?? query.data?.pages.flatMap((page) => page.data) ?? [];
-  const tickets = stalledOnly
-    ? loaded.filter((ticket) => ticketStalled(ticket, now.getTime()))
+  const tickets = cardFilter
+    ? loaded.filter((ticket) => matchesCardFilter(ticket, cardFilter, now.getTime()))
     : loaded;
-  const hasNextPage = filteredTickets === undefined && !stalledOnly && query.hasNextPage;
+  const hasNextPage = filteredTickets === undefined && !cardFilter && query.hasNextPage;
   const laneCount =
-    filteredTickets !== undefined || mine || stalledOnly || query.data === undefined
+    filteredTickets !== undefined || mine || cardFilter || query.data === undefined
       ? null
       : (query.data.pages[0]?.total ?? (hasNextPage ? null : tickets.length));
   useEffect(() => onCountChange?.(stage.id, laneCount), [onCountChange, stage.id, laneCount]);
   // The server's total for the lane; older servers only report what has loaded, plus "+".
   const total =
-    filteredTickets === undefined && !stalledOnly ? query.data?.pages[0]?.total : undefined;
+    filteredTickets === undefined && !cardFilter ? query.data?.pages[0]?.total : undefined;
   const count = total ?? `${tickets.length}${hasNextPage ? "+" : ""}`;
   const countKnown = filteredTickets !== undefined || query.data !== undefined;
   useEffect(() => {

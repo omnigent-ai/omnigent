@@ -121,7 +121,7 @@ export function OutdatedHostBanner({
           <p>
             The Omnigent on your computer that runs {name} doesn't have the board tools. So{" "}
             {`${name}'s`} tickets and comments count as you, and its questions to you won't show as
-            Needs you. On that computer, run:
+            Needs your input. On that computer, run:
           </p>
           <pre className="overflow-x-auto rounded-md bg-muted px-2 py-1.5 font-mono text-xs whitespace-pre text-foreground select-all">
             {hostUpdateCommand(update.install_spec ?? "omnigent", getCliServerUrl())}
