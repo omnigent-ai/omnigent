@@ -7,6 +7,7 @@ import asyncio
 import uuid
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -20,16 +21,16 @@ from omnigent.server.startup_inputs import (
     deliver_turn,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.polling import poll_until_async
+from tests.server.helpers import create_test_agent
+from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+from tests.server.test_factory_lifecycle import client_for as client_for
 
 RUNNER = "runner-1"
 
 
 async def _settled(inputs: ManagedStartupInputs) -> None:
-    for _ in range(200):
-        if not inputs._drains:
-            return
-        await asyncio.sleep(0.02)
-    raise AssertionError("the session's inputs were never drained")
+    await poll_until_async(lambda: not inputs._drains, timeout_s=5)
 
 
 @pytest.mark.asyncio
@@ -72,38 +73,105 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             )
         await _settled(inputs)
         assert await deliver_turn(elsewhere, inputs, session, "One", user_id=None, stable_id=first)
+        entered = asyncio.Event()
+
+        async def wait_before_submission(*_: Any) -> dict[str, bool | str]:
+            entered.set()
+            await asyncio.Future()
+            return {"queued": True}
+
+        inputs.dispatch = wait_before_submission
+        assert await deliver_turn(
+            here, inputs, session, "Cancelled", user_id=None, stable_id="e" * 32
+        )
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await inputs.cancel(session.id)
+        inputs.dispatch = dispatch
+        assert await deliver_turn(
+            here, inputs, session, "After Stop", user_id=None, stable_id="f" * 32
+        )
+        await _settled(inputs)
     finally:
         await inputs.shutdown()
-    assert sent == ["One", "Two"]
+    assert sent == ["One", "Two", "After Stop"]
     assert conversations.list_pending_inputs(session.id) == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("automatic", [None, "ticket_update"])
+@pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
 async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
-    db_uri: str, automatic: str | None
+    db_uri: str,
+    automatic: str | None,
+    host_id: str | None,
+    client_for: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    app, client = client_for("factory")
     conversations = SqlAlchemyConversationStore(db_uri)
-    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
-    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    agent = await create_test_agent(client)
+    session = conversations.create_conversation(
+        agent_id=agent["id"],
+        runner_id=RUNNER,
+        host_id=host_id,
+        workspace="/workspace" if host_id else None,
+    )
+    assert app.state.startup_inputs is None
+    inputs = app.state.session_inputs
+    assert inputs is not None
+    monkeypatch.setattr(app.state, "tunnel_registry", {RUNNER: object()})
 
     async def refuse(*_args: Any) -> dict[str, bool | str]:
         raise RuntimeError("the runner went away")
 
     inputs.dispatch = refuse
-    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    runner = _stub_runner(monkeypatch)
+    monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
     try:
         assert await deliver_turn(
             app, inputs, session, "Update", user_id=None, stable_id="c" * 32, automatic=automatic
         )
         await _settled(inputs)
+        left = conversations.list_pending_inputs(session.id)
+        errors = [
+            item for item in conversations.list_items(session.id).data if item.type == "error"
+        ]
+        assert [item.status for item in left] == ([] if automatic else ["failed"])
+        assert len(errors) == (0 if automatic else 1)
+        if automatic is None:
+            snapshot = await client.get(f"/v1/sessions/{session.id}")
+            assert snapshot.status_code == 200, snapshot.text
+            assert len(snapshot.json()["failed_inputs"]) == 1
+            sent: list[str] = []
+
+            async def dispatch(
+                context: StartupInputContext, session_id: str, event: SessionEventInput
+            ):
+                assert await context.claim(conversations, session_id)
+                sent.append(event.data["content"][0]["text"])
+                return {"queued": True}
+
+            inputs.dispatch = dispatch
+            retried = await client.post(
+                f"/v1/sessions/{session.id}/events", json={"type": "retry_session"}
+            )
+            assert retried.status_code == 202, retried.text
+            await _settled(inputs)
+            assert sent == ["Update"]
+            assert conversations.list_pending_inputs(session.id) == []
+            inputs.dispatch = refuse
+            assert await deliver_turn(
+                app, inputs, session, "Cancel this", user_id=None, stable_id="d" * 32
+            )
+            await _settled(inputs)
+            stopped = await client.post(
+                f"/v1/sessions/{session.id}/events", json={"type": "interrupt"}
+            )
+            assert stopped.status_code == 202, stopped.text
+            assert conversations.list_pending_inputs(session.id) == []
     finally:
         await inputs.shutdown()
-    left = conversations.list_pending_inputs(session.id)
-    errors = [item for item in conversations.list_items(session.id).data if item.type == "error"]
-    # A turn a person's words are in stays as undelivered; an automatic one goes.
-    assert [item.status for item in left] == ([] if automatic else ["failed"])
-    assert len(errors) == (0 if automatic else 1)
+        await runner.aclose()
 
 
 class _Projects:

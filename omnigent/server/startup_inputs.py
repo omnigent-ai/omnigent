@@ -189,6 +189,11 @@ def wake_startup_worker(host_id: str) -> None:
             entry[2].set()
 
 
+def session_inputs(app: Any) -> ManagedStartupInputs | None:
+    """The queue for existing sessions, including deployments without managed launches."""
+    return getattr(app.state, "session_inputs", None) or getattr(app.state, "startup_inputs", None)
+
+
 async def deliver_turn(
     app: Any,
     inputs: ManagedStartupInputs,
@@ -977,6 +982,11 @@ class ManagedStartupInputs:
                     expected=item.status,
                     status=None,
                 )
+
+        if not any(item.status == "incomplete" for item in items):
+            await self._finish(session_id)
+        if (drain := self._drains.get(key)) is not None:
+            drain[1].set()
 
     async def _report_failure(
         self, session_id: str, failure_id: str, message: str, *, publish_status: bool = True

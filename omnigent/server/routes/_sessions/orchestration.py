@@ -442,6 +442,7 @@ from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
     restore_pending_inputs,
+    session_inputs,
     wake_startup_worker,
 )
 from omnigent.server.subagent_activity import (
@@ -16033,7 +16034,7 @@ async def _get_session_snapshot(
     response.inference_configured = inference_configured
     response.inference_error = inference_error
     response.usage_included = include_usage
-    startup = getattr(request.app.state, "startup_inputs", None) if request is not None else None
+    startup = session_inputs(request.app) if request is not None else None
     if startup is not None and STARTUP_LABEL in conv.labels:
         queued, response.failed_inputs = await startup.snapshot(session_id)
         known = {item["pending_id"] for item in response.pending_inputs}

@@ -327,7 +327,7 @@ from omnigent.server.session_live_state import (
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import require_orchestration_source
-from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext
+from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
 from omnigent.server.subagent_activity import (
     native_subagent_terminal_status,
     record_subagent_activity,
@@ -907,7 +907,7 @@ async def _recover_retry_session(
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
         runner_relaunched = conv.runner_id != original_runner_id
-    startup = getattr(request.app.state, "startup_inputs", None)
+    startup = session_inputs(request.app)
     saved_inputs = (
         await asyncio.to_thread(conversation_store.list_pending_inputs, session_id)
         if startup
@@ -1900,7 +1900,7 @@ def register_events_routes(
             if body.type == _RETRY_SESSION_TYPE:
                 return {"queued": False, "recovered": True, "recovery": "native_side_chat_ready"}
         if body.type == _RETRY_SESSION_TYPE:
-            startup = getattr(request.app.state, "startup_inputs", None)
+            startup = session_inputs(request.app)
             result = await _retry_session_single_flight(
                 request=cast("Request", request),
                 session_id=session_id,
@@ -1914,8 +1914,7 @@ def register_events_routes(
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv, only_pending=True)
             if startup is not None and await startup.retry(session_id):
-                if conv.host_id is not None:
-                    startup.host_changed(request.app, conv.host_id)
+                await startup.deliver_pending(request.app, session_id)
                 return {**result, "queued": True}
             return result
         # Refuse input the session's saved provider can't serve before saving it.
@@ -1926,7 +1925,7 @@ def register_events_routes(
 
             await validate_saved_selection(cast("Request", request), conv, conv.model_override)
 
-        startup = getattr(request.app.state, "startup_inputs", None)
+        startup = session_inputs(request.app)
         may_wait_for_startup = (
             not isinstance(request, (StartupInputContext, _RunnerEventContext))
             and startup is not None
@@ -2263,7 +2262,7 @@ def register_events_routes(
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv)
-            startup = getattr(request.app.state, "startup_inputs", None)
+            startup = session_inputs(request.app)
             if startup is not None:
                 await startup.cancel(session_id)
         stop_codex_side_chat = (

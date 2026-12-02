@@ -2853,6 +2853,8 @@ def create_app(
         else ManagedStartupInputs(conversation_store, host_registry)
     )
 
+    app.state.session_inputs = factory_inputs
+
     async def deliver_factory_turn(
         session: "Conversation",
         text: str,
@@ -6060,8 +6062,8 @@ def create_app(
 
         async def _on_hosts_changed(_host_id: str, owner: str | None) -> None:
             announce_hosts_changed(owner)
-            if startup_inputs is not None:
-                startup_inputs.host_changed(app, _host_id)
+            if factory_inputs is not None:
+                factory_inputs.host_changed(app, _host_id)
 
         async def _on_host_connected(host_id: str, owner: str | None) -> None:
             await _on_hosts_changed(host_id, owner)
