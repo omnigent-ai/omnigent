@@ -765,13 +765,18 @@ async def test_a_start_that_finds_the_identity_working_only_at_create_resumes_it
         assert (resumed.json()["session_id"], resumed.json()["created"]) == (live, False)
 
 
-@pytest.mark.parametrize("delete_fails", [False, True], ids=["deleted", "archived"])
+@pytest.mark.parametrize(
+    "delete_fails,race_kind",
+    [(False, "history"), (True, "history"), (False, "input"), (False, "identity")],
+    ids=["deleted", "archived", "durable-input", "identity-result"],
+)
 async def test_two_servers_racing_to_start_an_identity_keep_one_session(
     client_for: Any,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     delete_fails: bool,
+    race_kind: str,
 ) -> None:
     first, second = client_for("factory"), client_for("factory")
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
@@ -785,6 +790,20 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         return start
 
     monkeypatch.setattr(FactoryRuntime, "identity_session_fields", read_together)
+    bound = threading.Event()
+    bind = SqlAlchemyProjectIdentityStore.set_active_session
+
+    def bind_winner_first(self, project_id, identity_id, session_id, **kwargs):
+        session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+        assert session is not None
+        if session.title != "race-winner":
+            assert bound.wait(10)
+        result = bind(self, project_id, identity_id, session_id, **kwargs)
+        if session.title == "race-winner":
+            bound.set()
+        return result
+
+    monkeypatch.setattr(SqlAlchemyProjectIdentityStore, "set_active_session", bind_winner_first)
     made: list[str] = []
     create = SqlAlchemyConversationStore.create_conversation
 
@@ -800,25 +819,51 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             raise SQLAlchemyError("database unavailable")
 
         monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", refuse_delete)
-    responses = await asyncio.gather(
-        *(
-            client.post(
-                "/v1/sessions",
-                json={
-                    "project_id": project_id,
-                    "project_identity_id": identity_id,
-                    "initial_items": [_message(text)],
-                },
-                headers=HEADERS,
-            )
-            for client, text in ((first, "From the first server"), (second, "From the second"))
+    common = {"project_id": project_id, "project_identity_id": identity_id}
+    losing_body = {**common, "initial_items": [_message("From the second")]}
+    if race_kind == "input":
+        from omnigent.server.startup_inputs import ManagedStartupInputs
+
+        app = second._transport.app
+        app.state.startup_inputs = ManagedStartupInputs(
+            SqlAlchemyConversationStore(db_uri), app.state.host_registry
         )
+        losing_body = {
+            **common,
+            "host_type": "managed",
+            "workspace": None,
+            "initial_input": _message("From the second"),
+        }
+    losing = (
+        _start(second, project_id, identity_id, HEADERS)
+        if race_kind == "identity"
+        else second.post("/v1/sessions", json=losing_body, headers=HEADERS)
     )
-    assert [response.status_code for response in responses] == [201, 201]
+    responses = await asyncio.gather(
+        first.post(
+            "/v1/sessions",
+            json={
+                **common,
+                "title": "race-winner",
+                "initial_items": [_message("From the first server")],
+            },
+            headers=HEADERS,
+        ),
+        losing,
+    )
+    assert [response.status_code for response in responses] == [
+        201,
+        200 if race_kind == "identity" else 201,
+    ], [r.text for r in responses]
     identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id is not None
     winner = identity.active_session_id
-    assert {response.json()["id"] for response in responses} == {winner}
+    assert responses[0].json()["id"] == winner
+    if race_kind == "identity":
+        assert responses[1].json()["session_id"] == winner
+        assert responses[1].json()["created"] is False
+    else:
+        assert responses[1].json()["id"] == winner
     conversations = SqlAlchemyConversationStore(db_uri)
     [loser] = [session_id for session_id in made if session_id != winner]
     retired = conversations.get_conversation(loser)
@@ -837,7 +882,37 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         for block in item.data.content
         if isinstance(block, dict) and "text" in block
     ]
-    assert sorted(texts) == ["From the first server", "From the second"]
+    assert sorted(texts) == (
+        ["From the first server", "From the second"]
+        if race_kind == "history"
+        else ["From the first server"]
+    )
+    if race_kind == "input":
+        from omnigent.server.startup_inputs import initial_input_id
+        from tests._helpers.polling import poll_until_async
+
+        [pending] = conversations.list_pending_inputs(winner)
+        assert pending.id != initial_input_id(winner)
+        assert pending.created_by == ALICE
+        app = second._transport.app
+        inputs = app.state.startup_inputs
+        sent = []
+
+        async def dispatch(context, session_id, event):
+            assert await context.claim(conversations, session_id)
+            sent.append(event.data["content"][0]["text"])
+            return {"queued": True}
+
+        inputs.dispatch = dispatch
+        conversations.set_runner_id(winner, "race-runner")
+        monkeypatch.setattr(app.state, "tunnel_registry", {"race-runner": object()})
+        try:
+            assert await inputs.deliver_pending(app, winner)
+            await poll_until_async(lambda: not inputs._drains, timeout_s=5, interval_s=0.01)
+        finally:
+            await inputs.shutdown()
+        assert sent == ["From the second"]
+        assert conversations.list_pending_inputs(winner) == []
 
 
 def _online_host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> str:

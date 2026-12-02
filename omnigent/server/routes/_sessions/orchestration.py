@@ -14396,9 +14396,8 @@ async def _create_session_from_existing_agent(
             )
             await asyncio.to_thread(conversation_store.update_conversation, conv.id, archived=True)
         winner = await asyncio.to_thread(conversation_store.get_conversation, taken_by)
-        handed = [*body.initial_items, *([body.initial_input] if body.initial_input else [])]
-        if winner is not None and handed:
-            await deliver_initial_items(winner, handed)
+        if winner is not None and body.initial_items:
+            await deliver_initial_items(winner, body.initial_items)
         raise IdentitySessionTaken(taken_by)
 
     if body.initial_items:

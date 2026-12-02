@@ -853,7 +853,12 @@ def register_core_routes(
             )
 
     async def _accept_initial_input(
-        request: Request, session_id: str, event: SessionEventInput | None, user_id: str | None
+        request: Request,
+        session_id: str,
+        event: SessionEventInput | None,
+        user_id: str | None,
+        *,
+        first: bool = True,
     ) -> None:
         """Save a checked first input; a create runs this under its undo guard."""
         if event is None:
@@ -890,7 +895,11 @@ def register_core_routes(
                     }
                 }
             )
-        await startup.enqueue(session_id, event, user_id=user_id, headers=request.headers)
+        await startup.enqueue(
+            session_id, event, user_id=user_id, headers=request.headers, first=first
+        )
+        if not first:
+            await startup.deliver_pending(request.app, session_id)
 
     async def _list_session_grants(session_id: str) -> dict[str, int]:
         """Every grant on *session_id*, as grantee to level."""
@@ -2004,6 +2013,7 @@ def register_core_routes(
         orchestration_source: str | None,
         launching_task: ScheduledTask | None,
         identity_source: str | None = None,
+        propagate_identity_race: bool = False,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -2190,6 +2200,13 @@ def register_core_routes(
                 _announce_session_added(user_id, resp.id)
 
         except IdentitySessionTaken as taken:
+            await _accept_initial_input(
+                request, taken.winner_id, body.initial_input, user_id, first=False
+            )
+            if propagate_identity_race:
+                from omnigent.factory.runtime import IdentitySessionLive
+
+                raise IdentitySessionLive("Identity", taken.winner_id) from taken
             return await _get_session_snapshot(
                 conversation_store,
                 taken.winner_id,
@@ -2282,6 +2299,7 @@ def register_core_routes(
                 orchestration_source=None,
                 launching_task=None,
                 identity_source=identity_source,
+                propagate_identity_race=True,
             ),
             name="create-session",
         )
