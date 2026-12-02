@@ -35,6 +35,7 @@ const PINNED_ORIGIN = "https://server.example";
  * @param {boolean} [opts.pinnedSender] Whether IPC calls count as trusted.
  * @param {Array<{response: number}>} [opts.dialogResponses] Queued dialog answers.
  * @param {() => string} [opts.getCurrentVersion] Display-version override.
+ * @param {() => void} [opts.beforeInstall] Pre-install hook.
  */
 function makeUpdater({
   settings = {},
@@ -44,6 +45,7 @@ function makeUpdater({
   pinnedSender = true,
   dialogResponses = [{ response: 1 }],
   getCurrentVersion,
+  beforeInstall,
 } = {}) {
   let store = { ...settings };
   const calls = {
@@ -114,6 +116,7 @@ function makeUpdater({
     forceDevUpdateConfig,
     updatesEnabled,
     getCurrentVersion,
+    beforeInstall,
   };
 
   const updater = createDesktopUpdater(deps);
@@ -361,6 +364,114 @@ describe("desktop_updater — downloads", () => {
   });
 });
 
+describe("desktop_updater — background downloads", () => {
+  function pendingDownload(h) {
+    const pending = {};
+    h.autoUpdater.downloadUpdate = () => {
+      h.calls.downloadUpdate += 1;
+      return new Promise((resolve, reject) => {
+        pending.resolve = resolve;
+        pending.reject = reject;
+      });
+    };
+    return pending;
+  }
+
+  for (const mode of ["start", "default"]) {
+    it(`downloads a found update quietly in ${mode} mode, then offers the restart`, async () => {
+      const h = makeUpdater({ forceDevUpdateConfig: true, settings: { update_mode: mode } });
+      const pending = pendingDownload(h);
+      h.updater.init();
+
+      h.autoUpdater.emit("update-available", { version: "0.4.0" });
+      assert.equal(h.calls.downloadUpdate, 1);
+      assert.deepEqual(plain(h.updater.getStatus()), {
+        state: "downloading",
+        progress: { percent: 0 },
+        background: true,
+      });
+      assert.ok(h.calls.sent.every(({ payload }) => payload.state !== "available"));
+
+      h.autoUpdater.emit("download-progress", { percent: 40 });
+      assert.deepEqual(plain(h.updater.getStatus()), {
+        state: "downloading",
+        progress: { percent: 40 },
+        background: true,
+      });
+
+      h.autoUpdater.emit("update-downloaded", { version: "0.4.0" });
+      pending.resolve();
+      await Promise.resolve();
+      assert.deepEqual(plain(h.updater.getStatus()), {
+        state: "downloaded",
+        currentVersion: "0.3.0",
+        info: { version: "0.4.0" },
+      });
+    });
+  }
+
+  it("asks instead of downloading in manual mode or for a skipped version", () => {
+    for (const settings of [
+      { update_mode: "manual" },
+      { update_mode: "default", update_skipped_version: "0.4.0" },
+    ]) {
+      const h = makeUpdater({ forceDevUpdateConfig: true, settings });
+      h.updater.init();
+      h.autoUpdater.emit("update-available", { version: "0.4.0" });
+      assert.equal(h.calls.downloadUpdate, 0);
+      assert.equal(h.updater.getStatus().state, "available");
+    }
+  });
+
+  it("falls back to the Update now prompt when a background download fails", async () => {
+    const h = makeUpdater({ forceDevUpdateConfig: true, settings: { update_mode: "start" } });
+    const pending = pendingDownload(h);
+    h.updater.init();
+    h.autoUpdater.emit("update-available", { version: "0.4.0" });
+
+    pending.reject(new Error("socket hang up"));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(plain(h.updater.getStatus()), {
+      state: "available",
+      currentVersion: "0.3.0",
+      info: { version: "0.4.0" },
+    });
+  });
+
+  it("still surfaces a signing failure from a background download", async () => {
+    const h = makeUpdater({ forceDevUpdateConfig: true, settings: { update_mode: "start" } });
+    const pending = pendingDownload(h);
+    h.updater.init();
+    h.autoUpdater.emit("update-available", { version: "0.4.0" });
+
+    pending.reject(new Error("sha512 checksum mismatch"));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(h.updater.getStatus().state, "error-security");
+  });
+
+  it("joins a background download when the user asks to download", async () => {
+    const h = makeUpdater({ forceDevUpdateConfig: true, settings: { update_mode: "start" } });
+    const pending = pendingDownload(h);
+    h.updater.init();
+    h.autoUpdater.emit("update-available", { version: "0.4.0" });
+    h.autoUpdater.emit("download-progress", { percent: 25 });
+
+    const download = h.updater.downloadUpdate();
+    assert.equal(h.calls.downloadUpdate, 1);
+    assert.deepEqual(plain(h.updater.getStatus()), {
+      state: "downloading",
+      progress: { percent: 25 },
+    });
+    h.autoUpdater.emit("download-progress", { percent: 60 });
+    assert.equal(h.updater.getStatus().background, undefined);
+
+    pending.resolve();
+    await download;
+  });
+});
+
 describe("desktop_updater — development update config gating", () => {
   it("does not offer production updates to a packaged dev build", async () => {
     const h = makeUpdater({ isPackaged: true, updatesEnabled: false });
@@ -463,6 +574,25 @@ describe("desktop_updater — install handoff", () => {
 
     assert.equal(h.updater.quitAndInstallIfPending(), true);
     assert.deepEqual(h.calls.quitAndInstall, [[false, true]]);
+  });
+
+  it("runs the pre-install hook before quitting, and installs even if it throws", () => {
+    const order = [];
+    const h = makeUpdater({
+      forceDevUpdateConfig: true,
+      settings: { update_mode: "manual" },
+      beforeInstall: () => {
+        order.push("beforeInstall");
+        throw new Error("settings not writable");
+      },
+    });
+    h.updater.init();
+    h.autoUpdater.emit("update-downloaded", { version: "0.4.0" });
+
+    assert.equal(h.updater.installUpdateNow(), true);
+    assert.deepEqual(order, ["beforeInstall"]);
+    assert.equal(h.calls.appQuit, 1);
+    assert.equal(h.updater.installPending, true);
   });
 
   it("install fails cleanly when no update is downloaded", async () => {

@@ -204,6 +204,7 @@ function loadMainHarness({
     "./localhost_cors": { registerLocalhostCors: () => {} },
     "./url": {
       normalizeUrl: (url) => url,
+      normalizeSavedServerUrl: (url) => url,
       expandDatabricksWorkspaceUrl: async (url) => url,
     },
     "./workspace-chrome": { registerWorkspaceChromeHide: () => {} },
@@ -1514,6 +1515,25 @@ describe("auto-update main-process wiring", () => {
 
     harness.runMainImmediates();
     assert.deepEqual(harness.calls.quitAndInstall, [[false, true]]);
+    assert.equal(harness.calls.appQuit, 1);
+  });
+
+  it("remembers the open session before restarting to update", async (t) => {
+    const harness = loadMainHarness({
+      forceDevUpdateConfig: true,
+      settings: { server_url: "https://server.example/app", update_mode: "manual" },
+    });
+    t.after(harness.cleanup);
+    harness.win.webContents.getURL = () => "https://server.example/app/c/abc?tab=diff";
+    harness.api.updater.init();
+    harness.autoUpdater.emit("update-downloaded", { version: "0.4.0" });
+
+    assert.equal(harness.api.updater.installUpdateNow(), true);
+
+    assert.deepEqual(harness.readSettings().update_restore, {
+      serverUrl: "https://server.example/app",
+      path: "/c/abc?tab=diff",
+    });
     assert.equal(harness.calls.appQuit, 1);
   });
 

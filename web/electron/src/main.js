@@ -34,6 +34,7 @@ const {
 } = require("electron");
 const { autoUpdater } = require("electron-updater");
 const { createDesktopUpdater } = require("./desktop_updater");
+const { UPDATE_RESTORE_KEY, takeUpdateRestore, updateRestoreTarget } = require("./updateRestore");
 const { createUpdateOverlay } = require("./update_overlay");
 const { createConnectionLoading } = require("./connection_loading");
 const { createAboutWindow, resolveAppIconDataUrl } = require("./about_window");
@@ -1849,6 +1850,7 @@ const updater = createDesktopUpdater({
   iconPath: ICON_PNG,
   getCurrentVersion: () => currentDesktopVersion,
   onInstallReadyChange: () => buildMenu(),
+  beforeInstall: rememberRouteForUpdateRestart,
   // Dev builds use dev-app-update.yml, which mirrors the production HTTPS
   // endpoint; packaged builds always use their baked app-update.yml. Tying
   // this to !app.isPackaged — not an env var — ensures a packaged app can
@@ -1856,6 +1858,38 @@ const updater = createDesktopUpdater({
   forceDevUpdateConfig: !app.isPackaged,
   updatesEnabled: !app.isPackaged || !isDevBuild,
 });
+
+/**
+ * Record the most recent window's route so the relaunch after "Restart to
+ * update" reopens it (see updateRestore.js). Only windows on the saved server
+ * qualify, since that is the server the next launch opens.
+ */
+function rememberRouteForUpdateRestart() {
+  const settings = loadSettings();
+  delete settings[UPDATE_RESTORE_KEY];
+  const saved = normalizeSavedServerUrl(settings.server_url);
+  const win = mainWindowsByRecency(mainWindowFocusOrder, mainWindows()).find((candidate) => {
+    const state = windows.get(candidate);
+    return state && !state.ephemeral && state.serverUrl === saved;
+  });
+  const target = win ? updateRestoreTarget(saved, win.webContents.getURL()) : null;
+  if (target) settings[UPDATE_RESTORE_KEY] = target;
+  saveSettings(settings);
+}
+
+/**
+ * Read and clear the route recorded before an update restart. Called once per
+ * launch, so a launch that opens a deep link instead still forgets it.
+ *
+ * @returns {{ serverUrl: string, path: string } | null}
+ */
+function takeLaunchUpdateRestore() {
+  const settings = loadSettings();
+  if (!Object.hasOwn(settings, UPDATE_RESTORE_KEY)) return null;
+  const target = takeUpdateRestore(settings, normalizeSavedServerUrl(settings.server_url));
+  saveSettings(settings);
+  return target;
+}
 
 /** What each system-wide shortcut does, as its consent dialog names it. */
 const GLOBAL_SHORTCUT_CONSENT = {
@@ -2159,7 +2193,6 @@ const updateOverlay = createUpdateOverlay({
   ipcMain,
   nativeTheme,
   updater,
-  openAbout: (parent) => aboutWindow.open(parent),
   overlayPage: UPDATE_OVERLAY_PAGE,
   preloadPath: path.join(__dirname, "update_overlay_preload.js"),
 });
@@ -4208,7 +4241,7 @@ function buildMenu() {
     const target = focusedConnectedWindow(BrowserWindow.getFocusedWindow(), windows);
     sendOpenPath(target, SETTINGS_PATH);
   });
-  // Update checks open the shell-owned About modal so the menu, update
+  // Update checks open the shell-owned About window so the menu, update
   // prompt, and About item all converge on one status/progress surface.
   /** @type {Electron.MenuItemConstructorOptions[]} */
   const updateItems = [
@@ -7293,8 +7326,12 @@ if (!gotLock) {
     // argv), open it instead of the default launch window; the drain's
     // fallback opens a default window if a consent is cancelled. Otherwise
     // open the saved server (or setup page) as before.
+    const updateRestore = takeLaunchUpdateRestore();
     if (pendingDeepLinks.length > 0) {
       drainPendingDeepLinks();
+    } else if (updateRestore) {
+      // Back where the user was before "Restart to update".
+      createWindow(undefined, { serverUrl: updateRestore.serverUrl, path: updateRestore.path });
     } else {
       createWindow();
     }

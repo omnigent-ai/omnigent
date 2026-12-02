@@ -50,13 +50,16 @@ adds native niceties:
   C, V, X, Z — work inside the webview's text fields. **Settings…** uses the
   native `Cmd+,` accelerator on macOS (`Ctrl+,` elsewhere) and routes the
   focused connected window through the SPA without reloading it. On macOS,
-  **About Omnigent** opens a shell-owned modal showing the platform app and
-  detected CLI versions; the CLI section points users to `omni update`.
+  **About Omnigent** opens a shell-owned window (attached to the app window but
+  not modal) showing the platform app and detected CLI versions; the CLI section
+  points users to `omni update`.
   **Check for Updates…** in
-  the Server menu opens the same modal and starts a check. **Update now** in the
-  shell update prompt opens the modal, hides the prompt, and starts the download;
-  the modal shows live progress and then offers **Restart to update**. Packaged macOS builds
-  resolve the running app's native icon so the modal uses the current
+  the Server menu opens the same window and starts a check. With automatic update
+  checks on, a found update downloads in the background and the shell update
+  prompt only appears once it offers **Restart to update**. In manual mode (or when
+  a background download fails) the prompt offers **Update now**, which downloads in
+  place with live progress in the prompt itself. Packaged macOS builds
+  resolve the running app's native icon so the window uses the current
   `Assets.car`/Liquid Glass appearance rather than the development PNG. Our other custom actions
   — **New Window**, **New Window on Different Server…**, and
   **Change Server…** — live in a dedicated **Server** submenu. On macOS a
@@ -101,7 +104,7 @@ adds native niceties:
 
 The desktop app does **not** ship a copy of the server web UI. It bundles small
 shell-owned pages for connecting to a server and native utilities such as the
-About modal. On launch:
+About window. On launch:
 
 1. If no server URL is saved yet, it shows the setup page (one input +
    Connect). You enter your Omnigent server URL (default
@@ -111,7 +114,9 @@ About modal. On launch:
    the server serves the real SPA (the production `web` build, the same
    bytes a browser would load).
 3. On subsequent launches it skips the setup page and loads the saved server
-   directly.
+   directly. After **Restart to update** it reopens the route the most recent
+   window showed on that server (a one-shot `update_restore` entry in
+   `settings.json`), so an update doesn't drop you out of an open session.
 
 If the saved server fails to load (server down, DNS failure, TLS error), the
 window falls back to the setup page with the error shown and the failed URL
@@ -380,8 +385,8 @@ electron/
   package.json             # Electron + electron-builder deps and build config
   src/main.js              # main process: window, settings, menu, IPC, badge, notify
   src/preload.js           # contextBridge: window.omnigentDesktop + omnigentSetup
-  src/about_window.js      # shell-owned About modal + guarded update IPC
-  src/about_preload.js     # narrow contextBridge for the About modal
+  src/about_window.js      # shell-owned About window + guarded update IPC
+  src/about_preload.js     # narrow contextBridge for the About window
   src/managed_preferences.js # read/validate macOS MDM server choices
   src/find_preload.js      # contextBridge for the find bar: window.omnigentFind
   src/browserViewRegistry.js  # per-conversation WebContentsView registry (browser pane)

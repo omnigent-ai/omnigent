@@ -15,9 +15,12 @@
 //     dev always uses dev-app-update.yml and a packaged build can never be
 //     redirected to it). Manual actions in an unusable feed reject with a
 //     friendly dev message.
-//   - `autoDownload` is always off; downloads and installs are explicit and
-//     each privileged IPC action re-confirms with a native dialog (a cached
-//     hosting grant must not silently authorize an update action).
+//   - `autoDownload` is always off. In the automatic modes ("start" and
+//     "default") the updater itself downloads a found update in the background
+//     (unless that version is skipped), so the user only sees "Restart to
+//     update" once it is ready. Server-page IPC actions still re-confirm with a
+//     native dialog (a cached hosting grant must not silently authorize an
+//     update action).
 //   - Status is broadcast to every window AND cached (`getStatus()`), so a
 //     freshly-loaded renderer can replay the latest state without a round trip.
 //   - v1 is stable-only and rides electron-updater's default "latest" channel.
@@ -29,6 +32,8 @@ const UPDATE_MODES = new Set(["none", "manual", "start", "default"]);
 const UPDATES_UNAVAILABLE_IN_DEV = "Desktop updates are unavailable in development builds.";
 /** Background re-check cadence for the "default" mode (every 6 hours). */
 const PERIODIC_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+/** Modes that look for updates on their own, and so also download them on their own. */
+const AUTOMATIC_UPDATE_MODES = new Set(["start", "default"]);
 
 /**
  * Normalize the raw settings object into the update config the renderer sees.
@@ -87,6 +92,8 @@ function isUpdateSecurityError(message) {
  *   Defaults to Electron's real app version.
  * @param {(installReady: boolean) => void} [deps.onInstallReadyChange]
  *   Called when a downloaded update becomes ready or stops being ready.
+ * @param {() => void} [deps.beforeInstall] Called just before the app quits to
+ *   install a downloaded update, so the shell can remember what to reopen.
  * @returns {{
  *   getConfig: () => { mode: string, autoInstall: boolean, skippedVersion: string | null },
  *   setConfig: (patch?: object) => { mode: string, autoInstall: boolean, skippedVersion: string | null },
@@ -115,6 +122,7 @@ function createDesktopUpdater({
   updatesEnabled = true,
   getCurrentVersion = () => app.getVersion(),
   onInstallReadyChange = () => {},
+  beforeInstall = () => {},
 }) {
   let updateCheckTimer = null;
   let currentUpdateStatus = { state: "idle" };
@@ -123,6 +131,11 @@ function createDesktopUpdater({
   // handler surface a failure to the user only when they explicitly asked.
   let manualCheckInFlight = false;
   let statusBeforeCheck = null;
+  // True while the current download was started by the updater itself rather
+  // than by a user action; the progress is then not worth a toast.
+  let backgroundDownload = false;
+  /** @type {Promise<void> | null} */
+  let downloadInFlight = null;
 
   function getConfig() {
     return normalizeUpdateConfig(loadSettings());
@@ -218,7 +231,12 @@ function createDesktopUpdater({
         currentUpdateStatus.state !== "downloading" &&
         currentUpdateStatus.state !== "downloaded"
       ) {
-        broadcast({ state: "available", currentVersion: getCurrentVersion(), info });
+        const available = { state: "available", currentVersion: getCurrentVersion(), info };
+        if (shouldDownloadInBackground(info)) {
+          downloadUpdate({ background: true, fallbackStatus: available }).catch(() => {});
+        } else {
+          broadcast(available);
+        }
       }
     });
     autoUpdater.on("update-not-available", () => {
@@ -231,11 +249,12 @@ function createDesktopUpdater({
       }
     });
     autoUpdater.on("download-progress", (progress) =>
-      broadcast({ state: "downloading", progress }),
+      broadcast(downloadingStatus(progress)),
     );
-    autoUpdater.on("update-downloaded", (info) =>
-      broadcast({ state: "downloaded", currentVersion: getCurrentVersion(), info }),
-    );
+    autoUpdater.on("update-downloaded", (info) => {
+      backgroundDownload = false;
+      broadcast({ state: "downloaded", currentVersion: getCurrentVersion(), info });
+    });
     autoUpdater.on("error", (err) => {
       const msg = String(err?.message ?? err);
       const isSecurity = isUpdateSecurityError(msg);
@@ -291,37 +310,87 @@ function createDesktopUpdater({
     }
     if (currentUpdateStatus.state !== "downloaded") return false;
     installPending = true;
+    try {
+      beforeInstall();
+    } catch (err) {
+      // Remembering what to reopen is best effort; never block the install.
+      console.warn("[omnigent] pre-install hook failed:", err);
+    }
     app.quit();
     return true;
   }
 
+  function downloadingStatus(progress) {
+    return backgroundDownload
+      ? { state: "downloading", progress, background: true }
+      : { state: "downloading", progress };
+  }
+
+  function shouldDownloadInBackground(info) {
+    const cfg = getConfig();
+    return (
+      canUseFeed() &&
+      AUTOMATIC_UPDATE_MODES.has(cfg.mode) &&
+      !(typeof info?.version === "string" && info.version === cfg.skippedVersion)
+    );
+  }
+
   /**
    * Start downloading the available update. Feed-gated like the other actions.
-   * Used by the trusted shell update overlay (the server-page IPC calls
-   * `autoUpdater.downloadUpdate()` inline behind its own consent dialog).
+   * Used by the trusted shell surfaces and by the automatic modes (the
+   * server-page IPC reaches it only behind its own consent dialog).
    *
+   * Asking for a download while one is already running (e.g. "Download" in
+   * About during a background download) makes its progress visible and joins
+   * the in-flight download instead of starting a second one.
+   *
+   * @param {{ background?: boolean, fallbackStatus?: object }} [opts]
+   *   `background` hides the progress from the toast. A failed background
+   *   download that isn't a security error restores `fallbackStatus` (the
+   *   "available" prompt) so the user can retry by hand.
    * @returns {Promise<void>}
    */
-  function downloadUpdate() {
+  function downloadUpdate({ background = false, fallbackStatus = null } = {}) {
     if (!canUseFeed()) {
       reportUnavailableInDev();
       return Promise.reject(unavailableInDevError());
     }
+    if (downloadInFlight) {
+      if (!background && backgroundDownload) {
+        backgroundDownload = false;
+        broadcast(downloadingStatus(currentUpdateStatus.progress ?? { percent: 0 }));
+      }
+      return downloadInFlight;
+    }
+    backgroundDownload = background;
     // Enter the progress state immediately instead of waiting for the first
     // provider event. Fast downloads and slow-loading About windows then still
     // get a truthful starting state from the cached updater snapshot.
-    broadcast({ state: "downloading", progress: { percent: 0 } });
-    return autoUpdater
+    broadcast(downloadingStatus({ percent: 0 }));
+    const download = autoUpdater
       .downloadUpdate()
       .then(() => undefined)
       .catch((err) => {
+        const wasBackground = backgroundDownload;
         const message = String(err?.message ?? err);
-        broadcast({
-          state: isUpdateSecurityError(message) ? "error-security" : "idle",
-          lastError: message,
-        });
+        const isSecurity = isUpdateSecurityError(message);
+        backgroundDownload = false;
+        if (wasBackground && !isSecurity && fallbackStatus) {
+          console.warn("[omnigent] background update download failed:", message);
+          broadcast(fallbackStatus);
+        } else {
+          broadcast({
+            state: isSecurity ? "error-security" : "idle",
+            lastError: message,
+          });
+        }
         throw err;
+      })
+      .finally(() => {
+        if (downloadInFlight === download) downloadInFlight = null;
       });
+    downloadInFlight = download;
+    return download;
   }
 
   /**
@@ -484,5 +553,6 @@ module.exports = {
   normalizeUpdateConfig,
   isUpdateSecurityError,
   UPDATE_MODES,
+  AUTOMATIC_UPDATE_MODES,
   UPDATES_UNAVAILABLE_IN_DEV,
 };

@@ -78,6 +78,8 @@ export function UpdateBanner({ variant = "floating" }: { variant?: "floating" | 
     if (status.state === "idle" || status.state === "checking" || status.state === "none") {
       return null;
     }
+    // A background download stays out of the way until there is something to act on.
+    if (status.state === "downloading" && status.background) return null;
     return status;
   }, [hidden, status]);
 

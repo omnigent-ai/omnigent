@@ -772,6 +772,8 @@ export type UpdateStatus = {
       info?: { version: string; releaseNotes?: string };
       progress?: { percent: number };
       lastError?: string;
+      /** Started by the shell's automatic updates; the toast waits for "downloaded". */
+      background?: boolean;
     }
   | {
       state: "error-security";

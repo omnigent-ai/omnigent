@@ -120,7 +120,6 @@ function makeOverlay({ platform = process.platform } = {}) {
     ipcMain,
     nativeTheme,
     updater,
-    openAbout: (parent) => calls.push({ openAbout: parent }),
     overlayPage: "/overlay.html",
     preloadPath: "/preload.js",
     platform,
@@ -240,26 +239,20 @@ describe("update overlay", () => {
     });
   });
 
-  it("opens About before starting a download from Update now", async () => {
-    const { calls, controller, handleHandlers } = makeOverlay();
+  it("downloads in place from Update now without opening About or hiding the card", async () => {
+    const { calls, controller, handleHandlers, onHandlers } = makeOverlay();
     const parent = new FakeWindow();
     const overlay = controller.ensureOverlay(parent);
+    onHandlers.get("omnigent:overlay-height")({ sender: overlay.webContents }, 180);
 
     await handleHandlers.get("omnigent:overlay-update-download")({ sender: overlay.webContents });
 
-    assert.deepEqual(calls, [{ openAbout: parent }, "download"]);
-    assert.equal(overlay.bounds.height, 1);
-    assert.deepEqual(overlay.ignoreMouse.at(-1), {
-      ignore: true,
-      options: { forward: true },
-    });
-    assert.deepEqual(parent.webContents.sent.at(-1), {
-      channel: "omnigent:update-overlay-height",
-      payload: 0,
-    });
+    assert.deepEqual(calls, ["download"]);
+    assert.equal(overlay.bounds.height, 180);
+    assert.deepEqual(overlay.ignoreMouse.at(-1), { ignore: false, options: undefined });
   });
 
-  it("does not open About or download for an invalid prompt", async () => {
+  it("does not download for an invalid prompt", async () => {
     const { calls, controller, handleHandlers } = makeOverlay();
     const parent = new FakeWindow();
     const overlay = controller.ensureOverlay(parent);

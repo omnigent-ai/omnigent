@@ -120,8 +120,10 @@ function createAboutWindow({
 
     parent = validParent;
     about = new BrowserWindow({
+      // Attached to the app window but never modal: a slow update download
+      // shown here must not lock the user out of their sessions.
       ...(parent ? { parent } : {}),
-      modal: Boolean(parent),
+      modal: false,
       title: "About Omnigent",
       width: ABOUT_WIDTH,
       height: ABOUT_HEIGHT,
