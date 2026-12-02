@@ -3,6 +3,7 @@ import { mergeTaggedDrafts, readTaggedMentions, type TaggedMentions } from "./co
 import { readComposerDraft, type ComposerDraft } from "./replyDraft";
 import type { Comment } from "@/hooks/useComments";
 import { isLocalReviewComment } from "./localReviewComments";
+import { loadAttachments, pruneSavedAttachments, saveAttachments } from "./storedAttachments";
 
 export interface SessionDraft extends ComposerDraft {
   files: File[];
@@ -12,13 +13,17 @@ export interface SessionDraft extends ComposerDraft {
 }
 
 type StoredDraft =
-  string | (ComposerDraft & { mentions?: TaggedMentions; reviewComments?: Comment[] });
+  | string
+  | (ComposerDraft & { mentions?: TaggedMentions; reviewComments?: Comment[]; fileIds?: string[] });
 
 const SESSION_DRAFTS_KEY = "omnigent.sessionDrafts";
 const listeners = new Set<() => void>();
 const retiredDraftIds = new Set<string>();
 // How many times this tab has written each id's draft, emptied ones included.
 const draftRevisions = new Map<string, number>();
+// The saved attachments (see `storedAttachments`) a draft from an earlier page names that haven't
+// joined it here yet: still loading, or storage couldn't be read. Its record keeps naming them.
+const unloadedFileIds = new Map<string, string[]>();
 
 function noteDraftWrite(conversationId: string): void {
   draftRevisions.set(conversationId, (draftRevisions.get(conversationId) ?? 0) + 1);
@@ -47,13 +52,21 @@ function loadDraftsFromStorage(): Map<string, SessionDraft> {
             (comment) => isLocalReviewComment(comment) && comment.conversation_id === id,
           )
         : [];
-      if (draft && (draft.text || reviewComments.length))
-        drafts.set(id, {
-          ...draft,
-          files: [],
-          ...(mentions ? { mentions } : {}),
-          ...(reviewComments.length ? { reviewComments } : {}),
-        });
+      const rawFileIds =
+        typeof entry === "object" && entry !== null
+          ? (entry as { fileIds?: unknown }).fileIds
+          : undefined;
+      const fileIds = Array.isArray(rawFileIds)
+        ? rawFileIds.filter((fileId): fileId is string => typeof fileId === "string")
+        : [];
+      if (!draft || !(draft.text || reviewComments.length || fileIds.length)) continue;
+      drafts.set(id, {
+        ...draft,
+        files: [],
+        ...(mentions ? { mentions } : {}),
+        ...(reviewComments.length ? { reviewComments } : {}),
+      });
+      if (fileIds.length) unloadedFileIds.set(id, fileIds);
     }
     return drafts;
   } catch {
@@ -66,15 +79,17 @@ function saveDraftsToStorage(): void {
   try {
     const entries: Record<string, StoredDraft> = {};
     for (const [id, draft] of sessionDrafts) {
-      if (!draft.text && !draft.reviewComments?.length) continue;
+      const fileIds = [...(unloadedFileIds.get(id) ?? []), ...saveAttachments(draft.files)];
+      if (!draft.text && !draft.reviewComments?.length && !fileIds.length) continue;
       const tagged =
         draft.mentions && (draft.mentions.files.length > 0 || draft.mentions.sessions.length > 0)
           ? draft.mentions
           : undefined;
       entries[id] =
-        draft.replyDraft || tagged || draft.reviewComments?.length
+        draft.replyDraft || tagged || draft.reviewComments?.length || fileIds.length
           ? {
               text: draft.text,
+              ...(fileIds.length ? { fileIds } : {}),
               ...(draft.reviewComments?.length ? { reviewComments: draft.reviewComments } : {}),
               ...(draft.replyDraft ? { replyDraft: draft.replyDraft } : {}),
               ...(tagged ? { mentions: tagged } : {}),
@@ -92,6 +107,36 @@ function saveDraftsToStorage(): void {
 }
 
 const sessionDrafts = loadDraftsFromStorage();
+
+/** Give the drafts read from storage the attachments an earlier page saved with them. */
+async function loadDraftFiles(): Promise<void> {
+  const loading = [...unloadedFileIds];
+  if (loading.length === 0) return;
+  const found = await loadAttachments(loading.flatMap(([, fileIds]) => fileIds));
+  // Unreadable: the drafts keep naming the files, for a later page to load.
+  if (found === null) return;
+  const requested = new Set(loading.map(([, fileIds]) => fileIds));
+  // Only drafts still naming these files: one cleared, sent or retired meanwhile had them, not
+  // the draft typed next. A draft that got its session's real id has them under that id.
+  for (const [id, fileIds] of [...unloadedFileIds]) {
+    if (!requested.has(fileIds)) continue;
+    unloadedFileIds.delete(id);
+    const draft = sessionDrafts.get(id);
+    const files = fileIds.flatMap((fileId) => found.get(fileId) ?? []);
+    if (draft && files.length)
+      sessionDrafts.set(id, { ...draft, files: [...draft.files, ...files] });
+  }
+  saveDraftsToStorage();
+  notifyListeners();
+}
+
+const draftFilesLoaded = loadDraftFiles();
+pruneSavedAttachments();
+
+/** Resolves once the drafts read from storage have the attachments saved with them. */
+export function sessionDraftFilesLoaded(): Promise<void> {
+  return draftFilesLoaded;
+}
 
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
@@ -117,6 +162,7 @@ export function setSessionDraft(conversationId: string, draft: SessionDraft): vo
   const reviewComments = draft.reviewComments ?? sessionDrafts.get(conversationId)?.reviewComments;
   if (draft.text === "" && draft.files.length === 0 && !reviewComments?.length) {
     sessionDrafts.delete(conversationId);
+    unloadedFileIds.delete(conversationId);
   } else {
     sessionDrafts.set(conversationId, { ...draft, ...(reviewComments ? { reviewComments } : {}) });
   }
@@ -138,6 +184,7 @@ export function setSessionMentions(
 export function retireSessionDraft(conversationId: string): SessionDraft | undefined {
   const draft = sessionDrafts.get(conversationId);
   retiredDraftIds.add(conversationId);
+  unloadedFileIds.delete(conversationId);
   if (draft === undefined) return undefined;
   sessionDrafts.delete(conversationId);
   saveDraftsToStorage();
@@ -171,8 +218,12 @@ export function promoteSessionDraft(
   temporaryConversationId: string,
   conversationId: string,
 ): SessionDraft | undefined {
+  // Files still loading for the draft move with it.
+  const unloaded = unloadedFileIds.get(temporaryConversationId);
   const draft = retireSessionDraft(temporaryConversationId);
   if (draft === undefined) return undefined;
+  if (unloaded) unloadedFileIds.set(conversationId, unloaded);
+  else unloadedFileIds.delete(conversationId);
   noteDraftWrite(conversationId);
   sessionDrafts.set(conversationId, draft);
   saveDraftsToStorage();
@@ -200,7 +251,10 @@ export function hasSessionDraft(conversationId: string): boolean {
   const draft = sessionDrafts.get(conversationId);
   return (
     draft !== undefined &&
-    (draft.text.trim() !== "" || draft.files.length > 0 || !!draft.reviewComments?.length)
+    (draft.text.trim() !== "" ||
+      draft.files.length > 0 ||
+      !!draft.reviewComments?.length ||
+      unloadedFileIds.has(conversationId))
   );
 }
 
@@ -256,6 +310,7 @@ export function useSessionDraftIds(enabled = true): string {
 export function clearSessionDrafts(): void {
   sessionDrafts.clear();
   retiredDraftIds.clear();
+  unloadedFileIds.clear();
   draftRevisions.clear();
   saveDraftsToStorage();
   notifyListeners();

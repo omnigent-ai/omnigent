@@ -21,6 +21,7 @@ import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChange
 import type * as ComposerSectionSettingsModule from "@/components/composer/composerSectionSettings";
 import type * as UseSessionModule from "@/hooks/useSession";
 import type * as UseHostsModule from "@/hooks/useHosts";
+import type * as SessionDraftsModule from "@/lib/sessionDrafts";
 import type * as UseHarnessInventoryModule from "@/hooks/useHarnessInventory";
 import type * as UseSessionLiveMcpServersModule from "@/hooks/useSessionLiveMcpServers";
 import type * as UseAgentsModule from "@/hooks/useAgents";
@@ -107,6 +108,12 @@ import {
 // to avoid needing a QueryClientProvider around every bare render.
 // Counts renders of the composer's ⌘K settings, which render nothing themselves.
 const composerPaletteSettings = vi.hoisted(() => ({ renders: 0 }));
+// When the drafts' saved attachments have loaded; a test can hold them back.
+const draftFiles = vi.hoisted(() => ({ loaded: Promise.resolve() }));
+vi.mock("@/lib/sessionDrafts", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionDraftsModule>()),
+  sessionDraftFilesLoaded: () => draftFiles.loaded,
+}));
 // The dictation handlers the composer gives its mic button, which renders as usual.
 const mic = vi.hoisted(() => ({
   current: null as ComposerMicButtonModule.ComposerMicButtonProps | null,
@@ -7952,7 +7959,9 @@ describe("Composer reply quotes", () => {
   ])(
     "adds %s recovered on load after the draft the reload kept, sending neither",
     async (_, replyDraft, joined) => {
-      setSessionDraft("conv_test", { text: "also check the docs", files: [] });
+      const notes = new File(["notes"], "notes.txt", { type: "text/plain" });
+      const screenshot = new File(["png"], "screenshot.png", { type: "image/png" });
+      setSessionDraft("conv_test", { text: "also check the docs", files: [notes] });
       const props = composerProps();
       render(<Composer {...props} />);
       expect(textarea()).toHaveValue("also check the docs");
@@ -7962,7 +7971,7 @@ describe("Composer reply quotes", () => {
           failedSendDraft: {
             conversationId: "conv_test",
             text: replyDraft ? serializeReplyDraft(replyDraft) : "run the linter next",
-            files: [],
+            files: [screenshot],
             stableId: "stable_queued",
             ...(replyDraft ? { replyDraft } : {}),
             serverRefused: false,
@@ -7977,8 +7986,36 @@ describe("Composer reply quotes", () => {
       expect(useChatStore.getState().pendingRetryStableId).toBeNull();
       expect(useChatStore.getState().restoredSendDraft).toBeNull();
       await waitFor(() => expect(getSessionDraft("conv_test")?.text).toBe(joined));
+      expect(getSessionDraft("conv_test")?.files).toEqual([notes, screenshot]);
+      expect(screen.getByLabelText("Remove notes.txt")).toBeInTheDocument();
+      expect(screen.getByLabelText("Remove screenshot.png")).toBeInTheDocument();
     },
   );
+
+  it("adds a draft's saved attachments that load after the user attached another", async () => {
+    let loaded!: () => void;
+    draftFiles.loaded = new Promise((resolve) => {
+      loaded = resolve;
+    });
+    onTestFinished(() => {
+      draftFiles.loaded = Promise.resolve();
+    });
+    setSessionDraft("conv_test", { text: "look at this", files: [] });
+    render(<Composer {...composerProps()} />);
+    const diagram = new File(["png"], "diagram.png", { type: "image/png" });
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [diagram] },
+    });
+
+    // The previous page's attachment finishes loading into the draft.
+    const notes = new File(["notes"], "notes.txt", { type: "text/plain" });
+    setSessionDraft("conv_test", { text: "look at this", files: [diagram, notes] });
+    await act(async () => loaded());
+
+    await waitFor(() => expect(screen.getByLabelText("Remove notes.txt")).toBeInTheDocument());
+    expect(screen.getByLabelText("Remove diagram.png")).toBeInTheDocument();
+    expect(getSessionDraft("conv_test")?.files).toEqual([diagram, notes]);
+  });
 
   it("drops a failed-send draft whose message already committed under its stable id", () => {
     const stableId = "e".repeat(32);

@@ -1,8 +1,10 @@
-// Sends this tab hasn't seen answered, and queued messages, per session in sessionStorage.
-// The server can hold a POST for minutes (a sandbox launch or wake) without persisting
-// it, and the queue lives in memory, so a reload would otherwise lose the text.
+// Sends this tab hasn't seen answered, and queued messages, per session in sessionStorage, with
+// their attachments in IndexedDB. The server can hold a POST for minutes (a sandbox launch or
+// wake) without persisting it, and the queue lives in memory, so a reload would otherwise lose
+// them.
 import { isPageHiding } from "./pageLifecycle";
 import { readComposerDraft, type StoredReplyDraft } from "./replyDraft";
+import { holdAttachments, loadAttachments, saveAttachments } from "./storedAttachments";
 
 export interface UnsentSend {
   stableId: string;
@@ -10,18 +12,31 @@ export interface UnsentSend {
   replyDraft?: StoredReplyDraft;
   /** The sender (`getCurrentUserId`), so another account in this tab can't recover it. */
   authorId: string;
+  /** The saved attachments it carries, if any (see `loadSendAttachments`). */
+  fileIds?: string[];
 }
+
+/** A message to record, with the attachments it carries. */
+export type SendWithFiles = UnsentSend & { files?: readonly File[] };
 
 const UNSENT_SENDS_KEY = "omnigent.unsentSends";
 const QUEUED_SENDS_KEY = "omnigent.queuedSends";
 
 function parseSend(entry: unknown): UnsentSend | null {
   const draft = readComposerDraft(entry);
-  if (!draft?.text || typeof entry !== "object" || entry === null) return null;
-  const { stableId, authorId } = entry as { stableId?: unknown; authorId?: unknown };
+  if (!draft || typeof entry !== "object" || entry === null) return null;
+  const { stableId, authorId, fileIds } = entry as {
+    stableId?: unknown;
+    authorId?: unknown;
+    fileIds?: unknown;
+  };
   // A record with no sender can't be matched to the viewer.
   if (typeof stableId !== "string" || typeof authorId !== "string") return null;
-  return { ...draft, stableId, authorId };
+  const files = Array.isArray(fileIds)
+    ? fileIds.filter((fileId): fileId is string => typeof fileId === "string")
+    : [];
+  if (!draft.text && files.length === 0) return null;
+  return { ...draft, stableId, authorId, ...(files.length > 0 ? { fileIds: files } : {}) };
 }
 
 /**
@@ -67,14 +82,22 @@ function write(records: Record<string, unknown>, key: string): void {
   }
 }
 
-/** Record a message about to be POSTed. Each message keeps its own record, keyed by its id. */
-export function rememberUnsentSend(conversationId: string, send: UnsentSend): void {
-  const records = read(UNSENT_SENDS_KEY, parseUnsentList);
-  const others = (records[conversationId] ?? []).filter((r) => r.stableId !== send.stableId);
-  write({ ...records, [conversationId]: [...others, send] }, UNSENT_SENDS_KEY);
+function withFiles({ files = [], ...send }: SendWithFiles): UnsentSend {
+  if (files.length === 0) return send;
+  return { ...send, fileIds: saveAttachments(files) };
 }
 
-/** Drop one message's record once this tab has seen that send settle. Other records stay. */
+/** Record a message about to be POSTed. Each message keeps its own record, keyed by its id. */
+export function rememberUnsentSend(conversationId: string, send: SendWithFiles): void {
+  const records = read(UNSENT_SENDS_KEY, parseUnsentList);
+  const others = (records[conversationId] ?? []).filter((r) => r.stableId !== send.stableId);
+  write({ ...records, [conversationId]: [...others, withFiles(send)] }, UNSENT_SENDS_KEY);
+}
+
+/**
+ * Drop one message's record once this tab has seen that send settle. Other records stay. Its
+ * saved attachments stay too: a duplicated tab's copy of the record may still name them.
+ */
 export function forgetUnsentSend(conversationId: string, stableId: string): void {
   // A page going away aborts its open sends; their records stay for the next page.
   if (isPageHiding()) return;
@@ -98,12 +121,13 @@ export function peekUnsentSend(conversationId: string): UnsentSend | null {
 }
 
 /** Record the messages a session's queue holds, in order; an empty list clears it. */
-export function rememberQueuedSends(conversationId: string, sends: UnsentSend[]): void {
+export function rememberQueuedSends(conversationId: string, sends: readonly SendWithFiles[]): void {
   if (isPageHiding()) return;
   const queues = Object.entries(read(QUEUED_SENDS_KEY, parseQueue));
   const others = queues.filter(([id]) => id !== conversationId);
+  const kept = sends.map(withFiles);
   write(
-    Object.fromEntries(sends.length > 0 ? [...others, [conversationId, sends]] : others),
+    Object.fromEntries(kept.length > 0 ? [...others, [conversationId, kept]] : others),
     QUEUED_SENDS_KEY,
   );
 }
@@ -112,6 +136,27 @@ export function rememberQueuedSends(conversationId: string, sends: UnsentSend[])
 export function peekQueuedSends(conversationId: string): UnsentSend[] {
   return read(QUEUED_SENDS_KEY, parseQueue)[conversationId] ?? [];
 }
+
+/** The saved attachments of `sends` by stable id, leaving out those with none. */
+export async function loadSendAttachments(
+  sends: readonly UnsentSend[],
+): Promise<Map<string, File[]>> {
+  const saved = (await loadAttachments(sends.flatMap((send) => send.fileIds ?? []))) ?? new Map();
+  return new Map(
+    sends.flatMap(({ stableId, fileIds = [] }) => {
+      const files = fileIds.flatMap((fileId) => saved.get(fileId) ?? []);
+      return files.length > 0 ? [[stableId, files] as const] : [];
+    }),
+  );
+}
+
+// The records an earlier page left name files this page may bring back: keep them from expiring.
+holdAttachments(
+  [
+    ...Object.values(read(UNSENT_SENDS_KEY, parseUnsentList)),
+    ...Object.values(read(QUEUED_SENDS_KEY, parseQueue)),
+  ].flatMap((sends) => sends.flatMap((send) => send.fileIds ?? [])),
+);
 
 /** Clear every record, for isolated tests. */
 export function clearUnsentSends(): void {

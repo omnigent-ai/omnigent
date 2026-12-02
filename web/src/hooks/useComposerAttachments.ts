@@ -62,10 +62,10 @@ export interface ComposerAttachmentsApi {
    */
   replaceFiles: (incoming: File[]) => void;
   /**
-   * Verbatim wholesale replacement for already-trusted files — re-validating
-   * could silently drop them. Leaves the notice untouched.
+   * Verbatim wholesale replacement for already-trusted files, or an update of the
+   * current list — re-validating could silently drop them. Leaves the notice untouched.
    */
-  restoreFiles: (files: File[]) => void;
+  restoreFiles: (files: File[] | ((current: File[]) => File[])) => void;
   /**
    * Attach file-kind clipboard items instead of letting them insert as
    * text. Without a usable file, plain text is inserted as typed input
@@ -161,7 +161,7 @@ export function useComposerAttachments({
     [validateIncoming, nameIncoming],
   );
 
-  const restoreFiles = useCallback((restored: File[]) => {
+  const restoreFiles = useCallback((restored: File[] | ((current: File[]) => File[])) => {
     setFiles(restored);
   }, []);
 

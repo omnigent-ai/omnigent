@@ -2,6 +2,7 @@
 // Each names its server, user and browser tab: a tab takes back its own, and another tab's
 // only once Web Locks show that tab is gone (adopting under one lock across windows).
 import { getBasePath } from "@/lib/basePath";
+import { committed, restoredFile, savedFile, type SavedFile } from "@/lib/indexedDbFiles";
 import type { DesignRequest, DesignRequestStatus, DesignTool } from "./designOutbox";
 import { DESIGN_OUTBOX_DATABASE, noteSavedDesignRequests } from "./designOutboxPresence";
 
@@ -9,13 +10,6 @@ const STORE = "requests";
 const TAB_KEY = "omnigent.designOutbox.tab";
 const TAB_LOCK_PREFIX = "omnigent-design-outbox-page:";
 const ADOPT_LOCK = "omnigent-design-outbox-adopt:";
-
-interface SavedFile {
-  name: string;
-  type: string;
-  lastModified: number;
-  bytes: ArrayBuffer;
-}
 
 export interface SavedRequest {
   id: string;
@@ -128,15 +122,6 @@ async function openTabs(): Promise<Set<string>> {
   );
 }
 
-/** Resolves once `transaction` commits; rejects if it fails or aborts (a full disk, say). */
-function committed(transaction: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error ?? new Error("IndexedDB failed"));
-    transaction.onabort = () => reject(transaction.error ?? new Error("IndexedDB aborted"));
-  });
-}
-
 let opening: Promise<IDBDatabase> | null = null;
 
 function database(): Promise<IDBDatabase> {
@@ -168,16 +153,6 @@ async function noteCount(): Promise<void> {
   await committed(objects.transaction);
 }
 
-async function bytesOf(file: File): Promise<ArrayBuffer> {
-  if (typeof file.arrayBuffer === "function") return file.arrayBuffer();
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.onerror = () => reject(reader.error ?? new Error("Couldn't read the file"));
-    reader.readAsArrayBuffer(file);
-  });
-}
-
 // A request's text and files never change, so its files are read once (once it works).
 const savedFiles = new Map<string, Promise<SavedFile[]>>();
 // When each request this page saves or adopts was first saved.
@@ -186,14 +161,7 @@ const firstSaved = new Map<string, number>();
 function filesOf(request: DesignRequest): Promise<SavedFile[]> {
   const cached = savedFiles.get(request.id);
   if (cached) return cached;
-  const files = Promise.all(
-    request.files.map(async (file) => ({
-      name: file.name,
-      type: file.type,
-      lastModified: file.lastModified,
-      bytes: await bytesOf(file),
-    })),
-  );
+  const files = Promise.all(request.files.map(savedFile));
   savedFiles.set(request.id, files);
   // A failed read isn't kept, so the next save reads again.
   files.catch(() => {
@@ -295,10 +263,7 @@ export function adoptSavedRequests(
 
 /** A saved request's files, as Files again. */
 export function savedFilesOf(record: SavedRequest): File[] {
-  return record.files.map(
-    (file) =>
-      new File([file.bytes], file.name, { type: file.type, lastModified: file.lastModified }),
-  );
+  return record.files.map(restoredFile);
 }
 
 /** Test hook: an empty store. */
