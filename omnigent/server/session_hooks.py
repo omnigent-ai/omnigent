@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol
 
-from omnigent.db.utils import thread_handoff_context
+from omnigent.db import utils as db_utils
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -112,7 +112,10 @@ def flush_session_hooks(timeout: float = 5.0) -> bool:
 def _submit(call: Callable[[SessionHooks], None]) -> None:
     global _drops, _last_drop_log
     try:
-        _queue.put_nowait((thread_handoff_context(), call))
+        context = contextvars.copy_context()
+        # SQLAlchemy sessions are not thread-safe; the worker must open its own.
+        context.run(db_utils._shared_read_sessions.set, None)
+        _queue.put_nowait((context, call))
     except queue.Full:
         with _lock:
             _drops += 1

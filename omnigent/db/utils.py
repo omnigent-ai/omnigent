@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextvars
 import functools
 import hashlib
 import logging
@@ -1071,17 +1070,6 @@ def _configure_sqlite_session(session: Session) -> None:
 _shared_read_sessions: ContextVar[dict[int, Session] | None] = ContextVar(
     "omnigent_shared_read_sessions", default=None
 )
-
-
-def thread_handoff_context() -> contextvars.Context:
-    """A copy of the current context for work run on another thread.
-
-    It keeps every context variable except this thread's shared read sessions,
-    since SQLAlchemy sessions aren't thread-safe; the other thread opens its own.
-    """
-    context = contextvars.copy_context()
-    context.run(_shared_read_sessions.set, None)
-    return context
 
 
 @contextmanager
