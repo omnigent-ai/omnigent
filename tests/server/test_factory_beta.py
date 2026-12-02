@@ -23,7 +23,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import hooks, kinds, routes, tools, workers
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
-from omnigent.factory.beta.store import BetaCapError, user_scope
+from omnigent.factory.beta.store import BetaCapError
 from omnigent.factory.beta.tools import BetaTool, BetaToolCall, BetaToolProvider
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
@@ -329,7 +329,8 @@ def marks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     def mark(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
         marked.append(event.conversation.id)
-        scope = user_scope(event.owner_id)
+        scope = runtime.beta.ensure_user_scope(event.owner_id)
+        assert scope is not None
         runtime.beta.put_doc(scope, "attention", event.conversation.id, {"v": 1})
 
     monkeypatch.setattr(hooks, "TURN_END", [mark])
@@ -355,7 +356,9 @@ async def test_hooks_joined_with_factory_off_write_once_it_turns_on(
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
         _turn_end(session_id)
         assert marks == [session_id]
-        assert app.state.factory.beta.get_doc(user_scope(None), "attention", session_id)
+        assert app.state.factory.beta.get_doc(
+            app.state.factory.beta.get_user_scope(None), "attention", session_id
+        )
 
 
 @pytest.mark.asyncio
@@ -388,7 +391,8 @@ async def test_a_refused_hook_write_is_logged_counted_and_dropped(
 
     def mark(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
         # Idempotent: keyed by the session, so a repeated turn end rewrites one document.
-        scope = user_scope(event.owner_id)
+        scope = runtime.beta.ensure_user_scope(event.owner_id)
+        assert scope is not None
         runtime.beta.put_doc(scope, "attention", event.conversation.id, {"v": 1})
 
     monkeypatch.setattr(hooks, "TURN_END", [refuse, mark])
@@ -401,7 +405,9 @@ async def test_a_refused_hook_write_is_logged_counted_and_dropped(
     assert session_hooks.flush_session_hooks()
     assert dict(hooks.REFUSED) == {"BetaCapError": 2}
     assert sum("refused and dropped" in record.getMessage() for record in caplog.records) == 2
-    marks = app.state.factory.beta.list_docs(user_scope(None), "attention").items
+    marks = app.state.factory.beta.list_docs(
+        app.state.factory.beta.get_user_scope(None), "attention"
+    ).items
     assert [doc.key for doc in marks] == [session_id]
 
 

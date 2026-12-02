@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -39,19 +40,21 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Generic, TypeVar
 
-from sqlalchemy import LargeBinary, delete, select, tuple_, type_coerce, update
+from sqlalchemy import LargeBinary, delete, or_, select, tuple_, type_coerce, update
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
+from omnigent.db.account_authority import require_active_account
 from omnigent.db.beta_factory_models import (
     BETA_FACTORY_DOC_KEY_MAX_BYTES,
     SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
 )
-from omnigent.db.db_models import SqlProject, current_workspace_id
+from omnigent.db.db_models import SqlPreference, SqlProject, current_workspace_id
 from omnigent.db.envelope import open_envelope
 from omnigent.db.keyset import keyset_after
+from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.utils import (
     create_small_pool_engine,
     make_named_managed_session_maker,
@@ -72,13 +75,14 @@ from omnigent.factory.beta.kinds import (
     WorkQueue,
     key_format,
 )
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
 #: The workspace's own scope id, for documents no project owns.
 WORKSPACE_SCOPE = "0" * 32
-#: Each user's scope id is these 8 bytes, then the first 8 of ``sha256(user_id)``.
+#: Each user's scope id is these 8 reserved bytes followed by 8 random bytes.
 USER_SCOPE_PREFIX = "0" * 15 + "1"
 #: Reserved scope ids start with one of these; a uuid4 project id never does.
 RESERVED_SCOPE_PREFIXES = ("0" * 16, USER_SCOPE_PREFIX)
@@ -111,6 +115,8 @@ SWEEP_PAGE_MAX = 100
 
 _HINT = "/*+ MAX_EXECUTION_TIME(1000) */"
 _TOTAL_KEY = b"total"
+_USER_SCOPE_KEY = "factory_user_scope"
+_USER_SCOPE_TTL_DAYS = 30
 _DAY_SECONDS = 86_400
 
 # Keyed by the item's queue code, then its id.
@@ -195,11 +201,6 @@ class QueueItem:
     payload: dict[str, Any]
     attempts: int
     created_at: int
-
-
-def user_scope(user_id: str | None) -> str:
-    """*user_id*'s own scope id (``None`` is a single-user server's one user)."""
-    return USER_SCOPE_PREFIX + hashlib.sha256((user_id or "").encode()).digest()[:8].hex()
 
 
 def is_reserved_scope(scope_id: str) -> bool:
@@ -400,6 +401,54 @@ class SqlAlchemyBetaFactoryStore:
     def close(self) -> None:
         """Close the beta pool's connections."""
         self._engine.dispose()
+
+    def get_user_scope(self, user_id: str | None) -> str | None:
+        """Read the caller's stored scope, without creating one when it is missing.
+
+        Callers pass only the authenticated user or an event's owner, after checking
+        the project's opt-in. ``None`` uses the single-user preference namespace.
+        """
+        if not self._gate(USER_SCOPE_PREFIX + "0" * 16):
+            return None
+        with self._session("get_user_scope") as session:
+            scope = session.execute(
+                select(SqlPreference.value).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == (RESERVED_USER_LOCAL if user_id is None else user_id),
+                    SqlPreference.key == _USER_SCOPE_KEY,
+                )
+            ).scalar_one_or_none()
+        if isinstance(scope, str) and re.fullmatch(USER_SCOPE_PREFIX + r"[0-9a-f]{16}", scope):
+            return scope
+        return None
+
+    def ensure_user_scope(self, user_id: str | None) -> str | None:
+        """Return the caller's scope, creating it on their first write.
+
+        Returns None while the beta gate is closed.
+
+        Use :meth:`get_user_scope` for reads and check the project's opt-in first.
+        """
+        scope = self.get_user_scope(user_id)
+        if scope is not None:
+            return scope
+        if not self._gate(USER_SCOPE_PREFIX + "0" * 16):
+            return None
+        scope = USER_SCOPE_PREFIX + secrets.token_bytes(8).hex()
+
+        # Racing first writes may orphan the loser's documents. Beta allows this
+        # loss, and their TTL removes them within 30 days.
+        def write(session: Session) -> None:
+            require_active_account(session, user_id)
+            upsert_preference_row(
+                session,
+                user_id=RESERVED_USER_LOCAL if user_id is None else user_id,
+                key=_USER_SCOPE_KEY,
+                value=scope,
+            )
+
+        self._write("create_user_scope", write)
+        return scope
 
     # ── Documents ───────────────────────────────────────────────────────────
 
@@ -912,9 +961,24 @@ class SqlAlchemyBetaFactoryStore:
         """Delete a batch of expired documents and move their counters down with them."""
         docs, now = SqlBetaFactoryDoc, int(self._clock())
         key = (docs.workspace_id, docs.project_id, docs.kind, docs.doc_key)
+        remaining = docs.__table__.alias("remaining_documents")
+        has_documents = (
+            select(1)
+            .where(
+                remaining.c.workspace_id == docs.workspace_id,
+                remaining.c.project_id == docs.project_id,
+                remaining.c.kind != COUNTER_KIND_CODE,
+            )
+            .exists()
+        )
+        # Keep counters until their scope's documents are gone. A rewrite between
+        # purge batches must still find its document counted under the caps.
         batch = (
             select(*key)
-            .where(docs.expires_day < day_of(now))
+            .where(
+                docs.expires_day < day_of(now),
+                or_(docs.kind != COUNTER_KIND_CODE, ~has_documents),
+            )
             .order_by(docs.expires_day, *key)
             .limit(DELETE_BATCH)
             .with_for_update(skip_locked=True)
@@ -926,6 +990,8 @@ class SqlAlchemyBetaFactoryStore:
                 session.execute(delete(docs).where(tuple_(*key).in_(rows)))
             per_project: defaultdict[tuple[int, str], Counter[int]] = defaultdict(Counter)
             for workspace, project, kind, _ in rows:
+                if kind == COUNTER_KIND_CODE:
+                    continue
                 per_project[(workspace, project)][kind] += 1
             for (workspace, project), kinds in sorted(per_project.items()):
                 for code, count in sorted(kinds.items()):
@@ -1032,6 +1098,8 @@ class SqlAlchemyBetaFactoryStore:
         expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
         values = {"payload": payload, "updated_at": now, "expires_day": expires}
         if found is not None:
+            if spec.scope is Scope.USER:
+                self._count(session, workspace, project, spec, 0, now)
             session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
             return
         self._count(session, workspace, project, spec, 1, now)
@@ -1065,13 +1133,28 @@ class SqlAlchemyBetaFactoryStore:
     ) -> None:
         pk = _doc_pk(workspace, project, COUNTER_KIND_CODE, key)
         found = session.execute(
-            select(SqlBetaFactoryDoc.payload).where(*pk).with_for_update()
+            select(SqlBetaFactoryDoc.payload, SqlBetaFactoryDoc.expires_day)
+            .where(*pk)
+            .with_for_update()
         ).first()
+        user = scope_of(project) is Scope.USER
+        if user and found is None and delta < 0:
+            return
         count = max(0, int(found.payload.get("n", 0)) if found is not None else 0) + delta
         if cap is not None and delta > 0 and count > cap:
             limit = "total" if key == _TOTAL_KEY else _limit_name(int.from_bytes(key, "big"))
             raise BetaCapError(limit, cap)
-        values = {"payload": {"v": 1, "n": max(0, count)}, "updated_at": now}
+        expires = None
+        if user:
+            if delta >= 0:
+                expires = day_of(now) + _USER_SCOPE_TTL_DAYS
+            elif found is not None:
+                expires = found.expires_day
+        values = {
+            "payload": {"v": 1, "n": max(0, count)},
+            "updated_at": now,
+            "expires_day": expires,
+        }
         if found is not None:
             session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
             return
@@ -1081,7 +1164,6 @@ class SqlAlchemyBetaFactoryStore:
                 project_id=project,
                 kind=COUNTER_KIND_CODE,
                 doc_key=key,
-                expires_day=None,
                 **values,
             )
         )

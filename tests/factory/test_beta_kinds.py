@@ -111,8 +111,8 @@ def test_key_formats_combine_parts_and_alternatives() -> None:
     assert all(session.matches(sid) for sid in ("conv_0e5d2c9a", "8123456789012345678"))
 
 
-@pytest.mark.parametrize("scope", [Scope.USER, Scope.WORKSPACE])
-def test_a_kind_outside_a_project_needs_a_ttl_or_an_owner(scope: Scope) -> None:
+def test_a_workspace_kind_needs_a_ttl_or_an_owner() -> None:
+    scope = Scope.WORKSPACE
     key, owner = kinds.key_format(kinds.ID), OwnedBy("slack_binding", "channel_id")
     with pytest.raises(ValueError, match="needs ttl_days or owned_by"):
         DocKind(code=950, cap=1, key=key, scope=scope)
@@ -120,6 +120,32 @@ def test_a_kind_outside_a_project_needs_a_ttl_or_an_owner(scope: Scope) -> None:
     assert DocKind(code=950, cap=1, key=key, scope=scope, owned_by=owner).owned_by == owner
     with pytest.raises(ValueError, match="no owner"):
         DocKind(code=950, cap=1, key=key, owned_by=owner)
+
+
+@pytest.mark.parametrize("ttl", [None, 0, -1, 31, 400])
+@pytest.mark.parametrize("owner", [None, OwnedBy("slack_binding", "channel_id")])
+def test_user_kinds_always_need_a_ttl_of_at_most_30_days(
+    ttl: int | None, owner: OwnedBy | None
+) -> None:
+    with pytest.raises(ValueError, match="ttl_days between 1 and 30"):
+        DocKind(
+            code=950,
+            cap=1,
+            key=kinds.key_format(kinds.ID),
+            scope=Scope.USER,
+            ttl_days=ttl,
+            owned_by=owner,
+        )
+
+
+@pytest.mark.parametrize("ttl", [1, 15, 30])
+def test_user_kinds_accept_a_ttl_within_30_days(ttl: int) -> None:
+    assert (
+        DocKind(
+            code=950, cap=1, key=kinds.key_format(kinds.ID), scope=Scope.USER, ttl_days=ttl
+        ).ttl_days
+        == ttl
+    )
 
 
 def test_an_owner_must_be_a_registered_kind_under_a_project() -> None:
