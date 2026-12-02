@@ -1949,7 +1949,8 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
     """The first launch and a re-created terminal both add the latest init's text.
 
     A later envelope without the field, as sent after a failed provider read, keeps
-    the text. An explicit "" clears it, and deleting the session removes it.
+    the text. An explicit "" clears it, and deleting the session removes it. An init
+    that joins one already in progress still applies its own text or clear.
     """
     from omnigent.runner.native import orchestration
 
@@ -1963,8 +1964,17 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
         executor=ExecutorSpec(type="omnigent", config={"harness": "pi-native"}),
     )
 
+    resolver_calls = 0
+    release_init: asyncio.Event | None = None
+    init_paused = asyncio.Event()
+
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        nonlocal resolver_calls
         del agent_id, session_id
+        resolver_calls += 1
+        if release_init is not None:
+            init_paused.set()
+            await release_init.wait()
         return native_spec
 
     composed: list[str] = []
@@ -1995,6 +2005,27 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
         )
         assert response.status_code == 201, response.text
 
+    async def init_joined_by(joined_instructions: str | None) -> None:
+        # The first init saves its text and then waits in spec resolution, while a
+        # second init for the same session joins it instead of starting its own.
+        nonlocal release_init
+        release_init = asyncio.Event()
+        init_paused.clear()
+        calls_before = resolver_calls
+        first = asyncio.create_task(
+            client.post("/v1/sessions", json=_init_body(session_id, agent_id, text))
+        )
+        await init_paused.wait()
+        joined = asyncio.create_task(
+            client.post("/v1/sessions", json=_init_body(session_id, agent_id, joined_instructions))
+        )
+        await asyncio.sleep(0)
+        release_init.set()
+        release_init = None
+        responses = await asyncio.gather(first, joined)
+        assert [response.status_code for response in responses] == [201, 201]
+        assert resolver_calls - calls_before == 1, "the second init did not join the first"
+
     async def relaunch() -> str:
         # The fake launch registers no terminal, so this call launches again, as when
         # the Terminal view re-creates a terminal, or after an idle terminal was closed.
@@ -2017,6 +2048,15 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
             assert await relaunch() == plain
             await init(text)
             assert latest_instructions == {session_id: text}
+            await init_joined_by("")
+            assert latest_instructions == {}
+            assert await relaunch() == plain
+            await init_joined_by("Updated guidance.")
+            assert latest_instructions == {session_id: "Updated guidance."}
+            assert await relaunch() == f"{plain}\n\nUpdated guidance."
+            await init_joined_by(None)
+            assert latest_instructions == {session_id: text}
+            assert await relaunch() == composed[0]
             deleted = await client.delete(f"/v1/sessions/{session_id}")
             assert deleted.status_code < 300, deleted.text
             assert latest_instructions == {}
