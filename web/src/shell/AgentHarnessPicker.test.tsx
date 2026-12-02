@@ -242,6 +242,33 @@ describe("AgentHarnessPicker inline harness list", () => {
     expect(screen.getByTestId("new-chat-landing-harness-more")).toBeInTheDocument();
   });
 
+  it("still backfills launchable harnesses when the only inline row is a Genie that needs setup", async () => {
+    // Genie keeps its inline slot while it needs setup, but a disabled row must
+    // not stand in for the launchable harnesses the backfill would promote.
+    const genie = agent({
+      id: "agent-genie",
+      name: "genie",
+      display_name: "Genie",
+      harness: "genie",
+    });
+    renderPicker({
+      harnessEntries: [pi, openCode, genie],
+      agentEntries: [polly],
+      effectiveAgentId: polly.id,
+      host: {
+        ...readyHost,
+        configured_harnesses: { ...readyHost.configured_harnesses, genie: "binary-missing" },
+      },
+    });
+    await openPicker();
+
+    expect(inlineHarnessIds([genie.id, openCode.id, pi.id])).toEqual([
+      genie.id,
+      openCode.id,
+      pi.id,
+    ]);
+  });
+
   it("renders no Harnesses group when there are no harnesses at all", async () => {
     renderPicker({ harnessEntries: [], agentEntries: [polly] });
     await openPicker();

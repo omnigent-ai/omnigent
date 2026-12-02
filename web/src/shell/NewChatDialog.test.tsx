@@ -1,3 +1,4 @@
+import genieCodeLogo from "@/assets/genie-code-logo.svg";
 import { EditorView } from "@codemirror/view";
 import * as CodeMirrorModule from "@/components/composer/engine/codeMirrorComposerModule";
 import {
@@ -178,6 +179,7 @@ import {
   newSessionLocation,
   peekNewSessionHandoff,
 } from "@/lib/newSessionHandoff";
+import { writeHiddenPickerAgents } from "@/lib/pickerEntryVisibility";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 describe("ComposerAddMenu", () => {
@@ -1446,6 +1448,9 @@ function LandingNavigationProbe() {
       </button>
       <button type="button" onClick={() => navigate("?prompt=Another+request")}>
         Open another prompt link
+      </button>
+      <button type="button" onClick={() => navigate("?project=docs")}>
+        Open the docs project
       </button>
     </>
   );
@@ -2852,6 +2857,37 @@ describe("NewChatLandingScreen cached picker preview", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
     expect(readNewChatPickerOptionsCache(snapshot.key)).toBeNull();
+  });
+
+  it("keeps the cached harness a key press landed on while agents load, with Genie ready", () => {
+    // No remembered pick, so a ready Genie could become the default.
+    localStorage.removeItem(LAST_AGENT_KEY);
+    const agents = [
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("a_genie", "genie", { display_name: "Genie", harness: "genie" }),
+    ];
+    const hostWithGenie = (genie: boolean | string) => [
+      {
+        ...host("online"),
+        configured_harnesses: { "claude-native": true, "codex-native": true, genie },
+      } as Host,
+    ];
+    const trigger = () => screen.getByTestId("new-chat-landing-agent-select");
+    mockAgents(agents);
+    mockHosts(hostWithGenie("needs-auth"));
+    const first = renderLanding();
+    expect(trigger()).toHaveAccessibleName(/^Claude Code/);
+    first.unmount();
+    resetLandingDraft();
+    // The next visit shows the cached Claude Code while agents load, and Genie is ready.
+    mockAgents(undefined);
+    mockHosts(hostWithGenie(true));
+    const view = renderLanding();
+    expect(trigger()).toHaveAccessibleName(/^Claude Code/);
+    fireEvent.keyDown(screen.getByTestId("new-chat-landing"), { key: "h" });
+    mockAgents(agents);
+    view.rerenderWith({});
+    expect(trigger()).toHaveAccessibleName(/^Claude Code/);
   });
 
   it("keeps menu caches usable after editing only effort and permissions on a ready composer", () => {
@@ -6111,6 +6147,24 @@ describe("NewChatLandingScreen", () => {
     expect(screen.getByText("No agents")).toBeTruthy();
   });
 
+  it("draws Genie's gradient mark in its inline row and its composer chip", () => {
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+    ]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    renderLanding();
+    expect(screen.getByTestId("new-chat-landing-agent-icon").querySelector("img")).toHaveAttribute(
+      "src",
+      genieCodeLogo,
+    );
+
+    // Genie leads the inline list next to Claude Code and Codex, which draw in color.
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    const row = screen.getByTestId("new-chat-landing-agent-g1");
+    expect(row.querySelector(`img[src="${genieCodeLogo}"]`)).toBeTruthy();
+  });
+
   it("orders native built-ins together in the agent picker", () => {
     mockAgents([
       testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),
@@ -6254,6 +6308,289 @@ describe("NewChatLandingScreen", () => {
     expect(screen.queryByTestId("new-chat-landing-agent-a2")).toBeNull();
     fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
     expect(screen.getByTestId("new-chat-landing-agent-a2")).toBeTruthy();
+  });
+
+  // Genie Code CLI (headless `genie` harness) next to the two fully supported natives.
+  function mockAgentsWithGenie(
+    genieReadiness: boolean | string,
+    { otherGenieAgent = false }: { otherGenieAgent?: boolean } = {},
+  ) {
+    mockAgents([
+      testAgent("a1", "claude-native-ui", {
+        display_name: "Claude Code",
+        harness: "claude-native",
+      }),
+      // A shared server's agent that also runs on the genie harness, listed
+      // before the built-in Genie.
+      ...(otherGenieAgent
+        ? [
+            testAgent("a_reviewer", "data-reviewer", {
+              display_name: "Data Reviewer",
+              harness: "genie",
+            }),
+          ]
+        : []),
+      testAgent("a2", "codex-native-ui", { display_name: "Codex", harness: "codex-native" }),
+      testAgent("a_genie", "genie", { display_name: "Genie", harness: "genie" }),
+    ]);
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: {
+          "claude-native": true,
+          "codex-native": true,
+          genie: genieReadiness,
+        },
+      } as Host,
+    ]);
+  }
+
+  function inlineHarnessIds(): string[] {
+    return screen
+      .getAllByTestId(/^new-chat-landing-agent-(a1|a2|a_genie)$/)
+      .map((row) => row.getAttribute("data-testid")!.replace("new-chat-landing-agent-", ""));
+  }
+
+  it("leads the inline harness list with Genie, before Claude Code and Codex", () => {
+    mockAgentsWithGenie(true);
+    renderLanding();
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    expect(inlineHarnessIds()).toEqual(["a_genie", "a1", "a2"]);
+    expect(screen.getByTestId("new-chat-landing-agent-summary-a_genie")).toHaveTextContent(
+      "Default",
+    );
+  });
+
+  it("pins only the built-in Genie, not another agent on the Genie harness", () => {
+    mockAgentsWithGenie(true, { otherGenieAgent: true });
+    renderLanding();
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    expect(inlineHarnessIds()).toEqual(["a_genie", "a1", "a2"]);
+    expect(screen.queryByTestId("new-chat-landing-agent-a_reviewer")).toBeNull();
+    fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+    expect(screen.getByTestId("new-chat-landing-agent-a_reviewer")).toBeTruthy();
+  });
+
+  it.each([
+    [
+      "binary-missing",
+      "Genie isn't installed on machine-1 — run omni setup on that machine to install it and sign in.",
+    ],
+    [
+      "needs-auth",
+      "Genie isn't signed in on machine-1 — run omni setup on that machine to sign in.",
+    ],
+  ])(
+    "keeps a Genie that is %s inline, disabled, with its next step",
+    async (readiness, message) => {
+      mockAgentsWithGenie(readiness);
+      renderLanding();
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+      // Not demoted to "Other...": Genie keeps its slot so people can find it.
+      expect(inlineHarnessIds()).toEqual(["a_genie", "a1", "a2"]);
+      const warning = screen.getByTestId("new-chat-landing-agent-warning-a_genie");
+      fireEvent.focus(warning);
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(message);
+    },
+  );
+
+  it("labels a selected Genie once in the trigger, with no Agent SDK name", async () => {
+    // The server's harness catalog registers genie as an Agent SDK too.
+    const agentLabels = await import("@/lib/agentLabels");
+    const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
+      ...agentLabels.BRAIN_HARNESS_LABELS,
+      genie: "Genie",
+    });
+    try {
+      mockAgentsWithGenie(true);
+      localStorage.setItem(LAST_AGENT_KEY, "a_genie");
+      renderLanding();
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent(/^Genie$/);
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+      expect(screen.getByTestId("new-chat-landing-agent-summary-a_genie")).toHaveTextContent(
+        "Default",
+      );
+    } finally {
+      catalog.mockRestore();
+    }
+  });
+
+  it("offers no Edit or Agent SDK chooser on the Genie row", async () => {
+    // The server's harness catalog registers genie as an Agent SDK, but Genie is
+    // a harness that owns its model: switching its SDK would silently run another.
+    const agentLabels = await import("@/lib/agentLabels");
+    const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
+      ...agentLabels.BRAIN_HARNESS_LABELS,
+      genie: "Genie",
+    });
+    try {
+      mockAgentsWithGenie(true);
+      localStorage.setItem(LAST_AGENT_KEY, "a_genie");
+      renderLanding();
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+      expect(screen.getByTestId("new-chat-landing-agent-a_genie")).toBeTruthy();
+      expect(screen.queryByTestId("new-chat-landing-agent-config-a_genie")).toBeNull();
+      expect(screen.queryByText("Agent SDK")).toBeNull();
+    } finally {
+      catalog.mockRestore();
+    }
+  });
+
+  it.each([["claude-sdk"], ["auto"]])(
+    "ignores a stored %s Agent SDK pick for Genie",
+    async (storedPick) => {
+      // An earlier build offered the chooser on Genie and stored the pick; with no
+      // chooser left to see or clear it, it must not run Genie on another SDK.
+      const agentLabels = await import("@/lib/agentLabels");
+      const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
+        ...agentLabels.BRAIN_HARNESS_LABELS,
+        genie: "Genie",
+      });
+      try {
+        mockAgentsWithGenie(true);
+        localStorage.setItem(LAST_AGENT_KEY, "a_genie");
+        localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ a_genie: storedPick }));
+        authenticatedFetchMock.mockResolvedValue({
+          ok: true,
+          json: async () => ({ id: "conv_genie" }),
+        } as unknown as Response);
+        renderLanding({ smart_routing_enabled: true });
+        await waitFor(() =>
+          expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain(
+            "repo",
+          ),
+        );
+        const { body } = await submitAndReadBody();
+        expect(body.agent_id).toBe("a_genie");
+        expect(body.harness_override).toBeUndefined();
+        expect(body.cost_control_mode_override).toBeUndefined();
+      } finally {
+        catalog.mockRestore();
+      }
+    },
+  );
+
+  it("starts a fresh New Chat on Genie once the host reports it ready", () => {
+    mockAgentsWithGenie(true);
+    renderLanding();
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/^Genie/);
+  });
+
+  it.each([
+    ["needs setup", "binary-missing", null, null, /^Claude Code/],
+    ["has a remembered pick", true, "a2", null, /^Codex/],
+    ["has a configured default", true, null, "codex-native-ui", /^Codex/],
+  ])(
+    "keeps the usual starting harness when Genie is ready but the chat %s",
+    (_case, genieReadiness, rememberedId, defaultAgentName, expected) => {
+      mockAgentsWithGenie(genieReadiness);
+      if (rememberedId) localStorage.setItem(LAST_AGENT_KEY, rememberedId);
+      renderLanding(
+        defaultAgentName ? { picker: { restrictToAgentNames: new Set(), defaultAgentName } } : {},
+      );
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(expected);
+    },
+  );
+
+  it("keeps the starting harness when Genie becomes ready after drafting starts", () => {
+    mockAgentsWithGenie("needs-auth");
+    const view = renderLanding();
+    const trigger = () => screen.getByTestId("new-chat-landing-agent-select");
+    expect(trigger()).toHaveAccessibleName(/^Claude Code/);
+    fireEvent.keyDown(screen.getByTestId("new-chat-landing"), { key: "h" });
+    mockAgentsWithGenie(true);
+    view.rerenderWith({});
+    expect(trigger()).toHaveAccessibleName(/^Claude Code/);
+  });
+
+  it("keeps Genie when its host drops while the user is drafting", () => {
+    mockAgentsWithGenie(true);
+    const view = renderLanding();
+    const trigger = () => screen.getByTestId("new-chat-landing-agent-select");
+    expect(trigger()).toHaveAccessibleName(/^Genie/);
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing"));
+    mockAgentsWithGenie("needs-auth");
+    view.rerenderWith({});
+    expect(trigger()).toHaveAccessibleName(/^Genie/);
+  });
+
+  it("switches to Genie when it becomes ready before drafting starts", () => {
+    mockAgentsWithGenie("needs-auth");
+    const view = renderLanding();
+    mockAgentsWithGenie(true);
+    view.rerenderWith({});
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/^Genie/);
+  });
+
+  it("keeps the usual starting harness when the user hid Genie from the picker", () => {
+    mockAgentsWithGenie(true);
+    writeHiddenPickerAgents(new Set(["genie"]));
+    renderLanding();
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+      /^Claude Code/,
+    );
+    // Not the default, so the picker leaves it hidden too.
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    expect(screen.queryByTestId("new-chat-landing-agent-a_genie")).toBeNull();
+  });
+
+  it("starts on the built-in Genie, not another agent on the Genie harness", () => {
+    mockAgentsWithGenie(true, { otherGenieAgent: true });
+    renderLanding();
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/^Genie/);
+  });
+
+  it("keeps a curated picker's first entry as the default when Genie is ready", () => {
+    mockAgentsWithGenie(true);
+    renderLanding({
+      picker: {
+        restrictToAgentNames: new Set(["claude-native-ui", "genie"]),
+        defaultAgentName: null,
+      },
+    });
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+      /^Claude Code/,
+    );
+  });
+
+  it("keeps the starting harness of a prompt link when Genie becomes ready", () => {
+    mockAgentsWithGenie("needs-auth");
+    const view = renderLanding({}, "/?prompt=Linked");
+    const trigger = () => screen.getByTestId("new-chat-landing-agent-select");
+    expect(trigger()).toHaveAccessibleName(/^Claude Code/);
+    mockAgentsWithGenie(true);
+    view.rerenderWith({});
+    expect(trigger()).toHaveAccessibleName(/^Claude Code/);
+  });
+
+  it("drops a locked Genie default when the user picks a host where Genie can't run", async () => {
+    mockAgentsWithGenie(true);
+    const harnesses = { "claude-native": true, "codex-native": true };
+    mockHosts([
+      { ...host("online"), configured_harnesses: { ...harnesses, genie: true } } as Host,
+      { ...host("online", 2), configured_harnesses: { ...harnesses, genie: "needs-auth" } } as Host,
+    ]);
+    renderLanding();
+    const trigger = () => screen.getByTestId("new-chat-landing-agent-select");
+    expect(trigger()).toHaveAccessibleName(/^Genie/);
+    fireEvent.keyDown(screen.getByTestId("new-chat-landing"), { key: "h" });
+    const chip = screen.getByTestId("new-chat-landing-host-chip");
+    fireEvent.pointerDown(chip, { button: 0 });
+    fireEvent.click(chip);
+    fireEvent.click(await screen.findByTestId("new-chat-landing-host-host_2"));
+    expect(trigger()).toHaveAccessibleName(/^Claude Code/);
+  });
+
+  it("unlocks the Genie default when the composer moves to another project", () => {
+    mockAgentsWithGenie("needs-auth");
+    const view = renderLanding();
+    const trigger = () => screen.getByTestId("new-chat-landing-agent-select");
+    fireEvent.keyDown(screen.getByTestId("new-chat-landing"), { key: "h" });
+    mockAgentsWithGenie(true);
+    view.rerenderWith({});
+    expect(trigger()).toHaveAccessibleName(/^Claude Code/);
+    fireEvent.click(screen.getByText("Open the docs project"));
+    expect(trigger()).toHaveAccessibleName(/^Genie/);
   });
 
   it("falls back from an unavailable remembered native harness to the first ready harness", () => {
