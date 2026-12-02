@@ -66,7 +66,8 @@ describe("WhatsNew", () => {
     const { unmount } = renderWhatsNew();
     const top = screen.getByTestId("whats-new");
     expect(top.className).toContain("md:hidden");
-    expect(top.className).toMatch(/(^| )top-\[calc\(4\.25rem/);
+    // Just under the header, which grows on phones when a conversation shows its title row.
+    expect(top.className).toMatch(/(^| )top-\[calc\(var\(--omnigent-header-height\)-0\.5rem/);
     unmount();
     const aboveComposer = renderWhatsNew("above-composer");
     const bottom = screen.getByTestId("whats-new");

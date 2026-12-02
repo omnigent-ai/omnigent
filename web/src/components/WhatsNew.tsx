@@ -137,7 +137,8 @@ export function WhatsNewSidebarCard() {
 export type WhatsNewPhonePlacement = "top" | "above-composer" | "bottom";
 
 const PHONE_PLACEMENT_CLASS: Record<WhatsNewPhonePlacement, string> = {
-  top: "top-[calc(4.25rem+var(--omnigent-safe-top,0px))]",
+  // Just under the header, including a phone conversation's title row.
+  top: "top-[calc(var(--omnigent-header-height)-0.5rem+var(--omnigent-safe-top,0px))]",
   "above-composer": "bottom-[calc(6.5rem+var(--omnigent-safe-bottom,0px))]",
   bottom: "bottom-[calc(1rem+var(--omnigent-safe-bottom,0px))]",
 };
