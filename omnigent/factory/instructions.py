@@ -92,9 +92,11 @@ class FactoryInstructionsProvider:
         if isinstance(mandate, str) and mandate.strip():
             blocks.append(mandate_block(mandate))
         identity_id = (conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
-        if identity_id:
-            identity = self._runtime.identities.get_identity(project.id, identity_id)
-            if identity is not None:
-                blocks.append(identity_block(identity.name, identity.instructions))
-                blocks.append(role_guidance.for_identity(identity))
-        return "\n\n".join(blocks) or None
+        identity = (
+            self._runtime.identities.get_identity(project.id, identity_id) if identity_id else None
+        )
+        if identity is not None:
+            blocks.append(identity_block(identity.name, identity.instructions))
+        # A session here has Factory's tools, so it gets guidance whether or not it has a role.
+        blocks.append(role_guidance.for_session(project, identity))
+        return "\n\n".join(blocks)
