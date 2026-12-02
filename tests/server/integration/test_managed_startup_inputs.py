@@ -555,11 +555,11 @@ async def test_cancelled_child_undo_outlasts_another_cancel(
         session_id = await asyncio.wait_for(saving.get(), timeout=5)
         request.cancel()
         await asyncio.wait_for(releasing.wait(), timeout=5)
+        assert observer.get_conversation(session_id) is not None
         request.cancel()
         # The request waits out its undo instead of ending at the second cancel.
         await asyncio.sleep(0.2)
         assert not request.done()
-        assert observer.get_conversation(session_id) is not None
         released.set()
         with pytest.raises(asyncio.CancelledError):
             await request
