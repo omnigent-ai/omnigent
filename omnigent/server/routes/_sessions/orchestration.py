@@ -13271,6 +13271,10 @@ async def _create_session_from_existing_agent(
     body = project_resolution.body
     project_id = project_resolution.project_id
     project_identity_id = project_resolution.project_identity_id
+    if project_identity_id is not None:
+        from omnigent.factory.role_launch import require_role_labels
+
+        require_role_labels(body.labels)
     # Set when another start of the same identity bound its session first.
     taken_by: str | None = None
     # Roles take explicit identity or request modes, never a starter's mode.

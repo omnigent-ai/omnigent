@@ -350,6 +350,18 @@ async def test_happy_path_parses_full_config(
     assert cfg.workspace.name == "repo", (
         f"Workspace path should resolve from snapshot, got {cfg.workspace}."
     )
+    from omnigent.factory.role_launch import role_permission_args
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    snapshot["labels"][PROJECT_IDENTITY_LABEL_KEY] = "reviewer"
+    snapshot["terminal_launch_args"] = role_permission_args("codex-native", None)
+    envelope = parse_runner_session_init_envelope(_init_payload(snapshot))
+    with pytest.raises(OmnigentError, match="label that skips approval"):
+        await _codex_native_launch_config(
+            session_id="conv_1",
+            server_client=_Client(_Resp(200, snapshot)),
+            session_init=envelope if use_envelope else None,
+        )
 
 
 @pytest.mark.asyncio

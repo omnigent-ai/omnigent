@@ -301,6 +301,7 @@ async def test_overrides_map_onto_create_fields_the_request_left_open(
         {"terminal_launch_args": ["--verbose"]},
         {"permission_mode": "plan", "terminal_launch_args": ["--model", "auto"]},
         {"permission_mode": "bypassPermissions"},
+        {"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}},
     ],
 )
 async def test_identity_launch_args_and_approval_skipping_modes_are_refused(
