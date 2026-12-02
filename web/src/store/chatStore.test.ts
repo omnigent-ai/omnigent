@@ -15123,10 +15123,6 @@ describe("chatStore — compaction spinner follows its turn", () => {
   const setState = useChatStore.setState as unknown as Parameters<typeof pumpStreamEvents>[3];
   const getState = useChatStore.getState as unknown as Parameters<typeof pumpStreamEvents>[4];
 
-  afterEach(() => {
-    useChatStore.setState({ isNativeTerminalSession: false });
-  });
-
   const spinner = (responseId: string): AnyBlock => ({
     type: "compaction_loading",
     ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId, itemId: null },
@@ -15287,6 +15283,7 @@ describe("chatStore — compaction spinner follows its turn", () => {
     ({ status, named }) => {
       useChatStore.setState({
         conversationId: "conv_native",
+        isNativeTerminalSession: true,
         activeResponse: { responseId: "codex_turn_1", state: "streaming", error: null },
         blocks: [spinner("codex_turn_1")],
       });
