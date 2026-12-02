@@ -6,6 +6,12 @@ Revises: 130b0e8d0e13
 Additive, with no default, backfill, index or foreign key. Deploy the schema
 before enabling readers of the new column. Downgrade discards agent references.
 Each direction inspects the column so committed, unstamped DDL can be retried.
+
+Already-running older servers remain compatible because they do not select this
+column; restarting an older build against this unknown revision is refused.
+To roll back, stop servers using the new mapping, downgrade to 130b0e8d0e13
+with this migration-aware build, then start the older release. Do not serve
+identity requests with the new mapping after removing its column.
 """
 
 from __future__ import annotations
