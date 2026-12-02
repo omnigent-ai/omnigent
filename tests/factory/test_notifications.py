@@ -130,8 +130,16 @@ class _Board:
         else:
             shares.grant(project, user_id, level, actor=OWNER)
 
-    def session(self, project: Project, role: ProjectIdentity | None = None) -> str:
-        session = self.conversations.create_conversation(project_id=project.id)
+    def session(
+        self,
+        project: Project,
+        role: ProjectIdentity | None = None,
+        *,
+        session_id: str | None = None,
+    ) -> str:
+        session = self.conversations.create_conversation(
+            project_id=project.id, conversation_id=session_id
+        )
         if role is not None:
             self.conversations.set_labels(session.id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
             self.factory.identities.set_active_session(project.id, role.id, session.id)
@@ -246,6 +254,29 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
     board.comment(project, refused, "Hello?")
     [(to, text)] = await delivered()
     assert to == lead and ROUTER in text
+
+    # The newest worker may be beyond the first page in session-ID order.
+    many = [board.session(project, session_id=f"{index + 100:032x}") for index in range(55)]
+    clock = iter(range(1_800_000_100, 1_800_000_200))
+    with monkeypatch.context() as patched:
+        patched.setattr(ticket_store, "now_epoch", lambda: next(clock))
+        paged = board.ticket(project, *many)
+    board.comment(project, paged, "Newest worker?")
+    [(to, _)] = await delivered()
+    assert to == many[-1]
+
+    # Refusals exhaust a whole chronological page before the next worker accepts.
+    board.sent.refused.update(many[5:])
+    board.comment(project, paged, "Next available worker?")
+    [(to, _)] = await delivered()
+    assert to == many[4]
+
+    # Linked recent commenters outrank newer links after the latest commenter refuses.
+    board.comment(project, paged, "I worked on this.", by=many[1])
+    board.comment(project, paged, "Passing this on.", by=first)
+    board.comment(project, paged, "Who can answer?")
+    [(to, _)] = await delivered()
+    assert to == many[1]
 
 
 @pytest.mark.asyncio

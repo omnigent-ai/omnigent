@@ -919,8 +919,9 @@ class SqlAlchemyProjectTicketStore:
         *,
         after: str | None = None,
         limit: int = 50,
+        newest_first: bool = False,
     ) -> Page[TicketSession]:
-        """A ticket's linked sessions by session id, a primary-key prefix scan."""
+        """Page links by session id, or newest first through the creation-order index."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return Page([])
@@ -931,14 +932,57 @@ class SqlAlchemyProjectTicketStore:
             SqlProjectTicketSession.project_id == project,
             SqlProjectTicketSession.ticket_id == ticket,
         )
-        if after is not None:
-            stmt = stmt.where(SqlProjectTicketSession.session_id > _require_id(after, "cursor"))
-        stmt = stmt.order_by(SqlProjectTicketSession.session_id).limit(limit + 1)
+        if newest_first:
+            if after is not None:
+                created_at, session_id = _split_cursor(after, 2)
+                stmt = stmt.where(
+                    keyset_after(
+                        self._dialect,
+                        (SqlProjectTicketSession.created_at, SqlProjectTicketSession.session_id),
+                        (_cursor_number(created_at), _require_id(session_id, "cursor")),
+                        descending=True,
+                    )
+                )
+            stmt = stmt.order_by(
+                SqlProjectTicketSession.created_at.desc(),
+                SqlProjectTicketSession.session_id.desc(),
+            )
+        else:
+            if after is not None:
+                stmt = stmt.where(
+                    SqlProjectTicketSession.session_id > _require_id(after, "cursor")
+                )
+            stmt = stmt.order_by(SqlProjectTicketSession.session_id)
+        stmt = stmt.limit(limit + 1)
         with self._session("list_ticket_sessions") as session:
             rows = list(session.execute(stmt).scalars())
         page = rows[:limit]
         next_cursor = page[-1].session_id if len(rows) > limit and page else None
+        if next_cursor is not None and newest_first:
+            next_cursor = f"{page[-1].created_at}:{page[-1].session_id}"
         return Page([_ticket_session(row) for row in page], next_cursor)
+
+    def linked_ticket_sessions(
+        self, project_id: str, ticket_id: str, session_ids: Sequence[str]
+    ) -> set[str]:
+        """Return the linked IDs from a bounded set of candidates, using complete keys."""
+        if len(session_ids) > SESSION_PAGE_MAX:
+            raise ValueError("Too many candidate sessions")
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None or not session_ids:
+            return set()
+        ids = {_require_id(value, "session") for value in session_ids}
+        with self._session("select_linked_ticket_sessions") as session:
+            return set(
+                session.scalars(
+                    select(SqlProjectTicketSession.session_id).where(
+                        SqlProjectTicketSession.workspace_id == key[0],
+                        SqlProjectTicketSession.project_id == key[1],
+                        SqlProjectTicketSession.ticket_id == key[2],
+                        SqlProjectTicketSession.session_id.in_(ids),
+                    )
+                )
+            )
 
     # ── Deletes ─────────────────────────────────────────────────────────────
 

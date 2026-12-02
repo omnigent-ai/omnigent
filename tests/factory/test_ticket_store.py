@@ -611,17 +611,32 @@ def test_mysql_outbox_uses_notification_index_with_sparse_states(
 
 
 def test_sessions_link_once_and_page_by_session_id(
-    store: SqlAlchemyProjectTicketStore, project: str
+    store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ticket = _create(store, project, "Linked")
     sessions = sorted(uuid.uuid4().hex for _ in range(5))
-    for session_id in sessions:
+    for index, session_id in enumerate(sessions):
+        monkeypatch.setattr(
+            "omnigent.factory.ticket_store.now_epoch", lambda value=100 + index // 2: value
+        )
         linked = store.link_session(project, ticket.id, session_id)
         assert linked is not None and linked.involvement is None
     again = store.link_session(project, ticket.id, sessions[0], involvement="Wrote the fix")
     assert again is not None and again.involvement == "Wrote the fix"
     pages = _pages(lambda after: store.ticket_sessions(project, ticket.id, after=after, limit=2))
     assert [linked.session_id for page in pages for linked in page] == sessions
+    newest = _pages(
+        lambda after: store.ticket_sessions(
+            project, ticket.id, after=after, limit=2, newest_first=True
+        )
+    )
+    assert [linked.session_id for page in newest for linked in page] == list(reversed(sessions))
+    assert store.linked_ticket_sessions(project, ticket.id, [sessions[0], "f" * 32]) == {
+        sessions[0]
+    }
+    assert store.linked_ticket_sessions(project, ticket.id, []) == set()
+    with pytest.raises(ValueError, match="Too many"):
+        store.linked_ticket_sessions(project, ticket.id, [sessions[0]] * 101)
     assert store.unlink_session(project, ticket.id, sessions[1]) is True
     assert store.unlink_session(project, ticket.id, sessions[1]) is False
     assert store.link_session(project, uuid.uuid4().hex, sessions[0]) is None

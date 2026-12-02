@@ -31,10 +31,10 @@ import hashlib
 import logging
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from itertools import groupby
+from itertools import chain, groupby
 from typing import TYPE_CHECKING, Protocol
 
 from omnigent.db.account_authority import account_authority_scope
@@ -52,6 +52,8 @@ from omnigent.factory.project_settings import factory_settings, factory_turned_o
 from omnigent.factory.responder import (
     MENTIONED,
     MENTIONED_AWAY,
+    ROUTER,
+    WORKER,
     comment_turn,
     relay_turn,
     responder_order,
@@ -150,7 +152,7 @@ class _Plan:
     """Who gets an event: each tier goes to all its sessions, stopping at the first
     tier one of them takes."""
 
-    tiers: list[list[_Delivery]] = field(default_factory=list)
+    tiers: Iterable[list[_Delivery]] = field(default_factory=list)
     automatic: str | None = None
     relay: bool = False
 
@@ -302,7 +304,8 @@ class FactoryNotifications:
             )
             return NOTIFICATION_SKIPPED
         handoff_started = False
-        for tier in plan.tiers:
+        tiers = iter(plan.tiers)
+        while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
             if (
                 not handoff_started
                 and event.kind == "comment"
@@ -401,8 +404,8 @@ class FactoryNotifications:
             # Outside review, the Reviewer's approval is rarely what a person answers.
             latest=next((one for one in commenters if in_review or one != reviewer_id), None),
             assignee=self._assignee_session(project, ticket, roles),
-            workers=self._workers(project, ticket, commenters, {router_id, reviewer_id}),
-            router=router_id,
+            workers=(),
+            router=None,
         )
         tiers = []
         for session_id, why in order:
@@ -410,7 +413,12 @@ class FactoryNotifications:
             session = session or self._runtime.project_session(project, session_id)
             if session is not None:
                 tiers.append([delivery(session, why)])
-        return _Plan(tiers)
+        excluded = {router_id, reviewer_id, *(session_id for session_id, _ in order)}
+        workers = self._worker_tiers(
+            project, ticket, commenters, excluded, lambda session: delivery(session, WORKER)
+        )
+        fallback = [[delivery(router, ROUTER)]] if router is not None else []
+        return _Plan(chain(tiers, workers, fallback))
 
     def _asker(self, project: Project, ticket: Ticket, event: TicketEvent) -> str | None:
         """The agent session whose ask the comment answers, while it's open or the
@@ -431,21 +439,39 @@ class FactoryNotifications:
         session = self._role_session(project, roles.get(assigned_identity(value) or ""))
         return session.id if session is not None else None
 
-    def _workers(
-        self, project: Project, ticket: Ticket, commenters: list[str], roles: set[str | None]
-    ) -> list[str]:
-        """The ticket's linked sessions but the router and Reviewer: the latest to
-        comment first, then the newest link."""
-        links = self._runtime.tickets.ticket_sessions(project.id, ticket.id).items
-        linked = sorted(
-            (link for link in links if link.session_id not in roles),
-            key=lambda link: -link.created_at,
+    def _worker_tiers(
+        self,
+        project: Project,
+        ticket: Ticket,
+        commenters: list[str],
+        excluded: set[str | None],
+        delivery: Callable[[Conversation], _Delivery],
+    ) -> Iterator[list[_Delivery]]:
+        """Stream recent linked commenters, then newest links, in bounded pages."""
+        recent = self._runtime.tickets.linked_ticket_sessions(project.id, ticket.id, commenters)
+        preferred = list(
+            dict.fromkeys(session_id for session_id in commenters if session_id in recent)
         )
-        recency: dict[str, int] = {}
-        for index, session_id in enumerate(commenters):
-            recency.setdefault(session_id, index)
-        ordered = sorted(linked, key=lambda link: recency.get(link.session_id, len(recency)))
-        return [link.session_id for link in ordered]
+        for session_id in preferred:
+            if session_id not in excluded:
+                session = self._runtime.project_session(project, session_id)
+                if session is not None:
+                    yield [delivery(session)]
+        after = None
+        while True:
+            page = self._runtime.tickets.ticket_sessions(
+                project.id, ticket.id, after=after, newest_first=True
+            )
+            for link in page.items:
+                if link.session_id not in excluded and link.session_id not in recent:
+                    session = self._runtime.project_session(project, link.session_id)
+                    if session is not None:
+                        yield [delivery(session)]
+            # Even a page of unavailable sessions yields control to the event loop.
+            yield []
+            after = page.next_cursor
+            if after is None:
+                return
 
     def _review(self, project: Project, ticket: Ticket, event: TicketEvent) -> _Plan | int:
         """Hand a ticket moving into review to the Reviewer, or pass an agent's comment
@@ -480,11 +506,18 @@ class FactoryNotifications:
             project.id, ticket.id, "comment", before=event.position, limit=_RECENT_COMMENTS
         )
         turn = relay_turn(ticket, author, text, to_reviewer=False)
-        tiers = []
-        for session_id in self._workers(project, ticket, _commenters(comments), {reviewer.id}):
-            session = self._runtime.project_session(project, session_id)
-            if session is not None:
-                tiers.append([_Delivery(session, turn)])
+        roles = self._roles(project)
+        router = self._role_session(
+            project, roles.get(effective_router(settings, list(roles)) or "")
+        )
+        excluded = {reviewer.id, router.id if router is not None else None}
+        tiers = self._worker_tiers(
+            project,
+            ticket,
+            _commenters(comments),
+            excluded,
+            lambda session: _Delivery(session, turn),
+        )
         return _Plan(tiers, relay=True)
 
     def _relay_allowed(self, event: TicketEvent) -> bool:
