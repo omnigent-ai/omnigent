@@ -55,7 +55,7 @@ struct Args {
     run: RunArgs,
 
     /// Print the source fingerprint this binary was built from (set by `just _ensure-omnidev`).
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, exclusive = true)]
     source_id: bool,
 }
 
@@ -166,6 +166,10 @@ struct RunArgs {
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.source_id {
+        // `exclusive` rejects other flags; clap can't do the same for subcommands.
+        if args.command.is_some() {
+            anyhow::bail!("--source-id can't be combined with a subcommand");
+        }
         // Marked so the justfile can pick it out of any other output a dev build prints.
         println!(
             "omnidev-source-id {}",
