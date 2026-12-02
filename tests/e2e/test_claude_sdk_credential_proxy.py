@@ -146,6 +146,7 @@ def credential_runner(
     environment: dict[str, str] = {}
     profile_tokens: tuple[str, ...] = ()
     executable: Path | None = None
+    profile_config: Path | None = None
     server_bootstrap = None
     if getattr(request, "param", None) in {"pricing", "profile-pricing"}:
         config_home = tmp_path / "pricing-config"
@@ -192,7 +193,7 @@ assert 'PYTHONPATH' not in os.environ and 'ANTHROPIC_AUTH_TOKEN' not in os.envir
 print(profile['token'])
 """,
             )
-            environment["DATABRICKS_CONFIG_FILE"] = str(profiles)
+            profile_config = profiles
             # The named mock model deliberately has no public catalog entry.
             server_bootstrap = """
 import faulthandler
@@ -211,7 +212,10 @@ server_app.create_app = fixture_app
 from omnigent.cli import main
 main()
 """
-        (config_home / "config.yaml").write_text(yaml.safe_dump({"providers": providers}))
+        config = {"providers": providers}
+        if profile_mode:
+            config["routing"] = {"provider": "none"}
+        (config_home / "config.yaml").write_text(yaml.safe_dump(config))
         environment.update(
             {
                 "OMNIGENT_CONFIG_HOME": str(config_home),
@@ -252,6 +256,8 @@ pinned_helper = _TrustedExecutable(helper, (info.st_dev, info.st_ino))
 claude_model_access._resolve_auth_executable = lambda: pinned_helper
 """)
             runner_environment = {**environment, "PYTHONPATH": str(shim)}
+            if profile_config is not None:
+                runner_environment["DATABRICKS_CONFIG_FILE"] = str(profile_config)
             stack.start_runner(env=runner_environment)
             with (
                 operator_agent_store(stack.base_url, stack.database_uri, stack.artifact_location),
@@ -598,6 +604,102 @@ def test_connected_sdk_prices_survive_reuse_and_refresh_after_runner_restart(
         assert original is not None and service.read_identity(original) == identities[0]
         requests = get_mock_message_requests(mock_llm_server_url, key=model)
         assert len(requests) >= 4
+
+        assert stack.runner is not None
+        before_failure_cli = claude_sdk_cli_processes(stack.runner.pid, model=model)
+        assert before_failure_cli
+        roots = [
+            process
+            for process in before_failure_cli.values()
+            if process.ppid() not in before_failure_cli
+        ]
+        assert len(roots) == 1
+        workers = []
+        for parent in roots[0].parents():
+            arguments = parent.cmdline()
+            if (
+                "--conversation-id" in arguments
+                and arguments[arguments.index("--conversation-id") + 1] == session_id
+            ):
+                workers.append(parent)
+        assert len(workers) == 1
+        surviving_worker = workers[0]
+        before_failure = store.launch_pricing.get(session_id, contexts[-1])
+        assert before_failure is not None
+        failure_marker = f"fixture-provider-stop-{uuid.uuid4().hex}"
+        configure_mock_llm(
+            mock_llm_server_url, [{"error": failure_marker, "status_code": 400}], key=model
+        )
+        failed_id = send_user_message_to_session(
+            client, session_id=session_id, content="Exercise the provider error."
+        )
+        failed = poll_session_until_terminal(
+            client, session_id=session_id, response_id=failed_id, timeout=120
+        )
+        assert failed["status"] == "failed" and failure_marker in json.dumps(failed), failed
+        poll_until(
+            lambda: not claude_sdk_cli_processes(stack.runner.pid, model=model),
+            timeout_s=60,
+        )
+        assert surviving_worker.is_running()
+        assert _read_accounted_usage(store, session_id, {}) == (contexts[-1], previous_usage)
+        assert service.read_identity(before_failure) == identities[-1]
+
+        recovered_marker = "PRICING_AFTER_PROVIDER_FAILURE"
+        configure_mock_llm(
+            mock_llm_server_url,
+            [
+                {
+                    "text": recovered_marker,
+                    "usage": {
+                        "input_tokens": 100,
+                        "cache_read_input_tokens": 20,
+                        "cache_creation_input_tokens": 10,
+                    },
+                }
+            ],
+            key=model,
+        )
+        recovered_id = send_user_message_to_session(
+            client, session_id=session_id, content=f"Reply with {recovered_marker}"
+        )
+        recovered = poll_session_until_terminal(
+            client, session_id=session_id, response_id=recovered_id, timeout=120
+        )
+        assert recovered["status"] == "completed", recovered
+        assert recovered_marker in json.dumps(recovered["output"])
+        poll_until(read_accounted_usage, timeout_s=15)
+        accounted = read_accounted_usage()
+        assert accounted is not None
+        recovered_context, recovered_usage = accounted
+        assert recovered_context not in contexts
+        recovered_record = store.launch_pricing.get(session_id, recovered_context)
+        assert recovered_record is not None
+        assert recovered_record.sequence == before_failure.sequence + 1
+        assert service.read_identity(recovered_record) == identities[-1]
+        recovery_rates = {
+            "input_tokens": 70,
+            "output_tokens": 110,
+            "cache_read_input_tokens": 10,
+            "cache_creation_input_tokens": 30,
+        }
+        expected = (
+            sum(
+                (recovered_usage.get(key, 0) - previous_usage.get(key, 0)) * rate
+                for key, rate in recovery_rates.items()
+            )
+            / 1_000_000
+        )
+        assert recovered_usage["total_cost_usd"] - previous_usage[
+            "total_cost_usd"
+        ] == pytest.approx(expected)
+        assert surviving_worker.is_running()
+        recovered_cli = claude_sdk_cli_processes(stack.runner.pid, model=model)
+        assert recovered_cli and recovered_cli.keys().isdisjoint(before_failure_cli)
+        assert all(surviving_worker in process.parents() for process in recovered_cli.values())
+        assert "runtime_pricing" not in json.dumps(recovered)
+        original = store.launch_pricing.get(session_id, contexts[0])
+        assert original is not None and service.read_identity(original) == identities[0]
     except Exception as exc:
         raise AssertionError(f"{exc}\n{stack.log_tail()}") from exc
     finally:
