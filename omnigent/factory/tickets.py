@@ -732,9 +732,9 @@ def update_ticket(
             payload["stage"] = moved_to.snapshot()
             if previous is not None:
                 payload["previous_stage"] = previous.snapshot()
-        summary = _summary(comment_payload) or (
-            f"Moved to {moved_to.name}" if moved_to is not None else "Updated the ticket"
-        )
+        summary = _summary(comment_payload)
+        if summary is None and changes:
+            summary = f"Moved to {moved_to.name}" if moved_to is not None else "Updated the ticket"
         return TicketChange(
             title=new_title,
             description=new_description,

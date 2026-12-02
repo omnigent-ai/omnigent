@@ -254,6 +254,36 @@ def test_people_write_for_the_human_and_agents_for_agents(
         factory, _as(project, agent=True), ticket, text="Which?", audience="human"
     )
     assert asked["ticket"]["latest_update"] == "Which?"
+    current = asked["ticket"]
+    for unchanged in (
+        {},
+        {"title": current["title"]},
+        {"description": current["description"]},
+        {"stage_id": current["stage_id"]},
+        {"related_ids": current["related_ids"]},
+    ):
+        updated = tickets.update_ticket(
+            factory, _as(project), ticket, comment="Internal note", audience="agents", **unchanged
+        )
+        assert updated["latest_update"] == "Which?"
+    changed = tickets.update_ticket(
+        factory,
+        _as(project),
+        ticket,
+        title="Changed title",
+        comment="Internal note",
+        audience="agents",
+    )
+    assert changed["latest_update"] == "Updated the ticket"
+    moved = tickets.update_ticket(
+        factory,
+        _as(project),
+        ticket,
+        stage_id="review",
+        comment="Internal note",
+        audience="agents",
+    )
+    assert moved["latest_update"] == "Moved to Review"
     _refused(
         lambda: tickets.comment_on_ticket(factory, _as(project), ticket, text="x", audience="all"),
         ErrorCode.INVALID_INPUT,
