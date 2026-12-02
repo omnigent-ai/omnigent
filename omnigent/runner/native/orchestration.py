@@ -7070,6 +7070,7 @@ async def _codex_discover_thread_and_forward(
             client=event_client,
             auth=_RunnerDatabricksAuth(auth_factory),
             relaunch_terminal=relaunch_terminal,
+            pricing_owner=getattr(app_server, "pricing_owner", None),
         )
     except asyncio.CancelledError:
         cancelled = True
@@ -7166,6 +7167,7 @@ async def _codex_forward_known_thread(
             client=client,
             auth=_RunnerDatabricksAuth(auth_factory),
             relaunch_terminal=relaunch_terminal,
+            pricing_owner=getattr(app_server, "pricing_owner", None),
         )
     except asyncio.CancelledError:
         cancelled = True

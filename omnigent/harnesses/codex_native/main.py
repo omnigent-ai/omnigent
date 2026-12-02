@@ -1469,6 +1469,7 @@ def _start_codex_forwarder(
             thread_id=prepared.thread_id,
             client=prepared.event_client,
             auth=auth,
+            pricing_owner=getattr(prepared.app_server, "pricing_owner", None),
         ),
         name="codex-native-forwarder",
     )

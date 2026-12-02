@@ -71,6 +71,10 @@ from omnigent.harnesses.codex_native.elicitation import (
 from omnigent.harnesses.codex_native.elicitation import (
     is_codex_request_id as _is_codex_request_id,
 )
+from omnigent.harnesses.codex_native.pricing import (
+    NativeCodexPricingOwner,
+    NativeCodexThreadPricing,
+)
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.native._native_forwarder_health import (
     note_post_success as note_native_post_success,
@@ -2294,6 +2298,7 @@ class _SessionUsageCoalescer:
         session_id: str,
         model: str | None = None,
         baseline: _UsageTotals | None = None,
+        pricing_owner: NativeCodexPricingOwner | None = None,
     ) -> None:
         """
         Initialize the usage coalescer.
@@ -2308,6 +2313,7 @@ class _SessionUsageCoalescer:
         :param baseline: ``(input, cached input, output)`` token totals a forked
             child thread inherited, subtracted from its cumulative counts so the
             child posts only its own usage. ``None`` posts Codex's totals as-is.
+        :param pricing_owner: Original owned app-server's checked startup authority.
         :returns: None.
         """
         self._client = client
@@ -2316,6 +2322,18 @@ class _SessionUsageCoalescer:
         self._last_posted: dict[str, int] = {}
         self._model: str | None = model
         self._baseline = baseline
+        self._pricing_owner = (
+            pricing_owner if isinstance(pricing_owner, NativeCodexPricingOwner) else None
+        )
+        self.native_thread_pricing: NativeCodexThreadPricing | None = None
+
+    def confirm_thread_pricing(self, thread_id: str, response: CodexMessage) -> None:
+        """Retain actual thread confirmation without activating cumulative accounting."""
+        self.native_thread_pricing = (
+            self._pricing_owner.confirm_thread(thread_id, response)
+            if self._pricing_owner is not None
+            else None
+        )
 
     def record(self, params: _JsonObject, model: str | None = None) -> None:
         """
@@ -2888,6 +2906,7 @@ async def supervise_forwarder(
     auth: httpx.Auth | None = None,
     ap_transport: httpx.AsyncBaseTransport | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
+    pricing_owner: NativeCodexPricingOwner | None = None,
 ) -> None:
     """
     Mirror Codex app-server notifications into an Omnigent session.
@@ -2913,6 +2932,8 @@ async def supervise_forwarder(
     :param relaunch_terminal: Optional ``(session_id, thread_id)`` callback that
         reattaches the session's Codex TUI to a thread this forwarder started,
         awaited once the forwarder has subscribed to it.
+    :param pricing_owner: Checked authority of this exact owned app-server.
+        Missing authority preserves the existing usage event protocol.
     :returns: None. Runs until cancelled or the app-server connection
         closes.
     """
@@ -2945,7 +2966,9 @@ async def supervise_forwarder(
             session_id=session_id,
             thread_id=thread_id,
             delta_coalescer=_OutputTextDeltaCoalescer(ap_client, session_id),
-            usage_coalescer=_SessionUsageCoalescer(ap_client, session_id),
+            usage_coalescer=_SessionUsageCoalescer(
+                ap_client, session_id, pricing_owner=pricing_owner
+            ),
             elicitation_tracker=_CodexElicitationTaskTracker(),
         )
         forwarder_state = _CodexForwarderState(
@@ -3336,7 +3359,9 @@ async def _maybe_rotate_session_on_thread_started(
     target.session_id = new_session_id
     target.thread_id = new_thread_id
     target.delta_coalescer = _OutputTextDeltaCoalescer(ap_client, new_session_id)
-    target.usage_coalescer = _SessionUsageCoalescer(ap_client, new_session_id)
+    target.usage_coalescer = _SessionUsageCoalescer(
+        ap_client, new_session_id, pricing_owner=old_usage_coalescer._pricing_owner
+    )
     target.elicitation_tracker = _CodexElicitationTaskTracker()
     await old_delta_coalescer.close()
     await old_usage_coalescer.close()
@@ -3716,6 +3741,7 @@ async def _finish_subscription(
     :param replay_history: Whether Codex returned history for reconciliation.
     :returns: None.
     """
+    usage_coalescer.confirm_thread_pricing(thread_id, response)
     if forwarder_state is not None:
         forwarder_state.note_resume_response(response)
         # Source of truth for the cost policy is config.toml's model (what

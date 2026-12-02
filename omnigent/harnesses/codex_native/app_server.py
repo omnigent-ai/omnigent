@@ -74,7 +74,10 @@ from omnigent.harnesses.codex_native.launch_args import (
     without_codex_config_profile,
     without_codex_positional_prompt,
 )
-from omnigent.harnesses.codex_native.pricing import NativeCodexPricingCandidate
+from omnigent.harnesses.codex_native.pricing import (
+    NativeCodexPricingCandidate,
+    NativeCodexPricingOwner,
+)
 from omnigent.harnesses.codex_native.process_registry import (
     CodexNativeProcessOwnerLock,
     acquire_codex_native_process_owner_lock,
@@ -2600,6 +2603,10 @@ class CodexNativeAppServer:
     connected_pricing_candidate: LaunchPricingIdentity | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    pricing_owner: NativeCodexPricingOwner | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _pricing_probe: object | None = field(default=None, init=False, repr=False, compare=False)
     developer_instructions: str | None = None
     ap_server_url: str | None = None
     ap_auth_headers: dict[str, str] | None = None
@@ -2737,6 +2744,7 @@ class CodexNativeAppServer:
         :raises OmnigentError: ``WORKSPACE_MISSING`` when the session's working
             directory was removed, e.g. a deleted git worktree.
         """
+        self._retire_pricing_owner()
         if not self.cwd.is_dir():
             # Spawning in it would only fail with a bare ENOENT; name the cause.
             raise OmnigentError(
@@ -3095,7 +3103,7 @@ class CodexNativeAppServer:
         :param client: Initialized startup client.
         :returns: None.
         """
-        self.connected_pricing_candidate = None
+        self._retire_pricing_owner()
         if (
             self.codex_cli_version is not None
             and self.codex_cli_version < _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
@@ -3104,6 +3112,10 @@ class CodexNativeAppServer:
             for override in self.config_overrides
         ):
             return
+        pricing_probe = object()
+        self._pricing_probe = pricing_probe
+        process = self.proc
+        candidate = self.pricing_candidate
         try:
             response = await asyncio.wait_for(
                 client.request("config/read", {"includeLayers": False, "cwd": str(self.cwd)}),
@@ -3112,10 +3124,22 @@ class CodexNativeAppServer:
         except Exception:  # the launch's own pin is still usable
             _logger.warning("Could not read Codex's effective model provider", exc_info=True)
             return
+        if (
+            self._pricing_probe is not pricing_probe
+            or self.proc is not process
+            or self.pricing_candidate is not candidate
+        ):
+            return
         result = response.get("result")
         config = result.get("config") if isinstance(result, dict) else None
-        if self.pricing_candidate is not None and isinstance(config, dict):
-            self.connected_pricing_candidate = self.pricing_candidate.matching_config(config)
+        if candidate is not None and isinstance(config, dict):
+            self.connected_pricing_candidate = candidate.matching_config(config)
+            if (
+                self.connected_pricing_candidate is not None
+                and self.proc is not None
+                and self.proc.returncode is None
+            ):
+                self.pricing_owner = NativeCodexPricingOwner(candidate, self.proc)
         effective = config.get("model_provider") if isinstance(config, dict) else None
         if not isinstance(effective, str) or not effective:
             return
@@ -3274,12 +3298,21 @@ class CodexNativeAppServer:
         else:
             _logger.info(message, self.policy_hook_disabled_reason)
 
+    def _retire_pricing_owner(self) -> None:
+        """Keep prior forwarders fenced even when this wrapper is restarted."""
+        if self.pricing_owner is not None:
+            self.pricing_owner.retire()
+        self.pricing_owner = None
+        self.connected_pricing_candidate = None
+        self._pricing_probe = None
+
     async def close(self) -> None:
         """
         Stop the app-server subprocess.
 
         :returns: None.
         """
+        self._retire_pricing_owner()
         if self.proc is not None and self.proc.returncode is None:
             _terminate_process_tree(self.proc)
             try:

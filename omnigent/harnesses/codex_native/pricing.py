@@ -9,7 +9,7 @@ import shlex
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from omnigent.launch_pricing import LaunchPricingIdentity
 
@@ -93,3 +93,48 @@ class NativeCodexPricingCandidate:
         if authority is None or not hmac.compare_digest(authority, self._authority):
             return None
         return self.identity
+
+
+class _OwnedProcess(Protocol):
+    @property
+    def returncode(self) -> int | None: ...
+
+
+@dataclass(frozen=True)
+class NativeCodexThreadPricing:
+    """Matched startup candidate and thread; use-time and durable usage proof remain."""
+
+    thread_id: str
+    identity: LaunchPricingIdentity = field(repr=False)
+
+
+@dataclass
+class NativeCodexPricingOwner:
+    """One owned app-server's checked startup authority and thread confirmations."""
+
+    candidate: NativeCodexPricingCandidate = field(repr=False)
+    process: _OwnedProcess = field(repr=False)
+    _retired: bool = field(default=False, init=False, repr=False)
+
+    def retire(self) -> None:
+        """Fence new confirmations before asynchronous process teardown begins."""
+        self._retired = True
+
+    def confirm_thread(
+        self, thread_id: str, response: Mapping[str, object]
+    ) -> NativeCodexThreadPricing | None:
+        """Require the subscribed thread and every returned provider claim to match."""
+        if self._retired or self.process.returncode is not None or not thread_id:
+            return None
+        result = response.get("result")
+        if not isinstance(result, dict) or "error" in response:
+            return None
+        thread = result.get("thread")
+        if not isinstance(thread, dict) or thread.get("id") != thread_id:
+            return None
+        providers = [
+            value["modelProvider"] for value in (result, thread) if "modelProvider" in value
+        ]
+        if not providers or any(value != self.candidate.provider_id for value in providers):
+            return None
+        return NativeCodexThreadPricing(thread_id, self.candidate.identity)

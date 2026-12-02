@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import sys
 import tomllib
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from omnigent.harnesses.codex_native import app_server as native
+from omnigent.harnesses.codex_native import forwarder
 from omnigent.harnesses.codex_native.pricing import NativeCodexPricingCandidate
 from omnigent.onboarding.provider_config import FamilyConfig, ModelPricingConfig, ProviderEntry
+from tests.harnesses.codex_native.forwarder._support import _RecordingClient
 
 
 @pytest.fixture
@@ -138,6 +141,209 @@ async def test_native_older_client_keeps_the_candidate_unconfirmed(
     await server._pin_effective_model_provider(client)
     assert server.connected_pricing_candidate is None
     client.request.assert_not_awaited()
+
+
+@pytest.fixture
+def owned_server(selected_launch, tmp_path: Path):
+    _, launch, _ = selected_launch
+    server = native.CodexNativeAppServer(
+        codex_path=sys.executable,
+        socket_path=tmp_path / "app.sock",
+        codex_home=tmp_path / "home",
+        cwd=tmp_path,
+        bridge_dir=tmp_path / "bridge",
+        env={},
+        config_overrides=launch.config_overrides,
+        pricing_candidate=launch.pricing_candidate,
+    )
+    server.codex_cli_version = (0, 166, 0)
+    server.proc = Mock(spec=asyncio.subprocess.Process, returncode=None)
+    return server
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"thread": {"id": "owned"}, "modelProvider": "omnigent_provider"},
+        {"thread": {"id": "owned", "modelProvider": "omnigent_provider"}},
+        {
+            "thread": {"id": "owned", "modelProvider": "omnigent_provider"},
+            "modelProvider": "omnigent_provider",
+        },
+    ],
+)
+async def test_owned_subscription_confirms_only_the_actual_thread_and_frozen_rates(
+    owned_server, selected_launch, result: dict
+) -> None:
+    provider, launch, config = selected_launch
+    client = SimpleNamespace(request=AsyncMock(return_value={"result": {"config": config}}))
+    await owned_server._pin_effective_model_provider(client)
+    owner = owned_server.pricing_owner
+    assert owner is not None
+    provider.families.clear()
+    owned_server.pricing_candidate = None
+    confirmed = owner.confirm_thread("owned", {"result": result})
+    assert confirmed is not None and confirmed.thread_id == "owned"
+    assert confirmed.identity is launch.pricing_candidate.identity
+    assert confirmed.identity.rates.input_per_million == 7
+    assert "fixture-private-key" not in repr(confirmed)
+    assert "selected-provider" not in repr(owner)
+    assert owner.confirm_thread("another-thread", {"result": result}) is None
+    client.request.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {},
+        {"result": None},
+        {"result": {"thread": None, "modelProvider": "omnigent_provider"}},
+        {"result": {"thread": {"id": "owned"}}},
+        {"result": {"thread": {"id": "other"}, "modelProvider": "omnigent_provider"}},
+        {"result": {"thread": {"id": "owned"}, "modelProvider": None}},
+        {"result": {"thread": {"id": "owned"}, "modelProvider": "changed"}},
+        {
+            "result": {
+                "thread": {"id": "owned", "modelProvider": "changed"},
+                "modelProvider": "omnigent_provider",
+            }
+        },
+        {
+            "error": {"code": -1},
+            "result": {"thread": {"id": "owned"}, "modelProvider": "omnigent_provider"},
+        },
+    ],
+)
+async def test_unknown_or_conflicting_thread_authority_is_not_confirmed(
+    owned_server, selected_launch, response: dict
+) -> None:
+    _, _, config = selected_launch
+    await owned_server._pin_effective_model_provider(
+        SimpleNamespace(request=AsyncMock(return_value={"result": {"config": config}}))
+    )
+    assert owned_server.pricing_owner.confirm_thread("owned", response) is None
+
+
+@pytest.mark.parametrize("retirement", ["exit", "close", "refresh"])
+async def test_prior_owner_cannot_confirm_after_process_exit_or_retirement(
+    owned_server, selected_launch, retirement: str
+) -> None:
+    _, _, config = selected_launch
+    client = SimpleNamespace(request=AsyncMock(return_value={"result": {"config": config}}))
+    await owned_server._pin_effective_model_provider(client)
+    owner = owned_server.pricing_owner
+    response = {"result": {"thread": {"id": "owned"}, "modelProvider": "omnigent_provider"}}
+    confirmed = owner.confirm_thread("owned", response)
+    assert confirmed is not None
+    if retirement == "exit":
+        owned_server.proc.returncode = 1
+    elif retirement == "close":
+        owned_server.proc.returncode = 0
+        await owned_server.close()
+        assert owned_server.pricing_owner is None
+    else:
+        await owned_server._pin_effective_model_provider(client)
+        assert owned_server.pricing_owner is not owner
+        assert owned_server.pricing_owner.confirm_thread("owned", response) == confirmed
+    assert owner.confirm_thread("owned", response) is None
+    assert confirmed.identity.rates.input_per_million == 7
+
+
+@pytest.mark.parametrize("replacement", ["close", "process", "candidate", "new-probe"])
+async def test_late_startup_read_cannot_publish_for_a_replaced_owner(
+    owned_server, selected_launch, replacement: str
+) -> None:
+    _, _, config = selected_launch
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_read(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return {"result": {"config": config}}
+
+    pending = asyncio.create_task(
+        owned_server._pin_effective_model_provider(SimpleNamespace(request=delayed_read))
+    )
+    try:
+        await entered.wait()
+        if replacement == "close":
+            owned_server.proc.returncode = 0
+            await owned_server.close()
+        elif replacement == "process":
+            owned_server.proc = Mock(spec=asyncio.subprocess.Process, returncode=None)
+        elif replacement == "candidate":
+            owned_server.pricing_candidate = None
+        else:
+            new_config = copy.deepcopy(config)
+            new_config["model_provider"] = "managed-provider"
+            await owned_server._pin_effective_model_provider(
+                SimpleNamespace(request=AsyncMock(return_value={"result": {"config": new_config}}))
+            )
+        release.set()
+        await pending
+        assert owned_server.pricing_owner is None
+        assert owned_server.connected_pricing_candidate is None
+        if replacement == "new-probe":
+            assert 'model_provider="managed-provider"' in owned_server.config_overrides
+    finally:
+        release.set()
+        await pending
+
+
+@pytest.mark.parametrize("matched", [True, False])
+async def test_existing_forwarder_subscription_retains_confirmation_without_changing_usage(
+    owned_server, selected_launch, tmp_path: Path, matched: bool
+) -> None:
+    _, _, config = selected_launch
+    await owned_server._pin_effective_model_provider(
+        SimpleNamespace(request=AsyncMock(return_value={"result": {"config": config}}))
+    )
+    client = _RecordingClient()
+    usage = forwarder._SessionUsageCoalescer(
+        client, "session", pricing_owner=owned_server.pricing_owner
+    )
+    tracker = forwarder._CodexElicitationTaskTracker()
+    response = {
+        "result": {
+            "thread": {"id": "owned"},
+            "modelProvider": "omnigent_provider" if matched else "changed",
+        }
+    }
+    try:
+        await forwarder._finish_subscription(
+            client,
+            response,
+            codex_client=SimpleNamespace(request=AsyncMock()),
+            session_id="session",
+            bridge_dir=tmp_path,
+            thread_id="owned",
+            usage_coalescer=usage,
+            elicitation_tracker=tracker,
+            forwarder_state=None,
+            received_live_items=False,
+            replay_from_turn_id=None,
+            replay_history=False,
+        )
+        assert (usage.native_thread_pricing is not None) is matched
+        usage.record({"tokenUsage": {"total": {"inputTokens": 17, "outputTokens": 3}}})
+        await usage.flush()
+        assert client.posts == [
+            (
+                "/v1/sessions/session/events",
+                {
+                    "type": "external_session_usage",
+                    "data": {
+                        "cumulative_input_tokens": 17,
+                        "cumulative_output_tokens": 3,
+                        "context_tokens": 17,
+                    },
+                },
+            )
+        ]
+        usage.confirm_thread_pricing("other", response)
+        assert usage.native_thread_pricing is None
+    finally:
+        await tracker.close()
 
 
 @pytest.mark.parametrize("managed", [False, True])
