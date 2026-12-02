@@ -842,13 +842,16 @@ async def test_first_active_turn_can_publish_only_an_observed_complete_zero(
     }
 
     async def reply(raw: str) -> None:
+        snapshot = (
+            [] if json.loads(raw)["params"].get("excludeTurns") else [_complete_initial_zero()]
+        )
         await _send_resume_reply(
             websocket,
             raw,
             result,
             [
                 {"method": "turn/started", "params": {"threadId": "owned"}},
-                _complete_initial_zero(),
+                *snapshot,
             ],
         )
 
@@ -859,7 +862,7 @@ async def test_first_active_turn_can_publish_only_an_observed_complete_zero(
         {
             "id": 1,
             "method": "thread/resume",
-            "params": {"threadId": "owned", "excludeTurns": True},
+            "params": {"threadId": "owned", "excludeTurns": False},
         }
     ]
     assert server.post.await_args.kwargs["json"]["baseline"] == {

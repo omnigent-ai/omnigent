@@ -1381,8 +1381,9 @@ class CodexAppServerClient:
                 if capture is None:
                     return
                 with self.observe_events(capture.observe):
+                    # Including history requests the native token-counter replay.
                     response = await self.request(
-                        "thread/resume", {"threadId": capture.thread_id, "excludeTurns": True}
+                        "thread/resume", {"threadId": capture.thread_id, "excludeTurns": False}
                     )
                     binding = owner.confirm_thread(capture.thread_id, response)
                     baseline = await capture.wait_initial_zero() if binding is not None else None
