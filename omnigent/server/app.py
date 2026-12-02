@@ -2544,11 +2544,12 @@ def create_app(
                 await asyncio.to_thread(deleted_account_spaces.resume)
             except Exception:
                 _logger.exception("Space cleanup of deleted accounts deferred at startup")
-        # Beta retention runs only where Factory is on for the whole deployment;
-        # without a user scope, a per-user flag reads as off.
+        # Embedded deployments supply a background gate for per-user rollouts.
         app.state.factory_retention_task = (
             app.state.factory.start_beta_retention(
-                enabled=lambda: factory_enabled(app.state.feature_flags)
+                enabled=lambda: deployment_gate_enabled(
+                    app.state.factory_background_gate, "factory_background_gate"
+                )
             )
             if app.state.factory is not None
             else None
@@ -2926,6 +2927,7 @@ def create_app(
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.factory_enabled_for = factory_enabled_for
+    app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(

@@ -655,8 +655,8 @@ class FactoryRuntime:
 
         It runs when Factory is on for the owner and the project has a Factory
         namespace, whether or not it's turned on, so a project that was turned off
-        leaves no rows behind. Each store is cleared in bounded batches; beta rows a
-        call doesn't reach are left to the deleted-project sweep.
+        leaves no core rows behind. Beta rows are removed by the deleted-project
+        sweep, so beta latency and failures never enter this request.
 
         :returns: ``False`` when tickets remain after this call's batches, so the
             caller must keep the project row and try again; otherwise ``True``.
@@ -671,17 +671,10 @@ class FactoryRuntime:
                 return False
         self.identities.delete_project_identities(project.id)
         self._access_provider.on_project_deleted(project)
-        for _ in range(PROJECT_DELETE_MAX_BATCHES):
-            if not self.beta.delete_project(project.id):
-                break
         return True
 
     def start_beta_retention(self, *, enabled: Callable[[], bool]) -> asyncio.Task[None] | None:
-        """Start beta retention when Factory is on deployment-wide, else return ``None``.
-
-        *enabled* is read without a user scope, so a flag a deployment turns on only
-        for some users reads as off here.
-        """
+        """Start retention while the deployment's user-independent background gate is open."""
         if not enabled():
             return None
         return asyncio.create_task(self.run_beta_retention(enabled=enabled))
@@ -694,7 +687,7 @@ class FactoryRuntime:
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
-        Start it only where Factory is on deployment-wide; *enabled* is asked again
+        Start it only while the background gate is open; *enabled* is asked again
         before each run, so turning the flag off stops the work at the next run.
         Every process may run it: the workers' leases let one run at a time. When
         cancelled mid-run, it lets that bounded run finish and release its lease.
