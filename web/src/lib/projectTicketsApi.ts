@@ -101,6 +101,8 @@ export interface ProjectTicket {
   comment_count: number;
   /** Who asked for the work: a user ID, or `github:<login>` for an imported PR. */
   requested_by?: string | null;
+  /** Who the ticket belongs to: the person it was handed to, else `requested_by`. */
+  owner_id?: string | null;
   created_at: number;
   updated_at: number;
   /** The viewer's last-seen activity position; null when never opened. Absent for agents. */
@@ -426,6 +428,12 @@ export function updateTicket(
     "PATCH",
     legacy ? { ...fields, ...(stage_id ? { status: stage_id } : {}) } : body,
   ).then(normalizeTicket);
+}
+/** Hand a ticket to the project's owner or a shared member; people only. */
+export function setTicketOwner(projectId: string, ticketId: string, ownerId: string) {
+  return request<ProjectTicket>(`${path(projectId, ticketId)}/owner`, "PUT", {
+    owner_id: ownerId,
+  }).then(normalizeTicket);
 }
 export function commentOnTicket(projectId: string, ticketId: string, body: TicketComment) {
   return request<ProjectTicket>(`${path(projectId, ticketId)}/comments`, "POST", body).then(

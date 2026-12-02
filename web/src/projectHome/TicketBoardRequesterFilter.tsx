@@ -48,7 +48,7 @@ export function useBoardRequesterFilter(projectId: string | null) {
   return [mine, setMine] as const;
 }
 
-/** "All tickets" / "Your tickets" toggle, plus "Needs you"; "yours" means tickets you requested. */
+/** "All tickets" / "Your tickets" toggle, plus "Needs you"; "yours" means tickets you own. */
 /** The "Needs you (N)" chip: the tickets waiting on the viewer's answer. */
 export interface NeedsYouChip {
   count: number;
@@ -89,7 +89,7 @@ export function TicketBoardRequesterFilter({
           size="sm"
           variant={mine === option.value ? "secondary" : "ghost"}
           aria-pressed={mine === option.value}
-          title={option.value ? "Only tickets you requested" : undefined}
+          title={option.value ? "Only tickets you own" : undefined}
           onClick={() => onChange(option.value)}
         >
           {option.label}
@@ -141,7 +141,7 @@ function RequesterFilterChips({
         type="button"
         aria-pressed={mine && !narrowed}
         aria-label="Your tickets"
-        title="Only tickets you requested"
+        title="Only tickets you own"
         onClick={() => onChange(true)}
         className={cn(chip(mine && !narrowed), viewerId && "pl-1")}
       >

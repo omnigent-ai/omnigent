@@ -271,6 +271,18 @@ class CreateTicket(BaseModel):
         return labels
 
 
+class SetTicketOwner(BaseModel):
+    """Hand a ticket to another person."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    owner_id: str = Field(
+        min_length=1,
+        max_length=256,
+        description="The new owner's sign-in ID: the project's owner or a shared member.",
+    )
+
+
 # Room left in a ticket description for the "From the <project>" note on intake tickets.
 INTAKE_DESCRIPTION_MAX_LENGTH = 2600
 

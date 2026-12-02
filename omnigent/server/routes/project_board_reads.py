@@ -62,6 +62,7 @@ def _ticket_summary(ticket: dict[str, Any]) -> dict[str, Any]:
         "latest_update": _clip(ticket.get("latest_update"), COMMENT_MAX_CHARS),
         "comment_count": ticket.get("comment_count", 0),
         "requested_by": ticket.get("requested_by"),
+        "owner_id": ticket.get("owner_id"),
         "created_at": ticket.get("created_at"),
         "updated_at": ticket.get("updated_at"),
     }

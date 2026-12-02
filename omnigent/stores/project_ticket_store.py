@@ -70,7 +70,11 @@ from omnigent.server.project_status_cache import (
     StatusInput,
     invalidate_after_commit,
 )
-from omnigent.stores.project_store.access import accessible_project_ids, project_role
+from omnigent.stores.project_store.access import (
+    accessible_project_ids,
+    find_share,
+    project_role,
+)
 from omnigent.stores.project_store.sqlalchemy_store import (
     _decode_config,
     _encode_config,
@@ -178,6 +182,19 @@ def _stage_id(row: SqlProjectTicket) -> str:
     return row.stage_id or "open"
 
 
+def _owner_column() -> Any:
+    """A ticket's owner in SQL: the person it was handed to, else its requester."""
+    return func.coalesce(SqlProjectTicket.owner_id, SqlProjectTicket.requested_by)
+
+
+def _project_person(session: Session, project: SqlProject, user_id: str) -> str | None:
+    """*user_id* as the project's owner or a shared member records them, else ``None``."""
+    if project.user_id is not None and project.user_id.lower() == user_id.lower():
+        return project.user_id
+    share = find_share(session, project.workspace_id, project.id, user_id)
+    return share.user_id if share is not None else None
+
+
 def _stages(project: SqlProject) -> TicketStages:
     return (
         TicketStages.model_validate(project.ticket_stages)
@@ -232,6 +249,8 @@ def _ticket(row: SqlProjectTicket) -> dict[str, Any]:
         "latest_update": row.latest_update,
         "comment_count": row.comment_count,
         "requested_by": row.requested_by,
+        # Who the ticket belongs to now: the person it was handed to, else its requester.
+        "owner_id": row.owner_id or row.requested_by,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }
@@ -1576,11 +1595,11 @@ class ProjectTicketStore:
         stage_id: str | None = None,
         after: str | None = None,
         limit: int = 50,
-        requested_by: str | None = None,
+        owned_by: str | None = None,
         ticket_ids: Collection[str] | None = None,
         updated_since: int | None = None,
     ) -> dict[str, Any]:
-        """List a page of tickets, optionally only one stage, one requester's or some IDs.
+        """List a page of tickets, optionally only one stage, one owner's or some IDs.
 
         With *updated_since*, only tickets whose last change (a comment, label, stage move
         or edit) was at or after that Unix time, in any stage, completed ones included.
@@ -1597,7 +1616,7 @@ class ProjectTicketStore:
                 stage_id,
                 after=self._row(session, project_id, after) if after is not None else None,
                 limit=limit + 1,
-                requested_by=requested_by,
+                owned_by=owned_by,
                 ticket_ids=ticket_ids,
                 updated_since=updated_since,
             )
@@ -1623,7 +1642,7 @@ class ProjectTicketStore:
                         session,
                         project,
                         stage_id,
-                        requested_by=requested_by,
+                        owned_by=owned_by,
                         ticket_ids=ticket_ids,
                         updated_since=updated_since,
                     )
@@ -2503,7 +2522,7 @@ class ProjectTicketStore:
         project: SqlProject,
         stage_id: str | None,
         *,
-        requested_by: str | None = None,
+        owned_by: str | None = None,
         ticket_ids: Collection[str] | None = None,
         updated_since: int | None = None,
     ) -> int:
@@ -2516,8 +2535,8 @@ class ProjectTicketStore:
                 SqlProjectTicket.project_id == project.id,
             )
         )
-        if requested_by is not None:
-            stmt = stmt.where(SqlProjectTicket.requested_by == requested_by)
+        if owned_by is not None:
+            stmt = stmt.where(_owner_column() == owned_by)
         if ticket_ids is not None:
             stmt = stmt.where(
                 SqlProjectTicket.id.in_([_identifier(ticket_id) for ticket_id in ticket_ids])
@@ -2537,7 +2556,7 @@ class ProjectTicketStore:
         limit: int,
         after: SqlProjectTicket | None = None,
         write: bool = False,
-        requested_by: str | None = None,
+        owned_by: str | None = None,
         ticket_ids: Collection[str] | None = None,
         updated_since: int | None = None,
     ) -> builtins.list[SqlProjectTicket]:
@@ -2547,8 +2566,8 @@ class ProjectTicketStore:
             SqlProjectTicket.workspace_id == project.workspace_id,
             SqlProjectTicket.project_id == project.id,
         )
-        if requested_by is not None:
-            stmt = stmt.where(SqlProjectTicket.requested_by == requested_by)
+        if owned_by is not None:
+            stmt = stmt.where(_owner_column() == owned_by)
         if ticket_ids is not None:
             stmt = stmt.where(
                 SqlProjectTicket.id.in_([_identifier(ticket_id) for ticket_id in ticket_ids])
@@ -2934,6 +2953,38 @@ class ProjectTicketStore:
             return {**_ticket(row), "waiting_on": self._waiting_on(session, project, row)}
 
         return run_write_transaction(self._write, "update_ticket", write)
+
+    def set_owner(
+        self, project_id: str, ticket_id: str, owner_id: str, actor: TicketActor
+    ) -> dict[str, Any]:
+        """Hand a ticket to *owner_id*, the project's owner or a shared member.
+
+        Only people change owners; any member who can edit the ticket may. Naming the
+        current owner changes nothing and records no activity.
+        """
+        if actor.session_id is not None or actor.agent_id is not None:
+            raise OmnigentError(
+                "Only a person can change a ticket's owner", code=ErrorCode.FORBIDDEN
+            )
+
+        def write(session: Session) -> dict[str, Any]:
+            project = self._project(session, project_id, actor.user_id, write=True)
+            row = self._row(session, project_id, ticket_id, write=True)
+            person = _project_person(session, project, owner_id.strip())
+            if person is None:
+                raise OmnigentError(
+                    "The owner must be the project's owner or a shared member",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if person != (row.owner_id or row.requested_by):
+                row.owner_id = person
+                row.latest_update = "Updated the ticket"
+                self._append(
+                    session, project, row, actor, "updated", {"changes": {"owner_id": person}}
+                )
+            return {**_ticket(row), "waiting_on": self._waiting_on(session, project, row)}
+
+        return run_write_transaction(self._write, "set_ticket_owner", write)
 
     def comment(
         self,

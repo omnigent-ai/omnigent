@@ -1072,6 +1072,8 @@ class SqlProjectTicket(OmnigentBase):
     # Who asked for the work, set once at creation: a user ID, or ``github:<login>``
     # for an imported pull request. NULL on rows from before it was recorded.
     requested_by: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # The person the ticket was handed to; NULL while its requester still owns it.
+    owner_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 

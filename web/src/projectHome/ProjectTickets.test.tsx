@@ -58,12 +58,14 @@ vi.mock("@/lib/projectTicketsApi", async (importOriginal) => ({
   listRelatedTickets: vi.fn(),
   linkRelatedTicket: vi.fn(),
   setTicketSessionInvolvement: vi.fn(),
+  setTicketOwner: vi.fn(),
   getTicketStages: vi.fn(),
 }));
 vi.mock("@/lib/projectsApi", () => ({
   getProject: vi.fn(),
   createProject: vi.fn(),
   listProjectIdentities: vi.fn(),
+  listProjectShares: vi.fn(),
 }));
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsModule>()),
@@ -137,6 +139,7 @@ beforeEach(() => {
     main_session_state: "active",
   });
   vi.mocked(projectsApi.listProjectIdentities).mockResolvedValue([]);
+  vi.mocked(projectsApi.listProjectShares).mockResolvedValue({ owner_user_id: "local", data: [] });
   vi.mocked(getSessionSlim).mockImplementation(
     async (id) =>
       ({
@@ -976,6 +979,87 @@ describe("Project ticket board", () => {
     expect(ticket.description).toBe("Gather recovery evidence.");
     expect(screen.getByText("Gather recovery evidence.")).toBeInTheDocument();
     expect(screen.getByText("Needs response")).toBeInTheDocument();
+  });
+
+  it("hands a shared project's ticket to another member and says so in its activity", async () => {
+    vi.mocked(projectsApi.listProjectShares).mockResolvedValue({
+      owner_user_id: "local",
+      data: [{ user_id: "bob.ray@example.com", created_at: 1 }],
+    });
+    ticket = { ...ticket, labels: [], requested_by: "local", owner_id: "local" };
+    vi.mocked(api.setTicketOwner).mockImplementation(async (_project, _ticket, ownerId) => {
+      ticket = { ...ticket, owner_id: ownerId };
+      return ticket;
+    });
+    vi.mocked(api.listTicketEvents).mockImplementation(async (_project, _ticket, _after, kind) => ({
+      data: kind
+        ? []
+        : [
+            {
+              id: "handed",
+              ticket_id: "ticket",
+              position: 0,
+              kind: "updated",
+              user_id: "local",
+              session_id: null,
+              agent_id: null,
+              created_at: 1000,
+              payload: { changes: { owner_id: "bob.ray@example.com" } },
+            },
+          ],
+      has_more: false,
+      last_position: 0,
+    }));
+    const user = userEvent.setup();
+    renderBoard(
+      <ProjectTicketPanel
+        projectName="Shipping"
+        ticketId="ticket"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+    const picker = await screen.findByRole("combobox", { name: "Ticket owner" });
+    expect(picker).toHaveTextContent("(you)");
+    await user.click(picker);
+    await user.click(await screen.findByRole("option", { name: /Bob Ray/ }));
+    await waitFor(() =>
+      expect(api.setTicketOwner).toHaveBeenCalledWith("project", "ticket", "bob.ray@example.com"),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "Ticket owner" })).toHaveTextContent("Bob Ray"),
+    );
+    expect(api.updateTicket).not.toHaveBeenCalled();
+    const activity = await screen.findByRole("region", { name: "Ticket activity" });
+    await waitFor(() => expect(activity).toHaveTextContent("made Bob the owner"));
+  });
+
+  it("shows no owner picker on a project nobody else shares", async () => {
+    renderBoard(
+      <ProjectTicketPanel
+        projectName="Shipping"
+        ticketId="ticket"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+    await screen.findByRole("combobox", { name: "Ticket stage" });
+    await waitFor(() => expect(projectsApi.listProjectShares).toHaveBeenCalledWith("project"));
+    await act(async () => {});
+    expect(screen.queryByRole("combobox", { name: "Ticket owner" })).toBeNull();
+  });
+
+  it("shows a handed-on ticket's owner on its card, not its requester", async () => {
+    ticket = {
+      ...ticket,
+      labels: [],
+      requested_by: "ann.lee@example.com",
+      owner_id: "bob.ray@example.com",
+    };
+    renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
+    const card = await screen.findByRole("link", { name: "Open ticket: Ship the board" });
+    expect(within(card).getByTestId("ticket-requester")).toHaveTextContent("Bob");
+    expect(card).not.toHaveTextContent("Ann");
   });
 
   it("keeps snapshot and legacy history readable after stage rename or removal", async () => {

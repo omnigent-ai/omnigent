@@ -19,6 +19,7 @@ import {
   listTicketSessions,
   listRelatedTickets,
   linkRelatedTicket,
+  setTicketOwner,
   setTicketSessionInvolvement,
   DEFAULT_TICKET_STAGES,
   updateTicket,
@@ -201,10 +202,15 @@ export function useTicketActions(projectId: string) {
     }) => linkRelatedTicket(projectId, id, relatedId, action),
     onSuccess: refresh,
   });
+  const owner = useMutation({
+    mutationFn: ({ id, ownerId }: { id: string; ownerId: string }) =>
+      setTicketOwner(projectId, id, ownerId),
+    onSuccess: refresh,
+  });
   const involvement = useMutation({
     mutationFn: ({ id, sessionId, text }: { id: string; sessionId: string; text: string }) =>
       setTicketSessionInvolvement(projectId, id, sessionId, text),
     onSuccess: refresh,
   });
-  return { update, comment, link, involvement };
+  return { update, comment, link, involvement, owner };
 }

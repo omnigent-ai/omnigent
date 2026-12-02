@@ -1318,13 +1318,17 @@ export function workingFor(seconds: number): string {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
-/** Who asked for a ticket, when it wasn't the viewer: a shared member or an outside PR author. */
+/**
+ * Whose ticket it is, when not the viewer's: its owner, which is its requester (a shared
+ * member or an outside PR author) until someone hands it on.
+ */
 function TicketRequester({ ticket }: { ticket: ProjectTicket }) {
   const viewer = getCurrentUserId();
-  if (!ticket.requested_by || ticket.requested_by === viewer) return null;
+  const owner = ticket.owner_id ?? ticket.requested_by;
+  if (!owner || owner === viewer) return null;
   return (
     <span className="flex min-w-0 items-center" data-testid="ticket-requester">
-      <RequesterName requestedBy={ticket.requested_by} viewer={viewer} avatar />
+      <RequesterName requestedBy={owner} viewer={viewer} avatar />
     </span>
   );
 }

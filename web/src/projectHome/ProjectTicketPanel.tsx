@@ -75,6 +75,7 @@ import {
   ticketAssignee,
 } from "./TicketAssigneePicker";
 import { TicketCopyLinkButton } from "./TicketCopyLinkButton";
+import { TicketOwnerPicker } from "./TicketOwnerPicker";
 import { TicketCostBadge } from "./ProjectCost";
 import { PersonaAvatar } from "@/components/PersonaAvatar";
 import { SessionImage } from "@/components/SessionImage";
@@ -491,7 +492,7 @@ function TicketDetails({
   const query = useTicket(projectId, ticketId);
   // File paths in text without an authoring session resolve against the project's agent.
   const projectSessionId = useProjectAgentSession(projectId).sessionId;
-  const { update, comment } = useTicketActions(projectId);
+  const { update, comment, owner } = useTicketActions(projectId);
   const viewerId = useViewerId();
   const personaLookup = useProjectPersonaLookup(projectId);
   const mentionForms = useMentionForms(projectId);
@@ -680,6 +681,16 @@ function TicketDetails({
                     update.mutate({ id: ticketId, changes: assigneeChanges(name) });
                   }}
                 />
+                <TicketOwnerPicker
+                  projectId={projectId}
+                  value={ticket.owner_id ?? ticket.requested_by ?? null}
+                  viewer={viewerId}
+                  disabled={owner.isPending}
+                  onChange={(ownerId) => {
+                    owner.reset();
+                    owner.mutate({ id: ticketId, ownerId });
+                  }}
+                />
                 {ticket.labels.length > 0 && (
                   <TicketLabels labels={ticket.labels} waitingOn={ticket.waiting_on} />
                 )}
@@ -694,6 +705,7 @@ function TicketDetails({
                 />
               </div>
               <TicketError error={configuration.error} />
+              <TicketError error={owner.error} />
               <TicketApprovalBox
                 ticket={ticket}
                 sessionName={(sessionId) => personaLookup(sessionId)}
@@ -1435,6 +1447,12 @@ function ActivityChange({ event }: { event: TicketEvent }) {
   if (typeof event.payload.cleared_by_label === "string")
     return <>cleared Needs response by adding {event.payload.cleared_by_label}</>;
   const changes = event.payload.changes as Partial<ProjectTicket> | undefined;
+  if (typeof changes?.owner_id === "string")
+    return (
+      <>
+        made <PersonName userId={changes.owner_id} viewer={getCurrentUserId()} /> the owner
+      </>
+    );
   const stage = ticketEventStage(event);
   const fields = Object.keys(changes ?? {})
     .filter((field) => !stage || (field !== "stage_id" && field !== "status"))

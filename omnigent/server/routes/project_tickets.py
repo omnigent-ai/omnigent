@@ -28,6 +28,7 @@ from omnigent.entities.project_ticket import (
     LinkTicketSession,
     MarkTicketSeen,
     RevertDraftRequest,
+    SetTicketOwner,
     TicketActor,
     TicketEventKind,
     TicketLabel,
@@ -986,7 +987,13 @@ def create_project_tickets_router(
         after: str | None = None,
         limit: int = Query(50, ge=1, le=100),
         include_guidance: bool = False,
-        mine: bool = Query(False, description="Only tickets the caller requested."),
+        mine: bool = Query(
+            False,
+            description=(
+                "Only tickets the caller owns: ones handed to them, and ones they requested "
+                "that weren't handed to someone else."
+            ),
+        ),
         completed_since: int | None = Query(
             None,
             ge=0,
@@ -1033,7 +1040,7 @@ def create_project_tickets_router(
             stage_id=stage_id,
             after=after,
             limit=limit,
-            requested_by=who.user_id if mine else None,
+            owned_by=who.user_id if mine else None,
             ticket_ids=finished,
             updated_since=updated_since,
         )
@@ -1615,6 +1622,29 @@ def create_project_tickets_router(
             )
             if current["needs_final_update"]:
                 ticket["next_step"] = FINAL_UPDATE_REMINDER
+        wake(request)
+        return ticket
+
+    @router.put("/{ticket_id}/owner")
+    async def set_ticket_owner(
+        request: Request, project_id: str, ticket_id: str, body: SetTicketOwner
+    ) -> dict[str, Any]:
+        """Hand the ticket to another person: the project's owner or a shared member.
+
+        Any member who can edit tickets may; agents can't. The ticket's ``owner_id``
+        defaults to its requester. Returns the ticket.
+        """
+        if ORCHESTRATION_SOURCE_HEADER in request.headers or (
+            RUNNER_TUNNEL_TOKEN_HEADER in request.headers
+        ):
+            raise OmnigentError(
+                "Only a person can change a ticket's owner", code=ErrorCode.FORBIDDEN
+            )
+        who = await actor(request, project_id)
+        with _storage_errors():
+            ticket = await asyncio.to_thread(
+                store.set_owner, project_id, ticket_id, body.owner_id, who
+            )
         wake(request)
         return ticket
 

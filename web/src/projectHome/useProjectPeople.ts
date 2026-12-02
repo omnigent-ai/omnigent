@@ -13,9 +13,8 @@ export interface ProjectPerson {
   mention: string;
 }
 
-/** The owner and shared members, other than the viewer; empty when nothing is shared. */
-export function useProjectPeople(projectId: string | null, personaNames: readonly string[]) {
-  const viewerId = useViewerId();
+/** The project's owner, then its shared members; empty until they load. */
+export function useProjectMemberIds(projectId: string | null): string[] {
   const shares = useQuery({
     // Shares the sharing dialog's cache entry.
     queryKey: ["project-shares", projectId],
@@ -24,10 +23,18 @@ export function useProjectPeople(projectId: string | null, personaNames: readonl
     staleTime: 60_000,
     retry: false,
   });
-  const ids = shares.data
-    ? [shares.data.owner_user_id, ...shares.data.data.map((share) => share.user_id)]
-    : [];
-  const members = [...new Set(ids.filter((id): id is string => !!id))];
+  return useMemo(() => {
+    const ids = shares.data
+      ? [shares.data.owner_user_id, ...shares.data.data.map((share) => share.user_id)]
+      : [];
+    return [...new Set(ids.filter((id): id is string => !!id))];
+  }, [shares.data]);
+}
+
+/** The owner and shared members, other than the viewer; empty when nothing is shared. */
+export function useProjectPeople(projectId: string | null, personaNames: readonly string[]) {
+  const viewerId = useViewerId();
+  const members = useProjectMemberIds(projectId);
   if (members.length < 2) return [];
   const taken = new Set(personaNames.map((name) => name.toLowerCase()));
   // The server matches a name only when no other member or persona shares it.

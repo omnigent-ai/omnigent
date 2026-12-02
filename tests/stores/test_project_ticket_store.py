@@ -456,7 +456,7 @@ def test_pagination_and_outbox_order(board):
     assert page["total"] == 4 and "total" not in rest
     assert tickets.list(project.id, user_id="alice", stage_id="open")["total"] == 4
     assert tickets.list(project.id, user_id="alice", stage_id="done", limit=2)["total"] == 0
-    assert tickets.list(project.id, user_id="alice", limit=1, requested_by="bob")["total"] == 0
+    assert tickets.list(project.id, user_id="alice", limit=1, owned_by="bob")["total"] == 0
     ticket_id = created[0]["id"]
     for text in ("One", "Two", "Three"):
         tickets.comment(project.id, ticket_id, CommentOnTicket(text=text), actor)
@@ -962,7 +962,7 @@ def test_stage_pages_paginate_once_with_the_last_stage_newest_first_and_move_tog
         assert tickets.get(project.id, ticket["id"], user_id="alice")["stage_id"] == "queued"
 
 
-def test_requester_filter_pages_only_that_requesters_tickets(board):
+def test_owner_filter_pages_only_that_owners_tickets(board):
     tickets, _, project = board
     actor = TicketActor("alice")
     mine = [
@@ -971,22 +971,20 @@ def test_requester_filter_pages_only_that_requesters_tickets(board):
     ]
     tickets.create(project.id, CreateTicket(title="theirs"), actor, requested_by="bob")
 
-    first = tickets.list(
-        project.id, user_id="alice", stage_id="open", limit=2, requested_by="alice"
-    )
+    first = tickets.list(project.id, user_id="alice", stage_id="open", limit=2, owned_by="alice")
     rest = tickets.list(
         project.id,
         user_id="alice",
         stage_id="open",
         limit=2,
         after=first["last_id"],
-        requested_by="alice",
+        owned_by="alice",
     )
     paged = [ticket["id"] for ticket in first["data"] + rest["data"]]
     assert first["has_more"] and not rest["has_more"]
     # Same-second creations order by random id, so compare membership, not order.
     assert len(paged) == len(set(paged)) == 3 and set(paged) == set(mine)
-    bobs = tickets.list(project.id, user_id="alice", requested_by="bob")["data"]
+    bobs = tickets.list(project.id, user_id="alice", owned_by="bob")["data"]
     assert [ticket["title"] for ticket in bobs] == ["theirs"]
     assert len(tickets.list(project.id, user_id="alice")["data"]) == 4
 

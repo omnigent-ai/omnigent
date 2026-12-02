@@ -18171,6 +18171,24 @@
         "title": "SetSharingRequest",
         "type": "object"
       },
+      "SetTicketOwner": {
+        "additionalProperties": false,
+        "description": "Hand a ticket to another person.",
+        "properties": {
+          "owner_id": {
+            "description": "The new owner's sign-in ID: the project's owner or a shared member.",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Owner Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner_id"
+        ],
+        "title": "SetTicketOwner",
+        "type": "object"
+      },
       "ShareProjectRequest": {
         "description": "Body for `POST /v1/projects/{project_id}/shares`.",
         "properties": {
@@ -29268,13 +29286,13 @@
             }
           },
           {
-            "description": "Only tickets the caller requested.",
+            "description": "Only tickets the caller owns: ones handed to them, and ones they requested that weren't handed to someone else.",
             "in": "query",
             "name": "mine",
             "required": false,
             "schema": {
               "default": false,
-              "description": "Only tickets the caller requested.",
+              "description": "Only tickets the caller owns: ones handed to them, and ones they requested that weren't handed to someone else.",
               "title": "Mine",
               "type": "boolean"
             }
@@ -30450,6 +30468,70 @@
           }
         },
         "summary": "Nudge",
+        "tags": [
+          "project tickets"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/tickets/{ticket_id}/owner": {
+      "put": {
+        "description": "Hand the ticket to another person: the project's owner or a shared member.\n\nAny member who can edit tickets may; agents can't. The ticket's `owner_id`\ndefaults to its requester. Returns the ticket.",
+        "operationId": "set_ticket_owner_v1_projects__project_id__tickets__ticket_id__owner_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "title": "Ticket Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetTicketOwner"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Set Ticket Owner V1 Projects  Project Id  Tickets  Ticket Id  Owner Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Ticket Owner",
         "tags": [
           "project tickets"
         ]
