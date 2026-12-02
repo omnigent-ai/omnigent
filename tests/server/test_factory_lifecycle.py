@@ -246,10 +246,10 @@ async def test_deleting_a_factory_project_removes_its_data_first(
     assert all(_factory_rows(db_uri, other_id).values())
 
 
-def test_a_factory_project_needs_the_flag_and_the_opt_in() -> None:
+def test_a_factory_project_needs_the_flag_and_the_opt_in(db_uri: str) -> None:
     allowed: set[str | None] = {"pilot@example.com"}
     runtime = FactoryRuntime(
-        "sqlite://",
+        db_uri,
         enabled_for=lambda owner: owner in allowed,
         access_provider=DefaultProjectAccessProvider(),
     )
@@ -258,12 +258,18 @@ def test_a_factory_project_needs_the_flag_and_the_opt_in() -> None:
         return Project(id=uuid.uuid4().hex, name="P", user_id=owner, created_at=0, config=config)
 
     on = {"factory": {"enabled": True}}
-    assert runtime.project_active(project("pilot@example.com", on))
     assert not runtime.project_active(project("other@example.com", on))
-    assert not runtime.project_active(project("pilot@example.com", {"factory": {}}))
-    assert not runtime.project_active(project("pilot@example.com", {}))
-    # Only the gates were asked; nothing was opened.
     assert runtime._stores == {}
+    with mock_patch.object(SqlAlchemyProjectIdentityStore, "get_identity") as lookup:
+        assert not runtime.project_active(project("pilot@example.com", {"factory": {}}))
+        assert not runtime.project_active(project("pilot@example.com", {}))
+        lookup.assert_not_called()
+        opted_in = project("pilot@example.com", on)
+        lookup.return_value = None
+        assert not runtime.project_active(opted_in)
+        lookup.return_value = object()
+        assert runtime.project_active(opted_in)
+        assert lookup.call_count == 2
 
 
 @pytest.mark.asyncio
