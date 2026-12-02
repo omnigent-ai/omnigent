@@ -391,6 +391,27 @@ def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _forget_space_grants() -> Generator[None, None, None]:
+    """Forget the in-memory space grants after each test that used them.
+
+    They are kept per database URI, and a shared test database keeps its URI while its
+    tables are emptied between tests.
+    """
+    yield
+    grant_store = sys.modules.get("tests.spaces.grant_store")
+    if grant_store is not None:
+        grant_store.reset_space_grants()
+
+
+@pytest.fixture
+def restore_recursion_limit() -> Generator[None, None, None]:
+    """Undo CEL's process-wide recursion-limit change for tests that opt in."""
+    limit = sys.getrecursionlimit()
+    yield
+    sys.setrecursionlimit(limit)
+
+
 @pytest.fixture
 def frozen_recurrence_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep a slow runner from tripping the RRULE search's CPU-time limit.

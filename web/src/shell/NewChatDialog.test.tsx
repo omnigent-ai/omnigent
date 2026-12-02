@@ -1,3 +1,4 @@
+import { EditorView } from "@codemirror/view";
 import * as CodeMirrorModule from "@/components/composer/engine/codeMirrorComposerModule";
 import {
   codeMirrorComposerLoad,
@@ -35,15 +36,19 @@ vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { useConversations as useTestConversations } from "@/hooks/useConversations";
 
-vi.mock("@/hooks/useSidebarData", () => ({
+vi.mock("@/hooks/useSidebarData", async () => ({
   useLoadedConversations: () => useTestConversations(),
   useOptionalLoadedConversations: () => useTestConversations().data,
+  ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(
+    () => useTestConversations().data,
+  ),
 }));
 import { useSkills } from "@/hooks/useSkills";
 
 vi.mock("@/hooks/useSkills", () => ({ useSkills: vi.fn() }));
 import type * as IdentityModule from "@/lib/identity";
 import type * as UseConversationsModule from "@/hooks/useConversations";
+import type * as UseHostsModule from "@/hooks/useHosts";
 import type * as UseSkillsModule from "@/hooks/useSkills";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type * as ChatStoreModule from "@/store/chatStore";
@@ -88,6 +93,7 @@ import {
   NewChatLandingScreen,
   resetLandingDraft,
 } from "./NewChatDialog";
+import { newSessionHoldsSpaceDraft } from "./landingDrafts";
 import {
   useSandboxModelOptions,
   useSandboxUnsupportedAgents,
@@ -295,17 +301,24 @@ vi.mock("@/lib/nativeBridge", async (importOriginal) => ({
   getDesktopFeatures: vi.fn(async () => null),
   connectArcaHost: vi.fn(async () => ({ ok: false })),
 }));
-vi.mock("@/hooks/useHosts", () => ({
-  useHosts: vi.fn(),
-  useHostModelOptions: vi.fn(),
-  fetchHosts: vi.fn(async () => []),
-  // The setup dialog mounts these; default to inert so tests that don't
-  // exercise install / credential-write don't need to wire them up.
-  useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
-  useInstallingHarnesses: vi.fn(() => new Set<string>()),
-  useStoreCredential: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
-  useDetectedCredentials: vi.fn(() => ({ data: [] })),
-}));
+vi.mock("@/hooks/useHosts", async (importOriginal) => {
+  const actual = await importOriginal<typeof UseHostsModule>();
+  const fetchHostsMock = vi.fn(async (_includeSandbox?: boolean): Promise<Host[]> => []);
+  return {
+    useHosts: vi.fn(),
+    useHostModelOptions: vi.fn(),
+    fetchHosts: fetchHostsMock,
+    // The on-demand refresh reads through the mocked fetch; filtering stays real.
+    fetchHostsNow: vi.fn(() => fetchHostsMock(true)),
+    withoutSandboxHosts: actual.withoutSandboxHosts,
+    // The setup dialog mounts these; default to inert so tests that don't
+    // exercise install / credential-write don't need to wire them up.
+    useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
+    useInstallingHarnesses: vi.fn(() => new Set<string>()),
+    useStoreCredential: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
+    useDetectedCredentials: vi.fn(() => ({ data: [] })),
+  };
+});
 // The setup dialog's copyable command rows call copyText; stub it so a click
 // can be asserted without touching the real clipboard.
 const { copyTextMock } = vi.hoisted(() => ({ copyTextMock: vi.fn(() => Promise.resolve()) }));
@@ -1438,6 +1451,12 @@ function LandingNavigationProbe() {
       <button type="button" onClick={() => navigate("?prompt=Another+request")}>
         Open another prompt link
       </button>
+      <button
+        type="button"
+        onClick={() => navigate("?prompt=Start+note%0A%0A%3E+Card+B&prompt_append=%3E+Card+B")}
+      >
+        Open a prompt link that adds to the message
+      </button>
     </>
   );
 }
@@ -1630,6 +1649,67 @@ describe("prompt URL handoff", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open another prompt link" }));
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Another request");
   });
+
+  it("adds a link's added text after the message the viewer edited, or takes its prompt when empty", () => {
+    renderLanding({}, "/?prompt=Start+note%0A%0A%3E+Card+A");
+    const input = () => screen.getByTestId("new-chat-landing-input");
+    // The viewer removed the first quote and wrote their own words.
+    fireEvent.change(input(), { target: { value: "Start note\n\nMy comment" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(input()).toHaveValue("Start note\n\nMy comment\n\n> Card B");
+    expect(screen.getByTestId("landing-location")).not.toHaveTextContent("prompt_append");
+
+    fireEvent.change(input(), { target: { value: "" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(input()).toHaveValue("Start note\n\n> Card B");
+  });
+
+  it("remembers which space's link its draft came from, through edits, until another link replaces it", () => {
+    renderLanding({}, "/?prompt=Start+note&space_start=app-1");
+    // Right away, before any edit: a second Reply then adds to this draft.
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Start note\n\n> Card B");
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "Start note\n\nMy comment" },
+    });
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
+    expect(newSessionHoldsSpaceDraft("app-2")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Open another prompt link" }));
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Another request");
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(false);
+  });
+
+  it.each([
+    ["with nothing here before", null, "Start note\n\n> Card B"],
+    ["after a parked draft", "My edited message", "My edited message\n\n> Card B"],
+  ])(
+    "adds a fresh mount's added text once under React's development replay, %s",
+    (_case, parkedText, expected) => {
+      if (parkedText !== null) {
+        const parked = renderLanding();
+        fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+          target: { value: parkedText },
+        });
+        parked.unmount();
+      }
+      renderLanding(
+        {},
+        "/?prompt=Start+note%0A%0A%3E+Card+B&prompt_append=%3E+Card+B",
+        undefined,
+        true,
+      );
+      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(expected);
+    },
+  );
 
   it("overrides an old draft with a new link, then restores subsequent edits", () => {
     const first = renderLanding();
@@ -4016,7 +4096,7 @@ describe("NewChatLandingScreen", () => {
     expect(screen.getByTestId("new-chat-landing-input")).not.toHaveClass("min-h-[42px]");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveClass("md:min-h-[42px]");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveClass(
-      "max-h-[180px]",
+      "max-h-[min(180px,var(--composer-editor-max-height,180px))]",
       "overflow-y-auto",
       "p-0",
       "text-ui",
@@ -9974,13 +10054,13 @@ describe("NewChatLandingScreen attachments", () => {
   // the user never wanted.
   it("rejects an unsupported attachment instead of attaching it", () => {
     renderLanding();
-    const clip = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const clip = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
       target: { files: [clip] },
     });
-    expect(screen.queryByText("clip.webm")).toBeNull();
+    expect(screen.queryByText("clip.avi")).toBeNull();
     expect(screen.getByTestId("new-chat-landing-attachment-error").textContent).toContain(
-      "archives, office documents, databases, and MP4 videos are supported",
+      "archives, office documents, databases, and MP4, MOV, and WebM videos are supported",
     );
   });
 
@@ -10007,12 +10087,12 @@ describe("NewChatLandingScreen attachments", () => {
     renderLanding();
     const composer = screen.getByTestId("new-chat-landing-composer");
     const ok = new File(["hello"], "notes.txt", { type: "text/plain" });
-    const clip = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const clip = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     fireEvent.drop(composer, { dataTransfer: fileDrag([ok, clip]) });
     expect(screen.getByText("notes.txt")).toBeTruthy();
-    expect(screen.queryByText("clip.webm")).toBeNull();
+    expect(screen.queryByText("clip.avi")).toBeNull();
     expect(screen.getByTestId("new-chat-landing-attachment-error").textContent).toContain(
-      "clip.webm",
+      "clip.avi",
     );
     // Removing the accepted chip clears the stale rejection notice too.
     fireEvent.click(screen.getByRole("button", { name: "Remove notes.txt" }));
@@ -10024,7 +10104,7 @@ describe("NewChatLandingScreen attachments", () => {
     // nothing else clears the notice. Left sticky it reads as a blocker on a
     // composer that can actually be submitted.
     renderLanding();
-    const clip = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const clip = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
       target: { files: [clip] },
     });
@@ -10113,7 +10193,7 @@ describe("NewChatLandingScreen attachments", () => {
     fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
       target: { files: [ok] },
     });
-    const clip = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const clip = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
       target: { files: [clip] },
     });
@@ -10130,7 +10210,7 @@ describe("NewChatLandingScreen attachments", () => {
     await waitFor(() => expect(screen.getByTestId("new-chat-landing-error")).toBeTruthy());
     expect(screen.getByText("notes.txt")).toBeTruthy();
     expect(screen.getByTestId("new-chat-landing-attachment-error")).toBeTruthy();
-    expect(screen.queryByText("clip.webm")).toBeNull();
+    expect(screen.queryByText("clip.avi")).toBeNull();
   });
 });
 
@@ -10268,6 +10348,7 @@ describe("NewChatLandingScreen @-file-mention", () => {
   afterEach(() => {
     cleanup();
     localStorage.clear();
+    resetCodeMirrorComposerLoadForTests();
   });
 
   function input() {
@@ -10386,6 +10467,36 @@ describe("NewChatLandingScreen @-file-mention", () => {
     await waitFor(() => expect(setPendingInitialPromptMock).toHaveBeenCalled());
     const [, payload] = setPendingInitialPromptMock.mock.calls[0]!;
     expect((payload as { text: string }).text).toBe("[Attached: omnigent/cli.py] explain this");
+  });
+
+  it("keeps a tag when text is typed right after its token", async () => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    renderLanding({
+      features: {
+        harness_install: false,
+        codex_plan_at_launch: true,
+        chat_composer_codemirror: true,
+      },
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+    );
+    await waitFor(() =>
+      expect(document.querySelector('[data-composer-engine="codemirror"]')).not.toBeNull(),
+    );
+    act(() => insertComposerText(composerTargetOf(input())!, "@RE"));
+    fireEvent.click(screen.getByTitle("Attach README.md"));
+    expect(composerTargetOf(input())!.value).toBe("@README.md ");
+
+    act(() => {
+      EditorView.findFromDOM(input())!.dispatch({
+        changes: { from: 10, insert: "x" },
+        selection: { anchor: 11 },
+        userEvent: "input.type",
+      });
+    });
+    expect(composerTargetOf(input())!.value).toBe("@README.md x ");
+    expect(screen.getByTestId("composer-mention-token").textContent).toBe("@README.md");
   });
 
   it("suppresses stale parent rows while a drilled directory is still loading", async () => {
@@ -10529,6 +10640,16 @@ describe("NewChatLandingScreen @-file-mention", () => {
       expect(await sentText()).toBe("Ask @Plan");
     });
 
+    it("keeps the parked draft's tags when a link adds text after it on mount", async () => {
+      const parked = renderLanding();
+      tagPlan();
+      parked.unmount();
+      renderLanding({}, "/?prompt=Start+note&prompt_append=%3E+Card+B");
+      expect(input()).toHaveValue("Read @Plan\n\n> Card B");
+      expect(screen.getByTestId("composer-mention-token").textContent).toBe("@Plan");
+      expect(await sentText()).toMatch(/^Read \[Session: "Plan" id=s_parked subagent=no\]/);
+    });
+
     it("drops the tags when a prompt link replaces the text while mounted", async () => {
       renderLanding();
       tagPlan();
@@ -10555,6 +10676,26 @@ describe("NewChatLandingScreen @-file-mention", () => {
     // Retyping the same text without picking it is literal, not the deleted tag.
     fireEvent.change(input(), { target: { value: "read @README.md now", selectionStart: 19 } });
     expect(screen.queryByTestId("composer-mention-token")).not.toBeInTheDocument();
+  });
+
+  it("brings a token deleted with Backspace back, still tagged, on undo", () => {
+    renderLanding();
+    fireEvent.change(input(), { target: { value: "@", selectionStart: 1 } });
+    fireEvent.click(screen.getByTitle("Attach README.md"));
+    fireEvent.change(input(), { target: { value: "Read @README.md", selectionStart: 15 } });
+    fireEvent.keyDown(input(), { key: "Backspace" });
+    expect(screen.queryByTestId("composer-mention-token")).not.toBeInTheDocument();
+
+    // The textarea's own undo reports itself as a historyUndo input.
+    const textarea = input() as HTMLTextAreaElement;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        textarea,
+        "Read @README.md",
+      );
+      textarea.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "historyUndo" }));
+    });
+    expect(screen.getByTestId("composer-mention-token").textContent).toBe("@README.md");
   });
 });
 

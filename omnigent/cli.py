@@ -27,7 +27,17 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from importlib import import_module, resources
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Literal, NoReturn, TypeAlias, cast, get_args
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    BinaryIO,
+    Literal,
+    NoReturn,
+    TextIO,
+    TypeAlias,
+    cast,
+    get_args,
+)
 
 import click
 import psutil
@@ -1313,6 +1323,48 @@ def _default_db_uri() -> str:
     from omnigent.host.local_server import _local_data_dir
 
     return f"sqlite:///{_local_data_dir() / 'chat.db'}"
+
+
+def _default_space_location() -> str:
+    """Default space directory for ``omnigent server`` — ``<data_dir>/spaces``.
+
+    Beside the default database and artifacts, so ``OMNIGENT_DATA_DIR`` isolates
+    spaces too. The config file's ``space_location`` overrides it.
+
+    :returns: e.g. ``"/home/alice/.omnigent/spaces"``.
+    """
+    from omnigent.host.local_server import _local_data_dir
+
+    return str(_local_data_dir() / "spaces")
+
+
+def _warn_retired_gadget_location(cfg: dict[str, Any]) -> None:  # type: ignore[explicit-any]
+    """Warn when a pre-rename config still sets ``gadget_location``.
+
+    The value is ignored: it neither names where spaces are kept nor falls back
+    to the old gadget directory. :func:`_space_location` and the account
+    migration both read the server config, so both warn through this.
+    """
+    if "gadget_location" in cfg:
+        logging.getLogger(__name__).warning(
+            "gadget_location has been retired; use space_location (the old value is ignored)"
+        )
+
+
+def _space_location(cfg: dict[str, Any], config_path: str | None) -> str:  # type: ignore[explicit-any]
+    """Where ``omnigent server`` keeps spaces for this config.
+
+    The config's ``space_location``, relative to the config file, or the default.
+
+    :param cfg: The server config, as :func:`_load_config` reads it.
+    :param config_path: The config file it came from, or ``None``.
+    :returns: e.g. ``"/srv/omnigent/spaces"``.
+    """
+    _warn_retired_gadget_location(cfg)
+    location = cfg.get("space_location") or _default_space_location()
+    if config_path and not Path(location).is_absolute():
+        location = str(Path(config_path).parent / location)
+    return location
 
 
 def _default_artifact_location() -> str:
@@ -5015,6 +5067,16 @@ def server(
 
         preference_store = SqlAlchemyPreferenceStore(db_uri, authority_id=authority_id)
     artifact_store = _create_artifact_store(art_loc)
+    from omnigent.stores.space_store.local import LocalSpaceStore
+
+    space_location = _space_location(cfg, config_path)
+    # With spaces off the store does no cleanup and touches nothing until a deleted account
+    # notes its spaces' cleanup, which waits until spaces are on again.
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    space_store = LocalSpaceStore(
+        space_location, maintain=resolve_feature_flags().enabled(Feature.SPACES)
+    )
 
     # Initialize the runtime with store references so workflow code
     # can access them via getter functions (get_agent_cache(), etc.).
@@ -5225,6 +5287,7 @@ def server(
         project_store=project_store,
         preference_store=preference_store,
         memory_store=memory_store,
+        space_store=space_store,
         auth_provider=auth_provider,
         host_store=host_store,
         account_store=account_store,
@@ -7640,6 +7703,7 @@ def session(ctx: click.Context) -> None:
 
     \b
     Examples:
+      omnigent session create --agent claude -m "Fix the flaky test"
       omnigent session export --id conv_abc123
       omnigent session export --id conv_abc123 --output transcript.jsonl
       omnigent session export --id conv_abc123 --server https://myserver.com
@@ -8006,6 +8070,184 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
 
     new_id = created.get("id") or created.get("session_id")
     click.echo(f"Imported {len(initial_items)} item(s) into {new_id}")
+
+
+@session.command("create")
+@click.option(
+    "--agent",
+    default=None,
+    metavar="NAME",
+    help="Native agent to run, as `omnigent <agent>` names it, e.g. claude or codex.",
+)
+@click.option(
+    "--agent-id",
+    default=None,
+    metavar="AGENT_ID",
+    help="Run a registered agent by id instead of a native one.",
+)
+@click.option("--title", default=None, help="Session title.")
+@click.option(
+    "--project-id",
+    default=None,
+    metavar="PROJECT_ID",
+    help="File the session in this project. Its saved agent and workspace apply "
+    "unless you pass --agent/--agent-id or --workspace.",
+)
+@click.option("--model", default=None, help="Model for the session, e.g. claude-sonnet-4-6.")
+@click.option("--reasoning-effort", default=None, help="Reasoning effort, e.g. high.")
+@click.option(
+    "--permission-mode",
+    default=None,
+    help="Permission mode in the agent's own terms, e.g. auto for Claude. Modes "
+    "that skip approval are refused.",
+)
+@click.option(
+    "--workspace",
+    default=None,
+    metavar="DIR",
+    help="Directory the session works in. Defaults to the project's saved "
+    "workspace, else the current directory.",
+)
+@click.option(
+    "--host-id",
+    default=None,
+    metavar="HOST_ID",
+    help="Run on another connected host you own instead of this machine. Needs "
+    "--workspace, an absolute path on that host.",
+)
+@click.option("-m", "--message", default=None, help="First message to queue.")
+@click.option(
+    "--message-file",
+    type=click.File("r", encoding="utf-8"),
+    default=None,
+    help="Read the first message from FILE ('-' for stdin).",
+)
+@click.option(
+    "--server",
+    default=None,
+    help="Omnigent server URL. Defaults to the configured server, or a local one.",
+)
+@click.option("--json", "json_output", is_flag=True, help="Print the result as JSON.")
+def session_create(
+    agent: str | None,
+    agent_id: str | None,
+    title: str | None,
+    project_id: str | None,
+    model: str | None,
+    reasoning_effort: str | None,
+    permission_mode: str | None,
+    workspace: str | None,
+    host_id: str | None,
+    message: str | None,
+    message_file: TextIO | None,
+    server: str | None,
+    json_output: bool,
+) -> None:
+    """Create a session without a terminal, queue its first message, and print its id.
+
+    The session runs on this machine's host, which is started if needed, unless
+    --host-id names another connected host you own. It is created as you, the
+    same as starting a session in the web UI, so the server's host, workspace
+    and permission-mode checks apply. The command exits once the message is
+    queued; open the session in the web UI or with `omnigent claude --resume`
+    to follow it.
+
+    \b
+    Examples:
+      omnigent session create --agent claude --title "Fix flaky test" -m "Fix tests/test_x.py"
+      omnigent session create --agent codex --project-id proj_123 --message-file task.md
+      id=$(omnigent session create --agent claude --permission-mode auto --message-file -)
+    """
+    import httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.session_create_cli import (
+        ScriptedSession,
+        create_session,
+        project_has_saved_workspace,
+        queue_message,
+        resolve_agent_id,
+        wait_for_local_host,
+    )
+
+    if message is not None and message_file is not None:
+        raise click.UsageError("Pass --message or --message-file, not both.")
+    text = message_file.read() if message_file is not None else message
+    if text is not None and not text.strip():
+        raise click.UsageError("The first message is empty.")
+    resolved_agent_id = resolve_agent_id(agent=agent, agent_id=agent_id, project_id=project_id)
+    if host_id is not None and workspace is None:
+        raise click.UsageError("--host-id needs --workspace, an absolute path on that host.")
+    if host_id is not None and workspace is not None and not workspace.startswith("/"):
+        raise click.UsageError("--workspace must be an absolute path on the --host-id host.")
+    if host_id is None and workspace is not None:
+        workspace = str(Path(workspace).expanduser().resolve())
+
+    cfg = _load_effective_config()
+    if host_id is None:
+        from omnigent.host.identity import load_or_create_host_identity
+
+        # Running here needs this machine's host daemon connected to the server.
+        base_url = _ensure_backend(server if server is not None else cfg.get("server"))
+        host_id = load_or_create_host_identity().host_id
+        wait_for_local_host(
+            base_url.rstrip("/"),
+            _remote_headers(server_url=base_url.rstrip("/"), host_id=host_id),
+            host_id,
+        )
+    else:
+        attach_url = _resolve_attach_server(server, cfg.get("server"))
+        if attach_url is None:
+            raise click.ClickException(
+                "No Omnigent server to create the session on: pass --server, or set "
+                "the server in your config."
+            )
+        base_url = attach_url
+    base_url = base_url.rstrip("/")
+
+    with httpx.Client(
+        base_url=base_url,
+        # Session requests must reach the replica holding the host's tunnel.
+        headers=_remote_headers(server_url=base_url, host_id=host_id),
+        trust_env=_trust_env_for(base_url),
+    ) as client:
+        if workspace is None and (
+            project_id is None or not project_has_saved_workspace(client, project_id)
+        ):
+            workspace = str(Path.cwd().resolve())
+        spec = ScriptedSession(
+            agent_id=resolved_agent_id,
+            host_id=host_id,
+            workspace=workspace,
+            title=title,
+            project_id=project_id,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            permission_mode=permission_mode,
+        )
+        session_id = create_session(client, spec)
+
+        def _report(message_queued: bool) -> None:
+            if not json_output:
+                click.echo(session_id)
+                return
+            from omnigent.conversation_browser import conversation_url
+
+            result = {
+                "session_id": session_id,
+                "url": conversation_url(base_url, session_id),
+                "message_queued": message_queued,
+            }
+            click.echo(json.dumps(result))
+
+        try:
+            if text is not None:
+                queue_message(client, session_id, text)
+        except click.ClickException:
+            # Name the half-created session on stdout so a script can clean it up.
+            _report(False)
+            raise
+    _report(text is not None)
 
 
 # Shared option help for ``run`` and the harness commands. These are the same
@@ -13004,6 +13246,70 @@ def debug_db_upgrade(url: str) -> None:
     click.echo("Upgrade complete.")
 
 
+def _migration_space_location(
+    space_dir: str | None, config_path: str | None, no_spaces: bool
+) -> str | None:
+    """The space directory ``migrate-accounts-to-oidc`` checks, or ``None`` for none.
+
+    The server's own location, from --space-dir or a --config that sets
+    space_location; a config without one is refused, since its default depends on the
+    server's data directory. With none of the options (the command's form from before
+    spaces) this machine's default directory is checked when it exists, and a warning
+    says spaces went unchecked when it doesn't.
+
+    :param space_dir: ``--space-dir``, which must exist.
+    :param config_path: ``--config``, the server's config file.
+    :param no_spaces: ``--no-spaces``: the server never kept spaces.
+    :returns: The directory to check; ``None`` with ``--no-spaces``. A configured
+        location that doesn't exist holds no spaces, so the caller skips it.
+    :raises click.UsageError: When a given option can't establish the location.
+    """
+    if no_spaces and (space_dir is not None or config_path is not None):
+        raise click.UsageError("--no-spaces can't be combined with --config or --space-dir")
+    if no_spaces:
+        return None
+    if space_dir is not None:
+        # A typo would otherwise skip the space check.
+        if not Path(space_dir).is_dir():
+            raise click.BadParameter(
+                f"{space_dir!r} is not a directory", param_hint="'--space-dir'"
+            )
+        return space_dir
+    if config_path is not None:
+        cfg = _load_config(config_path)
+        if cfg.get("space_location"):
+            # Warns about a retired gadget_location alongside resolving the location.
+            location = _space_location(cfg, config_path)
+            if not Path(location).is_dir():
+                raise click.BadParameter(
+                    f"the config's space_location {location!r} is not a directory",
+                    param_hint="'--config'",
+                )
+            return location
+        # A config without space_location never reaches _space_location's warning.
+        _warn_retired_gadget_location(cfg)
+        # The default is under the data directory, which this process can't see the
+        # server's value of, so a guess could skip the check.
+        raise click.UsageError(
+            "the config doesn't set space_location, so where the server keeps spaces "
+            "depends on its data directory: pass --space-dir with the server's space "
+            "directory, or --no-spaces if it never kept any"
+        )
+    # None of them, as before spaces existed: check this machine's default directory when
+    # it is there, and otherwise say plainly that spaces went unchecked.
+    location = _default_space_location()
+    if Path(location).is_dir():
+        return location
+    click.echo(
+        f"WARNING: no space directory at {location}, so space owners were not checked. "
+        "If the server keeps spaces elsewhere, pass --space-dir with its space directory "
+        "(or --config with a config that sets space_location) before running with --commit; "
+        "pass --no-spaces to silence this for a server that never kept any.",
+        err=True,
+    )
+    return None
+
+
 @debug.command("migrate-accounts-to-oidc")
 @click.argument("url")
 @click.option(
@@ -13036,12 +13342,37 @@ def debug_db_upgrade(url: str) -> None:
     "distinct user (merges admin rights). Off by default to avoid "
     "accidental privilege merges.",
 )
+@click.option(
+    "--config",
+    "-c",
+    "config_path",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="The config file the server runs with (`omnigent server --config`). Its "
+    "space_location is where the server's spaces are checked, so users with spaces are "
+    "refused rather than cut off from them. Without one, pass --space-dir or --no-spaces.",
+)
+@click.option(
+    "--space-dir",
+    default=None,
+    metavar="DIR",
+    help="The server's space directory, overriding --config. It must exist.",
+)
+@click.option(
+    "--no-spaces",
+    is_flag=True,
+    default=False,
+    help="The server never kept spaces, so there is no space directory to check.",
+)
 def debug_migrate_accounts_to_oidc(
     url: str,
     maps: tuple[str, ...],
     domain: str | None,
     commit: bool,
     force: bool,
+    config_path: str | None,
+    space_dir: str | None,
+    no_spaces: bool,
 ) -> None:
     """Remap user identities when switching the accounts provider to OIDC.
 
@@ -13059,11 +13390,22 @@ def debug_migrate_accounts_to_oidc(
     \b
     Examples:
       # Dry run: append the org domain to every username
-      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --domain example.com
+      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --domain example.com \\
+        --space-dir /data/spaces
       # Apply it
-      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --domain example.com --commit
+      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --domain example.com \\
+        --space-dir /data/spaces --commit
       # Explicit per-user mapping (add --commit to apply)
-      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --map alice=alice@corp.com
+      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --map alice=alice@corp.com \\
+        --space-dir /data/spaces
+
+    Spaces are not moved: a user who owns spaces or has pinned ones is
+    refused, and their rows stay as they are. Delete or hand off those
+    spaces first, then run it again. Say where the server keeps them
+    with --config (when it sets space_location) or --space-dir, or pass
+    --no-spaces for a server that never kept any. With none of these it
+    checks this machine's default space directory, or warns that spaces
+    went unchecked when there is none.
 
     \b
     IMPORTANT: always back up your database before running with
@@ -13091,7 +13433,16 @@ def debug_migrate_accounts_to_oidc(
         if not mapping:
             raise click.UsageError("nothing to migrate: pass --domain DOMAIN and/or --map OLD=NEW")
 
-        report = remap_identities(engine, mapping, dry_run=not commit, force=force)
+        space_location = _migration_space_location(space_dir, config_path, no_spaces)
+        space_store = None
+        if space_location is not None:
+            from omnigent.stores.space_store.local import LocalSpaceStore
+
+            # Read only: no cleanup step, no directories made and no index repairs.
+            space_store = LocalSpaceStore(space_location, maintain=False, read_only=True)
+        report = remap_identities(
+            engine, mapping, dry_run=not commit, force=force, space_store=space_store
+        )
     finally:
         engine.dispose()
 
@@ -13130,6 +13481,11 @@ def debug_migrate_accounts_to_oidc(
         click.echo(
             "  REFUSED (NEW id already exists — re-run with --force to merge): "
             + ", ".join(report.refused)
+        )
+    if report.refused_spaces:
+        click.echo(
+            "  REFUSED (has spaces this remap can't move — delete or hand them off, then "
+            "re-run): " + ", ".join(report.refused_spaces)
         )
 
     if not report.committed:

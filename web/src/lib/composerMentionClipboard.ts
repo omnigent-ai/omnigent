@@ -42,7 +42,7 @@ export function copyMentionSelection(
   to: number,
   mentions: TaggedMentions,
 ): boolean {
-  const inline = composerInlineMentions(mentions.files, mentions.sessions, null);
+  const inline = composerInlineMentions(mentions, null);
   const markers = new Map(inline.map((mention) => [mention.token, mention.marker]));
   const ranges = findMentionTokens(text, [...markers.keys()]).filter(
     (range) => range.start >= from && range.end <= to,
