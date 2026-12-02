@@ -95,7 +95,10 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
 )
-from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
+    PERMISSION_LAUNCH_ARGS,
+)
 from omnigent.native.session_todos import validate_session_todos
 from omnigent.policies.types import EvaluationContext
 from omnigent.runner.identity import (
@@ -142,6 +145,10 @@ from omnigent.server.managed_hosts import (
     ManagedLaunchTracker,
     ManagedSandboxDeployment,
     RepoWorkspace,
+)
+from omnigent.server.role_session_modes import (
+    disallowed_role_launch_arg,
+    with_explicit_default_mode,
 )
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
@@ -2895,6 +2902,8 @@ async def _persist_external_permission_mode_change(
     conv: Conversation,
     body: SessionEventInput,
     conversation_store: ConversationStore,
+    *,
+    role_session: bool = False,
 ) -> None:
     """
     Persist a pane-observed claude-native permission mode as a session label.
@@ -2908,6 +2917,8 @@ async def _persist_external_permission_mode_change(
     :param body: Event body; ``data.permission_mode`` must be a mode the pane
         footer can report (the switchable modes plus ``bypassPermissions``).
     :param conversation_store: Store used to upsert the mode label.
+    :param role_session: Whether the session is a project's Lead or a role session,
+        which never keeps a mode that skips approvals for its next launch.
     :returns: None.
     :raises OmnigentError: If ``data.permission_mode`` is missing or unsupported.
     """
@@ -2933,17 +2944,26 @@ async def _persist_external_permission_mode_change(
             "external_permission_mode_change requires data.initial_observation to be a boolean",
             code=ErrorCode.INVALID_INPUT,
         )
-    merged_args = _merge_claude_permission_launch_args(
-        conv.terminal_launch_args,
-        mode,
-        add_if_missing=not initial_observation,
-    )
-    if conv.terminal_launch_args != merged_args:
-        await asyncio.to_thread(
-            conversation_store.update_conversation,
+    if role_session and mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        # The label still shows the live mode; the next launch keeps the saved one.
+        _logger.warning(
+            "Session %s: not keeping the reported mode %r for the next launch of a "
+            "Lead or role session",
             session_id,
-            terminal_launch_args=merged_args,
+            mode,
         )
+    else:
+        merged_args = _merge_claude_permission_launch_args(
+            conv.terminal_launch_args,
+            mode,
+            add_if_missing=not initial_observation,
+        )
+        if conv.terminal_launch_args != merged_args:
+            await asyncio.to_thread(
+                conversation_store.update_conversation,
+                session_id,
+                terminal_launch_args=merged_args,
+            )
     if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) == mode:
         return
     await asyncio.to_thread(
@@ -2959,6 +2979,8 @@ async def _persist_external_codex_approval_mode_change(
     conv: Conversation,
     body: SessionEventInput,
     conversation_store: ConversationStore,
+    *,
+    role_session: bool = False,
 ) -> None:
     """Persist a Codex-observed approval change (from a TUI ``/permissions`` switch).
 
@@ -2967,6 +2989,9 @@ async def _persist_external_codex_approval_mode_change(
     row) and ``approval_mode`` (the runtime ``/permissions`` preset, stamped on
     the read-back label + published live so the web picker tracks the TUI). Both
     are optional but at least one must be present.
+
+    A Lead or role session (*role_session*) never keeps a reported mode that skips
+    approvals for its next launch, and its saved args keep naming a mode.
     """
     raw_args = body.data.get("terminal_launch_args")
     raw_mode = body.data.get("approval_mode")
@@ -2994,12 +3019,27 @@ async def _persist_external_codex_approval_mode_change(
                 f"invalid terminal_launch_args: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
-        if conv.terminal_launch_args != terminal_launch_args:
-            await asyncio.to_thread(
-                conversation_store.update_conversation,
+        if role_session and (
+            raw_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+            or disallowed_role_launch_arg(permission_args or []) is not None
+        ):
+            _logger.warning(
+                "Session %s: not keeping the reported Codex mode %r for the next launch "
+                "of a Lead or role session",
                 session_id,
-                terminal_launch_args=terminal_launch_args,
+                raw_mode or permission_args,
             )
+        else:
+            if role_session:
+                terminal_launch_args = with_explicit_default_mode(
+                    "codex-native", terminal_launch_args
+                )
+            if conv.terminal_launch_args != terminal_launch_args:
+                await asyncio.to_thread(
+                    conversation_store.update_conversation,
+                    session_id,
+                    terminal_launch_args=terminal_launch_args,
+                )
     if raw_mode is None:
         return
     if raw_mode not in CODEX_NATIVE_PERMISSION_VALUES:

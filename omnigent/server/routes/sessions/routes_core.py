@@ -133,6 +133,7 @@ from omnigent.server.role_session_modes import (
     is_role_session_create,
     refuse_role_session_skip_mode,
     refuse_role_session_start,
+    with_explicit_default_mode,
 )
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -4439,6 +4440,17 @@ def register_core_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        # A Lead or role session's new args keep naming a mode for its next launch.
+        if terminal_launch_args is not None and await is_role_session(
+            conv, project_store, conversation_store, user_id=user_id
+        ):
+            role_harness = await asyncio.to_thread(
+                _permission_harness_for_session,
+                conv,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+            terminal_launch_args = with_explicit_default_mode(role_harness, terminal_launch_args)
         previous_runner_id = conv.runner_id
         previous_runner_binding = conv
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)

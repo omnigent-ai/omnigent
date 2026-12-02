@@ -122,6 +122,7 @@ from omnigent.server.failed_status_diagnostics import (
     failed_status_intake_attributes,
 )
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
+from omnigent.server.role_session_modes import is_role_session
 from omnigent.server.role_side_chat import refuse_role_side_chat, refuse_role_side_chat_message
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
@@ -3380,6 +3381,9 @@ def register_events_routes(
                 conv,
                 body,
                 conversation_store,
+                role_session=await is_role_session(
+                    conv, project_store, conversation_store, user_id=user_id
+                ),
             )
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_TITLE_TYPE:
@@ -3415,6 +3419,9 @@ def register_events_routes(
                 conv,
                 body,
                 conversation_store,
+                role_session=await is_role_session(
+                    conv, project_store, conversation_store, user_id=user_id
+                ),
             )
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_TODOS_TYPE:

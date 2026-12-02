@@ -349,3 +349,136 @@ async def test_ordinary_sessions_still_switch_into_a_skipping_mode(
     )
     assert switched.status_code == 200, switched.text
     assert switched.json()["terminal_launch_args"] == ["--dangerously-skip-permissions"]
+
+
+CODEX_ARGS = PERMISSION_LAUNCH_ARGS["codex-native"]
+CLAUDE_MODE_LABEL = "omnigent.claude_native.permission_mode"
+CODEX_MODE_LABEL = "omnigent.codex_native.approval_mode"
+
+
+async def _report(client: httpx.AsyncClient, session_id: str, event: str, data: dict) -> None:
+    """Post what the session's runner saw in its terminal."""
+    response = await client.post(
+        f"/v1/sessions/{session_id}/events", json={"type": event, "data": data}
+    )
+    assert response.status_code == 202, response.text
+
+
+@pytest.mark.parametrize("target", ["role", "lead"])
+async def test_a_reported_skip_mode_is_never_kept_for_a_roles_next_launch(
+    project_client: httpx.AsyncClient, db_uri: str, target: str
+) -> None:
+    """A switch made inside the terminal shows live but isn't saved for the next launch."""
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    pm = (await project_client.post(identities, json={"name": "PM", "instructions": "x"})).json()
+    session_id = pm["active_session_id"] if target == "role" else created["main_session_id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    saved = conversations.get_conversation(session_id).terminal_launch_args
+    assert saved == CLAUDE_ARGS["default"]
+    for mode in ("bypassPermissions", "dontAsk"):
+        await _report(
+            project_client,
+            session_id,
+            "external_permission_mode_change",
+            {"permission_mode": mode, "initial_observation": False},
+        )
+        after = conversations.get_conversation(session_id)
+        assert after.terminal_launch_args == saved
+        assert after.labels[CLAUDE_MODE_LABEL] == mode
+    # A mode that keeps approvals is still saved for the next launch.
+    await _report(
+        project_client,
+        session_id,
+        "external_permission_mode_change",
+        {"permission_mode": "auto", "initial_observation": False},
+    )
+    assert conversations.get_conversation(session_id).terminal_launch_args == CLAUDE_ARGS["auto"]
+
+
+async def test_an_ordinary_session_still_keeps_a_reported_skip_mode(
+    project_client: httpx.AsyncClient, project_agents, db_uri: str
+) -> None:
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    agent = project_agents.get_by_name("claude-native-ui")
+    worker = (
+        await project_client.post(
+            "/v1/sessions", json={"agent_id": agent.id, "project_id": created["id"]}
+        )
+    ).json()
+    await _report(
+        project_client,
+        worker["id"],
+        "external_permission_mode_change",
+        {"permission_mode": "bypassPermissions", "initial_observation": False},
+    )
+    stored = SqlAlchemyConversationStore(db_uri).get_conversation(worker["id"])
+    assert stored.terminal_launch_args == CLAUDE_ARGS["bypassPermissions"]
+
+
+async def test_a_codex_roles_next_launch_keeps_no_reported_full_access(
+    project_client: httpx.AsyncClient, project_agents, db_uri: str
+) -> None:
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    codex = project_agents.get_by_name("codex-native-ui")
+    pm = (
+        await project_client.post(
+            f"/v1/projects/{created['id']}/identities",
+            json={"name": "PM", "instructions": "x", "agent_id": codex.id},
+        )
+    ).json()
+    session_id = pm["active_session_id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    assert (
+        conversations.get_conversation(session_id).terminal_launch_args
+        == (CODEX_ARGS["ask-for-approval"])
+    )
+    await _report(
+        project_client,
+        session_id,
+        "external_codex_approval_mode_change",
+        {"terminal_launch_args": CODEX_ARGS["full-access"], "approval_mode": "full-access"},
+    )
+    after = conversations.get_conversation(session_id)
+    assert after.terminal_launch_args == CODEX_ARGS["ask-for-approval"]
+    assert after.labels[CODEX_MODE_LABEL] == "full-access"
+    # Codex's own default reports no args; the next launch still names it.
+    await _report(
+        project_client,
+        session_id,
+        "external_codex_approval_mode_change",
+        {"terminal_launch_args": [], "approval_mode": "ask-for-approval"},
+    )
+    assert (
+        conversations.get_conversation(session_id).terminal_launch_args
+        == (CODEX_ARGS["ask-for-approval"])
+    )
+    await _report(
+        project_client,
+        session_id,
+        "external_codex_approval_mode_change",
+        {"terminal_launch_args": CODEX_ARGS["approve-for-me"], "approval_mode": "approve-for-me"},
+    )
+    assert (
+        conversations.get_conversation(session_id).terminal_launch_args
+        == (CODEX_ARGS["approve-for-me"])
+    )
+
+
+async def test_editing_a_roles_args_keeps_its_mode_named(
+    project_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """New args that choose no mode still start the next launch in the named default."""
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    pm = (await project_client.post(identities, json={"name": "PM", "instructions": "x"})).json()
+    for session_id in (pm["active_session_id"], created["main_session_id"]):
+        edited = await project_client.patch(
+            f"/v1/sessions/{session_id}", json={"terminal_launch_args": ["--model", "m1"]}
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["terminal_launch_args"] == ["--model", "m1", *CLAUDE_ARGS["default"]]
+        cleared = await project_client.patch(
+            f"/v1/sessions/{session_id}", json={"terminal_launch_args": []}
+        )
+        assert cleared.json()["terminal_launch_args"] == CLAUDE_ARGS["default"]
