@@ -75,10 +75,12 @@ class AgentSessionScope:
     def _lineage(self, conversation: Any, cache: dict[str, Any]) -> list[Any] | None:
         """Return at most 32 ancestors, or None if the root cannot be reached."""
         chain = [conversation]
-        while chain[-1].parent_conversation_id:
+        while parent_id := (
+            chain[-1].parent_conversation_id or getattr(chain[-1], "side_chat_parent_id", None)
+        ):
             if len(chain) >= _MAX_LINEAGE:
                 return None
-            parent = self._get(chain[-1].parent_conversation_id, cache)
+            parent = self._get(parent_id, cache)
             if parent is None or any(parent.id == seen.id for seen in chain):
                 return None
             chain.append(parent)
@@ -284,7 +286,10 @@ class AgentSessionScope:
                 and isinstance(connection, Request)
                 and path.rstrip("/").endswith(session_id)
             ):
-                body = await connection.json()
+                try:
+                    body = await connection.json()
+                except ValueError:
+                    return  # Leave malformed bodies to the route's request validation.
                 if isinstance(body, dict) and {
                     "project_id",
                     "nest_source_id",
@@ -329,7 +334,10 @@ class AgentSessionScope:
                 and path.endswith("/browser/action_request")
                 and isinstance(connection, Request)
             ):
-                body = await connection.json()
+                try:
+                    body = await connection.json()
+                except ValueError:
+                    return  # Leave malformed bodies to the route's request validation.
                 if (
                     isinstance(body, dict)
                     and isinstance(body.get("action"), str)

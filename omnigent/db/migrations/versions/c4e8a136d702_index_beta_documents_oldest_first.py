@@ -40,18 +40,20 @@ def _publish_schema_changes() -> None:
         bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
 
 
-def _postgres_index_valid() -> bool | None:
+def _postgres_index() -> tuple[bool, str] | None:
     return (
         op.get_bind()
         .execute(
             sa.text(
-                "SELECT i.indisvalid FROM pg_index i "
+                "SELECT i.indisvalid, n.nspname FROM pg_index i "
                 "JOIN pg_class c ON c.oid = i.indexrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
                 "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name"
             ),
             {"table": _TABLE, "name": _NEW_INDEX},
         )
-        .scalar()
+        .tuples()
+        .one_or_none()
     )
 
 
@@ -62,10 +64,12 @@ def upgrade() -> None:
     if bind.dialect.name == "postgresql":
         # Inspect inside the block so the read cannot start an unowned transaction.
         with op.get_context().autocommit_block():
-            valid = _postgres_index_valid()
-            if valid is False:
-                op.drop_index(_NEW_INDEX, table_name=_TABLE, postgresql_concurrently=True)
-            if valid is not True:
+            index = _postgres_index()
+            if index is not None and not index[0]:
+                op.drop_index(
+                    _NEW_INDEX, table_name=_TABLE, schema=index[1], postgresql_concurrently=True
+                )
+            if index is None or not index[0]:
                 op.create_index(_NEW_INDEX, _TABLE, _COLUMNS, postgresql_concurrently=True)
     elif not sa.inspect(bind).has_index(_TABLE, _NEW_INDEX):
         op.create_index(_NEW_INDEX, _TABLE, _COLUMNS)
@@ -76,6 +80,10 @@ def downgrade() -> None:
     """Remove only the oldest-first index, retaining documents and their expiry index."""
     _publish_schema_changes()
     # A downgrade may run in a caller-owned transaction that Alembic cannot commit.
-    if sa.inspect(op.get_bind()).has_index(_TABLE, _NEW_INDEX):
+    if op.get_bind().dialect.name == "postgresql":
+        index = _postgres_index()
+        if index is not None:
+            op.drop_index(_NEW_INDEX, table_name=_TABLE, schema=index[1])
+    elif sa.inspect(op.get_bind()).has_index(_TABLE, _NEW_INDEX):
         op.drop_index(_NEW_INDEX, table_name=_TABLE)
         _publish_schema_changes()

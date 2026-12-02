@@ -101,7 +101,18 @@ def downgrade() -> None:
     ):
         # Keep batch replacement and the version stamp in one physical transaction.
         bind.exec_driver_sql("BEGIN")
-    if sa.inspect(bind).has_index(_TABLE, _INDEX):
+    if bind.dialect.name == "postgresql":
+        index = bind.execute(
+            sa.text(
+                "SELECT i.indexrelid::regclass::text FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name"
+            ),
+            {"table": _TABLE, "name": _INDEX},
+        ).scalar()
+        if index:
+            op.execute(f"DROP INDEX {index}")
+    elif sa.inspect(bind).has_index(_TABLE, _INDEX):
         op.drop_index(_INDEX, table_name=_TABLE)
     if "project_id" in {column["name"] for column in sa.inspect(bind).get_columns(_TABLE)}:
         with op.batch_alter_table(_TABLE) as batch:

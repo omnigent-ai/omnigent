@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from unittest.mock import Mock
 
 import pytest
@@ -173,5 +174,5 @@ def test_retention_and_eviction_plans_use_ordered_indexes(engine: Engine, worklo
             str(tuple(row))
             for row in connection.exec_driver_sql(prefix + str(compiled), parameters)
         )
-    assert expected in plan, plan
-    assert "filesort" not in plan.lower() and "temp b-tree" not in plan.lower(), plan
+    assert re.search(rf"\b{re.escape(expected)}\b", plan), plan
+    assert not re.search(r"\bsort\b|filesort|temp b-tree", plan, re.IGNORECASE), plan

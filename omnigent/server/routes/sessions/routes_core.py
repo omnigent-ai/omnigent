@@ -5926,7 +5926,11 @@ def register_core_routes(
                 project_store=project_store,
             )
         except OmnigentError as exc:
-            if source_project_id is None or exc.code != ErrorCode.NOT_FOUND:
+            if (
+                agent_scope_enabled(request)
+                or source_project_id is None
+                or exc.code != ErrorCode.NOT_FOUND
+            ):
                 raise
         else:
             fork_project_id = fork_resolution.project_id
