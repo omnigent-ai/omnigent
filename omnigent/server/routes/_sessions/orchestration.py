@@ -463,6 +463,7 @@ from omnigent.stores.conversation_store import (
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -13308,14 +13309,8 @@ async def _create_session_from_existing_agent(
     body = project_resolution.body
     project_id = project_resolution.project_id
     project_identity_id = project_resolution.project_identity_id
-    if project_identity_id is not None:
-        from omnigent.factory.role_launch import require_role_labels
-
-        require_role_labels(body.labels)
     # Set when another start of the same identity bound its session first.
     taken_by: str | None = None
-    # Roles take explicit identity or request modes, never a starter's mode.
-    inherits_modes = project_identity_id is None
     if (
         project_id is None
         and created_by_project_id is not None
@@ -13441,6 +13436,21 @@ async def _create_session_from_existing_agent(
             conversation_store,
         )
 
+    from omnigent.factory.role_launch import require_role_labels, role_requires_approval
+
+    _parent_for_routing = (
+        await asyncio.to_thread(conversation_store.get_conversation, body.parent_session_id)
+        if body.parent_session_id is not None
+        else None
+    )
+    approval_required = project_identity_id is not None or any(
+        session is not None and role_requires_approval(session.labels)
+        for session in (_parent_for_routing, created_by)
+    )
+    inherits_modes = not approval_required
+    if approval_required:
+        require_role_labels(body.labels)
+
     sandbox_profile = await prepare_profile(
         request, body, user_id=user_id, inherited_session_id=body.parent_session_id
     )
@@ -13463,12 +13473,12 @@ async def _create_session_from_existing_agent(
         )
     # An identity's session runs with the owner's credentials, so whatever runs in it,
     # the named sub-agent or the agent, must keep approval, whoever named it.
-    if project_identity_id is not None and factory is not None:
-        from omnigent.factory.agent_rules import require_agent_keeps_approval
+    if approval_required:
+        from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
 
         await asyncio.to_thread(
-            require_agent_keeps_approval,
-            factory,
+            require_cached_agent_keeps_approval,
+            agent_cache,
             agent,
             "an identity's session",
             sub_agent_name=body.sub_agent_name,
@@ -13526,11 +13536,7 @@ async def _create_session_from_existing_agent(
     # lost its terminal labels (skipped for forced-auto children below). Those
     # children route in their own family instead.
     _force_auto_for_child = False
-    _parent_for_routing: Conversation | None = None
     if body.parent_session_id is not None:
-        _parent_for_routing = await asyncio.to_thread(
-            conversation_store.get_conversation, body.parent_session_id
-        )
         if (
             _parent_for_routing is not None
             and subagent_routing_enabled(_parent_for_routing.subagent_routing_override)
@@ -13806,7 +13812,7 @@ async def _create_session_from_existing_agent(
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
-    if project_identity_id is not None:
+    if approval_required:
         from omnigent.factory.role_launch import role_permission_args
 
         permission_launch_args = role_permission_args(selected_harness, body.permission_mode)
@@ -13879,7 +13885,7 @@ async def _create_session_from_existing_agent(
         try:
             validated_launch_args = (
                 _derive_terminal_launch_args_from_spec(
-                    sub_spec, headless_defaults=project_identity_id is None
+                    sub_spec, headless_defaults=not approval_required
                 )
                 if sub_spec is not None and _spec_harness(sub_spec) == selected_harness
                 else None
@@ -14005,7 +14011,7 @@ async def _create_session_from_existing_agent(
     # No Factory role's session, the Lead's included, runs in a mode that skips
     # approval, even when the owner asks for it in person. Auto is as hands-off as a
     # role's session gets.
-    if project_identity_id is not None:
+    if approval_required:
         from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
         from omnigent.server.scheduled.fire import launch_args_skip_approval
 
@@ -14032,7 +14038,7 @@ async def _create_session_from_existing_agent(
                 code=ErrorCode.INVALID_INPUT,
             )
 
-    if project_identity_id is not None and permission_launch_args is not None:
+    if approval_required and permission_launch_args is not None:
         validated_launch_args = permission_launch_args
 
     if reasoning_effort is None:
@@ -14053,6 +14059,8 @@ async def _create_session_from_existing_agent(
         requested_labels=initial_labels,
     )
     initial_labels[CLIENT_SURFACE_LABEL_KEY] = client_surface
+    if approval_required:
+        initial_labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
     if project_identity_id is not None:
         initial_labels[PROJECT_IDENTITY_LABEL_KEY] = project_identity_id
         initial_labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] = "1"

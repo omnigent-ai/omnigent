@@ -250,6 +250,8 @@ CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
 PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
 # Server-owned: creation has reserved the role but can still roll back.
 PROJECT_IDENTITY_PENDING_LABEL_KEY = "omnigent.project_identity_pending"
+# Server-owned approval provenance, inherited independently of identity binding.
+ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
 

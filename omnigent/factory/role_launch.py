@@ -14,11 +14,17 @@ from omnigent.native.permission_modes import (
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
 )
 
 # User pass-through flags need an explicit policy before roles can accept them.
 ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
 _DEFAULT_MODES = {"claude-native": "default", "codex-native": "ask-for-approval"}
+
+
+def role_requires_approval(labels: Mapping[str, Any]) -> bool:
+    """Whether a role or its descendant must preserve approval prompts."""
+    return PROJECT_IDENTITY_LABEL_KEY in labels or ROLE_APPROVAL_REQUIRED_LABEL_KEY in labels
 
 
 def require_role_labels(labels: Mapping[str, Any]) -> None:
@@ -70,7 +76,7 @@ def role_relaunch_args(
     harness: str, labels: Mapping[str, Any], args: list[str] | None
 ) -> list[str] | None:
     """Validate stored arguments; only generated safe permission flags may persist."""
-    if PROJECT_IDENTITY_LABEL_KEY not in labels:
+    if not role_requires_approval(labels):
         return args
     require_role_labels(labels)
     if not args:
@@ -84,7 +90,7 @@ def role_relaunch_args(
 
 def role_codex_report_args(labels: Mapping[str, Any], args: list[str]) -> list[str] | None:
     """Expand the forwarder's omitted default selectors before role validation."""
-    if PROJECT_IDENTITY_LABEL_KEY in labels:
+    if role_requires_approval(labels):
         require_role_labels(labels)
         profile = ["-c", 'default_permissions=":workspace"', "-c", 'approval_policy="on-request"']
         for mode in ("ask-for-approval", "approve-for-me"):

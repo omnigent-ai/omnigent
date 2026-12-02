@@ -13,7 +13,10 @@ from omnigent.factory.role_launch import (
 )
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+)
 
 ROLE = {PROJECT_IDENTITY_LABEL_KEY: "reviewer"}
 
@@ -48,11 +51,12 @@ def test_stored_safe_modes_round_trip(harness: str, mode: str) -> None:
 @pytest.mark.parametrize(
     "flag", ["--yes", "--auto-approve", "--trust-all-tools", "--plugin-dir", "--agents"]
 )
-def test_user_flags_are_refused_at_start_and_relaunch(flag: str) -> None:
+@pytest.mark.parametrize("role", [ROLE, {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}])
+def test_user_flags_are_refused_at_start_and_relaunch(flag: str, role: dict[str, str]) -> None:
     with pytest.raises(OmnigentError, match="launch args"):
         require_role_launch_flags([flag])
     with pytest.raises(OmnigentError, match="launch args"):
-        role_relaunch_args("claude-native", ROLE, ["--permission-mode", "default", flag])
+        role_relaunch_args("claude-native", role, ["--permission-mode", "default", flag])
     assert role_relaunch_args("claude-native", {}, [flag]) == [flag]
 
 
@@ -70,7 +74,10 @@ def test_custom_codex_profiles_are_not_assumed_safe() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
-async def test_rejected_permission_reports_write_nothing(harness: str) -> None:
+@pytest.mark.parametrize("role", [ROLE, {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}])
+async def test_rejected_permission_reports_write_nothing(
+    harness: str, role: dict[str, str]
+) -> None:
     from omnigent.entities.conversation import Conversation
     from omnigent.server.routes._sessions.helpers import (
         _persist_external_codex_approval_mode_change,
@@ -85,7 +92,7 @@ async def test_rejected_permission_reports_write_nothing(harness: str) -> None:
         updated_at=1,
         root_conversation_id="role-session",
         agent_id="agent",
-        labels=ROLE,
+        labels=role,
         terminal_launch_args=args,
     )
     store = Mock()

@@ -39,6 +39,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -63,6 +64,7 @@ SDK_PARENT_AGENT_ID = "887b7cb7ac30abf4debfaa578d052ec6"
 # The sub-agents each parent agent declares; all but ``careful`` opt into skipping approval.
 SUB_AGENTS = {
     "careful": "harness: claude-sdk",
+    "default_native": "harness: codex-native",
     "sneaky": "harness: claude-native\n    permission_mode: bypassPermissions",
     "sdkbypass": "harness: claude-sdk\n    permission_mode: bypassPermissions",
 }
@@ -238,7 +240,14 @@ async def test_a_project_without_factory_refuses_an_identity_session_without_a_f
     assert plain.status_code == 201, plain.text
 
 
-@pytest.mark.parametrize("label", [PROJECT_IDENTITY_LABEL_KEY, PROJECT_IDENTITY_PENDING_LABEL_KEY])
+@pytest.mark.parametrize(
+    "label",
+    [
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    ],
+)
 async def test_clients_cant_set_the_identity_label(
     client_for: Any, db_uri: str, label: str
 ) -> None:
@@ -695,6 +704,60 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
     # The owner in person may run one that keeps approval.
     careful = await start_as("careful", HEADERS)
     assert careful.status_code == 201, careful.text
+
+    from omnigent.factory.role_launch import role_relaunch_args
+
+    role_session = careful.json()
+    for sub_agent in ("sneaky", "sdkbypass", "default_native"):
+        child = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": parent,
+                "parent_session_id": role_session["id"],
+                "sub_agent_name": sub_agent,
+            },
+            headers=HEADERS,
+        )
+        if sub_agent != "default_native":
+            assert child.status_code == 400 and "skipping approval" in child.text, child.text
+            continue
+        assert child.status_code == 201, child.text
+        session = SqlAlchemyConversationStore(db_uri).get_conversation(child.json()["id"])
+        assert session is not None
+        assert session.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+        assert PROJECT_IDENTITY_LABEL_KEY not in session.labels
+        assert session.terminal_launch_args == [
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "on-request",
+            "-c",
+            'approvals_reviewer="user"',
+        ]
+        assert (
+            role_relaunch_args("codex-native", session.labels, session.terminal_launch_args)
+            == session.terminal_launch_args
+        )
+        refused = await client.patch(
+            f"/v1/sessions/{session.id}",
+            json={"permission_mode": "bypassPermissions"},
+            headers=HEADERS,
+        )
+        assert refused.status_code == 400, refused.text
+        grandchild = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": parent,
+                "parent_session_id": session.id,
+                "sub_agent_name": "default_native",
+            },
+            headers=HEADERS,
+        )
+        assert grandchild.status_code == 201, grandchild.text
+        descendant = SqlAlchemyConversationStore(db_uri).get_conversation(grandchild.json()["id"])
+        assert descendant is not None
+        assert descendant.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+        assert descendant.terminal_launch_args == session.terminal_launch_args
 
 
 async def test_a_sub_agent_the_spec_doesnt_declare_is_refused(
