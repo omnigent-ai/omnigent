@@ -194,7 +194,7 @@ def test_writes_change_only_the_keys_they_name(
         (LEVEL_MANAGE, True),
     ],
 )
-def test_the_mandate_needs_manage_from_anyone_but_the_owner(
+def test_mandate_and_router_settings_need_manage_from_anyone_but_the_owner(
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,
     level: int | None,
@@ -203,18 +203,26 @@ def test_the_mandate_needs_manage_from_anyone_but_the_owner(
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER)
     settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
-    assert NON_OWNER_SETTINGS == {"stages": LEVEL_EDIT, "mandate": LEVEL_MANAGE}
+    assert NON_OWNER_SETTINGS == {
+        "stages": LEVEL_EDIT,
+        "mandate": LEVEL_MANAGE,
+        "router_identity": LEVEL_MANAGE,
+        "retired_roles": LEVEL_MANAGE,
+    }
     # No key needs more than MANAGE, so the owner's rights are only the owner-only keys.
     assert set(NON_OWNER_SETTINGS.values()) <= set(GRANTABLE_LEVELS)
+    for change in ({"mandate": "Ship it."}, {"router_identity": LEAD_IDENTITY_UUID}):
+        if allowed:
+            assert settings.update(
+                project_id, actor_user_id=MANAGER, actor_level=level, changes=change
+            )
+        else:
+            with pytest.raises(OmnigentError) as refused:
+                settings.update(
+                    project_id, actor_user_id=MANAGER, actor_level=level, changes=change
+                )
+            assert refused.value.code == ErrorCode.FORBIDDEN
     change = {"mandate": "Ship it."}
-    if allowed:
-        assert settings.update(
-            project_id, actor_user_id=MANAGER, actor_level=level, changes=change
-        )
-    else:
-        with pytest.raises(OmnigentError) as refused:
-            settings.update(project_id, actor_user_id=MANAGER, actor_level=level, changes=change)
-        assert refused.value.code == ErrorCode.FORBIDDEN
     # Someone without an account isn't attributable, whatever level is passed.
     for anonymous in (
         lambda: settings.update(
@@ -234,11 +242,9 @@ def test_the_mandate_needs_manage_from_anyone_but_the_owner(
     # The owner needs no level, and a level never opens an owner-only key: a Manager
     # is refused each one, which the owner, checked by projects.user_id, then changes.
     assert settings.update(project_id, actor_user_id=OWNER, changes=change)
-    # Turning Factory on creates the Lead, which the router setting then names.
     for owner_only in (
         {"board_readers": []},
         {"enabled": True},
-        {"router_identity": LEAD_IDENTITY_UUID},
     ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(
@@ -500,17 +506,26 @@ def test_identity_settings_name_the_projects_identities_and_stay_bounded(
     refused(ErrorCode.NOT_FOUND, router_identity=uuid.uuid4().hex)
     refused(ErrorCode.NOT_FOUND, retired_roles={uuid.uuid4().hex: retired})
 
-    # Retiring is the owner's; the identity that receives routed events stays.
-    for actor in (MANAGER, None):
+    # Retiring requires a known Manager level; the current router stays.
+    for actor, level in (
+        (MANAGER, None),
+        (MANAGER, LEVEL_READ),
+        (MANAGER, LEVEL_EDIT),
+        (None, LEVEL_MANAGE),
+    ):
         with pytest.raises(OmnigentError) as caught:
-            settings.set_retired(project_id, role.id, actor_user_id=actor, retirement=retired)
+            settings.set_retired(
+                project_id, role.id, actor_user_id=actor, retirement=retired, actor_level=level
+            )
         assert caught.value.code == ErrorCode.FORBIDDEN
     settings.update(project_id, actor_user_id=OWNER, changes={"router_identity": role.id})
     with pytest.raises(OmnigentError) as caught:
         settings.set_retired(project_id, role.id, actor_user_id=OWNER, retirement=retired)
     assert caught.value.code == ErrorCode.CONFLICT
     settings.update(project_id, actor_user_id=OWNER, changes={"router_identity": None})
-    project = settings.set_retired(project_id, role.id, actor_user_id=OWNER, retirement=retired)
+    project = settings.set_retired(
+        project_id, role.id, actor_user_id=MANAGER, retirement=retired, actor_level=LEVEL_MANAGE
+    )
     assert project is not None and project.config["factory"]["retired_roles"] == {role.id: retired}
     refused(ErrorCode.INVALID_INPUT, router_identity=role.id)
 
