@@ -432,7 +432,21 @@ the header menu), and each place is a separate entry point.
   **Conversation** card shows the latest three notes or all notes. **See an example climb** shows a read-only example;
   **Suggest more** and the hypothesis **Add** box propose further ideas. **Pause**
   stops after the current step; **Resume** continues, **Stop** wraps up with the
-  best result, and **Climb further** continues a finished climb. With spaces on,
+  best result, and **Climb further** continues a finished climb. Feedback miner
+  starts with a product area named directly or chosen from scanned sessions, and
+  the sources it should read (a support ticket queue, an issue tracker, a chat
+  channel, usage data, or a survey). The agent checks each source is readable
+  through the tools connected to the space, with a small sample read, and shows
+  each source's verdict; a plan review follows (**Revise plan with feedback** or
+  **Go: start mining**). Each scheduled pass groups new feedback into themes and
+  tracks each theme's count over time: theme cards show a per-period bar chart,
+  the trend, and short paraphrased examples with source references. **Run a pass
+  now** runs one pass between scheduled ones. **Draft spec** and **Hill climber
+  target** promote a theme into a spec pull request or a paste-ready target
+  description; **Dismiss** and the theme **Add** box manage the list. Records
+  keep only theme summaries, counts and paraphrased examples: no names, emails,
+  user IDs or verbatim private messages. **Pause**, **Resume**, **Stop**, and
+  **Mine further** request state changes. With spaces on,
   sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because space tabs and full screen live only in
   it. A space's toolbar renames it in place from its name, and has **Comments**
@@ -1738,6 +1752,15 @@ its discoverability.
   data; **Suggest more** requests hypotheses and the **Add** box adds the person's
   idea. **Pause**, **Resume**, **Stop**, and **Climb further** request state changes,
   including continuing a finished climb. Its template tests cover these actions.
+  Feedback miner starts with an area and its sources, checks each source is
+  readable (the source cards show **Readable** or **Not readable**), and plans the
+  pass; before starting, **Pick a different area** → **Discard** removes the area
+  and its plan, and a not-workable area can take more context via **Re-check**.
+  **See an example miner** opens sample data; theme cards draw each theme's
+  counts, and **Draft spec** / **Hill climber target** / **Dismiss** manage them.
+  **Run a pass now** runs one pass between scheduled ones. **Pause**, **Resume**,
+  **Stop**, and **Mine further** request state changes. Its template tests cover
+  these actions.
   Once a story is built, Data story drops its "How this works" guide. Neither Data
   story nor Where was I has a way back to an earlier look on the page; the space session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly

@@ -6,6 +6,7 @@ import {
   HistoryIcon,
   Loader2Icon,
   MountainIcon,
+  MegaphoneIcon,
   type LucideIcon,
 } from "lucide-react";
 
@@ -51,6 +52,7 @@ const TEMPLATE_ICONS: Record<SpaceTemplate["id"], LucideIcon> = {
   "where-was-i": HistoryIcon,
   "data-story": ChartLineIcon,
   "hill-climber": MountainIcon,
+  "feedback-miner": MegaphoneIcon,
   blank: FilePlusIcon,
 };
 

@@ -2,11 +2,13 @@
 // revision is published as the space's first version.
 
 import { DATA_STORY_REVISION } from "./dataStoryTemplate";
+import { FEEDBACK_MINER_REVISION } from "./feedbackMinerTemplate";
 import type { CreateSpaceRevisionRequest } from "../api/spaceApi";
 import { HILL_CLIMBER_REVISION } from "./hillClimberTemplate";
 import { WHERE_WAS_I_REVISION } from "./whereWasITemplate";
 
-export type SpaceTemplateId = "where-was-i" | "data-story" | "hill-climber" | "blank";
+export type SpaceTemplateId =
+  "where-was-i" | "data-story" | "hill-climber" | "feedback-miner" | "blank";
 
 export interface SpaceTemplate {
   id: SpaceTemplateId;
@@ -60,6 +62,19 @@ const messages = {
   climbSuggestScan: "Find targets in my sessions from the last 2 weeks",
   climbSuggestOwn: "Climb the wall time of our test suite",
   climbSuggestLocal: "Keep experiments local: nothing in staging or production",
+  minerName: "Feedback miner",
+  minerDescription:
+    "Reads the feedback sources you name on a schedule, groups the feedback into themes, and tracks each theme's count over time.",
+  minerShowsSources:
+    "A check before any work: each named source is readable through the tools connected here, with a sample read",
+  minerShowsThemes:
+    "Themes with their counts over time, rising or falling, and short paraphrased examples with source references",
+  minerShowsPromote:
+    "Promote a theme into a spec pull request, or a ready-to-use Hill climber target you paste yourself",
+  minerShowsWaiting: "What waits on you: the plan's go, which themes to promote, and merges",
+  minerSuggestScan: "Find feedback-worthy areas in my sessions from the last 2 weeks",
+  minerSuggestOwn: "Mine feedback about the reports feature weekly",
+  minerSuggestCadence: "Run the pass every Monday morning",
   blankName: "Blank",
   blankDescription: "An empty space. Describe what it should do in its session.",
   blankShows: "Nothing yet: its session builds it with you",
@@ -108,6 +123,23 @@ export const SPACE_TEMPLATES: readonly SpaceTemplate[] = [
     ],
     suggestions: [messages.climbSuggestScan, messages.climbSuggestOwn, messages.climbSuggestLocal],
     revision: HILL_CLIMBER_REVISION,
+  },
+  {
+    id: "feedback-miner",
+    name: messages.minerName,
+    description: messages.minerDescription,
+    shows: [
+      messages.minerShowsSources,
+      messages.minerShowsThemes,
+      messages.minerShowsPromote,
+      messages.minerShowsWaiting,
+    ],
+    suggestions: [
+      messages.minerSuggestScan,
+      messages.minerSuggestOwn,
+      messages.minerSuggestCadence,
+    ],
+    revision: FEEDBACK_MINER_REVISION,
   },
   {
     id: "blank",
