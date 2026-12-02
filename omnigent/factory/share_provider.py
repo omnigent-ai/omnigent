@@ -22,6 +22,7 @@ from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
     SqlConversationMetadata,
     SqlProject,
+    SqlProjectIdentity,
     SqlProjectShare,
     current_workspace_id,
 )
@@ -34,8 +35,12 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.identity_store import parse_id
-from omnigent.factory.project_settings import factory_turned_on
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, parse_id
+from omnigent.factory.project_settings import (
+    SqlAlchemyFactorySettingsStore,
+    factory_settings,
+    factory_turned_on,
+)
 from omnigent.factory.ticket_store import DELETE_BATCH
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -63,12 +68,12 @@ def _batch(ids: Sequence[str]) -> list[str]:
     return list(dict.fromkeys(parsed for value in ids if (parsed := parse_id(value))))
 
 
-def _granted(level: int | None, owner_id: str | None, user_id: str, config: Any) -> int | None:
-    """*user_id*'s stored grant on a project with this owner and stored *config*, if it
+def _granted(level: int | None, owner_id: str | None, user_id: str, turned_on: bool) -> int | None:
+    """*user_id*'s stored grant on a project with this owner and opt-in state, if it
     applies: READ, EDIT or MANAGE, not the owner, and the project has Factory on."""
     if level not in GRANTABLE_LEVELS or owner_id == user_id:
         return None
-    return level if factory_turned_on(decode_config(config)) else None
+    return level if turned_on else None
 
 
 class SqlProjectShareProvider:
@@ -78,6 +83,7 @@ class SqlProjectShareProvider:
     """
 
     def __init__(self, storage_location: str) -> None:
+        self._settings = SqlAlchemyFactorySettingsStore(storage_location)
         self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.factory.share_provider"
@@ -89,7 +95,7 @@ class SqlProjectShareProvider:
     def level(self, project: Project, user_id: str | None) -> int | None:
         if project.user_id == user_id:
             return LEVEL_MANAGE
-        if user_id is None or not factory_turned_on(project.config):
+        if user_id is None or not factory_turned_on(self._settings.snapshot(project)):
             return None
         with self._session("select_project_share") as session:
             row = session.get(SqlProjectShare, (current_workspace_id(), project.id, user_id))
@@ -115,10 +121,13 @@ class SqlProjectShareProvider:
         )
         with self._session("select_project_share_levels") as session:
             rows = session.execute(stmt).all()
+        turned_on = self._settings.projects_turned_on(
+            {project_id: decode_config(config) for project_id, _, _, config in rows}
+        )
         return {
             project_id: level
             for project_id, stored, owner_id, config in rows
-            if (level := _granted(stored, owner_id, user_id, config)) is not None
+            if (level := _granted(stored, owner_id, user_id, project_id in turned_on)) is not None
         }
 
     def shared_with_me(self, user_id: str, *, after: str | None, limit: int) -> Page[str]:
@@ -150,11 +159,14 @@ class SqlProjectShareProvider:
         with self._session("list_projects_shared_with_user") as session:
             rows = session.execute(stmt).all()
         page = rows[:limit]
+        turned_on = self._settings.projects_turned_on(
+            {project_id: decode_config(config) for project_id, _, _, config in page}
+        )
         return Page(
             [
                 project_id
                 for project_id, stored, owner_id, config in page
-                if _granted(stored, owner_id, user_id, config) is not None
+                if _granted(stored, owner_id, user_id, project_id in turned_on) is not None
             ],
             page[-1][0] if len(rows) > limit else None,
         )
@@ -254,7 +266,13 @@ class SqlProjectShareProvider:
             return {}
         metadata = SqlConversationMetadata
         stmt = (
-            select(metadata.id, SqlProject.user_id, SqlProject.config, SqlProjectShare.level)
+            select(
+                metadata.id,
+                SqlProject.id,
+                SqlProject.user_id,
+                SqlProject.config,
+                SqlProjectShare.level,
+            )
             .join(
                 SqlProject,
                 and_(
@@ -274,12 +292,15 @@ class SqlProjectShareProvider:
         )
         with self._session("select_project_session_levels") as session:
             rows = session.execute(stmt).all()
+        turned_on = self._settings.projects_turned_on(
+            {project_id: decode_config(config) for _, project_id, _, config, _ in rows}
+        )
         levels: dict[str, int] = {}
-        for session_id, owner_id, config, stored in rows:
+        for session_id, project_id, owner_id, _config, stored in rows:
             if owner_id == user_id:
-                project_level = LEVEL_MANAGE if factory_turned_on(decode_config(config)) else None
+                project_level = LEVEL_MANAGE if project_id in turned_on else None
             else:
-                project_level = _granted(stored, owner_id, user_id, config)
+                project_level = _granted(stored, owner_id, user_id, project_id in turned_on)
             if (level := session_level_via_project(project_level)) is not None:
                 levels[session_id] = level
         return levels
@@ -325,9 +346,8 @@ class SqlProjectShareProvider:
             SqlProject.id == SqlProjectShare.project_id,
         )
 
-    @staticmethod
     def _authorized_project(
-        session: Session, project_id: str, actor: str | None, *, leaving: str | None
+        self, session: Session, project_id: str, actor: str | None, *, leaving: str | None
     ) -> SqlProject:
         """The locked project row, if *actor* may change its grants.
 
@@ -346,8 +366,16 @@ class SqlProjectShareProvider:
                 "Sharing a project needs a signed-in user", code=ErrorCode.FORBIDDEN
             )
         share = session.get(SqlProjectShare, (current_workspace_id(), project_id, actor))
-        config = decode_config(row.config)
-        if share is None or share.level != LEVEL_MANAGE or not factory_turned_on(config):
+        # Keep the Lead read in the locked transaction to avoid another pooled connection.
+        if (
+            share is None
+            or share.level != LEVEL_MANAGE
+            or factory_settings(decode_config(row.config)).get("enabled") is not True
+            or session.get(
+                SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
+            )
+            is None
+        ):
             raise OmnigentError(
                 "Only the project owner or a manager can share it", code=ErrorCode.FORBIDDEN
             )
