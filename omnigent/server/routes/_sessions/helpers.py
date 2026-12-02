@@ -35,11 +35,11 @@ import httpx
 from fastapi import (
     HTTPException,
     Request,
-    UploadFile,
 )
 from fastapi.responses import Response
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
+from starlette.datastructures import UploadFile
 
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
 from omnigent.db.utils import generate_task_id
