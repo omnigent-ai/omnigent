@@ -33,11 +33,18 @@ async def _settled(inputs: ManagedStartupInputs) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
 async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
     db_uri: str,
+    host_id: str | None,
 ) -> None:
     conversations = SqlAlchemyConversationStore(db_uri)
-    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
+    session = conversations.create_conversation(
+        agent_id=uuid.uuid4().hex,
+        runner_id=RUNNER,
+        host_id=host_id,
+        workspace="/workspace" if host_id else None,
+    )
     inputs = ManagedStartupInputs(conversations, HostRegistry())
     sent: list[str] = []
 

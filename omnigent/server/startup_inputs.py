@@ -606,7 +606,8 @@ class ManagedStartupInputs:
             if connection is None or connection.registered_with_managed_token:
                 # This also retires the worker of a host that went away.
                 self.host_changed(app, conv.host_id)
-                return connection is not None and not conv.archived
+                if connection is not None:
+                    return not conv.archived
         if not self.drains_here(app, conv):
             return False
         wake = asyncio.Event()
