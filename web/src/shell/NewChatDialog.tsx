@@ -303,6 +303,8 @@ import {
 } from "@/lib/smartRoutingAvailability";
 import {
   partitionAgentsByKind,
+  isBuiltInGenie,
+  isHeadlessCliHarness,
   partitionPickerEntries,
   selectableSessionAgents,
 } from "@/lib/agentGrouping";
@@ -908,12 +910,9 @@ export async function describeCreateError(res: Response): Promise<string> {
  * The pre-feature "run omni setup" guidance (ReactNode), shown under the
  * composer when the UI-driven setup feature is OFF.
  *
- * The ``needs-auth`` / ``binary-missing`` copy is Codex-specific ("run codex
- * login" / "set OMNIGENT_CODEX_PATH"), so it's gated on {@link isCodexHarness}.
- * Other harnesses that report those structured reasons (claude-native /
- * opencode-native now do) fall through to the generic "run omni setup"
- * message — matching the pre-feature behavior, where only Codex ever produced
- * these reasons and everything else showed the generic text.
+ * Genie gets its own ``binary-missing`` / ``needs-auth`` copy, and Codex and
+ * Cursor their own ``needs-auth`` login command. Other harnesses that report
+ * those reasons fall through to the generic "run omni setup" message.
  */
 function harnessWarningMessage(
   agentName: string | undefined,
@@ -922,6 +921,15 @@ function harnessWarningMessage(
   harness: string | null | undefined,
 ): ReactNode {
   const isCodex = !!harness && isCodexHarness(harness);
+  if (harness === "genie" && (reason === "binary-missing" || reason === "needs-auth")) {
+    return (
+      <>
+        {agentName} {reason === "binary-missing" ? "isn't installed" : "isn't signed in"} on{" "}
+        {hostName} — run <code>omni setup</code> on that machine to{" "}
+        {reason === "binary-missing" ? "install it and sign in" : "sign in"}.
+      </>
+    );
+  }
   if (reason === "needs-auth" && isCodex) {
     return (
       <>
@@ -1194,14 +1202,23 @@ function visibleModelLabel(label: string): string {
 const EMPTY_HARNESS_TRIGGER_DETAILS: readonly { label: string; value: string }[] = [];
 type ModelCatalogAvailability = "available" | "unavailable" | "unknown";
 
-// Harness icon kinds preferred for the picker's inline list, in display order.
-// A deployment that seeds none of these (OMNIGENT_SEEDED_AGENTS) backfills the
-// list from whatever is launchable rather than showing an empty group.
-const PRIMARY_HARNESS_ORDER: readonly string[] = ["claude", "cursor", "codex"];
+// Inline harness kinds in display order (native icon kinds, plus "genie"). A
+// deployment that seeds none of them backfills from whatever is launchable.
+const PRIMARY_HARNESS_ORDER: readonly string[] = ["genie", "claude", "cursor", "codex"];
+// Inline harnesses that keep their slot, disabled with the next step, while they
+// need setup on the host.
+const PINNED_PRIMARY_HARNESSES: ReadonlySet<string> = new Set(["genie"]);
 // Preferred order within the "Other..." submenu.
 const SECONDARY_HARNESS_ORDER: readonly string[] = ["opencode", "pi"];
-// How many rows the backfill promotes — matches the inline list's usual size.
-const INLINE_HARNESS_FALLBACK = PRIMARY_HARNESS_ORDER.length;
+// How many launchable rows the backfill promotes.
+const INLINE_HARNESS_FALLBACK = 3;
+
+/** The picker's ordering key for a harness row: its native icon kind, or "genie" for the built-in Genie. */
+function pickerHarnessKind(agent: AvailableAgent): string {
+  const native = nativeCodingAgentForAvailableAgent(agent)?.iconKind;
+  if (native !== undefined) return native;
+  return isBuiltInGenie(agent) ? "genie" : "";
+}
 
 function agentHasAdvancedSettings(
   agent: AvailableAgent | undefined,
@@ -1210,6 +1227,8 @@ function agentHasAdvancedSettings(
   return (
     agent?.harness != null &&
     agent.harness in brainHarnessLabels &&
+    // Genie owns its model, so it offers no Agent SDK switch.
+    !isHeadlessCliHarness(agent) &&
     !nativeAgentHasCapability(agent, "permissionMode") &&
     !nativeAgentHasCapability(agent, "approvalMode") &&
     !nativeAgentHasCapability(agent, "cursorMode") &&
@@ -1638,16 +1657,16 @@ export function AgentHarnessPicker({
         continue;
       }
       if (unavailable) unavailableIds.add(agent.id);
-      const key = nativeCodingAgentForAvailableAgent(agent)?.iconKind ?? "";
+      const key = pickerHarnessKind(agent);
       const primary = PRIMARY_HARNESS_ORDER.includes(key) || agent.id === promotedHarnessId;
       // Unavailable primaries demote to "Other..." — the main list stays
-      // launch-ready; the selected harness always keeps its slot.
-      if (primary && (selected || !unavailable)) {
+      // launch-ready; the selected harness and pinned ones keep their slot.
+      if (primary && (selected || !unavailable || PINNED_PRIMARY_HARNESSES.has(key))) {
         ready.push(agent);
       } else more.push(agent);
     }
     const rank = (agent: AvailableAgent, order: readonly string[]) => {
-      const index = order.indexOf(nativeCodingAgentForAvailableAgent(agent)?.iconKind ?? "");
+      const index = order.indexOf(pickerHarnessKind(agent));
       return index < 0 ? order.length : index;
     };
     ready.sort(
@@ -1657,8 +1676,11 @@ export function AgentHarnessPicker({
       (first, second) =>
         rank(first, SECONDARY_HARNESS_ORDER) - rank(second, SECONDARY_HARNESS_ORDER),
     );
-    // No preferred harness survived: promote the best launchable ones inline.
-    if (ready.length === 0) {
+    // No launchable preferred harness: promote the best launchable ones inline. A
+    // pinned row that needs setup (Genie) launches nothing, so it doesn't count.
+    const pinnedButUnavailable = (agent: AvailableAgent) =>
+      unavailableIds.has(agent.id) && PINNED_PRIMARY_HARNESSES.has(pickerHarnessKind(agent));
+    if (ready.every(pinnedButUnavailable)) {
       const promoted = more
         .filter((agent) => !unavailableIds.has(agent.id))
         .slice(0, INLINE_HARNESS_FALLBACK);
@@ -2588,6 +2610,8 @@ function NewChatLandingContent({
       ),
     [agents, agentsLoading, cachedPickerOptions, curation.restrictToAgentNames],
   );
+  // Entries hidden in Settings › Appearance; the ready-Genie default skips them.
+  const hiddenPickerAgents = useHiddenPickerAgents();
 
   // Split the picker into "Harnesses" (harness-backed picks — the native
   // terminal CLIs plus generic-ACP harness agents like Grok / Devin / Kilocode)
@@ -2887,6 +2911,9 @@ function NewChatLandingContent({
     () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : readLastAgentId()),
   );
   const agentExplicitlySelectedRef = useRef(false);
+  // Whether a ready Genie stays the default for this draft: undefined until
+  // drafting starts, then Genie's id or null (see lockGenieDefault below).
+  const [lockedGenieId, setLockedGenieId] = useState<string | null | undefined>(undefined);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(
     () => restoredDraft?.selectedHostId ?? siblingSource?.hostId ?? null,
   );
@@ -3088,8 +3115,9 @@ function NewChatLandingContent({
   );
   // Per-session brain-harness override for bundle agents (polly / debby).
   // null = the agent spec's declared harness (no override sent). On agent
-  // switch, seeded from the user's last stored pick for that agent.
-  const [pickedHarness, setPickedHarness] = useState<string | null>(
+  // switch, seeded from the user's last stored pick for that agent. Read it
+  // through `pickedHarness` below, which drops it for a headless CLI harness.
+  const [storedPickedHarness, setPickedHarness] = useState<string | null>(
     () =>
       restoredDraft?.pickedHarness ??
       readLastHarness(restoredDraft?.pickedAgentId ?? readLastAgentId()),
@@ -3224,7 +3252,7 @@ function NewChatLandingContent({
     cursorExecMode,
     agySkipMode,
     devinPermissionMode,
-    pickedHarness,
+    pickedHarness: storedPickedHarness,
     pickedModel,
     pickedEffort,
     costControlMode,
@@ -3371,6 +3399,7 @@ function NewChatLandingContent({
     setSelectedHostId(null);
     setPickedAgentId(projectParam !== "" ? null : readLastAgentId());
     agentExplicitlySelectedRef.current = false;
+    setLockedGenieId(undefined);
     setWorkspace("");
     setBranchName("");
     setAutoSeededBranch("");
@@ -3673,6 +3702,22 @@ function NewChatLandingContent({
       ? rememberedHarnessResolution
       : null;
   const pendingAgentAllowedOnTarget = !sandboxSelected || bundleWorkspacesSupported;
+  // Genie Code CLI starts a fresh New Chat once the host reports it ready. A
+  // remembered pick and a curated picker's default (configured, else its first
+  // entry) still win, and a Genie hidden in Settings › Appearance stays hidden.
+  const readyGenieId =
+    curation.restrictToAgentNames.size > 0
+      ? undefined
+      : harnessEntries.find(
+          (agent) =>
+            isBuiltInGenie(agent) &&
+            !hiddenPickerAgents.has(agent.name) &&
+            harnessReadinessOnHost(agent.harness, harnessWarningHost).reason === "ready",
+        )?.id;
+  const genieDefaultId =
+    lockedGenieId === undefined
+      ? readyGenieId
+      : harnessEntries.find((agent) => agent.id === lockedGenieId)?.id;
   const defaultEffectiveAgentId =
     pickedAgentId === PENDING_AGENT_ID && pendingAgent !== null && pendingAgentAllowedOnTarget
       ? PENDING_AGENT_ID
@@ -3683,11 +3728,26 @@ function NewChatLandingContent({
           : (agentsLoading || prefillConfig === undefined) &&
               agentList.some((agent) => agent.id === cachedPickerOptions?.agent.id)
             ? cachedPickerOptions!.agent.id
-            : // No remembered pick: use the configured default, else the first agent.
+            : // No remembered pick: use the configured default, then a ready Genie,
+              // else the first agent.
               (agentList.find((agent) => agent.name === curation.defaultAgentName)?.id ??
+              genieDefaultId ??
               agentList[0]?.id ??
               null);
   const effectiveAgentId = automaticHarnessFallback?.candidate?.value.id ?? defaultEffectiveAgentId;
+  // The first key press or click, or a draft that arrives with content, locks the
+  // Genie default to what's on screen, so a readiness change mid-draft can't swap
+  // the harness and reset its settings. Changing host, sandbox or project unlocks.
+  const lockGenieDefault = () => {
+    if (lockedGenieId !== undefined) return;
+    setLockedGenieId(
+      readyGenieId !== undefined && effectiveAgentId === readyGenieId ? readyGenieId : null,
+    );
+  };
+  const draftHasContent = message.trim() !== "" || files.length > 0;
+  useEffect(() => {
+    if (draftHasContent && lockedGenieId === undefined) lockGenieDefault();
+  });
   // The remembered agent is not one this deployment offers, so the configured
   // default runs in its place. Drives the harness re-seed below: an override
   // belongs to the agent it was stored under, not to whatever runs instead.
@@ -3712,6 +3772,9 @@ function NewChatLandingContent({
         : agentList.find((a) => a.id === effectiveAgentId),
     [agentList, effectiveAgentId, pendingAgent],
   );
+  // A headless CLI harness such as Genie runs its own CLI and offers no Agent SDK
+  // choice, so an SDK pick stored for it (by a build that offered one) is ignored.
+  const pickedHarness = isHeadlessCliHarness(selectedAgent) ? null : storedPickedHarness;
   // The selected native harness persists and restores harness-specific model,
   // effort, and permission knobs.
   const selectedNativeHarness = nativeCodingAgentForAvailableAgent(selectedAgent)?.harness ?? null;
@@ -4103,7 +4166,11 @@ function NewChatLandingContent({
         devinPermissionMode;
       return [{ label: "Permission mode", value: devinValue }, ...routingRow];
     }
-    if (selectedAgent?.harness != null && selectedAgent.harness in brainHarnessLabelsAll) {
+    if (
+      selectedAgent?.harness != null &&
+      selectedAgent.harness in brainHarnessLabelsAll &&
+      !isHeadlessCliHarness(selectedAgent)
+    ) {
       const active = pickedHarness ?? selectedAgent.harness;
       return [{ label: "SDK", value: brainHarnessLabelsAll[active] ?? active }, ...routingRow];
     }
@@ -4623,6 +4690,7 @@ function NewChatLandingContent({
   const pickerEntrySummaries = Object.fromEntries(
     [...harnessEntries, ...agentEntries].map((agent) => {
       const native = nativeCodingAgentForAvailableAgent(agent);
+      if (!native && isHeadlessCliHarness(agent)) return [agent.id, "Default"];
       if (!native) {
         const harness = agent.id === effectiveAgentId ? pickedHarness : readLastHarness(agent.id);
         return [agent.id, brainHarnessLabelsAll[harness ?? agent.harness ?? ""] ?? "Default"];
@@ -6118,6 +6186,7 @@ function NewChatLandingContent({
     if (hostId === selectedHostId) return;
     setSandboxSelected(false);
     setSelectedHostId(hostId);
+    setLockedGenieId(undefined);
     // Returning to the source host restores its checkout, not an unrelated recent path.
     setWorkspace(hostId === siblingSource?.hostId ? (siblingSource.workspace ?? "") : "");
     if (siblingSourceId) setBranchName("");
@@ -6140,6 +6209,7 @@ function NewChatLandingContent({
     // server-chosen, so clear any prior host pick and its workspace.
     setSandboxSelected(true);
     setSelectedHostId(null);
+    setLockedGenieId(undefined);
     setWorkspace("");
     workspaceFromConfigRef.current = false;
     seededHostRef.current = null;
@@ -7586,6 +7656,8 @@ function NewChatLandingContent({
       )}
       data-testid="new-chat-landing"
       data-presentation={presentation.kind}
+      onPointerDownCapture={lockGenieDefault}
+      onKeyDownCapture={lockGenieDefault}
     >
       {/* Padding lives inside the 800px cap, so the composer surface reaches
           its shared 48rem column (800 − 32 = 768px) on desktop. px-4 (16px
