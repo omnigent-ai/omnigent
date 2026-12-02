@@ -40,6 +40,8 @@ from omnigent.stores.project_store.access import (
     LEVEL_MANAGE,
     LEVEL_READ,
     MAX_LEVELS_BATCH,
+    Grant,
+    Page,
     ProjectAccessProvider,
 )
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
@@ -58,6 +60,9 @@ BETA_RETENTION_INTERVAL_SECONDS = 600.0
 SHARED_PROJECT_PAGE = 100
 #: Most ``shared_with_me`` calls one page makes; the rest is left to the next page.
 SHARED_PROJECT_CALLS = 3
+#: The most pages of grants the agent-write guard reads. If more remain, it treats
+#: the project as shared.
+SHARES_INPUT_MAX_PAGES = 10
 _SESSION_LEVELS = frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE})
 
 
@@ -368,7 +373,7 @@ class FactoryRuntime:
         if project.user_id != user_id:
             return True
         after: str | None = None
-        while True:
+        for _ in range(SHARES_INPUT_MAX_PAGES):
             page = self._access_provider.grants(project, after=after, limit=MAX_LEVELS_BATCH)
             if any(
                 grant.user_id != user_id and grant.level in (LEVEL_EDIT, LEVEL_MANAGE)
@@ -377,7 +382,26 @@ class FactoryRuntime:
                 return True
             if page.next_cursor is None:
                 return False
+            if page.next_cursor == after:
+                return True
             after = page.next_cursor
+        # An incomplete scan counts as shared input, so agent writes stay restricted.
+        return True
+
+    def project_grants(self, project: Project, *, after: str | None, limit: int) -> Page[Grant]:
+        """One page of stored shares through the deployment's sharing policy."""
+        try:
+            return self._access_provider.grants(project, after=after, limit=limit)
+        except ValueError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+
+    def grant_project(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
+        """Grant access through the deployment's sharing policy."""
+        self._access_provider.grant(project, user_id, level, actor=actor)
+
+    def revoke_project(self, project: Project, user_id: str, *, actor: str) -> None:
+        """Revoke access through the deployment's sharing policy."""
+        self._access_provider.revoke(project, user_id, actor=actor)
 
     def project_level(self, project: Project, user_id: str | None) -> int | None:
         """*user_id*'s level on *project*: MANAGE for its owner, else what its shares give.
