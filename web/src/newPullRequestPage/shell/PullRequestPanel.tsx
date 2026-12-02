@@ -239,6 +239,7 @@ import { useWarmSharedDiffWorkers } from "@/components/diff-review/sharedDiffWor
 import { usePullRequestStackRead } from "@/pullRequestPage/usePullRequestStack";
 import { PullRequestStackScope } from "@/pullRequestPage/PullRequestStack";
 import { changedFilesTabCount } from "@/pullRequestPage/pullRequestSections";
+import { useShownChangesPair } from "@/pullRequestPage/useShownChangesPair";
 import { DiffReviewBaseMenu } from "@/components/diff-review/DiffReviewBaseMenu";
 import { useBaseMenuFocusHandoff } from "@/components/diff-review/useBaseMenuFocusHandoff";
 import {
@@ -2939,7 +2940,7 @@ export function PullRequestPanelDetails({
   const sessionFree = useSessionFreePullRequestScope(conversationId);
   // A session-free view reads the PR's files through the session that links it.
   const fileReadSession = usePullRequestReadSession(conversationId, prUrl).readSession;
-  const changes = usePullRequestChangedFiles(conversationId, hasPr, prUrl, revision);
+  const liveChanges = usePullRequestChangedFiles(conversationId, hasPr, prUrl, revision);
   // Only the new page shows stacks; the classic panel keeps its description as it is.
   const {
     stack,
@@ -2956,9 +2957,15 @@ export function PullRequestPanelDetails({
   });
   // The header and Overview show the stack another member's read or the list gave until this
   // PR's own answers; merging, comparing and editing wait for that.
-  const prDiff = usePullRequestDiff(conversationId, hasPr, prUrl, revision);
+  const livePrDiff = usePullRequestDiff(conversationId, hasPr, prUrl, revision);
   // Pull Requests v2 shows the Changes tab on the shared review; Classic keeps the stacked view.
   const sharedReview = usePullRequestsV2();
+  // After a push, the shared review keeps the previous push's files and patch, marked Outdated,
+  // until both new ones are read; Classic has no such mark, so it shows its loading state.
+  const shownPair = useShownChangesPair(fileReadSession, prUrl, revision, liveChanges, livePrDiff, {
+    keepPrevious: sharedReview,
+  });
+  const { changes, prDiff } = shownPair;
   // The new page's Try Again on a failed Changes read asks both reads again.
   const retryChanges = useCallback(() => {
     void changes.refetch();
@@ -3886,9 +3893,11 @@ export function PullRequestPanelDetails({
     account: commentControls.account,
     canReply: !!(canEdit && commentControls.reply),
     canComment: canPostComment,
+    // Never on a previous push's lines: a draft keeps its text but waits for the latest push.
     canCreate: !!(
       canEdit &&
       commentControls.createThread &&
+      !shownPair.outdated &&
       pr.state === "OPEN" &&
       pr.head_sha &&
       pr.base_sha &&
@@ -3896,6 +3905,7 @@ export function PullRequestPanelDetails({
       pr.base_sha === prDiff.data?.base_sha &&
       reviews.page
     ),
+    waitingForLatestPush: shownPair.outdated,
     headSha: pr.head_sha,
     baseSha: pr.base_sha,
     provider: data.provider,
@@ -4190,6 +4200,7 @@ export function PullRequestPanelDetails({
     headChecks: pr.checks,
     heading: showHeading ? <PanelTitle /> : undefined,
     refreshButton,
+    updatingToLatestPush: shownPair.outdated,
     // The oldest data kept on this device that the page shows, until GitHub answers again.
     freshness: pullRequestFreshness([
       {
@@ -4634,7 +4645,8 @@ export function PullRequestPanelDetails({
                   context={threadContext}
                   fileRevision={fileRevision}
                   matchingRevision={matchingRevision}
-                  revision={revision}
+                  revision={shownPair.revision}
+                  outdated={shownPair.outdated}
                   layout={diffStyle}
                   onLayoutChange={changeDiffStyle}
                   loadDiffFiles={loadDiffFiles}

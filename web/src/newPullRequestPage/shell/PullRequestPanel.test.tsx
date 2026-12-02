@@ -548,6 +548,8 @@ import { PullRequestListPage } from "@/pullRequestList/PullRequestListPage";
 import { AttachPullRequestDialog } from "../../shell/AttachPullRequestDialog";
 import {
   fetchPullRequestFileContents,
+  pullRequestChangedFilesQueryOptions,
+  pullRequestDiffQueryOptions,
   usePullRequestInfo,
   usePullRequestChangedFiles,
   usePullRequestRepoLabels,
@@ -3297,6 +3299,81 @@ describe("on the new pull request page", () => {
       expect(alert).toHaveTextContent("Changed files are unavailable.");
     });
 
+    describe("after a push", () => {
+      const url = "https://github.com/acme/app/pull/6000";
+      const first = `${"b".repeat(40)}:${"1".repeat(40)}`;
+      const keptFiles = {
+        available: true,
+        data: [file("old.py", "modified", 1, 1)],
+      };
+
+      /** Changes showed the first push, then a push moved the head while its reads are pending. */
+      const pushWhileOpen = async (shown: () => Promise<unknown>) => {
+        const pr = state.info!.data!.pr!;
+        state.info!.data!.selected_pr_url = url;
+        Object.assign(pr, { url, base_sha: "b".repeat(40), head_sha: "1".repeat(40) });
+        state.changes = { ...state.changes!, data: keptFiles } as never;
+        state.diff = { object: "session.github.pr_diff", patch: "FIRST PATCH" };
+        const view = renderPanel(false, undefined, (client) => {
+          client.setQueryData(
+            pullRequestChangedFilesQueryOptions("conv_1", url, first).queryKey,
+            keptFiles,
+          );
+          client.setQueryData(pullRequestDiffQueryOptions("conv_1", url, first).queryKey, {
+            object: "session.github.pr_diff",
+            patch: "FIRST PATCH",
+          });
+        });
+        fireEvent.mouseDown(screen.getByRole("tab", { name: /^Changes/ }));
+        await shown();
+
+        pr.head_sha = "2".repeat(40);
+        state.changes = {
+          data: undefined,
+          isLoading: true,
+          error: null,
+          isFetching: true,
+        } as never;
+        state.diffLoading = true;
+        view.rerender(<PullRequestPanel conversationId="conv_1" />);
+        return view;
+      };
+
+      it("keeps the previous push's files and patch, marked Outdated, until both new ones load", async () => {
+        const view = await pushWhileOpen(async () => {
+          await screen.findByTestId("shared-review");
+          expect(sharedReview.props).toMatchObject({ outdated: false, revision: first });
+        });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
+        expect(screen.queryByText("Loading changes…")).toBeNull();
+        expect(sharedReview.props).toMatchObject({ revision: first, patch: { status: "ready" } });
+        expect(
+          (sharedReview.props!.files as { path: string }[]).map((entry) => entry.path),
+        ).toEqual(["old.py"]);
+        // A draft keeps its text but can't start a conversation on the previous push's lines.
+        expect(sharedReview.props!.context).toMatchObject({
+          canCreate: false,
+          waitingForLatestPush: true,
+        });
+
+        state.changes = { ...state.changes!, data: keptFiles, isLoading: false } as never;
+        state.diff = { object: "session.github.pr_diff", patch: "SECOND PATCH" };
+        state.diffLoading = false;
+        view.rerender(<PullRequestPanel conversationId="conv_1" />);
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: false }));
+        expect(sharedReview.props!.revision).toBe(`${"b".repeat(40)}:${"2".repeat(40)}`);
+        expect(sharedReview.props!.context).toMatchObject({ waitingForLatestPush: false });
+      });
+
+      it("shows the loading state instead under Classic, which has no Outdated mark", async () => {
+        pageV2.set(false);
+        await pushWhileOpen(() => screen.findAllByText("old.py"));
+        expect(await screen.findByText("Loading changes…")).toBeInTheDocument();
+        expect(screen.queryByText("old.py")).toBeNull();
+        expect(screen.queryByTestId("shared-review")).toBeNull();
+      });
+    });
+
     describe("on the shared review, before the patch arrives", () => {
       it("lists the changed files with their diffs loading, then hands over the patch", async () => {
         state.diffLoading = true;
@@ -3453,7 +3530,7 @@ describe("on the new pull request page", () => {
     await waitFor(() =>
       expect((sharedReview.props!.context as ReviewThreadContext).canCreate).toBe(true),
     );
-    expect(sharedReview.props!.outdated).toBeUndefined();
+    expect(sharedReview.props!.outdated).toBe(false);
   });
 
   it("asks the shared review to bring a conversation shown from Activity into view", async () => {
