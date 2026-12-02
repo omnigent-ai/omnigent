@@ -3344,8 +3344,8 @@ def register_core_routes(
             deduplicated and length-capped by the caller.
         :param user_id: The authenticated requesting user, or ``None``
             when permissions are disabled, e.g. ``"alice@example.com"``.
-        :param connection: The stream's connection, so an agent's watch is
-            scoped like its session list.
+        :param connection: The stream's connection. It limits an agent's watched
+            sessions the same way as its session list.
         :returns: One JSON-ready dict per accessible, existing watched
             session, in no particular order.
         """

@@ -2742,8 +2742,8 @@ def create_app(
         permission_store=permission_store,
         auth_provider=auth_provider,
     )
-    # On every route naming a session: while Factory is on, an agent can't reach
-    # another project's sessions.
+    # This runs on every route that names a session: while Factory is on, an agent can't
+    # reach sessions in another project.
     app = FastAPI(
         title="Omnigent Server",
         lifespan=_lifespan,
