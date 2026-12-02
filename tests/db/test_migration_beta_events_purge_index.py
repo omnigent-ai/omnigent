@@ -88,10 +88,10 @@ def test_upgrade_stages_the_index_and_downgrade_restores_visibility(
     db_uri: str, engine: Engine
 ) -> None:
     """Keep both correctly ordered indexes and all rows across a round trip."""
-    # CockroachDB creates fresh schemas from metadata, without visibility DDL.
-    _assert_schema(
-        engine, upgraded=True, visible=True if engine.dialect.name == "cockroachdb" else None
-    )
+    # A shared worker database may have bootstrapped from metadata or run migrations.
+    _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
+    _migrate(db_uri, engine, command.upgrade, _REVISION)
+    _assert_schema(engine, upgraded=True)
     events = SqlBetaFactoryEvent.__table__
     row = {
         "workspace_id": 7,
