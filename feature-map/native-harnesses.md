@@ -1166,10 +1166,10 @@ Cross-harness journeys:
   `tests/e2e/test_codex_native_terminal_recovery_e2e.py::test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero`
   covers a first message typed in the native terminal or sent from Chat, then a
   follow-up after configured rates change. Reset variants continue through a
-  native `/new` and a first message in either entry point: the replacement has
+  native `/new` or `/clear` and a first message in either entry point: the replacement has
   its own session admission and context, while the same native process keeps
   its original rates. Its fresh boundary requires the native notification for
-  the exact trusted clear-only lifecycle handler, with its declaration unchanged;
+  the exact trusted startup/clear lifecycle handler, with its declaration unchanged;
   a reset ID or HTTP hook payload alone cannot supply it. Resumes, forks,
   missing witnesses and previously reported legacy usage cannot acquire that
   boundary. The model

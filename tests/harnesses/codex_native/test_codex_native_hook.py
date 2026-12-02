@@ -1499,7 +1499,7 @@ def test_initial_pricing_hook_is_optional_and_preserves_policy_and_routing(tmp_p
     assert len(initial) == len(initial[0]["hooks"]) == 1
     assert " initial-pricing " in initial[0]["hooks"][0]["command"]
     assert initial[0]["hooks"][0]["timeout"] == 5
-    assert cleared == [{"matcher": "^clear$", "hooks": initial[0]["hooks"]}]
+    assert cleared == [{"matcher": "^(startup|clear)$", "hooks": initial[0]["hooks"]}]
 
 
 def test_route_turn_is_not_registered_for_a_session_that_cannot_route(

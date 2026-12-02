@@ -101,16 +101,22 @@ def _wait_for_pane_text(socket: str, text: str) -> None:
 
 @pytest.mark.timeout(240)
 @pytest.mark.parametrize(
-    ("first_entrypoint", "rotate_session"),
+    ("first_entrypoint", "rotate_session", "rotation_command"),
     [
-        pytest.param("terminal", False, id="terminal"),
-        pytest.param("web", False, id="web"),
-        pytest.param("terminal", True, id="terminal-rotate"),
-        pytest.param("web", True, id="web-rotate"),
+        pytest.param("terminal", False, None, id="terminal"),
+        pytest.param("web", False, None, id="web"),
+        pytest.param("terminal", True, "/new", id="terminal-rotate"),
+        pytest.param("web", True, "/new", id="web-rotate"),
+        pytest.param("terminal", True, "/clear", id="terminal-clear"),
+        pytest.param("web", True, "/clear", id="web-clear"),
     ],
 )
 def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
-    tmp_path: Path, first_entrypoint: str, rotate_session: bool, record_property
+    tmp_path: Path,
+    first_entrypoint: str,
+    rotate_session: bool,
+    rotation_command: str | None,
+    record_property,
 ) -> None:
     """Real runner admission and the first native hook publish before model work."""
     from sqlalchemy import select
@@ -394,7 +400,8 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                         ),
                         "native composer before session reset",
                     )
-                    submit("terminal", "/new", original_session_id)
+                    assert rotation_command in {"/new", "/clear"}
+                    submit("terminal", rotation_command, original_session_id)
                     rotated = _wait_for(
                         lambda: (
                             (current := read_bridge_state(bridge_dir))
@@ -457,7 +464,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                         for log in stack.root.rglob("*.log")
                     )
                     record_property("native_rotation_creation_witness", witness)
-                    record_property("native_rotation_command", "/new")
+                    record_property("native_rotation_command", rotation_command)
                     record_property("native_rotation_first_entrypoint", first_entrypoint)
                     record_property("native_rotation_session_id", session_id)
                     record_property("native_rotation_original_session_id", original_session_id)

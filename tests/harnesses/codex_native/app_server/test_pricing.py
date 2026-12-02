@@ -836,7 +836,7 @@ def _clear_hook_registration(server) -> dict:
             "command"
         ],
         "async": False,
-        "matcher": "^clear$",
+        "matcher": "^(startup|clear)$",
         "sourcePath": str(path),
         "source": "user",
         "displayOrder": 9,

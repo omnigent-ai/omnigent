@@ -75,6 +75,7 @@ from omnigent.harnesses.codex_native.launch_args import (
     without_codex_positional_prompt,
 )
 from omnigent.harnesses.codex_native.pricing import (
+    NATIVE_CODEX_FRESH_START_MATCHER,
     NativeCodexFreshStartHook,
     NativeCodexPricingCandidate,
     NativeCodexPricingOwner,
@@ -3800,7 +3801,7 @@ def _codex_policy_hooks_settings(
     if initial_pricing:
         initial = _codex_initial_pricing_hook(bridge_dir, python_executable)
         hooks["PreModelRequest"] = [{"hooks": [initial]}]
-        hooks["SessionStart"] = [{"matcher": "^clear$", "hooks": [initial]}]
+        hooks["SessionStart"] = [{"matcher": NATIVE_CODEX_FRESH_START_MATCHER, "hooks": [initial]}]
     return {"hooks": hooks}
 
 

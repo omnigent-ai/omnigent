@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+NATIVE_CODEX_FRESH_START_MATCHER = "^(startup|clear)$"
+
 type NativeCodexPricingPublisher = Callable[[NativeCodexThreadPricing], Awaitable[str | None]]
 type NativeCodexPricingPreparer = Callable[[str, NativeCodexPricingOwner], None]
 
@@ -288,7 +290,7 @@ class NativeCodexUsageEvent(dict[str, object]):
 
 @dataclass(frozen=True)
 class NativeCodexFreshStartHook:
-    """The native registry's trusted handler matching only a cleared new thread."""
+    """The native registry's trusted handler matching only new or cleared threads."""
 
     path: Path
     digest: bytes = field(repr=False)
@@ -305,7 +307,7 @@ class NativeCodexFreshStartHook:
             handler = groups[0]["hooks"][0]
             if (
                 not isinstance(handler, dict)
-                or groups[0]["matcher"] != "^clear$"
+                or groups[0]["matcher"] != NATIVE_CODEX_FRESH_START_MATCHER
                 or len(groups[0]["hooks"]) != 1
                 or handler.get("type") != "command"
                 or handler.get("command") != command
@@ -321,7 +323,7 @@ class NativeCodexFreshStartHook:
             or registration.get("handlerType") != "command"
             or registration.get("sourcePath") != str(path)
             or registration.get("source") != "user"
-            or registration.get("matcher") != "^clear$"
+            or registration.get("matcher") != NATIVE_CODEX_FRESH_START_MATCHER
             or registration.get("command") != command
             or registration.get("async") is not False
             or registration.get("enabled") is not True
@@ -680,7 +682,7 @@ class NativeCodexPricingOwner:
             self._baselines.setdefault(thread_id, NativeCodexUsageBaseline(0, 0, 0))
 
     def observe_fresh_start(self, message: JsonObject) -> None:
-        """Native matcher selection proves clear; hook HTTP input supplies no authority."""
+        """Native matcher selection proves creation; hook HTTP input supplies no authority."""
         if self._live() and self._fresh_start_hook is not None:
             thread_id = self._fresh_start_hook.thread_from_event(message)
             if (
