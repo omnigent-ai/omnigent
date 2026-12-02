@@ -2359,7 +2359,7 @@ async def test_runner_background_turn_emits_failed_when_spawn_env_build_raises(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["error", "cancelled"])
+@pytest.mark.parametrize("outcome", ["error", "silent_error", "cancelled"])
 @pytest.mark.parametrize("replacement", ["unchanged", "starting", "running", "finished"])
 async def test_background_setup_failure_preserves_replacement_turn(
     outcome: str,
@@ -2378,6 +2378,9 @@ async def test_background_setup_failure_preserves_replacement_turn(
         await release_lookup.wait()
         if outcome == "cancelled":
             raise asyncio.CancelledError("retired setup cancelled")
+        if outcome == "silent_error":
+            # An error with no text, as httpx timeouts from a busy server are.
+            raise ValueError()
         raise ValueError("synthetic setup lookup failure")
 
     manager = _RecoveryFakeProcessManager(_RecoveryScriptedHarnessClient([]))
@@ -2437,8 +2440,15 @@ async def test_background_setup_failure_preserves_replacement_turn(
                 assert session_id in manager.cleared_in_flight
                 failures = [event for event in events if event.get("status") == "failed"]
                 assert len(failures) == 1
-                assert "turn setup failed" in failures[0]["error"]["message"]
-                if outcome == "error":
+                assert (
+                    failures[0]["error"]["message"]
+                    == {
+                        "error": "turn setup failed: synthetic setup lookup failure",
+                        "silent_error": "turn setup failed: ValueError",
+                        "cancelled": "turn setup failed: retired setup cancelled",
+                    }[outcome]
+                )
+                if outcome != "cancelled":
                     refused = [event for event in events if event["type"] == "response.failed"]
                     assert len(refused) == 1
                     assert refused[0]["input_stable_id"] == "a" * 32

@@ -659,6 +659,15 @@ _INPUT_LIFECYCLE_EVENT_TYPES = frozenset(
 )
 
 
+def _exception_cause(exc: BaseException) -> str:
+    """An exception's text, or its type when it has none.
+
+    httpx raises timeouts and transport errors with no message (``ReadTimeout()``),
+    which left error messages ending in a bare colon.
+    """
+    return str(exc).strip() or type(exc).__name__
+
+
 def _input_identity(source: Mapping[str, object]) -> dict[str, str | int]:
     """Return validated client and server input IDs from a runner or harness body."""
     return input_attributes(
@@ -2372,12 +2381,7 @@ def create_runner_app(
         runner log) and attaches the live pane snapshot as a ``Last captured
         terminal output:`` block, which the web UI renders as diagnostics.
         """
-        # httpx raises several transport errors with no message at all
-        # (``ReadError()``), which left the whole diagnostic as the bare
-        # sentence. Fall back to the exception type so the message always names
-        # which transport failure ended the stream.
-        cause = str(exc).strip() or type(exc).__name__
-        message = f"Harness stream connection error: {cause}"
+        message = f"Harness stream connection error: {_exception_cause(exc)}"
         pane = _live_terminal_pane_snapshot(conv_id)
         if pane:
             message = f"{message}\n\nLast captured terminal output:\n{pane}"
@@ -6145,7 +6149,9 @@ def create_runner_app(
                     ),
                 )
                 if owns_active_turn:
-                    _on_proxy_stream_end(conv, error={"message": f"turn setup failed: {exc}"})
+                    _on_proxy_stream_end(
+                        conv, error={"message": f"turn setup failed: {_exception_cause(exc)}"}
+                    )
                 raise
             except Exception as exc:
                 owns_active_turn = owns_turn()
@@ -6153,13 +6159,15 @@ def create_runner_app(
                     logging.ERROR if owns_active_turn else logging.WARNING,
                     "turn setup failed for %s: %s",
                     conv,
-                    exc,
+                    _exception_cause(exc),
                     exc_info=True,
                     extra={"session_id": conv},
                 )
                 if not owns_active_turn:
                     return
-                error: dict[str, object] = {"message": f"turn setup failed: {exc}"}
+                error: dict[str, object] = {
+                    "message": f"turn setup failed: {_exception_cause(exc)}"
+                }
                 if not handed_off[0]:
                     identity = _input_identity(msg_body)
                     if identity:
