@@ -48,11 +48,12 @@ export function SlashArgumentMenu({
   onChoose: (option: SlashArgumentOption) => void;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
+  const rowsKey = JSON.stringify(stage.options.map((option) => option.value));
   // Keep the highlighted row in view as the arrows move past the visible window.
   useEffect(() => {
     if (activeIndex < 0) return;
     listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
-  }, [activeIndex, stage.options]);
+  }, [activeIndex, rowsKey]);
   const { options, status } = stage;
   const showRows = options.length > 0;
   return (

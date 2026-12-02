@@ -125,11 +125,15 @@ describe("useSlashArgumentStage's keys", () => {
       },
     );
     expect(stage.result.current.index).toBe(1);
+    const enter = { ...key("Enter"), preventDefault: vi.fn() };
+    const tab = { ...key("Tab"), preventDefault: vi.fn() };
     act(() => {
       stage.result.current.choose(current);
-      stage.result.current.handleKey(key("Enter"), intent);
-      stage.result.current.handleKey(key("Tab"), intent);
+      expect(stage.result.current.handleKey(enter, intent)).toBe(false);
+      expect(stage.result.current.handleKey(tab, intent)).toBe(true);
     });
+    expect(enter.preventDefault).not.toHaveBeenCalled();
+    expect(tab.preventDefault).toHaveBeenCalledOnce();
     expect(onChoose).not.toHaveBeenCalled();
     expect(setText).not.toHaveBeenCalled();
     expect(stage.result.current.handleKey({ ...key("Tab"), shiftKey: true }, intent)).toBe(false);

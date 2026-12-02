@@ -195,9 +195,12 @@ export function useSlashArgumentStage({
     }
     const option = stage.options[index];
     if (!option) return false;
-    if (option.disabled && !event.shiftKey && (event.key === "Tab" || event.key === "Enter")) {
-      event.preventDefault();
-      return true;
+    if (option.disabled && !event.shiftKey) {
+      if (event.key === "Enter") return false;
+      if (event.key === "Tab") {
+        event.preventDefault();
+        return true;
+      }
     }
     if (event.key === "Tab" && !event.shiftKey) {
       event.preventDefault();

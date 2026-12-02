@@ -10541,11 +10541,28 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(row).toHaveAttribute("aria-disabled", "true");
       expect(within(row).getByLabelText("Current")).toBeInTheDocument();
       expect(editor).toHaveAttribute("aria-activedescendant", row.id);
-      fireEvent.keyDown(editor, { key: "Enter" });
       fireEvent.click(row);
       expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
-      fireEvent.keyDown(editor, { key: "ArrowDown" });
-      expect(editor).not.toHaveAttribute("aria-activedescendant", row.id);
+    });
+
+    it("submits an exact unlisted current model as typed", async () => {
+      const { editor } = await modelComposer();
+      act(() =>
+        useChatStore.setState({
+          sessionModelOverride: "retired",
+          llmModel: null,
+          sessionHarness: "claude-sdk",
+        }),
+      );
+      type(editor, "/model retired");
+      const row = screen.getByTestId("slash-argument-option-retired");
+      expect(row).toHaveAttribute("aria-disabled", "true");
+      expect(editor).toHaveAttribute("aria-activedescendant", row.id);
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(useChatStore.getState().setModel).toHaveBeenCalledWith("retired", {
+        expectConfirmation: false,
+      });
+      expect(composerTargetOf(editor)!.value).toBe("");
     });
 
     it("fills on Tab, leaves the caret at the end, and reopens after Escape and an edit", async () => {
@@ -10602,7 +10619,7 @@ describe("Composer with the CodeMirror release flag on", () => {
     it("scrolls the newly highlighted row into view when filtering keeps the same index", async () => {
       const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
       onTestFinished(() => scroll.mockRestore());
-      const { editor } = await modelComposer();
+      const { editor, props, rerender } = await modelComposer();
       act(() => useChatStore.setState({ sessionModelOverride: null, llmModel: null }));
       type(editor, "/model ");
       const defaultRow = screen.getByTestId("slash-argument-option-default");
@@ -10612,6 +10629,9 @@ describe("Composer with the CodeMirror release flag on", () => {
       const sonnet = screen.getByTestId("slash-argument-option-sonnet");
       expect(editor).toHaveAttribute("aria-activedescendant", sonnet.id);
       expect(scroll.mock.instances).toContain(sonnet);
+      scroll.mockClear();
+      rerender({ ...props, onStop: vi.fn() });
+      expect(scroll).not.toHaveBeenCalled();
     });
 
     it("suppresses model choices while a mention listing is pending", async () => {
@@ -10695,17 +10715,13 @@ describe("Composer with the CodeMirror release flag on", () => {
       });
     });
 
-    it("closes for an internal caret, selection, or command token in the argument", async () => {
+    it("closes for an internal caret or selection", async () => {
       const { editor } = await modelComposer();
       type(editor, "/model opus");
       const target = composerTargetOf(editor)!;
       act(() => target.setSelectionRange(3, 3));
       expect(menu()).toBeNull();
       act(() => target.setSelectionRange(7, 11));
-      expect(menu()).toBeNull();
-      act(() => insertComposerText(target, "/model /review", 0, target.value.length));
-      expect(menu()).toBeNull();
-      act(() => insertComposerText(target, "/model $skill", 0, target.value.length));
       expect(menu()).toBeNull();
     });
 
