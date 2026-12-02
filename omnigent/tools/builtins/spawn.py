@@ -554,9 +554,14 @@ class SysSessionListTool(Tool):
             "for children or sys_session_message for independent sessions. "
             "Pass agent_name to filter the global list to "
             "sessions running that agent, and include_archived to also list "
-            "archived sessions (marked archived). 'sessions' returns the newest 50 by "
+            "archived sessions (marked archived). Pass query to search the global "
+            "list by session title and conversation content, e.g. to find the "
+            "session where a topic was discussed; scope narrows it to 'title' or "
+            "'content' matches. 'sessions' returns the newest 50 by "
             "default; when more remain, pass page.next_cursor as cursor to continue. "
-            "sub_agents stays complete."
+            "sub_agents stays complete. Rows carry url, the session's web page when "
+            "the server URL is known. When pointing the user to a session, give its "
+            "title and url (or the full session_id); never invent short labels."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -607,6 +612,26 @@ class SysSessionListTool(Tool):
                                 "Optional: also list archived sessions in the "
                                 "global 'sessions' view; each row then carries "
                                 "'archived'. Defaults to false."
+                            ),
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": (
+                                "Optional: search the global 'sessions' view for "
+                                "this text, case-insensitively, in session titles "
+                                "and conversation content, e.g. 'pricing page'. "
+                                "Does not affect 'sub_agents'."
+                            ),
+                        },
+                        "scope": {
+                            "type": "string",
+                            "enum": ["all", "title", "content"],
+                            "description": (
+                                "Optional: which query matches to return. 'all' "
+                                "(default): title or content matches. 'title': "
+                                "only sessions whose title matches. 'content': "
+                                "only sessions whose conversation matches but "
+                                "whose title does not. Ignored without query."
                             ),
                         },
                         "created_by_this_session": {
@@ -1707,7 +1732,10 @@ class SysSessionGetHistoryTool(Tool):
             "tail of conversation items (assistant/user messages, tool "
             "calls, tool results) in chronological order. Returns "
             "session_not_found if conversation_id is unknown, or "
-            "session_out_of_tree if the server denies read access."
+            "session_out_of_tree if the server denies read access. "
+            "When pointing the user to a session, give its title and url "
+            "(from sys_session_list or sys_session_get_info) or the full "
+            "session_id; never invent short labels."
         )
 
     def get_schema(self) -> dict[str, Any]:

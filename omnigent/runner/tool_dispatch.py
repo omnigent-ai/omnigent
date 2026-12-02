@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
 import httpx
 
+from omnigent.conversation_browser import conversation_url
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.harness_aliases import (
     canonicalize_harness,
@@ -218,6 +219,27 @@ def _route_identifier(value: object, kind: str) -> str:
 def _session_url(session_id: object) -> str:
     """Build a session URL from one identifier, retaining legacy prefixed ids."""
     return f"/v1/sessions/{_route_identifier(session_id, 'Session')}"
+
+
+def _session_web_link(server_client: httpx.AsyncClient, session_id: object) -> dict[str, str]:
+    """
+    The ``url`` field linking a session tool result to the session's web page.
+
+    Built from the server URL the runner already talks to, as the terminal
+    status-bar and CLI ``Web UI:`` links are, so an agent can hand the user a
+    link that opens instead of an invented label.
+
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :param session_id: The session id, e.g. ``"conv_abc123"``.
+    :returns: ``{"url": "https://omnigent.example.com/c/conv_abc123"}``, or
+        ``{}`` when the id or the server's absolute URL is unknown.
+    """
+    if not isinstance(session_id, str) or not session_id:
+        return {}
+    base_url = server_client.base_url
+    if not base_url.is_absolute_url:
+        return {}
+    return {"url": conversation_url(str(base_url), session_id)}
 
 
 def _optional_string(value: object) -> str | None:
@@ -762,6 +784,9 @@ _SESSION_LIST_DEFAULT_LIMIT = 50
 # Most sessions one ``created_by_this_session`` call scans before it returns a cursor.
 _CREATED_SESSIONS_SCAN_LIMIT = 5 * _AGENT_LIST_PAGE_LIMIT
 _SESSION_LIST_VISIBILITIES = ("mine", "shared", "all")
+# ``sys_session_list`` search scopes, forwarded as ``GET /v1/sessions``'s ``search_scope``.
+_SESSION_SEARCH_SCOPES = ("all", "title", "content")
+_SESSION_SEARCH_DEFAULT_SCOPE = "all"
 
 _DISCOVERY_LIST_MAX_LIMIT = 100
 # Match the existing default ceiling for ``sys_os_shell`` output. Discovery
@@ -3785,6 +3810,7 @@ async def _finalize_created_session(
         publish_event(conversation_id, evt.model_dump())
     handle: _JsonObject = {
         "conversation_id": child_id,
+        **_session_web_link(server_client, child_id),
         "kind": "sub_agent",
         "agent_id": agent_id,
         "agent_name": data.get("agent_name"),
@@ -4183,6 +4209,7 @@ async def _execute_session_create(
     if placement != "child":
         handle: dict[str, object] = {
             "conversation_id": data["id"],
+            **_session_web_link(server_client, data["id"]),
             "kind": "default",
             "family": data.get("family"),
             "status": data.get("status") or "created",
@@ -6479,12 +6506,33 @@ async def _execute_session_query_tool(
                 }
             )
         created_by_this_session = args.get("created_by_this_session") is True
+        query = args.get("query")
+        if query is not None and not isinstance(query, str):
+            return json.dumps({"error": "sys_session_list: query must be a string"})
+        # A blank query lists everything, as the sidebar's empty search box does.
+        query = (query.strip() or None) if query else None
+        scope = args.get("scope", _SESSION_SEARCH_DEFAULT_SCOPE)
+        if scope not in _SESSION_SEARCH_SCOPES:
+            return json.dumps(
+                {
+                    "error": (
+                        "sys_session_list: scope must be one of "
+                        + ", ".join(repr(s) for s in _SESSION_SEARCH_SCOPES)
+                    )
+                }
+            )
         window = _discovery_list_window(
             args,
             tool_name,
             ("sessions",),
             _session_list_filters(
-                agent_name, include_archived, visibility, project, created_by_this_session
+                agent_name,
+                include_archived,
+                visibility,
+                project,
+                created_by_this_session,
+                query=query,
+                scope=scope,
             ),
         )
         if isinstance(window, str):
@@ -6498,6 +6546,8 @@ async def _execute_session_query_tool(
             visibility=visibility,
             project=project,
             created_by_this_session=created_by_this_session,
+            query=query,
+            scope=scope,
             limit=limit,
             cursor_state=cursor_state,
             continued=continued,
@@ -6700,6 +6750,7 @@ async def _session_get_info_via_rest(
     return json.dumps(
         {
             "session_id": snap.get("id"),
+            **_session_web_link(server_client, snap.get("id")),
             "status": snap.get("status"),
             # An archived session refuses messages from other sessions until unarchived.
             "archived": snap.get("archived"),
@@ -7564,18 +7615,23 @@ def _session_list_filters(
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
     created_by_this_session: bool = False,
+    *,
+    query: str | None = None,
+    scope: str = _SESSION_SEARCH_DEFAULT_SCOPE,
 ) -> _JsonObject:
     """
     The ``sys_session_list`` filters a continuation cursor is bound to.
 
-    ``include_archived`` and a non-default ``visibility`` are recorded only
-    when set, so cursors issued before those arguments existed still match a
-    call that omits them.
+    ``include_archived``, a non-default ``visibility`` and a search are recorded
+    only when set, so cursors issued before those arguments existed still match
+    a call that omits them.
 
     :param agent_name: The caller's ``agent_name`` argument, e.g. ``"researcher"``.
     :param include_archived: Whether archived sessions are listed.
     :param visibility: Which sessions the global view covers, e.g. ``"mine"``.
     :param created_by_this_session: Whether only the caller's workers are listed.
+    :param query: The search text, e.g. ``"pricing"``, or ``None``.
+    :param scope: Where ``query`` matches, e.g. ``"title"``.
     :returns: The filter mapping, e.g. ``{"agent_name": None}``.
     """
     filters: _JsonObject = {
@@ -7589,6 +7645,10 @@ def _session_list_filters(
         filters["project"] = project
     if created_by_this_session:
         filters["created_by_this_session"] = True
+    if query is not None:
+        filters["query"] = query
+        if scope != _SESSION_SEARCH_DEFAULT_SCOPE:
+            filters["scope"] = scope
     return filters
 
 
@@ -7601,6 +7661,8 @@ async def _session_list_via_rest(
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
     created_by_this_session: bool = False,
+    query: str | None = None,
+    scope: str = _SESSION_SEARCH_DEFAULT_SCOPE,
     limit: int | None,
     cursor_state: dict[str, _DiscoveryState],
     continued: bool,
@@ -7627,6 +7689,9 @@ async def _session_list_via_rest(
         ownership filter for the global view.
     :param created_by_this_session: List only sessions the caller started, and
         skip the ``sub_agents`` view.
+    :param query: Optional search text for the global view, forwarded as
+        ``search_query``, e.g. ``"pricing"``.
+    :param scope: Where ``query`` matches: ``"all"``, ``"title"`` or ``"content"``.
     :param limit: Optional maximum rows returned from the global sessions view;
         :data:`_SESSION_LIST_DEFAULT_LIMIT` when omitted.
     :param cursor_state: Opaque continuation position for the global sessions view.
@@ -7638,7 +7703,10 @@ async def _session_list_via_rest(
     sub_agents = (
         []
         if created_by_this_session
-        else await _collect_sub_agents(conversation_id, server_client)
+        else [
+            {**entry, **_session_web_link(server_client, entry["conversation_id"])}
+            for entry in await _collect_sub_agents(conversation_id, server_client)
+        ]
     )
 
     async def _fetch(
@@ -7657,6 +7725,8 @@ async def _session_list_via_rest(
                     include_archived=include_archived,
                     visibility=visibility,
                     project=project,
+                    query=query,
+                    scope=scope,
                     after=cursor_state["sessions"][1],
                     limit=page_limit,
                 ),
@@ -7669,6 +7739,8 @@ async def _session_list_via_rest(
                 include_archived=include_archived,
                 visibility=visibility,
                 project=project,
+                query=query,
+                scope=scope,
                 after=cursor_state["sessions"][1],
                 limit=page_limit,
             )
@@ -7685,7 +7757,13 @@ async def _session_list_via_rest(
         continued=continued,
         tool_name="sys_session_list",
         filters=_session_list_filters(
-            agent_name, include_archived, visibility, project, created_by_this_session
+            agent_name,
+            include_archived,
+            visibility,
+            project,
+            created_by_this_session,
+            query=query,
+            scope=scope,
         ),
         page_sections=("sessions",),
         default_limit=_SESSION_LIST_DEFAULT_LIMIT,
@@ -7701,6 +7779,8 @@ async def _collect_created_sessions(
     include_archived: bool,
     visibility: str,
     project: str | None,
+    query: str | None = None,
+    scope: str = _SESSION_SEARCH_DEFAULT_SCOPE,
     after: str | None,
     limit: int,
 ) -> _DiscoveryPage:
@@ -7719,6 +7799,8 @@ async def _collect_created_sessions(
     :param include_archived: Also list archived sessions.
     :param visibility: The server's ownership filter, e.g. ``"mine"``.
     :param project: Optional project-name filter.
+    :param query: Optional search text, as for the global view.
+    :param scope: Where ``query`` matches, as for the global view.
     :param after: Server cursor to resume from, if any.
     :param limit: Rows the caller asked for; one extra match proves more remain.
     :returns: The matching rows and the source continuation state.
@@ -7732,6 +7814,8 @@ async def _collect_created_sessions(
             include_archived=include_archived,
             visibility=visibility,
             project=project,
+            query=query,
+            scope=scope,
             after=after,
             limit=_AGENT_LIST_PAGE_LIMIT,
         )
@@ -7995,13 +8079,15 @@ async def _collect_global_sessions(
     include_archived: bool = False,
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
+    query: str | None = None,
+    scope: str = _SESSION_SEARCH_DEFAULT_SCOPE,
     after: str | None,
     limit: int,
 ) -> _DiscoveryPage:
     """
     Fetch the global session list via ``GET /v1/sessions``.
 
-    Projects each listed session to ``{session_id, agent_name, title,
+    Projects each listed session to ``{session_id, url, agent_name, title,
     status, runner_id, runner_online, parent_session_id}``.
     ``runner_online`` holds :data:`_RUNNER_ONLINE_SIZING_PLACEHOLDER` until
     :func:`_fill_returned_runner_online` resolves it for the rows that
@@ -8023,6 +8109,10 @@ async def _collect_global_sessions(
     :param visibility: The server's ownership filter. ``"mine"`` (the
         sidebar's default) keeps other users' sessions out of an agent's
         view; ``"shared"`` / ``"all"`` rows also carry ``owner``.
+    :param query: Optional search text, forwarded as ``search_query``; the
+        server matches session titles and conversation content.
+    :param scope: Which matches ``query`` returns, forwarded as ``search_scope``:
+        ``"all"``, ``"title"`` or ``"content"``.
     :param after: Server cursor from the previous page, if any.
     :param limit: Maximum number of source rows to fetch.
     :returns: Projected global session entries and continuation metadata.
@@ -8055,6 +8145,9 @@ async def _collect_global_sessions(
         params["agent_name"] = agent_name
     if include_archived:
         params["include_archived"] = "true"
+    if query:
+        params["search_query"] = query
+        params["search_scope"] = scope
     if after is not None:
         params["after"] = after
     try:
@@ -8077,6 +8170,7 @@ async def _collect_global_sessions(
         [
             {
                 "session_id": r.get("id"),
+                **_session_web_link(server_client, r.get("id")),
                 # Hide the internal ``-native-ui`` wrapper name (e.g.
                 # ``pi-native-ui`` -> ``Pi``) in the global listing too, matching
                 # ``sys_session_get_info``. The server-side ``agent_name`` filter
