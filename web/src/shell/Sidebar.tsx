@@ -458,6 +458,8 @@ function isDotMarker(state: SessionState | null): boolean {
   return state === null || state.kind !== "awaiting";
 }
 const SESSION_STATE_DOT_SLOT_CLASS = "w-6 justify-center";
+/** How far the docked sidebar's touch gutter reaches back over the sidebar from its divider. */
+const SIDEBAR_GUTTER_INSET_PX = 6;
 
 // Per trailing slot: the title's right reserve, and with the w-6 shared icon,
 // a wider reserve plus the icon offset that sits it just left of the slot.
@@ -1461,6 +1463,24 @@ function SidebarImpl({
           style={dragging ? { opacity: liveDragProgress, transition: "none" } : undefined}
         />
       )}
+      {/* Docked beside the chat, a finger aims at the divider line, so this
+        pointer-only band straddles it, mostly over the chat and clear of the
+        sidebar's own buttons. The separator inside the aside stays the
+        keyboard and screen-reader handle. */}
+      {sideBySide && effectiveOpen && (
+        <div
+          aria-hidden
+          data-sidebar-resize-handle=""
+          data-testid="sidebar-resize-gutter"
+          onPointerDown={resizeHandleProps.onPointerDown}
+          onPointerMove={resizeHandleProps.onPointerMove}
+          onPointerUp={resizeHandleProps.onPointerUp}
+          onPointerCancel={resizeHandleProps.onPointerCancel}
+          onLostPointerCapture={resizeHandleProps.onLostPointerCapture}
+          className="absolute inset-y-0 z-40 w-6 cursor-col-resize touch-none md:hidden"
+          style={{ left: sidebarWidth - SIDEBAR_GUTTER_INSET_PX }}
+        />
+      )}
       <aside
         ref={sidebarInertRef}
         aria-label="Conversations"
@@ -1581,8 +1601,7 @@ function SidebarImpl({
             data-sidebar-resize-handle=""
             className={cn(
               "absolute inset-y-0 right-0 z-10 hidden w-1 cursor-col-resize touch-none transition-colors hover:bg-primary/30 active:bg-primary/50 md:block",
-              sideBySide &&
-                "max-md:block max-md:w-4 max-md:hover:bg-transparent max-md:active:bg-transparent",
+              sideBySide && "max-md:block",
               // Where the panes float, 48rem and wider, the cursor band spans the gap with no bar.
               floatingPanes &&
                 "min-[48rem]:w-[calc(var(--pane-gap)+5px)] min-[48rem]:hover:bg-transparent min-[48rem]:active:bg-transparent",

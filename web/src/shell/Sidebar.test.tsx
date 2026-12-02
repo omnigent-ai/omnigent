@@ -1132,11 +1132,12 @@ describe("Sidebar session list", () => {
       expect(screen.getByRole("complementary", { name: "Conversations" })).toHaveClass(
         "max-md:w-[var(--sidebar-width)]",
       );
-      // Docked beside the page, the sidebar keeps a finger-sized resize edge.
-      expect(screen.getByRole("separator", { name: "Resize sidebar" })).toHaveClass(
-        "max-md:block",
-        "max-md:w-4",
-      );
+      // Docked beside the page, the sidebar keeps its separator and adds a
+      // pointer-only band that straddles the divider for a finger.
+      expect(screen.getByRole("separator", { name: "Resize sidebar" })).toHaveClass("max-md:block");
+      const gutter = screen.getByTestId("sidebar-resize-gutter");
+      expect(gutter).toHaveAttribute("aria-hidden", "true");
+      expect(gutter).toHaveStyle({ left: "314px" }); // 320px default width, 6px back over the sidebar
       fireEvent.click(screen.getByTestId("settings-nav-appearance"));
       expect(onClose).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: "Close sidebar" }));
