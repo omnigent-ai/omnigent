@@ -6387,6 +6387,74 @@ def test_a_message_pasted_while_claude_works_is_queued_with_one_enter(
     assert claude_native_bridge._QUEUED_MESSAGE_HINT in tui["pane"]
 
 
+def test_a_paste_the_busy_box_hides_is_deleted_when_delivery_gives_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A paste lands in an input box the bridge can't read, and the wait for it times out.
+
+    Delivery gives up without pressing Enter, as before, but first deletes the paste
+    it couldn't see: the terminal keeps running, so a draft left behind would sit in
+    the box and block every later delivery. The person's own work in the terminal
+    is untouched.
+    """
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._CLAUDE_READY_POLL_INTERVAL_S", 0.01
+    )
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._PASTE_SETTLE_S", 0.0)
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(
+        bridge_dir,
+        socket_path=Path("/tmp/example/tmux.sock"),
+        tmux_target="claude:0.0",
+    )
+    # The status line of the failing sessions; Claude Code 2.1.333 printed no Esc hint.
+    working = "· Isaacing… (13m 19s · ↓ 42.5k tokens)\n"
+    # Busy output drawn over where the box was: no input box frame to read.
+    unreadable = working + "".join(f"  progress line {row}\n" for row in range(20))
+    tui: dict[str, Any] = {"pane": working + _composer_pane(), "pasted": False}
+    keys_after_paste: list[str] = []
+    enters: list[str] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """
+        Simulate a busy TUI whose box can't be read once the paste is in it.
+
+        :param cmd: Argv list passed to subprocess.run.
+        :param kwargs: Subprocess kwargs (ignored).
+        :returns: Fake CompletedProcess; capture-pane returns the simulated pane.
+        """
+        del kwargs
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            tui["pasted"] = True
+            tui["pane"] = unreadable
+        elif tui["pasted"] and "-l" in cmd:
+            keys_after_paste.append(cmd[-1])
+            if claude_native_bridge._COMPOSER_KILL_TO_LINE_START in cmd[-1]:
+                tui["pane"] = working + _composer_pane()
+        if cmd[-1] == "Enter":
+            enters.append(tui["pane"])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    content = "I've finished the review and dropped my worktree. " * 10 + "\nReply RECEIVED."
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout) as raised:
+        inject_user_message(bridge_dir, content=content)
+
+    assert not isinstance(raised.value, claude_native_bridge.ClaudeTerminalExited)
+    assert enters == [], "Nothing may be submitted when the draft was never seen."
+    deleted = "".join(keys_after_paste)
+    rows = deleted.count(claude_native_bridge._COMPOSER_KILL_TO_LINE_START) // 2
+    assert rows >= content.count("\n") + 1 + len(content) // 80, (
+        "Enough rows must be deleted to clear the paste at any pane width."
+    )
+    assert tui["pane"] == working + _composer_pane(), "The paste was left in the input box."
+
+
 _SUBMITTED_ECHO = """\
 ❯ Task: ship the paste submit fix and verify
   Task: ship the paste submit fix and verify

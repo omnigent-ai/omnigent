@@ -86,6 +86,9 @@ _STALE_SESSION_MESSAGE = (
 # Report the result before the server's 600 s pending-input lifetime ends.
 _MESSAGE_HOLD_S = 8 * 60.0
 _MESSAGE_HOLD_POLL_S = 1.0
+# After Claude Code's input box failed to render in time, wait at least this long
+# before trying again, so a box that keeps timing out doesn't repeat the paste in a loop.
+_PROMPT_RETRY_PAUSE_S = 15.0
 # How often a message held for the input box asks Claude Code to repaint it.
 _INPUT_BOX_REPAINT_INTERVAL_S = 10.0
 
@@ -100,14 +103,23 @@ _HOST_DISK_WAIT_MESSAGE = (
 
 
 def _can_hold_refusal(
-    exc: ClaudeUserPromptPending | ClaudeTerminalDialog | ClaudeComposerNotCleared,
+    exc: ClaudeUserPromptPending
+    | ClaudeTerminalDialog
+    | ClaudeComposerNotCleared
+    | ClaudePromptTimeout,
 ) -> bool:
-    """Return whether a refusal came before typing, so the message can be held and retried."""
+    """
+    Return whether a failed delivery can be held and retried.
+
+    A refusal qualifies when it came before typing. A timeout waiting for the
+    input box qualifies too: nothing was submitted, and the bridge removed any
+    paste it couldn't see. A terminal that exited does not.
+    """
     if isinstance(exc, ClaudeUserPromptPending):
         return exc.nothing_typed
     if isinstance(exc, ClaudeTerminalDialog):
         return isinstance(exc, ClaudeInputBoxOccupied) or exc.awaits_answer
-    return True
+    return not isinstance(exc, ClaudeTerminalExited)
 
 
 class ClaudeNativeExecutor(Executor):
@@ -230,8 +242,8 @@ class ClaudeNativeExecutor(Executor):
         them as later turns, so none overtakes the held one.
 
         :param refusal: The :class:`ClaudeUserPromptPending`,
-            :class:`ClaudeTerminalDialog`, :class:`ClaudeComposerNotCleared` or
-            :class:`ClaudeInputBoxOccupied`
+            :class:`ClaudeTerminalDialog`, :class:`ClaudeComposerNotCleared`,
+            :class:`ClaudeInputBoxOccupied` or :class:`ClaudePromptTimeout`
             the delivery raised.
         :param deadline: Event-loop time the hold ends at, shared by every
             refusal in the turn.
@@ -240,6 +252,8 @@ class ClaudeNativeExecutor(Executor):
         """
         self._holding_message = True
         try:
+            if isinstance(refusal, ClaudePromptTimeout):
+                return await self._wait_for_input_prompt(deadline)
             if isinstance(refusal, ClaudeComposerNotCleared):
                 return await self._wait_for_clear_input_box(deadline)
             if isinstance(refusal, ClaudeInputBoxOccupied):
@@ -267,6 +281,29 @@ class ClaudeNativeExecutor(Executor):
             except (OSError, RuntimeError):
                 continue
         return False
+
+    async def _wait_for_input_prompt(self, deadline: float) -> bool:
+        """
+        Hold a turn whose message timed out waiting for Claude Code's input box.
+
+        Claude Code may be busy on a long turn, or showing its input box in a way
+        the bridge couldn't read. Either way the terminal keeps running, along with
+        anything in it, and the message goes again once the box renders
+        (:func:`claude_pane_ready`). It waits at least :data:`_PROMPT_RETRY_PAUSE_S`
+        first, so a box that times out again doesn't repeat the paste in a loop.
+        Nothing is typed while the message is held.
+
+        :param deadline: Event-loop time the hold ends at, shared by every
+            refusal in the turn.
+        :returns: ``True`` once the box renders, ``False`` when the hold ran out.
+        """
+        _logger.info(
+            "claude-native: holding the message until Claude Code's input box renders",
+            extra={"session_id": self._request_session_id},
+        )
+        loop = asyncio.get_running_loop()
+        await asyncio.sleep(max(0.0, min(_PROMPT_RETRY_PAUSE_S, deadline - loop.time())))
+        return await self._poll_until(deadline, lambda: claude_pane_ready(self._bridge_dir))
 
     async def _wait_for_clear_input_box(self, deadline: float) -> bool:
         """
@@ -472,8 +509,9 @@ class ClaudeNativeExecutor(Executor):
                         ClaudeUserPromptPending,
                         ClaudeTerminalDialog,
                         ClaudeComposerNotCleared,
+                        ClaudePromptTimeout,
                     ) as exc:
-                        # Refused before the message was typed: hold it and retry.
+                        # Refused before the message was submitted: hold it and retry.
                         if not _can_hold_refusal(exc):
                             raise
                         if hold_deadline is None:
@@ -500,17 +538,14 @@ class ClaudeNativeExecutor(Executor):
             yield ExecutorError(message=message, undelivered=True)
             return
         except ClaudePromptTimeout as exc:
-            _logger.exception(
-                "claude-native: prompt delivery to harness timed out",
+            # The input box didn't render for the whole hold. The terminal stays:
+            # ending it would also end Claude's own work and any background jobs.
+            _logger.warning(
+                "claude-native: Claude Code's input box did not render; message not delivered",
+                exc_info=True,
                 extra={"session_id": self._request_session_id},
             )
-            # The pane is still alive here: this turn's error reports the close,
-            # so the runner must not also report the pane's exit as a failure.
-            cleanup_error = self._reap_failed_turn(expected_close=True)
-            message = describe_exception(exc)
-            if cleanup_error is not None:
-                message = f"{message} Cleanup also failed: {cleanup_error}"
-            yield ExecutorError(message=message, undelivered=True)
+            yield ExecutorError(message=describe_exception(exc), undelivered=True)
             return
         except ClaudeSignInPending as exc:
             # The pane is parked on a launcher sign-in the person finishes from
@@ -583,18 +618,18 @@ class ClaudeNativeExecutor(Executor):
             self._reap_failed_turn()
             raise
 
-    def _reap_failed_turn(self, *, expected_close: bool = False) -> str | None:
-        """Kill the Claude pane before a delivery timeout becomes ``failed``."""
+    def _reap_failed_turn(self) -> str | None:
+        """Kill the Claude pane after its terminal exited or a delivery was cancelled."""
         try:
-            kill_session(self._bridge_dir, timeout_s=1.0, expected_close=expected_close)
+            kill_session(self._bridge_dir, timeout_s=1.0)
         except TmuxSessionNotAdvertised:
             _logger.debug(
-                "claude-native: timed-out session already disappeared",
+                "claude-native: the failed turn's terminal already disappeared",
                 extra={"session_id": self._request_session_id},
             )
         except RuntimeError as exc:
             _logger.warning(
-                "claude-native: failed to reap timed-out session",
+                "claude-native: failed to reap the failed turn's terminal",
                 exc_info=True,
                 extra={"session_id": self._request_session_id},
             )

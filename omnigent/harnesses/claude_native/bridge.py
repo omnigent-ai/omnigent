@@ -409,6 +409,12 @@ _COMPOSER_KILL_TO_LINE_END = "\x1b[107;5u"
 _COMPOSER_KILL_TO_LINE_START = "\x1b[117;5u"
 # Retry rounds when the capture cannot show the whole box.
 _COMPOSER_CLEAR_MAX_ROUNDS = 3
+# Deleting a paste the input box may hold unseen: the narrowest row it could wrap
+# to, the most rows to delete, and how many rows each tmux call deletes, which
+# keeps one call well under tmux's command size limit.
+_UNSEEN_PASTE_ROW_CHARS = 20
+_UNSEEN_PASTE_MAX_ROWS = 800
+_UNSEEN_PASTE_ROWS_PER_CALL = 100
 # Footer rows Claude Code draws under the input box (mode hints, status line).
 _SCROLLED_DRAFT_MAX_FOOTER_ROWS = 4
 # Claude Code's opening rule over a draft taller than its input box, which counts
@@ -5193,13 +5199,21 @@ def _paste_and_submit(
         # A resuming TUI can drop the paste, then remount an empty composer
         # before the draft wait ends. Recover once before sending any Enter.
         delivery_diagnostics.set_stage("waiting_for_composer")
-        _wait_for_claude_prompt_ready(
-            socket_path,
-            tmux_target,
-            timeout_s=_TMUX_READY_TIMEOUT_S,
-            bridge_dir=bridge_dir,
-            extend_for_slow_boot=False,
-        )
+        try:
+            _wait_for_claude_prompt_ready(
+                socket_path,
+                tmux_target,
+                timeout_s=_TMUX_READY_TIMEOUT_S,
+                bridge_dir=bridge_dir,
+                extend_for_slow_boot=False,
+            )
+        except ClaudeTerminalExited:
+            raise
+        except ClaudePromptTimeout:
+            # The paste may sit in an input box this bridge couldn't read. Delete it,
+            # so the terminal is as it was and a later delivery isn't stuck behind it.
+            _delete_unseen_paste(socket_path, tmux_target, payload=payload, bridge_dir=bridge_dir)
+            raise
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
         draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
             bridge_dir,
@@ -7624,6 +7638,38 @@ def _clear_composer(socket_path: str, tmux_target: str, *, bridge_dir: Path) -> 
                 return
         round_no += 1
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+
+
+def _delete_unseen_paste(
+    socket_path: str, tmux_target: str, *, payload: bytes, bridge_dir: Path
+) -> None:
+    """
+    Delete a paste the input box may still hold after a delivery gave up on seeing it.
+
+    The box read clear just before the paste, so deleting as many rows as the
+    paste could fill removes only the paste; presses beyond it do nothing. While
+    a question or permission prompt is open the keys would go to it, so nothing
+    is sent then. A tmux failure here is logged and doesn't replace the timeout.
+
+    :param socket_path: Absolute path to the tmux socket.
+    :param tmux_target: tmux pane target string, e.g. ``"main"``.
+    :param payload: The bytes that were pasted.
+    :param bridge_dir: Bridge directory of the Claude session in the pane.
+    """
+    if has_pending_user_prompt(bridge_dir):
+        return
+    rows = min(
+        payload.count(b"\r") + 1 + len(payload) // _UNSEEN_PASTE_ROW_CHARS,
+        _UNSEEN_PASTE_MAX_ROWS,
+    )
+    delivery_diagnostics.record_details(unseen_paste_rows_deleted=rows)
+    try:
+        while rows > 0:
+            batch = min(rows, _UNSEEN_PASTE_ROWS_PER_CALL)
+            _send_composer_clear_keys(socket_path, tmux_target, rows=batch)
+            rows -= batch
+    except RuntimeError:
+        _logger.warning("claude-native: couldn't delete an unseen paste", exc_info=True)
 
 
 def _send_composer_clear_keys(socket_path: str, tmux_target: str, *, rows: int) -> None:
