@@ -3,18 +3,21 @@
 With the ``factory`` feature on for the caller, projects can be shared, so a person
 may open sessions in projects that aren't theirs. Their agents can't: an agent call
 that reaches a session filed in a different project, to read, copy or change it,
-gets the same 404 as a session the person can't see. Sessions the agent started,
-wherever they're filed, sessions outside any project, agents outside any project,
-and session messages (which keep their own same-owner rule) are unaffected.
+gets the same 404 as a session the person can't see. This doesn't apply to sessions
+the agent started, wherever they're filed; to sessions outside any project; to agents
+whose own sessions are outside any project; or to session messages, which keep their
+own same-owner rule.
 
 An agent call is one carrying a runner's headers. The sessions it speaks for are
 the ones :func:`~omnigent.server.routes._agent_origin.resolve_agent_origin` verifies.
-A runner token alone may speak for several sessions; a session is refused when any
-of them would refuse it. An agent call with no verified session, or whose runner
-hosts too many sessions to check, fails closed: it reaches only unfiled sessions.
+A request that carries only a runner token may speak for several sessions. A session
+is refused if any one of those sessions would refuse it. An agent call with no
+verified session, or whose runner hosts too many sessions to check, fails closed: it
+reaches only unfiled sessions.
 
 A call with no runner headers is the person's own and is unaffected. With
-``factory`` off, nothing here runs a query, and an agent's reach is its person's.
+``factory`` off, nothing here runs a query, and an agent can reach every session its
+person can.
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ from omnigent.stores import ConversationStore, PermissionStore
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.util.uuid import normalize_uuid
 
-# Most ancestors followed when finding the project a session belongs to.
+# The maximum number of ancestors followed when finding the project a session belongs to.
 _MAX_LINEAGE = 32
 
 
@@ -90,7 +93,7 @@ class AgentSessionScope:
         )
 
     def _calling_sessions(self, connection: HTTPConnection, cache: dict[str, Any]) -> list[Any]:
-        """The verified sessions an agent call speaks for; empty when none verifies."""
+        """The verified sessions an agent call speaks for; empty when no session is verified."""
         origin = resolve_agent_origin(
             connection,
             owner=(
@@ -103,7 +106,7 @@ class AgentSessionScope:
             permission_store=self._permission_store,
         )
         if origin.overflow:
-            # Too many sessions to check counts as restricted.
+            # A runner with too many sessions to check is treated as restricted.
             return []
         sessions = (self._get(session_id, cache) for session_id in sorted(origin.session_ids))
         return [session for session in sessions if session is not None]
@@ -156,7 +159,8 @@ class AgentSessionScope:
         )
 
     def hidden_ids(self, connection: HTTPConnection, conversations: list[Any]) -> set[str]:
-        """Ids among *conversations* the calling agent may not see; empty when unscoped."""
+        """Ids among *conversations* the calling agent may not see; empty when the scope
+        doesn't apply."""
         cache: dict[str, Any] = {}
         source = self.source(connection, cache)
         if source is None:
@@ -164,7 +168,8 @@ class AgentSessionScope:
         return {conv.id for conv in conversations if self.hidden(conv, source, cache)}
 
     def dependency(self) -> Callable[[HTTPConnection], Awaitable[None]]:
-        """An app-wide dependency refusing an agent's reach into another project's session."""
+        """An app-wide dependency that refuses an agent's request for a session in another
+        project."""
 
         def refused(connection: HTTPConnection, session_id: str) -> bool:
             cache: dict[str, Any] = {}
