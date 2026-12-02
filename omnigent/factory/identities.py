@@ -48,13 +48,6 @@ def _require_level(caller: FactoryCaller, level: int, action: str) -> None:
         )
 
 
-def _require_owner(caller: FactoryCaller, action: str) -> None:
-    """Refuse anyone but the project's owner, by ``projects.user_id``: a Manager holds
-    MANAGE too, so no level passes this."""
-    if not caller.is_owner:
-        raise OmnigentError(f"Only the project owner can {action}", code=ErrorCode.FORBIDDEN)
-
-
 def _require_owner_in_person(caller: FactoryCaller, action: str) -> None:
     # The owner is the project's user, whatever level sharing gives anyone else.
     if caller.project.user_id != caller.user_id or caller.source_session_id is not None:
