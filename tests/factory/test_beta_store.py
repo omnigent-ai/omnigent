@@ -157,6 +157,15 @@ def test_oversized_values_are_refused_without_counting(
         store.append_events(project, "usage", [oversized])
     with pytest.raises(BetaValueTooLargeError):
         store.append_events(project, "usage", [{"v": 1}, oversized])
+    with pytest.raises(BetaValueTooLargeError):
+        store.enqueue("jobs", project, {"v": 1, "blob": os.urandom(12_000).hex()})
+    with store._engine.connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(SqlBetaFactoryQueue.id).where(SqlBetaFactoryQueue.project_id == project)
+            ).first()
+            is None
+        )
     day = day_of(clock.now)
     assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert store.get_doc(project, "note", "big") is None
@@ -481,9 +490,19 @@ def test_registry_codes_are_unique_and_clear_of_the_reserved_codes() -> None:
 
 
 def test_registered_streams_fit_within_the_unknown_stream_retention() -> None:
-    assert all(
-        stream.ttl_days <= beta_store.UNKNOWN_STREAM_TTL_DAYS
-        for stream in kinds.EVENT_STREAMS.values()
+    # A fresh interpreter reads feature registrations without the synthetic test streams.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from omnigent.factory.beta import kinds, store; "
+            "assert all(stream.ttl_days <= store.UNKNOWN_STREAM_TTL_DAYS "
+            "for stream in kinds.EVENT_STREAMS.values())",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=Path(omnigent.__file__).parent.parent,
     )
 
 

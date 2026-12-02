@@ -839,10 +839,8 @@ class SqlAlchemyBetaFactoryStore:
 
         Expired documents first, then each registered stream's events past its TTL,
         one stream per step, then all events past the longest retention period.
-        Each runs across workspaces over a purge index, so its lease must sit
-        in one fixed workspace, ``DEFAULT_WORKSPACE_ID`` (0), for every
-        pod to contend for it; :func:`~omnigent.factory.beta.workers.run_purge` takes it
-        there. Not gated: retention runs while Factory is off.
+        Runs across workspaces; callers must hold the global purge lease.
+        Not gated: retention runs while Factory is off.
         """
         longest = max(
             (UNKNOWN_STREAM_TTL_DAYS, *(stream.ttl_days for stream in EVENT_STREAMS.values()))
