@@ -8,10 +8,12 @@ model defers them and omits unset values from inserts so existing ticket code
 also works before this revision is applied. Every DDL step checks the schema
 so an interrupted or unstamped attempt can be retried.
 
-Roll back filter-using application code before downgrading. SQLite and D1
-downgrades remove the new indexes but retain the nullable columns, checks and
-values, which older stores ignore. Physical removal would require a table
-rebuild; defer that destructive cleanup to a separately staged migration.
+Roll back filter-using application code before downgrading. Run downgrade with a
+revision-aware build before starting an older binary that rejects unknown revisions.
+Compatibility rollback retains all columns, checks, indexes and values. Physical
+cleanup requires a separate migration: establish that values are dispensable,
+rename columns and observe before removal; stage index visibility where supported
+and validate query compatibility before dropping indexes.
 """
 
 import sqlalchemy as sa
@@ -98,24 +100,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    _publish_schema_changes()
-    bind = op.get_bind()
-    # The caller may own the PostgreSQL transaction; ordinary drops stay inside it.
-    for name, _ in reversed(_INDEXES):
-        if bind.dialect.name == "postgresql":
-            index = _postgres_index(name)
-            if index is not None:
-                op.drop_index(name, table_name=_TABLE, schema=index[1])
-        elif sa.inspect(bind).has_index(_TABLE, name):
-            op.drop_index(name, table_name=_TABLE)
-            _publish_schema_changes()
-    if bind.dialect.name in _SQLITE_FAMILY:
-        # Older stores ignore these nullable columns. Keep the table and data
-        # intact instead of performing an unbounded, interruption-prone copy.
-        return
-    existing = {column["name"] for column in sa.inspect(bind).get_columns(_TABLE)}
-    for name, _ in reversed(_COLUMNS):
-        if name in existing:
-            with op.batch_alter_table(_TABLE, recreate="never") as batch_op:
-                batch_op.drop_column(name)
-            _publish_schema_changes()
+    # Compatibility rollback retains additive schema and data until staged cleanup.
+    pass

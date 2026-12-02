@@ -327,6 +327,8 @@ def test_ticket_rows_are_unique_and_bounded(db_engine: Engine) -> None:
             {"id": b"x" * 17},
             {"assignee_id": b"x" * 17},
         ]
+    if db_engine.dialect.name in {"sqlite", "cloudflare_d1"}:
+        oversized_values.append({"assignee_id": b"x" * 15})
     for oversized in oversized_values:
         with pytest.raises(DBAPIError), db_engine.begin() as conn:
             conn.execute(_ticket(tickets, **{"id": b"u" * 16, **oversized}))
