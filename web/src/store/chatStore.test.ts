@@ -1,3 +1,4 @@
+import "fake-indexeddb/auto";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
 
@@ -60,8 +61,10 @@ import {
   requestCloseDuringLaunch,
   setTerminalLaunching,
 } from "@/lib/terminals";
+import { savedAttachmentsSettled } from "@/lib/storedAttachments";
 import {
   clearUnsentSends,
+  loadSendAttachments,
   peekQueuedSends,
   peekUnsentSend,
   peekUnsentSends,
@@ -15842,13 +15845,19 @@ describe("a send cut off by a reload", () => {
     await useChatStore.getState().switchTo("conv_queue");
     useChatStore.setState({ sessionStatus: "running" });
 
+    const screenshot = new File(["png"], "screenshot.png", { type: "image/png" });
     useChatStore.getState().enqueueMessage("run the linter next");
-    useChatStore.getState().enqueueMessage("then the type checker");
+    useChatStore.getState().enqueueMessage("then the type checker", [screenshot]);
 
     const [first, second] = useChatStore.getState().queuedMessages;
     expect(peekQueuedSends("conv_queue")).toEqual([
       { stableId: first!.stableId, text: "run the linter next", authorId: "user_a" },
-      { stableId: second!.stableId, text: "then the type checker", authorId: "user_a" },
+      {
+        stableId: second!.stableId,
+        text: "then the type checker",
+        authorId: "user_a",
+        hasFiles: true,
+      },
     ]);
     useChatStore.getState().dequeueMessage(first!.queueId);
     expect(peekQueuedSends("conv_queue").map((send) => send.text)).toEqual([
@@ -15974,6 +15983,38 @@ describe("a send cut off by a reload", () => {
     useChatStore.setState({ sessionStatus: "running" });
     useChatStore.getState().enqueueMessage(restored);
     expect(peekQueuedSends("conv_reload").map((send) => send.text)).toEqual([restored]);
+  });
+
+  it("brings back the attachments of an unanswered send and the queue behind it", async () => {
+    seedSession("conv_reload", []);
+    const screenshot = new File(["png"], "screenshot.png", { type: "image/png" });
+    const log = new File(["log"], "build.log", { type: "text/plain" });
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_reload",
+      text: "rerun the failing test",
+      authorId: "user_a",
+      files: [screenshot],
+    });
+    rememberQueuedSends("conv_reload", [
+      { stableId: "stable_queued", text: "then explain this", authorId: "user_a", files: [log] },
+    ]);
+    await savedAttachmentsSettled();
+
+    await useChatStore.getState().switchTo("conv_reload");
+
+    await vi.waitFor(() => expect(useChatStore.getState().failedSendDraft).not.toBeNull());
+    const draft = useChatStore.getState().failedSendDraft!;
+    expect(draft.text).toBe("rerun the failing test\n\nthen explain this");
+    expect(
+      await Promise.all(draft.files.map(async (file) => [file.name, file.type, await file.text()])),
+    ).toEqual([
+      ["screenshot.png", "image/png", "png"],
+      ["build.log", "text/plain", "log"],
+    ]);
+    expect(peekUnsentSend("conv_reload")).toBeNull();
+    expect(peekQueuedSends("conv_reload")).toEqual([]);
+    // The composer holds them now; the records' copies are deleted.
+    expect(await loadSendAttachments(["stable_reload", "stable_queued"])).toEqual(new Map());
   });
 
   it("restores the queue once the unanswered send ahead of it proves delivered", async () => {

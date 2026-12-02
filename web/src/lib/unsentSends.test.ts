@@ -1,9 +1,12 @@
+import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   clearUnsentSends,
   forgetUnsentSend,
+  loadSendAttachments,
   peekUnsentSends,
+  rememberQueuedSends,
   rememberUnsentSend,
 } from "./unsentSends";
 
@@ -39,5 +42,20 @@ describe("unsent-send records", () => {
     rememberUnsentSend("conv_1", { stableId: "s1", text: "one, edited", authorId: "user_a" });
 
     expect(peekUnsentSends("conv_1").map((r) => r.text)).toEqual(["one, edited"]);
+  });
+
+  it("keeps a message's attachments until no record holds it", async () => {
+    const send = { stableId: "s1", text: "one", authorId: "user_a" };
+    const files = [new File(["png"], "screenshot.png", { type: "image/png" })];
+    rememberQueuedSends("conv_1", [{ ...send, files }]);
+    rememberUnsentSend("conv_1", { ...send, files });
+
+    rememberQueuedSends("conv_1", []);
+    expect(peekUnsentSends("conv_1")).toEqual([{ ...send, hasFiles: true }]);
+    const saved = await loadSendAttachments(["s1"]);
+    expect(saved.get("s1")?.map((file) => file.name)).toEqual(["screenshot.png"]);
+
+    forgetUnsentSend("conv_1", "s1");
+    expect(await loadSendAttachments(["s1"])).toEqual(new Map());
   });
 });

@@ -1,3 +1,4 @@
+import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { serializeReplyDraft, type StoredReplyDraft } from "./replyDraft";
@@ -28,17 +29,59 @@ describe("session drafts", () => {
     const text = serializeReplyDraft(replyDraft);
     const file = new File(["data"], "notes.txt", { type: "text/plain" });
     const { getSessionDraft, setSessionDraft } = await import("./sessionDrafts");
+    const { savedAttachmentsSettled } = await import("./storedAttachments");
     setSessionDraft("conversation", { text, replyDraft, files: [file] });
     expect(getSessionDraft("conversation")?.files).toEqual([file]);
     expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
-      conversation: { text, replyDraft },
+      conversation: { text, replyDraft, filesKey: expect.stringMatching(/^draft:/) },
     });
+    await savedAttachmentsSettled();
 
     vi.resetModules();
     const reloaded = await import("./sessionDrafts");
-    expect(reloaded.getSessionDraft("conversation")).toEqual({ text, replyDraft, files: [] });
     expect(reloaded.hasSessionDraft("conversation")).toBe(true);
     expect(reloaded.getSessionDraft("another")).toBeUndefined();
+    await reloaded.sessionDraftFilesLoaded();
+    const draft = reloaded.getSessionDraft("conversation");
+    expect(draft).toEqual({ text, replyDraft, files: [expect.any(File)] });
+    expect([draft!.files[0]!.name, draft!.files[0]!.type, await draft!.files[0]!.text()]).toEqual([
+      "notes.txt",
+      "text/plain",
+      "data",
+    ]);
+  });
+
+  it("deletes a draft's saved attachments once it no longer holds them", async () => {
+    const { setSessionDraft } = await import("./sessionDrafts");
+    const { loadAttachments, savedAttachmentsSettled } = await import("./storedAttachments");
+    const file = new File(["data"], "notes.txt", { type: "text/plain" });
+    setSessionDraft("conversation", { text: "look at this", files: [file] });
+    const { filesKey } = JSON.parse(sessionStorage.getItem(key)!).conversation;
+
+    setSessionDraft("conversation", { text: "look at this", files: [] });
+
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({ conversation: "look at this" });
+    await savedAttachmentsSettled();
+    expect(await loadAttachments([filesKey])).toEqual(new Map());
+  });
+
+  it("adds saved attachments to a draft that took others before they loaded", async () => {
+    const drafts = await import("./sessionDrafts");
+    const { savedAttachmentsSettled } = await import("./storedAttachments");
+    const saved = new File(["data"], "notes.txt", { type: "text/plain" });
+    drafts.setSessionDraft("conversation", { text: "look at this", files: [saved] });
+    await savedAttachmentsSettled();
+
+    vi.resetModules();
+    const reloaded = await import("./sessionDrafts");
+    const restored = new File(["png"], "screenshot.png", { type: "image/png" });
+    reloaded.setSessionDraft("conversation", { text: "look at this", files: [restored] });
+    await reloaded.sessionDraftFilesLoaded();
+
+    expect(reloaded.getSessionDraft("conversation")?.files.map((file) => file.name)).toEqual([
+      "screenshot.png",
+      "notes.txt",
+    ]);
   });
 
   it("persists @-tagged files and sessions across a reload, dropping invalid entries", async () => {
