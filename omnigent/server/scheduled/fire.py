@@ -187,6 +187,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
+    muted_labels,
 )
 from omnigent.util.session_lifecycle import is_session_closed
 
@@ -848,7 +849,17 @@ async def _run_fire_for_task(
     if task.continues_session and not is_one_time_rule(task.rrule):
         # A one-time task, such as a reminder, belongs to its session: with the
         # session gone it fails instead of running in a new one without its context.
-        task = await _release_replaceable_session(deps, task)
+        await recorder.check()
+        try:
+            task = await _release_replaceable_session(deps, task)
+        except _CannotLaunchScheduledFire as exc:
+            await recorder.finish(
+                "failed",
+                conversation_id=task.session_id,
+                error=str(exc),
+                error_code=exc.error_code,
+            )
+            return
     if task.continues_session:
         await _continue_session(
             deps, task, fire_dispatch.reuse or _make_reuse_dispatch(deps), recorder
@@ -1186,6 +1197,13 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
     if conv is not None and not await _sandbox_never_started(deps, task, conv):
         return task
+    if conv is not None and not await _discard_session(deps, conv):
+        # Keep the task's reference until deletion succeeds, including across a restart.
+        raise _CannotLaunchScheduledFire(
+            "the previous failed sandbox session could not be removed; retry cleanup "
+            "before starting another session",
+            error_code="session_cleanup_failed",
+        )
     _logger.info(
         "scheduled fire: task %s continues %s session %s; starting a new one",
         task.id,
@@ -1639,8 +1657,8 @@ async def _keep_first_session(
     return True
 
 
-async def _discard_session(deps: FireDeps, conv: Conversation) -> None:
-    """Delete a first firing's session that lost to another run's, before anything ran in it.
+async def _discard_session(deps: FireDeps, conv: Conversation) -> bool:
+    """Remove an unused session, reporting whether cleanup completed.
 
     Deleting the session also drops its owner grant.
     """
@@ -1677,8 +1695,10 @@ async def _discard_session(deps: FireDeps, conv: Conversation) -> None:
                             "scheduled fire: could not delete blob %s", blob_key, exc_info=True
                         )
         await deps.conversation_store.delete_conversation(conv.id)
+        return True
     except Exception:
         _logger.exception("scheduled fire: could not delete the unused session %s", conv.id)
+        return False
 
 
 async def _continued_host_binding(deps: FireDeps, task: ScheduledTask) -> tuple[str, str] | None:
@@ -2060,7 +2080,8 @@ def _session_labels(
     with the same services. A managed fire's session records the
     sandbox host id it was launched under, so the host routes by that id from
     its first connection and a relaunch keeps the same replica. A task with no
-    services writes no selection labels, so a copied session keeps its own.
+    services writes no selection labels, so a copied session keeps its own. A
+    task with notifications off mutes each one for its owner.
     """
     selection_labels = (
         (mcp_selection or mcp_selection_for(None)).session_labels(task.mcp_services)
@@ -2076,6 +2097,8 @@ def _session_labels(
         from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 
         labels[REQUESTED_HOST_ID_LABEL_KEY] = managed_host_id
+    if not task.notifications:
+        labels.update(muted_labels(task.user_id))
     return labels
 
 
@@ -2766,6 +2789,8 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
     Wakes the session's runner through the same ladder a user message uses
     (live runner, relaunch on its online host, or wake its managed sandbox); a
     session whose runner cannot be woken raises so the fire records a failure.
+    No user waits on the run, so a sandbox whose recent launches failed is not
+    woken again until its backoff passes.
     """
 
     async def _dispatch(conv: Conversation, task: ScheduledTask) -> None:
@@ -2801,6 +2826,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 app_state=deps.app_state,
                 conversation_store=deps.conversation_store,
                 runner_router=deps.runner_router,
+                unattended=True,
             )
             if runner_client is None:
                 raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")

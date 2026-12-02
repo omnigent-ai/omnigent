@@ -2,7 +2,7 @@ import { lazy, Suspense } from "react";
 import { KeyboardShortcutsDialog } from "@/components/KeyboardShortcutsDialog";
 import { ImportReviewGate } from "@/components/onboarding/HostImportReview";
 import { Toaster } from "@/components/ui/sonner";
-import type { Conversation } from "@/hooks/useConversations";
+import { useLoadedConversationsSelector } from "@/hooks/useSidebarData";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { isElectronShell } from "@/lib/nativeBridge";
 import { updateOverlayToastOffset } from "@/lib/updateOverlayInset";
@@ -34,6 +34,11 @@ const SessionActionHost = lazy(() =>
     default: module.SessionActionHost,
   })),
 );
+const ProjectActionHost = lazy(() =>
+  import("./projectCommands/ProjectActionHost").then((module) => ({
+    default: module.ProjectActionHost,
+  })),
+);
 const RecentSessionSwitchHost = lazy(() =>
   import("./quickPickShortcuts/RecentSessionSwitchHost").then((module) => ({
     default: module.RecentSessionSwitchHost,
@@ -56,7 +61,6 @@ export interface AppShellOverlaysProps {
   /** Switches the open palette to searching sessions only. */
   goToSession: () => void;
   gridRoute: boolean;
-  allConversations: Conversation[] | undefined;
   serverConversationId: string | undefined;
   updateOverlayHeight: number;
 }
@@ -76,7 +80,6 @@ export function AppShellOverlays({
   toggleRightPanel,
   goToSession,
   gridRoute,
-  allConversations,
   serverConversationId,
   updateOverlayHeight,
 }: AppShellOverlaysProps) {
@@ -119,14 +122,15 @@ export function AppShellOverlays({
           <FeatureFlagsPicker />
         </Suspense>
       )}
-      {/* Carry out a session's action picked from ⌘↵ on its ⌘K row. The key hosts get their
-          own boundaries, so their chords work without waiting for it. */}
+      {/* Carry out a session's action picked from ⌘↵ on its ⌘K row, and the project in view's.
+          The key hosts get their own boundaries, so their chords work without waiting for these. */}
       {quickPick && (
         <>
           {/* Read by an action that settles after its host has gone, such as a Leave. */}
           <OpenSessionPublisher sessionId={serverConversationId ?? null} />
           <Suspense fallback={null}>
             <SessionActionHost />
+            <ProjectActionHost />
           </Suspense>
           <Suspense fallback={null}>
             <QuickPickShortcutHost />
@@ -137,8 +141,7 @@ export function AppShellOverlays({
         </>
       )}
       {/* With quick_pick_palette on, Ctrl+Tab steps through the sidebar instead. */}
-      <RecentSessionsSwitcher
-        conversations={allConversations}
+      <LoadedRecentSessionsSwitcher
         activeSessionId={serverConversationId ?? null}
         enabled={isElectronShell() && !quickPick}
       />
@@ -161,5 +164,28 @@ export function AppShellOverlays({
         }}
       />
     </>
+  );
+}
+
+/**
+ * Reads the rows itself, so a row update re-renders the switcher but not the
+ * overlays. Disabled (outside the desktop app), it reads none.
+ */
+function LoadedRecentSessionsSwitcher({
+  activeSessionId,
+  enabled,
+}: {
+  activeSessionId: string | null;
+  enabled: boolean;
+}) {
+  const conversations = useLoadedConversationsSelector((loaded) =>
+    enabled ? loaded.rows : undefined,
+  );
+  return (
+    <RecentSessionsSwitcher
+      conversations={conversations}
+      activeSessionId={activeSessionId}
+      enabled={enabled}
+    />
   );
 }

@@ -28,7 +28,7 @@ import type {
   ToolExecution,
   ToolResultBlock,
 } from "./blocks";
-import { isTerminalCommandInput, LIVE_ITEM_PREFIX } from "./blocks";
+import { isTerminalCommandInput, itemIdsShownBy, LIVE_ITEM_PREFIX } from "./blocks";
 import { isUserInputElicitation } from "./askUserQuestion";
 import {
   type RoutingDecisionExtras,
@@ -220,6 +220,8 @@ export type Bubble =
       responseId: string;
       // Stable, sibling-unique identifier for React keying
       stableId: string;
+      /** Ids of the transcript items this bubble shows; `stableId` need not be one of them. */
+      itemIds?: string[];
       /** Response id of the streamed block that opened this bubble; it keys the bubble. */
       liveOpener?: string;
       lifecycle: ActiveResponse["state"];
@@ -1180,6 +1182,7 @@ function walkBubbles(
       kind: "assistant",
       responseId: groupResponseId,
       stableId,
+      itemIds: groupBlocks.flatMap(itemIdsShownBy),
       ...(liveOpener !== undefined ? { liveOpener } : {}),
       lifecycle,
       error,

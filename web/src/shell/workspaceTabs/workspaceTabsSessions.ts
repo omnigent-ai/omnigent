@@ -12,7 +12,7 @@ import type { FilePosition } from "@/shell/FileViewerContext";
 import { citedFilePosition } from "@/shell/filePositionState";
 import { reviewMembership, settledShownReview } from "@/lib/reviewFileLinks";
 import { browseLocationChanges } from "@/shell/filesPane/browseLocations";
-import { workingCopyComparisons } from "@/lib/workingCopyComparisons";
+import { sessionChoiceCount } from "@/lib/workingCopyComparisons";
 
 import { type OpenOptions, samePlace } from "./planOpen";
 import { pullRequestTabPlace } from "./pullRequestSubpage";
@@ -27,11 +27,11 @@ import type { PullRequestsTarget, WorkspaceFileOpenOptions } from "./workspacePl
 import {
   createWorkspaceTabsStore,
   type GuardedResult,
-  isOnlyEmptyNewTab,
   type LeaveReason,
   type OpenResult,
   type WorkspaceTabsStore,
 } from "./workspaceTabsStore";
+import { followReplacedAppPane } from "../appPanes";
 
 export const SAVE_FAILED_MESSAGE =
   "Couldn't save your workspace tabs in this browser or app. They'll reset when you reload.";
@@ -106,13 +106,24 @@ function createSession(sessionId: string): WorkspaceTabsSession {
           saveWorkspaceTabsSession(sessionId, state);
   const store = createWorkspaceTabsStore({
     scopeId: sessionId,
+    // A New tab shown as a pane keeps its pane as it becomes another tab, a shell's own pane
+    // for a shell.
+    onTabReplaced: (from, to) => {
+      const binding = store.findTab(to)?.binding;
+      followReplacedAppPane(
+        sessionId,
+        from,
+        to,
+        binding?.kind === "terminal" ? binding.key : undefined,
+      );
+    },
     initial,
     save,
     requestLeave,
     isTabDirty: (tabId) => guards.has(tabId),
     onSaveFailed: () => toast.error(SAVE_FAILED_MESSAGE),
     newTabId,
-    choiceCount: () => workingCopyComparisons().choiceCount(sessionId),
+    choiceCount: () => sessionChoiceCount(sessionId),
     // Go to File lists first the files a tab opened, from the tree, Search or anywhere else.
     onFileOpened: (path) => recordRecentWorkspaceFile(sessionId, path),
     folderCount: () => browseLocationChanges(sessionId),
@@ -369,7 +380,7 @@ export function openWorkspaceNewTab(sessionId: string): Promise<OpenResult> {
 
 /** The sidebar holds only an empty New tab, so showing it focuses that tab's search. */
 export function showsOnlyEmptyNewTab(sessionId: string): boolean {
-  return isOnlyEmptyNewTab(workspaceTabsSession(sessionId).store.tabs());
+  return workspaceTabsSession(sessionId).store.showsOnlyEmptyNewTab();
 }
 
 /** Show a shell in its tab; a launch from a new-tab page turns that tab into the shell. */

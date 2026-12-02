@@ -49,13 +49,20 @@ import type {
   ElicitationBlock,
   ErrorBlock,
   MessageContentBlock,
+  ReasoningStartBlock,
   TextDone,
   ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
-import { LIVE_ITEM_PREFIX, PENDING_FILE_PREFIX, structuredErrorFields } from "@/lib/blocks";
+import {
+  itemIdsShownBy,
+  LIVE_ITEM_PREFIX,
+  orderedTranscriptItemIds,
+  PENDING_FILE_PREFIX,
+  structuredErrorFields,
+} from "@/lib/blocks";
 import { BlockStream } from "@/lib/blockStream";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import {
@@ -217,6 +224,12 @@ import {
   onResponseEnd,
   onResponseStart,
 } from "./interactionTelemetry";
+import {
+  beginSessionCreation,
+  noteSessionCreatedHere,
+  noteSessionCreationFailed,
+  noteFirstInputAccepted,
+} from "@/lib/sessionCreations";
 import { getSessionHost, subscribeSessionHostChanges } from "@/lib/sessionHost";
 import {
   isClaudeAgentMessageContent,
@@ -819,6 +832,8 @@ export interface ConversationState {
    * `text_done` branch of `pumpStreamEvents`.
    */
   blocks: AnyBlock[];
+  /** Fetched item order, including items that do not produce blocks; live blocks extend it. */
+  loadedItemIds: string[];
   /** User messages POSTed but not yet acked via session.input.consumed. */
   pendingUserMessages: PendingUserMessage[];
   /**
@@ -1398,13 +1413,14 @@ export interface ChatActions {
    * `conversationId` targets a live conversation beside the visible one (a side chat).
    * `waitingForHost` holds it until `releaseHostHeldMessages`, for a send made
    * while the session's host is offline.
+   * `drainInStore` keeps an embedded composer's queue draining after unmount, even if active.
    */
   enqueueMessage: (
     text: string,
     files?: File[],
     replyDraft?: StoredReplyDraft,
     conversationId?: string,
-    opts?: { waitingForHost?: boolean },
+    opts?: { waitingForHost?: boolean; drainInStore?: boolean },
   ) => void;
   /** Let a conversation's messages held for an offline host flush again. */
   releaseHostHeldMessages: (conversationId: string) => void;
@@ -2312,6 +2328,20 @@ function scheduleWorkspaceFilesystemInvalidation(sessionId: string): void {
   workspaceInvalidationTimers.set(sessionId, timer);
 }
 
+/** Refetch the Files panel's queries now that a sandbox runner can serve them. */
+function refetchWorkspaceAfterLaunch(sessionId: string): void {
+  for (const prefix of [
+    "workspace-environment",
+    "workspace-changed-files",
+    "workspace-all-files",
+  ]) {
+    const queryKey = [prefix, sessionId];
+    // Invalidation alone would reuse a request (or retry) sent before the runner was bound.
+    void queryClient?.cancelQueries({ queryKey });
+    void queryClient?.invalidateQueries({ queryKey });
+  }
+}
+
 /**
  * First message handed off from NewChatDialog to ChatPage.
  *
@@ -2481,6 +2511,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   redirectToConversationId: null,
   rewindPrefill: null,
   blocks: [],
+  loadedItemIds: [],
   pendingUserMessages: [],
   failedUploads: [],
   settledShellInputs: [],
@@ -2595,6 +2626,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         },
       ],
     }));
+    if (opts?.drainInStore) watchEntryQueue(conversationId);
     // A message queued while the agent is idle (a race where the send routed
     // to the queue but the turn had already ended) would otherwise wait for an
     // idle edge that never comes — flush now, unless it waits for the host.
@@ -3212,7 +3244,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // `rekey` runs INSIDE the call, the moment `createSession` returns and
       // before the new id is published — a send issued during the bind would
       // otherwise resolve that id, find an empty chain, and overtake this POST.
-      const sessionId = await ensureBoundSession(agentId, get, opts, submitConversationId, rekey);
+      const sessionId = await ensureBoundSession(
+        agentId,
+        get,
+        opts,
+        submitConversationId,
+        rekey,
+        text,
+      );
       postedSessionId = sessionId;
       // Until this send settles, the server may hold the message without persisting
       // it, so keep its text where a reload can find it (see `unsentSendToRestore`).
@@ -3369,6 +3408,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         });
       } else {
         endPlanStop();
+        noteFirstInputAccepted(sessionId, text);
         // POST accepted: the server can now account for this message
         // (native: pending_inputs replay until the round-trip commits it;
         // non-native: already persisted). Mark the bubble settled — that is
@@ -4512,6 +4552,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         const unique = newBlocks.filter((b) => !b.ctx.itemId || !seen.has(b.ctx.itemId));
         return {
           blocks: [...unique, ...state.blocks],
+          loadedItemIds: mergeLoadedItemIds(
+            state.loadedItemIds,
+            items.map((item) => item.id),
+            "older",
+          ),
           hasMoreHistory: hasMore,
           oldestItemId: items[0]?.id ?? state.oldestItemId,
           loadingMoreHistory: false,
@@ -4560,6 +4605,34 @@ function setActive(partial: Partial<ChatState> | ((state: ChatState) => Partial<
 }
 
 // ── Internal helpers ─────────────────────────────────────
+
+// Merge chronological id windows. Ids past the last one they share keep the incoming window's
+// side: an older page goes before what was held, a newer reconnect page after it.
+function mergeLoadedItemIds(
+  existing: string[],
+  incoming: string[],
+  incomingAge: "older" | "newer",
+): string[] {
+  const positions = new Map(existing.map((id, index) => [id, index]));
+  const merged: string[] = [];
+  let existingStart = 0;
+  let incomingStart = 0;
+  for (const [index, id] of incoming.entries()) {
+    const position = positions.get(id);
+    if (position === undefined || position < existingStart) continue;
+    for (; existingStart < position; existingStart += 1) merged.push(existing[existingStart]!);
+    for (; incomingStart < index; incomingStart += 1) merged.push(incoming[incomingStart]!);
+    merged.push(id);
+    existingStart = position + 1;
+    incomingStart = index + 1;
+  }
+  const heldRest = existing.slice(existingStart);
+  const incomingRest = incoming.slice(incomingStart);
+  merged.push(
+    ...(incomingAge === "newer" ? [...heldRest, ...incomingRest] : [...incomingRest, ...heldRest]),
+  );
+  return [...new Set(merged)];
+}
 
 export function isCompactControl(
   harness: string | null | undefined,
@@ -4815,7 +4888,7 @@ function isConversationDisposed(id: string): boolean {
  * next send. `switchTo` rebinds when this is false; `ensureBoundSession` makes
  * the same check before POSTing.
  */
-function isConversationStreamCurrent(id: string): boolean {
+export function isConversationStreamCurrent(id: string): boolean {
   const entry = conversationRegistry.peek(id);
   if (entry === undefined || entry.disposed) return false;
   const state = entry.getState();
@@ -5227,6 +5300,7 @@ async function ensureBoundSession(
   opts?: SendOptions,
   pinnedConversationId?: string | null,
   onSessionResolved?: (sessionId: string) => void,
+  firstMessage?: string,
 ): Promise<string> {
   // Use the session pinned at submit time so a queued send still targets
   // where it was composed, not wherever the user switched to meanwhile.
@@ -5240,13 +5314,21 @@ async function ensureBoundSession(
     // initial_items dispatch synchronously inside create_session,
     // before we can subscribe to /stream, so early events can be
     // missed). Bind the stream FIRST, then post the first message.
-    const session = await createSession(agentId, []);
+    const creationAttempt = beginSessionCreation();
+    let session: Awaited<ReturnType<typeof createSession>>;
+    try {
+      session = await createSession(agentId, []);
+    } catch (error) {
+      noteSessionCreationFailed(creationAttempt);
+      throw error;
+    }
     sessionId = session.id;
     // Register the create_session span (see interactionTelemetry). This path
     // sends no host params, so the server always makes an external ("computer")
     // session — managed sandboxes are created by the New Chat dialog, which
     // registers itself.
     markSessionCreated(sessionId, "computer");
+    noteSessionCreatedHere(sessionId, firstMessage ?? null, creationAttempt);
     // Claim the send chain for this id NOW, while it is still private to this
     // call. Everything below publishes it (the store write, the navigate
     // callback, the sidebar invalidation) and awaits network work, so a send
@@ -5997,6 +6079,7 @@ async function bindStream(
           ? { failedInputs: state.failedInputs, startupPending: state.startupPending }
           : {}),
         blocks: syntheticError !== null ? [...allBlocks, syntheticError] : allBlocks,
+        loadedItemIds: items.map((item) => item.id),
         ...(unsentDraft !== null && state.failedSendDraft === null
           ? { failedSendDraft: unsentDraft }
           : {}),
@@ -6887,6 +6970,7 @@ async function rehydrateWindowOnReconnect(
       ...recoverShellInputs(s, freshBlocks),
       blocks:
         snapshotCompactionSpinners(blocks, s.activeResponse, statusPatch.activeResponse) ?? blocks,
+      loadedItemIds: fresh.items.map((item) => item.id),
       hasMoreHistory: fresh.hasMore,
       oldestItemId: fresh.items[0]?.id ?? null,
       loadingMoreHistory: false,
@@ -7096,8 +7180,22 @@ async function reconcileOnReconnect(
         ? withoutInterruptedNativePreviews(currentBlocks, ignoredNativeMessageIds)
         : currentBlocks;
     const shellSettlement = recoverShellInputs(s, snapshotBlocks);
+    // Live items older than the page were never fetched; fold them in first so the page lands
+    // after them. Newer live items stay last at render.
+    const pageStart = currentBlocks.findIndex((block) =>
+      itemIdsShownBy(block).some((itemId) => snapshotItemIds.has(itemId)),
+    );
+    const heldItemIds = orderedTranscriptItemIds(
+      s.loadedItemIds,
+      currentBlocks.slice(0, Math.max(pageStart, 0)),
+    );
     const patch: Partial<ChatState> = {
       ...statusPatchFor(s),
+      loadedItemIds: mergeLoadedItemIds(
+        heldItemIds,
+        items.map((item) => item.id),
+        "newer",
+      ),
       // A gap-committed item can be a send whose POST died in the gap: it
       // retracts the draft, or marks it refused when the snapshot says the
       // runner rejected the forward (see `reconcileSendDraftWithSnapshot`).
@@ -8432,8 +8530,47 @@ export async function pumpStreamEvents(
     });
   };
 
+  // Delta-streamed reasoning renders before its persisted item exists, and that item only
+  // closes the section. Record the item on the section's opening block so undelivered
+  // placement can find the thought, without rendering it twice.
+  const stampStreamedReasoning = (itemId: string, responseId: string): void => {
+    const unstamped = (block: AnyBlock | undefined): block is ReasoningStartBlock =>
+      block?.type === "reasoning_start" &&
+      !block.ctx.itemId &&
+      !block.streamedItemId &&
+      block.ctx.responseId === responseId;
+    const names = (block: AnyBlock) => itemIdsShownBy(block).includes(itemId);
+    if (buffer.some(names) || get().blocks.some(names)) return;
+    const buffered = buffer.findLastIndex(unstamped);
+    const opener = buffer[buffered];
+    if (unstamped(opener)) {
+      buffer[buffered] = { ...opener, streamedItemId: itemId };
+      return;
+    }
+    // A mirrored thought has no streamed section to record; skip the store write.
+    if (!get().blocks.some(unstamped)) return;
+    set((s) => {
+      const at = s.blocks.findLastIndex(unstamped);
+      const committed = s.blocks[at];
+      if (!unstamped(committed)) return {};
+      const next = s.blocks.slice();
+      next[at] = { ...committed, streamedItemId: itemId };
+      return { blocks: next };
+    });
+  };
+  async function* withStreamedReasoningIds(
+    source: AsyncIterable<StreamEvent>,
+  ): AsyncIterable<StreamEvent> {
+    for await (const event of source) {
+      if (event.type === "reasoning_done" && event.itemId && event.responseId) {
+        stampStreamedReasoning(event.itemId, event.responseId);
+      }
+      yield event;
+    }
+  }
+
   try {
-    for await (const block of stream.reduce(events)) {
+    for await (const block of stream.reduce(withStreamedReasoningIds(events))) {
       if (controller.signal.aborted) return "aborted";
       if (isConversationDisposed(id)) return "switched";
 
@@ -9545,6 +9682,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           })
           .catch(() => {});
       }
+      // The runner is connected only once the launch is ready.
+      if (event.stage === "ready") refetchWorkspaceAfterLaunch(event.conversationId);
       return;
     }
     case "session_mcp_startup": {

@@ -23,20 +23,23 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import io
 import json
 import logging
 import mimetypes
 import os
 import re
+import stat
+import tarfile
 import tempfile
 import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.util.json_serialization import json_dumps_transport_safe
@@ -70,6 +73,7 @@ from omnigent.models.model_override import (
 )
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
+from omnigent.runner.gadget_tools import GADGET_TOOL_NAMES, execute_gadget_tool
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
@@ -148,7 +152,12 @@ from omnigent.tools.builtins.timer import (
 )
 from omnigent.tools.builtins.ui import OpenFileRequest, UiOpenFileTool
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
-from omnigent.tools.builtins.upload_file import UploadFileTool, safe_resolve
+from omnigent.tools.builtins.upload_file import (
+    _OPEN_BENEATH_SUPPORTED,
+    UploadFileTool,
+    safe_open,
+    safe_resolve,
+)
 from omnigent.util.reasoning_effort import validate_effort_for_harness
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
@@ -491,6 +500,9 @@ _SCHEDULED_TASK_TOOLS = frozenset(
 # Priority 5l.2: The session journal — the runner proxies the server's
 # /v1/sessions/{id}/journal routes (see omnigent/runner/journal_tools.py).
 _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
+# Gadgets: the runner proxies the server's /v1/gadgets routes
+# (see omnigent/runner/gadget_tools.py). Registered when the server enables gadgets.
+_GADGET_TOOLS = GADGET_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
@@ -564,9 +576,13 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _POLICY_TOOLS
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
+    | _GADGET_TOOLS
     | _USER_INBOX_TOOLS
     | _MEMORY_TOOLS
     | _TERMINAL_TOOLS
+    # A timer's wake reaches a native session as a message does, and a saved one
+    # outlives the CLI's own background waits.
+    | _TIMER_TOOLS
     # ``browser_*`` must ride the native relay: the Omnigent desktop app
     # runs native (claude/codex/pi) sessions, which ignore ``request.tools``
     # and see ONLY this relay surface — without this union member the
@@ -1086,6 +1102,7 @@ _ALL_LOCAL_TOOLS = (
     | _POLICY_TOOLS
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
+    | _GADGET_TOOLS
     | _USER_INBOX_TOOLS
     | _MEMORY_TOOLS
 )
@@ -1115,6 +1132,17 @@ def get_call_id(event: _JsonObject) -> str:
     """Extract the call_id from an action_required event."""
     call_id = _event_item(event).get("call_id")
     return call_id if isinstance(call_id, str) else ""
+
+
+def get_item_id(event: _JsonObject) -> str:
+    """Extract the output item ID of an action_required event, ``""`` when it has none.
+
+    The harness mints it once per tool invocation, so it tells apart two invocations
+    that share a call ID (a harness can derive call IDs from the call's content), while a
+    redelivered event keeps it.
+    """
+    item_id = _event_item(event).get("id")
+    return item_id if isinstance(item_id, str) else ""
 
 
 def get_arguments(event: _JsonObject) -> str:
@@ -4194,14 +4222,34 @@ async def _execute_session_create(
     )
 
 
-def _bundle_local_agent_source(source: Path) -> bytes:
+_BUNDLE_WALK_BENEATH_SUPPORTED = (
+    all(fn in os.supports_dir_fd for fn in (os.open, os.stat, os.readlink))
+    and os.listdir in os.supports_fd
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
+_BUNDLE_DIR_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+# O_NONBLOCK keeps a FIFO swapped in after the lstat from hanging the open.
+_BUNDLE_FILE_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+def _bundle_local_agent_source(root: Path, source: Path) -> bytes:
     """
     Build gzipped agent-bundle bytes from a local source path.
 
     Handles the same source shapes as the CLI bundler: a standalone
-    agent YAML file or an agent directory is materialized into a
-    uniform bundle directory and tarred; any other file (e.g. a
-    pre-built ``.tar.gz``) passes through as raw bytes for the
+    agent YAML file or an agent directory is tarred; any other file
+    (e.g. a pre-built ``.tar.gz``) passes through as raw bytes for the
     server's bundle validation to accept or reject.
 
     Unlike the CLI bundler, no ``${VAR}`` env expansion is performed:
@@ -4209,30 +4257,96 @@ def _bundle_local_agent_source(source: Path) -> bytes:
     secrets into the uploaded bundle. Configs with unresolved env
     references fail loud in the server's spec validation instead.
 
-    :param source: Local agent config YAML, agent directory, or
-        bundle file, e.g.
+    The source is agent-controlled, so no symlink is followed: nested
+    links are packed as link members, which the server refuses, and a
+    component swapped for a symlink after resolution fails the walk.
+    Platforms without ``dir_fd`` traversal are refused outright.
+
+    :param root: Resolved os_env cwd containing ``source``, e.g.
+        ``Path("/work")``.
+    :param source: Resolved local agent config YAML, agent directory,
+        or bundle file under ``root``, e.g.
         ``Path("/work/.omnigent/agent-configs/helper.yaml")``.
     :returns: Gzipped tarball bytes for the multipart ``bundle`` part.
-    :raises FileNotFoundError: If ``source`` does not exist.
+    :raises OSError: If the platform lacks ``dir_fd`` traversal, a
+        component is missing or was swapped for a symlink, or the source
+        contains a special file such as a FIFO.
     """
-    import io
-    import tarfile
-
-    from omnigent.spec import materialize_bundle
-
-    if source.is_file() and source.suffix.lower() not in {".yaml", ".yml"}:
-        return source.read_bytes()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        bundle_dir = materialize_bundle(source, Path(tmpdir) / "bundle")
+    if not _BUNDLE_WALK_BENEATH_SUPPORTED:
+        raise OSError("safe directory traversal is unavailable on this platform")
+    parts = source.relative_to(root).parts
+    name = parts[-1] if parts else "."
+    parent_fd = os.open(root, _BUNDLE_DIR_OPEN_FLAGS)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, _BUNDLE_DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = next_fd
+        entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if stat.S_ISREG(entry.st_mode) and source.suffix.lower() not in {".yaml", ".yml"}:
+            with _open_bundle_file(name, parent_fd) as (handle, _):
+                return handle.read()
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            for file_path in sorted(bundle_dir.rglob("*")):
-                if file_path.is_file():
-                    tf.add(
-                        str(file_path),
-                        arcname=str(file_path.relative_to(bundle_dir)),
-                    )
+            _add_bundle_entry(
+                tf, name, parent_fd, "" if stat.S_ISDIR(entry.st_mode) else source.name
+            )
         return buf.getvalue()
+    finally:
+        os.close(parent_fd)
+
+
+def _add_bundle_entry(tf: tarfile.TarFile, name: str, dir_fd: int, arcname: str) -> None:
+    """
+    Add one bundle-source entry to ``tf``, recursing into directories.
+
+    :param tf: Open tarball being written.
+    :param name: Entry name relative to ``dir_fd``.
+    :param dir_fd: Descriptor of the already-opened parent directory.
+    :param arcname: Bundle member name, ``""`` for the root directory,
+        e.g. ``"skills/review/SKILL.md"``.
+    """
+    entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if stat.S_ISLNK(entry.st_mode):
+        link = tarfile.TarInfo(arcname)
+        link.type = tarfile.SYMTYPE
+        link.linkname = os.readlink(name, dir_fd=dir_fd)
+        tf.addfile(link)
+        return
+    if stat.S_ISDIR(entry.st_mode):
+        child_dir_fd = os.open(name, _BUNDLE_DIR_OPEN_FLAGS, dir_fd=dir_fd)
+        try:
+            for child in sorted(os.listdir(child_dir_fd)):
+                child_arcname = f"{arcname}/{child}" if arcname else child
+                _add_bundle_entry(tf, child, child_dir_fd, child_arcname)
+        finally:
+            os.close(child_dir_fd)
+        return
+    if not stat.S_ISREG(entry.st_mode):
+        raise OSError(f"agent config contains an unsupported file type: {arcname}")
+    with _open_bundle_file(name, dir_fd) as (handle, opened):
+        member = tarfile.TarInfo(arcname)
+        member.size = opened.st_size
+        member.mtime = int(opened.st_mtime)
+        member.mode = stat.S_IMODE(opened.st_mode)
+        tf.addfile(member, handle)
+
+
+@contextlib.contextmanager
+def _open_bundle_file(name: str, dir_fd: int) -> Iterator[tuple[BinaryIO, os.stat_result]]:
+    """
+    Open a regular file without following a final symlink.
+
+    :yields: The open file and its ``fstat``, so callers stream the
+        verified descriptor instead of reopening the path.
+    :raises OSError: If the file is a symlink or not a regular file.
+    """
+    fd = os.open(name, _BUNDLE_FILE_OPEN_FLAGS, dir_fd=dir_fd)
+    with os.fdopen(fd, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise OSError(f"agent config contains an unsupported file type: {name}")
+        yield handle, opened
 
 
 async def _bundle_model_override_unsupported(server_client: httpx.AsyncClient) -> str | None:
@@ -4343,7 +4457,7 @@ async def _upload_config_bundle(
     if not source.exists():
         return json.dumps({"error": "config_not_found", "config_path": config_path})
     try:
-        bundle_bytes = await asyncio.to_thread(_bundle_local_agent_source, source)
+        bundle_bytes = await asyncio.to_thread(_bundle_local_agent_source, resolved_cwd, source)
     except Exception as exc:  # noqa: BLE001 — disk/tar errors become a typed tool error.
         return json.dumps({"error": f"sys_session_create failed to bundle config: {exc}"})
 
@@ -6869,17 +6983,40 @@ def _agent_bundle_filename(
         ``"researcher"``.
     :param agent_version: Agent version from the ``X-Agent-Version``
         header, e.g. ``"3"``.
-    :returns: A safe bare filename, or ``None`` when ``dest_filename``
-        contains a path separator or is ``"."`` / ``".."``.
+    :returns: A safe bare filename, or ``None`` for an invalid caller or header value.
     """
-    if isinstance(dest_filename, str) and dest_filename:
-        if "/" in dest_filename or "\\" in dest_filename or dest_filename in (".", ".."):
-            return None
-        return dest_filename
     safe_name = (
         "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in agent_name) or "agent"
     )
-    return f"{safe_name}-v{agent_version}.tar.gz"
+    filename = (
+        dest_filename
+        if isinstance(dest_filename, str) and dest_filename
+        else f"{safe_name}-v{agent_version}.tar.gz"
+    )
+    if "/" in filename or "\\" in filename or "\x00" in filename or filename in (".", ".."):
+        return None
+    return filename
+
+
+def _write_agent_bundle(directory: Path, filename: str, content: bytes) -> None:
+    """Write a validated bare filename without following a destination symlink."""
+    from omnigent.inner.os_env import _DIR_TRAVERSE_FLAGS
+
+    directory_fd = os.open(directory, _DIR_TRAVERSE_FLAGS | os.O_NOFOLLOW)
+    try:
+        file_fd = os.open(
+            filename,
+            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o666,
+            dir_fd=directory_fd,
+        )
+        with os.fdopen(file_fd, "wb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise ValueError("Agent bundle destination is not a regular file")
+            file.truncate(0)
+            file.write(content)
+    finally:
+        os.close(directory_fd)
 
 
 async def _agent_download_via_rest(
@@ -6942,18 +7079,20 @@ async def _agent_download_via_rest(
     assert spec.cwd is not None
     cwd = Path(spec.cwd)
     await asyncio.to_thread(cwd.mkdir, parents=True, exist_ok=True)
-    # Resolve symlinks on the realized cwd and confirm the destination
-    # stays within it before writing. ``filename`` is already a bare name
-    # (``_agent_bundle_filename`` rejects separators), but a symlinked cwd
-    # could still redirect the write outside the sandbox — realpath the
-    # parent and check containment, matching the sys_os_write pattern.
+    # Retain the containment check for the path-based platform fallback.
     resolved_cwd = cwd.resolve()
     dest = (resolved_cwd / filename).resolve()
     if not dest.is_relative_to(resolved_cwd):
         return json.dumps(
             {"error": "sys_agent_download resolved destination escapes the working directory"}
         )
-    await asyncio.to_thread(dest.write_bytes, resp.content)
+    try:
+        if _OPEN_BENEATH_SUPPORTED:
+            await asyncio.to_thread(_write_agent_bundle, resolved_cwd, filename, resp.content)
+        else:
+            await asyncio.to_thread(dest.write_bytes, resp.content)
+    except (OSError, ValueError) as exc:
+        return json.dumps({"error": f"sys_agent_download failed: {exc}"})
     return json.dumps(
         {
             "path": str(dest),
@@ -7016,7 +7155,7 @@ def _scan_local_agent_configs(configs_dir: Path) -> list[_JsonObject]:
     of the os_env cwd), extracting ``name`` and ``description`` for the
     listing. Files that don't parse to a mapping are skipped (defensive —
     a stray non-config YAML shouldn't break the scan). Returns ``[]``
-    when the directory doesn't exist yet (no configs authored).
+    when the directory is missing or cannot be scanned safely.
 
     :param configs_dir: The agent-config directory to scan, e.g.
         ``<cwd>/.omnigent/agent-configs``.
@@ -7024,23 +7163,40 @@ def _scan_local_agent_configs(configs_dir: Path) -> list[_JsonObject]:
     """
     import yaml
 
-    if not configs_dir.is_dir():
+    if not _BUNDLE_WALK_BENEATH_SUPPORTED:
         return []
     entries: list[_JsonObject] = []
-    for path in sorted(configs_dir.glob("*.yaml")):
+    try:
+        # Both writable components (.omnigent and agent-configs) must refuse links.
+        parent_fd = os.open(configs_dir.parent, _BUNDLE_DIR_OPEN_FLAGS)
         try:
-            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
-            continue
-        if not isinstance(loaded, dict):
-            continue
-        entries.append(
-            {
-                "name": loaded.get("name"),
-                "path": str(path),
-                "description": loaded.get("description"),
-            }
-        )
+            configs_fd = os.open(configs_dir.name, _BUNDLE_DIR_OPEN_FLAGS, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+    except OSError:
+        return []
+    try:
+        for name in sorted(os.listdir(configs_fd)):
+            if not name.endswith(".yaml"):
+                continue
+            try:
+                with _open_bundle_file(name, configs_fd) as (handle, _):
+                    loaded = yaml.safe_load(handle.read().decode("utf-8"))
+            except (OSError, yaml.YAMLError):
+                continue
+            if not isinstance(loaded, dict):
+                continue
+            entries.append(
+                {
+                    "name": loaded.get("name"),
+                    "path": str(configs_dir / name),
+                    "description": loaded.get("description"),
+                }
+            )
+    except OSError:
+        return []
+    finally:
+        os.close(configs_fd)
     return entries
 
 
@@ -7891,6 +8047,16 @@ async def _collect_global_sessions(
                 "created_by_session_id": (_string_mapping(r.get("labels")) or {}).get(
                     CREATED_BY_SESSION_LABEL_KEY
                 ),
+                # Unix seconds, as sys_session_get_info reports them, so an agent can
+                # keep only sessions active within a time window.
+                **{
+                    key: r[source]
+                    for key, source in (
+                        ("created_at", "created_at"),
+                        ("last_activity_at", "updated_at"),
+                    )
+                    if isinstance(r.get(source), (int, float))
+                },
                 # Only an archive-inclusive listing can return archived rows.
                 **({"archived": r.get("archived") is True} if include_archived else {}),
                 # Every "mine" row is the caller's; elsewhere an agent must be
@@ -8353,6 +8519,7 @@ async def execute_tool(
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
     call_id: str | None = None,
+    invocation_id: str | None = None,
     caller_user_id: str | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
 ) -> str:
@@ -8387,6 +8554,9 @@ async def execute_tool(
         runner can wake a session that is no longer in a turn.
     :param call_id: The harness's tool call ID, when the caller has one; the
         journal tools key their writes on it.
+    :param invocation_id: The harness's output item ID for this call (see
+        :func:`get_item_id`), when the caller has one; the gadget tools key derived
+        operation IDs on it.
     :param session_workspace: The session's own server-stored workspace, e.g.
         ``Path("/repo")``; ``None`` when it has none, or
         :data:`UNKNOWN_SESSION_WORKSPACE` when it could not be read. Bounds
@@ -8680,6 +8850,15 @@ async def execute_tool(
                 call_id=call_id,
                 publish_event=publish_event,
             )
+        elif tool_name in _GADGET_TOOLS:
+            output = await execute_gadget_tool(
+                tool_name,
+                arguments,
+                server_client=server_client,
+                conversation_id=conversation_id,
+                call_id=call_id,
+                invocation_id=invocation_id,
+            )
         elif tool_name in _USER_INBOX_TOOLS:
             output = await _execute_user_inbox_tool(
                 tool_name,
@@ -8824,6 +9003,7 @@ async def dispatch_tool_locally(
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
     caller_user_id: str | None = None,
+    invocation_id: str | None = None,
 ) -> str:
     """Execute a tool once and POST its result to the harness.
 
@@ -8849,6 +9029,8 @@ async def dispatch_tool_locally(
         ``execute_tool`` for the granted-surface check.
     :param wake_on_async_result: Forwarded to ``execute_tool`` so a
         ``sys_call_async`` result can wake the session after its turn ends.
+    :param invocation_id: The event's output item ID (:func:`get_item_id`), forwarded
+        to ``execute_tool``.
     :returns: The tool output string.
     """
     if not conversation_id:
@@ -8878,6 +9060,7 @@ async def dispatch_tool_locally(
         effective_harness=effective_harness,
         wake_on_async_result=wake_on_async_result,
         call_id=call_id,
+        invocation_id=invocation_id,
         caller_user_id=caller_user_id,
     )
 
@@ -9122,17 +9305,22 @@ async def _execute_os_env_tool(
         ``GET …/changes`` endpoint can surface them. ``sys_os_shell``
         is not tracked — shell side-effects cannot be attributed to a
         session.
-    :param resource_registry: Owner of the session's reusable environment;
-        ordinary shells use a separate disposable helper. Scratch-mode calls
-        share their private workspace until the shell retires it. Without a
-        registry (or a session id) each call starts its own helper.
+    :param resource_registry: Owner of the session's reusable environment.
+        Supported Linux shells own separate request lifetimes; other shells
+        use disposable helpers. Scratch calls retain their private workspace
+        until shell retirement. Without a registry each call owns its helper.
     :returns: Serialized tool result string.
     """
-    from omnigent.inner.os_env import _DEFAULT_READ_LIMIT, create_os_environment
+    from omnigent.inner.os_env import (
+        _DEFAULT_READ_LIMIT,
+        create_os_environment,
+        validate_shell_arguments,
+    )
 
     os_env = None
     owns_environment = True
     tool_lease: ToolEnvironmentLease | None = None
+    isolated_shell = False
     completed = False
     try:
         if agent_spec is None and canonicalize_harness(effective_harness) == "claude-sdk":
@@ -9143,6 +9331,12 @@ async def _execute_os_env_tool(
         effective_spec = _effective_runner_os_env_spec(
             agent_spec, conversation_id, runner_workspace
         )
+        if tool_name == SysOsShellTool.name() and effective_spec.type == "caller_process":
+            invalid = validate_shell_arguments(
+                args.get("command", ""), cast("int | None", args.get("timeout"))
+            )
+            if invalid is not None:
+                return json_dumps_transport_safe(invalid)
         model_access = None
         if (
             agent_spec is not None
@@ -9178,18 +9372,21 @@ async def _execute_os_env_tool(
             if (
                 resource_registry is not None
                 and conversation_id is not None
-                and (tool_name != SysOsShellTool.name() or effective_spec.start_in_scratch)
                 and not effective_spec.fork
                 and (
                     effective_spec.sandbox is None
                     or effective_spec.sandbox.credential_proxy is None
                 )
             ):
-                # Scratch calls share their private workspace until retirement.
-                # Other shells stay disposable, leaving cached file helpers intact.
-                tool_lease = await resource_registry.lease_tool_environment(
-                    conversation_id, effective_spec
-                )
+                if tool_name == SysOsShellTool.name() and not effective_spec.start_in_scratch:
+                    tool_lease = await resource_registry.lease_tool_environment(
+                        conversation_id, effective_spec, for_shell=True
+                    )
+                    isolated_shell = tool_lease is not None
+                else:
+                    tool_lease = await resource_registry.lease_tool_environment(
+                        conversation_id, effective_spec
+                    )
             if tool_lease is not None:
                 os_env = tool_lease.environment
                 owns_environment = False
@@ -9205,6 +9402,7 @@ async def _execute_os_env_tool(
                         effective_spec,
                         additional_read_roots=additional_read_roots,
                         model_access=model_access,
+                        disposable_shell=tool_name == SysOsShellTool.name(),
                     )
                 )
                 try:
@@ -9284,16 +9482,30 @@ async def _execute_os_env_tool(
                     _path, "modified", conversation_id, lambda: _read_os_env_text(os_env, _path)
                 )
         elif tool_name == SysOsShellTool.name():
-            result = await os_env.shell(
-                command=cast("str", args.get("command", "")),
-                timeout=cast("int | None", args.get("timeout")),
-            )
+            if isolated_shell:
+                assert tool_lease is not None and tool_lease.shell_launcher is not None
+                result = await os_env.isolated_shell(
+                    command=cast("str", args.get("command", "")),
+                    timeout=cast("int | None", args.get("timeout")),
+                    launcher=tool_lease.shell_launcher,
+                )
+            else:
+                result = await os_env.shell(
+                    command=cast("str", args.get("command", "")),
+                    timeout=cast("int | None", args.get("timeout")),
+                )
         else:
             return f"Error: {tool_name} not implemented"
-        # Shell descendants can outlive a successful command. Retire the whole
-        # tool helper until shell requests have their own complete lifetime boundary.
-        completed = tool_name != SysOsShellTool.name() and not (
-            isinstance(result, dict) and ("error" in result or result.get("timed_out"))
+        # Isolated requests publish an exit status only after their owned lifetimes retire.
+        command_exited = (
+            isolated_shell
+            and isinstance(result, dict)
+            and type(result.get("exit_code")) is int
+            and result.get("exit_code") != 0
+        )
+        completed = (tool_name != SysOsShellTool.name() or isolated_shell) and not (
+            isinstance(result, dict)
+            and (("error" in result and not command_exited) or result.get("timed_out"))
         )
     except Exception as exc:
         _logger.exception(
@@ -9489,26 +9701,26 @@ def _session_upload_roots(
     return roots
 
 
-def _resolve_upload_path(path: str, roots: list[Path]) -> Path:
+def _resolve_upload_path(path: str, roots: list[Path]) -> tuple[Path, Path]:
     """
     Resolve *path* within the first upload root that holds it as a file.
 
     :param path: The agent-supplied path, e.g. ``"out/report.md"``.
     :param roots: Upload roots from :func:`_session_upload_roots`, non-empty.
-    :returns: The file to read; when no root holds it, the first in-bounds
-        candidate, so reading it reports the missing file.
+    :returns: The file and its upload root; when no root holds it, the first
+        in-bounds candidate, so reading it reports the missing file.
     :raises ValueError: If *path* escapes every root.
     """
-    candidates: list[Path] = []
+    candidates: list[tuple[Path, Path]] = []
     first_escape: ValueError | None = None
     for root in roots:
         try:
-            candidates.append(safe_resolve(path, root))
+            candidates.append((safe_resolve(path, root), root))
         except ValueError as exc:
             first_escape = first_escape or exc
-    for candidate in candidates:
+    for candidate, root in candidates:
         if candidate.is_file():
-            return candidate
+            return candidate, root
     if candidates:
         return candidates[0]
     assert first_escape is not None
@@ -9565,12 +9777,12 @@ async def _execute_file_tool(
         if not roots:
             return "Error: sys_files_upload failed: the session workspace is unknown"
         try:
-            resolved = _resolve_upload_path(path, roots)
+            resolved, workspace = _resolve_upload_path(path, roots)
         except ValueError as exc:
             return f"Error: sys_files_upload failed: {exc}"
         filename = resolved.name
         try:
-            with open(resolved, "rb") as f:
+            with safe_open(resolved, workspace) as f:
                 content = f.read()
             resp = await server_client.post(
                 files_path,
@@ -11064,7 +11276,8 @@ def _execute_skill_tool(
     :param agent_spec: The session's AgentSpec.
     :param runner_workspace: The runner's workspace path for
         host-scope skill discovery.
-    :param workflows_enabled: Whether the server enables workflow skills.
+    :param workflows_enabled: Whether the server enables workflow skills; the
+        others, such as ``gadget``, follow the spec's tool groups.
     :returns: Tool output string.
     """
     from omnigent.spec.skill_sources import framework_skills

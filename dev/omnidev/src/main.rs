@@ -111,6 +111,9 @@ enum Command {
         /// Build the production bundle and serve it with `vite preview` instead of HMR.
         #[arg(long)]
         prod: bool,
+        /// Serve the UI over HTTPS (and so HTTP/2) with a self-signed localhost certificate.
+        #[arg(long)]
+        https: bool,
     },
 }
 
@@ -195,7 +198,8 @@ fn main() -> Result<()> {
             server,
             databricks_profile,
             prod,
-        }) => remote_ui::run(server, databricks_profile, prod),
+            https,
+        }) => remote_ui::run(server, databricks_profile, prod, https),
         None => run_supervisor(args.run),
     }
 }

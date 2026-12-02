@@ -21,6 +21,8 @@ import { MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { copyText } from "@/lib/clipboard";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Comment } from "@/hooks/useComments";
 import { isFilePositionPending } from "./filePositionState";
 
@@ -277,6 +279,7 @@ interface RenderProps {
   frameless?: boolean;
   besideSidebar?: boolean;
   toolbarLeading?: React.ReactNode;
+  toolbarTrailing?: React.ReactNode;
   mobileOverlay?: boolean;
   position?: { line: number; column?: number };
   open?: boolean;
@@ -320,6 +323,7 @@ function viewerTree({
   frameless,
   besideSidebar,
   toolbarLeading,
+  toolbarTrailing,
   mobileOverlay,
   position,
   open = false,
@@ -351,6 +355,7 @@ function viewerTree({
           frameless={frameless}
           besideSidebar={besideSidebar}
           toolbarLeading={toolbarLeading}
+          toolbarTrailing={toolbarTrailing}
           mobileOverlay={mobileOverlay}
           position={position}
           open={open}
@@ -574,7 +579,7 @@ describe("FileViewer mobile keyboard inset", () => {
     const root = screen.getByTestId("file-viewer");
     expect(root).toHaveClass("flex", "flex-col", "bg-card");
     expect(root.firstElementChild).toHaveClass("border-b", "px-4", "py-3");
-    expect(root.querySelector(".col-start-2")).toBeNull();
+    expect(root.querySelector(".col-start-1, .col-start-2")).toBeNull();
   });
 
   it("beside a sidebar, spans the toolbar over the page with its leading control first", () => {
@@ -591,8 +596,57 @@ describe("FileViewer mobile keyboard inset", () => {
     expect(toolbar).toHaveClass("col-span-full", "row-start-1");
     const leading = within(toolbar).getByRole("button", { name: "Show tree" });
     expect(toolbar.querySelector("button")).toBe(leading);
-    // The banner and content sit in the cell beside the sidebar.
-    expect(root.children[1]).toHaveClass("col-start-2", "row-start-2");
+    // The banner and content sit in the cell beside the sidebar, which docks at the right.
+    expect(root.children[1]).toHaveClass("col-start-1", "row-start-2");
+  });
+
+  it("ends the toolbar with a trailing control, after the file's actions", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({
+      open: true,
+      frameless: true,
+      besideSidebar: true,
+      toolbarTrailing: <button type="button">Hide tree</button>,
+    });
+    const toolbar = screen.getByTestId("file-viewer").firstElementChild as HTMLElement;
+    const buttons = within(toolbar).getAllByRole("button");
+    expect(buttons.at(-1)).toHaveAccessibleName("Hide tree");
+    expect(within(toolbar).getAllByRole("button", { name: "Hide tree" })).toHaveLength(1);
+  });
+
+  it("counts the trailing control's width before deciding the file's actions fit", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    installCollapsedToolbar();
+    // Room for the path's reserve and the actions, but not for a wide trailing control as well.
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(100);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.tagName === "DIV" && this.textContent === "Hide tree" ? 200 : 0;
+    });
+    renderViewer({ open: true, frameless: true, besideSidebar: true });
+    expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+    cleanup();
+
+    renderViewer({
+      open: true,
+      frameless: true,
+      besideSidebar: true,
+      toolbarTrailing: <button type="button">Hide tree</button>,
+    });
+    expect(screen.getByRole("button", { name: "More actions" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Hide tree" })).toBeVisible();
+  });
+
+  it("draws no trailing slot when none is given, as every classic viewer is", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({ open: true, frameless: true });
+    const toolbar = screen.getByTestId("file-viewer").firstElementChild as HTMLElement;
+    const actions = within(toolbar).getByTestId("FILESTOOLBAR");
+    // The file's actions end the toolbar, followed only by the hidden measuring clones.
+    expect([...actions.children].filter((child) => !child.hasAttribute("aria-hidden")).at(-1)).toBe(
+      actions.querySelector(":scope > div.flex.items-center.justify-end"),
+    );
   });
 
   it("does not pad the desktop rail for the iOS keyboard", () => {
@@ -1116,6 +1170,54 @@ describe("FileViewer URL sync — diff param", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open file" }));
     expect(await screen.findByTestId("code-viewer")).toBeInTheDocument();
     expect(onShowChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["image.png", "document.pdf", "model.stl"])(
+    "offers a changed %s's changes in the page's Changes review, which has no inline diff",
+    async (path) => {
+      const files = [{ path, bytes: 10, modified_at: null, name: path, status: "modified" }];
+      await vi.mocked(useWorkspaceChangedFiles).withImplementation(
+        () =>
+          ({ data: { available: true, data: files } }) as ReturnType<
+            typeof useWorkspaceChangedFiles
+          >,
+        async () => {
+          useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+          const onShowChanges = vi.fn();
+          renderViewer({ open: true, path, onShowChanges });
+          fireEvent.click(screen.getByRole("button", { name: "Show changes" }));
+          expect(onShowChanges).toHaveBeenCalledTimes(1);
+          cleanup();
+
+          // Without a Changes review, the viewer still offers no diff for it.
+          renderViewer({ open: true, path });
+          expect(screen.queryByRole("button", { name: "Show diff" })).toBeNull();
+        },
+      );
+    },
+  );
+
+  it("opens a deleted file in its diff, with no Show changes or Open file, beside a Changes review", async () => {
+    const files = [
+      { path: "gone.py", bytes: 0, modified_at: null, name: "gone.py", status: "deleted" },
+    ];
+    await vi.mocked(useWorkspaceChangedFiles).withImplementation(
+      () =>
+        ({ data: { available: true, data: files } }) as ReturnType<typeof useWorkspaceChangedFiles>,
+      async () => {
+        useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+        renderViewer({ open: true, path: "gone.py", onShowChanges: vi.fn() });
+        expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Show changes" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Open file" })).toBeNull();
+      },
+    );
+  });
+
+  it("offers no Show changes for an unchanged file, even beside a Changes review", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({ open: true, path: "image.png", onShowChanges: vi.fn() });
+    expect(screen.queryByRole("button", { name: "Show changes" })).toBeNull();
   });
 
   it("removes ?diff from the URL when diff is toggled off", async () => {
@@ -2224,45 +2326,124 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     },
   );
 
-  it("opens a ?comment= link to a CSV in source, then lets the toggle reach the table", () => {
-    renderViewer({ open: true, path: "results.csv", initialSearch: "comment=c1" });
-    expect(viewModeOf()).toBe("source");
-    fireEvent.click(screen.getByRole("button", { name: "View preview" }));
-    expect(viewModeOf()).toBe("preview");
+  // A chart, like a data table, can't show comment anchors once the chart feature is on.
+  const withCharts = (tree: React.ReactElement) => (
+    <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { vega_lite_charts: true } }}>
+      {tree}
+    </CapabilitiesProvider>
+  );
+
+  it("keeps unsaved chart source when an offline file reopens without its citation", () => {
+    const path = "charts/sales.vl.json";
+    vi.mocked(useFileContent).withImplementation(
+      () =>
+        ({
+          data: { path, content: '{"data":{"values":[]},"mark":"bar"}', encoding: "utf-8" },
+          isRefetchError: true,
+          error: new Error("Runner offline"),
+        }) as ReturnType<typeof useFileContent>,
+      () => {
+        const view = render(withCharts(viewerTree({ open: true, path, position: { line: 2 } })));
+        expect(viewModeOf()).toBe("source");
+        expect(screen.getByRole("status")).toHaveTextContent("Runner offline");
+        fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+
+        view.rerender(withCharts(viewerTree({ open: true, path })));
+        expect(viewModeOf()).toBe("source");
+        fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+        expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+        expect(viewModeOf()).toBe("source");
+        fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+        fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+        expect(viewModeOf()).toBe("preview");
+      },
+    );
   });
 
-  it("switches a CSV opened on its table to source when a comment is picked", () => {
-    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
-    renderViewer({ open: true, path: "results.csv" });
-    expect(viewModeOf()).toBe("preview");
+  const commentPreviews = [
+    {
+      label: "CSV",
+      path: "results.csv",
+      other: "other.csv",
+      wrap: (tree: React.ReactElement) => tree,
+    },
+    {
+      label: "chart",
+      path: "charts/sales.vl.json",
+      other: "charts/other.vl.json",
+      wrap: withCharts,
+    },
+  ];
 
-    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
-    fireEvent.click(screen.getByRole("button", { name: "comment c1" }));
-    expect(viewModeOf()).toBe("source");
-    // The toggle still returns to the table.
-    fireEvent.click(screen.getByRole("button", { name: "View preview" }));
-    expect(viewModeOf()).toBe("preview");
-  });
+  it.each(commentPreviews)(
+    "opens a ?comment= link to a $label in source, then lets the toggle reach the preview",
+    ({ path, wrap }) => {
+      render(wrap(viewerTree({ open: true, path, initialSearch: "comment=c1" })));
+      expect(viewModeOf()).toBe("source");
+      fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+      expect(viewModeOf()).toBe("preview");
+    },
+  );
 
-  it("ends a picked comment's pull toward source when another file opens", () => {
-    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
-    const view = renderViewer({ open: true, path: "results.csv" });
-    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
-    fireEvent.click(screen.getByRole("button", { name: "comment c1" }));
-    expect(viewModeOf()).toBe("source");
+  it.each(commentPreviews)(
+    "switches a $label opened on its preview to source when a comment is picked",
+    ({ path, wrap }) => {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+      render(wrap(viewerTree({ open: true, path })));
+      expect(viewModeOf()).toBe("preview");
 
-    view.rerender(viewerTree({ open: true, path: "other.csv" }));
-    view.rerender(viewerTree({ open: true, path: "results.csv" }));
-    expect(viewModeOf()).toBe("preview");
-  });
+      fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+      fireEvent.click(screen.getByRole("button", { name: "comment c1" }));
+      expect(viewModeOf()).toBe("source");
+      // The toggle still returns to the preview.
+      fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+      expect(viewModeOf()).toBe("preview");
+    },
+  );
+
+  it.each(commentPreviews)(
+    "ends a picked comment's pull toward source on a $label when another file opens",
+    ({ path, other, wrap }) => {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+      const view = render(wrap(viewerTree({ open: true, path })));
+      fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+      fireEvent.click(screen.getByRole("button", { name: "comment c1" }));
+      expect(viewModeOf()).toBe("source");
+
+      view.rerender(wrap(viewerTree({ open: true, path: other })));
+      view.rerender(wrap(viewerTree({ open: true, path })));
+      expect(viewModeOf()).toBe("preview");
+    },
+  );
 
   it("keeps a Markdown comment link's pull toward its editor across a visit elsewhere", () => {
-    // Only a data table's pull ends on leaving; Markdown keeps its deep-link bias.
+    // Only a data table's or chart's pull ends on leaving; Markdown keeps its deep-link bias.
     const view = renderViewer({ open: true, path: "notes.md", initialSearch: "comment=c1" });
     expect(viewModeOf()).toBe("editor");
     view.rerender(viewerTree({ open: true, path: "other.py", initialSearch: "comment=c1" }));
     view.rerender(viewerTree({ open: true, path: "notes.md", initialSearch: "comment=c1" }));
     expect(viewModeOf()).toBe("editor");
+  });
+
+  it("previews a Vega-Lite file as a chart with a source toggle only when charts are on", () => {
+    const chartViewer = (enabled: boolean) => (
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { vega_lite_charts: enabled } }}
+      >
+        {viewerTree({ open: true, path: "charts/sales.vl.json" })}
+      </CapabilitiesProvider>
+    );
+    const { rerender } = render(chartViewer(false));
+    expect(viewModeOf()).toBe("source");
+    expect(screen.queryByRole("button", { name: "View preview" })).toBeNull();
+
+    rerender(chartViewer(true));
+    expect(viewModeOf()).toBe("preview");
+    fireEvent.click(screen.getByRole("button", { name: "View source" }));
+    expect(viewModeOf()).toBe("source");
+    fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+    expect(viewModeOf()).toBe("preview");
   });
 
   it("guards unsaved edits when leaving the markdown editor, switching only after Discard", () => {

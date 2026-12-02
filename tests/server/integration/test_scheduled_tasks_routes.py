@@ -319,6 +319,7 @@ async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str
     assert created["host_id"] == "4b653f6031f35d168cc0b37caa1306d1"
     assert created["max_cost_usd"] == 2.5
     assert created["base_branch"] is None
+    assert created["notifications"] is True
     assert created["execution_target"] == "connected_host"
     task_id = created["id"]
 
@@ -1752,12 +1753,13 @@ async def test_update_changes_fields_and_validates_rrule(
     # Valid partial update.
     patched = await auth_client.patch(
         f"/v1/scheduled-tasks/{task_id}",
-        json={"name": "renamed", "state": "paused"},
+        json={"name": "renamed", "state": "paused", "notifications": False},
         headers=_headers(),
     )
     assert patched.status_code == 200, patched.text
     assert patched.json()["name"] == "renamed"
     assert patched.json()["state"] == "paused"
+    assert patched.json()["notifications"] is False
 
     # Invalid rrule on update is a 400.
     bad = await auth_client.patch(
@@ -5533,6 +5535,27 @@ async def test_automation_inbox_cursor_keeps_any_task_id_form(
     assert response.json()["next_cursor"] == f"50:{store_id}"
 
 
+async def test_automation_inbox_reads_the_store_off_the_event_loop(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The inbox read issues a query per listed automation, so it must not hold the loop."""
+    read_threads: list[threading.Thread] = []
+    real_read = SqlAlchemyScheduledTaskStore.list_inbox_failures
+
+    def recording_read(self: Any, **kwargs: Any) -> Any:
+        read_threads.append(threading.current_thread())
+        return real_read(self, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "list_inbox_failures", recording_read)
+    response = await auth_client.get("/v1/scheduled-tasks/inbox", headers=_headers())
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == []
+    assert len(read_threads) == 1
+    # The ASGI app runs on this test's event loop, i.e. this thread.
+    assert threading.current_thread() not in read_threads
+
+
 async def test_automation_inbox_does_not_duplicate_a_deleted_session(auth_client, db_uri):
     created = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
@@ -7587,6 +7610,7 @@ async def test_clone_copies_an_automations_settings_under_a_new_id(
             model_override="databricks-claude-sonnet-4-6",
             reasoning_effort="high",
             base_branch="HEAD",
+            notifications=False,
             project_id=project_id,
         ),
         headers=_headers(),
@@ -7620,6 +7644,7 @@ async def test_clone_copies_an_automations_settings_under_a_new_id(
         "model_override",
         "reasoning_effort",
         "base_branch",
+        "notifications",
         "project_id",
         "mcp_services",
         "session_mode",
@@ -7633,6 +7658,7 @@ async def test_clone_copies_an_automations_settings_under_a_new_id(
         "model_override": "databricks-claude-sonnet-4-6",
         "reasoning_effort": "high",
         "base_branch": "HEAD",
+        "notifications": False,
         "project_id": project_id,
     }
     assert {key: clone[key] for key in seeded} == seeded
