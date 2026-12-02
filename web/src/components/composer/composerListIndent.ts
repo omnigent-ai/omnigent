@@ -39,10 +39,8 @@ function followingMarker(marker: string): string {
 }
 
 /**
- * The prefix that nests an item at *level* under the closest earlier item at its level.
- * The new indent is that item's content column, so numbered children stay nested in
- * Markdown; an existing child list sets the indent and continues its numbering instead.
- * Null for the first item at its level, which has nothing to nest under.
+ * The prefix nesting *item* under the previous item at its level: indented to that item's
+ * content column, or continuing its existing child list. Null for a list's first item.
  */
 function nestedPrefix(linesAbove: string[], item: ListItemPrefix): string | null {
   const level = item.indent.length;
