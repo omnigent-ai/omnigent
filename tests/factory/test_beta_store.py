@@ -16,7 +16,11 @@ import sqlalchemy as sa
 import zstandard
 
 import omnigent
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
+from omnigent.db.beta_factory_models import (
+    SqlBetaFactoryDoc,
+    SqlBetaFactoryEvent,
+    SqlBetaFactoryQueue,
+)
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.envelope import ENVELOPE_FORMAT
 from omnigent.db.utils import get_or_create_engine
@@ -328,6 +332,10 @@ def test_project_delete_runs_in_bounded_batches_and_ignores_the_gate(
     store.append_events(project, "usage", [{"v": 1}] * 3)
     other = uuid.uuid4().hex
     store.put_doc(other, "note", "a", {"v": 1})
+    queue_only = uuid.uuid4().hex
+    for owner in (project, queue_only):
+        for _ in range(3):
+            store.enqueue("jobs", owner, {"v": 1})
     closed.add(project)
     batches = []
     while deleted := store.delete_project(project):
@@ -339,6 +347,15 @@ def test_project_delete_runs_in_bounded_batches_and_ignores_the_gate(
     assert store.list_docs(project, "note").items == []
     assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert store.get_doc(other, "note", "a") is not None
+    # Queue cleanup is independent of project-prefixed rows and the project gate.
+    closed.update((project, queue_only))
+    state: dict[str, Any] = {}
+    queue_batches = []
+    while not state.get("queue_complete"):
+        queue_batches.append(store.sweep_queue(state))
+    assert queue_batches == [2, 2, 2, 0]
+    with store._engine.connect() as connection:
+        assert connection.execute(sa.select(SqlBetaFactoryQueue.id)).first() is None
 
 
 def test_beta_pool_saturation_leaves_the_core_pool_free(
