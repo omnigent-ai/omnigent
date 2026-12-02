@@ -377,9 +377,19 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("review", ["review", "code_review"])
+@pytest.mark.parametrize(
+    ("review", "stage_ids", "chosen"),
+    [
+        # A project on the default stages, with no setting, uses its review stage.
+        ("review", None, None),
+        ("code_review", ["open", "code_review", "done"], None),
+        # The setting wins over a stage called review.
+        ("qa", ["open", "qa", "review", "done"], "qa"),
+    ],
+    ids=["default-stages", "code-review", "setting"],
+)
 async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
-    board: _Board, review: str
+    board: _Board, review: str, stage_ids: list[str] | None, chosen: str | None
 ) -> None:
     project = board.project()
     board.lead(project)
@@ -389,24 +399,21 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     factory.settings.update(
         project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
     )
-    if review == "review":
-        project = factory.settings.update(
-            project.id, actor_user_id=OWNER, changes={REVIEW_STAGE_SETTING: "review"}
-        )
-    else:
-        stages = [
-            {"id": "open", "name": "Open"},
-            {"id": "code_review", "name": "Code review"},
-            {"id": "done", "name": "Done"},
-        ]
+    if stage_ids is not None:
         factory.settings.update_stages(
             project.id,
             actor=EventActor(user_id=OWNER),
             actor_level=LEVEL_OWNER,
-            document={"stages": stages},
+            document={
+                "stages": [{"id": stage_id, "name": stage_id.title()} for stage_id in stage_ids]
+            },
             moves={},
         )
-        project = factory.project(project.id)
+    if chosen is not None:
+        factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={REVIEW_STAGE_SETTING: chosen}
+        )
+    project = factory.project(project.id)
     assert project is not None
     reviewing = reviewer.active_session_id
     assert reviewing is not None
@@ -424,17 +431,29 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
 
 
 @pytest.mark.asyncio
-async def test_without_a_review_setting_a_review_stage_isnt_handed_off(board: _Board) -> None:
+async def test_without_a_review_stage_a_move_isnt_handed_off(board: _Board) -> None:
     project = board.project()
     board.lead(project)
     reviewer = board.role(project, "Reviewer")
     board.factory.settings.update(
         project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
     )
+    stages = [
+        {"id": stage_id, "name": stage_id.title()} for stage_id in ("open", "testing", "done")
+    ]
+    board.factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        actor_level=LEVEL_OWNER,
+        document={"stages": stages},
+        moves={},
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
     worker = board.session(project)
     ticket = board.ticket(project, worker)
-    # The default stages have a review stage, but it isn't code_review.
-    tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
+    # No setting, and neither a review nor a code_review stage.
+    tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="testing")
     await board.worker.run_pass()
     assert board.sent.turns == []
     assert board.states(project, ticket, "updated") == [NOTIFICATION_DIGEST]
