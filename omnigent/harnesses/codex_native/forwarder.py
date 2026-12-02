@@ -11188,6 +11188,7 @@ async def wait_for_thread_started(
     client: CodexAppServerClient,
     *,
     timeout: float | None = CODEX_NATIVE_DIRECT_THREAD_START_TIMEOUT_SECONDS,
+    on_started: Callable[[_JsonObject], None] | None = None,
 ) -> str:
     """
     Wait for a freshly launched Codex TUI to create its app-server thread.
@@ -11207,6 +11208,7 @@ async def wait_for_thread_started(
         or ``None`` to wait without a deadline (used when startup failure
         was already recorded up front and the wait only serves a possible
         interactive sign-in).
+    :param on_started: Optional owner observation of the original creation event.
     :returns: The Codex thread id, e.g.
         ``"019e8720-98d7-7b23-ac0a-bfb0eb02e0c9"``.
     :raises TimeoutError: If no ``thread/started`` arrives within *timeout*.
@@ -11216,6 +11218,8 @@ async def wait_for_thread_started(
         async for event in client.iter_events():
             thread_id = _thread_id_from_started_event(event)
             if thread_id is not None:
+                if on_started is not None:
+                    on_started(event)
                 return thread_id
     raise RuntimeError("Codex app-server event stream ended before thread startup.")
 

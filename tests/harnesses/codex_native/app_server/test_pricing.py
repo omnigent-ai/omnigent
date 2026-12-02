@@ -836,19 +836,24 @@ def _admit_initial_pricing(owner, client, *, bind_primary: bool = True):
         "provider-at-hook",
         "legacy-before-hook",
         "early-zero",
+        "no-launch-witness",
     ],
 )
 async def test_owned_empty_creation_can_publish_before_any_native_counter_exists(
-    resumed_owner, native_connection, tmp_path: Path, fault: str | None
+    resumed_owner, native_connection, fault: str | None
 ) -> None:
     client, websocket = native_connection
     pricing, server, context_id = _admit_initial_pricing(resumed_owner, client, bind_primary=False)
     fresh = {
-        "thread": {"id": "owned", "turns": [], "status": {"type": "idle"}},
-        "modelProvider": "omnigent_provider",
+        "thread": {
+            "id": "owned",
+            "turns": [],
+            "status": {"type": "idle"},
+            "modelProvider": "omnigent_provider",
+        },
     }
     if fault == "provider":
-        fresh["modelProvider"] = "other"
+        fresh["thread"]["modelProvider"] = "other"
     elif fault == "history":
         fresh["thread"]["turns"] = [{"id": "earlier", "status": "completed"}]
     elif fault == "missing-history":
@@ -857,24 +862,26 @@ async def test_owned_empty_creation_can_publish_before_any_native_counter_exists
         fresh["thread"]["status"] = {"type": "active", "activeFlags": []}
 
     async def reply(raw: str) -> None:
-        request = json.loads(raw)
-        if fault == "retired":
-            resumed_owner.retire()
-        elif fault == "lifetime":
-            pricing.forget_session("session")
-        result = (
-            fresh
-            if request["method"] == "thread/start"
-            else {
-                "thread": {"id": "owned", "status": {"type": "active", "activeFlags": []}},
-                "modelProvider": "other" if fault == "provider-at-hook" else "omnigent_provider",
-            }
-        )
+        result = {
+            "thread": {"id": "owned", "status": {"type": "active", "activeFlags": []}},
+            "modelProvider": "other" if fault == "provider-at-hook" else "omnigent_provider",
+        }
         await _send_resume_reply(websocket, raw, result, [])
 
     websocket.send = reply
+    if fault == "retired":
+        resumed_owner.retire()
+    elif fault == "lifetime":
+        pricing.forget_session("session")
+    await websocket.responses.put(json.dumps({"method": "thread/started", "params": fresh}))
     assert (
-        await client.start_initial_pricing_thread(cwd=tmp_path, model="fixture-model") == "owned"
+        await forwarder.wait_for_thread_started(
+            client,
+            on_started=(
+                None if fault == "no-launch-witness" else client.observe_initial_tui_thread
+            ),
+        )
+        == "owned"
     )
     server.post.assert_not_awaited()
     if fault not in {None, "provider-at-hook", "legacy-before-hook", "early-zero"}:
@@ -882,7 +889,7 @@ async def test_owned_empty_creation_can_publish_before_any_native_counter_exists
         assert resumed_owner._primary_thread_id is None
         await client.publish_initial_pricing()
         server.post.assert_not_awaited()
-        assert len(websocket.sent) == 1
+        assert not websocket.sent
         return
     assert resumed_owner._baselines["owned"] == NativeCodexUsageBaseline(0, 0, 0)
     if fault == "early-zero":
@@ -894,22 +901,18 @@ async def test_owned_empty_creation_can_publish_before_any_native_counter_exists
         assert resumed_owner.usage_context_for_frame("session", "owned", frame) == "legacy"
         await client.publish_initial_pricing()
         server.post.assert_not_awaited()
-        assert len(websocket.sent) == 1
+        assert not websocket.sent
         return
     await asyncio.gather(client.publish_initial_pricing(), client.publish_initial_pricing())
     if fault == "provider-at-hook":
         server.post.assert_not_awaited()
         assert resumed_owner._baselines["owned"] is None
-        assert len(websocket.sent) == 2
+        assert len(websocket.sent) == 1
         return
-    assert [json.loads(raw)["method"] for raw in websocket.sent] == [
-        "thread/start",
-        "thread/resume",
-    ]
+    assert [json.loads(raw)["method"] for raw in websocket.sent] == ["thread/resume"]
     assert json.loads(websocket.sent[0])["params"] == {
-        "cwd": str(tmp_path),
-        "model": "fixture-model",
-        "historyMode": "paginated",
+        "threadId": "owned",
+        "excludeTurns": False,
     }
     server.post.assert_awaited_once()
     assert server.post.await_args.kwargs["json"]["baseline"] == {

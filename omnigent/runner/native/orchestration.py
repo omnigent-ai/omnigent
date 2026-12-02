@@ -6343,16 +6343,15 @@ async def _auto_create_codex_terminal(
     # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
     # and ``parent_os_env`` below, launch_terminal falls back to
     # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
-    # An admitted plain launch can own empty-thread creation before TUI input.
-    # Other fresh launches let the TUI create its thread; resumes keep their id.
+    # Fresh launches let the TUI create its thread; resumes keep their id.
     # The app-server and event client are live by this point, so the pre-launch
     # setup (arg build + config resolve) shares the terminal launch's teardown
     # below: a raise here must still close them and drop the
     # ``_AUTO_CODEX_APP_SERVERS`` entry, or the failure leaks the app-server.
-    initial_thread_id = launch_config.external_session_id
+    fresh_pricing_observer: Callable[[_JsonObject], None] | None = None
     try:
         if (
-            initial_thread_id is None
+            launch_config.external_session_id is None
             and app_server.initial_pricing_hook
             and isinstance(pricing_owner, NativeCodexPricingOwner)
             and not launch_config.terminal_launch_args
@@ -6366,9 +6365,7 @@ async def _auto_create_codex_terminal(
                 and terminal_cli.codex_cli_version is not None
                 and terminal_cli.codex_cli_version >= (0, 166, 0)
             ):
-                initial_thread_id = await event_client.start_initial_pricing_thread(
-                    cwd=Path(workspace), model=_codex_launch.model
-                )
+                fresh_pricing_observer = event_client.observe_initial_tui_thread
         if launch_config.external_session_id is not None:
             if launch_config.reasoning_effort:
                 # A resumed thread runs the rollout's effort, not the config pin.
@@ -6413,7 +6410,7 @@ async def _auto_create_codex_terminal(
             app_server=app_server,
             launch_config=launch_config,
             bridge_dir=bridge_dir,
-            thread_id=initial_thread_id,
+            thread_id=launch_config.external_session_id,
             agent_spec=agent_spec,
             login_required=_codex_launch.login_required,
             terminal_cli=terminal_cli,
@@ -6481,6 +6478,11 @@ async def _auto_create_codex_terminal(
                 subagent_router=_codex_router,
                 turn_router=_codex_turn_router,
                 relaunch_terminal=relaunch_terminal,
+                **(
+                    {"on_thread_started": fresh_pricing_observer}
+                    if fresh_pricing_observer is not None
+                    else {}
+                ),
             )
             if launch_config.external_session_id is None
             else _codex_forward_known_thread(
@@ -6765,6 +6767,7 @@ async def _codex_discover_thread_and_forward(
     subagent_router: SubagentRouter | None = None,
     turn_router: TurnRouter | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
+    on_thread_started: Callable[[_JsonObject], None] | None = None,
 ) -> None:
     """
     Adopt the fresh Codex TUI's thread, then mirror it into the Omnigent session.
@@ -6820,6 +6823,7 @@ async def _codex_discover_thread_and_forward(
     :param turn_router: First-message routing endpoint this launch
         started, torn down alongside the subagent one.
     :param relaunch_terminal: Forwarded to :func:`supervise_forwarder`.
+    :param on_thread_started: Original checked creation observer for a controlled fresh TUI.
     """
     from omnigent.harnesses.codex_native.bridge import (
         CODEX_NATIVE_DIRECT_THREAD_START_TIMEOUT_SECONDS,
@@ -6869,20 +6873,28 @@ async def _codex_discover_thread_and_forward(
     startup_pending_recorded = False
     sign_in_recorded = False
     cancelled = False
+    pricing_discovery_kwargs: dict[str, Any] = (
+        {"on_started": on_thread_started} if on_thread_started is not None else {}
+    )
     try:
         while True:
             try:
                 if login_required or startup_pending_recorded:
                     # No deadline: the turn-facing cause is already recorded,
                     # so this wait only serves a possible interactive sign-in.
-                    thread_started = wait_for_thread_started(event_client, timeout=None)
+                    thread_started = wait_for_thread_started(
+                        event_client, timeout=None, **pricing_discovery_kwargs
+                    )
                 elif thread_start_timeout_seconds is not None:
                     thread_started = wait_for_thread_started(
                         event_client,
                         timeout=thread_start_timeout_seconds,
+                        **pricing_discovery_kwargs,
                     )
                 else:
-                    thread_started = wait_for_thread_started(event_client)
+                    thread_started = wait_for_thread_started(
+                        event_client, **pricing_discovery_kwargs
+                    )
                 thread_id = (
                     await thread_started
                     if terminal_instance is None

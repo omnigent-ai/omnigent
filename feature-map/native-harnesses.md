@@ -1155,8 +1155,9 @@ Cross-harness journeys:
   pricing must be available to compare dollars. These tests do not prove live billing.
 - **Codex cost reporting, fresh native terminal:** with launch pricing explicitly
   enabled on the server, a named static provider and plain Codex 0.166+ launch,
-  the original runner creates an empty native thread before attaching the TUI.
-  The first model hook confirms its provider and publishes that controlled fresh
+  the original runner witnesses the TUI's fresh creation event through its owned
+  native connection, checking the provider, empty history and idle state. The
+  first model hook confirms the provider and publishes that controlled fresh
   boundary before work begins. A discovered thread ID or hook payload alone
   supplies no baseline. Other launches still need complete observed counters;
   missing, incomplete or nonzero snapshots preserve legacy accounting, and

@@ -141,7 +141,8 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
         def _observe_request(self, body: bytes) -> None:
             payload = json.loads(body)
             context_id = current_context()
-            request_contexts.append(context_id)
+            if payload.get("model") == "mock-model":
+                request_contexts.append(context_id)
             request_details.append(
                 {
                     "context_id": context_id,
@@ -339,6 +340,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                 context_id = current_context()
                 assert context_id is not None and request_contexts
                 assert set(request_contexts) == {context_id}, "publish before the model request"
+                assert sum(item["model"] == "mock-model" for item in request_details) == 2
                 assert set(gateway.auth_headers_seen) == {f"Bearer {FRESH_TOKEN}"}
                 assert store.launch_pricing is not None
                 record = store.launch_pricing.get(session_id, context_id)
@@ -358,6 +360,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                 record_property("native_first_entrypoint", first_entrypoint)
                 record_property("native_first_request_contexts", json.dumps(request_contexts))
                 record_property("native_first_request_details", json.dumps(request_details))
+                record_property("native_first_primary_model", "mock-model")
                 record_property("native_fresh_tui_observations", json.dumps(observations))
     except Exception:
         if stack is not None:

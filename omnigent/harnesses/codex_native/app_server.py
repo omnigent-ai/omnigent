@@ -1351,49 +1351,42 @@ class CodexAppServerClient:
             raise ValueError("Native pricing owner cannot be replaced")
         self._pricing_owner = owner
 
-    async def start_initial_pricing_thread(
-        self, *, cwd: Path, model: str | None = None
-    ) -> str | None:
-        """Create an empty primary thread before its terminal can accept input."""
+    def observe_initial_tui_thread(self, event: CodexMessage) -> None:
+        """Witness creation by the runner's controlled fresh TUI on this connection."""
         owner = self._pricing_owner
         if (
             not isinstance(owner, NativeCodexPricingOwner)
             or not owner._publisher_live()
             or owner._primary_thread_id is not None
             or self._ws is None
+            or event.get("method") != "thread/started"
         ):
-            return None
-        try:
-            async with asyncio.timeout(10.0), self._initial_pricing_lock:
-                if not owner._publisher_live() or owner._primary_thread_id is not None:
-                    return None
-                params: CodexParams = {"cwd": str(cwd), "historyMode": "paginated"}
-                if model is not None:
-                    params["model"] = model
-                response = await self.request("thread/start", params)
-                result = response.get("result")
-                thread = result.get("thread") if isinstance(result, dict) else None
-                if not isinstance(thread, dict):
-                    return None
-                thread_id = thread.get("id")
-                if not isinstance(thread_id, str) or not thread_id:
-                    return None
-                status = thread.get("status")
-                if (
-                    owner._publisher_live()
-                    and owner._matches_thread(thread_id, response)
-                    and thread.get("turns") == []
-                    and isinstance(status, dict)
-                    and status.get("type") == "idle"
-                ):
-                    # thread/start creates new history before any terminal or turn exists.
-                    owner.note_fresh_thread(thread_id)
-                    owner.confirm_thread(thread_id, response)
-                    owner.bind_primary_thread(thread_id)
-                return thread_id
-        except Exception:  # noqa: BLE001 - optional accounting retains ordinary TUI startup
-            _logger.warning("Owned native thread unavailable; retaining ordinary TUI startup")
-            return None
+            return
+        params = event.get("params")
+        thread = params.get("thread") if isinstance(params, dict) else None
+        if not isinstance(thread, dict):
+            return
+        thread_id = thread.get("id")
+        status = thread.get("status")
+        response = {"result": {"thread": thread}}
+        if not isinstance(thread_id, str) or not thread_id:
+            return
+        matched = owner._matches_thread(thread_id, response)
+        _logger.debug(
+            "Native fresh TUI pricing witness: empty=%s idle=%s matched=%s",
+            thread.get("turns") == [],
+            isinstance(status, dict) and status.get("type") == "idle",
+            matched,
+        )
+        if (
+            thread.get("turns") == []
+            and isinstance(status, dict)
+            and status.get("type") == "idle"
+            and matched
+        ):
+            owner.note_fresh_thread(thread_id)
+            owner.confirm_thread(thread_id, response)
+            owner.bind_primary_thread(thread_id)
 
     async def publish_initial_pricing(self) -> None:
         """Confirm a controlled fresh boundary or observe complete zero counters."""
