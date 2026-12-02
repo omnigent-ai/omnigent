@@ -264,6 +264,7 @@ def test_a_factory_project_needs_the_flag_and_the_opt_in(db_uri: str) -> None:
         assert not runtime.project_active(project("pilot@example.com", {"factory": {}}))
         assert not runtime.project_active(project("pilot@example.com", {}))
         lookup.assert_not_called()
+        assert runtime._stores == {}
         opted_in = project("pilot@example.com", on)
         lookup.return_value = None
         assert not runtime.project_active(opted_in)
