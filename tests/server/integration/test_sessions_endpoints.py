@@ -378,7 +378,8 @@ async def test_native_acknowledgements_price_only_each_producers_new_usage(
                 },
             },
         )
-        assert response.status_code == 200, response.text
+        assert response.status_code == 202, response.text
+        assert response.json() == {"queued": False}
 
     await report("original", 2)
     await report("replacement", 4)
