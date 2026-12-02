@@ -39,6 +39,7 @@ import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
 import { withWrittenThread } from "@/lib/reviewThreadsHistory";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
+import { pullRequestReadSessionOf, usePullRequestReadSession } from "./pullRequestReadSession";
 import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
 import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
@@ -879,10 +880,13 @@ export function pullRequestInfoQueryOptions(
 ) {
   const readable = options?.readable ?? true;
   const prUrl = options?.prUrl;
-  const linkingSession =
-    options?.linkingSession ?? (prUrl ? sessionFree?.linkingSessionOf?.(prUrl)?.id : undefined);
   // A session-free view reads a PR only through the session that links it.
-  const readSession = (prUrl && linkingSession) || (sessionFree ? undefined : conversationId);
+  const readSession = pullRequestReadSessionOf({
+    conversationId,
+    prUrl,
+    sessionFree,
+    linkingSession: options?.linkingSession,
+  });
   // That session's host answers for it, whatever the view's own scope serves.
   const mayAskHost = sessionFree !== null || hostServeable;
   const queryKey: QueryKey = options?.prUrl
@@ -1495,13 +1499,13 @@ export function usePullRequestChangedFiles(
   prUrl?: string,
   revision?: string,
 ) {
-  const serveable = usePullRequestViewServeable(conversationId);
+  const { readSession, serveable } = usePullRequestReadSession(conversationId, prUrl);
   const retry = useRunnerOfflineRetry(serveable !== false);
   return useQuery({
-    ...pullRequestChangedFilesQueryOptions(conversationId, prUrl, revision),
+    ...pullRequestChangedFilesQueryOptions(readSession, prUrl, revision),
     // Only a PR has files to show — skip the call in every no-PR / unavailable
     // / unauthenticated state (the panel shows an empty state instead).
-    enabled: !!conversationId && hasPr && serveable !== false,
+    enabled: !!readSession && hasPr && serveable !== false,
     retry,
     retryDelay: runnerOfflineRetryDelay,
   });
@@ -1513,11 +1517,15 @@ export function usePullRequestChangedFiles(
  * as a hook. Returns `""` sides normalized by the caller.
  */
 export async function fetchPullRequestFileContents(
-  conversationId: string,
+  conversationId: string | undefined,
   path: string,
   base: string | undefined,
   selected?: { pr_url: string; previous_path?: string; head_sha?: string; base_sha?: string },
 ): Promise<PullRequestFileDiffResponse> {
+  // With no session to read through, such as a session-free PR no session links, ask nothing.
+  if (!conversationId) {
+    return { object: "session.github.file_diff", path, before: null, after: null };
+  }
   return readPullRequestRpc<PullRequestFileDiffResponse>(
     conversationId,
     "getPullRequestDiff",
@@ -1633,11 +1641,11 @@ export function usePullRequestDiff(
   prUrl?: string,
   revision?: string,
 ) {
-  const serveable = usePullRequestViewServeable(conversationId);
+  const { readSession, serveable } = usePullRequestReadSession(conversationId, prUrl);
   const retry = useRunnerOfflineRetry(serveable !== false);
   return useQuery({
-    ...pullRequestDiffQueryOptions(conversationId, prUrl, revision),
-    enabled: !!conversationId && hasPr && serveable !== false,
+    ...pullRequestDiffQueryOptions(readSession, prUrl, revision),
+    enabled: !!readSession && hasPr && serveable !== false,
     retry,
     retryDelay: runnerOfflineRetryDelay,
   });

@@ -400,24 +400,14 @@ describe("a finished group's Remove All", () => {
       await expectNothingRemoved(user, busy, onUnlink);
     });
 
+    // Only a single removal's reason depends on what the page passes; the stopping and waiting
+    // reasons are removalProgress.test.ts's.
     it.each([
       [
         "a single removal, which has no Stop",
         { done: 0, total: 1, stop: "none" as const },
         "Removing…",
         "Removing this pull request…",
-      ],
-      [
-        "a batch asked to stop",
-        { stop: "requested" as const },
-        "Stopping…",
-        "Stopping after the requests already sent…",
-      ],
-      [
-        "a removal queued behind another",
-        { phase: "waiting" as const, done: null, stop: "none" as const },
-        "Waiting…",
-        "Waiting for another removal to finish.",
       ],
     ])("says so for %s", (_case, over, label, reason) => {
       closedFromChild();
@@ -511,7 +501,8 @@ const fixture = vi.hoisted(() => ({
   bodies: new Map<string, string>(),
   /** What other fields the rows' reads brought, by URL, such as labels or the base branch. */
   prs: new Map<string, Record<string, unknown>>(),
-  stacksFlag: false,
+  /** The shell's answer for the stacks flag; undefined where it doesn't answer, as in a browser. */
+  stacksFlag: false as boolean | undefined,
   /** Windowing, on by default; off draws every row as before. */
   windowFlag: true,
   /** What the list asked its rows' reads to follow, render by render. */
@@ -522,7 +513,7 @@ vi.mock("@/hooks/useDesktopFeatureFlag", async () =>
   (await import("@/test/desktopFeatureFlagMock")).desktopFeatureFlagModule((name, fallback) => ({
     value:
       name === "pull-request-stacks"
-        ? fixture.stacksFlag
+        ? (fixture.stacksFlag ?? fallback)
         : name === "pull-request-list-pages"
           ? fixture.windowFlag
           : fallback,
@@ -2809,6 +2800,13 @@ describe("PullRequestListPage with stacks", () => {
     expect(screen.queryByRole("treegrid")).toBeNull();
   });
 
+  it("nests stacks where no desktop shell answers the flag, as in a browser", () => {
+    stackedRows();
+    fixture.stacksFlag = undefined;
+    renderList({ stacks: { foldScope: "user-1" } });
+    expect(levels()).toEqual(["1", "2", "3", "1"]);
+  });
+
   it("folds a stack from its button, keeping the fold on this device", async () => {
     const user = userEvent.setup();
     stackedRows();
@@ -3441,7 +3439,11 @@ describe("a list with rows its search found that it hasn't loaded yet", () => {
     act(() => grid.focus());
     const user = userEvent.setup();
     await user.keyboard("x");
-    expect(screen.getByRole("button", { name: "Select All 3 Loaded" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Select All 3 Loaded" }));
+    expect(selectedCount()).toBe("3 selected");
+    for (const loaded of fixture.rows) {
+      expect(within(rowFor(loaded.url)).getByRole("checkbox")).toBeChecked();
+    }
   });
 
   it("keeps its first page without windowing, the rollback", () => {

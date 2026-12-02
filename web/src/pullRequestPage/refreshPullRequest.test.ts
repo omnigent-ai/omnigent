@@ -174,15 +174,15 @@ describe("what a refresh reads", () => {
     mountReadiness(client, OTHER_PR, reader("other readiness", { ok: true }));
     mount(
       client,
-      pullRequestNativeStackQueryKey(PR, SESSION, "h1"),
+      pullRequestNativeStackQueryKey(PR, SESSION, "h1", null),
       reader("native stack", { read: null, members: null }),
     );
     // Another session's stack read fails: a refresh here must neither read it nor wait for it.
-    mount(client, pullRequestNativeStackQueryKey(PR, "conv_2", "h1"), async () => {
+    mount(client, pullRequestNativeStackQueryKey(PR, "conv_2", "h1", null), async () => {
       reads.push("other session's native stack");
       throw new Error("other host unavailable");
     });
-    mount(client, pullRequestNativeStackQueryKey(OTHER_PR, SESSION, "h9"), async () => {
+    mount(client, pullRequestNativeStackQueryKey(OTHER_PR, SESSION, "h9", null), async () => {
       reads.push("other PR's native stack");
       return { read: null, members: null };
     });

@@ -137,6 +137,17 @@ describe("getScheduledTask", () => {
     expect((await getScheduledTask("st_1")).maxCostUsd).toBe(maxCostUsd ?? null);
   });
 
+  it("reads the retry count and overlap mode, defaulting to none on older servers", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ ...TASK_WIRE, max_retries: 2, overlap_mode: "skip" }),
+    );
+    const older = await getScheduledTask("st_1");
+    const current = await getScheduledTask("st_1");
+    expect([older.maxRetries, current.maxRetries]).toEqual([0, 2]);
+    expect([older.overlapMode, current.overlapMode]).toEqual(["allow", "skip"]);
+  });
+
   it("GETs /v1/scheduled-tasks/{id} and encodes the id", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
     const task = await getScheduledTask("st 1");
@@ -216,7 +227,8 @@ describe("listScheduledTaskRuns", () => {
       firedAt: 1_700_000_005,
       finishedAt: 1_700_000_050,
       errorCode: null,
-      // An older server sends no failure detail or session read state.
+      // An older server sends no failure detail, retry attempt or session read state.
+      retryAttempt: 0,
       errorDetail: null,
       conversationUpdatedAt: null,
       conversationStatus: null,
@@ -240,6 +252,7 @@ describe("listScheduledTaskRuns", () => {
             fired_at: 1_700_000_005,
             finished_at: 1_700_000_050,
             error_code: "sandbox_registration_timeout",
+            retry_attempt: 2,
             error_detail: "the sandbox did not register within 720 seconds",
             conversation_updated_at: 1_700_000_060,
             conversation_status: "idle",
@@ -253,6 +266,7 @@ describe("listScheduledTaskRuns", () => {
     );
     const [run] = await listScheduledTaskRuns("st_1");
     expect(run).toMatchObject({
+      retryAttempt: 2,
       errorDetail: "the sandbox did not register within 720 seconds",
       conversationUpdatedAt: 1_700_000_060,
       conversationStatus: "idle",
@@ -277,6 +291,29 @@ describe("createScheduledTask", () => {
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
     if (maxCostUsd == null) expect(body).not.toHaveProperty("max_cost_usd");
     else expect(body.max_cost_usd).toBe(maxCostUsd);
+  });
+
+  it("sends the retry count whenever one is given, and only then", async () => {
+    const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    await createScheduledTask(base);
+    await createScheduledTask({ ...base, maxRetries: 0 });
+    await createScheduledTask({ ...base, maxRetries: 2 });
+    const [unsaid, off, on] = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
+    // A server without retries would refuse the field.
+    expect(unsaid).not.toHaveProperty("max_retries");
+    // An explicit 0 keeps a server with retries from picking its own default.
+    expect([off.max_retries, on.max_retries]).toEqual([0, 2]);
+  });
+
+  it("sends an overlap mode only when it isn't the default", async () => {
+    const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    await createScheduledTask({ ...base, overlapMode: "allow" });
+    await createScheduledTask({ ...base, overlapMode: "skip" });
+    const [allow, skip] = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
+    expect(allow).not.toHaveProperty("overlap_mode");
+    expect(skip.overlap_mode).toBe("skip");
   });
 
   it("POSTs required fields and omits unset optionals", async () => {
@@ -399,6 +436,16 @@ describe("createScheduledTask", () => {
     expect(created).toMatchObject({ workflowId, workflowDetails: "Only bugs" });
   });
 
+  it("sends notifications only when they are off", async () => {
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    await createScheduledTask({ ...base, notifications: false });
+    await createScheduledTask({ ...base, notifications: true });
+    const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(bodies[0].notifications).toBe(false);
+    expect(bodies[1]).not.toHaveProperty("notifications");
+  });
+
   it("sends picked MCP services and omits an empty pick", async () => {
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
     const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
@@ -459,6 +506,20 @@ describe("updateScheduledTask", () => {
     fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, mcp_services: mcpServices }));
     await updateScheduledTask("st_1", { mcpServices });
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ mcp_services: mcpServices });
+  });
+
+  it.each([
+    ["sends an explicit 0 to turn retries off", { maxRetries: 0 }, { max_retries: 0 }],
+    ["changes the retry count", { maxRetries: 2 }, { max_retries: 2 }],
+    [
+      "sends an explicit allow to stop skipping",
+      { overlapMode: "allow" as const },
+      { overlap_mode: "allow" },
+    ],
+  ])("%s", async (_, input, body) => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    await updateScheduledTask("st_1", input);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(body);
   });
 });
 
@@ -678,6 +739,20 @@ describe("random worktree setting", () => {
     const task = await updateScheduledTask("st_1", { baseBranch });
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ base_branch: baseBranch });
     expect(task.baseBranch).toBe(baseBranch);
+  });
+});
+
+describe("notifications setting", () => {
+  it.each([false, true])("round trips an explicit %s update", async (notifications) => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, notifications }));
+    const task = await updateScheduledTask("st_1", { notifications });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ notifications });
+    expect(task.notifications).toBe(notifications);
+  });
+
+  it("reads a server that omits the field as notifications on", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    expect((await updateScheduledTask("st_1", {})).notifications).toBe(true);
   });
 });
 

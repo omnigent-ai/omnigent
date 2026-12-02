@@ -3,7 +3,7 @@ import {
   updateNestedSessionDraft,
   removeNestedSessionDraft,
 } from "@/lib/nestedSessionDrafts";
-import { GADGET_START_PARAM } from "@/gadgets/host/gadgetPages";
+import { SPACE_START_PARAM } from "@/spaces/host/spacePages";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useComposerContext } from "@/hooks/useComposerContext";
@@ -216,7 +216,7 @@ import {
   noteSessionCreationFailed,
   noteFirstInputAccepted,
 } from "@/lib/sessionCreations";
-import { useGadgetRailRequest } from "@/lib/gadgetRailTabs";
+import { useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { appendPromptHistoryEntry } from "@/hooks/usePromptHistory";
 import { DesktopWindowContext, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { MODEL_PICKER_KEYS, useModelPickerHotkey } from "@/hooks/useModelPickerHotkey";
@@ -2756,9 +2756,14 @@ function NewChatLandingContent({
 
   // The chip inserter comes from useMentionBrowser, set up further down.
   const attachPastedFilesRef = useRef<
-    (files: File[], target: ComposerTextTarget, trayFiles: File[]) => File[]
-  >(() => []);
+    (
+      files: File[],
+      target: ComposerTextTarget,
+      trayFiles: File[],
+    ) => { placed: File[]; refused: File[] }
+  >(() => ({ placed: [], refused: [] }));
   const chipTokensRef = useRef<() => readonly string[]>(() => []);
+  const dechipFileRef = useRef<(file: File) => void>(() => {});
 
   // Attachments for the first message — same affordances as the in-session
   // composer (paperclip + paste); carried to ChatPage via the pending
@@ -2774,11 +2779,14 @@ function NewChatLandingContent({
     addFiles,
     removeFile,
     restoreFiles,
-    appendFiles,
     onPaste,
     clearError,
   } = useComposerAttachments({
     initialFiles: handoff?.files ?? restoredDraft?.files ?? [],
+    // A file leaving the tray turns its chips back into plain text.
+    onRemoved: (removed) => {
+      for (const file of removed) dechipFileRef.current(file);
+    },
     onPasteChips:
       composerEngine === "codemirror"
         ? (pasted, target, trayFiles) => attachPastedFilesRef.current(pasted, target, trayFiles)
@@ -5018,23 +5026,23 @@ function NewChatLandingContent({
     selectedAgent?.harness,
     harnessWarningHost,
   );
-  // What Create session in a full screen gadget's menu sends: the composer's own text, which
-  // full screen hides, however it got there (typed, a prompt link, or the gadget). The menu
-  // shows it unless that same menu already shows the same text as one its gadget wrote.
-  const gadgetWrittenReview = useGadgetRailRequest((state) => state.createSessionReview);
-  const gadgetReviewShownFor = useGadgetRailRequest((state) => state.createSessionReviewShownFor);
-  const gadgetCreateDraft = message.trim();
-  const gadgetCreateDraftShown =
-    gadgetCreateDraft !== "" &&
+  // What Create session in a full screen space's menu sends: the composer's own text, which
+  // full screen hides, however it got there (typed, a prompt link, or the space). The menu
+  // shows it unless that same menu already shows the same text as one its space wrote.
+  const spaceWrittenReview = useSpaceRailRequest((state) => state.createSessionReview);
+  const spaceReviewShownFor = useSpaceRailRequest((state) => state.createSessionReviewShownFor);
+  const spaceCreateDraft = message.trim();
+  const spaceCreateDraftShown =
+    spaceCreateDraft !== "" &&
     !(
-      gadgetWrittenReview !== null &&
-      gadgetReviewShownFor === gadgetWrittenReview.gadgetId &&
-      gadgetWrittenReview.prompt.trim() === gadgetCreateDraft
+      spaceWrittenReview !== null &&
+      spaceReviewShownFor === spaceWrittenReview.spaceId &&
+      spaceWrittenReview.prompt.trim() === spaceCreateDraft
     );
   // New session only warns about a harness the host can't run (the host re-checks at launch),
-  // but a full screen gadget's menu hides that warning: there Create session waits for one the
+  // but a full screen space's menu hides that warning: there Create session waits for one the
   // host can run, and says why.
-  const gadgetCreateHarnessBlocker =
+  const spaceCreateHarnessBlocker =
     selectedAgentUnconfigured &&
     harnessWarningHost != null &&
     !harnessReadinessOnHost(selectedAgent?.harness, harnessWarningHost).selectable
@@ -5666,6 +5674,7 @@ function NewChatLandingContent({
     attachSession,
     attachPastedFiles,
     mentionedAttachments,
+    dechipFile,
     mentionTokens,
     ownedChipTokens,
     resetMentions,
@@ -5682,20 +5691,13 @@ function NewChatLandingContent({
     setText: setMessage,
     textareaRef,
     initialMentions: restoresDraftText ? restoredDraft?.mentions : undefined,
-    onDemoteChips: appendFiles,
   });
   clearTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.
   draftRef.current.mentions = { files: mentionedItems, sessions: mentionedSessions };
   attachPastedFilesRef.current = attachPastedFiles;
   chipTokensRef.current = ownedChipTokens;
-  // Pasted chips send their files with the tray's; a chip's file goes only while its token is in the message.
-  const attachedFiles = [
-    ...files,
-    ...presentMentions(mentionedAttachments, [message]).map((attachment) => attachment.file),
-  ];
-  // The draft a sibling or new session picks up carries live chips as tray files.
-  draftRef.current.files = attachedFiles;
+  dechipFileRef.current = dechipFile;
   const skillCommandNames = useMemo(() => Object.keys(skillCommands), [skillCommands]);
   const taggedMentions = useMemo(
     () =>
@@ -5711,7 +5713,7 @@ function NewChatLandingContent({
   const highlight = useComposerHighlight({
     value: message,
     commandNames: skillCommandNames,
-    enabled: attachedFiles.length === 0,
+    enabled: files.length === 0,
     nativeShell: supportsNativeShellInput(skillsHarness) ? skillsHarness : null,
     classifyValue: sanitizeInitialPrompt(message),
     mentionTokens,
@@ -5910,7 +5912,7 @@ function NewChatLandingContent({
         message: "This project's configured agent is unavailable — pick an agent to continue",
       };
     }
-    if (message.trim().length === 0 && attachedFiles.length === 0) {
+    if (message.trim().length === 0 && files.length === 0) {
       return { field: "other", message: "Enter a message to get started" };
     }
     if (selectedAgent == null || creating) return { field: "other", message: null };
@@ -6265,7 +6267,6 @@ function NewChatLandingContent({
       addNestedSessionDraft(queryClient, provisional.id, siblingSource, clearNestedDraft);
       if (onScreenRef.current) setNestedProvisional(provisional);
     }
-    // The relinquished message's pasted chips go with its tray files: the temporary draft holds the same Files.
     const originalDraft =
       temporaryConversationId && !hasPendingLocalMessage(temporaryConversationId)
         ? { ...draftRef.current, message: "", files: [] }
@@ -6328,7 +6329,7 @@ function NewChatLandingContent({
       createToken: string;
     } | null = null;
     let createdSessionId: string | undefined;
-    // A page waiting on this create (a gadget's New session) learns of the session only once
+    // A page waiting on this create (a space's New session) learns of the session only once
     // it took its first message; any other end of this call reports the attempt failed.
     const creationAttempt = beginSessionCreation();
     let creationNoted = false;
@@ -6344,10 +6345,10 @@ function NewChatLandingContent({
       const wasViewing = removeLocalConversation(localConv.tempConvId);
       // Gated on `wasViewing` (not `onScreenRef` — the landing already unmounted).
       if (wasViewing && stillOnTempRoute) {
-        // Back where the create started, keeping a gadget's New session (and full screen):
-        // a failed create is not the viewer leaving the gadget behind.
+        // Back where the create started, keeping a space's New session (and full screen):
+        // a failed create is not the viewer leaving the space behind.
         navigate(
-          returnToCanvas || siblingSourceId || searchParams.has(GADGET_START_PARAM)
+          returnToCanvas || siblingSourceId || searchParams.has(SPACE_START_PARAM)
             ? { pathname: "/", search: `?${searchParams.toString()}` }
             : "/",
         );
@@ -6528,7 +6529,7 @@ function NewChatLandingContent({
       const serverOwnsInitialInput =
         sandboxSelected && info !== "loading" && info.durable_initial_input === true;
       if (!serverOwnsInitialInput) {
-        undeliveredPrompt = { text: initialPrompt, skill, files: attachedFiles };
+        undeliveredPrompt = { text: initialPrompt, skill, files: files };
       }
       const initialInput =
         skill !== null
@@ -6608,7 +6609,7 @@ function NewChatLandingContent({
         const bundled = await createBundledSession(
           bundle,
           metadata,
-          serverOwnsInitialInput ? attachedFiles : [],
+          serverOwnsInitialInput ? files : [],
         );
         data = { id: bundled.id };
         createdSessionId = data.id;
@@ -6637,7 +6638,7 @@ function NewChatLandingContent({
           // The floating panel delivers the first message itself; no window shows a temp chat.
           localConv = floating
             ? null
-            : beginLocalConversation(initialPrompt, attachedFiles, provisional, localProject, {
+            : beginLocalConversation(initialPrompt, files, provisional, localProject, {
                 // Seed the temp session with the NORMALIZED create identity so the
                 // optimistic composer shows the model/effort/harness/routing being
                 // created, not state projected from the previously active session.
@@ -6772,11 +6773,10 @@ function NewChatLandingContent({
           smart_routing_message:
             smartRoutingHarnessSelected || pinnedNativeRoutes ? initialPrompt : undefined,
         });
-        const createForm =
-          serverOwnsInitialInput && attachedFiles.length > 0 ? new FormData() : null;
+        const createForm = serverOwnsInitialInput && files.length > 0 ? new FormData() : null;
         if (createForm !== null) {
           createForm.append("metadata", createPayload);
-          for (const file of attachedFiles) createForm.append("initial_files", file, file.name);
+          for (const file of files) createForm.append("initial_files", file, file.name);
         }
         const createRequest = authenticatedFetch("/v1/sessions", {
           method: "POST",
@@ -6987,7 +6987,7 @@ function NewChatLandingContent({
           data.id,
           effectiveAgentId,
           initialPrompt,
-          attachedFiles,
+          files,
           localConv.pendingMsgTempId,
           skill,
           returnToCanvas
@@ -7010,12 +7010,12 @@ function NewChatLandingContent({
             sessionId: data.id,
             text: initialPrompt,
             skill,
-            files: attachedFiles,
+            files: files,
             inputAccepted: serverOwnsInitialInput,
           });
         } else {
           if (!serverOwnsInitialInput)
-            setPendingInitialPrompt(data.id, { text: initialPrompt, skill, files: attachedFiles });
+            setPendingInitialPrompt(data.id, { text: initialPrompt, skill, files: files });
           // Only the full chat delivers a pending prompt, so the project home hands off to it.
           if (
             (!onProjectHome || !serverOwnsInitialInput) &&
@@ -7680,7 +7680,7 @@ function NewChatLandingContent({
               onActiveInputChange={bindTextarea}
               appearance={composerAppearance}
               hasContent={
-                attachedFiles.length > 0 ||
+                files.length > 0 ||
                 mentionedItems.length > 0 ||
                 mentionedSessions.length > 0 ||
                 attachmentError !== null
@@ -8219,8 +8219,8 @@ function NewChatLandingContent({
                 ),
                 trailing: (
                   <>
-                    {/* Create session, in the full screen gadget's menu: starts this session
-                    as the Start button does, while the gadget stays full screen. */}
+                    {/* Create session, in the full screen space's menu: starts this session
+                    as the Start button does, while the space stays full screen. */}
                     <SessionControlPortal sessionId={null} slot="create" inPlace={false}>
                       <div className="flex flex-col gap-2">
                         {createError && (
@@ -8228,10 +8228,10 @@ function NewChatLandingContent({
                             {createError}
                           </p>
                         )}
-                        {gadgetCreateDraftShown && (
+                        {spaceCreateDraftShown && (
                           <div
-                            data-testid="gadget-create-session-draft"
-                            data-gadget-draft-review
+                            data-testid="space-create-session-draft"
+                            data-space-draft-review
                             className="max-w-[min(36rem,calc(100vw-2rem))] rounded-md border bg-muted/50 p-2 text-sm"
                           >
                             <p className="mb-1 text-xs text-muted-foreground">
@@ -8246,13 +8246,13 @@ function NewChatLandingContent({
                           <p className="text-xs text-muted-foreground">{submitDisabledReason}</p>
                         )}
                         {submitDisabledReason === null &&
-                          gadgetCreateHarnessBlocker !== null &&
+                          spaceCreateHarnessBlocker !== null &&
                           !creating && (
                             <p
                               className="text-xs text-muted-foreground"
-                              data-testid="gadget-create-session-harness"
+                              data-testid="space-create-session-harness"
                             >
-                              {gadgetCreateHarnessBlocker} Pick another harness to start here.
+                              {spaceCreateHarnessBlocker} Pick another harness to start here.
                             </p>
                           )}
                         <Button
@@ -8262,10 +8262,10 @@ function NewChatLandingContent({
                           disabled={
                             creating ||
                             submitDisabledReason !== null ||
-                            gadgetCreateHarnessBlocker !== null
+                            spaceCreateHarnessBlocker !== null
                           }
                           loading={creating}
-                          data-testid="gadget-create-session"
+                          data-testid="space-create-session"
                           onClick={() => void handleCreate()}
                         >
                           <PlusIcon className="size-4" aria-hidden />
@@ -8273,7 +8273,7 @@ function NewChatLandingContent({
                         </Button>
                       </div>
                     </SessionControlPortal>
-                    {/* The harness New session will start, on the full screen gadget's Open
+                    {/* The harness New session will start, on the full screen space's Open
                     session button. */}
                     {selectedAgent && (
                       <SessionControlPortal sessionId={null} slot="icon" inPlace={false}>

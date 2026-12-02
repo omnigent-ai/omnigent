@@ -1,6 +1,6 @@
-// Editing and deleting a published comment through the session's host: where the host
-// lists the method for this caller, the card offers it and sends it through the host by the
-// comment's number, once. Delete is the owner's alone; an editor's host lists only Edit.
+// A published comment's changes through the session's host: the card offers each method the host
+// lists for this caller and sends it once, by the comment's number. Delete is the owner's alone
+// (an editor's host lists only Edit), and reacting needs both reaction changes served.
 
 import { createHash } from "node:crypto";
 import type * as SonnerModule from "sonner";
@@ -264,6 +264,31 @@ describe("as the owner, whose host lists Edit and Delete", () => {
     host.key = "server:session-1:again";
     await act(async () => answer(edited("After")));
     await waitFor(() => expect(result.current.editing.entry.unknown).not.toBeNull());
+  });
+});
+
+describe("reacting through the host", () => {
+  const REACTABLE = {
+    ...COMMENT,
+    reactions: [{ content: "HEART" as const, count: 1, viewer_reacted: false, logins: [] }],
+    can_react: true,
+  };
+
+  it("offers Add Reaction… where the host serves adding and removing one", () => {
+    const { result } = renderCard(["addReaction", "removeReaction"], REACTABLE);
+    expect(result.current.reactions.model?.canReact).toBe(true);
+    expect(rowLabels(result.current)).toContain("Add Reaction…");
+  });
+
+  it.each([
+    ["only adding", ["addReaction"]],
+    ["only removing", ["removeReaction"]],
+    ["neither", []],
+  ])("shows the counts with no way to react where the host serves %s", (_label, served) => {
+    const { result } = renderCard(served, REACTABLE);
+    expect(result.current.reactions.model?.shown.reactions).toEqual(REACTABLE.reactions);
+    expect(result.current.reactions.model?.canReact).toBe(false);
+    expect(rowLabels(result.current)).not.toContain("Add Reaction…");
   });
 });
 

@@ -3371,15 +3371,27 @@ async def test_runner_os_env_helper_restarts_replaces_workspace_and_times_out(
         assert not process_alive(restarted)
 
         processes: list[Popen[str]] = []
+        shell_launchers: list[Popen[bytes]] = []
         start_helper = os_env_module._HelperProcessClient._start_locked
+        spawn_shell = os_env_module._HelperProcessClient._spawn_standalone_shell
 
         def record_start(helper: os_env_module._HelperProcessClient) -> None:
             start_helper(helper)
             assert helper._proc is not None
             processes.append(helper._proc)
 
+        def record_shell(
+            helper: os_env_module._HelperProcessClient, *args: object
+        ) -> Popen[bytes]:
+            process = spawn_shell(helper, *args)
+            shell_launchers.append(process)
+            return process
+
         monkeypatch.setattr(os_env_module._HelperProcessClient, "_start_locked", record_start)
-        # A timed-out command's descendants may outlive it, so its helper is retired.
+        monkeypatch.setattr(
+            os_env_module._HelperProcessClient, "_spawn_standalone_shell", record_shell
+        )
+        # A shell owns its launcher independently of the warm file helper.
         timed_out = await _execute_os_env_tool(
             "sys_os_shell",
             {"command": "sleep 30", "timeout": 1},
@@ -3388,8 +3400,8 @@ async def test_runner_os_env_helper_restarts_replaces_workspace_and_times_out(
             resource_registry=registry,
         )
         assert json.loads(timed_out)["timed_out"] is True
-        assert len(processes) == 1
-        assert processes[0].poll() is not None
+        assert not processes
+        assert len(shell_launchers) == 1 and shell_launchers[0].returncode is not None
         assert process_alive(moved)
         assert await _os_env_helper_pid(registry, agent(tmp_path / "b"), "conv_a") == moved
 
@@ -3404,7 +3416,7 @@ async def test_runner_os_env_busy_helper_serves_concurrent_calls_and_cancellatio
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A held file helper forces fallback; shell cancellation closes only its own helper."""
+    """A held file helper forces fallback; shell cancellation closes its own launcher."""
     import errno
     from subprocess import Popen
     from unittest.mock import Mock
@@ -3425,14 +3437,24 @@ async def test_runner_os_env_busy_helper_serves_concurrent_calls_and_cancellatio
     gate_fd: int | None = None
     fifo = tmp_path / "gate"
     processes: list[Popen[str]] = []
+    shell_launchers: list[Popen[bytes]] = []
     start_helper = os_env_module._HelperProcessClient._start_locked
+    spawn_shell = os_env_module._HelperProcessClient._spawn_standalone_shell
 
     def record_start(helper: os_env_module._HelperProcessClient) -> None:
         start_helper(helper)
         assert helper._proc is not None
         processes.append(helper._proc)
 
+    def record_shell(helper: os_env_module._HelperProcessClient, *args: object) -> Popen[bytes]:
+        process = spawn_shell(helper, *args)
+        shell_launchers.append(process)
+        return process
+
     monkeypatch.setattr(os_env_module._HelperProcessClient, "_start_locked", record_start)
+    monkeypatch.setattr(
+        os_env_module._HelperProcessClient, "_spawn_standalone_shell", record_shell
+    )
 
     def open_gate() -> bool:
         nonlocal gate_fd
@@ -3490,8 +3512,9 @@ async def test_runner_os_env_busy_helper_serves_concurrent_calls_and_cancellatio
         gate_fd = None
         with pytest.raises(asyncio.CancelledError):
             await blocked
-        assert len(processes) == 3
+        assert len(processes) == 2
         assert processes[1].poll() is not None
+        assert len(shell_launchers) == 1 and shell_launchers[0].returncode is not None
         assert process_alive(session_helper)
         await held_lease.release(reusable=False)
         held_lease = None
@@ -3827,6 +3850,7 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
 
     primary = Mock(spec=OSEnvironment)
     primary.read = AsyncMock(return_value={"content": "primary"})
+    primary.shell = AsyncMock(return_value={"stdout": "primary", "exit_code": 0})
     disposable = [Mock(spec=OSEnvironment) for _ in range(2)]
     for index, environment in enumerate(disposable):
         environment.read = AsyncMock(return_value={"content": f"fork-{index}"})
@@ -3868,11 +3892,24 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
     primary.close.assert_not_called()
     if shared_copy_on_write:
         assert results == [{"content": "primary"}] * 2
+        for _ in range(2):
+            assert json.loads(
+                await _execute_os_env_tool(
+                    "sys_os_shell",
+                    {"command": "true"},
+                    agent_spec=spec,
+                    conversation_id=session_id,
+                    resource_registry=registry,
+                )
+            ) == {"stdout": "primary", "exit_code": 0}
         assert (
             registry.resolve_environment.call_args_list
-            == [call(session_id, DEFAULT_ENVIRONMENT_ID, spec)] * 2
+            == [call(session_id, DEFAULT_ENVIRONMENT_ID, spec)] * 4
         )
         assert primary.read.await_count == 2
+        assert primary.shell.await_count == 2
+        primary.close.assert_not_called()
+        registry.lease_tool_environment.assert_not_awaited()
         create_environment.assert_not_called()
         for environment in disposable:
             environment.read.assert_not_awaited()
@@ -3883,7 +3920,15 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
         primary.read.assert_not_awaited()
         assert (
             create_environment.call_args_list
-            == [call(spec.os_env, additional_read_roots=[skills_dir], model_access=None)] * 2
+            == [
+                call(
+                    spec.os_env,
+                    additional_read_roots=[skills_dir],
+                    model_access=None,
+                    disposable_shell=False,
+                )
+            ]
+            * 2
         )
         for environment in disposable:
             environment.read.assert_awaited_once()
@@ -4098,6 +4143,7 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
                 spec.os_env,
                 additional_read_roots=[registry.codex_skills_dir(session_id)],
                 model_access=None,
+                disposable_shell=True,
             )
         assert json.loads(await execute("sys_os_read", {"path": "note.txt"})) == {
             "content": "file"
@@ -4107,6 +4153,24 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
             1 if start_in_scratch else 3 if outcome == "cancelled" else 2
         )
         environments[1 if start_in_scratch else 0].close.assert_not_called()
+        if not start_in_scratch and outcome == "success":
+            standalone = Mock(spec=OSEnvironment)
+            standalone.shell = AsyncMock(return_value={"stdout": "standalone", "exit_code": 0})
+            create.side_effect = None
+            create.return_value = standalone
+            result = await _execute_os_env_tool(
+                "sys_os_shell",
+                {"command": "example-command", "timeout": 7},
+                agent_spec=spec,
+            )
+            assert json.loads(result) == {"stdout": "standalone", "exit_code": 0}
+            assert create.call_args == call(
+                spec.os_env,
+                additional_read_roots=[],
+                model_access=None,
+                disposable_shell=True,
+            )
+            standalone.close.assert_called_once_with()
     finally:
         if task is not None:
             task.cancel()
@@ -9340,6 +9404,41 @@ async def test_sys_agent_download_rejects_symlink_escape_from_cwd(tmp_path: Path
     assert not outside_target.exists()
 
 
+@pytest.mark.parametrize("version", ["invalid/version", "invalid\\version", "invalid\x00version"])
+def test_agent_bundle_filename_validates_generated_name(version: str) -> None:
+    """Header-derived filenames follow the same rules as explicit names."""
+    from omnigent.runner.tool_dispatch import _agent_bundle_filename
+
+    assert _agent_bundle_filename(None, "helper", version) is None
+    assert _agent_bundle_filename("bundle.tar.gz", "helper", version) == "bundle.tar.gz"
+
+
+def test_write_agent_bundle_replaces_regular_file(tmp_path: Path) -> None:
+    """Replacing a bundle also removes any old trailing bytes."""
+    from omnigent.runner.tool_dispatch import _OPEN_BENEATH_SUPPORTED, _write_agent_bundle
+
+    if not _OPEN_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative opens are unavailable")
+    target = tmp_path / "bundle.tar.gz"
+    target.write_bytes(b"old bundle contents")
+    _write_agent_bundle(tmp_path, target.name, b"new")
+    assert target.read_bytes() == b"new"
+
+
+def test_write_agent_bundle_refuses_link(tmp_path: Path) -> None:
+    """A link is not a writable bundle destination."""
+    from omnigent.runner.tool_dispatch import _OPEN_BENEATH_SUPPORTED, _write_agent_bundle
+
+    if not _OPEN_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative opens are unavailable")
+    target = tmp_path / "existing.tar.gz"
+    target.write_bytes(b"existing")
+    (tmp_path / "bundle.tar.gz").symlink_to(target)
+    with pytest.raises(OSError):
+        _write_agent_bundle(tmp_path, "bundle.tar.gz", b"new")
+    assert target.read_bytes() == b"existing"
+
+
 @pytest.mark.asyncio
 async def test_sys_agent_download_writes_bundle_to_workspace(tmp_path: Path) -> None:
     """
@@ -9737,6 +9836,83 @@ async def test_sys_session_create_requires_exactly_one_mode(
 
     info = json.loads(output)
     assert "exactly one of 'agent_id'" in info["error"]
+
+
+@pytest.mark.parametrize("source_kind", ["yaml", "directory", "archive"])
+def test_local_agent_bundle_preserves_supported_sources(tmp_path: Path, source_kind: str) -> None:
+    """File, directory, and archive inputs retain their authored config bytes."""
+    import io
+    import tarfile
+
+    from omnigent.runner.tool_dispatch import (
+        _BUNDLE_WALK_BENEATH_SUPPORTED,
+        _bundle_local_agent_source,
+    )
+    from omnigent.server.bundles import validate_agent_bundle
+    from tests._helpers.session import bundle_files
+
+    if not _BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    config = b"name: helper\nprompt: do helpful things\nexecutor:\n  harness: claude-sdk\n"
+    source = tmp_path / "helper.yaml"
+    if source_kind == "directory":
+        source = tmp_path / "bundle"
+        source.mkdir()
+        (source / "helper.yaml").write_bytes(config)
+        (source / "notes.txt").write_text("reference notes")
+    elif source_kind == "archive":
+        source = tmp_path / "bundle.tar.gz"
+        source.write_bytes(bundle_files({"helper.yaml": config}))
+    else:
+        source.write_bytes(config)
+
+    payload = _bundle_local_agent_source(tmp_path, source)
+    assert validate_agent_bundle(payload).name == "helper"
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+        member = archive.extractfile("helper.yaml")
+        assert member is not None
+        assert member.read() == config
+        if source_kind == "directory":
+            notes = archive.extractfile("notes.txt")
+            assert notes is not None
+            assert notes.read() == b"reference notes"
+    if source_kind == "archive":
+        assert payload == source.read_bytes()
+
+
+def test_local_agent_bundle_keeps_link_members(tmp_path: Path) -> None:
+    """Links remain links so the existing server bundle validator rejects them."""
+    import io
+    import tarfile
+
+    from omnigent.errors import OmnigentError
+    from omnigent.runner import tool_dispatch
+    from omnigent.server.bundles import validate_agent_bundle
+
+    if not tool_dispatch._BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    source = tmp_path / "bundle"
+    source.mkdir()
+    (source / "helper.yaml").write_text("name: helper\n")
+    (source / "notes.txt").write_text("reference notes")
+    (source / "linked.txt").symlink_to("notes.txt")
+
+    payload = tool_dispatch._bundle_local_agent_source(tmp_path, source)
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+        assert archive.getmember("linked.txt").issym()
+    with pytest.raises(OmnigentError, match="link"):
+        validate_agent_bundle(payload)
+
+
+def test_local_agent_bundle_refuses_unsupported_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bundling fails closed when safe directory traversal is unavailable."""
+    from omnigent.runner import tool_dispatch
+
+    monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
+    with pytest.raises(OSError, match="safe directory traversal is unavailable"):
+        tool_dispatch._bundle_local_agent_source(tmp_path, tmp_path / "helper.yaml")
 
 
 def _parse_multipart_create(request: httpx.Request) -> dict[str, Any]:

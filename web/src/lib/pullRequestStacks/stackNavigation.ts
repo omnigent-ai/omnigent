@@ -54,8 +54,8 @@ export const NOT_PUSHED = "Not pushed yet";
 
 function destination(parse: StackParse, index: number): StackDestination {
   const node = parse.nodes[index];
-  if (!node.ref) return { index, node, url: null, unavailableReason: NOT_PUSHED };
   if (node.external) return { index, node, url: null, unavailableReason: IN_OTHER_REPOSITORY };
+  if (!node.ref) return { index, node, url: null, unavailableReason: NOT_PUSHED };
   return { index, node, url: node.ref.url, unavailableReason: null };
 }
 
@@ -64,8 +64,10 @@ export function previousInStack(parse: StackParse): StackStep {
   const parentIndex = parse.nodes[parse.selfIndex].parentIndex;
   if (parentIndex === null) return { kind: "unavailable", reason: AT_STACK_BASE };
   const parent = destination(parse, parentIndex);
-  if (!parent.node.ref) return { kind: "unavailable", reason: PARENT_NOT_PUSHED };
-  if (!parent.url) return { kind: "unavailable", reason: IN_OTHER_REPOSITORY };
+  if (!parent.url) {
+    const reason = parent.node.external ? IN_OTHER_REPOSITORY : PARENT_NOT_PUSHED;
+    return { kind: "unavailable", reason };
+  }
   return { kind: "go", destination: parent };
 }
 
@@ -85,7 +87,7 @@ export function nextInStack(parse: StackParse): StackStep {
   if (child.url) return { kind: "go", destination: child };
   return {
     kind: "unavailable",
-    reason: child.node.ref ? IN_OTHER_REPOSITORY : CHILD_NOT_PUSHED,
+    reason: child.node.external ? IN_OTHER_REPOSITORY : CHILD_NOT_PUSHED,
   };
 }
 
@@ -202,9 +204,15 @@ export interface StackFoldState {
 
 export const STACK_FOLDED: StackFoldState = { expandedAll: false, revealed: new Set() };
 
-/** A row's identity across reads: its PR, or its branch where it has none yet. */
-export function stackRowKey(node: Pick<StackNode, "ref" | "branch">): string {
-  return node.ref ? node.ref.url : `branch:${node.branch}`;
+/**
+ * A row's identity across reads: its PR, or its branch where it has none yet. A member in
+ * another repository with no link has neither, so its place in the stack stands for it.
+ */
+export function stackRowKey(
+  node: Pick<StackNode, "ref" | "branch"> & Partial<Pick<StackNode, "external" | "depth">>,
+): string {
+  if (node.ref) return node.ref.url;
+  return node.external ? `elsewhere:${node.depth}` : `branch:${node.branch}`;
 }
 
 export type StackFoldSegment<Row> =

@@ -49,13 +49,20 @@ import type {
   ElicitationBlock,
   ErrorBlock,
   MessageContentBlock,
+  ReasoningStartBlock,
   TextDone,
   ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
-import { LIVE_ITEM_PREFIX, PENDING_FILE_PREFIX, structuredErrorFields } from "@/lib/blocks";
+import {
+  itemIdsShownBy,
+  LIVE_ITEM_PREFIX,
+  orderedTranscriptItemIds,
+  PENDING_FILE_PREFIX,
+  structuredErrorFields,
+} from "@/lib/blocks";
 import { BlockStream } from "@/lib/blockStream";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import {
@@ -685,6 +692,7 @@ export function removeLocalConversation(tempConvId: string): boolean {
  */
 export interface PendingUserMessage {
   tempId: string;
+  origin?: string;
   /** Client submission identity, available before the POST response. */
   stableId?: string;
   content: MessageContentBlock[];
@@ -825,6 +833,8 @@ export interface ConversationState {
    * `text_done` branch of `pumpStreamEvents`.
    */
   blocks: AnyBlock[];
+  /** Fetched item order, including items that do not produce blocks; live blocks extend it. */
+  loadedItemIds: string[];
   /** User messages POSTed but not yet acked via session.input.consumed. */
   pendingUserMessages: PendingUserMessage[];
   /**
@@ -844,6 +854,11 @@ export interface ConversationState {
     stableId?: string;
     contentKey?: string;
   }[];
+  /**
+   * Pending ids that command receipts named before any bubble here had adopted
+   * them: a send still posting settles when its reply returns one of these.
+   */
+  settledCommandIds: string[];
   /** Lifecycle of the most recent send. `null` when idle pre-send. */
   activeResponse: ActiveResponse | null;
   /**
@@ -1404,13 +1419,14 @@ export interface ChatActions {
    * `conversationId` targets a live conversation beside the visible one (a side chat).
    * `waitingForHost` holds it until `releaseHostHeldMessages`, for a send made
    * while the session's host is offline.
+   * `drainInStore` keeps an embedded composer's queue draining after unmount, even if active.
    */
   enqueueMessage: (
     text: string,
     files?: File[],
     replyDraft?: StoredReplyDraft,
     conversationId?: string,
-    opts?: { waitingForHost?: boolean },
+    opts?: { waitingForHost?: boolean; drainInStore?: boolean },
   ) => void;
   /** Let a conversation's messages held for an offline host flush again. */
   releaseHostHeldMessages: (conversationId: string) => void;
@@ -2318,6 +2334,20 @@ function scheduleWorkspaceFilesystemInvalidation(sessionId: string): void {
   workspaceInvalidationTimers.set(sessionId, timer);
 }
 
+/** Refetch the Files panel's queries now that a sandbox runner can serve them. */
+function refetchWorkspaceAfterLaunch(sessionId: string): void {
+  for (const prefix of [
+    "workspace-environment",
+    "workspace-changed-files",
+    "workspace-all-files",
+  ]) {
+    const queryKey = [prefix, sessionId];
+    // Invalidation alone would reuse a request (or retry) sent before the runner was bound.
+    void queryClient?.cancelQueries({ queryKey });
+    void queryClient?.invalidateQueries({ queryKey });
+  }
+}
+
 /**
  * First message handed off from NewChatDialog to ChatPage.
  *
@@ -2487,9 +2517,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   redirectToConversationId: null,
   rewindPrefill: null,
   blocks: [],
+  loadedItemIds: [],
   pendingUserMessages: [],
   failedUploads: [],
   settledShellInputs: [],
+  settledCommandIds: [],
   btwSidechat: null,
   queuedMessages: [],
   activeResponse: null,
@@ -2601,6 +2633,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         },
       ],
     }));
+    if (opts?.drainInStore) watchEntryQueue(conversationId);
     // A message queued while the agent is idle (a race where the send routed
     // to the queue but the turn had already ended) would otherwise wait for an
     // idle edge that never comes — flush now, unless it waits for the host.
@@ -3390,15 +3423,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // server can now replay it. The bubble keeps rendering until its
         // consumed event pops it.
         setterFor(sessionId)((s) => ({
-          pendingUserMessages: s.pendingUserMessages.map((p) =>
-            p.tempId === tempId
-              ? {
-                  ...p,
-                  posted: true,
-                  ...(postResult.pendingId ? { pendingId: postResult.pendingId } : {}),
-                }
-              : p,
-          ),
+          // A command whose receipt beat this reply is already in the transcript.
+          pendingUserMessages:
+            postResult.pendingId && s.settledCommandIds.includes(postResult.pendingId)
+              ? s.pendingUserMessages.filter((p) => p.tempId !== tempId)
+              : s.pendingUserMessages.map((p) =>
+                  p.tempId === tempId
+                    ? {
+                        ...p,
+                        posted: true,
+                        ...(postResult.pendingId ? { pendingId: postResult.pendingId } : {}),
+                      }
+                    : p,
+                ),
           settledShellInputs: s.settledShellInputs.map((entry) =>
             entry.tempId === tempId && postResult.pendingId
               ? { ...entry, pendingId: postResult.pendingId }
@@ -4526,6 +4563,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         const unique = newBlocks.filter((b) => !b.ctx.itemId || !seen.has(b.ctx.itemId));
         return {
           blocks: [...unique, ...state.blocks],
+          loadedItemIds: mergeLoadedItemIds(
+            state.loadedItemIds,
+            items.map((item) => item.id),
+            "older",
+          ),
           hasMoreHistory: hasMore,
           oldestItemId: items[0]?.id ?? state.oldestItemId,
           loadingMoreHistory: false,
@@ -4574,6 +4616,34 @@ function setActive(partial: Partial<ChatState> | ((state: ChatState) => Partial<
 }
 
 // ── Internal helpers ─────────────────────────────────────
+
+// Merge chronological id windows. Ids past the last one they share keep the incoming window's
+// side: an older page goes before what was held, a newer reconnect page after it.
+function mergeLoadedItemIds(
+  existing: string[],
+  incoming: string[],
+  incomingAge: "older" | "newer",
+): string[] {
+  const positions = new Map(existing.map((id, index) => [id, index]));
+  const merged: string[] = [];
+  let existingStart = 0;
+  let incomingStart = 0;
+  for (const [index, id] of incoming.entries()) {
+    const position = positions.get(id);
+    if (position === undefined || position < existingStart) continue;
+    for (; existingStart < position; existingStart += 1) merged.push(existing[existingStart]!);
+    for (; incomingStart < index; incomingStart += 1) merged.push(incoming[incomingStart]!);
+    merged.push(id);
+    existingStart = position + 1;
+    incomingStart = index + 1;
+  }
+  const heldRest = existing.slice(existingStart);
+  const incomingRest = incoming.slice(incomingStart);
+  merged.push(
+    ...(incomingAge === "newer" ? [...heldRest, ...incomingRest] : [...incomingRest, ...heldRest]),
+  );
+  return [...new Set(merged)];
+}
 
 export function isCompactControl(
   harness: string | null | undefined,
@@ -5956,6 +6026,7 @@ async function bindStream(
         content: p.content,
         replayed: true,
         ...(p.createdBy !== undefined ? { author: p.createdBy } : {}),
+        ...(p.origin !== undefined ? { origin: p.origin } : {}),
       });
       let candidatePending: PendingUserMessage[];
       if (!hydratePending) {
@@ -6020,6 +6091,7 @@ async function bindStream(
           ? { failedInputs: state.failedInputs, startupPending: state.startupPending }
           : {}),
         blocks: syntheticError !== null ? [...allBlocks, syntheticError] : allBlocks,
+        loadedItemIds: items.map((item) => item.id),
         ...(unsentDraft !== null && state.failedSendDraft === null
           ? { failedSendDraft: unsentDraft }
           : {}),
@@ -6910,6 +6982,7 @@ async function rehydrateWindowOnReconnect(
       ...recoverShellInputs(s, freshBlocks),
       blocks:
         snapshotCompactionSpinners(blocks, s.activeResponse, statusPatch.activeResponse) ?? blocks,
+      loadedItemIds: fresh.items.map((item) => item.id),
       hasMoreHistory: fresh.hasMore,
       oldestItemId: fresh.items[0]?.id ?? null,
       loadingMoreHistory: false,
@@ -7119,8 +7192,22 @@ async function reconcileOnReconnect(
         ? withoutInterruptedNativePreviews(currentBlocks, ignoredNativeMessageIds)
         : currentBlocks;
     const shellSettlement = recoverShellInputs(s, snapshotBlocks);
+    // Live items older than the page were never fetched; fold them in first so the page lands
+    // after them. Newer live items stay last at render.
+    const pageStart = currentBlocks.findIndex((block) =>
+      itemIdsShownBy(block).some((itemId) => snapshotItemIds.has(itemId)),
+    );
+    const heldItemIds = orderedTranscriptItemIds(
+      s.loadedItemIds,
+      currentBlocks.slice(0, Math.max(pageStart, 0)),
+    );
     const patch: Partial<ChatState> = {
       ...statusPatchFor(s),
+      loadedItemIds: mergeLoadedItemIds(
+        heldItemIds,
+        items.map((item) => item.id),
+        "newer",
+      ),
       // A gap-committed item can be a send whose POST died in the gap: it
       // retracts the draft, or marks it refused when the snapshot says the
       // runner rejected the forward (see `reconcileSendDraftWithSnapshot`).
@@ -7128,13 +7215,30 @@ async function reconcileOnReconnect(
       ...shellSettlement,
     };
     // `session.input.consumed` is not replayed, so recovered user blocks are
-    // the durable equivalent of its FIFO acknowledgement.
-    const recoveredUserInputs = unseen.filter(
-      (b) => b.type === "user_message" && !isSystemUserContent(b.content),
-    ).length;
-    if (recoveredUserInputs > 0) {
-      patch.pendingUserMessages = shellSettlement.pendingUserMessages.slice(recoveredUserInputs);
+    // the durable equivalent of its FIFO acknowledgement. A message no human
+    // typed (a /loop run) settles its own replayed entry, never the FIFO head.
+    let pending = shellSettlement.pendingUserMessages;
+    for (const block of unseen) {
+      if (block.type !== "user_message" || isSystemUserContent(block.content)) continue;
+      if (block.origin === undefined) {
+        const humanIndex = pending.findIndex((p) => p.origin === undefined);
+        if (humanIndex !== -1) {
+          pending = pending.filter((_, index) => index !== humanIndex);
+        }
+      }
     }
+    // Native transcripts can rewrite text or prepend attachment markers. Only
+    // snapshot-replayed entries are owned by this snapshot, never live sends.
+    if (session.pendingInputs !== undefined) {
+      const queuedIds = new Set(session.pendingInputs.map((p) => p.pendingId));
+      const replayedBeforeFetch = new Set(
+        stateBeforeFetch.pendingUserMessages.filter((p) => p.replayed).map((p) => p.tempId),
+      );
+      pending = pending.filter(
+        (p) => !replayedBeforeFetch.has(p.tempId) || queuedIds.has(p.tempId),
+      );
+    }
+    if (pending !== shellSettlement.pendingUserMessages) patch.pendingUserMessages = pending;
     let nextBlocks = reconciledBlocks;
     if (unseen.length > 0) {
       // Splice the gap's committed items ahead of the active turn's
@@ -8455,8 +8559,47 @@ export async function pumpStreamEvents(
     });
   };
 
+  // Delta-streamed reasoning renders before its persisted item exists, and that item only
+  // closes the section. Record the item on the section's opening block so undelivered
+  // placement can find the thought, without rendering it twice.
+  const stampStreamedReasoning = (itemId: string, responseId: string): void => {
+    const unstamped = (block: AnyBlock | undefined): block is ReasoningStartBlock =>
+      block?.type === "reasoning_start" &&
+      !block.ctx.itemId &&
+      !block.streamedItemId &&
+      block.ctx.responseId === responseId;
+    const names = (block: AnyBlock) => itemIdsShownBy(block).includes(itemId);
+    if (buffer.some(names) || get().blocks.some(names)) return;
+    const buffered = buffer.findLastIndex(unstamped);
+    const opener = buffer[buffered];
+    if (unstamped(opener)) {
+      buffer[buffered] = { ...opener, streamedItemId: itemId };
+      return;
+    }
+    // A mirrored thought has no streamed section to record; skip the store write.
+    if (!get().blocks.some(unstamped)) return;
+    set((s) => {
+      const at = s.blocks.findLastIndex(unstamped);
+      const committed = s.blocks[at];
+      if (!unstamped(committed)) return {};
+      const next = s.blocks.slice();
+      next[at] = { ...committed, streamedItemId: itemId };
+      return { blocks: next };
+    });
+  };
+  async function* withStreamedReasoningIds(
+    source: AsyncIterable<StreamEvent>,
+  ): AsyncIterable<StreamEvent> {
+    for await (const event of source) {
+      if (event.type === "reasoning_done" && event.itemId && event.responseId) {
+        stampStreamedReasoning(event.itemId, event.responseId);
+      }
+      yield event;
+    }
+  }
+
   try {
-    for await (const block of stream.reduce(events)) {
+    for await (const block of stream.reduce(withStreamedReasoningIds(events))) {
       if (controller.signal.aborted) return "aborted";
       if (isConversationDisposed(id)) return "switched";
 
@@ -9160,6 +9303,7 @@ function committedUserBlock(
   stableKey?: string,
   createdBy?: string,
   createdAtS?: number,
+  origin?: string,
 ): UserMessageBlock {
   return {
     type: "user_message",
@@ -9180,7 +9324,14 @@ function committedUserBlock(
     },
     content,
     stableKey,
+    ...(origin !== undefined ? { origin } : {}),
   };
+}
+
+/** The `origin` a consumed user message carries, e.g. `"loop"` for a /loop run. */
+function consumedMessageOrigin(event: SessionInputConsumedEvent): string | undefined {
+  const origin = event.data.origin;
+  return typeof origin === "string" ? origin : undefined;
 }
 
 interface RefetchRunnerBackedSessionStateOptions {
@@ -9568,6 +9719,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           })
           .catch(() => {});
       }
+      // The runner is connected only once the launch is ready.
+      if (event.stage === "ready") refetchWorkspaceAfterLaunch(event.conversationId);
       return;
     }
     case "session_mcp_startup": {
@@ -10144,6 +10297,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       applyToConversation((s) => {
         const eventContent = userContentFromEvent(event);
         const pendingHead = s.pendingUserMessages[0];
+        // A message no human typed (a /loop run) was never an optimistic bubble here, so
+        // it may only clear the entry the server names, never the FIFO head.
+        const origin = consumedMessageOrigin(event);
+        const ownsNoBubble = origin !== undefined;
         // Bare envelopes typed in the terminal must not consume unrelated web input.
         const unmatchedEnvelope =
           eventContent !== null &&
@@ -10189,7 +10346,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // by user]` record) is synthesized by the CLI, owns no pending entry,
           // and arrives with clearedPendingId unset; dropping the head would
           // steal a real queued message's bubble. Hold the head back for a marker.
-          if (unmatchedEnvelope || (eventContent !== null && isSystemUserContent(eventContent))) {
+          if (
+            ownsNoBubble ||
+            unmatchedEnvelope ||
+            (eventContent !== null && isSystemUserContent(eventContent))
+          ) {
             return {};
           }
           if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft)
@@ -10222,6 +10383,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
                   matched.tempId,
                   event.createdBy ?? matched.author,
                   matched.createdAtS,
+                  origin,
                 ),
               ],
             };
@@ -10238,6 +10400,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         //    branch 1 and never reaches this fallback.
         const head =
           settledShell ||
+          ownsNoBubble ||
           unmatchedEnvelope ||
           (eventContent !== null && isSystemUserContent(eventContent)) ||
           s.pendingUserMessages[0]?.initialDraft
@@ -10269,27 +10432,55 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         return {
           blocks: [
             ...s.blocks,
-            committedUserBlock(event.itemId, eventContent, undefined, event.createdBy),
+            committedUserBlock(
+              event.itemId,
+              eventContent,
+              undefined,
+              event.createdBy,
+              undefined,
+              origin,
+            ),
           ],
         };
       });
       return;
     }
     case "slash_command":
-      // Claude-native: a `/skill-name` or surfaced CLI command typed
-      // in the web composer round-trips through tmux → Claude TUI →
-      // transcript → `external_conversation_item` (type=slash_command)
-      // → `response.output_item.done`. The Omnigent server bypasses
-      // persistence for these (no `session.input.consumed` fires),
-      // so the optimistic bubble in `pendingUserMessages` would
-      // otherwise linger next to the rendered SlashCommandBlock
-      // until refresh. Pop the FIFO head here to ack the local
-      // send; observing clients and drafts still held locally cannot
-      // acknowledge a send, so they just render the block.
       applyToConversation((s) => {
-        if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft) return {};
-        const [, ...rest] = s.pendingUserMessages;
-        return { pendingUserMessages: rest };
+        const receiptId = `item:${event.itemId}`;
+        if (s.settledCommandIds.includes(receiptId)) return {};
+        const named = event.clearedPendingId;
+        let at =
+          named == null
+            ? -1
+            : s.pendingUserMessages.findIndex((p) => p.tempId === named || p.pendingId === named);
+        if (at < 0 && named !== undefined) {
+          // Managed first inputs have no id; expired server entries lose theirs.
+          // Only a unique, accepted local command may use the text fallback.
+          const texts = [event.name, event.name.split(":").at(-1)!].map((name) =>
+            `/${name} ${event.arguments}`.replace(/\s+/g, " ").trim(),
+          );
+          const matches = s.pendingUserMessages.flatMap((p, i) =>
+            p.posted &&
+            !p.replayed &&
+            !p.initialDraft &&
+            (named === null || p.pendingId === undefined) &&
+            (event.createdBy === undefined || event.createdBy === p.author) &&
+            texts.includes(messageContentText(p.content))
+              ? [i]
+              : [],
+          );
+          if (matches.length === 1) at = matches[0]!;
+        }
+        if (named === undefined && !s.pendingUserMessages[0]?.initialDraft) at = 0;
+        return {
+          pendingUserMessages:
+            at < 0 ? s.pendingUserMessages : s.pendingUserMessages.filter((_, i) => i !== at),
+          // A named receipt can beat its POST reply; repeated receipts are inert.
+          settledCommandIds: [...s.settledCommandIds, receiptId, ...(named ? [named] : [])].slice(
+            -MAX_SETTLED_SHELL_INPUTS,
+          ),
+        };
       });
       return;
     case "terminal_command": {

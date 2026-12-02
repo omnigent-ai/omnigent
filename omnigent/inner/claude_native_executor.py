@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import os
 import shutil
@@ -87,9 +88,8 @@ _MESSAGE_HOLD_POLL_S = 1.0
 # How often a message held for the input box asks Claude Code to repaint it.
 _INPUT_BOX_REPAINT_INTERVAL_S = 10.0
 
-# Below this much free space Claude Code fails to append its transcript
-# ("Transcript write failed (ENOSPC)"), so a message would run unseen by the web.
-_MIN_TRANSCRIPT_FREE_BYTES = 1024 * 1024
+# Both the bridge's temporary paste file and Claude's transcript need disk space.
+_MIN_DELIVERY_FREE_BYTES = 1024 * 1024
 _HOST_DISK_POLL_S = 5.0
 _HOST_DISK_WAIT_MESSAGE = (
     "The host's disk is full, so Claude Code can't save this conversation. "
@@ -425,13 +425,13 @@ class ClaudeNativeExecutor(Executor):
                 undelivered=True,
             )
             return
-        if await asyncio.to_thread(_transcript_disk_full, self._bridge_dir):
+        if await asyncio.to_thread(_delivery_disk_full, self._bridge_dir):
             _logger.warning(
                 "claude-native: host disk is full; holding the message",
                 extra={"session_id": self._request_session_id},
             )
             yield TextChunk(text=_HOST_DISK_WAIT_MESSAGE)
-            while await asyncio.to_thread(_transcript_disk_full, self._bridge_dir):
+            while await asyncio.to_thread(_delivery_disk_full, self._bridge_dir):
                 yield ExecutorWait()
                 await asyncio.sleep(_HOST_DISK_POLL_S)
         from omnigent.runtime import telemetry
@@ -498,13 +498,9 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: prompt delivery to harness timed out",
                 extra={"session_id": self._request_session_id},
             )
-            # The pane is still alive here: this turn's error reports the close,
-            # so the runner must not also report the pane's exit as a failure.
-            cleanup_error = self._reap_failed_turn(expected_close=True)
-            message = describe_exception(exc)
-            if cleanup_error is not None:
-                message = f"{message} Cleanup also failed: {cleanup_error}"
-            yield ExecutorError(message=message, undelivered=True)
+            # Missing composer evidence does not prove the terminal died. A
+            # follow-up must not kill an existing turn or its queued inputs.
+            yield ExecutorError(message=describe_exception(exc), undelivered=True)
             return
         except ClaudeSignInPending as exc:
             # The pane is parked on a launcher sign-in the person finishes from
@@ -563,8 +559,24 @@ class ClaudeNativeExecutor(Executor):
     async def _inject(self, operation: Callable[[], None]) -> None:
         """Drain cancelled delivery workers before releasing the pane's injection lock."""
         cancelled = threading.Event()
+        admitted = threading.Event()
         with cancellable_injection(cancelled):
-            worker = asyncio.create_task(asyncio.to_thread(operation))
+            context = contextvars.copy_context()
+
+        def run_admitted() -> None:
+            admitted.wait()
+            if not cancelled.is_set():
+                context.run(operation)
+
+        try:
+            # A pool can enqueue this job, then fail to start another worker.
+            # Do not type until submit has returned its future successfully.
+            worker = asyncio.get_running_loop().run_in_executor(None, run_admitted)
+        except BaseException:
+            cancelled.set()
+            raise
+        finally:
+            admitted.set()
         try:
             await asyncio.shield(worker)
         except asyncio.CancelledError:
@@ -577,10 +589,10 @@ class ClaudeNativeExecutor(Executor):
             self._reap_failed_turn()
             raise
 
-    def _reap_failed_turn(self, *, expected_close: bool = False) -> str | None:
-        """Kill the Claude pane before a delivery timeout becomes ``failed``."""
+    def _reap_failed_turn(self) -> str | None:
+        """Clean up a terminal that exited or whose delivery was cancelled."""
         try:
-            kill_session(self._bridge_dir, timeout_s=1.0, expected_close=expected_close)
+            kill_session(self._bridge_dir, timeout_s=1.0)
         except TmuxSessionNotAdvertised:
             _logger.debug(
                 "claude-native: timed-out session already disappeared",
@@ -741,21 +753,25 @@ def _session_is_active(bridge_dir: Path, request_session_id: str | None) -> bool
     return active_session_id is None or active_session_id == request_session_id
 
 
-def _transcript_disk_full(bridge_dir: Path) -> bool:
+def _delivery_disk_full(bridge_dir: Path) -> bool:
     """
-    Whether the filesystem holding Claude's transcript has no room left.
+    Whether the paste or transcript filesystem has no room left.
 
     :param bridge_dir: Native bridge directory, which records the transcript path.
-    :returns: ``True`` when free space is below :data:`_MIN_TRANSCRIPT_FREE_BYTES`;
-        ``False`` when it is not, or the transcript is not known yet.
+    :returns: ``True`` when free space is below :data:`_MIN_DELIVERY_FREE_BYTES`;
+        ``False`` when space is available or the directories cannot be checked.
     """
+    directories = [bridge_dir]
     transcript_path = read_transcript_path(bridge_dir)
-    if transcript_path is None:
-        return False
-    try:
-        return shutil.disk_usage(transcript_path.parent).free < _MIN_TRANSCRIPT_FREE_BYTES
-    except OSError:
-        return False
+    if transcript_path is not None:
+        directories.append(transcript_path.parent)
+    for directory in directories:
+        try:
+            if shutil.disk_usage(directory).free < _MIN_DELIVERY_FREE_BYTES:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _latest_user_text(messages: list[Message], bridge_dir: Path) -> str:

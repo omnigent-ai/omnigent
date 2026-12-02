@@ -74,7 +74,6 @@ import { Button } from "@/components/ui/button";
 import { BrandLogo } from "@/components/BrandLogo";
 import { RunningDot } from "@/components/RunningDot";
 import { formatMessageTimestamp } from "@/lib/relativeTime";
-import { throttleAnimations } from "@/lib/throttledAnimations";
 import { cn } from "@/lib/utils";
 import {
   splitKnownSlashCommand,
@@ -86,6 +85,7 @@ import { mentionPillMarkdown } from "@/lib/mentionPills";
 import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
 import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
 import {
+  answeredElicitationItemId,
   attachmentLabel,
   ELICITATION_RESPONSE_PREFIX,
   hasPendingOwnElicitation,
@@ -94,6 +94,7 @@ import {
   isTextBlock,
   keyedAttachments,
   PENDING_FILE_PREFIX,
+  slashCommandEchoItemId,
 } from "@/lib/blocks";
 import { type Bubble, type RenderItem, bubblesEqual } from "@/lib/renderItems";
 import { isCommandListed } from "@/store/paletteCommands";
@@ -351,15 +352,117 @@ function isStartupFailureBubble(bubble: Bubble): boolean {
   );
 }
 
-/**
- * Place undelivered messages above the startup failure notice that explains
- * them, or at the end of the transcript when that notice isn't loaded.
- */
-export function placeUndeliveredBubbles(committed: Bubble[], undelivered: Bubble[]): Bubble[] {
-  if (undelivered.length === 0) return committed;
+interface BubbleSpan {
+  first: number;
+  last: number;
+}
+
+/** The first and last committed bubble showing each transcript item. */
+function bubbleSpansByItemId(committed: Bubble[]): Map<string, BubbleSpan> {
+  const spans = new Map<string, BubbleSpan>();
+  committed.forEach((bubble, index) => {
+    for (const id of bubble.kind === "assistant" ? (bubble.itemIds ?? []) : [bubble.itemId]) {
+      const span = spans.get(id);
+      if (span === undefined) spans.set(id, { first: index, last: index });
+      else span.last = index;
+    }
+  });
+  return spans;
+}
+
+// A skill receipt also shows the user's typed command, and an answered question or plan call
+// shows its rebuilt card, each under an id derived from the item's.
+function itemSpan(spans: Map<string, BubbleSpan>, id: string): BubbleSpan | undefined {
+  let combined: BubbleSpan | undefined;
+  for (const key of [id, slashCommandEchoItemId(id), answeredElicitationItemId(id)]) {
+    const span = spans.get(key);
+    if (span === undefined) continue;
+    combined =
+      combined === undefined
+        ? span
+        : { first: Math.min(combined.first, span.first), last: Math.max(combined.last, span.last) };
+  }
+  return combined;
+}
+
+// A skill's typed echo and an answered card render under ids derived from their item, and
+// itemSpan already places them with it. Ordering them on their own would split the pair.
+function withoutDerivedItemIds(ids: string[]): string[] {
+  const derived = new Set(
+    ids.flatMap((id) => [slashCommandEchoItemId(id), answeredElicitationItemId(id)]),
+  );
+  return ids.filter((id) => !derived.has(id));
+}
+
+function undeliveredIndex(
+  input: PendingInput,
+  spans: Map<string, BubbleSpan>,
+  loadedItemIds: string[],
+  itemIndexes: Map<string, number>,
+  notice: number,
+  end: number,
+): number {
+  if (input.precedingItemIds === undefined) return notice === -1 ? end : notice;
+  if (input.precedingItemIds.length === 0) return 0;
+  const following = input.followingItemIds ?? [];
+  let position: number | undefined;
+  for (const id of input.precedingItemIds) {
+    const index = itemIndexes.get(id);
+    if (index !== undefined) {
+      position = index + 1;
+      break;
+    }
+  }
+  if (position === undefined) {
+    for (const id of following) {
+      const index = itemIndexes.get(id);
+      if (index !== undefined) {
+        position = index;
+        break;
+      }
+    }
+  }
+  if (position === undefined) return following.length === 0 ? end : 0;
+  for (let index = position - 1; index >= 0; index -= 1) {
+    const span = itemSpan(spans, loadedItemIds[index]!);
+    if (span !== undefined) return span.last + 1;
+  }
+  for (let index = position; index < loadedItemIds.length; index += 1) {
+    const span = itemSpan(spans, loadedItemIds[index]!);
+    if (span !== undefined) return span.first;
+  }
+  return 0;
+}
+
+/** Place undelivered messages where they were sent, in submission order. */
+export function placeUndeliveredBubbles(
+  committed: Bubble[],
+  failedInputs: PendingInput[],
+  selfAuthor: string | null,
+  loadedItemIds?: string[],
+): Bubble[] {
+  if (failedInputs.length === 0) return committed;
+  const bubbles = buildUndeliveredBubbles(failedInputs, selfAuthor);
+  const spans = bubbleSpansByItemId(committed);
+  const orderedIds = withoutDerivedItemIds(loadedItemIds ?? [...spans.keys()]);
+  const itemIndexes = new Map(orderedIds.map((id, index) => [id, index]));
   const notice = committed.findIndex(isStartupFailureBubble);
-  if (notice === -1) return [...committed, ...undelivered];
-  return [...committed.slice(0, notice), ...undelivered, ...committed.slice(notice)];
+  const placed = new Map<number, Bubble[]>();
+  let previous = 0;
+  for (const [index, input] of failedInputs.entries()) {
+    const at = Math.max(
+      previous,
+      undeliveredIndex(input, spans, orderedIds, itemIndexes, notice, committed.length),
+    );
+    previous = at;
+    placed.set(at, [...(placed.get(at) ?? []), bubbles[index]!]);
+  }
+  const result: Bubble[] = [];
+  for (let index = 0; index <= committed.length; index += 1) {
+    result.push(...(placed.get(index) ?? []));
+    if (index < committed.length) result.push(committed[index]!);
+  }
+  return result;
 }
 
 /** Submission order within one second: the optimistic bubble's sequence number from its temp id. */
@@ -383,6 +486,7 @@ function sendsAfter(earlier: PendingUserMessage, later: PendingUserMessage): boo
  * @param failedInputs - The snapshot's undelivered startup messages.
  * @param selfAuthor - The viewer's attribution id, or null.
  * @param failedUploads - Sends whose upload failed before posting, shown in send order.
+ * @param loadedItemIds - Ordered loaded items, including invisible ones.
  */
 export function withUncommittedUserBubbles(
   committed: Bubble[],
@@ -390,10 +494,13 @@ export function withUncommittedUserBubbles(
   failedInputs: PendingInput[],
   selfAuthor: string | null,
   failedUploads: PendingUserMessage[] = [],
+  loadedItemIds?: string[],
 ): Bubble[] {
   const withUndelivered = placeUndeliveredBubbles(
     committed,
-    buildUndeliveredBubbles(failedInputs, selfAuthor),
+    failedInputs,
+    selfAuthor,
+    loadedItemIds,
   );
   // Pending sends keep their own order; each parked upload goes where its send time falls.
   const uncommitted = [...withoutFailedInputs(pendingUserMessages, failedInputs)];
@@ -752,7 +859,7 @@ export function WorkingIndicator() {
       </span>
       <Message from="assistant" data-testid="working-indicator" aria-hidden="true">
         <MessageContent>
-          <div ref={throttleAnimations} className="flex items-center gap-1.5 py-0.5">
+          <div className="flex items-center gap-1.5 py-0.5">
             <BrandLogo variant="icon" className="otto-working h-4 w-auto shrink-0" />
             <Shimmer className="text-sm" duration={1.5}>
               {label}
@@ -1072,6 +1179,7 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
 
   return {
     actionsId,
+    isMobile,
     visibilityToggle: isMobile ? (
       <button
         type="button"
@@ -1146,8 +1254,8 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const { isCopied, handleCopy } = useCopyMessage(() => text);
   const ts = formatBubbleTimestamp(bubble.createdAtS);
   const awaitingAgent = Boolean(bubble.pending && bubble.awaitingAgent);
-  const { toggleActions, visibilityClassName, visibilityToggle, actionsId } =
-    useMessageActionVisibility(awaitingAgent, awaitingAgent);
+  const { toggleActions, visibilityClassName, visibilityToggle, actionsId, isMobile } =
+    useMessageActionVisibility(awaitingAgent);
   const { isLinkCopied, handleCopyLink } = useCopyMessageLink(userMessageLinkId(bubble));
   // Collapse long prompts by default to avoid expensive Markdown parsing and
   // a large DOM for text the user hasn't asked to read yet.
@@ -1210,7 +1318,13 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
     >
       <div className="ml-auto flex w-fit max-w-full flex-col items-end">
         {/* Keep the avatar beside the attachments and text as one aligned message. */}
-        <div className="flex w-fit max-w-full items-end gap-1.5">
+        <div
+          data-testid="user-message-body"
+          className={cn(
+            "flex w-fit max-w-full items-end gap-1.5 transition-opacity",
+            awaitingAgent && "opacity-70",
+          )}
+        >
           {showAuthorBadge && author && (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -1414,14 +1528,15 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
           </div>
         )}
         {visibilityToggle}
-        <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
-          {/* A mid-turn message can wait minutes behind a long tool call and must
-              not look delivered, so its whole footer stays visible until read. */}
+        <div className="flex max-w-full flex-col items-end gap-1 pt-1 mobile-app:py-0">
           {awaitingAgent && (
             <span
-              className="min-w-0 truncate text-sm leading-4 text-muted-foreground"
+              tabIndex={!text && !isMobile ? 0 : undefined}
+              className={cn(
+                "max-w-full text-balance text-right text-sm leading-4 text-muted-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring",
+                isMobile ? "opacity-100" : visibilityClassName,
+              )}
               data-testid="message-awaiting-agent"
-              title="The agent will read this after its current step"
             >
               The agent will read this after its current step
             </span>
@@ -2237,6 +2352,7 @@ export function LatestTurnSpacer({
   conversationId,
   blockCount: blockCountProp,
   committedUserIds,
+  anchorBubbles,
   hasCommittedAnchor: hasCommittedAnchorProp,
   // Gap left above the pinned anchor. Defaults to clearing the top fade band;
   // with the Plan accordion pinned above (fade dropped, container already below
@@ -2258,6 +2374,7 @@ export function LatestTurnSpacer({
   conversationId?: string | null;
   blockCount?: number;
   committedUserIds?: ReadonlySet<string>;
+  anchorBubbles?: readonly Bubble[];
   hasCommittedAnchor?: boolean;
   topGapPx?: number;
   measureRef?: React.RefObject<(() => void) | null>;
@@ -2322,6 +2439,21 @@ export function LatestTurnSpacer({
         }
       }
       initialCommittedUserIdsRef.current = ids;
+    }
+    // Pick the latest committed user from the model, not the current window.
+    const user = anchorBubbles?.findLast(
+      (bubble) => bubble.kind === "user" && initialCommittedUserIdsRef.current!.has(bubble.itemId),
+    );
+    if (user?.kind === "user") {
+      initialAnchorRef.current = { kind: "user", id: user.itemId };
+    } else {
+      const assistant = anchorBubbles?.findLast(
+        (bubble) =>
+          bubble.kind === "assistant" && bubble.items.some((item) => item.kind === "text"),
+      );
+      if (assistant?.kind === "assistant") {
+        initialAnchorRef.current = { kind: "assistant", id: assistant.stableId };
+      }
     }
   }
 

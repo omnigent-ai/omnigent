@@ -28,7 +28,7 @@ from omnigent.spec.types import (
 from omnigent.tools import ToolManager
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
-from omnigent.tools.builtins.gadgets import GADGET_TOOL_NAMES
+from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 from omnigent.tools.client_specified import ClientSideTool, ClientSideToolSpec
 from omnigent.tools.manager import _UCFunctionSchemaTool
 from omnigent.tools.mcp import clear_discovery_cache
@@ -96,6 +96,10 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        # Timers register unless the spec sets ``timers: false``, so a workflow
+        # run can keep its progress timer.
+        "sys_timer_set",
+        "sys_timer_cancel",
         # The session journal's tools are always auto-registered so every
         # agent can keep a plan, step statuses and notes, and ask about a
         # task; runner-dispatched.
@@ -128,9 +132,9 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "memory_delete",
     }
     | ADVANCED_BROWSER_TOOL_NAMES
-    # The gadget tools register unless ``tool_groups.gadgets: false``; the runner
-    # drops them unless the server enables gadgets. Runner-dispatched.
-    | GADGET_TOOL_NAMES
+    # The space tools register unless ``tool_groups.spaces: false``; the runner
+    # drops them unless the server enables spaces. Runner-dispatched.
+    | SPACE_TOOL_NAMES
 )
 
 
@@ -1839,7 +1843,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
         {"sys_project_list", "sys_session_update", "sys_project_update", "sys_session_link_pr"}
     ),
     "files": frozenset({"sys_files_upload", "sys_files_list", "sys_files_download"}),
-    "gadgets": GADGET_TOOL_NAMES,
+    "spaces": SPACE_TOOL_NAMES,
 }
 
 

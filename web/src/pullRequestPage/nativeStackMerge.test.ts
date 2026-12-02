@@ -78,6 +78,28 @@ describe("nativeStackMergeHandoff", () => {
     expect(nativeStackMergeHandoff(atBase, SELF.url)?.unmergedBelow).toBe(0);
   });
 
+  it("can't count the PRs below when one is in another repository and its state is unknown", () => {
+    const outside = answer(["OPEN", "OPEN", "OPEN"], 3);
+    outside.stack!.entries.nodes[0] = { position: 1, pullRequest: null, outsideRepository: true };
+    expect(nativeStackMergeHandoff(stackOf(outside), SELF.url)?.unmergedBelow).toBeNull();
+    expect(nativeStackAnswerHandoff(outside, SELF.url)?.unmergedBelow).toBeNull();
+  });
+
+  it("still counts the PRs below when the one in another repository is above", () => {
+    const above = answer(["MERGED", "OPEN", "OPEN", "OPEN"], 3);
+    above.stack!.entries.nodes[3] = { position: 4, pullRequest: null, outsideRepository: true };
+    expect(nativeStackMergeHandoff(stackOf(above), SELF.url)?.unmergedBelow).toBe(1);
+    expect(nativeStackAnswerHandoff(above, SELF.url)?.unmergedBelow).toBe(1);
+  });
+
+  it("can't count the PRs below when one is in another repository, even with its link", () => {
+    const linked = answer(["OPEN", "OPEN", "OPEN"], 3);
+    const elsewhere = "https://github.com/other/lib/pull/101";
+    linked.stack!.entries.nodes[0]!.pullRequest!.url = elsewhere;
+    expect(nativeStackMergeHandoff(stackOf(linked), SELF.url)?.unmergedBelow).toBeNull();
+    expect(nativeStackAnswerHandoff(linked, SELF.url)?.unmergedBelow).toBeNull();
+  });
+
   it("counts none below only where a partial read shows this PR at the base", () => {
     const middle = stackOf(answer(["OPEN", "OPEN", "OPEN"], 3, { size: 9, hasNextPage: true }));
     expect(nativeStackMergeHandoff(middle, SELF.url)).toEqual({
