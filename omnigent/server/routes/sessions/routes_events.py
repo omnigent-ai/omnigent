@@ -1550,8 +1550,6 @@ def register_events_routes(
             control and internal transient events.
         :raises OmnigentError: 404 if no session exists.
         """
-        if not scope_checked:
-            await require_session_events(request, session_id, [body])
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
         start_fire_stage("owner_authorization", session_id=session_id)
@@ -1564,6 +1562,8 @@ def register_events_routes(
                 _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
             ),
         )
+        if not scope_checked:
+            await require_session_events(request, session_id, [body])
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)

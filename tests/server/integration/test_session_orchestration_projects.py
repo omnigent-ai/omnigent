@@ -212,6 +212,43 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
     assert worker.workspace != "/project-default"
     assert worker.git_branch is None
 
+    if factory and filed and child_sender and not orchestration_environment:
+        from tests.server.integration.test_session_orchestration import (
+            _answer_workspace_and_launch,
+        )
+        from tests.server.integration.test_sessions_permissions import _register_online_host
+
+        store = SqlAlchemyConversationStore(db_uri)
+        # A human-created child may have no direct filing; its parent supplies the scope.
+        store.set_conversation_project(sender["id"], None)
+        host_id = uuid.uuid4().hex
+        _register_online_host(auth_app, host_id, "alice")
+        monkeypatch.setattr(
+            auth_app.state.host_registry, "send_text", _answer_workspace_and_launch
+        )
+        store.set_host_id(sender["id"], host_id, workspace="/work/agent")
+        launched = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {"agent_id": source["agent_id"], "placement": "same_host", "message": "Go"}
+                ),
+                server_client=auth_client,
+                conversation_id=sender["id"],
+            )
+        )
+        assert "error" not in launched, launched
+        worker_id = launched["conversation_id"]
+        same_host = store.get_conversation(worker_id)
+        assert same_host.project_id == project_id
+        assert same_host.workspace == "/work/agent" and same_host.git_branch is None
+        changed = await auth_client.patch(
+            f"/v1/sessions/{worker_id}",
+            json={"title": "Continue here"},
+            headers={ORCHESTRATION_SOURCE_HEADER: sender["id"]},
+        )
+        assert changed.status_code == 200, changed.text
+
 
 async def test_worker_handles_unavailable_source_project(
     auth_client, auth_app, db_uri, monkeypatch, orchestration_environment

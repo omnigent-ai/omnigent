@@ -214,7 +214,9 @@ def runner_hosts_session(
     if owner is None or permission_store is None:
         return False
     try:
-        require_owned_session(target.id, owner, conversation_store, permission_store)
+        require_owned_session(
+            target.id, owner, conversation_store, permission_store, allow_inactive=True
+        )
     except OmnigentError:
         return False
     return True
