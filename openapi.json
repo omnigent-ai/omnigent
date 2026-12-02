@@ -25407,7 +25407,7 @@
     },
     "/v1/sessions/{session_id}/comments/{comment_id}/replies/agent": {
       "post": {
-        "description": "Runner tool transport: require a verified runner bound to this session.\n\nRunner callbacks carry their human owner's credentials and source binding.\nAny editor may delete these unattributed replies, matching comments.",
+        "description": "Runner tool transport: require a verified runner bound to this session.\n\nRunner callbacks carry their human owner's credentials and a tunnel token\nwhose bound runner must be the source session's runner.\nAny editor may delete these unattributed replies, matching comments.",
         "operationId": "add_agent_comment_reply_v1_sessions__session_id__comments__comment_id__replies_agent_post",
         "parameters": [
           {
