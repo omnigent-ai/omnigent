@@ -159,6 +159,12 @@ jobs:
         # executor adapters import at collection time.
         run: uv sync --extra all --group test
 
+      - name: Install the native Codex verification version
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        with:
+          harness: codex
+          version: "0.166.0"
+
       - name: Run pytest target
         # Inputs validated by prep. Word-splitting on $TEST_TARGET /
         # $EXTRA_ARGS is intentional (multi-token); bound via env (not
