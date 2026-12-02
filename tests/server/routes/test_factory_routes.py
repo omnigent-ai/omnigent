@@ -25,7 +25,7 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
@@ -163,10 +163,16 @@ async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: st
 
     turned_on = await client.put(url, json={"enabled": True}, headers=AS_ALICE)
     assert turned_on.status_code == 200, turned_on.text
-    assert turned_on.json()["enabled"] is True and turned_on.json()["permission_level"] == 4
+    # The owner holds MANAGE, like a Manager, and is told apart by projects.user_id.
+    assert turned_on.json()["enabled"] is True
+    assert turned_on.json()["permission_level"] == LEVEL_MANAGE
+    assert "board_readers" in turned_on.json()
     lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead is not None
-    assert (await client.get(url, headers=AS_BOB)).json()["permission_level"] == LEVEL_MANAGE
+    managed = (await client.get(url, headers=AS_BOB)).json()
+    assert managed["permission_level"] == LEVEL_MANAGE and "board_readers" not in managed
+    # A Manager still can't turn it off; the owner can.
+    assert (await client.put(url, json={"enabled": False}, headers=AS_BOB)).status_code == 404
 
     turned_off = await client.put(url, json={"enabled": False}, headers=AS_ALICE)
     assert turned_off.status_code == 200 and turned_off.json()["enabled"] is False
@@ -177,7 +183,7 @@ async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: st
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("level", "status"),
-    [(LEVEL_READ, 403), (LEVEL_COMMENT, 403), (LEVEL_EDIT, 403), (LEVEL_MANAGE, 200)],
+    [(LEVEL_READ, 403), (LEVEL_EDIT, 403), (LEVEL_MANAGE, 200)],
 )
 async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner(
     server: Any, db_uri: str, level: int, status: int
@@ -241,7 +247,7 @@ async def test_an_editor_edits_stages_and_their_tickets_move_with_them(
         "stages": [{"id": "open", "name": "Open"}, {"id": "done", "name": "Done"}],
         "moves": {"in_progress": "done", "review": "done"},
     }
-    _share(db_uri, project_id, LEVEL_COMMENT)
+    _share(db_uri, project_id, LEVEL_READ)
     assert (await client.put(url, json=edit, headers=AS_BOB)).status_code == 403
     monkeypatch.setattr(project_settings, "STAGE_EDIT_TICKET_MAX", 0)
     assert (await client.put(url, json=edit, headers=AS_ALICE)).status_code == 400
@@ -297,7 +303,7 @@ async def test_shared_projects_past_the_first_page_are_reachable(server: Any, db
     # Alice owns them all, so she sees none as shared and gets no cursor.
     own = (await client.get("/v1/projects", headers=AS_ALICE)).json()
     assert "shared_next_cursor" not in own and len(own["data"]) == 201
-    assert LEVEL_OWNER not in {entry.get("permission_level") for entry in listing["data"]}
+    assert {entry.get("permission_level") for entry in listing["data"]} == {LEVEL_READ}
 
 
 @pytest.mark.asyncio

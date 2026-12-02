@@ -38,7 +38,6 @@ from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
     LEVEL_EDIT,
     LEVEL_MANAGE,
-    LEVEL_OWNER,
     LEVEL_READ,
     MAX_LEVELS_BATCH,
     ProjectAccessProvider,
@@ -381,13 +380,13 @@ class FactoryRuntime:
             after = page.next_cursor
 
     def project_level(self, project: Project, user_id: str | None) -> int | None:
-        """*user_id*'s level on *project*: OWNER for its owner, else what its shares give.
+        """*user_id*'s level on *project*: MANAGE for its owner, else what its shares give.
 
         The provider is asked only for a user sharing applies to (see
         :meth:`shared_projects`); everyone else gets ``None``.
         """
         if project.user_id == user_id:
-            return LEVEL_OWNER
+            return LEVEL_MANAGE
         if not self._sharing_on_for(user_id):
             return None
         level = self._access_provider.level(project, user_id)

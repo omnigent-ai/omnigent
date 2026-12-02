@@ -25,7 +25,7 @@ from omnigent.factory.access import (
 )
 from omnigent.factory.project_settings import factory_settings, factory_turned_on
 from omnigent.factory.stages import STAGES_MAX, Stage, project_stages
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.projects import shared_project_response
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
@@ -60,8 +60,9 @@ class StageEdit(BaseModel):
     moves: dict[str, str] = Field(default_factory=dict, max_length=STAGES_MAX)
 
 
-def settings_view(project: Project, level: int) -> dict[str, Any]:
-    """A project's Factory settings as *level* sees them."""
+def settings_view(project: Project, caller: FactoryCaller) -> dict[str, Any]:
+    """A project's Factory settings as *caller* sees them; only its owner sees the
+    owner-only board readers."""
     settings = factory_settings(project.config)
     mandate = settings.get("mandate")
     view: dict[str, Any] = {
@@ -69,9 +70,9 @@ def settings_view(project: Project, level: int) -> dict[str, Any]:
         "enabled": factory_turned_on(project.config),
         "mandate": mandate if isinstance(mandate, str) else "",
         "stages": project_stages(settings).document(),
-        "permission_level": level,
+        "permission_level": caller.level,
     }
-    if level == LEVEL_OWNER:
+    if caller.is_owner:
         view["board_readers"] = list(settings.get("board_readers") or [])
     return view
 
@@ -112,7 +113,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     @router.get("/projects/{project_id}/factory")
     async def get_factory_settings(caller: reader) -> dict[str, Any]:
         """The project's Factory settings."""
-        return settings_view(caller.project, caller.level)
+        return settings_view(caller.project, caller)
 
     @router.put("/projects/{project_id}/factory")
     async def set_factory(request: Request, body: FactoryOptIn, caller: owner) -> dict[str, Any]:
@@ -129,7 +130,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return settings_view(project, caller.level)
+        return settings_view(project, caller)
 
     @router.patch("/projects/{project_id}/factory/settings")
     async def update_factory_settings(
@@ -138,7 +139,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         """Change the mandate (Manager or owner) or board readers (owner), in person."""
         changes = body.model_dump(exclude_unset=True)
         if not changes:
-            return settings_view(caller.project, caller.level)
+            return settings_view(caller.project, caller)
         factory = factory_for(request, caller.user_id)
         project = await asyncio.to_thread(
             factory.settings.update,
@@ -149,7 +150,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return settings_view(project, caller.level)
+        return settings_view(project, caller)
 
     @router.put("/projects/{project_id}/factory/stages")
     async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:
