@@ -772,11 +772,16 @@ describe("SpaceFrame", () => {
       greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
       const port = FakeMessageChannel.created[0].port1;
       const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
-      const call = (id: string, method: string, params: Record<string, unknown>) =>
+      const call = (
+        id: string,
+        method: string,
+        params: Record<string, unknown>,
+        deadlineMs = 5_000,
+      ) =>
         act(() => {
           onMessage(
             new MessageEvent("message", {
-              data: { v: 1, kind: "request", id, method, params, deadlineMs: 5_000 },
+              data: { v: 1, kind: "request", id, method, params, deadlineMs },
             }),
           );
         });
@@ -846,11 +851,20 @@ describe("SpaceFrame", () => {
     });
 
     it("shows a prompt mirrored into a parent under either session it is listed for", async () => {
-      const { allow, show } = connectWithPendingInput({
+      const { allow, show, responseFor } = connectWithPendingInput({
         local: { parent: 1, child: 1 },
         server: { parent: 1, child: 1 },
       });
       await allow("p1");
+      // Both sessions name the shared prompt's kind, though the Inbox lists it under one.
+      expect(responseFor("p1")).toMatchObject({
+        result: {
+          items: expect.arrayContaining([
+            expect.objectContaining({ sessionId: "parent", kind: "permission" }),
+            expect.objectContaining({ sessionId: "child", kind: "permission" }),
+          ]),
+        },
+      });
       // The Inbox lists the shared prompt once; each session's own card still shows it.
       const showsThePrompt = async (requestId: string, sessionId: string) => {
         await show(requestId, sessionId);
@@ -884,6 +898,12 @@ describe("SpaceFrame", () => {
       const token = await show("s1", "sess_1");
       const popover = await screen.findByTestId("space-pending-input-popover");
 
+      // Its cards take answers once they've been on screen a moment.
+      await waitFor(() =>
+        expect(within(popover).getByTestId("space-pending-input-cards")).toHaveAttribute(
+          "data-armed",
+        ),
+      );
       fireEvent.click(
         await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
       );
@@ -916,6 +936,33 @@ describe("SpaceFrame", () => {
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([
         expect.objectContaining({ token, answered: false }),
       ]);
+    });
+
+    it("opens nothing for a call that ran out of time while the viewer decided to allow it", async () => {
+      const { frame, call, responseFor } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      act(() => frame.focus());
+      call(
+        "s1",
+        "sessions.v1.showPendingInput",
+        { sessionId: "sess_1", rect: { x: 0, y: 0, width: 1, height: 1 } },
+        100,
+      );
+      const allowButton = await screen.findByRole("button", { name: "Allow" });
+      // The call's deadline (as short as the protocol allows here) passes before Allow.
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 250);
+        });
+      });
+
+      fireEvent.click(allowButton);
+      await waitFor(() =>
+        expect(responseFor("s1")).toMatchObject({ ok: false, error: { code: "CANCELLED" } }),
+      );
+      expect(screen.queryByTestId("space-pending-input-popover")).toBeNull();
     });
 
     it("answers a second read at once when the kinds already loaded", async () => {

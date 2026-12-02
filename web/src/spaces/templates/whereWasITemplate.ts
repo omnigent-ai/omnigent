@@ -1062,8 +1062,8 @@ ${SPACE_KIT_HELPERS}
       live.pending = pending;
       schedule();
     }, function () {
-      // Without it, the polls still say which sessions need input.
-      live.stopPending = null;
+      // Without it, the polls still say which sessions need input. The handle stays, so turning
+      // live status off still removes the listener.
     });
   }
   // What the live poll last saw of a session, with when, or null when it hasn't seen it.

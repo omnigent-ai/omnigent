@@ -120,6 +120,7 @@ function startRadar({
 } = {}) {
   // The SDK's pending-input listeners and the answer UIs the page asked Omnigent to show.
   const pendingListeners = new Set<(items: unknown[]) => void>();
+  const pendingErrorListeners = new Set<(error: unknown) => void>();
   const shown: { sessionId: string; anchor: Element }[] = [];
   const setPendingInput = (items: unknown[]) => {
     for (const listener of pendingListeners) listener(items);
@@ -152,9 +153,16 @@ function startRadar({
       list: listSessions,
       ...(pendingInput
         ? {
-            onPendingInputChange: (listener: (items: unknown[]) => void) => {
+            onPendingInputChange: (
+              listener: (items: unknown[]) => void,
+              onError?: (error: unknown) => void,
+            ) => {
               pendingListeners.add(listener);
-              return () => pendingListeners.delete(listener);
+              if (onError) pendingErrorListeners.add(onError);
+              return () => {
+                pendingListeners.delete(listener);
+                if (onError) pendingErrorListeners.delete(onError);
+              };
             },
             showPendingInput: (sessionId: string, options: { anchor: Element }) => {
               shown.push({ sessionId, anchor: options.anchor });
@@ -204,6 +212,9 @@ function startRadar({
     requests,
     automations,
     setPendingInput,
+    failPendingInput: (error: unknown) => {
+      for (const onError of pendingErrorListeners) onError(error);
+    },
     pendingListenerCount: () => pendingListeners.size,
     shown,
     ready: () => listeners.radar !== undefined,
@@ -1181,6 +1192,25 @@ describe("where was I tasks", () => {
     // Turning live status off stops listening.
     button("Live status on")?.click();
     await waitFor(() => expect(pendingListenerCount()).toBe(0));
+  });
+
+  it("removes a listener whose start failed when live status is turned off, so retries don't pile up", async () => {
+    const { emit, ready, failPendingInput, pendingListenerCount } = startRadar({
+      pendingInput: true,
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+
+    const failOnceAndTurnOff = async () => {
+      button("Show live status")?.click();
+      await waitFor(() => expect(pendingListenerCount()).toBe(1));
+      failPendingInput({ code: "PERMISSION_DENIED", message: "denied" });
+      button("Live status on")?.click();
+      await waitFor(() => expect(pendingListenerCount()).toBe(0));
+    };
+    await failOnceAndTurnOff();
+    await failOnceAndTurnOff();
   });
 
   it("keeps a waiting session the poll found even when Omnigent's report leaves it out", async () => {

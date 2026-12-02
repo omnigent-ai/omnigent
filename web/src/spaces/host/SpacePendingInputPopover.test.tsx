@@ -110,10 +110,19 @@ describe("SpacePendingInputPopover", () => {
     expect(text.indexOf("Then prod?")).toBeGreaterThan(text.indexOf("Deploy to staging?"));
   });
 
-  it("answers through the Inbox's path, which every count reads at once", async () => {
+  it("takes no answer from a click right after it opens, then answers through the Inbox's path", async () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
 
-    fireEvent.click(await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ }));
+    // The space placed it: a follow-up click the viewer meant for the space answers nothing.
+    fireEvent.pointerDown(approveButton);
+    fireEvent.click(approveButton);
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("space-pending-input-cards")).toHaveAttribute("data-armed"),
+    );
+    fireEvent.click(approveButton);
 
     await waitFor(() =>
       expect(sessionsApi.approve).toHaveBeenCalledWith(
@@ -129,7 +138,9 @@ describe("SpacePendingInputPopover", () => {
   it("closes on Escape, the close button and a click outside it", () => {
     const { onClose } = renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
 
-    fireEvent.keyDown(screen.getByTestId("space-pending-input-popover"), { key: "Escape" });
+    // It takes focus when it opens, so Escape reaches it from the page.
+    expect(document.activeElement).toBe(screen.getByTestId("space-pending-input-popover"));
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     fireEvent.pointerDown(document.body);
 

@@ -1,18 +1,22 @@
 import { describe, expect, it } from "vitest";
 
 import type { Conversation } from "@/hooks/useConversations";
-import { collectInboxItems } from "@/lib/inbox";
+import { collectInboxItems, type InboxSource } from "@/lib/inbox";
 
 import { spacePendingInputItems } from "./spacePendingInput";
 
 const row = (id: string, count: number, updatedAt: number, extra: Partial<Conversation> = {}) =>
   ({ id, pending_elicitations_count: count, updated_at: updatedAt, ...extra }) as Conversation;
 
+/** Each session's own prompts, as the frame builds them from its snapshot. */
+const bySession = (sources: InboxSource[]) =>
+  Object.fromEntries(sources.map((source) => [source.row.id, collectInboxItems([source])]));
+
 describe("spacePendingInputItems", () => {
   it("lists waiting sessions newest first with their oldest prompt's kind, and nothing of the prompt", () => {
     const question = row("s_question", 2, 20);
     const permission = row("s_permission", 1, 30);
-    const items = collectInboxItems([
+    const sources: InboxSource[] = [
       {
         row: question,
         pendingElicitations: [
@@ -34,7 +38,8 @@ describe("spacePendingInputItems", () => {
           { elicitation_id: "e3", params: { message: "Run it?", mode: "form" } },
         ],
       },
-    ]);
+    ];
+    const items = bySession(sources);
 
     const listed = spacePendingInputItems(
       [question, permission, row("s_idle", 0, 40), row("s_archived", 1, 50, { archived: true })],
@@ -50,7 +55,7 @@ describe("spacePendingInputItems", () => {
 
   it("says other until a session's prompts have loaded, and a sign-in page is other", () => {
     const signIn = row("s_url", 1, 10);
-    const items = collectInboxItems([
+    const items = bySession([
       {
         row: signIn,
         pendingElicitations: [

@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+  type SyntheticEvent,
+} from "react";
 import { XIcon } from "lucide-react";
 
 import { PendingApprovalCard, useApprovalVerdicts } from "@/components/approvals/pendingApprovals";
@@ -9,6 +17,9 @@ import { spaceComposerPosition, type SpaceSelectionRect } from "@/lib/spaceCompo
 import { cn } from "@/lib/utils";
 
 const WIDTH = 480;
+// The cards take no input for this long after they appear or move: the space chooses where the
+// popover opens, so it could place an answer under a click the viewer meant for the space.
+export const SPACE_PENDING_INPUT_ARM_DELAY_MS = 600;
 
 // Menus and dialogs a card opens render outside the popover; a click there stays in it.
 const CARD_LAYERS =
@@ -50,6 +61,7 @@ export function SpacePendingInputPopover({
   const [size, setSize] = useState({ width: WIDTH, height: 0 });
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const [armed, setArmed] = useState(false);
 
   useLayoutEffect(() => {
     const areaElement = areaRef.current;
@@ -87,11 +99,31 @@ export function SpacePendingInputPopover({
     };
   }, []);
 
+  // It takes focus, so Escape closes it from wherever the click that opened it left focus.
+  useEffect(() => {
+    frameRef.current?.focus({ preventScroll: true });
+  }, []);
+
   const position = spaceComposerPosition(area, anchor, size);
+  const placement = isMobile ? "sheet" : `${position.left},${position.top}`;
+  useEffect(() => {
+    setArmed(false);
+    const timer = window.setTimeout(() => setArmed(true), SPACE_PENDING_INPUT_ARM_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [placement]);
+  const holdUntilArmed = (event: SyntheticEvent) => {
+    if (armed) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  const holdKeysUntilArmed = (event: KeyboardEvent) => {
+    if (event.key === "Enter" || event.key === " ") holdUntilArmed(event);
+  };
   return (
     <div
       ref={frameRef}
       role="dialog"
+      tabIndex={-1}
       aria-label={`Answer ${title}`}
       data-testid="space-pending-input-popover"
       onKeyDown={(event) => {
@@ -110,7 +142,7 @@ export function SpacePendingInputPopover({
             }
       }
       className={cn(
-        "z-30 flex flex-col overflow-y-auto rounded-xl border border-border bg-background shadow-lg",
+        "z-30 flex flex-col overflow-y-auto rounded-xl border border-border bg-background shadow-lg outline-none",
         isMobile
           ? "fixed inset-x-0 bottom-0 max-h-[80vh] rounded-b-none border-x-0 border-b-0"
           : "absolute",
@@ -130,7 +162,17 @@ export function SpacePendingInputPopover({
           <XIcon className="size-3.5" />
         </Button>
       </div>
-      <div className="flex flex-col gap-3 p-3">
+      <div
+        data-testid="space-pending-input-cards"
+        data-armed={armed ? "" : undefined}
+        aria-busy={!armed}
+        onPointerDownCapture={holdUntilArmed}
+        onPointerUpCapture={holdUntilArmed}
+        onMouseDownCapture={holdUntilArmed}
+        onClickCapture={holdUntilArmed}
+        onKeyDownCapture={holdKeysUntilArmed}
+        className={cn("flex flex-col gap-3 p-3 transition-opacity", !armed && "opacity-60")}
+      >
         {items.length === 0 ? (
           failed ? (
             <p role="alert" className="text-sm text-destructive">

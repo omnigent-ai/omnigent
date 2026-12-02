@@ -1068,6 +1068,26 @@ describe("omnigent SDK pending input", () => {
     await expect(shown).resolves.toEqual({ answered: true });
   });
 
+  it("settles an open answer UI as not answered when the client is disposed", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const anchor = {
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1, height: 1 }),
+    } as unknown as Element;
+
+    const shown = client.sessions.showPendingInput("s1", { anchor });
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.showPendingInput" }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    client.dispose();
+
+    await expect(shown).resolves.toEqual({ answered: false });
+  });
+
   it("refuses to show without an anchor element, sending nothing", async () => {
     const runtime = loadRuntime();
     const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);

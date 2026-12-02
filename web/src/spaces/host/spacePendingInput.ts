@@ -17,17 +17,17 @@ export function pendingInputKind(elicitation: ElicitationRequest): SpacePendingI
 /**
  * The sessions of `rows` that wait for the viewer, newest first. `rows` carry the counts with
  * answers in flight already subtracted, so an answer given anywhere drops its session at once;
- * `items` are the prompts the snapshots hold, which name each session's kind once they've loaded.
+ * `itemsBySession` are each session's prompts from its own snapshot (a prompt mirrored into a
+ * parent under both), which name each session's kind once they've loaded.
  */
 export function spacePendingInputItems(
   rows: readonly Conversation[],
-  items: readonly InboxItem[],
+  itemsBySession: Readonly<Record<string, readonly InboxItem[]>>,
 ): SpacePendingInputItem[] {
   const kindBySession = new Map<string, SpacePendingInputKind>();
-  for (const item of items) {
-    if (!kindBySession.has(item.row.id)) {
-      kindBySession.set(item.row.id, pendingInputKind(item.elicitation));
-    }
+  for (const [sessionId, items] of Object.entries(itemsBySession)) {
+    const oldest = items[0];
+    if (oldest) kindBySession.set(sessionId, pendingInputKind(oldest.elicitation));
   }
   return rows
     .filter((row) => !row.archived && (row.pending_elicitations_count ?? 0) > 0)

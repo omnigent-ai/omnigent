@@ -209,8 +209,6 @@ const NO_ROWS: Conversation[] = [];
 
 /** The waiting prompts behind the frame's sessions waiting for input, as their snapshots hold them. */
 interface PendingApprovalsState {
-  /** Every waiting prompt once, across sessions (a mirrored prompt under one of them). */
-  items: InboxItem[];
   /** Each session's own waiting prompts, from its snapshot alone, for its answer UI. */
   bySession: Record<string, InboxItem[]>;
   /** Sessions whose snapshot failed to load. */
@@ -224,7 +222,6 @@ interface PendingApprovalsState {
 }
 
 const NO_PENDING_APPROVALS: PendingApprovalsState = {
-  items: [],
   bySession: {},
   failed: [],
   loading: false,
@@ -243,7 +240,7 @@ function PendingApprovalsSource({
   rows: Conversation[];
   onChange: (state: PendingApprovalsState) => void;
 }) {
-  const { items, sources, snapshotQueries } = usePendingApprovalItems(rows);
+  const { sources, snapshotQueries } = usePendingApprovalItems(rows);
   // A snapshot with no data yet, neither loaded nor failed.
   const loading = snapshotQueries.some((query) => query.isPending);
   const versionKey = snapshotQueries.map((query) => query.dataUpdatedAt ?? 0).join(",");
@@ -255,12 +252,11 @@ function PendingApprovalsSource({
     ),
     ...failed.map((row) => `!${row.id}`),
   ].join(",");
-  const latest = useRef({ items, sources, failed });
-  latest.current = { items, sources, failed };
+  const latest = useRef({ sources, failed });
+  latest.current = { sources, failed };
   useEffect(() => {
     const current = latest.current;
     onChange({
-      items: current.items,
       // A prompt mirrored into a parent's snapshot shows under both sessions' answer UIs.
       bySession: Object.fromEntries(
         current.sources.map((source) => [source.row.id, collectInboxItems([source])]),
@@ -518,7 +514,7 @@ export function SpaceFrame({
   const [pendingApprovals, setPendingApprovals] =
     useState<PendingApprovalsState>(NO_PENDING_APPROVALS);
   const pendingRows = sidebar?.inboxRows ?? NO_ROWS;
-  const pendingInputItems = spacePendingInputItems(pendingRows, pendingApprovals.items);
+  const pendingInputItems = spacePendingInputItems(pendingRows, pendingApprovals.bySession);
   const pendingInputKey = JSON.stringify(pendingInputItems);
   const pendingKindsLoading = !pendingApprovals.reported || pendingApprovals.loading;
   const snapshotVersionKey = pendingApprovals.versionKey;
@@ -593,7 +589,7 @@ export function SpaceFrame({
   }, [sessionWaits]);
 
   const showPendingInput = useCallback(
-    async (request: SpacePendingInputShowRequest) => {
+    async (request: SpacePendingInputShowRequest, signal: AbortSignal) => {
       // Like actions and navigation, it opens only right after a click inside the space.
       if (!claimGesture()) {
         throw new BridgeError(
@@ -609,6 +605,10 @@ export function SpaceFrame({
           "PERMISSION_DENIED",
           "The viewer did not allow this space to see their sessions.",
         );
+      }
+      // The frame stopped waiting (its deadline passed while the viewer decided): open nothing.
+      if (signal.aborted) {
+        throw new BridgeError("CANCELLED", "The call was cancelled.");
       }
       setPendingInputActive(true);
       if (!sessionWaits(request.sessionId)) {
