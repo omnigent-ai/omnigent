@@ -11,11 +11,12 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
 from omnigent.db.db_models import SqlProject, workspace_scope
 from omnigent.db.utils import get_or_create_engine
+from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
-from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DEAD_LETTER_KIND_CODE
+from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DEAD_LETTER_KIND_CODE, EventStream
 from omnigent.factory.beta.store import (
     USER_SCOPE,
     WORKSPACE_SCOPE,
@@ -213,6 +214,56 @@ def test_purge_runs_stop_at_their_budget_and_after_a_slow_batch(
         )
         assert ran == 2
     assert run_purge(store, holder="worker", sleep=_no_sleep) == 2
+
+
+def _event_counts(db_uri: str, project: str) -> dict[int, int]:
+    """A project's stored events per stream code."""
+    events = SqlBetaFactoryEvent
+    with get_or_create_engine(db_uri).connect() as connection:
+        rows = connection.execute(
+            sa.select(events.stream, sa.func.count())
+            .where(events.workspace_id == 0, events.project_id == project)
+            .group_by(events.stream)
+        )
+        return dict(rows.tuples().all())
+
+
+def test_the_events_purge_keeps_each_streams_ttl_in_bounded_batches(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each registered stream's events go at its own TTL, one stream per step; events of
+    a stream that is no longer registered are left for their project's deletion."""
+    audit = EventStream(code=902, ttl_days=90, day_cap=8, rows_per_second=1.0, burst=6)
+    monkeypatch.setitem(kinds.EVENT_STREAMS, "audit", audit)
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
+    store.append_events(project, "usage", [{"v": 1}] * 3)
+    store.append_events(project, "audit", [{"v": 1}] * 3)
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.insert(SqlBetaFactoryEvent).values(
+                workspace_id=0,
+                project_id=project,
+                stream=903,
+                day=day_of(clock.now),
+                id=uuid.uuid4().hex,
+                payload={"v": 1},
+                created_at=int(clock.now),
+            )
+        )
+    clock.now += 31 * 86_400
+    store.append_events(project, "usage", [{"v": 1}])
+    steps = dict(zip(kinds.EVENT_STREAMS, store.purge_steps()[1:], strict=True))
+
+    # Past usage's 30 days but within audit's 90: only usage goes, two at a time.
+    assert [steps["audit"](), *(steps["usage"]() for _ in range(3))] == [0, 2, 1, 0]
+    assert _event_counts(db_uri, project) == {901: 1, 902: 3, 903: 1}
+    clock.now += 60 * 86_400
+    assert run_purge(store, holder="worker", sleep=_no_sleep) == 4
+    assert _event_counts(db_uri, project) == {903: 1}
 
 
 def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
