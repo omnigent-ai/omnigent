@@ -351,6 +351,8 @@ class AgentSessionScope:
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
             if not agent_scope_enabled(connection):
                 return
+            if self._auth_provider is not None and self._owner(connection) is None:
+                return  # Preserve the route's authentication response before scope lookup.
             session_id = connection.path_params.get("session_id") or connection.path_params.get(
                 "source_id"
             )

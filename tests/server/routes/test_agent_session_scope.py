@@ -451,6 +451,13 @@ async def test_a_persons_requests_never_reach_the_scope(
     response = await client.get(f"/v1/sessions/{alice['other_session']}", headers=_as_user(ALICE))
     assert response.status_code == 200, response.text
 
+    anonymous_agent = {
+        key: value for key, value in alice["agent"].items() if key != "X-Forwarded-Email"
+    }
+    for target in (alice["own_session"], "e" * 32):
+        response = await client.get(f"/v1/sessions/{target}", headers=anonymous_agent)
+        assert response.status_code == 401, response.text
+
 
 @pytest.mark.parametrize("method,suffix", [("PATCH", ""), ("POST", "/browser/action_request")])
 @pytest.mark.parametrize("body", [b"", b"not json"])

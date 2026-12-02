@@ -441,10 +441,11 @@ def test_event_classification_uses_explicit_contract_examples(policy, monkeypatc
         ("session_message", "change"),
         ("unrecognized_event", "change"),
     ]:
+        checked.reset_mock()
         scope.require_events(
             caller, sessions["source"].id, [SessionEventInput(type=event_type, data={})]
         )
-        checked.assert_called_with(caller, sessions["source"].id, expected)
+        checked.assert_called_once_with(caller, sessions["source"].id, expected)
 
     checked.reset_mock()
     scope.require_events(
