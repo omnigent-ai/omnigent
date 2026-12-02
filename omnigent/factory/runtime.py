@@ -184,6 +184,8 @@ class FactoryRuntime:
     :param storage_location: The database URI the Factory tables live in.
     :param enabled_for: Resolve the ``factory`` flag for the supplied owner, independently
         of the current request identity.
+    :param may_be_enabled: Optional query-free check for a globally disabled flag.
+        Without it, an unknown project owner must be resolved before checking the flag.
     :param access_provider: The server's project access provider.
     :param conversation_store: Reads a session for its turn-end hooks.
     :param session_owner: The user a session's gates are checked for.
@@ -200,6 +202,7 @@ class FactoryRuntime:
         *,
         enabled_for: Callable[[str | None], bool],
         access_provider: ProjectAccessProvider,
+        may_be_enabled: Callable[[], bool] | None = None,
         conversation_store: ConversationStore | None = None,
         session_owner: Callable[[Conversation], str | None] | None = None,
         project_store: ProjectStore | None = None,
@@ -210,6 +213,7 @@ class FactoryRuntime:
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self._enabled_for = enabled_for
+        self._may_be_enabled = may_be_enabled
         self._access_provider = access_provider
         self._sessions = conversation_store
         self._session_owner = session_owner
@@ -224,6 +228,10 @@ class FactoryRuntime:
     def enabled_for(self, owner_id: str | None) -> bool:
         """Whether the ``factory`` flag is on for *owner_id*. Runs no query."""
         return self._enabled_for(owner_id)
+
+    def may_be_enabled(self) -> bool:
+        """Whether an unknown project owner could have Factory enabled. Runs no query."""
+        return self._may_be_enabled is None or self._may_be_enabled()
 
     def project_active(self, project: Project) -> bool:
         """Whether Factory is enabled for the owner and project, with a Lead witness."""

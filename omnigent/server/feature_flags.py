@@ -505,6 +505,15 @@ class FeatureFlags:
             return False
         return self.enabled(feature)
 
+    def may_be_enabled(self, feature: Feature) -> bool:
+        """Whether an unknown identity might enable a feature, without resolving it."""
+        if (
+            type(self).enabled is not FeatureFlags.enabled
+            or type(self).enabled_for is not FeatureFlags.enabled_for
+        ):
+            return True
+        return self.enabled(feature)
+
     def intent(self, feature: Feature) -> FeatureIntent:
         """Return what the deployment asked for *feature*, apart from its resolved value."""
         return self.intents.get(feature, FeatureIntent.AUTOMATIC)

@@ -85,19 +85,22 @@ def runtime(db_uri: str, flag: dict[str, bool]) -> Iterator[FactoryRuntime]:
     factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner_id: flag["on"],
+        may_be_enabled=lambda: flag["on"],
         access_provider=SqlProjectShareProvider(db_uri),
     )
     yield factory
     factory.close()
 
 
-def _project(db_uri: str, *, opted_in: bool = True) -> str:
+def _project(db_uri: str, *, opted_in: bool = True, owner_id: str | None = None) -> str:
     """A single-user project; opting in creates its Lead and mandate."""
     project_id = uuid.uuid4().hex
-    SqlAlchemyProjectStore(db_uri).create(project_id, f"Board {project_id[:6]}", None)
+    SqlAlchemyProjectStore(db_uri).create(project_id, f"Board {project_id[:6]}", owner_id)
     if opted_in:
         SqlAlchemyFactorySettingsStore(db_uri).update(
-            project_id, actor_user_id=None, changes={"enabled": True, "mandate": "Ship weekly."}
+            project_id,
+            actor_user_id=owner_id,
+            changes={"enabled": True, "mandate": "Ship weekly."},
         )
     return project_id
 
@@ -206,10 +209,17 @@ def test_a_closed_gate_gives_nothing_and_reads_no_factory_store(
     assert set(runtime._stores) == {"projects"}
 
 
+@pytest.mark.parametrize("owner_id", [None, "owner@example.test"])
 async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_read(
-    db_uri: str, runtime: FactoryRuntime, flag: dict[str, bool], monkeypatch: pytest.MonkeyPatch
+    db_uri: str,
+    runtime: FactoryRuntime,
+    flag: dict[str, bool],
+    monkeypatch: pytest.MonkeyPatch,
+    owner_id: str | None,
 ) -> None:
-    lead = _session(_project(db_uri), LEAD_IDENTITY_UUID)
+    monkeypatch.setattr(runtime, "_enabled_for", lambda owner: flag["on"] and owner == owner_id)
+    monkeypatch.setattr(runtime, "_may_be_enabled", lambda: owner_id is not None or flag["on"])
+    lead = _session(_project(db_uri, owner_id=owner_id), LEAD_IDENTITY_UUID)
     session = Conversation(
         id=lead.id,
         created_at=1,
@@ -244,7 +254,15 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
         sent = await session_instructions.with_session_instructions(payload, session)
     envelope = sent[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict) and envelope["session_instructions"] == ""
-    assert hops == [] and reads == [] and statements == [] and runtime._stores == {}
+    if owner_id is None:
+        assert hops == [] and reads == [] and statements == [] and runtime._stores == {}
+    else:
+        assert hops == [session_instructions._read_providers] and reads == [session.id]
+        queries = [statement for statement in statements if not statement.startswith("PRAGMA")]
+        assert len(queries) == 1 and "FROM projects" in queries[0]
+        assert set(runtime._stores) == {"projects"}
+    hops.clear()
+    reads.clear()
 
     # With the flag on, the provider is read on a worker thread, as before.
     flag["on"] = True
@@ -253,3 +271,8 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
     assert isinstance(envelope, dict)
     assert str(envelope["session_instructions"]).startswith(UNTRUSTED_INPUT_NOTICE)
     assert hops == [session_instructions._read_providers] and reads == [session.id]
+
+    flag["on"] = False
+    sent = await session_instructions.with_session_instructions(sent, session)
+    envelope = sent[SESSION_INIT_PAYLOAD_KEY]
+    assert isinstance(envelope, dict) and envelope["session_instructions"] == ""
