@@ -972,7 +972,7 @@ def _capture_deliveries(project_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -
 
     delivered: list[tuple[str, str]] = []
 
-    async def deliver_to_session(app, project, session_id, *, stable_id, text) -> bool:
+    async def deliver_to_session(app, project, session_id, *, stable_id, text, **_) -> bool:
         delivered.append((session_id, text))
         return True
 
@@ -1051,6 +1051,141 @@ async def test_review_routing_follows_the_projects_own_review_stage(
     await project_client.post(f"{path}/comments", json={"text": "Fixed"}, headers=as_worker)
     [(session, to_reviewer)] = await settle()
     assert session == reviewer and "Fixed" in to_reviewer
+
+
+async def _deliver_person_comments(
+    project_app: FastAPI, project_id: str, settle: Any
+) -> list[tuple[str, str]]:
+    """Run one pass of the notification worker, which hands people's comments to agents."""
+    notifications = project_app.state.project_ticket_notifications
+    await notifications._deliver_project(project_app, project_id, digest_due=False)
+    return await settle()
+
+
+@pytest.mark.parametrize(
+    ("copied", "copy_label"),
+    [
+        ("lead", "omnigent.fork.source_id"),
+        ("role", "omnigent.fork.source_id"),
+        ("role", "omnigent.side_chat.source_id"),
+    ],
+)
+async def test_a_persons_copy_of_the_lead_or_a_role_never_takes_comments_meant_for_it(
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    copied: str,
+    copy_label: str,
+) -> None:
+    """A fork or side chat someone made acts like the Lead or role, but isn't the real one.
+
+    After the copy comments on a ticket, a person's reply reaches the real session.
+    """
+    settle = _capture_deliveries(project_app, monkeypatch)
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    builder = (
+        await project_client.post(
+            f"/v1/projects/{created['id']}/identities",
+            json={"name": "Builder", "instructions": "b"},
+        )
+    ).json()["active_session_id"]
+    source = created["main_session_id"] if copied == "lead" else builder
+    conversations = SqlAlchemyConversationStore(db_uri)
+    copy = conversations.create_conversation(title="Fork of a role")
+    conversations.set_conversation_project(copy.id, created["id"])
+    conversations.set_labels(copy.id, {copy_label: source})
+    tickets = f"/v1/projects/{created['id']}/tickets"
+    ticket = (await project_client.post(tickets, json={"title": "Fix it"})).json()
+    path = f"{tickets}/{ticket['id']}"
+    posted = await project_client.post(
+        f"{path}/comments",
+        json={"text": "Here's the plan."},
+        headers={ORCHESTRATION_SOURCE_HEADER: copy.id},
+    )
+    assert posted.status_code == 201, posted.text
+    await settle()
+
+    await project_client.post(f"{path}/comments", json={"text": "Why my fork?"})
+    delivered = await _deliver_person_comments(project_app, created["id"], settle)
+
+    assert copy.id not in {session for session, _ in delivered}
+    if copied == "role":
+        [(session, text)] = delivered
+        assert session == builder and "Why my fork?" in text
+
+
+async def test_a_comment_passes_over_a_session_that_is_no_role_and_not_linked(
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session that only commented isn't one of the ticket's agents; the assignee answers."""
+    settle = _capture_deliveries(project_app, monkeypatch)
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    builder = (
+        await project_client.post(
+            f"/v1/projects/{created['id']}/identities",
+            json={"name": "Builder", "instructions": "b"},
+        )
+    ).json()["active_session_id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    passerby = conversations.create_conversation(title="Someone's chat")
+    conversations.set_conversation_project(passerby.id, created["id"])
+    tickets = f"/v1/projects/{created['id']}/tickets"
+    ticket = (
+        await project_client.post(
+            tickets,
+            json={"title": "Fix it", "labels": [{"key": "assignee", "value": "Builder"}]},
+        )
+    ).json()
+    path = f"{tickets}/{ticket['id']}"
+    posted = await project_client.post(
+        f"{path}/comments",
+        json={"text": "A thought."},
+        headers={ORCHESTRATION_SOURCE_HEADER: passerby.id},
+    )
+    assert posted.status_code == 201, posted.text
+    await settle()
+
+    await project_client.post(f"{path}/comments", json={"text": "Builder, please look."})
+
+    delivered = await _deliver_person_comments(project_app, created["id"], settle)
+    assert [session for session, _ in delivered] == [builder]
+
+
+async def test_a_copy_that_asked_the_open_question_still_gets_the_answer(
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settle = _capture_deliveries(project_app, monkeypatch)
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    conversations = SqlAlchemyConversationStore(db_uri)
+    copy = conversations.create_conversation(title="Fork of Lead")
+    conversations.set_conversation_project(copy.id, created["id"])
+    conversations.set_labels(copy.id, {"omnigent.fork.source_id": created["main_session_id"]})
+    tickets = f"/v1/projects/{created['id']}/tickets"
+    ticket = (await project_client.post(tickets, json={"title": "Fix it"})).json()
+    path = f"{tickets}/{ticket['id']}"
+    asked = await project_client.patch(
+        path,
+        json={
+            "labels": [{"key": "needs-human", "value": "Which option?"}],
+            "comment": "Which option should I take?",
+        },
+        headers={ORCHESTRATION_SOURCE_HEADER: copy.id},
+    )
+    assert asked.status_code == 200, asked.text
+    await settle()
+
+    await project_client.post(f"{path}/comments", json={"text": "Option B."})
+
+    delivered = await _deliver_person_comments(project_app, created["id"], settle)
+    # The Lead may also hear of the ask; the answer itself goes back to the copy that asked.
+    assert [session for session, text in delivered if "Option B." in text] == [copy.id]
 
 
 async def test_a_board_without_a_review_stage_says_so_until_one_is_picked(

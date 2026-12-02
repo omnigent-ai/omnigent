@@ -71,3 +71,22 @@ def assignee_name(labels: Iterable[dict[str, Any]] | None) -> str | None:
         if label.get("key") == ASSIGNEE_LABEL and isinstance(label.get("value"), str):
             return label["value"].strip() or None
     return None
+
+
+def copy_source(labels: dict[str, str] | None) -> str | None:
+    """The session a person's fork or side chat copies, or ``None`` for an ordinary session.
+
+    Sessions the scheduler or an agent started are their own, even when they began as a
+    copy, so a comment keeps reaching them.
+    """
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        FORK_SOURCE_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    labels = labels or {}
+    if SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY in labels or CREATED_BY_SESSION_LABEL_KEY in labels:
+        return None
+    return labels.get(SIDE_CHAT_SOURCE_LABEL_KEY) or labels.get(FORK_SOURCE_LABEL_KEY) or None

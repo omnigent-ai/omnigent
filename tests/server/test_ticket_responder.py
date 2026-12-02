@@ -1,4 +1,7 @@
-from omnigent.server.ticket_responder import ROUTER, assignee_name, responder_order
+import pytest
+
+from omnigent.server.project_ticket_notifications import person_label
+from omnigent.server.ticket_responder import ROUTER, assignee_name, copy_source, responder_order
 
 
 def _order(**overrides):
@@ -52,3 +55,44 @@ def test_assignee_name_reads_the_label() -> None:
     )
     assert assignee_name([{"key": "assignee", "value": ""}]) is None
     assert assignee_name(None) is None
+
+
+@pytest.mark.parametrize(
+    ("labels", "source"),
+    [
+        ({"omnigent.fork.source_id": "lead"}, "lead"),
+        ({"omnigent.side_chat.source_id": "role"}, "role"),
+        # A copy the scheduler or an agent started is a session of its own.
+        (
+            {"omnigent.side_chat.source_id": "role", "omnigent.scheduled_task_initial_run": "r"},
+            None,
+        ),
+        ({"omnigent.fork.source_id": "lead", "omnigent.created_by_session_id": "lead"}, None),
+        ({}, None),
+        (None, None),
+    ],
+)
+def test_copy_source_names_what_a_persons_fork_or_side_chat_copies(labels, source) -> None:
+    assert copy_source(labels) == source
+
+
+class _Names:
+    def __init__(self, names: dict[str, str] | None = None, *, fails: bool = False) -> None:
+        self.names = names or {}
+        self.fails = fails
+
+    def display_names(self, user_ids: list[str]) -> dict[str, str]:
+        if self.fails:
+            raise RuntimeError("directory unavailable")
+        return {user_id: self.names.get(user_id, user_id) for user_id in user_ids}
+
+
+def test_a_turn_names_the_person_by_display_name_and_sign_in_id() -> None:
+    user = "ann@example.com"
+    assert person_label(_Names({user: "Ann Lee"}), user) == "Ann Lee (ann@example.com)"
+    # No name on record, no directory, or a lookup that fails: the sign-in ID alone.
+    assert person_label(_Names(), user) == user
+    assert person_label(None, user) == user
+    assert person_label(_Names(fails=True), user) == user
+    # A name always stays on one line, ahead of the person's own text.
+    assert person_label(_Names({user: "Ann\nLee"}), user) == "Ann Lee (ann@example.com)"

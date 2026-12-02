@@ -60,6 +60,12 @@ _COMPLETED_TICKET_COMMENT = (
 )
 
 
+def _person(event: dict[str, Any]) -> str:
+    """Who made a person's event, as a turn names them, so the agent never has to guess."""
+    person = event.get("person") or event.get("user_id")
+    return str(person) if person else "A person"
+
+
 def ticket_comment_for_worker_message(
     project_id: str, event: dict[str, Any], *, completed: bool = False
 ) -> str:
@@ -70,7 +76,7 @@ def ticket_comment_for_worker_message(
     """
     title = event.get("ticket_title") or ""
     return (
-        f'A person commented on ticket {event["ticket_id"]} "{title}" in project '
+        f'{_person(event)} commented on ticket {event["ticket_id"]} "{title}" in project '
         f"{project_id}, which you are linked to:\n\n"
         f"{event['payload'].get('text', '')}\n\n"
         "You are the one agent asked to answer it; the ticket's other agents were not woken. "
@@ -105,7 +111,8 @@ def ticket_gate_label_for_worker_message(project_id: str, event: dict[str, Any])
         else ""
     )
     return (
-        f'A person added {_gate_labels_text(event)} on ticket {event["ticket_id"]} "{title}" '
+        f"{_person(event)} added {_gate_labels_text(event)} on ticket {event['ticket_id']} "
+        f'"{title}" '
         f"in project {project_id}, which you are linked to.{cleared}\n\n"
         "Carry on with the step that waited on it: for example, hand the approved SHA to "
         "whoever lands it, or retry the gate check. You are the one agent woken for it. "
@@ -119,7 +126,8 @@ def ticket_gate_label_for_merger_message(
     """The Merger's turn when a person's sign-off unblocks a ticket's approved commit."""
     title = event.get("ticket_title") or ""
     return (
-        f'A person added {_gate_labels_text(event)} on ticket {event["ticket_id"]} "{title}" '
+        f"{_person(event)} added {_gate_labels_text(event)} on ticket {event['ticket_id']} "
+        f'"{title}" '
         f"in project {project_id}. Its approved commit is `{approved}`. If it is waiting in "
         "your landing stack on that sign-off, check every gate again and continue landing it."
     )

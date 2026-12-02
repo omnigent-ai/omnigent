@@ -30,12 +30,19 @@ from omnigent.server.project_router import (
 )
 from omnigent.server.session_delivery import deliver_to_session
 from omnigent.server.startup_inputs import ManagedStartupInputs
-from omnigent.server.ticket_responder import ROUTER, assignee_name, responder_order
+from omnigent.server.ticket_responder import (
+    ROUTER,
+    assignee_name,
+    copy_source,
+    responder_order,
+)
 from omnigent.server.ticket_review import APPROVED_LABEL, REVIEWER_NAME
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 
 _logger = logging.getLogger(__name__)
+# How many copies of copies a comment follows back to the real session.
+_COPY_CHAIN_MAX = 8
 # The persona that lands approved commits; told when a sign-off unblocks one.
 MERGER_NAME = "Merger"
 
@@ -81,6 +88,19 @@ def _batch_stable_id(events: list[dict[str, Any]]) -> str:
         return str(events[0]["id"])
     joined = ",".join(sorted(str(event["id"]) for event in events))
     return hashlib.sha256(joined.encode()).hexdigest()[:32]
+
+
+def person_label(permission_store: Any, user_id: str) -> str:
+    """A person as a turn names them: ``Name (sign-in ID)``, or the sign-in ID alone."""
+    name = user_id
+    if permission_store is not None:
+        try:
+            name = permission_store.display_names([user_id]).get(user_id) or user_id
+        except Exception:
+            _logger.warning("Could not look up the name of %s", user_id, exc_info=True)
+    # One line: the name heads the turn, ahead of the person's own text.
+    name = " ".join(str(name).split()) or user_id
+    return user_id if name == user_id else f"{name} ({user_id})"
 
 
 class ProjectTicketNotifications:
@@ -233,15 +253,17 @@ class ProjectTicketNotifications:
         reviewer = by_name.get(REVIEWER_NAME.casefold())
         wanted = assignee_name(context["labels"])
         assignee = by_name.get(wanted.casefold()) if wanted else None
+        routers = await router_session_ids(app, project)
         order = responder_order(
             linked=session_ids,
-            routers=await router_session_ids(app, project),
+            routers=routers,
             reviewer=reviewer.active_session_id if reviewer else None,
             assignee=assignee.active_session_id if assignee else None,
             asker=context["asker"],
             commenters=context["commenters"],
             in_review=bool(context.get("in_review")),
         )
+        event = {**event, "person": await self._person_label(app, event)}
         text = (
             ticket_gate_label_for_worker_message(project.id, event)
             if _adds_gate_label(event)
@@ -249,9 +271,23 @@ class ProjectTicketNotifications:
                 project.id, event, completed=bool(context.get("completed"))
             )
         )
-        for session_id in order:
-            if session_id is ROUTER:
+        receivers = (
+            {identity.active_session_id for identity in identities if identity.active_session_id}
+            | set(session_ids)
+            | routers
+        )
+        for candidate in order:
+            if candidate is ROUTER:
                 return False
+            session_id = candidate
+            if candidate != context["asker"]:
+                # The session that asked keeps its answer; anyone else must be a real one.
+                real = await self._real_receiver(candidate, receivers)
+                if real is None:
+                    continue
+                if real in routers:
+                    return False
+                session_id = real
             conversation = await asyncio.to_thread(
                 self.inputs.conversations.get_conversation, session_id
             )
@@ -268,6 +304,38 @@ class ProjectTicketNotifications:
                 app, project, session_id, stable_id=stable_id, text=text
             )
         return False
+
+    async def _real_receiver(self, session_id: str, receivers: set[str]) -> str | None:
+        """The session a comment meant for *session_id* should reach, or ``None`` to skip it.
+
+        A fork or side chat a person made of the Lead or of a role acts as that session,
+        but it is a private copy, so the comment goes to the real one. Otherwise only the
+        Lead, a role's own session or a session linked to the ticket may answer.
+
+        :param receivers: The Lead's sessions, the roles' sessions and the linked ones.
+        """
+        seen: set[str] = set()
+        current = session_id
+        while current not in seen and len(seen) < _COPY_CHAIN_MAX:
+            seen.add(current)
+            if current in receivers:
+                return current
+            conversation = await asyncio.to_thread(
+                self.inputs.conversations.get_conversation, current
+            )
+            source = copy_source(conversation.labels) if conversation is not None else None
+            if source is None:
+                return None
+            current = source
+        return None
+
+    async def _person_label(self, app: Any, event: dict[str, Any]) -> str | None:
+        user_id = event.get("user_id")
+        if not isinstance(user_id, str) or not user_id:
+            return None
+        return await asyncio.to_thread(
+            person_label, getattr(app.state, "permission_store", None), user_id
+        )
 
     async def _tell_merger(self, app: Any, project: Project, event: dict[str, Any]) -> None:
         """Wake the Merger when a person's sign-off unblocks a ticket's approved commit."""
@@ -303,7 +371,9 @@ class ProjectTicketNotifications:
             project,
             merger.active_session_id,
             stable_id=stable_id,
-            text=ticket_gate_label_for_merger_message(project.id, event, approved),
+            text=ticket_gate_label_for_merger_message(
+                project.id, {**event, "person": await self._person_label(app, event)}, approved
+            ),
         )
 
     async def _deliver_project(self, app: Any, project_id: str, *, digest_due: bool) -> None:

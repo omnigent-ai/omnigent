@@ -314,6 +314,36 @@ async def test_a_refused_project_read_fails_the_turn_without_retrying():
     assert calls == ["/v1/sessions/refused"]
 
 
+def test_worker_turns_name_the_person_who_commented_or_signed_off():
+    from omnigent.server.project_orchestrator import (
+        ticket_comment_for_worker_message,
+        ticket_gate_label_for_merger_message,
+        ticket_gate_label_for_worker_message,
+    )
+
+    event = {
+        "ticket_id": "t1",
+        "ticket_title": "Decide",
+        "user_id": "ann@example.com",
+        "person": "Ann Lee (ann@example.com)",
+        "payload": {"text": "B", "gate_labels_added": ["risk-ok"]},
+    }
+    assert ticket_comment_for_worker_message("p1", event).startswith(
+        'Ann Lee (ann@example.com) commented on ticket t1 "Decide"'
+    )
+    assert ticket_gate_label_for_worker_message("p1", event).startswith(
+        "Ann Lee (ann@example.com) added `risk-ok` on ticket t1"
+    )
+    assert ticket_gate_label_for_merger_message("p1", event, "a" * 40).startswith(
+        "Ann Lee (ann@example.com) added `risk-ok` on ticket t1"
+    )
+    # Without a looked-up name the sign-in ID still names them; with neither, "A person".
+    del event["person"]
+    assert ticket_comment_for_worker_message("p1", event).startswith("ann@example.com commented")
+    del event["user_id"]
+    assert ticket_comment_for_worker_message("p1", event).startswith("A person commented")
+
+
 def test_worker_turn_says_when_a_comment_cleared_needs_human():
     from omnigent.server.project_orchestrator import ticket_comment_for_worker_message
 

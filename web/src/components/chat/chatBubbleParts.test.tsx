@@ -1562,4 +1562,26 @@ describe("automatic ticket updates", () => {
     expect(screen.getByTestId("message-undelivered")).toHaveTextContent("Not delivered");
     expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
   });
+
+  it("names the person who commented on the card", () => {
+    const notice =
+      `Ann Lee (ann@example.com) commented on ticket ${ticketId} "tabs on project page shift" in project ${"d".repeat(32)}, which you are linked to:\n\n` +
+      "Why did this go to my fork?\n\n" +
+      "You are the one agent asked to answer it; the ticket's other agents were not woken.";
+    const [bubble] = buildUndeliveredBubbles(
+      [{ pendingId: "pending_named", content: [{ type: "input_text", text: notice }] }],
+      "owner@example.com",
+    );
+    render(
+      <MemoryRouter initialEntries={["/c/conv_pd"]}>
+        <ConversationScopeContext.Provider value="conv_pd">
+          <BubbleView bubble={bubble!} isLastAssistant={false} />
+        </ConversationScopeContext.Provider>
+      </MemoryRouter>,
+    );
+    const card = screen.getByTestId("ticket-update-card");
+    expect(card).toHaveTextContent("Ann Lee commented");
+    expect(card).not.toHaveTextContent("A person commented");
+    expect(card).toHaveTextContent("Why did this go to my fork?");
+  });
 });

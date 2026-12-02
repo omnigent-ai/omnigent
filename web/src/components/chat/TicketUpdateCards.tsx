@@ -78,8 +78,11 @@ function digestPhrase(summary: string): string {
 /** What happened, in a few words, beside the stage chip. */
 function eventPhrase(card: TicketUpdateCard): string | null {
   const comment = card.comment;
-  if (card.personNotice?.kind === "comment") return "A person commented";
-  if (card.personNotice?.kind === "signoff") return `A person added ${card.personNotice.labels}`;
+  const notice = card.personNotice;
+  const person = notice?.person;
+  const who = person ? (person.name ?? personName(person.userId)) : "A person";
+  if (notice?.kind === "comment") return `${who} commented`;
+  if (notice?.kind === "signoff") return `${who} added ${notice.labels}`;
   if (card.created) return "New ticket";
   if (comment?.author) return "New comment";
   if (comment?.final) return "Final update";

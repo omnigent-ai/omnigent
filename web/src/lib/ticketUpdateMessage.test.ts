@@ -96,12 +96,34 @@ describe("parseTicketUpdateMessage", () => {
     expect(message?.cards[0]).toMatchObject({
       ticketId: TICKET,
       title: "tabs on project page shift",
-      personNotice: { kind: "comment" },
+      personNotice: { kind: "comment", person: null },
       comment: {
         text: "You might want to spin up a Codex harness.\n\nSecond paragraph.",
         audience: "human",
         author: null,
       },
+    });
+  });
+
+  it.each([
+    [
+      "a display name and sign-in ID",
+      "Ann Lee (ann@example.com)",
+      { name: "Ann Lee", userId: "ann@example.com" },
+    ],
+    ["only a sign-in ID", "ann@example.com", { name: null, userId: "ann@example.com" }],
+  ])("reads who commented when the turn names %s", (_case, who, person) => {
+    const text =
+      `${who} commented on ticket ${TICKET} "Fix it" in project ${PROJECT}, which you are linked to:\n\n` +
+      "Why did this go to my fork?\n\n" +
+      "You are the one agent asked to answer it; the ticket's other agents were not woken.";
+    expect(parseTicketUpdateMessage(text)?.cards[0]).toMatchObject({
+      personNotice: { kind: "comment", person },
+      comment: { text: "Why did this go to my fork?", author: "ann@example.com" },
+    });
+    const signoff = `${who} added \`risk-ok\` on ticket ${TICKET} "Fix it" in project ${PROJECT}, which you are linked to.\n\nCarry on.`;
+    expect(parseTicketUpdateMessage(signoff)?.cards[0]).toMatchObject({
+      personNotice: { kind: "signoff", labels: "risk-ok", person },
     });
   });
 
@@ -127,4 +149,3 @@ describe("parseTicketUpdateMessage", () => {
     expect(parseTicketUpdateMessage("A person commented on ticket 42, can you look?")).toBeNull();
   });
 });
-

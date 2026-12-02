@@ -13,12 +13,14 @@ const SECTION_RE =
 const DIGEST_HEADER_RE = /^Digest of \d+ background updates? /;
 const DIGEST_LINE_RE = /^- ([0-9a-f]{32}) "(.*?)": (.+?)(?: — latest: (.*))?$/;
 const ESCALATION_PREFIX = "No worker linked to this ticket replied";
-// ``ticket_comment_for_worker_message``: the header line, then the comment, then guidance.
+// ``ticket_comment_for_worker_message``: who commented, the comment, then guidance.
 const WORKER_COMMENT_RE =
-  /^A person commented on ticket ([0-9a-f]{32}) "(.*)" in project ([0-9a-f]{32}), which you are linked to:\n\n([\s\S]*?)\n\nYou are the one agent asked to answer it;/;
+  /^(.+?) commented on ticket ([0-9a-f]{32}) "(.*)" in project ([0-9a-f]{32}), which you are linked to:\n\n([\s\S]*?)\n\nYou are the one agent asked to answer it;/;
 // ``ticket_gate_label_for_worker_message`` and ``ticket_gate_label_for_merger_message``.
 const SIGNOFF_RE =
-  /^A person added (.+?) on ticket ([0-9a-f]{32}) "(.*)" in project ([0-9a-f]{32})(?:, which you are linked to)?\./;
+  /^(.+?) added (.+?) on ticket ([0-9a-f]{32}) "(.*)" in project ([0-9a-f]{32})(?:, which you are linked to)?\./;
+// Older servers wrote this instead of naming the person.
+const UNNAMED_PERSON = "A person";
 
 export interface TicketUpdateComment {
   text: string;
@@ -49,7 +51,16 @@ export interface TicketUpdateCard {
   /** A person's comment no worker answered in time. */
   escalated: boolean;
   /** A turn handed to this agent for a person's comment or sign-off label. */
-  personNotice: { kind: "comment" } | { kind: "signoff"; labels: string } | null;
+  personNotice:
+    | { kind: "comment"; person: NoticePerson | null }
+    | { kind: "signoff"; labels: string; person: NoticePerson | null }
+    | null;
+}
+
+/** The person a turn names: a display name when the server has one, and the sign-in ID. */
+export interface NoticePerson {
+  name: string | null;
+  userId: string;
 }
 
 export interface TicketUpdateMessage {
@@ -217,28 +228,42 @@ export function parseTicketUpdateMessage(text: string): TicketUpdateMessage | nu
   return { projectId: header[1]!, cards: [...cards.values()] };
 }
 
+/** The person a turn names, e.g. "Ann Lee (ann@example.com)", or null when it doesn't. */
+function namedPerson(raw: string): NoticePerson | null {
+  if (raw === UNNAMED_PERSON) return null;
+  const withId = / \(([^()]+)\)$/.exec(raw);
+  return withId
+    ? { name: raw.slice(0, withId.index), userId: withId[1]! }
+    : { name: null, userId: raw };
+}
+
 /** A worker's turn for a person's comment or sign-off on one ticket, as one card. */
 function parsePersonNotice(text: string): TicketUpdateMessage | null {
   const comment = WORKER_COMMENT_RE.exec(text);
   if (comment) {
-    const card = emptyCard(comment[1]!);
-    card.title = comment[2]!;
+    const person = namedPerson(comment[1]!);
+    const card = emptyCard(comment[2]!);
+    card.title = comment[3]!;
     card.comment = {
-      text: comment[4]!.trim(),
+      text: comment[5]!.trim(),
       audience: "human",
-      author: null,
+      author: person?.userId ?? null,
       kind: "comment",
       final: false,
     };
-    card.personNotice = { kind: "comment" };
-    return { projectId: comment[3]!, cards: [card] };
+    card.personNotice = { kind: "comment", person };
+    return { projectId: comment[4]!, cards: [card] };
   }
   const signoff = SIGNOFF_RE.exec(text);
   if (signoff) {
-    const card = emptyCard(signoff[2]!);
-    card.title = signoff[3]!;
-    card.personNotice = { kind: "signoff", labels: signoff[1]!.replaceAll("`", "") };
-    return { projectId: signoff[4]!, cards: [card] };
+    const card = emptyCard(signoff[3]!);
+    card.title = signoff[4]!;
+    card.personNotice = {
+      kind: "signoff",
+      labels: signoff[2]!.replaceAll("`", ""),
+      person: namedPerson(signoff[1]!),
+    };
+    return { projectId: signoff[5]!, cards: [card] };
   }
   return null;
 }
