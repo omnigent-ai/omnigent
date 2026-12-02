@@ -362,9 +362,21 @@ class SqlAlchemyProjectStore(ProjectStore):
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
 
         def write(session: Session) -> bool:
-            row = session.get(SqlProject, (current_workspace_id(), project_id))
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
             if row is None or row.user_id != user_id:
                 return False
+            if FACTORY_CONFIG_KEY in decode_config(row.config):
+                from omnigent.factory.identity_store import delete_project_identities_batch
+                from omnigent.factory.ticket_store import DELETE_BATCH
+
+                # Identity writers hold this same parent lock until their inserts commit.
+                if delete_project_identities_batch(session, project_id) == DELETE_BATCH:
+                    raise OmnigentError(
+                        "Project identity cleanup is incomplete; try deleting it again",
+                        code=ErrorCode.CONFLICT,
+                    )
             session.delete(row)
             return True
 
