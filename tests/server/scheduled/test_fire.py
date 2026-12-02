@@ -3847,8 +3847,17 @@ def _running_run(fired_at: int) -> ScheduledTaskRun:
 
 
 @pytest.mark.asyncio
-async def test_continue_records_the_run_once_the_prompt_is_delivered() -> None:
-    """The run does not wait for the turn, so a failed send leaves no run claiming success."""
+async def test_continue_records_the_run_once_the_prompt_is_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run does not wait for the turn, so a failed send leaves no run claiming success.
+
+    The session's runner is released only after the turn the prompt starts settles.
+    """
+    from omnigent.server.scheduled import run_release
+
+    released: list[str] = []
+    monkeypatch.setattr(run_release, "schedule", released.append)
     conv_store = _ExistingConversationStore(_continued_session())
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
     runs_at_dispatch: list[tuple[str, str]] = []
@@ -3865,6 +3874,7 @@ async def test_continue_records_the_run_once_the_prompt_is_delivered() -> None:
     assert [(run["status"], run["conversation_id"]) for run in store.runs] == [
         ("succeeded", "conv_prev")
     ]
+    assert released == ["conv_prev"]
 
 
 @pytest.mark.asyncio

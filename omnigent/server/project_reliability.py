@@ -508,6 +508,8 @@ class ReliabilityLoop:
         self._task: asyncio.Task[None] | None = None
         # Every automation filed in a project, grouped by project, read once per pass.
         self._pass_automations: dict[str, dict[str, Any]] | None = None
+        # When each project's old sessions were last swept; a restart sweeps again.
+        self._retention_swept: dict[str, float] = {}
 
     # -- plumbing ----------------------------------------------------------
 
@@ -681,6 +683,7 @@ class ReliabilityLoop:
         await self._check_automations(project, state, now)
         await self._check_review_stage(project, state)
         await self._retire_branches(project, now)
+        await self._sweep_sessions(project, now)
         if not config.enabled:
             state.tickets.clear()
             state.escalated.clear()
@@ -1529,6 +1532,22 @@ class ReliabilityLoop:
             role_id,
             deleted,
         )
+
+    async def _sweep_sessions(self, project: Any, now: float) -> None:
+        """Archive the project's old run sessions and old Leads; see session_retention."""
+        from omnigent.server import session_retention
+
+        last = self._retention_swept.get(project.id)
+        if last is not None and now - last < session_retention.sweep_seconds():
+            return
+        self._retention_swept[project.id] = now
+        retention = session_retention.for_app(self.app)
+        if retention is None:
+            return
+        grouped = self._pass_automations
+        if grouped is None:
+            grouped = await self._automations_by_project()
+        await retention.sweep(project, grouped.get(project.id, {}), now=now)
 
     async def _automations_by_project(self) -> dict[str, dict[str, Any]]:
         """Every automation filed in a project, whoever owns it: project id -> id -> task."""

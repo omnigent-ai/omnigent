@@ -2632,6 +2632,13 @@ def create_app(
 
         # A session hears when a message it sent another session never reached that agent.
         undelivered_notice.install(app_inst)
+        if scheduled_task_store is not None:
+            from omnigent.server.scheduled import run_release
+
+            # Finished scheduled runs give their runner and harness processes back.
+            run_release.configure(
+                run_release.for_app(app_inst, conversation_store, scheduled_task_store)
+            )
         auto_rollover = None
         reliability_loop = None
         if project_ticket_notifications is not None:
@@ -2659,6 +2666,10 @@ def create_app(
                 await project_ticket_notifications.stop()
             session_pull_requests.install_refresher(None)
             undelivered_notice.uninstall()
+            if scheduled_task_store is not None:
+                from omnigent.server.scheduled import run_release
+
+                run_release.configure(None)
             await pull_request_refresher.aclose()
             if scheduler_start_retry is not None:
                 scheduler_start_retry.cancel()

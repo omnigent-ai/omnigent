@@ -124,6 +124,8 @@ class FakeTickets:
 @pytest.fixture()
 def world(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> SimpleNamespace:
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    # The session sweep has its own tests; these fakes don't model run history.
+    monkeypatch.setenv("OMNIGENT_SESSION_RETENTION_KEEP", "0")
     conversations = FakeConversations()
     conversations.convs["lead"] = FakeConv("lead", updated_at=0)
     conversations.convs["worker"] = FakeConv("worker", updated_at=0)
@@ -1093,3 +1095,26 @@ async def test_the_lead_hears_once_when_its_reviewer_has_no_review_stage(
     await restarted.check_project("p1", None, now=6 * MINUTE)
     await restarted.check_project("p1", None, now=7 * MINUTE)
     assert len(warnings()) == 2 and not restarted.state["p1"].review_stage_warned
+
+
+async def test_old_sessions_are_swept_once_per_window_even_with_reliability_off(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retention is housekeeping, not a nudge, so a project's off switch doesn't stop it."""
+    from omnigent.server import session_retention
+
+    swept: list[float] = []
+
+    class _Retention:
+        async def sweep(self, project: Any, automations: Any, *, now: float) -> None:
+            swept.append(now)
+
+    monkeypatch.setattr(session_retention, "for_app", lambda app: _Retention())
+    monkeypatch.setenv(session_retention.SWEEP_SECONDS_ENV, "600")
+    project = world.projects.get("p1")
+    project.config = {"reliability": {"enabled": False}}
+
+    for minute in (1, 5, 11, 12):
+        await world.loop.check_project("p1", None, now=minute * MINUTE)
+
+    assert swept == [1 * MINUTE, 11 * MINUTE]

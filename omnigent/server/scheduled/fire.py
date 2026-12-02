@@ -110,6 +110,7 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
 )
+from omnigent.server.scheduled import run_release
 from omnigent.server.scheduled.dispatch_scheduler import (
     FireIdentity,
     FireIdentityRevoked,
@@ -1273,6 +1274,8 @@ async def _continue_session(
     finally:
         _PROMPT_SEND_PROGRESS.reset(progress_token)
     await recorder.finish("succeeded", conversation_id=session_id)
+    # The run counts as done once its prompt is in, so the release waits for the turn.
+    run_release.schedule(session_id)
     _logger.info("scheduled fire: task %s continued session %s", task.id, session_id)
 
 

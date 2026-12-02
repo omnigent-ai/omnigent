@@ -394,13 +394,17 @@ def persist_scheduled_run_completion(
         ):
             # The agent hasn't started on the run's prompt, so this idle isn't its end.
             return
-        store.update_run(
+        finished = store.update_run(
             run.id,
             status=run_status,
             finished_at=int(time.time()),
             error=error,
             error_code=error_code,
         )
+        if finished is not None:
+            from omnigent.server.scheduled import run_release
+
+            run_release.schedule_from_thread(conversation_id)
 
     submit("scheduled_run_completion", _transition)
 
