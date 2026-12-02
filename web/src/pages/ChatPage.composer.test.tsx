@@ -4444,6 +4444,21 @@ describe("Composer permission-mode shortcut", () => {
     ]);
   });
 
+  it("outdents a nested list item on Shift+Tab and cycles the mode from a top-level one", async () => {
+    const setMode = spyClaudeSetter();
+    const input = renderClaudeSession("cycle-list");
+    const nested = "  - blah\n    - child";
+    fireEvent.change(input, { target: { value: nested } });
+    (input as HTMLTextAreaElement).setSelectionRange(nested.length, nested.length);
+
+    expect(pressShiftTab(input)).toBe(false);
+    expect(input).toHaveValue("  - blah\n  - child");
+    expect(setMode).not.toHaveBeenCalled();
+    pressShiftTab(input);
+    await waitFor(() => expect(chip()).toHaveTextContent("Auto"));
+    expect(input).toHaveValue("  - blah\n  - child");
+  });
+
   it("leaves Shift+Tab to an open slash menu", () => {
     const setMode = spyClaudeSetter();
     const input = renderClaudeSession("cycle-slash");

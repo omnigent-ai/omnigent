@@ -17,6 +17,8 @@ composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
@@ -129,6 +131,8 @@ composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
@@ -139,7 +143,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -172,7 +176,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # mac native menu enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=⌘ N | aria=Meta+N | editor=Mod-n | matches=true
@@ -193,6 +197,8 @@ composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
@@ -305,6 +311,8 @@ composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
@@ -315,7 +323,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -348,7 +356,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # mac native no-menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=⌘ N | aria=Meta+N | editor=Mod-n | matches=true
@@ -369,6 +377,8 @@ composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
@@ -481,6 +491,8 @@ composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
@@ -491,7 +503,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -524,7 +536,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # mac native no-menu enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=⌘ N | aria=Meta+N | editor=Mod-n | matches=true
@@ -545,6 +557,8 @@ composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
@@ -657,6 +671,8 @@ composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
@@ -667,7 +683,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -700,7 +716,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # mac browser menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=⌘ ⇧ O | aria=Meta+Shift+O | editor=Mod-Shift-o | matches=true
@@ -721,6 +737,8 @@ composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
@@ -833,6 +851,8 @@ composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
@@ -843,7 +863,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -876,7 +896,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # mac browser menu enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=⌘ ⇧ O | aria=Meta+Shift+O | editor=Mod-Shift-o | matches=true
@@ -897,6 +917,8 @@ composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
@@ -1009,6 +1031,8 @@ composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
@@ -1019,7 +1043,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -1052,7 +1076,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # mac browser no-menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=⌘ ⇧ O | aria=Meta+Shift+O | editor=Mod-Shift-o | matches=true
@@ -1073,6 +1097,8 @@ composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
@@ -1185,6 +1211,8 @@ composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
@@ -1195,7 +1223,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -1228,7 +1256,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # mac browser no-menu enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=⌘ ⇧ O | aria=Meta+Shift+O | editor=Mod-Shift-o | matches=true
@@ -1249,6 +1277,8 @@ composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
@@ -1361,6 +1391,8 @@ composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
@@ -1371,7 +1403,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -1404,7 +1436,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # other native menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=Ctrl N | aria=Control+N | editor=Mod-n | matches=true
@@ -1425,6 +1457,8 @@ composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl �
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
@@ -1537,6 +1571,8 @@ composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
@@ -1547,7 +1583,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -1580,7 +1616,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # other native menu enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=Ctrl N | aria=Control+N | editor=Mod-n | matches=true
@@ -1601,6 +1637,8 @@ composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
@@ -1713,6 +1751,8 @@ composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
@@ -1723,7 +1763,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -1756,7 +1796,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # other native no-menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=Ctrl N | aria=Control+N | editor=Mod-n | matches=true
@@ -1777,6 +1817,8 @@ composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl �
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
@@ -1889,6 +1931,8 @@ composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
@@ -1899,7 +1943,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -1932,7 +1976,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # other native no-menu enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=Ctrl N | aria=Control+N | editor=Mod-n | matches=true
@@ -1953,6 +1997,8 @@ composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
@@ -2065,6 +2111,8 @@ composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
@@ -2075,7 +2123,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -2108,7 +2156,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # other browser menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=Ctrl ⇧ O | aria=Control+Shift+O | editor=Mod-Shift-o | matches=true
@@ -2129,6 +2177,8 @@ composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl �
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
@@ -2241,6 +2291,8 @@ composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
@@ -2251,7 +2303,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -2284,7 +2336,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # other browser menu enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=Ctrl ⇧ O | aria=Control+Shift+O | editor=Mod-Shift-o | matches=true
@@ -2305,6 +2357,8 @@ composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
@@ -2417,6 +2471,8 @@ composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
@@ -2427,7 +2483,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -2460,7 +2516,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # other browser no-menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=Ctrl ⇧ O | aria=Control+Shift+O | editor=Mod-Shift-o | matches=true
@@ -2481,6 +2537,8 @@ composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl �
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
@@ -2593,6 +2651,8 @@ composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
@@ -2603,7 +2663,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -2636,7 +2696,7 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 # other browser no-menu enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=Ctrl ⇧ O | aria=Control+Shift+O | editor=Mod-Shift-o | matches=true
@@ -2657,6 +2717,8 @@ composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
+composer.indentListItem | Indent list item | group=chats | chords=key:Tab | keys=Tab | aria=Tab | editor=Tab | matches=true
+composer.outdentListItem | Outdent list item | group=chats | chords=shift+key:Tab | keys=⇧ Tab | aria=Shift+Tab | editor=Shift-Tab | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
 composer.nextPrompt | Recall next prompt | group=chats | chords=key:ArrowDown | keys=↓ | aria=ArrowDown | editor=ArrowDown | matches=true
 approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+exact+altgr | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
@@ -2769,6 +2831,8 @@ composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
+composer.indentListItem | search=composer.indentListItem,slash.apply
+composer.outdentListItem | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
@@ -2779,7 +2843,7 @@ question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.can
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
-composer.cyclePermissionMode | search=composer.cyclePermissionMode
+composer.cyclePermissionMode | search=composer.cyclePermissionMode,composer.outdentListItem
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
@@ -2812,5 +2876,5 @@ terminal.splitRight | search=terminal.splitRight
 terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
-slash.apply | search=slash.apply
+slash.apply | search=composer.indentListItem,slash.apply
 slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss

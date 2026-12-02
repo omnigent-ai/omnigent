@@ -395,6 +395,19 @@ const APP_BINDINGS = {
     // Plain Enter already is a newline when ⌘↵ sends, so only the other mode lists it.
     advertised: (environment) => !environment.submitWithModEnter,
   },
+  // Only on a list item that can move; elsewhere Tab and Shift+Tab keep their meaning.
+  "composer.indentListItem": {
+    handler: COMPOSER_KEYS,
+    group: "chats",
+    label: "Indent list item",
+    chords: () => [{ key: "Tab" }],
+  },
+  "composer.outdentListItem": {
+    handler: COMPOSER_KEYS,
+    group: "chats",
+    label: "Outdent list item",
+    chords: () => [{ shift: true, key: "Tab" }],
+  },
   "composer.previousPrompt": {
     handler: COMPOSER_KEYS,
     group: "chats",

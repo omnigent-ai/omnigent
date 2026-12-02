@@ -108,6 +108,8 @@ export const GOLDEN_ROWS: readonly GoldenRow[] = [
   /* 67 */ row("Previous session", "⌃ ⇧ Tab", "Ctrl ⇧ Tab"),
   /* 68 */ row("Next session", "⌃ ⌥ ⇧ ↓", "Ctrl Alt ⇧ ↓"),
   /* 69 */ row("Previous session", "⌃ ⌥ ⇧ ↑", "Ctrl Alt ⇧ ↑"),
+  /* 70 */ row("Indent list item", "Tab", "Tab"),
+  /* 71 */ row("Outdent list item", "⇧ Tab", "⇧ Tab"),
 ];
 
 /**
@@ -137,35 +139,35 @@ export const GOLDEN_GROUPS: Record<string, GoldenGroup | null> = {
   },
   "In chats: -": {
     title: "In chats",
-    rows: [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+    rows: [6, 7, 8, 70, 71, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
   },
   "In chats: submitWithModEnter": {
     title: "In chats",
-    rows: [39, 40, 41, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+    rows: [39, 40, 41, 70, 71, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
   },
   "In chats: preventsKeyboardSubmit": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22],
+    rows: [70, 71, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22],
   },
   "In chats: submitWithModEnter+preventsKeyboardSubmit": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22],
+    rows: [70, 71, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22],
   },
   "In chats: alwaysSteer": {
     title: "In chats",
-    rows: [6, 64, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+    rows: [6, 64, 8, 70, 71, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
   },
   "In chats: submitWithModEnter+alwaysSteer": {
     title: "In chats",
-    rows: [39, 65, 41, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+    rows: [39, 65, 41, 70, 71, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
   },
   "In chats: preventsKeyboardSubmit+alwaysSteer": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22],
+    rows: [70, 71, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22],
   },
   "In chats: submitWithModEnter+preventsKeyboardSubmit+alwaysSteer": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22],
+    rows: [70, 71, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22],
   },
   "Navigation: -": { title: "Navigation", rows: [23] },
   "Navigation: native": { title: "Navigation", rows: [33] },

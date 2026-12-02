@@ -1,0 +1,74 @@
+import { describe, expect, it } from "vitest";
+import { composerListIndentEdit } from "./composerListIndent";
+
+/** Apply Tab (or Shift+Tab) with the caret at `|` and return the text with the caret marked. */
+function press(draft: string, outdent = false): string | null {
+  const caret = draft.indexOf("|");
+  const value = draft.replace("|", "");
+  const edit = composerListIndentEdit(value, caret, caret, outdent);
+  if (edit === null) return null;
+  const next = value.slice(0, edit.start) + edit.text + value.slice(edit.end);
+  expect(edit.selectionStart).toBe(edit.selectionEnd);
+  return next.slice(0, edit.selectionStart) + "|" + next.slice(edit.selectionStart);
+}
+
+describe("composerListIndentEdit", () => {
+  it.each([
+    ["bullet under its sibling's text", "  - blah\n  - |", "  - blah\n    - |"],
+    ["star bullet", "* one\n* tw|o", "* one\n  * tw|o"],
+    ["numbered item, restarting at 1", "  1. one\n  2. two|", "  1. one\n     1. two|"],
+    ["parenthesis numbering", "1) one\n2) |", "1) one\n   1) |"],
+    ["into an existing child list", "  - a\n    - x\n  - b|", "  - a\n    - x\n    - b|"],
+    [
+      "continuing a numbered child list",
+      "1. a\n   1. x\n   2. y\n2. b|",
+      "1. a\n   1. x\n   2. y\n   3. b|",
+    ],
+    ["past an indented continuation line", "  - a\n    more\n  - b|", "  - a\n    more\n    - b|"],
+    ["across a blank line", "  - a\n\n  - b|", "  - a\n\n    - b|"],
+    ["a second level", "- a\n  - b\n  - c|", "- a\n  - b\n    - c|"],
+    ["with the caret before the marker", "  - a\n|  - b", "  - a\n    - |b"],
+  ])("nests a %s", (_case, draft, expected) => {
+    expect(press(draft)).toBe(expected);
+  });
+
+  it.each([
+    ["the first item of a list", "  - |"],
+    ["the first child under its parent", "- a\n  - |"],
+    ["an item after a paragraph", "  - a\nIntro\n  - b|"],
+    ["plain text", "hello|"],
+    ["a marker without a space", "-|"],
+    ["an empty draft", "|"],
+  ])("leaves Tab alone on %s", (_case, draft) => {
+    expect(press(draft)).toBeNull();
+  });
+
+  it.each([
+    ["bullet to its parent's level", "  - a\n    - b|", "  - a\n  - b|"],
+    ["numbered item, continuing the parent's numbering", "1. a\n   1. x|", "1. a\n2. x|"],
+    ["past nested siblings", "- a\n  - x\n    - deep\n  - y|", "- a\n  - x\n    - deep\n- y|"],
+    ["a bullet into a numbered parent list", "1. a\n   - b|", "1. a\n2. b|"],
+  ])("outdents a %s", (_case, draft, expected) => {
+    expect(press(draft, true)).toBe(expected);
+  });
+
+  it.each([
+    ["a top-level item", "  - a\n  - b|"],
+    ["an indented item with no parent", "    - a|"],
+    ["an item after a paragraph", "- a\nIntro\n  - b|"],
+    ["plain text", "  indented text|"],
+  ])("leaves Shift+Tab alone on %s", (_case, draft) => {
+    expect(press(draft, true)).toBeNull();
+  });
+
+  it("keeps a selection within the item and moves it with the text", () => {
+    const value = "  - a\n  - pick me";
+    const edit = composerListIndentEdit(value, value.indexOf("pick"), value.length, false);
+    expect(edit).toMatchObject({ text: "    -", selectionStart: 12, selectionEnd: 19 });
+  });
+
+  it("leaves a selection across lines alone", () => {
+    const value = "  - a\n  - b";
+    expect(composerListIndentEdit(value, 4, value.length, false)).toBeNull();
+  });
+});

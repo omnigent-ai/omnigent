@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import { cn } from "@/lib/utils";
 import { insertComposerText } from "@/lib/composerText";
+import { composerListIndentEdit } from "@/components/composer/composerListIndent";
 import {
   COMPOSER_INPUT_ID_ATTRIBUTE,
   COMPOSER_INPUT_MARKER,
@@ -84,6 +85,8 @@ export interface ComposerKeyIntent {
   shouldSubmitFromKeyboard: boolean;
   shouldPreferSendOverCompletion: boolean;
   shouldSteerAllFromKeyboard: boolean;
+  /** Tab or Shift+Tab will indent or outdent a list item unless the handler prevents it. */
+  takesListIndentKey: boolean;
 }
 
 /** Input props for a composer that only ever renders today's textarea. */
@@ -443,8 +446,8 @@ export function useCollapsedWorkspaceLabels(barRef: RefObject<HTMLElement | null
 type ComposerKeyboard = ChatComposerBaseProps["keyboard"];
 
 /**
- * The composer's own keys, shared by every engine: ⌥↵ newlines, list continuation, and the
- * send intent handed to `onKeyDown`.
+ * The composer's own keys, shared by every engine: ⌥↵ newlines, list continuation and
+ * indentation, and the send intent handed to `onKeyDown`.
  */
 function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
   event: Event,
@@ -470,6 +473,16 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
     event.key === " " && !event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey
       ? composerListStartEdit(event.currentTarget)
       : null;
+  const target = event.currentTarget;
+  const listIndentEdit =
+    event.key === "Tab" && !event.altKey && !event.metaKey && !event.ctrlKey
+      ? composerListIndentEdit(
+          target.value,
+          target.selectionStart,
+          target.selectionEnd,
+          event.shiftKey,
+        )
+      : null;
   const shouldSubmitFromKeyboard = isComposerSendKey(
     keyEvent,
     keyboard.submitWithModEnter,
@@ -484,8 +497,17 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
     shouldSubmitFromKeyboard,
     shouldPreferSendOverCompletion: keyboard.submitWithModEnter && shouldSubmitFromKeyboard,
     shouldSteerAllFromKeyboard,
+    takesListIndentKey: listIndentEdit !== null,
   });
   if (event.defaultPrevented) return;
+  if (listIndentEdit) {
+    event.preventDefault();
+    const { start, end, text, selectionStart, selectionEnd } = listIndentEdit;
+    if (insertComposerText(target, text, start, end, { separateUndo: true })) {
+      target.setSelectionRange(selectionStart, selectionEnd);
+    }
+    return;
+  }
   const edit = listStartEdit ?? listEdit;
   if (edit) {
     event.preventDefault();

@@ -148,7 +148,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `permission-mode-hotkey`: Shift+Tab in the in-session composer for Claude,
   Codex, and Devin native sessions steps through every mode in the chip's menu,
   including Full Access and Dangerous, wrapping while the chip is clickable. States:
-  slash/mention menu acting on Tab, chip disabled, session in a mode the chip can't switch back to
+  slash/mention menu acting on Tab, nested list item (Shift+Tab outdents it), chip disabled, session in a mode the chip can't switch back to
   (Codex read-only, Claude Don't ask; menu only), change in flight (Shift+Tab
   holds focus without sending another request; Tab still moves focus forward), change
   refused or failed (next press moves past it, or retries it when it is the only
@@ -346,7 +346,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   to New session; Start waits for an authorized, current selection.
 - `list-formatting`: typing `-`, `*`, `1.` or `1)` then Space at the start of a
   line indents it as a list item; the newline gesture continues the list
-  (numbers increment) and ends it after an empty item.
+  (numbers increment) and ends it after an empty item. Tab on a list item nests
+  it under the item above (a nested numbered item starts at 1), and Shift+Tab
+  moves a nested item back to its parent's level, continuing that list. The
+  caret and focus stay put. Tab on a list's first item, Shift+Tab on a
+  top-level item, and either key outside a list keep their usual meaning
+  (focus, or the permission-mode step). An open slash or "@" menu takes Tab first.
 - `focus-hotkey`: Ctrl+Shift+L focuses the in-session message box from anywhere
   in the session view (not on mobile).
 - `new-session-hotkey`: ⌘+Shift+O on macOS or Ctrl+Shift+O on Windows/Linux
@@ -1151,7 +1156,12 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   type an item, press Shift+Enter and expect ` 2.` on the next line; press
   Shift+Enter on the empty item and expect the marker removed. With Enter as
   the send gesture, plain Enter still sends a list; with Mod+Enter chosen,
-  plain Enter continues it.
+  plain Enter continues it. Indentation: `web/src/components/composer/composerListIndent.test.ts`
+  and the Tab cases in `ChatComposer.test.tsx`, `ChatPage.composer.test.tsx`
+  and `SideChatPane.test.tsx`. Manually: type `- blah`, Shift+Enter, press Tab
+  and expect the new bullet nested under `blah`; Shift+Tab brings it back. In
+  a Claude or Codex native session, Shift+Tab on the nested bullet outdents it
+  without changing the permission chip.
 - **`model-picker` and `focus-hotkey`, keyboard:** no browser-level coverage;
   component tests `web/src/hooks/useModelPickerHotkey.test.tsx` and
   `web/src/hooks/useFocusComposerHotkey.test.tsx`. Manually: in a session and on

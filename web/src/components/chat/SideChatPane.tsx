@@ -1486,7 +1486,12 @@ function SideChatComposer({
     if (event.currentTarget === tailTextareaRef.current && handleTokenBackspace(event)) return;
     if (slashCompletion.handleKey(event, intent)) return;
     // Only a grid cell has a permission chip; a side chat leaves Shift+Tab to the browser.
-    if (isPermissionModeCycleKey(event) && gridComposer?.cyclePermissionMode?.()) {
+    // In a nested list item Shift+Tab outdents it instead.
+    if (
+      !intent.takesListIndentKey &&
+      isPermissionModeCycleKey(event) &&
+      gridComposer?.cyclePermissionMode?.()
+    ) {
       event.preventDefault();
       return;
     }

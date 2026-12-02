@@ -603,3 +603,25 @@ describe("a switch deferred when the session changes", () => {
     expect(engineOf(composerInput())).toBe("codemirror");
   });
 });
+
+describe("list indentation on each engine", () => {
+  it.each(["textarea", "codemirror"] as const)(
+    "nests a list item on Tab and outdents it on Shift+Tab in the %s",
+    async (engine) => {
+      await loadedCodeMirror();
+      const draft = "  - blah\n  - child";
+      render(<Harness engine={engine} initial={draft} />);
+      const input = composerInput();
+      expect(engineOf(input)).toBe(engine);
+      const target = composerTargetOf(input)!;
+      act(() => target.setSelectionRange(draft.length, draft.length));
+
+      expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
+      expect(target.value).toBe("  - blah\n    - child");
+      expect(target.selectionStart).toBe(target.value.length);
+      expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(false);
+      expect(target.value).toBe(draft);
+      expect(target.selectionStart).toBe(draft.length);
+    },
+  );
+});

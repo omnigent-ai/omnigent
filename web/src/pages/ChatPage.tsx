@@ -4527,6 +4527,7 @@ function ComposerImpl(
       shouldSubmitFromKeyboard,
       shouldPreferSendOverCompletion,
       shouldSteerAllFromKeyboard,
+      takesListIndentKey,
     }: ComposerKeyIntent,
   ) => {
     // Mod+Enter inverts Always steer mid-turn: with it on, the draft waits in the
@@ -4555,7 +4556,8 @@ function ComposerImpl(
     // submission.
     if (slashCompletion.handleKey(e, { shouldPreferSendOverCompletion })) return;
 
-    if (isPermissionModeCycleKey(e) && cyclePermissionMode()) {
+    // In a nested list item Shift+Tab outdents it instead.
+    if (!takesListIndentKey && isPermissionModeCycleKey(e) && cyclePermissionMode()) {
       e.preventDefault();
       return;
     }

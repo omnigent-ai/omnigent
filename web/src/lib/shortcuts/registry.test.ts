@@ -53,6 +53,8 @@ describe("shortcut registry", () => {
       "composer.sendWithQueue",
       "composer.newLine",
       "composer.newLineWithAlt",
+      "composer.indentListItem",
+      "composer.outdentListItem",
       "composer.previousPrompt",
       "composer.nextPrompt",
       "approval.accept",

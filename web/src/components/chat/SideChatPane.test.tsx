@@ -1708,6 +1708,20 @@ describe("unsent composer state survives the pane moving", () => {
     expect(fireEvent.keyDown(screen.getByTestId("side-chat-input"), shiftTabInit)).toBe(true);
     expect(cyclePermissionMode).toHaveBeenCalledTimes(2);
   });
+
+  it("outdents a nested list item in a grid cell instead of stepping its permission mode", () => {
+    const cyclePermissionMode = vi.fn(() => true);
+    renderPane(
+      <SideChatPane childId={childId} fullSession gridComposer={{ cyclePermissionMode }} />,
+    );
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    const nested = "  - blah\n    - child";
+    fireEvent.change(input, { target: { value: nested } });
+    input.setSelectionRange(nested.length, nested.length);
+    expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(input).toHaveValue("  - blah\n  - child");
+    expect(cyclePermissionMode).not.toHaveBeenCalled();
+  });
 });
 
 describe("grid cell composer shares its session's draft", () => {
