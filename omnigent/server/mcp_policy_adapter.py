@@ -141,7 +141,11 @@ class McpPolicyAdapter:
         async def execute(arguments: dict[str, Any]) -> dict[str, Any]:
             if context.service is None:
                 return await request.app.state.factory.call_tool(
-                    context.conversation, params["name"], arguments, context.policy_actor
+                    context.conversation,
+                    params["name"],
+                    arguments,
+                    context.policy_actor,
+                    request=request,
                 )
             return await execute_registry_tool(
                 request,
