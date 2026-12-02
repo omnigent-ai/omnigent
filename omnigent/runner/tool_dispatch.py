@@ -111,6 +111,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
 from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_MAX_CHARS,
+    SysSessionMessageStatusTool,
     SysSessionMessageTool,
     peer_session_messaging_enabled,
 )
@@ -551,6 +552,7 @@ _BROWSER_TIMEOUT_ERROR = (
 _NATIVE_RELAY_BUILTIN_TOOLS = (
     {
         SysSessionMessageTool.name(),
+        SysSessionMessageStatusTool.name(),
         SysSessionReloadToolsTool.name(),
         SysProjectOrchestratorRolloverTool.name(),
     }
@@ -702,6 +704,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionGetInfoTool,
             SysSessionRenameTool,
             SysSessionMessageTool,
+            SysSessionMessageStatusTool,
             SysSessionReloadToolsTool,
             SysProjectOrchestratorRolloverTool,
             SysProjectListTool,
@@ -716,7 +719,10 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysAddPolicyTool,
             SysPolicyRegistryTool,
         ):
-            if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
+            if (
+                _cls in (SysSessionMessageTool, SysSessionMessageStatusTool)
+                and not peer_session_messaging_enabled()
+            ):
                 continue
             fallback_schema = _string_object_dict(_cls().get_schema())
             if fallback_schema is None:
@@ -1064,6 +1070,7 @@ async def _fitted_discovery_result(
 _ALL_LOCAL_TOOLS = (
     {
         SysSessionMessageTool.name(),
+        SysSessionMessageStatusTool.name(),
         SysSessionReloadToolsTool.name(),
         SysProjectOrchestratorRolloverTool.name(),
     }
@@ -8339,6 +8346,10 @@ async def execute_tool(
             from omnigent.runner.session_message import execute_message_tool
 
             output = await execute_message_tool(args, server_client, conversation_id)
+        elif tool_name == SysSessionMessageStatusTool.name():
+            from omnigent.runner.session_message import execute_message_status_tool
+
+            output = await execute_message_status_tool(args, server_client)
         elif tool_name == SysSessionReloadToolsTool.name():
             from omnigent.runner.session_reload import execute_reload_tools_tool
 

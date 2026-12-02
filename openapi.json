@@ -6836,6 +6836,70 @@
         "title": "OutputTextDeltaEvent",
         "type": "object"
       },
+      "PendingInputStatusResponse": {
+        "description": "What became of one queued message, as far as the answering server process knows.",
+        "properties": {
+          "pending_id": {
+            "description": "The id the send returned, e.g. `\"pending_a1b2c3\"`.",
+            "title": "Pending Id",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Short cause code for a message that was not delivered.",
+            "title": "Reason"
+          },
+          "settled_seconds_ago": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Seconds since it was delivered or given up on.",
+            "title": "Settled Seconds Ago"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How far a queued message got, e.g. `\"forward_accepted\"`.",
+            "title": "Stage"
+          },
+          "status": {
+            "description": "`queued` while it waits for the agent, `delivered` once the agent recorded it, `not_delivered` when it can no longer arrive, or `unknown` when this process has no record of it (too old, or a restart since).",
+            "enum": [
+              "queued",
+              "delivered",
+              "not_delivered",
+              "unknown"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pending_id",
+          "status"
+        ],
+        "title": "PendingInputStatusResponse",
+        "type": "object"
+      },
       "PermissionObject": {
         "description": "API representation of a session permission grant.",
         "properties": {
@@ -34942,6 +35006,58 @@
           }
         },
         "summary": "Get Session Owner",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/pending-inputs/{pending_id}": {
+      "get": {
+        "description": "Whether a message queued for this session reached its agent.\n\nAnswers from this server process's memory, so after a restart, or for a\nmessage settled hours ago, the status is `unknown`.",
+        "operationId": "get_pending_input_status_v1_sessions__session_id__pending_inputs__pending_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "pending_id",
+            "required": true,
+            "schema": {
+              "title": "Pending Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingInputStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Pending Input Status",
         "tags": [
           "sessions"
         ]

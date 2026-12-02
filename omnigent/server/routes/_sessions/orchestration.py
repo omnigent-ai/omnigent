@@ -3798,6 +3798,15 @@ async def _persist_external_conversation_item_unlocked(
     # go back into play.
     _release_drained_inputs(session_id, [*skipped_pending, *uncertain_pending, drained])
     _restore_drained_inputs(session_id, held_older, None)
+    if drained is not None:
+        pending_inputs.record_outcome(session_id, drained.pending_id, pending_inputs.DELIVERED)
+    for skipped in skipped_pending:
+        pending_inputs.record_outcome(
+            session_id,
+            skipped.pending_id,
+            pending_inputs.NOT_DELIVERED,
+            skipped.reason_code or "not_recorded_by_harness",
+        )
     # Typed in the terminal: no queued message, not even by position, matched it.
     if (
         on_direct_input is not None
@@ -4294,6 +4303,12 @@ async def _settle_undelivered_native_input(
         )
         pending_inputs.restore(session_id, drained)
         return
+    pending_inputs.record_outcome(
+        session_id,
+        drained.pending_id,
+        pending_inputs.NOT_DELIVERED,
+        reason_code or "reported_undelivered",
+    )
     if not persisted[0].deduplicated:
         log_input_event(
             _logger,
@@ -4365,6 +4380,10 @@ async def _commit_undelivered_input_content(
             extra={"session_id": session_id},
         )
         return
+    if pending_id is not None:
+        pending_inputs.record_outcome(
+            session_id, pending_id, pending_inputs.NOT_DELIVERED, "reported_undelivered"
+        )
     if not persisted[0].deduplicated:
         log_input_event(
             _logger,

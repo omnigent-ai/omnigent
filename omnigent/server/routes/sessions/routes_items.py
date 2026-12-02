@@ -15,6 +15,7 @@ from fastapi import (
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.errors import StaleCursorError
+from omnigent.runtime import pending_inputs
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -63,6 +64,7 @@ from omnigent.server.schemas import (
     ChildSessionList,
     FailedInputActionResponse,
     PaginatedList,
+    PendingInputStatusResponse,
     SessionItemList,
     SideChatList,
     SideChatSummary,
@@ -588,6 +590,26 @@ def register_items_routes(
         startup = await _startup_inputs_for(request, session_id)
         return FailedInputActionResponse(
             changed=await startup.retry_one(request.app, session_id, pending_id)
+        )
+
+    @router.get(
+        "/sessions/{session_id}/pending-inputs/{pending_id}",
+        response_model=PendingInputStatusResponse,
+    )
+    async def get_pending_input_status(
+        request: Request, session_id: str, pending_id: str
+    ) -> PendingInputStatusResponse:
+        """Whether a message queued for this session reached its agent.
+
+        Answers from this server process's memory, so after a restart, or for a
+        message settled hours ago, the status is ``unknown``.
+        """
+        user_id = _get_user_id(request, auth_provider)
+        await _require_access(
+            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+        )
+        return PendingInputStatusResponse(
+            pending_id=pending_id, **pending_inputs.delivery_status(session_id, pending_id)
         )
 
     @router.delete(

@@ -1,6 +1,7 @@
 """Adapt peer messages to the existing session event API."""
 
 import json
+import re
 from typing import Any
 
 import httpx
@@ -68,3 +69,32 @@ async def execute_message_tool(
         return json.dumps(
             {"error": "Delivery could not be confirmed; do not automatically resend"}
         )
+
+
+_PENDING_ID_RE = re.compile(r"pending_[0-9a-f]{32}")
+
+
+async def execute_message_status_tool(
+    args: dict[str, Any], client: httpx.AsyncClient | None
+) -> str:
+    """Read what became of a message this session sent another session."""
+    try:
+        target = normalize_session_id(args.get("session_id"))
+    except ValueError:
+        return json.dumps({"error": "Provide the session_id the message was sent to (not `lead`)"})
+    pending_id = args.get("pending_id")
+    if not isinstance(pending_id, str) or not _PENDING_ID_RE.fullmatch(pending_id):
+        return json.dumps({"error": "Provide the pending_id sys_session_message returned"})
+    if client is None:
+        return json.dumps({"error": "Checking a message requires an authenticated runner"})
+    try:
+        response = await client.get(
+            f"/v1/sessions/{target}/pending-inputs/{pending_id}", timeout=30
+        )
+    except httpx.HTTPError:
+        return json.dumps({"error": "The server did not answer; try again shortly"})
+    if response.is_error:
+        return json.dumps(
+            {"error": "Could not read the message's status", "detail": response.text[:1000]}
+        )
+    return response.text

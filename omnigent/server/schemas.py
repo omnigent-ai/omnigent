@@ -2900,6 +2900,26 @@ class FailedInputActionResponse(BaseModel):
     changed: bool
 
 
+class PendingInputStatusResponse(BaseModel):
+    """
+    What became of one queued message, as far as the answering server process knows.
+
+    :param pending_id: The id the send returned, e.g. ``"pending_a1b2c3"``.
+    :param status: ``queued`` while it waits for the agent, ``delivered`` once the
+        agent recorded it, ``not_delivered`` when it can no longer arrive, or
+        ``unknown`` when this process has no record of it (too old, or a restart since).
+    :param stage: How far a queued message got, e.g. ``"forward_accepted"``.
+    :param reason: Short cause code for a message that was not delivered.
+    :param settled_seconds_ago: Seconds since it was delivered or given up on.
+    """
+
+    pending_id: str
+    status: Literal["queued", "delivered", "not_delivered", "unknown"]
+    stage: str | None = None
+    reason: str | None = None
+    settled_seconds_ago: int | None = None
+
+
 class ResetSessionModelOverrideRequest(BaseModel):
     """Reset a launch-time model selection only while that selection is current."""
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import httpx
 
 from omnigent.harness_aliases import is_native_harness
@@ -123,8 +125,24 @@ def project_lead_charter_instruction(charter: object) -> str | None:
     )
 
 
+_logger = logging.getLogger(__name__)
+
+# Every turn reads the session's project fields before it reaches the harness. A server
+# too slow for the first read gets one longer try, so a busy server doesn't cost a turn.
+SNAPSHOT_TIMEOUT_S = 5.0
+SNAPSHOT_RETRY_TIMEOUT_S = 20.0
+
+
+def _server_briefly_unavailable(exc: httpx.HTTPError) -> bool:
+    """Whether *exc* is a slow, unreachable or overloaded server rather than a refusal."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status >= 500 or status in (408, 429)
+    return isinstance(exc, httpx.TransportError)
+
+
 async def _project_session_snapshot(
-    server_client: httpx.AsyncClient, session_id: str
+    server_client: httpx.AsyncClient, session_id: str, *, timeout: float = SNAPSHOT_TIMEOUT_S
 ) -> dict[str, object] | None:
     """Read the session's project fields, or ``None`` when the session is gone."""
     response = await server_client.get(
@@ -136,7 +154,7 @@ async def _project_session_snapshot(
             "include_usage": "false",
             "include_project_mandate": "true",
         },
-        timeout=5.0,
+        timeout=timeout,
     )
     if response.status_code == 404:
         return None
@@ -201,6 +219,8 @@ async def project_instructions(
     server_client: httpx.AsyncClient | None,
     session_id: str,
     spec: AgentSpec | None,
+    *,
+    timeout: float = SNAPSHOT_TIMEOUT_S,
 ) -> str | None:
     """Resolve project guidance and the role from the session, never its agent or title.
 
@@ -212,7 +232,7 @@ async def project_instructions(
     """
     if server_client is None or spec is None:
         return None
-    snapshot = await _project_session_snapshot(server_client, session_id)
+    snapshot = await _project_session_snapshot(server_client, session_id, timeout=timeout)
     if snapshot is None:
         return None
     record_session_snapshot(session_id, snapshot)
@@ -256,10 +276,45 @@ async def append_project_instructions(
     spec: AgentSpec | None,
 ) -> str | None:
     """Use the shared composer for native startup and per-turn SDK instructions."""
-    project = await project_instructions(server_client, session_id, spec)
+    project = await _project_instructions_despite_slow_server(server_client, session_id, spec)
     if spec is not None and is_native_harness(
         spec.executor.config.get("harness") or spec.executor.type
     ):
         # Native sessions keep their launch text; later edits arrive in a prompt.
         project = with_update_channel_note(project, session_id)
     return append_framework_instructions(instructions, (project,) if project else ())
+
+
+async def _project_instructions_despite_slow_server(
+    server_client: httpx.AsyncClient | None,
+    session_id: str,
+    spec: AgentSpec | None,
+) -> str | None:
+    """Project text for a turn, retrying a slow read and then reusing the last text given.
+
+    A failed read used to fail the turn before its message reached the harness, so the
+    message was lost. A session this runner never gave project text still fails, since
+    it must not start without its mandate.
+    """
+    try:
+        return await project_instructions(server_client, session_id, spec)
+    except httpx.HTTPError as exc:
+        if not _server_briefly_unavailable(exc):
+            raise
+        first_error = exc
+    try:
+        return await project_instructions(
+            server_client, session_id, spec, timeout=SNAPSHOT_RETRY_TIMEOUT_S
+        )
+    except httpx.HTTPError as exc:
+        known = _GIVEN_PROJECT_TEXT.get(session_id)
+        if not _server_briefly_unavailable(exc) or known is None:
+            raise
+        _logger.warning(
+            "Reusing session %s's last project text: the server did not answer (%s, then %s)",
+            session_id,
+            type(first_error).__name__,
+            type(exc).__name__,
+            extra={"session_id": session_id},
+        )
+        return known[1]

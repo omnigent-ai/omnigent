@@ -109,7 +109,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -1178,6 +1178,176 @@ def resolve_shell_command(
     return resolve_matching_text(conversation_id, command, hold=hold, shell_command=True).matched
 
 
+# What became of recently queued messages, and who sent the peer messages among them,
+# so a sender can check a ``pending_id`` and hear when a message never arrived. In
+# memory like the queue: a server restart forgets them, and a lookup then says unknown.
+DELIVERED = "delivered"
+NOT_DELIVERED = "not_delivered"
+_OUTCOME_TTL_S = 6 * 60 * 60
+_OUTCOMES_MAX = 4096
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    status: str
+    at: float
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class UndeliveredMessage:
+    """A peer message settled as not delivered, for telling its sender."""
+
+    conversation_id: str
+    pending_id: str
+    sender_session_id: str
+    sender_user_id: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class _Sender:
+    session_id: str
+    user_id: str | None
+    at: float
+
+
+_outcomes: WorkspaceScopedCache[tuple[str, str], _Outcome] = WorkspaceScopedCache()
+_senders: WorkspaceScopedCache[tuple[str, str], _Sender] = WorkspaceScopedCache()
+# Called when a message a session sent is settled as not delivered. Set by the server.
+UndeliveredListener = Callable[[UndeliveredMessage], None]
+_undelivered_listener: UndeliveredListener | None = None
+
+
+def set_undelivered_listener(listener: UndeliveredListener | None) -> None:
+    """Install (or clear) the callback that tells a sender its message never arrived."""
+    global _undelivered_listener
+    _undelivered_listener = listener
+
+
+def _trim_locked(cache: WorkspaceScopedCache[tuple[str, str], Any], now: float) -> None:
+    """Drop expired records, then the oldest ones beyond the cap."""
+    # Oldest first, so the scan stops at the first record still fresh.
+    snapshot = cache.keys()
+    for key in snapshot:
+        value = cache.get(key)
+        if value is not None and now - value.at <= _OUTCOME_TTL_S:
+            break
+        cache.pop(key, None)
+    keys = cache.keys()
+    for key in keys[: max(len(keys) - _OUTCOMES_MAX, 0)]:
+        cache.pop(key, None)
+
+
+def note_sender(
+    conversation_id: str,
+    pending_id: str,
+    sender_session_id: str,
+    sender_user_id: str | None,
+) -> None:
+    """
+    Remember the session the server verified as a queued peer message's sender.
+
+    When the message was already settled as not delivered, the sender hears now.
+
+    :param conversation_id: The receiving session, e.g. ``"conv_abc123"``.
+    :param pending_id: The id the send returned, e.g. ``"pending_a1b2c3"``.
+    :param sender_session_id: The sending session, e.g. ``"conv_def456"``.
+    :param sender_user_id: The sessions' owner, who the notice is sent as.
+    """
+    key = (conversation_id, pending_id)
+    now = _now()
+    sender = _Sender(session_id=sender_session_id, user_id=sender_user_id, at=now)
+    with _lock:
+        outcome = _outcomes.get(key)
+        if outcome is None or outcome.status != NOT_DELIVERED:
+            # Re-inserted, so the records stay in age order for trimming.
+            _senders.pop(key, None)
+            _senders[key] = sender
+            _trim_locked(_senders, now)
+            return
+    _tell_sender(conversation_id, pending_id, sender, outcome.reason)
+
+
+def record_outcome(
+    conversation_id: str, pending_id: str, status: str, reason: str | None = None
+) -> None:
+    """
+    Record that a queued message reached its harness, or never will.
+
+    A not-delivered peer message tells its sender once.
+
+    :param conversation_id: The receiving session.
+    :param pending_id: The settled message's id.
+    :param status: :data:`DELIVERED` or :data:`NOT_DELIVERED`.
+    :param reason: Short cause code for a message that was not delivered.
+    """
+    key = (conversation_id, pending_id)
+    now = _now()
+    sender: _Sender | None = None
+    with _lock:
+        _outcomes.pop(key, None)
+        _outcomes[key] = _Outcome(status=status, at=now, reason=reason)
+        _trim_locked(_outcomes, now)
+        if status == NOT_DELIVERED:
+            sender = _senders.pop(key, None)
+    if sender is not None:
+        _tell_sender(conversation_id, pending_id, sender, reason)
+
+
+def _tell_sender(
+    conversation_id: str, pending_id: str, sender: _Sender, reason: str | None
+) -> None:
+    listener = _undelivered_listener
+    if listener is None:
+        return
+    message = UndeliveredMessage(
+        conversation_id=conversation_id,
+        pending_id=pending_id,
+        sender_session_id=sender.session_id,
+        sender_user_id=sender.user_id,
+        reason=reason,
+    )
+    try:
+        listener(message)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "Could not tell session %s that its message %s was not delivered",
+            sender.session_id,
+            pending_id,
+            extra={"session_id": conversation_id},
+        )
+
+
+def delivery_status(conversation_id: str, pending_id: str) -> dict[str, Any]:
+    """
+    What became of a queued message, as far as this server process knows.
+
+    :param conversation_id: The receiving session.
+    :param pending_id: The id the send returned.
+    :returns: ``{"status": "queued", "stage": ...}`` while it waits,
+        ``{"status": "delivered" | "not_delivered", ...}`` once settled, or
+        ``{"status": "unknown"}`` when this process has no record of it (too old,
+        another server process, or a restart since).
+    """
+    now = _now()
+    with _lock:
+        _evict_stale_locked(conversation_id, now)
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        if entry is not None:
+            return {"status": "queued", "stage": entry.last_delivery_stage}
+        outcome = _outcomes.get((conversation_id, pending_id))
+    if outcome is None or now - outcome.at > _OUTCOME_TTL_S:
+        return {"status": "unknown"}
+    result: dict[str, Any] = {
+        "status": outcome.status,
+        "settled_seconds_ago": int(now - outcome.at),
+    }
+    if outcome.reason:
+        result["reason"] = outcome.reason
+    return result
+
+
 def reset_for_tests() -> None:
     """
     Clear the entire index. For test isolation only.
@@ -1188,3 +1358,5 @@ def reset_for_tests() -> None:
     """
     with _lock:
         _pending.clear()
+        _outcomes.clear()
+        _senders.clear()

@@ -1278,6 +1278,12 @@ def register_events_routes(
                 body,
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
             )
+            source_id = getattr(getattr(request, "state", None), "peer_message_source", None)
+            pending_id = ack.get("pending_id")
+            if body.type == "session_message" and source_id and isinstance(pending_id, str):
+                pending_inputs.note_sender(
+                    session_id, pending_id, source_id, _get_user_id(request, auth_provider)
+                )
             if redirected_from is not None:
                 ack = {**ack, "session_id": session_id, "redirected_from": redirected_from}
             return ack
@@ -1638,6 +1644,8 @@ def register_events_routes(
                 permission_store,
                 target_id=session_id,
             )
+            # The verified sender, so a message that never arrives can be reported back.
+            request.state.peer_message_source = source.id
             await asyncio.to_thread(
                 refuse_role_side_chat_message,
                 request,

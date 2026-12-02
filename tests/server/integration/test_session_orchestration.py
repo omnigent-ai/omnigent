@@ -3506,3 +3506,44 @@ async def test_explicit_host_endpoint_refuses_without_capability_or_source(
     )
     assert response.status_code == 403, response.text
     assert {session.id for session in store.list_conversations().data} == before
+
+
+async def test_a_sender_can_check_what_became_of_its_message(auth_client, peers):
+    """``sys_session_message_status`` reads the receiving session's record of the message."""
+    from omnigent.runtime import pending_inputs
+
+    source, target, _ = peers
+    pending_id = pending_inputs.record(target["id"], [{"type": "input_text", "text": "Review"}])
+
+    async def status(session_id: str = target["id"]) -> dict:
+        return json.loads(
+            await execute_tool(
+                tool_name="sys_session_message_status",
+                arguments=json.dumps({"session_id": session_id, "pending_id": pending_id}),
+                server_client=auth_client,
+                conversation_id=source["id"],
+            )
+        )
+
+    try:
+        assert await status() == {
+            "pending_id": pending_id,
+            "status": "queued",
+            "stage": "server_queued",
+            "reason": None,
+            "settled_seconds_ago": None,
+        }
+        pending_inputs.resolve(target["id"], pending_id)
+        pending_inputs.record_outcome(
+            target["id"], pending_id, pending_inputs.NOT_DELIVERED, "reported_undelivered"
+        )
+        lost = await status()
+        assert (lost["status"], lost["reason"]) == ("not_delivered", "reported_undelivered")
+        assert "session_id" in (await status("lead"))["error"]
+        stranger = await auth_client.get(
+            f"/v1/sessions/{target['id']}/pending-inputs/{pending_id}",
+            headers={"X-Forwarded-Email": "bob"},
+        )
+        assert stranger.status_code in (403, 404)
+    finally:
+        pending_inputs.reset_for_tests()

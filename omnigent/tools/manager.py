@@ -519,12 +519,14 @@ class ToolManager:
         is via inbox auto-delivery.)
         """
         from omnigent.tools.builtins.session_message import (
+            SysSessionMessageStatusTool,
             SysSessionMessageTool,
             peer_session_messaging_enabled,
         )
 
         if peer_session_messaging_enabled():
             self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
+            self._tools[SysSessionMessageStatusTool.name()] = SysSessionMessageStatusTool()
         from omnigent.tools.builtins.session_reload import SysSessionReloadToolsTool
 
         self._tools[SysSessionReloadToolsTool.name()] = SysSessionReloadToolsTool()

@@ -242,13 +242,76 @@ async def test_agent_without_project_tools_gets_no_ticket_guidance_or_role():
 
 
 async def test_unavailable_role_lookup_does_not_silently_start_an_ordinary_worker():
+    """A session this runner never gave its project text must not start without it."""
     spec = AgentSpec(spec_version=1)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(503)),
         base_url="http://server.test",
     ) as client:
         with pytest.raises(httpx.HTTPStatusError):
-            await append_project_instructions("Author", client, "session", spec)
+            await append_project_instructions("Author", client, "never-given", spec)
+
+
+async def test_a_slow_project_read_gets_one_longer_try_before_the_turn_needs_it():
+    """A read that times out on a busy server used to fail the turn and lose its message."""
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(projects=True))
+    timeouts: list[float | None] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions["timeout"]["read"])
+        if len(timeouts) == 1:
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(200, json={"project_id": "project", "project_mandate": "Rules."})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server.test"
+    ) as client:
+        prompt = await append_project_instructions("Author", client, "slow-server", spec)
+
+    assert prompt is not None and "Rules." in prompt
+    assert timeouts == [5.0, 20.0]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "unavailable"])
+async def test_a_session_keeps_its_last_project_text_while_the_server_cannot_answer(
+    failure: str,
+):
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(projects=True))
+    answering = {"yes": True}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if answering["yes"]:
+            return httpx.Response(200, json={"project_id": "project", "project_mandate": "Rules."})
+        if failure == "timeout":
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server.test"
+    ) as client:
+        first = await append_project_instructions("Author", client, f"kept-{failure}", spec)
+        answering["yes"] = False
+        again = await append_project_instructions("Author", client, f"kept-{failure}", spec)
+
+    assert first is not None and "Rules." in first
+    assert again == first
+
+
+async def test_a_refused_project_read_fails_the_turn_without_retrying():
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(projects=True))
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(403)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server.test"
+    ) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await append_project_instructions("Author", client, "refused", spec)
+
+    assert calls == ["/v1/sessions/refused"]
 
 
 def test_worker_turn_says_when_a_comment_cleared_needs_human():
