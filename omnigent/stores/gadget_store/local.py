@@ -6,7 +6,7 @@ Layout under ``storage_location`` (by default ``<data_dir>/gadgets``)::
     gadgets/<id>/files/...          # the gadget's GadgetFiles scope
     owners/<owner key>/head.json    # the owner's first and newest marker segments
     owners/<owner key>/sNNNNNNNN/<id>  # empty marker: which gadgets a user owns
-    users/<user key>/...             # one user's GadgetFiles scope (their shelf)
+    users/<user key>/...             # one user's GadgetFiles scope (shelf, per-gadget folders)
     .tmp/                            # staging for atomic writes; never listed
     .trash/                          # deleted scopes, removed a bounded amount at a time
     .creating/<id>                   # a create in progress; cleaned up if it stopped

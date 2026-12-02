@@ -216,6 +216,7 @@ from omnigent.server.routes._sessions.helpers import (
     _runner_supports_side_chat_settings,
     _RunnerForwardResult,
     _same_provider_family,
+    _scope_muted_label_seed,
     _session_status_cache,
     _session_status_from_cache,
     _set_read_state,
@@ -284,6 +285,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
+from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_orchestration import (
     require_archive_outside_source_lineage,
@@ -1856,6 +1858,7 @@ def register_core_routes(
             launched_by_scheduled_task_id=(
                 launching_task.id if launching_task is not None else None
             ),
+            mute_launched_session=launching_task is not None and not launching_task.notifications,
         )
         # Notify the runner about the new session so it can resolve
         # the spec and cache sub_agent_name before the first turn.
@@ -1905,10 +1908,13 @@ def register_core_routes(
                     # ``initial_items`` are already persisted and forwarded by
                     # now, so suppress the runner's recovery turn or they run
                     # twice.
-                    init_body = build_runner_session_init_payload(
+                    init_body = await with_session_instructions(
+                        build_runner_session_init_payload(
+                            conv,
+                            server_version=VERSION,
+                            suppress_recovery_turn=True,
+                        ),
                         conv,
-                        server_version=VERSION,
-                        suppress_recovery_turn=True,
                     )
                 except Exception:
                     # Must not fail the create, but the degradation loses the
@@ -2140,6 +2146,7 @@ def register_core_routes(
         )
         _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
         _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
+        _scope_muted_label_seed(parsed_metadata.labels, user_id)
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
         apply_browser_agent_tools_creation_labels(parsed_metadata.labels, request.headers)
@@ -4363,13 +4370,16 @@ def register_core_routes(
                     try:
                         runner_init_resp = await _runner_client.post(
                             "/v1/sessions",
-                            json=build_runner_session_init_payload(
-                                conv,
-                                server_version=VERSION,
-                                suppress_recovery_turn=(
-                                    suppress_recovery_turn
-                                    or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                            json=await with_session_instructions(
+                                build_runner_session_init_payload(
+                                    conv,
+                                    server_version=VERSION,
+                                    suppress_recovery_turn=(
+                                        suppress_recovery_turn
+                                        or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                                    ),
                                 ),
+                                conv,
                             ),
                             timeout=10.0,
                         )

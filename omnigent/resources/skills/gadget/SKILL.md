@@ -105,10 +105,14 @@ Do not edit or delete records unless the person asks or an action says so.
    appear once and keeps the markers. Edits apply in order; a failed one names
    itself (`details.edit`, `details.reason`) and nothing is created. Prefer
    edits for a large page: they are smaller and cannot change the rest by
-   accident.
+   accident. An uploaded revision is your draft: only you can read it, publish
+   it or build on it, and another editor's drafts are not found. Build on the
+   published revision or one of your own.
 3. Publish it with `sys_gadget_publish`, passing the gadget's current `version`
    from `sys_gadget_get` as `if_version` (`null` for its first publication). A
-   stale version fails with `CONFLICT`. Publishing keeps the records.
+   stale version fails with `CONFLICT`: another editor published meanwhile, so
+   read the new revision and rebuild your change on it. Publishing keeps the
+   records.
 4. On a new gadget's first build, rename it once with `sys_gadget_rename` to a
    short name for what you built (at most 120 characters); it starts as
    "Untitled gadget", a template's name or words from the description. After
@@ -163,6 +167,14 @@ real data unless the person gives it to you.
   `description` tells the agent what to do; `params` is an optional JSON Schema.
 - `guide`: Markdown for agents: what the collections mean, conventions and
   common tasks.
+- `automation` (optional): `{"name", "prompt", "schedule"}`, the automation
+  the gadget's ⋯ menu offers under **Create automation**, for work that
+  should run on a schedule (refreshing data, a daily scan). The viewer reviews
+  and saves it. Write `prompt` for the agent that runs it, without naming the
+  gadget: Omnigent adds the gadget's name, ID and the gadget skill
+  instruction. `schedule` is an optional RRULE such as
+  `FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0`. Prefer this to an automation
+  button on the page.
 
 ### Rules for the page
 
@@ -288,7 +300,8 @@ interface ActionProgress {
 }
 
 // Each opens a page after a click inside the app; display "tab" (default) or "page", and
-// "panel" for newSession and openSession only (newAutomation takes "tab" or "page").
+// "panel" for newSession and openSession only. newAutomation opens the New automation
+// dialog over the gadget for the viewer to review and save, whatever display says.
 // openSession with "panel" shows the gadget beside that session; its actions still go to the
 // viewer's gadget session. A newSession prompt is a draft the viewer reads before sending (in
 // the composer, or in the Create session menu when the gadget fills the screen), so write it

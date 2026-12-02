@@ -198,6 +198,16 @@ def muted_label_key(user_id: str | None) -> str:
     return _scoped_pin_key(MUTED_LABEL_KEY + ".", user_id)
 
 
+def muted_labels(user_id: str | None) -> dict[str, str]:
+    """
+    The label that mutes a new session for ``user_id``, valued as the web client writes it.
+
+    :param user_id: The user to mute it for, as in :func:`muted_label_key`.
+    :returns: ``{"omnigent.muted.<suffix>": "1"}``.
+    """
+    return {muted_label_key(user_id): "1"}
+
+
 # Epoch-SECONDS time a session was archived, written on archive and deleted on
 # unarchive. A label rather than a ``conversations`` column, so ageing out old
 # archived sessions needs no schema migration; readers fall back to
@@ -2297,9 +2307,11 @@ class ConversationStore(ABC):
     def list_conversations_by_runner_id(
         self,
         runner_id: str,
+        *,
+        limit: int | None = None,
     ) -> list[Conversation]:
         """
-        Return all conversations bound to the given ``runner_id``.
+        Return the conversations bound to the given ``runner_id``.
 
         Used by the runner tunnel's connect/disconnect callbacks to
         find the sessions pinned to a specific runner. Implementations
@@ -2311,6 +2323,8 @@ class ConversationStore(ABC):
 
         :param runner_id: Runner identifier, e.g.
             ``"runner_token_a1b2c3d4..."``.
+        :param limit: The maximum number of conversations to return, taking the first
+            ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
         :returns: List of :class:`Conversation` entities with
             ``runner_id`` matching the given value.
         """

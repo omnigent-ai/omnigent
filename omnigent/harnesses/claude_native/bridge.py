@@ -2963,6 +2963,19 @@ def build_hook_settings(
             "mcp__omnigent__sys_scheduled_task_update",
         )
     )
+    # A workflow run's timer wakes it with no one watching, so its own journal and
+    # timer calls must not wait on a prompt or classifier; Omnigent policies still apply.
+    allow_rules.extend(
+        f"mcp__omnigent__{name}"
+        for name in (
+            "sys_timer_set",
+            "sys_timer_cancel",
+            "sys_journal_read",
+            "sys_journal_write_plan",
+            "sys_journal_write_status",
+            "sys_journal_write_note",
+        )
+    )
     permissions["allow"] = allow_rules
     if permissions:
         settings["permissions"] = permissions
@@ -8220,7 +8233,12 @@ def _wait_for_claude_prompt_ready(
             bridge_dir is not None
             and remaining > 0
             and (
-                occupying_surface == _DETAILED_TRANSCRIPT_SURFACE
+                occupying_surface
+                in (
+                    _DETAILED_TRANSCRIPT_SURFACE,
+                    _SHELL_MODE_SURFACE,
+                    "the prompt-history search",
+                )
                 or (
                     occupying_surface == _OVERLAY_SURFACE
                     and (_ESCAPE_DISMISS_HINT.search(pane) or _btw_overlay_present(pane))
@@ -8229,7 +8247,7 @@ def _wait_for_claude_prompt_ready(
             and _terminal_dialog_headline(pane) is None
             and not _escape_quits_claude(pane)
         ):
-            # A panel can appear after preflight or an empty startup capture.
+            # A panel or input mode can appear after preflight or a torn capture.
             surface = _restore_occupied_input(
                 socket_path,
                 tmux_target,
@@ -8237,9 +8255,15 @@ def _wait_for_claude_prompt_ready(
                 timeout_s=min(_OCCUPIED_INPUT_DISMISS_TIMEOUT_S, remaining),
             )
             if surface is not None:
+                if surface != _OVERLAY_SURFACE:
+                    raise ClaudeInputBoxOccupied(
+                        f"Claude Code's input box is occupied by {surface}, so nothing was sent. "
+                        "Open the terminal, dismiss it, then retry.",
+                        surface=surface,
+                    )
                 raise ClaudeTerminalDialog(
-                    "A panel is covering Claude Code's input box, so nothing was sent. "
-                    "Open the terminal, dismiss the panel, then retry."
+                    f"Claude Code's input box is occupied by {surface}, so nothing was sent. "
+                    "Open the terminal, dismiss it, then retry."
                 )
             continue
         billing_notice = auto_mode_billing_notice_visible(pane)

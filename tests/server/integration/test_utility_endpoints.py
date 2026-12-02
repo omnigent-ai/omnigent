@@ -103,6 +103,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "workflows": False,
         "session_overview": False,
         "project_kanban": True,
+        "vega_lite_charts": False,
         "project_repository_creation": True,
         "quick_pick_palette": False,
         "workspace_sidebar_v2": False,
@@ -118,6 +119,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "sidebar_saved_views": False,
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
+        "factory": False,
     }
     assert data["sibling_sessions"] is True
     # Gadgets are off: the top-level capabilities the web reads say so too.
@@ -138,9 +140,12 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert data["archive_worktree_cleanup"] is True
     assert data["scheduled_task_worktrees"] is True
     assert data["scheduled_task_default_timezone"] is True
+    assert data["scheduled_task_notifications"] is True
     # Gates the palette's grouped session search; older servers omit it.
     assert data["session_search_scope"] is True
     assert data["session_mute"] is True
+    # Tells an integration that a session can be created already muted.
+    assert data["session_create_mute"] is True
     assert data["project_mute"] is True
     # Lets sys_session_list scope archive-inclusive listings server-side.
     assert data["session_list_scoped_archives"] is True

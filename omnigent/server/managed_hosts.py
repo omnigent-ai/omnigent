@@ -673,6 +673,43 @@ class ManagedLaunch:
     host_online_failure_hint: Callable[[], str | None] | None = None
 
 
+# An unattended caller (an automation run) does not wake a session's sandbox again
+# for this long after its launches failed once, doubling per further failure up to
+# the cap, so a sandbox whose host never comes back is not woken around the clock.
+UNATTENDED_RELAUNCH_BACKOFF_BASE_S = 15 * 60
+UNATTENDED_RELAUNCH_BACKOFF_CAP_S = 4 * 60 * 60
+
+
+@dataclass(frozen=True)
+class LaunchFailureStreak:
+    """
+    A session's managed launches that failed in a row, since the last success.
+
+    :param failures: Consecutive failed launches, e.g. ``3``.
+    :param error: The most recent failure's detail.
+    :param retry_after: ``time.monotonic()`` deadline before which unattended
+        callers do not start another launch.
+    """
+
+    failures: int
+    error: str
+    retry_after: float
+
+
+def unattended_relaunch_backoff_s(failures: int) -> float:
+    """
+    How long unattended callers wait after *failures* consecutive failed launches.
+
+    :param failures: Consecutive failed launches, at least ``1``.
+    :returns: The base delay doubled per failure after the first, capped,
+        e.g. ``1800`` for ``2``.
+    """
+    exponent = min(max(failures, 1) - 1, 16)
+    return float(
+        min(UNATTENDED_RELAUNCH_BACKOFF_BASE_S * 2**exponent, UNATTENDED_RELAUNCH_BACKOFF_CAP_S)
+    )
+
+
 class ManagedLaunchTracker:
     """
     In-memory index of managed-host launches keyed by session id.
@@ -688,12 +725,20 @@ class ManagedLaunchTracker:
     session looks like any host-bound session. Failed launches are
     retained (the session row never got a host, so the recorded error
     is the only trace of why) until the process restarts or a new
-    launch for the same session begins.
+    launch for the same session begins. Consecutive failures are also
+    counted per session until a launch succeeds, so unattended callers
+    can back off (:meth:`unattended_backoff`).
     """
 
-    def __init__(self) -> None:
-        """Initialize the empty session-id → launch index."""
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        """
+        Initialize the empty session-id → launch index.
+
+        :param clock: Monotonic clock for failure backoff deadlines; tests pass a fake.
+        """
         self._by_session: dict[str, ManagedLaunch] = {}
+        self._failure_streaks: dict[str, LaunchFailureStreak] = {}
+        self._clock = clock
 
     def begin(self, session_id: str) -> None:
         """
@@ -727,6 +772,7 @@ class ManagedLaunchTracker:
 
         :param session_id: Session/conversation identifier.
         """
+        self._failure_streaks.pop(session_id, None)
         entry = self._by_session.pop(session_id, None)
         if entry is not None:
             entry.settled.set()
@@ -735,6 +781,8 @@ class ManagedLaunchTracker:
         """
         Settle *session_id*'s launch as failed, retaining the reason.
 
+        The first settle of an entry also extends the session's failure streak.
+
         :param session_id: Session/conversation identifier.
         :param error: Human-readable failure detail, e.g.
             ``"managed sandbox launch failed: spend limit reached"``.
@@ -742,8 +790,32 @@ class ManagedLaunchTracker:
         entry = self._by_session.get(session_id)
         if entry is None:
             return
+        if not entry.settled.is_set():
+            previous = self._failure_streaks.get(session_id)
+            failures = (previous.failures if previous is not None else 0) + 1
+            self._failure_streaks[session_id] = LaunchFailureStreak(
+                failures=failures,
+                error=error,
+                retry_after=self._clock() + unattended_relaunch_backoff_s(failures),
+            )
         entry.error = error
         entry.settled.set()
+
+    def unattended_backoff(self, session_id: str) -> tuple[LaunchFailureStreak, float] | None:
+        """
+        The failure streak an unattended caller must wait out before relaunching.
+
+        :param session_id: Session/conversation identifier.
+        :returns: ``(streak, seconds_left)`` while the streak's backoff runs, or
+            ``None`` when the session has no recent failures to wait out.
+        """
+        streak = self._failure_streaks.get(session_id)
+        if streak is None:
+            return None
+        seconds_left = streak.retry_after - self._clock()
+        if seconds_left <= 0:
+            return None
+        return streak, seconds_left
 
 
 @dataclass

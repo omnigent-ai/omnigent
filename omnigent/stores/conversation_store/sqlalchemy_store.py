@@ -6229,25 +6229,26 @@ class SqlAlchemyConversationStore(ConversationStore):
     def list_conversations_by_runner_id(
         self,
         runner_id: str,
+        *,
+        limit: int | None = None,
     ) -> list[Conversation]:
         """
-        Return all conversations bound to the given ``runner_id``.
+        Return the conversations bound to the given ``runner_id``.
 
         :param runner_id: Runner identifier, e.g.
             ``"runner_token_a1b2c3d4..."``.
+        :param limit: The maximum number of conversations to return, taking the first
+            ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
         :returns: List of :class:`Conversation` entities.
         """
+        query = select(SqlConversationMetadata).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.runner_id == runner_id,
+        )
+        if limit is not None:
+            query = query.order_by(SqlConversationMetadata.id).limit(limit)
         with self._session("list_conversations_by_runner_id") as session:
-            meta_rows = (
-                session.execute(
-                    select(SqlConversationMetadata).where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.runner_id == runner_id,
-                    )
-                )
-                .scalars()
-                .all()
-            )
+            meta_rows = session.execute(query).scalars().all()
         if not meta_rows:
             return []
         conv_ids = [m.id for m in meta_rows]
@@ -6270,6 +6271,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             # so fork directives (carry-history / source transcript) never reach
             # the runner and a forked native session launches without history.
             labels_by_conv = _fetch_labels_bulk(ap_sess, conv_ids)
+        if limit is not None:
+            position = {conv_id: index for index, conv_id in enumerate(conv_ids)}
+            ap_rows = sorted(ap_rows, key=lambda row: position[row.id])
         return [
             _to_conversation(r, meta_by_id.get(r.id), labels_by_conv.get(r.id, {}))
             for r in ap_rows

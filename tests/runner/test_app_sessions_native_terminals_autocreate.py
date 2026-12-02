@@ -1508,6 +1508,20 @@ def _stub_kiro_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("omnigent.runner.app._kiro_native_launch_config", _fake_launch_config)
 
 
+def _init_body(session_id: str, agent_id: str, instructions: str | None) -> dict[str, Any]:
+    """A create-session body whose envelope carries *instructions*, or leaves the field out."""
+    envelope: dict[str, Any] = {
+        "protocol_version": 2,
+        "server_version": "1.0",
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "snapshot": {"created_at": 1, "updated_at": 1},
+    }
+    if instructions is not None:
+        envelope["session_instructions"] = instructions
+    return {"session_id": session_id, "agent_id": agent_id, "session_init": envelope}
+
+
 def _stub_devin_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import omnigent.harnesses.devin_native.bridge as bridge
     import omnigent.harnesses.devin_native.main as main
@@ -1518,7 +1532,7 @@ def _stub_devin_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, latest_instructions: dict[str, str]
 ) -> None:
     from omnigent.harnesses.devin_native import bridge
     from omnigent.runner.native import orchestration
@@ -1544,14 +1558,17 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
             raise _TerminalLaunchCaptured
 
     rule = workspace / ".windsurf" / "rules" / "omnigent-agent-instructions.md"
-    for session_id, authored in (
-        ("plain-session", None),
-        ("authored-session", "Follow the authored role."),
-        ("fallback-session", "Follow the other role."),
+    for session_id, authored, session_instructions in (
+        ("plain-session", None, None),
+        ("instructed-session", None, "Follow the project's guidance."),
+        ("authored-session", "Follow the authored role.", None),
+        ("fallback-session", "Follow the other role.", None),
     ):
         spec = AgentSpec(
             spec_version=1, name="devin", executor=ExecutorSpec(), instructions=authored
         )
+        if session_instructions:
+            latest_instructions[session_id] = session_instructions
         with pytest.raises(_TerminalLaunchCaptured):
             await orchestration._auto_create_devin_terminal(
                 session_id, Registry(), lambda *_args: None, server_client=None, agent_spec=spec
@@ -1564,6 +1581,8 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
             if session_id == "fallback-session"
             else WORKSPACE_IMAGE_INSTRUCTION
         )
+        if session_instructions:
+            expected += f"\n\n{session_instructions}"
         assert preamble == expected
         if authored is None:
             assert not rule.exists()
@@ -1920,6 +1939,87 @@ async def test_auto_create_native_terminal_inherits_agent_sandbox(
     )
     assert launched_sandbox.type == "none"
     assert captured["parent_os_env"] is agent_os_env
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["no-provider", "provider"])
+@pytest.mark.asyncio
+async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
+    registered: bool, monkeypatch: pytest.MonkeyPatch, latest_instructions: dict[str, str]
+) -> None:
+    """The first launch and a re-created terminal both add the latest init's text.
+
+    A later envelope without the field, as sent after a failed provider read, keeps
+    the text. An explicit "" clears it, and deleting the session removes it.
+    """
+    from omnigent.runner.native import orchestration
+
+    async def _no_memory(*_args: object, workspace: object = None) -> None:
+        return None
+
+    monkeypatch.setattr(orchestration, "memory_startup_guidance", _no_memory)
+    native_spec = AgentSpec(
+        spec_version=1,
+        name="pi_code",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "pi-native"}),
+    )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return native_spec
+
+    composed: list[str] = []
+
+    async def _fake_launch(ctx: Any) -> SessionResourceView:
+        # Build the instructions the way the Pi launcher does for this session.
+        composed.append(
+            await orchestration._native_startup_instructions(ctx.agent_spec, None, ctx.session_id)
+        )
+        return SessionResourceView(
+            id="terminal_pi_main", type="terminal", session_id=ctx.session_id, name="pi:main"
+        )
+
+    monkeypatch.setattr("omnigent.runner.native._launch_pi", _fake_launch)
+    session_id, agent_id = "c4b1e6f2a9d84e0b8f3a7c5d2e1b9a60", "9a3f0c1e7b2d4e6f8a0b1c2d3e4f5a6b"
+    text = "Project guidance." if registered else None
+    plain = orchestration._native_startup_instructions_from_spec(native_spec)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        terminal_registry=TerminalRegistry(),
+    )
+
+    async def init(instructions: str | None) -> None:
+        response = await client.post(
+            "/v1/sessions", json=_init_body(session_id, agent_id, instructions)
+        )
+        assert response.status_code == 201, response.text
+
+    async def relaunch() -> str:
+        # The fake launch registers no terminal, so this call launches again, as when
+        # the Terminal view re-creates a terminal, or after an idle terminal was closed.
+        response = await client.post(
+            f"/v1/sessions/{session_id}/resources/terminals",
+            json={"terminal": "pi", "session_key": "main", "ensure_native_terminal": True},
+        )
+        assert response.status_code == 200, response.text
+        return composed[-1]
+
+    async with _runner_client(app) as client:
+        await init(text)
+        assert composed == [f"{plain}\n\n{text}" if text else plain]
+        assert await relaunch() == composed[0]
+        if registered:
+            await init(None)
+            assert await relaunch() == composed[0]
+            await init("")
+            assert latest_instructions == {}
+            assert await relaunch() == plain
+            await init(text)
+            assert latest_instructions == {session_id: text}
+            deleted = await client.delete(f"/v1/sessions/{session_id}")
+            assert deleted.status_code < 300, deleted.text
+            assert latest_instructions == {}
 
 
 @pytest.mark.parametrize("terminal_name", ["goose", "hermes", "kiro", "qwen"])

@@ -1,11 +1,12 @@
 """Gadget store: gadget metadata and the create-only JSON files gadgets keep.
 
 A gadget's metadata (owner and name) is one small record. Everything else a
-gadget holds (revisions, publication, records, comments, the action ledger and
-rule state) lives in create-only JSON files under its own scope, which
+gadget holds (published revisions, publication, records, comments, the action
+ledger and rule state) lives in create-only JSON files under its own scope, which
 :mod:`omnigent.gadgets.documents` builds revisioned records on. Each user also
-has a file scope for their shelf (pins and the gadgets shown beside each of
-their sessions).
+has a file scope of their own: their shelf (pins and the gadgets shown beside each
+of their sessions), and what they keep for each gadget they worked on (drafts,
+their records of its viewer collections, their gadget session).
 
 The default implementation keeps everything under ``<data_dir>/gadgets``
 (:class:`~omnigent.stores.gadget_store.local.LocalGadgetStore`). A deployment
@@ -438,7 +439,11 @@ class GadgetStore(ABC):
 
     @abstractmethod
     def user_files(self, user_id: str, *, owner_registration: str | None = None) -> GadgetFiles:
-        """One user's own file scope, for their shelf; one per account registration."""
+        """One user's own file scope, one per account registration: their shelf, and a folder
+        per gadget they worked on (``gadgets/<gadget id>/``: their drafts, records of its
+        viewer collections and gadget session). Only that user's requests read it, so a store
+        backed by folder permissions puts it where only they have access and grants nothing
+        on it to anyone else, the gadget's owner included."""
 
     @abstractmethod
     def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:

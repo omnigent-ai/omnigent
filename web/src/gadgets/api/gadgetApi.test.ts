@@ -7,6 +7,7 @@ import {
   createGadgetRevision,
   GadgetApiError,
   getGadget,
+  getGadgetContent,
   getGadgetShelf,
   getSessionGadgets,
   listGadgetComments,
@@ -43,6 +44,47 @@ afterEach(() => {
 });
 
 describe("gadget API", () => {
+  describe("the published content", () => {
+    const WIRE_CONTENT = {
+      revision_id: "rev-1",
+      html: "<main></main>",
+      sdk_version: 1,
+      capabilities: ["data.read"],
+    };
+
+    it("keeps the automation the revision suggests", async () => {
+      const automation = {
+        name: "Refresh the board",
+        prompt: "Refresh it.",
+        schedule: "FREQ=DAILY;BYHOUR=8;BYMINUTE=0",
+      };
+      fetchMock.mockResolvedValueOnce(json({ ...WIRE_CONTENT, automation }));
+
+      expect((await getGadgetContent("app-1")).automation).toEqual(automation);
+    });
+
+    it("suggests none for a revision without one, or from an older server", async () => {
+      fetchMock.mockResolvedValueOnce(json({ ...WIRE_CONTENT, automation: null }));
+      expect((await getGadgetContent("app-1")).automation).toBeUndefined();
+      fetchMock.mockResolvedValueOnce(json(WIRE_CONTENT));
+      expect((await getGadgetContent("app-1")).automation).toBeUndefined();
+    });
+
+    it("drops a schedule that isn't text and keeps the rest", async () => {
+      fetchMock.mockResolvedValueOnce(
+        json({
+          ...WIRE_CONTENT,
+          automation: { name: "Refresh", prompt: "Refresh it.", schedule: 7 },
+        }),
+      );
+
+      expect((await getGadgetContent("app-1")).automation).toEqual({
+        name: "Refresh",
+        prompt: "Refresh it.",
+      });
+    });
+  });
+
   it("reads a gadget from the gadget routes", async () => {
     fetchMock.mockResolvedValueOnce(json(WIRE_GADGET));
 

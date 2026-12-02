@@ -19,6 +19,52 @@ from omnigent.server.auth import LEVEL_OWNER
 _ROW_COUNT = 12
 
 
+def test_local_config_scan_keeps_regular_yaml_metadata(tmp_path: Path) -> None:
+    """Discovery skips invalid and non-regular entries while preserving metadata."""
+    if not tool_dispatch._BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    configs = tmp_path / ".omnigent" / "agent-configs"
+    configs.mkdir(parents=True)
+    config = configs / "helper.yaml"
+    config.write_text("name: helper\ndescription: Reference helper\n")
+    (configs / "link.yaml").symlink_to(config)
+    (configs / "invalid.yaml").write_text("name: [")
+    (configs / "directory.yaml").mkdir()
+    (configs / "list.yaml").write_text("- item\n")
+
+    assert tool_dispatch._scan_local_agent_configs(configs) == [
+        {"name": "helper", "path": str(config), "description": "Reference helper"}
+    ]
+
+
+@pytest.mark.parametrize("component", [".omnigent", "agent-configs"])
+def test_local_config_scan_refuses_linked_directory(tmp_path: Path, component: str) -> None:
+    """Discovery requires both local config directory components to be directories."""
+    if not tool_dispatch._BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    config_root = tmp_path / ".omnigent"
+    config_root.mkdir()
+    target = tmp_path / "configs"
+    target.mkdir()
+    target_configs = target / "agent-configs" if component == ".omnigent" else target
+    target_configs.mkdir(exist_ok=True)
+    (target_configs / "helper.yaml").write_text("name: helper\n")
+    link = tmp_path / component if component == ".omnigent" else config_root / component
+    if component == ".omnigent":
+        config_root.rmdir()
+    link.symlink_to(target, target_is_directory=True)
+
+    assert tool_dispatch._scan_local_agent_configs(config_root / "agent-configs") == []
+
+
+def test_local_config_scan_unsupported_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unsupported platform reports no local configs."""
+    monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
+    assert tool_dispatch._scan_local_agent_configs(tmp_path) == []
+
+
 def _agent_rows(*, large: bool) -> list[dict[str, object]]:
     return [
         {

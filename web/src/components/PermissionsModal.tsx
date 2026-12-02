@@ -51,7 +51,7 @@ import {
   useGrantPermission,
   useRevokePermission,
 } from "@/hooks/usePermissions";
-import { useSession } from "@/hooks/useSession";
+import { sessionQueryOptions, useSession } from "@/hooks/useSession";
 import { usePublicSharingMaxLevel } from "@/hooks/useSharing";
 import { useUserSearch } from "@/hooks/useUserSearch";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -69,6 +69,7 @@ import type { Session } from "@/lib/types";
 import { type Gadget, setGadgetShareMode } from "@/gadgets/api/gadgetApi";
 import { updateCachedGadget } from "@/gadgets/ui/gadgetQueries";
 import { gadgetLink, gadgetTemplateLink } from "@/gadgets/ui/gadgetNavigation";
+import { useOmnigentAnalytics } from "@/lib/analytics";
 import { cn } from "@/lib/utils";
 
 const PUBLIC_USER = "__public__";
@@ -111,6 +112,11 @@ type PermissionsModalProps = {
       sessionId: string;
       workspace?: string | null;
       filePath?: string;
+      /**
+       * Sharing `filePath` may turn on workspace file sharing (the default). False for an entry
+       * point that only shares a file once the owner has shared the workspace's files.
+       */
+      enablesWorkspaceSharing?: boolean;
       automation?: undefined;
       workflow?: undefined;
       gadget?: undefined;
@@ -141,6 +147,25 @@ type PermissionsModalProps = {
     }
 );
 
+/** What sharing one file opens up: the whole workspace, to every reader of the session. */
+const FILE_SHARE_SCOPE_NOTICE =
+  "Everyone with view access to this session, including anyone with its link, can read all of its workspace files, not just this one.";
+
+/** Shown where the dialog shares a file only once the owner has shared the workspace's files. */
+export const WORKSPACE_FILES_NOT_SHARED_MESSAGE =
+  "Workspace files aren't shared. Turn on Workspace files in this session's Share dialog to share this file.";
+
+/** A copied file link that readers can't open yet, because workspace files went unshared. */
+const LINK_COPIED_FILES_NOT_SHARED_MESSAGE =
+  "Link copied, but it won't open for anyone else until Workspace files is turned on in this session's Share dialog.";
+
+/** Workspace files aren't shared, and this dialog may not turn them on. */
+class WorkspaceFilesNotSharedError extends Error {
+  constructor() {
+    super(WORKSPACE_FILES_NOT_SHARED_MESSAGE);
+  }
+}
+
 function shareTarget(props: PermissionsModalProps): ShareTarget {
   if (props.automation !== undefined) return { kind: "automation", id: props.automation.id };
   if (props.workflow !== undefined) return { kind: "workflow", id: props.workflow.id };
@@ -150,6 +175,8 @@ function shareTarget(props: PermissionsModalProps): ShareTarget {
 
 export function PermissionsModal(props: PermissionsModalProps) {
   const { workspace, filePath, open, onOpenChange } = props;
+  const enablesWorkspaceSharing =
+    props.sessionId !== undefined ? (props.enablesWorkspaceSharing ?? true) : true;
   const target = shareTarget(props);
   // An automation has no public access, workspace files or link: its grantees
   // read the sessions its runs create. Nor does a workflow: its grantees run it.
@@ -247,9 +274,30 @@ export function PermissionsModal(props: PermissionsModalProps) {
   const hasWorkspace = !!session?.workspace;
   const workspaceShared = session?.shareWorkspaceFiles ?? false;
   const fileShareUnavailable = !!filePath && (!session || workspaceBlocked);
+  // A link copied now wouldn't open for its readers, so this dialog doesn't offer one.
+  const fileLinkWaitsForSharing = !!filePath && !enablesWorkspaceSharing && !workspaceShared;
+  // Only the session's own Share dialog, or a file share allowed to, turns workspace files on.
+  const mayEnableWorkspaceFiles = !filePath || enablesWorkspaceSharing;
   const shareBusy =
     checkingPermissions || grant.isPending || revoke.isPending || shareWorkspace.isPending;
   const visibleError = error ?? (fileShareUnavailable ? sessionError?.message : null);
+
+  // Where this dialog may not turn workspace files on, it rereads the session so a share made
+  // elsewhere, or turned off elsewhere, counts.
+  async function requireSharedWorkspaceFiles() {
+    if (!filePath || enablesWorkspaceSharing) return;
+    let fresh: Session;
+    try {
+      fresh = await queryClient.fetchQuery({ ...sessionQueryOptions(sessionId), staleTime: 0 });
+    } catch (err) {
+      const message = `Couldn't check whether workspace files are shared: ${(err as Error).message}`;
+      setError(message);
+      throw new Error(message, { cause: err });
+    }
+    if (fresh.shareWorkspaceFiles === true) return;
+    setError(WORKSPACE_FILES_NOT_SHARED_MESSAGE);
+    throw new WorkspaceFilesNotSharedError();
+  }
 
   async function prepareFileShare() {
     if (!filePath) return;
@@ -258,7 +306,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
       setError(message);
       throw new Error(message);
     }
-    if (!workspaceShared) await shareWorkspace.mutateAsync(true);
+    await requireSharedWorkspaceFiles();
+    if (!workspaceShared && enablesWorkspaceSharing) await shareWorkspace.mutateAsync(true);
   }
 
   async function openMobileLink() {
@@ -267,7 +316,7 @@ export function PermissionsModal(props: PermissionsModalProps) {
       await prepareFileShare();
       setShowQr(true);
     } catch {
-      // The workspace mutation displays its error in the dialog.
+      // Each failure, a session read or the workspace change, shows its own error in the dialog.
     }
   }
 
@@ -292,6 +341,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
   ) {
     let accessGranted = existingLevel >= level;
     try {
+      // A file share that can't turn workspace files on grants nothing until they're shared.
+      await requireSharedWorkspaceFiles();
       if (!accessGranted) {
         const saved = await grant.mutateAsync({ userId, level, ensureMinimum });
         accessGranted = true;
@@ -302,7 +353,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
           setError(`${name} already has ${current ?? "more access"}. Change it in the list above.`);
         }
       }
-      await prepareFileShare();
+      // The check above already read the session where this dialog can't turn sharing on.
+      if (enablesWorkspaceSharing) await prepareFileShare();
       return true;
     } catch (err) {
       const message = (err as Error).message;
@@ -488,14 +540,15 @@ export function PermissionsModal(props: PermissionsModalProps) {
           </DialogDescription>
         </DialogHeader>
         {gadget && templatesSupported && (
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-col gap-2">
             <span id="gadget-share-mode-label" className="text-sm font-medium">
               Share as
             </span>
-            <Select
-              value={shareMode}
-              onValueChange={(value) => {
-                const next = value === "template" ? "template" : "gadget";
+            <ShareModeToggle
+              labelledBy="gadget-share-mode-label"
+              componentId="diagnostics.permissions.gadget_share_mode"
+              value={shareMode === "template" ? "template" : "gadget"}
+              onSelect={(next) => {
                 setError(null);
                 setGadgetShareMode(gadget.id, next).then(
                   (saved) => {
@@ -514,17 +567,7 @@ export function PermissionsModal(props: PermissionsModalProps) {
                     ),
                 );
               }}
-              componentId="diagnostics.permissions.gadget_share_mode"
-              valueHasNoPii
-            >
-              <SelectTrigger className="w-40" aria-labelledby="gadget-share-mode-label">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent position="popper" align="end">
-                <SelectItem value="gadget">Gadget</SelectItem>
-                <SelectItem value="template">Template</SelectItem>
-              </SelectContent>
-            </Select>
+            />
           </div>
         )}
         {gadget && templateMode && (
@@ -552,8 +595,12 @@ export function PermissionsModal(props: PermissionsModalProps) {
             <InfoIcon />
             <AlertTitle>Shares the entire session and all workspace files</AlertTitle>
             <AlertDescription>
-              Includes all messages. Sharing enables files for every session reader. New invites
-              default to read-only; existing permissions stay.
+              {FILE_SHARE_SCOPE_NOTICE}{" "}
+              {!workspaceShared &&
+                (enablesWorkspaceSharing
+                  ? "Sharing this file turns that on. "
+                  : `${WORKSPACE_FILES_NOT_SHARED_MESSAGE} `)}
+              Includes all messages. New invites default to read-only; existing permissions stay.
             </AlertDescription>
           </Alert>
         )}
@@ -619,18 +666,22 @@ export function PermissionsModal(props: PermissionsModalProps) {
                   {filePath ? "All workspace files" : "Workspace files"}
                 </p>
                 <p className="text-sm text-muted-foreground">
-                  {filePath
-                    ? "Let everyone with Read access browse all workspace files"
-                    : "Let people with view access browse this session's files"}
+                  {!mayEnableWorkspaceFiles && !workspaceShared
+                    ? "Turn this on in this session's Share dialog"
+                    : filePath
+                      ? "Let everyone with Read access browse all workspace files"
+                      : "Let people with view access browse this session's files"}
                 </p>
               </div>
               <Switch
                 checked={workspaceShared}
                 onCheckedChange={(checked) => {
+                  // Where this dialog may not share workspace files, it can only stop sharing them.
+                  if (checked && !mayEnableWorkspaceFiles) return;
                   setError(null);
                   shareWorkspace.mutate(checked);
                 }}
-                disabled={shareBusy}
+                disabled={shareBusy || (!workspaceShared && !mayEnableWorkspaceFiles)}
                 componentId="diagnostics.permissions.share_workspace_toggle"
               />
             </div>
@@ -849,12 +900,16 @@ export function PermissionsModal(props: PermissionsModalProps) {
                 filePath={filePath}
                 beforeCopy={filePath ? prepareFileShare : undefined}
                 onError={setError}
-                disabled={!!filePath && (fileShareUnavailable || shareBusy)}
+                disabled={
+                  !!filePath && (fileShareUnavailable || fileLinkWaitsForSharing || shareBusy)
+                }
               />
               <Button
                 variant="ghost"
                 onClick={openMobileLink}
-                disabled={!!filePath && (fileShareUnavailable || shareBusy)}
+                disabled={
+                  !!filePath && (fileShareUnavailable || fileLinkWaitsForSharing || shareBusy)
+                }
                 className="gap-1.5 text-primary"
               >
                 <QrCodeIcon className="size-3.5" />
@@ -1086,6 +1141,77 @@ function getDeepLink(
 }
 
 /** Copies the link that opens a gadget; only the people it is shared with can open it. */
+const SHARE_MODES = [
+  { value: "gadget", label: "Gadget" },
+  { value: "template", label: "Template" },
+] as const;
+
+type ShareMode = (typeof SHARE_MODES)[number]["value"];
+
+/** Two full-width choices, Gadget and Template, as a radio group. */
+function ShareModeToggle({
+  labelledBy,
+  componentId,
+  value,
+  onSelect,
+}: {
+  labelledBy: string;
+  componentId: string;
+  value: ShareMode;
+  onSelect: (value: ShareMode) => void;
+}) {
+  const { trackValueChange } = useOmnigentAnalytics();
+  const refs = useRef(new Map<ShareMode, HTMLButtonElement | null>());
+  const select = (next: ShareMode) => {
+    if (next === value) return;
+    trackValueChange(componentId, "select", next, { valueHasNoPii: true });
+    onSelect(next);
+  };
+  return (
+    <div
+      role="radiogroup"
+      aria-labelledby={labelledBy}
+      className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1"
+    >
+      {SHARE_MODES.map((mode, index) => {
+        const selected = mode.value === value;
+        return (
+          <button
+            key={mode.value}
+            ref={(element) => {
+              refs.current.set(mode.value, element);
+            }}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            tabIndex={selected ? 0 : -1}
+            onClick={() => select(mode.value)}
+            onKeyDown={(event) => {
+              const forward = event.key === "ArrowRight" || event.key === "ArrowDown";
+              const backward = event.key === "ArrowLeft" || event.key === "ArrowUp";
+              if (!forward && !backward) return;
+              event.preventDefault();
+              const next =
+                SHARE_MODES[(index + (forward ? 1 : -1) + SHARE_MODES.length) % SHARE_MODES.length]
+                  .value;
+              select(next);
+              refs.current.get(next)?.focus();
+            }}
+            className={cn(
+              "h-9 cursor-pointer rounded-md text-sm font-medium transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none",
+              selected
+                ? "bg-background text-foreground shadow-sm ring-1 ring-border"
+                : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+            )}
+          >
+            {mode.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 function GadgetCopyLinkButton({
   link,
   label,
@@ -1152,9 +1278,19 @@ function CopyLinkButton({
     if (clipboard.status === "rejected") {
       console.warn("Failed to copy link to clipboard", clipboard.reason);
     }
+    if (prepared.status === "rejected" && prepared.reason instanceof WorkspaceFilesNotSharedError) {
+      // Workspace files went unshared after the dialog opened; trying again wouldn't help.
+      onError(
+        clipboard.status === "fulfilled"
+          ? LINK_COPIED_FILES_NOT_SHARED_MESSAGE
+          : WORKSPACE_FILES_NOT_SHARED_MESSAGE,
+      );
+      return;
+    }
     if (prepared.status === "rejected") {
       console.warn("Failed to prepare file share", prepared.reason);
-      const message = (prepared.reason as Error).message;
+      // The sentence goes on after the reason, so its own full stop is dropped.
+      const message = (prepared.reason as Error).message.replace(/\.$/, "");
       if (clipboard.status === "fulfilled") {
         onError(
           `Link copied, but file sharing failed: ${message}. Please try again before sharing this link.`,

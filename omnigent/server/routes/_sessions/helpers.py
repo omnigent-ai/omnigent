@@ -332,6 +332,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     ToolOutputDeltaEvent,
 )
+from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.spec.types import (
@@ -348,6 +349,7 @@ from omnigent.stores.conversation_store import (
     PINNED_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
+    muted_label_key,
 )
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import Host, HostStore
@@ -11705,6 +11707,25 @@ def _reject_reserved_cost_control_label_seed(labels: dict[str, str]) -> None:
         )
 
 
+def _scope_muted_label_seed(labels: dict[str, str], user_id: str | None) -> None:
+    """
+    Store a create request's mute for its caller alone, as a PATCH does.
+
+    The client writes the bare ``omnigent.muted`` key. Left under that key it
+    would be an ordinary label that no reader treats as a mute, so the session
+    would start unmuted. Call after :func:`_reject_server_reserved_label_seed`,
+    which refuses a per-user key sent by the client.
+
+    :param labels: The create request's labels; updated in place.
+    :param user_id: The caller, e.g. ``"alice@example.com"``, or ``None`` in
+        single-user mode.
+    """
+    value = labels.pop(MUTED_LABEL_KEY, None)
+    # Empty is how a PATCH unmutes; a new session has no mute to clear.
+    if value:
+        labels[muted_label_key(user_id)] = value
+
+
 def _reject_server_reserved_label_seed(
     labels: dict[str, str] | None, *, at_creation: bool = False
 ) -> None:
@@ -12204,10 +12225,13 @@ async def _notify_runner_of_bundled_child(
             if conversation is not None:
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
-                body = build_runner_session_init_payload(
+                body = await with_session_instructions(
+                    build_runner_session_init_payload(
+                        conversation,
+                        server_version=VERSION,
+                        suppress_recovery_turn=True,
+                    ),
                     conversation,
-                    server_version=VERSION,
-                    suppress_recovery_turn=True,
                 )
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
             # The runner falls back to fetching the row.
@@ -13597,6 +13621,7 @@ __all__ = [
     "_routing_decision_item_from_sse",
     "_same_provider_family",
     "_same_provider_family_impl",
+    "_scope_muted_label_seed",
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",
     "_session_status_from_cache",

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { currentVisit } from "./workspaceHistory";
-import type { WorkspacePlace } from "./workspacePlace";
+import { placeIdentity, type WorkspacePlace } from "./workspacePlace";
 import type { WorkspaceTab } from "./workspaceTab";
 import {
   MAX_WORKSPACE_TABS,
@@ -788,6 +788,73 @@ describe("side chat drafts", () => {
 describe("the new-tab page", () => {
   const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
 
+  it("is the sidebar's placeholder beside tabs shown elsewhere: the next tab takes its place", async () => {
+    const { store } = makeStore({ initial: initial([pulls, blank], "N") });
+    store.setShownElsewhere((tabId) => tabId === "P");
+    expect(store.showsOnlyEmptyNewTab()).toBe(true);
+    // It can't close while it's all the sidebar shows.
+    expect(await store.close("N")).toMatchObject({ ok: false, reason: LAST_NEW_TAB_REASON });
+    await store.open({ place: { kind: "files" } }, { opener: "user" });
+    expect(store.tabs().map((tab) => ("place" in tab ? tab.place.kind : "unknown"))).toEqual([
+      "pulls",
+      "files",
+    ]);
+    expectInvariant(store);
+  });
+
+  it.each([
+    ["the first host goes first", "first"],
+    ["the later host goes first", "later"],
+  ] as const)("keeps another host's tabs shown elsewhere when %s", (_case, goes) => {
+    const { store } = makeStore({ initial: initial([pulls, blank], "N") });
+    const first = store.setShownElsewhere((tabId) => tabId === "P");
+    const later = store.setShownElsewhere((tabId) => tabId === "P");
+    (goes === "first" ? first : later)();
+    // The host still mounted still shows the pull request elsewhere.
+    expect(store.showsOnlyEmptyNewTab()).toBe(true);
+    (goes === "first" ? later : first)();
+    expect(store.showsOnlyEmptyNewTab()).toBe(false);
+  });
+
+  it("says which tab took its place, so a pane showing it can follow", () => {
+    const onTabReplaced = vi.fn();
+    const { store } = makeStore({ initial: initial([files, pulls, blank], "N"), onTabReplaced });
+    store.fillNewTab("N", { kind: "files" });
+    expect(onTabReplaced).toHaveBeenLastCalledWith("N", "F");
+
+    const second = makeStore({ initial: initial([pulls, blank], "N"), onTabReplaced });
+    const shellTab = second.store.fillNewTab("N", { kind: "terminal", key: "k" });
+    expect(onTabReplaced).toHaveBeenLastCalledWith("N", shellTab);
+
+    // Filled in place, the tab keeps its id: nothing to follow.
+    onTabReplaced.mockClear();
+    const third = makeStore({ initial: initial([pulls, blank], "N"), onTabReplaced });
+    third.store.fillNewTab("N", { kind: "changes" });
+    expect(onTabReplaced).not.toHaveBeenCalled();
+  });
+
+  it("says which tab took its place when a Recent row opens one, open or recently closed", async () => {
+    const onTabReplaced = vi.fn();
+    // Already open: the page gives way to the open Files tab.
+    const open = makeStore({ initial: initial([files, pulls, blank], "N"), onTabReplaced });
+    expect(open.store.openRecent("N", placeIdentity(files.place)!)).toEqual({
+      ok: true,
+      tabId: "F",
+    });
+    expect(onTabReplaced).toHaveBeenLastCalledWith("N", "F");
+
+    // Recently closed: the page gives way to the reopened tab.
+    const reopen = makeStore({ initial: initial([files, pulls], "F"), onTabReplaced });
+    await reopen.store.close("P");
+    const page = await reopen.store.open({ place: { kind: "new" } }, { opener: "user" });
+    expect(page.ok).toBe(true);
+    const pageId = page.ok ? page.tabId : "";
+    const result = reopen.store.openRecent(pageId, placeIdentity(pulls.place)!);
+    expect(result.ok).toBe(true);
+    expect(onTabReplaced).toHaveBeenLastCalledWith(pageId, result.ok ? result.tabId : "");
+    expectInvariant(reopen.store);
+  });
+
   it("turns into an unbound app in place, and Back never returns to it", () => {
     const { store } = makeStore({ initial: initial([pulls, blank], "N") });
     expect(store.fillNewTab("N", { kind: "changes" })).toBe("N");
@@ -1092,6 +1159,18 @@ describe("closing races", () => {
     const { store } = makeStore({ initial: initial([files, a, shell, pulls], "A") });
     await store.closeOthers("A", () => undefined);
     expect(store.tabs().map((tab) => tab.id)).toEqual(["A", "T"]);
+    expectInvariant(store);
+  });
+
+  it("keeps the tabs the caller spares, such as one shown as a pane", async () => {
+    const a: WorkspaceTab = { id: "A", place: file("a.ts"), openedBy: "user" };
+    const { store } = makeStore({ initial: initial([files, a, shell, pulls], "A") });
+    await store.closeOthers(
+      "A",
+      () => undefined,
+      (tabId) => tabId === "P",
+    );
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["A", "T", "P"]);
     expectInvariant(store);
   });
 });
