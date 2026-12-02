@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.entities import Conversation
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory import identities, tickets
 from omnigent.factory.access import FactoryCaller, not_found
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
@@ -422,6 +422,9 @@ class FactoryTools:
         try:
             caller = await asyncio.to_thread(self._caller, conversation, actor)
             payload = await tool.run(_Call(self._factory, caller, conversation, request), parsed)
+        except WrongReplicaError:
+            # A pre-creation refusal lets the runner address the saved role host.
+            raise
         except OmnigentError as exc:
             return _error(exc.message)
         except Exception:

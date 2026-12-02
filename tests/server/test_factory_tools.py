@@ -234,9 +234,14 @@ async def test_each_tool_takes_the_level_its_service_requires(
     assert failed and "owner" in output, output
 
 
+@pytest.mark.parametrize(
+    "placement", ["local", "other-replica", "unkeyed-replica", "late-host-move", "actor-changed"]
+)
 async def test_the_identity_start_tool_works_like_its_route(
     client_for: Any,  # noqa: F811
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    placement: str,
 ) -> None:
     client = client_for("factory")
     _with_tools(client, db_uri)
@@ -252,13 +257,129 @@ async def test_the_identity_start_tool_works_like_its_route(
     failed, lead = await _call(client, agent, "identity_session", identity_id="orchestrator")
     assert failed and "Lead" in lead, lead
 
-    failed, started = await _call(client, agent, "identity_session", identity_id=identity_id)
+    target_host = None
+    if placement == "local":
+        failed, started = await _call(client, agent, "identity_session", identity_id=identity_id)
+    else:
+        from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+        from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+        from omnigent.spec.types import AgentSpec, MCPServerConfig
+        from tests.server.routes.test_factory_identity_sessions import _online_host
+
+        target = client_for("factory")
+        _with_tools(target, db_uri)
+        if placement == "actor-changed":
+            _share(db_uri, project_id, LEVEL_MANAGE)
+        source_host = _online_host(client._transport.app, monkeypatch)
+        target_host = _online_host(target._transport.app, monkeypatch)
+        SqlAlchemyConversationStore(db_uri).set_host_id(
+            session_id, source_host, workspace="/work/source"
+        )
+        SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            session_overrides={"host_id": target_host, "workspace": "/work/reviewer"},
+        )
+        from omnigent.host.frames import HostLaunchRunnerFrame, decode_host_frame
+        from omnigent.server.routes import _host_launch
+
+        launches = []
+        answer_host = target._transport.app.state.host_registry.send_text
+
+        def answer(connection, payload):
+            frame = decode_host_frame(payload)
+            if isinstance(frame, HostLaunchRunnerFrame):
+                launches.append(frame)
+            return answer_host(connection, payload)
+
+        monkeypatch.setattr(target._transport.app.state.host_registry, "send_text", answer)
+        if placement == "late-host-move":
+            from omnigent.errors import WrongReplicaError
+
+            def moved(**kwargs):
+                raise WrongReplicaError("host moved after validation", host_id=target_host)
+
+            monkeypatch.setattr(_host_launch, "resolve_host_launch", moved)
+        attempts = []
+
+        async def route(request: httpx.Request) -> httpx.Response:
+            key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+            target_key = None if placement == "unkeyed-replica" else target_host
+            destination = target if key == target_key else client
+            assert request.headers["X-Omnigent-Session-Id"] == session_id
+            assert request.headers[RUNNER_TUNNEL_TOKEN_HEADER] == _token
+            assert request.headers["X-Forwarded-Email"] == ALICE
+            if placement == "actor-changed" and destination is target:
+                _as(db_uri, agent, BOB)
+            response = await destination._transport.handle_async_request(request)
+            await response.aread()
+            attempts.append((key, response.status_code, json.loads(request.content)))
+            if response.status_code == 400:
+                assert response.json()["error"]["code"] == "wrong_replica"
+                assert (
+                    SqlAlchemyProjectIdentityStore(db_uri)
+                    .get_identity(project_id, identity_id)
+                    .active_session_id
+                    is None
+                )
+            return response
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(route),
+            base_url="http://test",
+            headers={
+                **HEADERS,
+                RUNNER_TUNNEL_TOKEN_HEADER: _token,
+                OMNIGENT_SLICE_KEY_HEADER: source_host,
+            },
+        ) as proxy_client:
+            manager = ProxyMcpManager(session_id, proxy_client)
+            spec = AgentSpec(
+                spec_version=1,
+                name="source-agent",
+                mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
+            )
+            started = json.loads(
+                await manager.call_tool(
+                    spec, f"{FACTORY_MCP_SERVICE}__identity_session", {"identity_id": identity_id}
+                )
+            )
+        failed = "error" in started
+        assert [(key, status) for key, status, _body in attempts] == (
+            [(source_host, 400), (target_host, 400), (None, 200)]
+            if placement == "unkeyed-replica"
+            else [(source_host, 400), (target_host, 200)]
+        )
+        assert all(body == attempts[0][2] for _key, _status, body in attempts)
+        if placement == "actor-changed":
+            assert failed and "owner" in started["error"], started
+            assert (
+                SqlAlchemyProjectIdentityStore(db_uri)
+                .get_identity(project_id, identity_id)
+                .active_session_id
+                is None
+            )
+            assert not launches
+            return
+        if placement == "late-host-move":
+            assert failed and "was created" in started["error"], started
+            identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+            assert identity is not None and identity.active_session_id is not None
+            session = SqlAlchemyConversationStore(db_uri).get_conversation(
+                identity.active_session_id
+            )
+            assert session is not None and session.runner_id is None
+            assert not launches
+            return
+        assert len(launches) == 1
     assert not failed and started["created"] is True, started
     failed, again = await _call(client, agent, "identity_session", identity_id=identity_id)
     assert not failed and again == {**started, "created": False}, again
     conversations = SqlAlchemyConversationStore(db_uri)
     session = conversations.get_conversation(started["session_id"])
     assert session is not None and session.workspace == "/work/reviewer"
+    assert session.host_id == target_host
     identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id == started["session_id"]
 

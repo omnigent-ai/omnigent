@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, Path, Request
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Conversation
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.identity_store import ProjectIdentity, api_identity_id
 from omnigent.factory.module import gate
@@ -96,6 +96,17 @@ async def start_identity_session(
                 started = await create(
                     request, caller.user_id, body, identity_source=caller.source_session_id
                 )
+            except WrongReplicaError as exc:
+                current = await asyncio.to_thread(
+                    factory.identities.get_identity, project.id, identity.id
+                )
+                if current is not None and current.active_session_id != identity.active_session_id:
+                    raise OmnigentError(
+                        "The identity session was created, but its host moved before launch; "
+                        "open the session to retry its launch",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    ) from exc
+                raise
             except IdentitySessionLive as busy:
                 # Another server's start bound its session since the read above.
                 session_id, created = busy.session_id, False
