@@ -136,7 +136,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const resolution = cited ? resolveChatFilePath(cited, root, home) : null;
   const linkPath = resolution?.path ?? null;
   const copyPath = linkPath === null ? cited : (absoluteWorkspacePath(linkPath, root) ?? linkPath);
-  // Only a resolved path gets file actions, so a cited path can't name a file outside the workspace.
+  // Only paths accepted by the resolver get shared file actions.
   const targetPath = linkPath;
 
   // Only relative paths can be in the changed-files list (it speaks

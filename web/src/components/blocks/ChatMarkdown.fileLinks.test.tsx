@@ -922,6 +922,24 @@ describe("a file link's menu with the tabs sidebar", () => {
     await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/missing.md`));
   });
 
+  it("offers no Open file for a confirmed-missing link, and copies its path", async () => {
+    // The session's listing of docs/ answers, without the file.
+    fetchMock.mockResolvedValue(dirListing([`${WORKSPACE}/docs/other.md`]));
+    renderMarkdown(
+      `[missing](${WORKSPACE}/docs/gone.md)`,
+      [],
+      FILE_VIEWER_WITH_SESSION,
+      TABS_SIDEBAR_SERVER,
+    );
+
+    fireEvent.contextMenu(await screen.findByRole("button", { name: "missing" }));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Copy path", "Copy relative path", "Copy link to file"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy relative path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith("docs/gone.md"));
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["climbs out of the workspace", `${WORKSPACE}/../../../etc/hosts`],
     ["climbs out from a relative path", "docs/../../secret.md"],
