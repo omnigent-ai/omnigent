@@ -37,7 +37,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
     find_agent,
     require_agent_keeps_approval,
-    resolved_overrides,
+    resolved_agent_id,
 )
 from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
@@ -605,9 +605,12 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        overrides = resolved_overrides(self, project, identity.session_overrides)
-        fields = identity_create_fields(overrides, explicit=explicit)
-        agent_id = fields.get("agent_id")
+        fields = identity_create_fields(identity.session_overrides, explicit=explicit)
+        agent_id = None
+        if "agent_id" not in explicit:
+            agent_id = resolved_agent_id(self, project, identity.agent_id)
+            if agent_id is not None:
+                fields["agent_id"] = agent_id
         if agent_id is None and "agent_id" not in explicit:
             agent_id = project.config.get("agent_id")
         agent = find_agent(self, agent_id) if isinstance(agent_id, str) else None

@@ -10,8 +10,7 @@ identity's session starts.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any, Protocol
+from typing import Protocol
 
 from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -133,15 +132,9 @@ def require_identity_agent(
     require_agent_keeps_approval(factory, agent, whose)
 
 
-def resolved_overrides(
-    factory: AgentSource, project: Project, overrides: Mapping[str, Any]
-) -> dict[str, Any]:
-    """*overrides* without an ``agent_id`` the project's identities may not run,
-    so the identity inherits the project's agent instead."""
-    agent_id = overrides.get("agent_id")
+def resolved_agent_id(factory: AgentSource, project: Project, agent_id: str | None) -> str | None:
+    """Resolve the role's agent column, falling back to the project for unavailable agents."""
     if agent_id is None:
-        return dict(overrides)
-    agent = find_agent(factory, agent_id) if isinstance(agent_id, str) else None
-    if agent is not None and usable_by_identities(agent, project):
-        return dict(overrides)
-    return {key: value for key, value in overrides.items() if key != "agent_id"}
+        return None
+    agent = find_agent(factory, agent_id)
+    return agent_id if agent is not None and usable_by_identities(agent, project) else None

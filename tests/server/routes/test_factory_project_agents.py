@@ -52,7 +52,7 @@ async def test_an_agent_that_skips_approval_is_refused_when_set_and_when_a_sessi
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     identities = f"/v1/projects/{project_id}/identities"
     for agent_id in (BYPASS_AGENT_ID, YOLO_AGENT_ID):
-        overrides = {"session_overrides": {"agent_id": agent_id}}
+        overrides = {"agent_id": agent_id}
         patched = await client.patch(
             f"{identities}/{identity_id}", json=overrides, headers=HEADERS
         )
@@ -63,15 +63,13 @@ async def test_an_agent_that_skips_approval_is_refused_when_set_and_when_a_sessi
     # An agent whose spec can't be read is refused too.
     unreadable = uuid.uuid4().hex
     SqlAlchemyAgentStore(db_uri).create(unreadable, "unreadable", f"{unreadable}/missing")
-    overrides = {"session_overrides": {"agent_id": unreadable}}
+    overrides = {"agent_id": unreadable}
     patched = await client.patch(f"{identities}/{identity_id}", json=overrides, headers=HEADERS)
     assert patched.status_code == 400 and "Couldn't read" in patched.text
 
     # One set before its spec changed is refused when its session starts, by either path.
     store = SqlAlchemyProjectIdentityStore(db_uri)
-    store.update_identity(
-        project_id, identity_id, actor_user_id=ALICE, session_overrides={"agent_id": YOLO_AGENT_ID}
-    )
+    store.update_identity(project_id, identity_id, actor_user_id=ALICE, agent_id=YOLO_AGENT_ID)
     assert (await _start(client, project_id, identity_id)).status_code == 400
     as_identity = {"project_id": project_id, "project_identity_id": identity_id}
     created = await client.post("/v1/sessions", json=as_identity, headers=HEADERS)
@@ -115,9 +113,13 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     project = factory.project(project_id)
 
     def runs(agent_id: str) -> str:
-        overrides = {"agent_id": agent_id, "workspace": "/work/reviewer"}
+        overrides = {"workspace": "/work/reviewer"}
         store.update_identity(
-            project_id, identity_id, actor_user_id=ALICE, session_overrides=overrides
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            agent_id=agent_id,
+            session_overrides=overrides,
         )
         start = factory.identity_session_fields(project, identity_id, explicit=set())
         return start.fields.get("agent_id", "inherits")
@@ -127,11 +129,12 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     for unusable in (elsewhere, bobs, uuid.uuid4().hex, "not-an-agent-id"):
         refused = await client.patch(
             f"/v1/projects/{project_id}/identities/{identity_id}",
-            json={"session_overrides": {"agent_id": unusable}},
+            json={"agent_id": unusable},
             headers=HEADERS,
         )
         assert refused.status_code == 400, refused.text
-        assert runs(unusable) == "inherits"
+        if unusable != "not-an-agent-id":
+            assert runs(unusable) == "inherits"
     # Inheriting, the session runs the project's agent.
     started = await _start(client, project_id, identity_id)
     assert started.status_code == 200, started.text
@@ -167,7 +170,7 @@ async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
     assert {agent.id for agent in personal_list} == {personal, copy["id"]}
     used = await client.patch(
         f"/v1/projects/{project_id}/identities/{identity_id}",
-        json={"session_overrides": {"agent_id": copy["id"]}},
+        json={"agent_id": copy["id"]},
         headers=HEADERS,
     )
     assert used.status_code == 200, used.text

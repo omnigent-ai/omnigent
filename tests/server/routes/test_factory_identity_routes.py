@@ -111,7 +111,7 @@ async def test_each_identity_action_takes_its_level_and_owner_rules_take_the_own
     assert edited.status_code == (200 if manager else 403), edited.text
     # Owner-only rules check projects.user_id, so they hold at every level, MANAGE too.
     for method, suffix, payload in (
-        ("PATCH", f"/{pm}", {"session_overrides": {"model": "m2", "agent_id": "a-1"}}),
+        ("PATCH", f"/{pm}", {"agent_id": uuid.uuid4().hex, "session_overrides": {"model": "m2"}}),
         ("PATCH", f"/{pm}", {"session_overrides": {"permission_mode": "plan"}}),
         ("PATCH", f"/{LEAD}", {"instructions": "Run the board."}),
         ("DELETE", f"/{pm}", None),
@@ -167,15 +167,18 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
         _url(project_id, f"/{LEAD}"), json={"instructions": "Run the board."}, headers=AS_ALICE
     )
     assert charter.status_code == 200 and charter.json()["instructions"] == "Run the board."
+    chosen_agent = _server_agent(db_uri, tmp_path)
     picked = {
-        "agent_id": _server_agent(db_uri, tmp_path),
         "harness": "codex",
         "permission_mode": "plan",
     }
     owned = await client.patch(
-        _url(project_id, f"/{pm}"), json={"session_overrides": picked}, headers=AS_ALICE
+        _url(project_id, f"/{pm}"),
+        json={"agent_id": chosen_agent, "session_overrides": picked},
+        headers=AS_ALICE,
     )
     assert owned.status_code == 200 and owned.json()["session_overrides"] == picked
+    assert owned.json()["agent_id"] == chosen_agent
     bypass = {"permission_mode": "bypassPermissions"}
     refused = await client.patch(
         _url(project_id, f"/{pm}"), json={"session_overrides": bypass}, headers=AS_ALICE
@@ -549,3 +552,34 @@ async def test_a_renamed_role_keeps_its_tickets_and_its_old_name_stops_resolving
         factory, owner, title="New name", labels=[{"key": "assignee", "value": "code REVIEWER"}]
     )
     assert shown in again["labels"]
+
+
+async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
+    board: Any, db_uri: str, tmp_path: Path
+) -> None:
+    client, _, project_id = board
+    agent_id = _server_agent(db_uri, tmp_path)
+    response = await client.post(
+        _url(project_id), json={"name": "Builder", "agent_id": agent_id}, headers=AS_ALICE
+    )
+    assert response.status_code == 200, response.text
+    role = response.json()
+    assert role["agent_id"] == agent_id and role["session_overrides"] == {}
+    url = _url(project_id, f"/{role['id']}")
+    preserved = await client.patch(
+        url, json={"instructions": "Build carefully."}, headers=AS_ALICE
+    )
+    assert preserved.status_code == 200 and preserved.json()["agent_id"] == agent_id
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    for headers in (AS_BOB, _from_agent(db_uri, ALICE)):
+        refused = await client.patch(url, json={"agent_id": None}, headers=headers)
+        assert refused.status_code == 403, refused.text
+    retired = await client.patch(
+        url, json={"session_overrides": {"agent_id": agent_id}}, headers=AS_ALICE
+    )
+    assert retired.status_code == 400, retired.text
+    cleared = await client.patch(url, json={"agent_id": None}, headers=AS_ALICE)
+    assert cleared.status_code == 200 and cleared.json()["agent_id"] is None
+    assert cleared.json()["instructions"] == "Build carefully."
+    stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, role["id"])
+    assert stored is not None and stored.agent_id is None

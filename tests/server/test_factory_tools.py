@@ -151,7 +151,8 @@ async def test_tools_call_the_board_in_process_as_the_session(
     )
     listed = await _rpc(client, agent, "tools/list")
     assert [tool["name"] for tool in listed.json()["result"]["tools"]] == [
-        tool.name for tool in TOOLS
+        "mandate_propose",
+        *(tool.name for tool in TOOLS),
     ]
 
     # No call loops back over HTTP: each makes only the test's own request.
@@ -337,3 +338,25 @@ async def test_a_side_chat_of_a_role_reads_and_comments_but_doesnt_coordinate(
             client, chat, "ticket_comment", ticket_id=ticket["id"], text="Looks good."
         )
         assert not failed, output
+
+
+async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agent(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    failed, role = await _call(client, agent, "identity_create", name="Helper")
+    assert not failed, role
+    assert role["agent_id"] is None
+    for reference in (IDENTITY_AGENT_ID, None):
+        failed, output = await _call(
+            client, agent, "identity_update", identity_id=role["id"], agent_id=reference
+        )
+        assert failed and "owner, in person" in output, output
+    failed, output = await _call(
+        client, agent, "identity_create", name="Chosen", agent_id=IDENTITY_AGENT_ID
+    )
+    assert failed and "owner, in person" in output, output

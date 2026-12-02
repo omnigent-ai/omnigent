@@ -360,8 +360,8 @@ TOOLS: tuple[_Tool, ...] = (
         "identity_create",
         "Add an identity, a persistent role such as a PM, with its project-specific "
         "instructions (Manager). Names are unique, and Lead and Orchestrator are "
-        "reserved. The overrides that choose what runs as the owner are the owner's to "
-        "set." + _SCOPE,
+        "reserved. Only the owner in person sets the agent reference and overrides that "
+        "choose what runs as the owner." + _SCOPE,
         IdentityCreate,
         _in_thread(identities.create_identity),
         coordination="Adding identities",

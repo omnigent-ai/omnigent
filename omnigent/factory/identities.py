@@ -27,6 +27,7 @@ from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     REVIEWER_SETTING,
     ROUTER_SETTING,
+    UNCHANGED_AGENT,
     ProjectIdentity,
     api_identity_id,
     effective_router,
@@ -92,6 +93,7 @@ def identity_view(
         "is_lead": identity.is_lead,
         "instructions": identity.instructions,
         "session_overrides": identity.session_overrides,
+        "agent_id": identity.agent_id,
         "active_session_id": None if retired else identity.active_session_id,
         "created_by_session_id": identity.created_by_session_id,
         "created_at": identity.created_at,
@@ -144,10 +146,10 @@ def create_identity(
     name: str,
     instructions: str = "",
     session_overrides: Mapping[str, Any] | None = None,
+    agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Add an identity (Manager or more); an agent's is marked as agent-created."""
     _require_level(caller, LEVEL_MANAGE, "Adding an identity")
-    agent_id = (session_overrides or {}).get("agent_id")
     # Anyone else is refused the key itself by the store.
     if isinstance(agent_id, str) and _owner_in_person(caller):
         require_identity_agent(factory, caller.project, agent_id, name)
@@ -158,6 +160,7 @@ def create_identity(
         instructions=instructions,
         session_overrides=session_overrides,
         created_by_session_id=caller.source_session_id,
+        agent_id=agent_id,
     )
     return _view(factory, caller.project, identity)
 
@@ -170,6 +173,7 @@ def update_identity(
     name: str | None = None,
     instructions: str | None = None,
     session_overrides: Mapping[str, Any] | None = None,
+    agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
     """Rename an identity or change its instructions or overrides (Manager or more;
     the owner in person for a protected one).
@@ -177,18 +181,17 @@ def update_identity(
     A rename keeps the identity's id, so whatever refers to it by id follows.
     """
     _require_level(caller, LEVEL_MANAGE, "Editing an identity")
-    agent_id = (session_overrides or {}).get("agent_id")
     if isinstance(agent_id, str) and _owner_in_person(caller):
         current = factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:
             raise _identity_not_found()
-        if current.session_overrides.get("agent_id") != agent_id:
-            require_identity_agent(factory, caller.project, agent_id, current.name)
+        require_identity_agent(factory, caller.project, agent_id, current.name)
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,
         actor_user_id=caller.user_id,
         by_agent=caller.source_session_id is not None,
+        agent_id=agent_id,
         name=name,
         instructions=instructions,
         session_overrides=session_overrides,

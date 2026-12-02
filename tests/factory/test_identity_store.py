@@ -182,6 +182,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
 ) -> None:
     for overrides in (
         {"icon": "x"},
+        {"agent_id": uuid.uuid4().hex},
         {"factory": {}},
         {"model": ""},
         {"use_worktree": "yes"},
@@ -205,15 +206,16 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         project,
         actor_user_id=MANAGER,
         name="Runner",
-        session_overrides={"agent_id": uuid.uuid4().hex},
+        agent_id=uuid.uuid4().hex,
     )
     identity = store.create_identity(
         project,
         actor_user_id=OWNER,
         name="Runner",
-        session_overrides={"agent_id": "agent-1", "permission_mode": "plan", "model": "m1"},
+        agent_id=uuid.uuid4().hex,
+        session_overrides={"permission_mode": "plan", "model": "m1"},
     )
-    kept = {"agent_id": "agent-1", "permission_mode": "plan"}
+    kept = {"permission_mode": "plan"}
     moved = store.update_identity(
         project,
         identity.id,
@@ -477,3 +479,69 @@ def test_only_the_owner_in_person_sets_what_runs_as_the_owner(
     )
     lead = store.ensure_lead(project, actor_user_id=OWNER)
     assert store.get_identity(project, identity_store.LEAD_IDENTITY_ID) == lead
+
+
+@pytest.mark.parametrize("by_agent", [False, True])
+def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
+    store: SqlAlchemyProjectIdentityStore, project: str, by_agent: bool
+) -> None:
+    agent_id = uuid.uuid4().hex
+    role = store.create_identity(
+        project,
+        actor_user_id=OWNER,
+        name="Builder",
+        created_by_session_id=uuid.uuid4().hex,
+    )
+    role = store.update_identity(project, role.id, actor_user_id=OWNER, agent_id=agent_id)
+    assert role is not None and role.agent_id == agent_id and role.session_overrides == {}
+    actor = OWNER if by_agent else MANAGER
+    changed = store.update_identity(
+        project,
+        role.id,
+        actor_user_id=actor,
+        by_agent=by_agent,
+        session_overrides={"model": "m2"},
+    )
+    assert changed is not None and changed.agent_id == agent_id
+    for reference in (None, agent_id, uuid.uuid4().hex):
+        _refused(
+            ErrorCode.FORBIDDEN,
+            store.update_identity,
+            project,
+            role.id,
+            actor_user_id=actor,
+            by_agent=by_agent,
+            agent_id=reference,
+        )
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.create_identity,
+        project,
+        actor_user_id=actor,
+        name="Another",
+        agent_id=agent_id,
+        created_by_session_id=uuid.uuid4().hex if by_agent else None,
+    )
+    cleared = store.update_identity(project, role.id, actor_user_id=OWNER, agent_id=None)
+    assert cleared is not None and cleared.agent_id is None
+    assert cleared.session_overrides == {"model": "m2"}
+    restored = store.update_identity(project, role.id, actor_user_id=OWNER, agent_id=agent_id)
+    assert restored is not None and restored.agent_id == agent_id
+    for invalid in ("", "not-an-id", 123):
+        _refused(
+            ErrorCode.INVALID_INPUT,
+            store.update_identity,
+            project,
+            role.id,
+            actor_user_id=OWNER,
+            agent_id=invalid,
+        )
+    for overlay in ({"agent_id": agent_id}, {"agent_id": None}):
+        _refused(
+            ErrorCode.INVALID_INPUT,
+            store.update_identity,
+            project,
+            role.id,
+            actor_user_id=OWNER,
+            session_overrides=overlay,
+        )
