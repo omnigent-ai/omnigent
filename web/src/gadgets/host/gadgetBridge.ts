@@ -696,6 +696,12 @@ export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBrid
     const timer = setTimeout(() => controller.abort(), message.deadlineMs);
     let mutated = false;
     let keptRead: Pick<GadgetCachedRead, "method" | "params"> | null = null;
+    let keptToken = "";
+    // A kept watch read that ends without storing leaves no page behind, whatever the cause: a
+    // failure or a cancel by the frame. Closing the bridge keeps the page for the next frame.
+    const forgetKeptRead = () => {
+      if (keptRead && !closed) watchCache?.cache.drop(watchCache.context, keptRead, keptToken);
+    };
     // Whether this call still owns its ID: cancelling it frees the ID for a new call.
     const stillCurrent = () => inFlight.get(message.id) === controller;
     try {
@@ -790,9 +796,11 @@ export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBrid
       mutated = watchCache !== undefined && GADGET_MUTATING_METHODS.has(message.method);
       if (mutated) watchCache?.cache.invalidateGadget(watchCache.context);
       const token = keeping ? keeping.cache.begin(keeping.context) : "";
+      keptToken = token;
       keptRead = keeping ? { method: "data.v1.list", params: keptParams(rpcParams) } : null;
       const result = await callRpc(message.method, rpcParams, controller.signal);
       if (!stillCurrent()) {
+        forgetKeptRead();
         return;
       }
       const sdkResult = toSdkResult(message.method, result);
@@ -809,7 +817,7 @@ export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBrid
         if (fitsMessageBudget(response)) {
           keeping.cache.store(keeping.context, { ...keptRead, result: page }, token);
         } else {
-          keeping.cache.drop(keeping.context, keptRead);
+          forgetKeptRead();
         }
       }
       respond({
@@ -820,11 +828,10 @@ export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBrid
         result: sdkResult,
       });
     } catch (error) {
+      forgetKeptRead();
       if (!stillCurrent()) {
         return;
       }
-      // A failed fresh read leaves nothing to show for it later.
-      if (keptRead) watchCache?.cache.drop(watchCache.context, keptRead);
       const wireError =
         controller.signal.aborted && !(error instanceof BridgeError)
           ? {

@@ -900,6 +900,66 @@ describe("startGadgetBridge", () => {
       expect(cache.readsFor(cacheContext)).toEqual([]);
     });
 
+    describe("a kept read that ends without a page", () => {
+      const hangUntilAborted: CallRpc = (_method, _params, signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+      const cancel = (port: FakeHostPort, id: string) =>
+        port.fromFrame({ v: 1, kind: "cancel", id });
+      const keepOlderPage = (cache: ReturnType<typeof createGadgetWatchCache>) =>
+        cache.store(cacheContext, keptPage as never, cache.begin(cacheContext));
+
+      it("forgets the older page when the frame cancels the read, as its deadline does", async () => {
+        const cache = createGadgetWatchCache();
+        keepOlderPage(cache);
+        const callRpc = vi.fn<CallRpc>(hangUntilAborted);
+        const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+        port.fromFrame(watchList("r1"));
+        await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(1));
+        cancel(port, "r1");
+
+        await waitFor(() => expect(cache.readsFor(cacheContext)).toEqual([]));
+      });
+
+      it("keeps a newer page stored after the cancelled read began", async () => {
+        const cache = createGadgetWatchCache();
+        keepOlderPage(cache);
+        const callRpc = vi.fn<CallRpc>(hangUntilAborted);
+        const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+        port.fromFrame(watchList("r1"));
+        await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(1));
+        cache.store(
+          cacheContext,
+          { ...keptPage, result: { items: [{ id: "newer" }], nextCursor: null } } as never,
+          cache.begin(cacheContext),
+        );
+        cancel(port, "r1");
+        // Let the aborted read settle before looking.
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+
+        expect(cache.readsFor(cacheContext)[0].result.items).toEqual([{ id: "newer" }]);
+      });
+
+      it("keeps the page when the bridge is disposed with the read in flight", async () => {
+        const cache = createGadgetWatchCache();
+        keepOlderPage(cache);
+        const callRpc = vi.fn<CallRpc>(hangUntilAborted);
+        const { port, bridge } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+        port.fromFrame(watchList("r1"));
+        await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(1));
+        bridge.dispose();
+        await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: false }));
+
+        expect(cache.readsFor(cacheContext)).toHaveLength(1);
+      });
+    });
+
     it("does not keep an empty page", async () => {
       const cache = createGadgetWatchCache();
       const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });

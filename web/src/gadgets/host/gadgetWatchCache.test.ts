@@ -83,10 +83,15 @@ describe("gadget watch cache", () => {
     expect(cache.readsFor(CONTEXT)).toHaveLength(3);
   });
 
-  it("stamps each read with when it was stored", () => {
-    const cache = createGadgetWatchCache({}, () => Date.parse("2026-01-02T03:04:05.000Z"));
+  it("stamps each read with when it was stored and when it expires", () => {
+    const cache = createGadgetWatchCache({ ttlMs: 60_000 }, () =>
+      Date.parse("2026-01-02T03:04:05.000Z"),
+    );
     stored(cache, read());
-    expect(cache.readsFor(CONTEXT)[0].readAt).toBe("2026-01-02T03:04:05.000Z");
+    expect(cache.readsFor(CONTEXT)[0]).toMatchObject({
+      readAt: "2026-01-02T03:04:05.000Z",
+      expiresAt: "2026-01-02T03:05:05.000Z",
+    });
   });
 
   it("never keeps an empty page, and a fresh empty page replaces an earlier one", () => {
@@ -120,14 +125,6 @@ describe("gadget watch cache", () => {
 
     expect(cache.readsFor(CONTEXT).map((entry) => entry.params.collection)).toEqual(["a"]);
     expect(cache.readsFor(other).map((entry) => entry.params.collection)).toEqual(["c"]);
-  });
-
-  it("gives each read an expiry one lifetime after it was stored", () => {
-    const cache = createGadgetWatchCache({ ttlMs: 60_000 }, () =>
-      Date.parse("2026-01-02T03:04:05.000Z"),
-    );
-    stored(cache, read());
-    expect(cache.readsFor(CONTEXT)[0].expiresAt).toBe("2026-01-02T03:05:05.000Z");
   });
 
   it("keeps the total under the byte cap, dropping the oldest, and refuses one oversized read", () => {
@@ -172,6 +169,23 @@ describe("gadget watch cache", () => {
     cache.clear();
     cache.store(CONTEXT, read(), beforeClear);
     expect(cache.size()).toEqual({ entries: 0, bytes: 0 });
+  });
+
+  it("with a token forgets only what was stored before that read began", () => {
+    const cache = createGadgetWatchCache();
+    stored(cache, read("cards", 100, [{ id: "old" }]));
+    const began = cache.begin(CONTEXT);
+    cache.drop(CONTEXT, read(), began);
+    expect(cache.readsFor(CONTEXT)).toEqual([]);
+
+    stored(cache, read("cards", 100, [{ id: "old" }]));
+    const beganLater = cache.begin(CONTEXT);
+    stored(cache, read("cards", 100, [{ id: "newer" }]));
+    cache.drop(CONTEXT, read(), beganLater);
+    expect(cache.readsFor(CONTEXT)[0].result.items).toEqual([{ id: "newer" }]);
+
+    cache.drop(CONTEXT, read());
+    expect(cache.readsFor(CONTEXT)).toEqual([]);
   });
 
   it("empties on clear", () => {

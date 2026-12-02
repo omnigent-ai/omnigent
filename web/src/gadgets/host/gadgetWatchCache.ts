@@ -35,6 +35,8 @@ interface Entry {
   read: GadgetCachedRead;
   bytes: number;
   storedAt: number;
+  /** Order of storing, so a request can tell data kept before it began from newer data. */
+  sequence: number;
 }
 
 function gadgetKeyOf(context: GadgetWatchCacheContext): string {
@@ -80,10 +82,14 @@ export interface GadgetWatchCache {
     read: Omit<GadgetCachedRead, "readAt" | "expiresAt">,
     token: string,
   ) => void;
-  /** Forgets one read, for example after its fresh read failed. */
+  /**
+   * Forgets one read, for example after its fresh read failed. With the token of the request
+   * that ended, it forgets only what was stored before that request began.
+   */
   drop: (
     context: GadgetWatchCacheContext,
     read: Pick<GadgetCachedRead, "method" | "params">,
+    token?: string,
   ) => void;
   /** Forgets everything kept for this gadget and viewer, in every context. */
   invalidateGadget: (context: GadgetWatchCacheContext) => void;
@@ -105,6 +111,7 @@ export function createGadgetWatchCache(
   const entries = new Map<string, Entry>();
   const generations = new Map<string, number>();
   let epoch = 0;
+  let sequence = 0;
   let totalBytes = 0;
 
   const fullKey = (
@@ -164,11 +171,11 @@ export function createGadgetWatchCache(
       return chosen.map(([, entry]) => entry.read);
     },
     begin(context) {
-      return `${epoch}:${generations.get(gadgetKeyOf(context)) ?? 0}`;
+      return `${epoch}:${generations.get(gadgetKeyOf(context)) ?? 0}:${sequence}`;
     },
     store(context, read, token) {
       const gadgetKey = gadgetKeyOf(context);
-      if (`${epoch}:${generations.get(gadgetKey) ?? 0}` !== token) return;
+      if (!token.startsWith(`${epoch}:${generations.get(gadgetKey) ?? 0}:`)) return;
       const key = fullKey(context, read.method, read.params);
       remove(key);
       // An empty page is never served: gadget code may create defaults when it sees one.
@@ -187,12 +194,16 @@ export function createGadgetWatchCache(
         read: stamped,
         bytes,
         storedAt: now(),
+        sequence: (sequence += 1),
       });
       totalBytes += bytes;
       evict(gadgetKey);
     },
-    drop(context, read) {
-      remove(fullKey(context, read.method, read.params));
+    drop(context, read, token) {
+      const key = fullKey(context, read.method, read.params);
+      const beganAt = token === undefined ? Number.POSITIVE_INFINITY : Number(token.split(":")[2]);
+      const entry = entries.get(key);
+      if (entry && entry.sequence <= beganAt) remove(key);
     },
     invalidateGadget(context) {
       const gadgetKey = gadgetKeyOf(context);
