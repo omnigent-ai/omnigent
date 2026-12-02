@@ -6112,6 +6112,23 @@ def _publish_interrupted(session_id: str, response_id: str | None = None) -> Non
     session_stream.publish(session_id, payload)
 
 
+async def _stop_superseded_loops(session_id: str, conversation_store: ConversationStore) -> None:
+    """Retire loops after a move without making its success depend on loop cleanup."""
+    from omnigent.stores.conversation_store import LOOP_TIMER_SUPERSEDED_LABEL_KEY
+
+    try:
+        await asyncio.to_thread(
+            conversation_store.set_labels, session_id, {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"}
+        )
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Failed to stop loops after moving session %s; stop them in the old session",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+
+
 def _publish_session_superseded(
     session_id: str,
     target_conversation_id: str,
@@ -9226,11 +9243,16 @@ class _SessionEventDispatchResult:
         ``"pending_a1b2c3"`` — surfaced to the sender so it can adopt
         the id and dedupe against the snapshot. ``None`` for non-native
         events (already persisted, so no separate pending entry).
+    :param rejected: Why the session could not take the message, when its
+        native terminal definitively cannot start: the message is consumed
+        into a failed turn and nothing will deliver it. Told to the sender,
+        which otherwise reads the reply as a send that went through.
     """
 
     item_id: str | None
     pending_id: str | None
     accepted: bool = True
+    rejected: str | None = None
 
 
 def _extract_persistent_item_from_sse(
@@ -11743,8 +11765,8 @@ def _reject_server_reserved_label_seed(
 
     :param labels: The client-supplied label mapping, or ``None``.
     :param at_creation: Whether a session is being created, when a continuation
-        (a native ``/clear`` replacement) may carry its predecessor's browser-tool
-        label.
+        may carry its predecessor's browser-tool label and copied loop labels
+        are discarded.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
@@ -11769,6 +11791,7 @@ def _reject_server_reserved_label_seed(
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
+        LOOP_TIMER_LABEL_PREFIX,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
@@ -11782,6 +11805,14 @@ def _reject_server_reserved_label_seed(
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
+    for key in list(labels):
+        if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+            if not at_creation:
+                raise OmnigentError(
+                    "Loop labels are server-internal", code=ErrorCode.INVALID_INPUT
+                )
+            # Native /clear may copy loop labels exposed by an older server.
+            del labels[key]
     if any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels):
         raise OmnigentError(
             "Scheduled run labels are server-internal", code=ErrorCode.INVALID_INPUT
@@ -13640,6 +13671,7 @@ __all__ = [
     "_start_managed_launch_task",
     "_stop_session_host_runner",
     "_stop_session_via_runner",
+    "_stop_superseded_loops",
     "_stored_file_to_resource",
     "_stream_live_events",
     "_structured_ask_user_question",

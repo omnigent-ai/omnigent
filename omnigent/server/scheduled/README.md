@@ -177,11 +177,12 @@ is saved.
   or leave `max_retries` below the retry's attempt (`retry_cancelled`). A retry
   that is ruled out therefore never stays pending, and undoing the edit doesn't
   bring it back. `claim_pending_run` checks both again before it starts one.
-- **Superseding.** Recording a due occurrence, whether it is claimed or
-  [skipped](#overlap-mode), records the task's waiting retry as `skipped`
-  (`retry_superseded`). A retry claimed once that occurrence is due is
+- **Superseding.** Recording a due occurrence, whether it is claimed,
+  [skipped or queued](#overlap-mode), records the task's waiting retry as
+  `skipped` (`retry_superseded`). A retry claimed once that occurrence is due is
   superseded too: a sandbox occurrence and its retry have different hosts, so
-  another replica may record the occurrence only afterwards.
+  another replica may record the occurrence only afterwards. Starting a queued
+  occurrence supersedes a waiting retry as well.
 - **Latest run.** `list_latest_run_status_for_tasks` and `list_inbox_failures`
   pass over a `skipped` retry, so the failure it would have retried stays the
   task's latest run. A skipped retry is dated after the run it would have
@@ -208,14 +209,15 @@ run is still going. The routes save a mode other than `allow` only with the
 saved.
 
 - **The check.** Before claiming a due occurrence of an automation whose mode
-  is `skip`, the scheduler asks the store's `has_unfinished_run`. The previous
-  run is still going when it finds a `starting` or `running` run (a `running`
-  one that began `STALE_RUN_MAX_AGE_SECONDS` ago or earlier is stale) or a
-  waiting Run now request. Failing that, for a task that continues a session,
-  the scheduler asks its `session_busy` callback (`build_session_busy`), which
-  says whether the session shows a turn in progress or waits on an approval or a
-  question. The session part has no age limit. A waiting retry doesn't count.
-  The check applies with a custom `on_fire` hook too.
+  is `skip` or `queue`, the scheduler asks the store's `has_unfinished_run`. The
+  previous run is still going when it finds a `starting` or `running` run (a
+  `running` one that began `STALE_RUN_MAX_AGE_SECONDS` ago or earlier is stale)
+  or a waiting Run now request. Failing that, for a task that continues a
+  session, the scheduler asks its `session_busy` callback
+  (`build_session_busy`), which says whether the session shows a turn in
+  progress or waits on an approval or a question. The session part has no age
+  limit. A waiting retry and a queued occurrence don't count. The check applies
+  with a custom `on_fire` hook too.
 - **Skipping.** `skip_overlapping_occurrence` advances `next_run_at` and records
   the occurrence as a `skipped` run with `previous_run_active`. It shares
   `_record_due_occurrence` with `claim_scheduled_run`, so it makes the same
@@ -233,15 +235,48 @@ saved.
   `has_unfinished_run` again under the task lock. A run may have started since:
   another replica that read the clock before the occurrence came due can still
   claim the task's waiting retry. The claim then records nothing and leaves the
-  occurrence due. The next poll decides again: it skips the occurrence while
-  that run is going, and starts it otherwise. Claiming first works the other
-  way round: the claim supersedes the waiting retry, so it can't start. The
-  scheduler passes `running_since` only in this case, so a store asked to claim
-  for any other task never sees the argument.
+  occurrence due. The next poll decides again: it skips or queues the
+  occurrence while that run is going, and starts it otherwise. Claiming first
+  works the other way round: the claim supersedes the waiting retry, so it
+  can't start. The scheduler passes `running_since` only in this case, so a
+  store asked to claim for any other task never sees the argument.
+- **Queuing.** With `queue`, `queue_overlapping_occurrence` makes the same write
+  but records the occurrence as a pending `scheduled` run under its own
+  `schedule:<time>` key, or as `skipped` (`queue_full`) if the task already has
+  one queued, which it reads under the task lock. A due occurrence of a task
+  with one queued is deferred the same way even when the previous run has
+  finished, so the queued one starts first.
+- **Starting a queued run.** `_claim_pending` finds a queued run like a Run now
+  request. On the replica that owns its host it reads the task (`get_run_task`)
+  and asks the same check, and leaves the run pending while the task still
+  queues and its previous run is going. Pausing a task records its queued run as
+  `skipped` (`task_paused`) in the same write, as it does a waiting retry, so
+  resuming doesn't bring it back. A deleted task's queued run isn't held back
+  either: `claim_pending_run` records it as `skipped` (`task_deleted`). Moving
+  a task to `skip` records its queued run as `skipped` (`previous_run_active`)
+  in the same write, as `skip` would have recorded the occurrence when it came
+  due. Moving it to `allow` starts the queued run at the next poll; if the
+  task moves on to `skip` before that, the run is recorded as `skipped` the
+  same way.
+- **What the claim checks again.** The scheduler passes the task it read to
+  `claim_pending_run`. Under the task lock, the claim leaves the run pending if
+  the task has changed since, or if it still queues and `has_unfinished_run`
+  holds. So an edit, or a retry started by another replica, between the check
+  and the claim can't start a queued run beside its previous one; the next poll
+  decides again. Claiming a queued run supersedes a waiting retry,
+  whatever `max_retries` is, as claiming a due occurrence does.
+- **Polling cost.** A queued run stays on the page of pending runs that Run now
+  requests share, and costs the replica that owns its host a task read and the
+  check on every poll. `_claim_pending` reads one page (100 runs) per poll, so
+  with more queued runs than that waiting, a Run now request can take several
+  polls to be reached.
 - **What never checks.** Run now, retries, timers, reminders and trigger
-  automations. The last occurrence of a schedule that ends is claimed without
-  the check, since skipping it would complete the task without running it. A
-  failed check claims the occurrence.
+  automations. Under `skip`, the last occurrence of a schedule that ends is
+  claimed without the check, since skipping it would complete the task without
+  running it; under `queue` it is queued and starts after the task is
+  `completed`, or is `skipped` (`queue_full`) when one is already queued, which
+  then runs last. A failed check claims the occurrence, or starts the queued
+  run.
 
 `has_unfinished_run` makes four seeks of `ix_scheduled_task_runs_task_status`,
 each stopping at its limit: a `starting` run, a waiting Run now request (status
@@ -250,12 +285,21 @@ kind), and up to 20 `running` runs, whose age it checks in code.
 Twenty stale `running` runs could hide a newer one behind them, so the check
 can't tell. It fails that page under the task lock, as the stale-run backstop
 does on a read of the run history, and answers "unfinished" until a later poll
-can tell. The skip does the same and records nothing for such a page, so the
-occurrence stays due: stale runs delay it by a few polls, and never skip it.
+can tell. The skip and a queued run's start do the same and change nothing else
+for such a page, so stale runs delay an occurrence by a few polls and never
+skip it. The queued-run lookup is one seek on status and `trigger_kind`.
 
-A database scheduler from before this release doesn't read the mode and
-starts every occurrence. Keep `automation_overlap_mode` off until every
-scheduler polling the database has this release.
+A database scheduler from before overlap modes doesn't read the mode and
+starts every occurrence. One that has `skip` but not `queue` reads a `queue`
+task as `allow`, so it starts every occurrence too; it also starts a queued run
+at once, like a Run now request. The routes save `queue` only with the
+`automation_overlap_queue` release feature, on top of
+`automation_overlap_mode`. Keep each feature off until every scheduler
+polling the database has the release that follows it. Before rolling back to
+one without `queue`, turn the feature off and move every `queue` task to
+`skip`, or pause it: either skips its queued run in the same write. Moving it
+to `allow` instead leaves the queued run to start on a following poll, so wait
+until the task has none left before the older scheduler starts.
 
 ## Startup leases
 
@@ -611,16 +655,43 @@ feature, which `/v1/info` reports; the automations gate doesn't hide these route
 The runner keeps every other timer in its own memory and says so in the tool's
 result: a shorter one, one on a server that doesn't save timers, and one in a
 sub-agent's session or a side chat, which the route answers with `durable: false`
-instead of saving.
+instead of saving. Enable the separate `session_loops` feature once all schedulers
+sharing the database understand loop timers.
+
+`/loop` is a non-critical convenience feature. Extra complexity and ongoing
+overhead are not worth handling rare interruptions. Successfully armed loops
+survive server and runner restarts using existing timer rows and conversation
+labels. A candidate stays paused until the session names it, then becomes active.
+
+See [loop tradeoffs](../../../docs/AUTOMATIONS.md) for the
+accepted interruption cases and the recovery machinery they avoid. Successful
+cleanup permanently disables loops on the source session, including after resume;
+the successor starts with an empty slot.
+
+After placement succeeds, clear/rewind attempts one superseded-label write before
+redirecting. It logs and ignores cleanup errors, including in sessions without
+loops. This still adds one best-effort database write; it adds no persisted
+in-progress state or new reason to reject ordinary messages. If the move itself
+fails, cleanup is not attempted and the existing loop can continue.
+
+`/v1/info.session_loops` reports API support, and `session_loop_creation` reports
+whether new loops are enabled. Cancellation remains available when creation is off.
 
 - **Schedule.** `FREQ=SECONDLY;INTERVAL=<n>`, plus `COUNT=1` for a one-shot, with `n`
   the delay rounded up to whole seconds. Firings fall at `created_at + k * n`
   (`next_timer_time`), skipping missed ones, and timers are exempt from the automation
   minimum interval. A firing comes up to one poll (15 seconds by default) late.
 - **Delivery.** The executor skips budgets, sharing and run labels, and sends the
-  hidden (`is_meta`) wake through the continued-session dispatch, in the session's
+  hidden (`is_meta`) wake, or a `/loop` timer's prompt as a visible message tagged
+  `origin: "loop"`, through the continued-session dispatch, in the session's
   current permission mode. A session that was deleted, archived or closed, or that
-  the owner can no longer send to, stops the timer (`timer_session_unavailable`).
+  the owner can no longer send to, stops the timer (`timer_session_unavailable`). A
+  `/loop` timer fires only while the session's shared loop label still names it;
+  one the label no longer names, left behind when replacing or stopping it failed
+  partway, retires itself instead (`loop_superseded`). So does every loop in a
+  session whose successful `/clear` or `/rewind` recorded the best-effort cleanup
+  mark. A tick can overlap the move before cleanup; cleanup failure leaves the old
+  loop running until it is stopped manually.
   The wake meets the session's REQUEST-phase input policies first: a deny, or an ASK
   no one can answer, skips that firing (`timer_policy_denied`). A runner that can't
   be reached or declines the wake fails the firing (`launch_failed`), which is not
