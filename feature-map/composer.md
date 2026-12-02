@@ -300,7 +300,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   be removed. With the CodeMirror editor, pasted files and large text also get a
   chip at the caret (see `codemirror-input`). Supported native coding agents receive binary attachments, including
   MP4, MOV, and WebM uploads up to 50 MiB, as local files.
-  State: unsupported file type rejected without losing the message.
+  An upload over a session's size or file-count limit offers Manage attachments
+  on its failed card; it and Attachments in the header menu list the session's
+  stored files, and removing one frees room for Retry or a new upload.
+  States: unsupported file type rejected without losing the message; session
+  attachment limit reached.
 - `at-mentions`: a bare `@` in the in-session or new-session composer shows a
   "Sessions" row. Opening it (click, Enter, Tab or →) shows a "Subagents" row
   for the current session's subagents, then every other session the sidebar
@@ -1098,7 +1102,10 @@ composer with its prompt`).
 - **`attachments`:**
   `tests/browser_ui/chat/test_composer_attachments.py::test_attach_supported_files_and_remove`,
   `tests/browser_ui/chat/test_composer_attachments.py::test_file_dropped_on_the_transcript_attaches`,
-  `tests/browser_ui/chat/test_composer_attachments.py::test_landing_rejects_unsupported_type_and_keeps_message`
+  `tests/browser_ui/chat/test_composer_attachments.py::test_landing_rejects_unsupported_type_and_keeps_message`.
+  A full session quota freed from the failed card, against a real server and
+  native Claude terminal:
+  `tests/e2e_ui/composer/test_session_attachment_limit_recovery.py::test_full_attachment_quota_can_be_freed_from_the_session_ui`.
 - **`dictation`, in-session composer (own environment):**
   `tests/e2e_ui/chat/test_dictation.py` streams a fake microphone through the
   server's fake transcription engine, which only the test's own server enables;

@@ -11,6 +11,7 @@ import {
   handleSessionEvent,
   initChatStore,
   isStaleCompletedResponse,
+  removeSessionFile,
   SEND_STILL_SENDING_AFTER_MS,
   useChatStore,
   type PendingUserMessage,
@@ -1457,6 +1458,40 @@ describe("chatStore — send (file attachments)", () => {
     expect(uploads).toBe(1);
   });
 
+  it("uploads a File again once the user removed its stored copy from the session", async () => {
+    useChatStore.setState({
+      conversationId: "conv_existing",
+      abortController: new AbortController(),
+    });
+    const posted: unknown[] = [];
+    let uploads = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/sessions/conv_existing/resources/files") && init?.method === "POST") {
+        uploads += 1;
+        return mockResponse({ id: `file_${uploads}`, metadata: { filename: "report.zip" } });
+      }
+      if (url.endsWith("/resources/files/file_1") && init?.method === "DELETE") {
+        return mockResponse({ deleted: true });
+      }
+      if (url.endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
+        posted.push(JSON.parse(init.body as string).data.content[0]);
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const file = new File(["zip"], "report.zip", { type: "application/zip" });
+
+    await useChatStore.getState().send("read this", "agent_xyz", [file]);
+    await removeSessionFile("conv_existing", "file_1");
+    await useChatStore.getState().send("read this again", "agent_xyz", [file]);
+
+    expect(uploads).toBe(2);
+    expect(posted).toEqual([
+      { type: "input_file", file_id: "file_1", filename: "report.zip" },
+      { type: "input_file", file_id: "file_2", filename: "report.zip" },
+    ]);
+  });
+
   it.each(["foreground", "background"])(
     "releases a failed %s upload batch's quota and reuploads its files on retry",
     async (path) => {
@@ -1525,6 +1560,7 @@ describe("chatStore — send (file attachments)", () => {
         // The failed batch waits on its bubble until the user removes it.
         const parked = useChatStore.getState().failedUploads;
         expect(parked).toHaveLength(1);
+        expect(parked[0]!.uploadFailure!.overLimit).toBe(true);
         parked[0]!.uploadFailure!.remove();
         expect(useChatStore.getState().failedSendDraft).toBeNull();
         expect(useChatStore.getState().failedUploads).toEqual([]);
@@ -1721,6 +1757,7 @@ describe("chatStore — send (file attachments)", () => {
     expect(state.failedUploads[0]!.uploadFailure!.message).toContain(
       "Unsupported attachment type 'application/zip'",
     );
+    expect(state.failedUploads[0]!.uploadFailure).not.toHaveProperty("overLimit");
     expect(state.failedUploads[0]!.content[0]).toMatchObject({ type: "input_file" });
 
     expect(state.failedUploads[0]!.content).toContainEqual({

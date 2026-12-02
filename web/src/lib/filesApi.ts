@@ -35,21 +35,57 @@ export async function uploadFile(
   // for 415, the size cap for 413) rather than a bare status number, so the
   // failure tells the user what to do about it.
   if (!res.ok) throw await apiErrorFromResponse(res);
-  const resource = (await res.json()) as {
-    id: string;
-    name?: string;
-    metadata?: {
-      filename?: string;
-      bytes?: number;
-      created_at?: number;
-    };
+  return uploadedFileOf((await res.json()) as FileResource, { filename, bytes: file.size });
+}
+
+interface FileResource {
+  id: string;
+  name?: string;
+  metadata?: {
+    filename?: string;
+    bytes?: number;
+    created_at?: number;
   };
+}
+
+function uploadedFileOf(
+  resource: FileResource,
+  fallback: { filename: string; bytes: number },
+): UploadedFile {
   return {
     id: resource.id,
-    filename: resource.metadata?.filename ?? resource.name ?? filename,
-    bytes: resource.metadata?.bytes ?? file.size,
+    filename: resource.metadata?.filename ?? resource.name ?? fallback.filename,
+    bytes: resource.metadata?.bytes ?? fallback.bytes,
     created_at: resource.metadata?.created_at ?? 0,
   };
+}
+
+/** Every file stored in a session, oldest first: uploads, the agent's files, and forked copies. */
+export async function listSessionFiles(sessionId: string): Promise<UploadedFile[]> {
+  const files: UploadedFile[] = [];
+  let after: string | null = null;
+  // Each page's cursor comes from the previous one, so the fetches cannot run in parallel.
+  /* oxlint-disable no-await-in-loop */
+  for (;;) {
+    const params = new URLSearchParams({ limit: "1000", order: "asc" });
+    if (after !== null) params.set("after", after);
+    const res = await authenticatedFetch(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/resources/files?${params}`,
+    );
+    if (!res.ok) throw await apiErrorFromResponse(res);
+    const page = (await res.json()) as {
+      data: FileResource[];
+      has_more?: boolean;
+      last_id?: string | null;
+    };
+    for (const resource of page.data) {
+      files.push(uploadedFileOf(resource, { filename: resource.id, bytes: 0 }));
+    }
+    if (!page.has_more || page.last_id == null) break;
+    after = page.last_id;
+  }
+  /* oxlint-enable no-await-in-loop */
+  return files;
 }
 
 export async function deleteSessionFile(sessionId: string, fileId: string): Promise<void> {

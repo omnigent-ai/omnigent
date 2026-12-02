@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("./identity", () => ({ authenticatedFetch: vi.fn() }));
 
 import { authenticatedFetch } from "./identity";
-import { deleteSessionFile, uploadFile } from "./filesApi";
+import { deleteSessionFile, listSessionFiles, uploadFile } from "./filesApi";
 
 afterEach(() => vi.resetAllMocks());
 
@@ -85,6 +85,51 @@ describe("deleteSessionFile", () => {
     await expect(deleteSessionFile("session_1", "file_1")).rejects.toMatchObject({
       message: "Cannot delete this file",
       status: 403,
+    });
+  });
+});
+
+describe("listSessionFiles", () => {
+  it("follows the cursor through every page, oldest first", async () => {
+    vi.mocked(authenticatedFetch)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: [{ id: "file_1", metadata: { filename: "a.zip", bytes: 3, created_at: 10 } }],
+            has_more: true,
+            last_id: "file_1",
+          }),
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: [{ id: "file_2", name: "b.txt" }],
+            has_more: false,
+            last_id: "file_2",
+          }),
+        ),
+      );
+
+    await expect(listSessionFiles("session/1")).resolves.toEqual([
+      { id: "file_1", filename: "a.zip", bytes: 3, created_at: 10 },
+      { id: "file_2", filename: "b.txt", bytes: 0, created_at: 0 },
+    ]);
+
+    expect(vi.mocked(authenticatedFetch).mock.calls.map(([url]) => url)).toEqual([
+      "/v1/sessions/session%2F1/resources/files?limit=1000&order=asc",
+      "/v1/sessions/session%2F1/resources/files?limit=1000&order=asc&after=file_1",
+    ]);
+  });
+
+  it("preserves the server's listing error", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      new Response(JSON.stringify({ detail: "file store not configured" }), { status: 501 }),
+    );
+
+    await expect(listSessionFiles("session_1")).rejects.toMatchObject({
+      message: "file store not configured",
+      status: 501,
     });
   });
 });

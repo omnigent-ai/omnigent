@@ -44,6 +44,11 @@ const mocks = vi.hoisted(() => ({
   toastError: vi.fn(),
 }));
 
+vi.mock("@/components/chat/SessionAttachments", () => ({
+  SessionAttachmentsDialog: ({ sessionId }: { sessionId: string }) => (
+    <div data-testid="session-attachments-dialog" data-session-id={sessionId} />
+  ),
+}));
 vi.mock("@/components/scheduled/CreateAutomationFromSessionDialog", () => ({
   CreateAutomationFromSessionDialog: ({ conversation }: { conversation: { id: string } }) => (
     <div data-testid="create-automation-dialog" data-conversation-id={conversation.id} />
@@ -231,6 +236,7 @@ describe("HeaderConversationMenu", () => {
       "Share",
       "Fork",
       "Export",
+      "Attachments",
       "Rename",
       "Mark as unread",
       "Add to project",
@@ -404,6 +410,18 @@ describe("HeaderConversationMenu", () => {
     expect(filename).toBe("conv-1.jsonl");
     expect(await blob.text()).toBe(jsonl);
     expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it("opens the session's stored attachments from Attachments", () => {
+    renderMenu();
+    openMenu();
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Attachments" }));
+
+    expect(screen.getByTestId("session-attachments-dialog")).toHaveAttribute(
+      "data-session-id",
+      "conv-1",
+    );
   });
 
   it("surfaces an export failure as a toast and downloads nothing", async () => {
@@ -823,6 +841,7 @@ describe("HeaderConversationMenu", () => {
       "Share",
       "Fork",
       "Export",
+      "Attachments",
       "Rename",
       "Mark as unread",
       "Add to project",
@@ -848,6 +867,7 @@ describe("HeaderConversationMenu", () => {
       "Share",
       "Fork",
       "Export",
+      "Attachments",
       "Rename",
       "Mark as unread",
       "Add to project",

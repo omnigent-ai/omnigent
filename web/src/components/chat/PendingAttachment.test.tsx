@@ -5,17 +5,24 @@ import { PendingAttachment } from "./PendingAttachment";
 import { uploadProgressKey, useUploadProgressStore } from "@/store/uploadProgress";
 import type { UploadFailure } from "@/store/types";
 
+vi.mock("./SessionAttachments", () => ({
+  SessionAttachmentsPanel: ({ sessionId }: { sessionId: string }) => (
+    <section aria-label="Session attachments" data-session-id={sessionId} />
+  ),
+}));
+
 const messageId = "pend_1";
 const fileId = "pending:big.zip";
 const key = uploadProgressKey(messageId, fileId);
 
-function renderAttachment(failure?: UploadFailure) {
+function renderAttachment(failure?: UploadFailure, sessionId?: string) {
   return render(
     <PendingAttachment
       messageId={messageId}
       fileId={fileId}
       name="big.zip"
       failure={failure}
+      sessionId={sessionId}
       fallback={<span>plain chip</span>}
     />,
   );
@@ -112,6 +119,47 @@ describe("PendingAttachment", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove failed upload of big.zip" }));
     expect(retry).toHaveBeenCalledTimes(1);
     expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("expands the session's attachments on a failure over the session's limit", () => {
+    renderAttachment(
+      {
+        fileId,
+        message: "This session already holds 20 file attachments (limit 20).",
+        overLimit: true,
+        stableId: "stable",
+        retry: vi.fn(),
+        remove: vi.fn(),
+      },
+      "session_1",
+    );
+    const manage = screen.getByRole("button", { name: "Manage attachments" });
+    expect(manage).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("region", { name: "Session attachments" })).toBeNull();
+
+    fireEvent.click(manage);
+
+    expect(manage).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("region", { name: "Session attachments" })).toHaveAttribute(
+      "data-session-id",
+      "session_1",
+    );
+    expect(screen.getByRole("button", { name: "Retry upload of big.zip" })).toBeInTheDocument();
+  });
+
+  it("offers no attachment management for other failures", () => {
+    renderAttachment(
+      {
+        fileId,
+        message: "Upload interrupted",
+        stableId: "stable",
+        retry: vi.fn(),
+        remove: vi.fn(),
+      },
+      "session_1",
+    );
+
+    expect(screen.queryByRole("button", { name: "Manage attachments" })).toBeNull();
   });
 
   it("leaves other attachments of a failed message on their fallback", () => {

@@ -2076,6 +2076,14 @@ function publishUploads(sessionId: string, uploads: readonly OwnedUpload[]): voi
   }
 }
 const uploadedFileBlockCache = new WeakMap<File, Map<string, UploadedFileBlock>>();
+/** Stored files the user removed; a cached upload naming one is uploaded again. */
+const removedSessionFileIds = new Set<string>();
+
+/** Remove a file stored in a session, e.g. to make room under its attachment limit. */
+export async function removeSessionFile(sessionId: string, fileId: string): Promise<void> {
+  await deleteSessionFile(sessionId, fileId);
+  removedSessionFileIds.add(fileId);
+}
 /** The error a stopped upload's send reports; a parked one shows it in place of a server reason. */
 const UPLOAD_CANCELLED_MESSAGE = "Upload cancelled";
 
@@ -2109,13 +2117,14 @@ async function uploadFileBlock(
     newUploads.get(file) ??
     guard.reuse?.get(file) ??
     uploadedFileBlockCache.get(file)?.get(sessionId);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined && !removedSessionFileIds.has(cached.file_id)) return cached;
   guard.onFileStart?.(file);
   const { onProgress } = guard;
   const uploaded = await uploadFile(sessionId, file, {
     signal: guard.signal,
     onUploadProgress: onProgress && ((loaded, total) => onProgress(file, loaded, total)),
   });
+  removedSessionFileIds.delete(uploaded.id);
   const block: UploadedFileBlock = file.type.startsWith("image/")
     ? { type: "input_image", file_id: uploaded.id, filename: uploaded.filename }
     : { type: "input_file", file_id: uploaded.id, filename: uploaded.filename };
@@ -3646,6 +3655,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           uploadFailure: {
             fileId: failedFile === undefined ? undefined : pendingFileIdOf(failedFile),
             message: cancelled ? UPLOAD_CANCELLED_MESSAGE : message,
+            ...(!cancelled && err instanceof ApiError && err.status === 413
+              ? { overLimit: true }
+              : {}),
             stableId,
             retry: () => {
               if (settled) return;
