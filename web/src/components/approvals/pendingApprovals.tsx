@@ -170,83 +170,93 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
       : null;
   };
 
-  const makeSubmit = (item: InboxItem): SubmitApprovalFn => {
-    return (elicitationId, action, content, meta) => {
-      const attempt = item.elicitation.nativeDelivery?.attempt;
-      const fingerprint = requestFingerprint(item.elicitation);
-      const previous = pendingSubmissions.current.get(elicitationId);
-      if (previous && previous.attempt === attempt) return;
-      const verdict: ApprovalVerdict = {
-        action,
-        attempt,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      };
-      pendingSubmissions.current.set(elicitationId, verdict);
-      setResponded((prev) => ({ ...prev, [elicitationId]: verdict }));
-      setFailures((prev) => omitKey(prev, elicitationId));
-      const holdToken = beginLocalElicitationResolution(
-        elicitationId,
-        affectedSessionIds(
-          [item.row.id, item.resolveSessionId],
-          (knownSessionId) =>
-            queryClient.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
-        ),
-        { nativeDelivery: Boolean(item.elicitation.nativeDelivery) },
-      );
-      const restorePending = (reason: ApprovalSendFailure["reason"]) => {
-        if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
-        pendingSubmissions.current.delete(elicitationId);
-        cancelLocalElicitationResolution(elicitationId, holdToken);
-        setResponded((prev) => {
-          if (prev[elicitationId] !== verdict) return prev;
-          return omitKey(prev, elicitationId);
-        });
-        // A reused prompt id must not inherit another request's failed answer.
-        const current = currentFingerprints.current.get(elicitationId);
-        if (current !== undefined && current !== fingerprint) return;
-        setFailures((prev) => ({
-          ...prev,
-          [elicitationId]: {
-            fingerprint,
-            failure: {
-              reason,
-              action,
-              ...(content === undefined ? {} : { content }),
-              ...(meta === undefined ? {} : { meta }),
-            },
-          },
-        }));
-      };
-      void approve(item.resolveSessionId, elicitationId, {
-        action,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      }).then(
-        (reply) => {
-          if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
-          if (reply.alreadyAnswered) {
-            // The competing answer can still fail, so keep this answer ready to retry.
-            restorePending("in_flight");
-            refetchPendingSnapshot(queryClient, item.row.id);
-            return;
-          }
-          pendingSubmissions.current.delete(elicitationId);
-          acknowledgeLocalElicitationResolution(elicitationId, holdToken);
-          clearAskUserQuestionDraft(elicitationId);
-          void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-          // Read the session's prompts again: the answer may have been followed by a
-          // re-ask that the list row has not caught up with yet.
-          refetchPendingSnapshot(queryClient, item.row.id);
-        },
-        (error: unknown) => {
-          restorePending(approvalSendFailureReason(error));
-        },
-      );
+  // Resolves to whether the POST succeeded; undefined when already in flight.
+  const submitVerdict = (
+    item: InboxItem,
+    ...[elicitationId, action, content, meta]: Parameters<SubmitApprovalFn>
+  ): Promise<boolean> | undefined => {
+    const attempt = item.elicitation.nativeDelivery?.attempt;
+    const fingerprint = requestFingerprint(item.elicitation);
+    const previous = pendingSubmissions.current.get(elicitationId);
+    if (previous && previous.attempt === attempt) return undefined;
+    const verdict: ApprovalVerdict = {
+      action,
+      attempt,
+      ...(content === undefined ? {} : { content }),
+      ...(meta === undefined ? {} : { _meta: meta }),
     };
+    pendingSubmissions.current.set(elicitationId, verdict);
+    setResponded((prev) => ({ ...prev, [elicitationId]: verdict }));
+    setFailures((prev) => omitKey(prev, elicitationId));
+    const holdToken = beginLocalElicitationResolution(
+      elicitationId,
+      affectedSessionIds(
+        [item.row.id, item.resolveSessionId],
+        (knownSessionId) =>
+          queryClient.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
+      ),
+      { nativeDelivery: Boolean(item.elicitation.nativeDelivery) },
+    );
+    const restorePending = (reason: ApprovalSendFailure["reason"]) => {
+      if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
+      pendingSubmissions.current.delete(elicitationId);
+      cancelLocalElicitationResolution(elicitationId, holdToken);
+      setResponded((prev) => {
+        if (prev[elicitationId] !== verdict) return prev;
+        return omitKey(prev, elicitationId);
+      });
+      // A reused prompt id must not inherit another request's failed answer.
+      const current = currentFingerprints.current.get(elicitationId);
+      if (current !== undefined && current !== fingerprint) return;
+      setFailures((prev) => ({
+        ...prev,
+        [elicitationId]: {
+          fingerprint,
+          failure: {
+            reason,
+            action,
+            ...(content === undefined ? {} : { content }),
+            ...(meta === undefined ? {} : { meta }),
+          },
+        },
+      }));
+    };
+    return approve(item.resolveSessionId, elicitationId, {
+      action,
+      ...(content === undefined ? {} : { content }),
+      ...(meta === undefined ? {} : { _meta: meta }),
+    }).then(
+      (reply) => {
+        if (pendingSubmissions.current.get(elicitationId) !== verdict) return true;
+        if (reply.alreadyAnswered) {
+          // The competing answer can still fail, so keep this answer ready to retry.
+          restorePending("in_flight");
+          refetchPendingSnapshot(queryClient, item.row.id);
+          return false;
+        }
+        pendingSubmissions.current.delete(elicitationId);
+        acknowledgeLocalElicitationResolution(elicitationId, holdToken);
+        clearAskUserQuestionDraft(elicitationId);
+        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+        // Read the session's prompts again: the answer may have been followed by a
+        // re-ask that the list row has not caught up with yet.
+        refetchPendingSnapshot(queryClient, item.row.id);
+        return true;
+      },
+      (error: unknown) => {
+        restorePending(approvalSendFailureReason(error));
+        return false;
+      },
+    );
   };
 
-  return { verdictFor, failureFor, makeSubmit };
+  const makeSubmit =
+    (item: InboxItem): SubmitApprovalFn =>
+    (...args) => {
+      void submitVerdict(item, ...args);
+    };
+
+  return { verdictFor, failureFor, makeSubmit, submitVerdict };
 }
 
 function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
