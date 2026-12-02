@@ -2419,6 +2419,8 @@ async def test_cancelled_child_create_is_removed_after_its_grant_lands(
         request.cancel()
         # The undo waits for the grant, so nothing is deleted while it is held.
         assert not await asyncio.to_thread(deleted.wait, 1)
+        # A second cancellation while the undo waits doesn't cut it short.
+        request.cancel()
         landed.set()
         with pytest.raises(asyncio.CancelledError):
             await request

@@ -363,6 +363,25 @@ async def test_refused_delivery_retains_input_until_explicit_retry(
         await runner.aclose()
 
 
+def _capture_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[httpx.AsyncClient, list[tuple[str, str]]]:
+    """Route the server's runner calls to a client that records each method and path."""
+    requests: list[tuple[str, str]] = []
+
+    def answer(runner_request: httpx.Request) -> httpx.Response:
+        requests.append((runner_request.method, runner_request.url.path))
+        return httpx.Response(202, json={"queued": True})
+
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://runner")
+
+    async def get_runner_client(*_: Any, **__: Any) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
+    return runner, requests
+
+
 @pytest.mark.parametrize("child", [False, True], ids=["managed", "child"])
 async def test_cancelled_bundled_create_finishes_only_without_parent(
     startup_env: _Env,
@@ -383,21 +402,7 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
         parent_id = parent.json()["id"]
         observer.set_runner_id(parent_id, "parent-runner")
         metadata["parent_session_id"] = parent_id
-
-        def answer_runner(runner_request: httpx.Request) -> httpx.Response:
-            runner_requests.append((runner_request.method, runner_request.url.path))
-            return httpx.Response(202, json={"queued": True})
-
-        runner = httpx.AsyncClient(
-            transport=httpx.MockTransport(answer_runner), base_url="http://runner"
-        )
-
-        async def get_runner_client(*_: Any, **__: Any) -> httpx.AsyncClient:
-            return runner
-
-        monkeypatch.setattr(
-            "omnigent.server.routes.sessions._get_runner_client", get_runner_client
-        )
+        runner, runner_requests = _capture_runner(monkeypatch)
 
     launched = asyncio.Event()
     launch = routes_core._run_managed_launch
@@ -482,20 +487,7 @@ async def test_cancelled_bundled_child_insert_is_undone(
     assert parent.status_code == 201, parent.text
     parent_id = parent.json()["id"]
     observer.set_runner_id(parent_id, "parent-runner")
-    runner_requests: list[tuple[str, str]] = []
-
-    def answer_runner(runner_request: httpx.Request) -> httpx.Response:
-        runner_requests.append((runner_request.method, runner_request.url.path))
-        return httpx.Response(202, json={"queued": True})
-
-    runner = httpx.AsyncClient(
-        transport=httpx.MockTransport(answer_runner), base_url="http://runner"
-    )
-
-    async def get_runner_client(*_: Any, **__: Any) -> httpx.AsyncClient:
-        return runner
-
-    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
+    runner, runner_requests = _capture_runner(monkeypatch)
     inserted: list[str] = []
     stored, delivered = threading.Event(), threading.Event()
     create_from_bundle = routes_core._create_session_from_bundle
