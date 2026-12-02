@@ -1744,7 +1744,9 @@ def create_scheduled_tasks_router(
                 raise HTTPException(
                     status_code=422, detail="Invalid automation Inbox cursor"
                 ) from exc
-        failures, next_cursor = store.list_inbox_failures(
+        # One query per listed automation: keep it off the event loop.
+        failures, next_cursor = await asyncio.to_thread(
+            store.list_inbox_failures,
             owner_user_id=owner_id,
             generation=account_generation(owner_id or RESERVED_USER_LOCAL),
             check_generation=current_account_user() is not None,
