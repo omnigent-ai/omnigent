@@ -301,7 +301,7 @@ class SysTicketCreateTool(_TicketTool):
         "persistent work that moves through stages, not to record a conversation, question "
         "or quick task. When you file work someone else asked for, such as splitting or "
         "following up their ticket, pass requested_by with that ticket's requester, so their "
-        "approvals apply."
+        "approvals apply. Pass owner_id to file it for another project person to own."
     )
     arguments = CreateTicket
 
@@ -316,6 +316,8 @@ class SysTicketUpdateTool(_TicketTool):
         "Keep the goal and current context in description; append approaches, feedback and "
         "results as ordinary comments. "
         "Optional comment is appended atomically. "
+        "owner_id hands the ticket to another project person; the board shows your session "
+        "made the change. "
         "Labels replace the whole key/value list: use labels with key needs-human plus a comment "
         "with the exact ask and a link to the responsible worker's chat when a person must act, "
         "in any stage, and remove that label only when its request is resolved. A comment or "

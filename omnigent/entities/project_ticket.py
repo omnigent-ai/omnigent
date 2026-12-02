@@ -234,6 +234,13 @@ class TicketOutput(BaseModel):
         return self
 
 
+OWNER_DESCRIPTION = (
+    "The person the ticket belongs to: the sign-in ID of the project's owner or a shared "
+    "member. It defaults to the requester. Ownership grants no powers: approvals and "
+    "questions for people still follow the requester."
+)
+
+
 class CreateTicket(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -250,6 +257,12 @@ class CreateTicket(BaseModel):
             "set it, and it must name a project member. Omit to credit the person you act for."
         ),
     )
+    owner_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        description=OWNER_DESCRIPTION,
+    )
 
     @field_validator("title")
     @classmethod
@@ -258,7 +271,7 @@ class CreateTicket(BaseModel):
             raise ValueError("title must not be empty")
         return value.strip()
 
-    @field_validator("requested_by")
+    @field_validator("requested_by", "owner_id")
     @classmethod
     def trim_requester(cls, value: str | None) -> str | None:
         return value.strip() or None if value is not None else None
@@ -344,9 +357,24 @@ class UpdateTicket(BaseModel):
         max_length=20,
         description="Label keys to remove, applied in the same write. Not with labels.",
     )
+    owner_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        description=(
+            "Hand the ticket to this person: the sign-in ID of the project's owner or a shared "
+            "member. Naming the current owner changes nothing. Ownership grants no powers: "
+            "approvals and questions for people still follow the requester."
+        ),
+    )
     comment: str | None = Field(default=None, min_length=1, max_length=2000)
     audience: TicketCommentAudience | None = Field(default=None, description=AUDIENCE_DESCRIPTION)
     final: bool = Field(default=False, description=FINAL_DESCRIPTION)
+
+    @field_validator("owner_id")
+    @classmethod
+    def trim_owner(cls, value: str | None) -> str | None:
+        return value.strip() or None if value is not None else None
 
     @model_validator(mode="after")
     def final_needs_comment(self) -> UpdateTicket:

@@ -197,6 +197,21 @@ def _project_person(session: Session, project: SqlProject, user_id: str) -> str 
     return share.user_id if share is not None else None
 
 
+def _new_owner(session: Session, project: SqlProject, owner_id: str) -> str:
+    """The project person *owner_id* names, as the project records them.
+
+    :raises OmnigentError: INVALID_INPUT unless it names the project's owner or a
+        shared member.
+    """
+    person = _project_person(session, project, owner_id.strip())
+    if person is None:
+        raise OmnigentError(
+            "The owner must be the project's owner or a shared member",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return person
+
+
 def _stages(project: SqlProject) -> TicketStages:
     return (
         TicketStages.model_validate(project.ticket_stages)
@@ -1406,6 +1421,9 @@ class ProjectTicketStore:
     ) -> dict[str, Any]:
         """Create a ticket; ``requested_by`` defaults to the creating user and never changes.
 
+        ``body.owner_id`` hands the new ticket to another project person; it must name the
+        project's owner or a shared member. Naming the requester leaves it unset.
+
         :param source: Where an intake ticket from another project came from, recorded on
             its created event: ``project_id``, ``project_name`` and ``session_id``.
         :param mentions: The personas the description @mentions, as on a comment.
@@ -1417,6 +1435,10 @@ class ProjectTicketStore:
             configuration = _stages(project)
             stage = configuration.stages[0]
             now = now_epoch()
+            requester = requested_by or actor.user_id
+            owner = _new_owner(session, project, body.owner_id) if body.owner_id else None
+            if owner is not None and same_user_id(owner, requester):
+                owner = None
             row = SqlProjectTicket(
                 workspace_id=current_workspace_id(),
                 project_id=project.id,
@@ -1429,7 +1451,8 @@ class ProjectTicketStore:
                 latest_update="Created the ticket",
                 comment_count=0,
                 next_event_position=0,
-                requested_by=requested_by or actor.user_id,
+                requested_by=requester,
+                owner_id=owner,
                 created_at=now,
                 updated_at=now,
             )
@@ -1441,7 +1464,8 @@ class ProjectTicketStore:
                 actor,
                 "created",
                 {
-                    **body.model_dump(exclude_none=True),
+                    **body.model_dump(exclude_none=True, exclude={"owner_id"}),
+                    **({"owner_id": owner} if owner else {}),
                     "stage": _stage_snapshot(stage),
                     **({"source": source} if source else {}),
                     **({"mentions": mentions} if mentions else {}),
@@ -2850,7 +2874,7 @@ class ProjectTicketStore:
     ) -> dict[str, Any]:
         base_changes = body.model_dump(
             exclude_none=True,
-            exclude={"comment", "audience", "final", "add_labels", "remove_labels"},
+            exclude={"comment", "audience", "final", "add_labels", "remove_labels", "owner_id"},
         )
 
         def write(session: Session) -> dict[str, Any]:
@@ -2892,6 +2916,10 @@ class ProjectTicketStore:
                 and self._answers_open_ask(session, project, row, actor)
                 and not self._sign_offs_left(project, row, changes.get("labels"))
             )
+            # A new owner is its own event, as when a person hands the ticket over, so the
+            # activity line names it; the route has already checked who may change it.
+            if body.owner_id is not None:
+                self._hand_over(session, project, row, actor, body.owner_id)
             for key, value in changes.items():
                 setattr(row, key, value)
             if target is not None:
@@ -2961,8 +2989,9 @@ class ProjectTicketStore:
     ) -> dict[str, Any]:
         """Hand a ticket to *owner_id*, the project's owner or a shared member.
 
-        Only people change owners; any member who can edit the ticket may. Naming the
-        current owner changes nothing and records no activity.
+        This is the board's control, for people only; any member who can edit the ticket
+        may use it. Agents change owners through ``update`` instead. Naming the current
+        owner changes nothing and records no activity.
         """
         if actor.session_id is not None or actor.agent_id is not None:
             raise OmnigentError(
@@ -2972,21 +3001,30 @@ class ProjectTicketStore:
         def write(session: Session) -> dict[str, Any]:
             project = self._project(session, project_id, actor.user_id, write=True)
             row = self._row(session, project_id, ticket_id, write=True)
-            person = _project_person(session, project, owner_id.strip())
-            if person is None:
-                raise OmnigentError(
-                    "The owner must be the project's owner or a shared member",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            if person != (row.owner_id or row.requested_by):
-                row.owner_id = person
-                row.latest_update = "Updated the ticket"
-                self._append(
-                    session, project, row, actor, "updated", {"changes": {"owner_id": person}}
-                )
+            self._hand_over(session, project, row, actor, owner_id)
             return {**_ticket(row), "waiting_on": self._waiting_on(session, project, row)}
 
         return run_write_transaction(self._write, "set_ticket_owner", write)
+
+    def _hand_over(
+        self,
+        session: Session,
+        project: SqlProject,
+        row: SqlProjectTicket,
+        actor: TicketActor,
+        owner_id: str,
+    ) -> None:
+        """Make *owner_id*, the project's owner or a shared member, the ticket's owner.
+
+        The change is its own "updated" event, credited to *actor*. Naming the current
+        owner, in any letter case, changes nothing and records no activity.
+        """
+        person = _new_owner(session, project, owner_id)
+        if same_user_id(person, row.owner_id or row.requested_by):
+            return
+        row.owner_id = person
+        row.latest_update = "Updated the ticket"
+        self._append(session, project, row, actor, "updated", {"changes": {"owner_id": person}})
 
     def comment(
         self,

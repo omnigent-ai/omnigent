@@ -20,11 +20,17 @@ def test_title_only_and_key_value_labels():
         "title": "Ship it",
         "description": "",
         "labels": [],
+        "requested_by": None,
+        "owner_id": None,
     }
+    # A blank owner means none was given, on create and on edit.
+    assert CreateTicket(title="Work", owner_id="  ").owner_id is None
+    assert UpdateTicket(owner_id=" bob@example.com ").owner_id == "bob@example.com"
+    assert UpdateTicket(owner_id="  ").owner_id is None
     ticket = CreateTicket(title="Review", labels=[{"key": "needs-human", "value": "approval"}])
     assert ticket.labels[0].key == "needs-human"
-    assert UpdateTicket(labels=None).model_dump(exclude_none=True) == {}
-    assert UpdateTicket(labels=[]).model_dump(exclude_none=True) == {"labels": []}
+    assert UpdateTicket(labels=None).model_dump(exclude_none=True) == {"final": False}
+    assert UpdateTicket(labels=[]).model_dump(exclude_none=True) == {"labels": [], "final": False}
     with pytest.raises(ValidationError):
         CreateTicket(title=" ")
     with pytest.raises(ValidationError):

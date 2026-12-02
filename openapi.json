@@ -3055,6 +3055,20 @@
             "title": "Labels",
             "type": "array"
           },
+          "owner_id": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The person the ticket belongs to: the sign-in ID of the project's owner or a shared member. It defaults to the requester. Ownership grants no powers: approvals and questions for people still follow the requester.",
+            "title": "Owner Id"
+          },
           "requested_by": {
             "anyOf": [
               {
@@ -20546,6 +20560,20 @@
             ],
             "title": "Labels"
           },
+          "owner_id": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Hand the ticket to this person: the sign-in ID of the project's owner or a shared member. Naming the current owner changes nothing. Ownership grants no powers: approvals and questions for people still follow the requester.",
+            "title": "Owner Id"
+          },
           "remove_labels": {
             "anyOf": [
               {
@@ -30539,7 +30567,7 @@
     },
     "/v1/projects/{project_id}/tickets/{ticket_id}/owner": {
       "put": {
-        "description": "Hand the ticket to another person: the project's owner or a shared member.\n\nAny member who can edit tickets may; agents can't. The ticket's `owner_id`\ndefaults to its requester. Returns the ticket.",
+        "description": "Hand the ticket to another person: the project's owner or a shared member.\n\nAny member who can edit tickets may. This is the board's control, for people;\nagents send `owner_id` on the ticket edit instead. The ticket's `owner_id`\ndefaults to its requester. Returns the ticket.",
         "operationId": "set_ticket_owner_v1_projects__project_id__tickets__ticket_id__owner_put",
         "parameters": [
           {

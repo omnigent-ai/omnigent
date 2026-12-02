@@ -91,6 +91,7 @@ from omnigent.server.project_router import router_session_ids
 from omnigent.server.project_status_cache import project_status_cache
 from omnigent.server.project_status_spend import project_total_cents
 from omnigent.server.role_side_chat import refuse_role_side_chat
+from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._sessions.common import (
     _session_running_since,
@@ -100,6 +101,7 @@ from omnigent.server.routes._sessions.helpers import (
     _permission_level_from_grants,
     _resolve_harness,
 )
+from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.server.slack_responder import responder_write_guard
 from omnigent.server.ticket_review import (
@@ -586,6 +588,33 @@ def create_project_tickets_router(
                 code=ErrorCode.FORBIDDEN,
             )
         return TicketActor(user_id, source.id, source.agent_id)
+
+    async def check_owner_change(request: Request, who: TicketActor, owner_id: str | None) -> None:
+        """Before an agent changes a ticket's owner, prove the request came from its session.
+
+        A person may change it as any project member can. An agent's request must name its
+        calling session and come from that session's own runner, with a runner token the
+        server accepts, as other agent writes on a person's behalf must. Anything less is
+        refused.
+        """
+        if owner_id is None or not request_from_agent(request):
+            return
+        source = await asyncio.to_thread(
+            lambda: require_agent_origin(
+                request,
+                action="Agent changes to a ticket's owner",
+                owner=who.user_id or RESERVED_USER_LOCAL,
+                auth_provider=auth_provider,
+                conversation_store=conversations,
+                permission_store=permissions,
+                required=True,
+            )
+        )
+        if source is None or source != who.session_id:
+            raise OmnigentError(
+                "Agent changes to a ticket's owner require the calling session",
+                code=ErrorCode.FORBIDDEN,
+            )
 
     async def load_project(request: Request, project_id: str, who: TicketActor) -> Any:
         """The project as the caller sees it, with its owner and config."""
@@ -1133,6 +1162,7 @@ def create_project_tickets_router(
         request: Request, project_id: str, body: CreateTicket
     ) -> dict[str, Any]:
         who = await actor(request, project_id, "Creating tickets")
+        await check_owner_change(request, who, body.owner_id)
         await refuse_owner_label_change(
             request,
             project_id,
@@ -1631,6 +1661,7 @@ def create_project_tickets_router(
         }
         comment_only = changed <= _TICKET_COMMENT_FIELDS
         who = await actor(request, project_id, None if comment_only else "Editing tickets")
+        await check_owner_change(request, who, body.owner_id)
         before = await asyncio.to_thread(store.get, project_id, ticket_id, user_id=who.user_id)
         context = None
         # The same permission checks for a full list or for adds/removes, on what they change.
@@ -1685,7 +1716,8 @@ def create_project_tickets_router(
     ) -> dict[str, Any]:
         """Hand the ticket to another person: the project's owner or a shared member.
 
-        Any member who can edit tickets may; agents can't. The ticket's ``owner_id``
+        Any member who can edit tickets may. This is the board's control, for people;
+        agents send ``owner_id`` on the ticket edit instead. The ticket's ``owner_id``
         defaults to its requester. Returns the ticket.
         """
         if ORCHESTRATION_SOURCE_HEADER in request.headers or (

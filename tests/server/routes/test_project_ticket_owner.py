@@ -1,6 +1,6 @@
 """A ticket's owner: its requester by default, and handed to another project person."""
 
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -70,7 +70,7 @@ async def test_owner_defaults_to_the_requester_and_a_member_can_hand_it_over(
     ]
 
 
-async def test_only_project_people_own_tickets_and_only_people_change_owners(
+async def test_only_project_people_own_tickets_and_the_board_control_is_for_people(
     multi_user_client, db_uri
 ):
     client = multi_user_client
@@ -92,14 +92,10 @@ async def test_only_project_people_own_tickets_and_only_people_change_owners(
         **_bind_runner(db_uri, source.id),
         ORCHESTRATION_SOURCE_HEADER: source.id,
     }
+    # Agents set owners through the ticket edit, not the board's owner control.
     refused = await client.put(path, json={"owner_id": BOB}, headers=agent)
     assert refused.status_code == 403
     assert "Only a person" in refused.text
-    # The general edit, which agents use too, doesn't take an owner.
-    patched = await client.patch(
-        f"{base}/{ticket['id']}", json={"owner_id": BOB}, headers=_as_user(ALICE)
-    )
-    assert patched.status_code == 422
 
     read = (await client.get(f"{base}/{ticket['id']}", headers=_as_user(ALICE))).json()
     assert read["owner_id"] == ALICE
@@ -126,3 +122,123 @@ async def test_your_tickets_are_the_ones_you_own(multi_user_client):
     assert await mine(BOB) == {handed["id"], bobs["id"]}
     # Signing in with different letter case still finds the tickets handed to you.
     assert await mine(BOB.capitalize()) == {handed["id"], bobs["id"]}
+
+
+def _agent(db_uri: str, project_id: str, user: str) -> tuple[str, dict[str, str]]:
+    """A session *user* owns in the project, and the headers its runner sends."""
+    source = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project_id)
+    SqlAlchemyPermissionStore(db_uri).grant(user, source.id, LEVEL_OWNER)
+    return source.id, {
+        **_as_user(user),
+        **_bind_runner(db_uri, source.id),
+        ORCHESTRATION_SOURCE_HEADER: source.id,
+    }
+
+
+async def test_an_agent_hands_a_ticket_over_through_the_ticket_edit(multi_user_client, db_uri):
+    client = multi_user_client
+    project_id, base = await _shared_board(client)
+    ticket = (await client.post(base, json={"title": "Move"}, headers=_as_user(ALICE))).json()
+    session_id, agent = _agent(db_uri, project_id, ALICE)
+
+    handed = await client.patch(
+        f"{base}/{ticket['id']}",
+        json={"owner_id": BOB.upper(), "stage_id": "in_progress"},
+        headers=agent,
+    )
+    assert handed.status_code == 200, handed.text
+    # The share's own ID is stored; the requester and the stage move are unaffected.
+    assert handed.json()["owner_id"] == BOB
+    assert handed.json()["requested_by"] == ALICE
+    assert handed.json()["stage_id"] == "in_progress"
+    assert handed.json()["latest_update"] == "Moved to Working"
+
+    events = (await client.get(f"{base}/{ticket['id']}/events", headers=_as_user(ALICE))).json()
+    owner_events = [
+        event
+        for event in events["data"]
+        if event["kind"] == "updated" and "owner_id" in event["payload"].get("changes", {})
+    ]
+    # Its own event, credited to the agent's session, so the board reads "<role> made Bob
+    # the owner" beside a separate stage move.
+    assert [event["payload"] for event in owner_events] == [{"changes": {"owner_id": BOB}}]
+    assert owner_events[0]["session_id"] == session_id
+    assert owner_events[0]["user_id"] == ALICE
+
+    # Naming the current owner records nothing.
+    again = await client.patch(f"{base}/{ticket['id']}", json={"owner_id": BOB}, headers=agent)
+    assert again.status_code == 200
+    assert await _owner_changes(client, base, ticket["id"]) == [{"owner_id": BOB}]
+    # A person can use the same edit.
+    back = await client.patch(
+        f"{base}/{ticket['id']}", json={"owner_id": ALICE}, headers=_as_user(BOB)
+    )
+    assert back.status_code == 200 and back.json()["owner_id"] == ALICE
+
+
+async def test_agent_owner_changes_follow_the_projects_people_and_a_verified_runner(
+    multi_user_client, db_uri
+):
+    client = multi_user_client
+    project_id, base = await _shared_board(client)
+    ticket = (await client.post(base, json={"title": "Keep"}, headers=_as_user(ALICE))).json()
+    path = f"{base}/{ticket['id']}"
+    _, agent = _agent(db_uri, project_id, ALICE)
+
+    outsider = await client.patch(path, json={"owner_id": CAROL}, headers=agent)
+    assert outsider.status_code == 400
+    assert "owner or a shared member" in outsider.text
+
+    # A runner token this server didn't issue for the session, or none at all.
+    forged = await client.patch(
+        path,
+        json={"owner_id": BOB},
+        headers={**agent, RUNNER_TUNNEL_TOKEN_HEADER: "not-the-runner-token"},
+    )
+    assert forged.status_code == 403
+    token_only = {key: value for key, value in agent.items() if key != ORCHESTRATION_SOURCE_HEADER}
+    unnamed = await client.patch(path, json={"owner_id": BOB}, headers=token_only)
+    assert unnamed.status_code == 403
+
+    # An agent acting for someone who can't edit this project's tickets.
+    carol_project = (
+        await client.post("/v1/projects", json={"name": "Carol's"}, headers=_as_user(CAROL))
+    ).json()
+    _, elsewhere = _agent(db_uri, carol_project["id"], CAROL)
+    other_board = await client.patch(path, json={"owner_id": BOB}, headers=elsewhere)
+    assert other_board.status_code in (403, 404)
+    _, stranger = _agent(db_uri, project_id, CAROL)
+    no_access = await client.patch(path, json={"owner_id": BOB}, headers=stranger)
+    assert no_access.status_code in (403, 404)
+
+    read = (await client.get(path, headers=_as_user(ALICE))).json()
+    assert read["owner_id"] == ALICE
+    assert await _owner_changes(client, base, ticket["id"]) == []
+
+
+async def test_an_agent_files_a_ticket_with_an_owner(multi_user_client, db_uri):
+    client = multi_user_client
+    project_id, base = await _shared_board(client)
+    _, agent = _agent(db_uri, project_id, ALICE)
+
+    filed = await client.post(base, json={"title": "Bob's area", "owner_id": BOB}, headers=agent)
+    assert filed.status_code == 201, filed.text
+    assert filed.json()["owner_id"] == BOB
+    assert filed.json()["requested_by"] == ALICE
+    events = await client.get(f"{base}/{filed.json()['id']}/events", headers=_as_user(ALICE))
+    created = events.json()["data"][0]
+    assert created["kind"] == "created" and created["payload"]["owner_id"] == BOB
+
+    # Naming the requester leaves the ticket with its requester; outsiders are refused.
+    own = await client.post(base, json={"title": "Mine", "owner_id": ALICE}, headers=agent)
+    assert own.status_code == 201 and own.json()["owner_id"] == ALICE
+    own_events = await client.get(f"{base}/{own.json()['id']}/events", headers=_as_user(ALICE))
+    assert "owner_id" not in own_events.json()["data"][0]["payload"]
+    outsider = await client.post(base, json={"title": "No", "owner_id": CAROL}, headers=agent)
+    assert outsider.status_code == 400
+    forged = await client.post(
+        base,
+        json={"title": "No", "owner_id": BOB},
+        headers={**agent, RUNNER_TUNNEL_TOKEN_HEADER: "not-the-runner-token"},
+    )
+    assert forged.status_code == 403
