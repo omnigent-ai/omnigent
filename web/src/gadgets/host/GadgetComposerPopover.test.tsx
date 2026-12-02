@@ -125,6 +125,17 @@ describe("the session's composer over a full screen gadget", () => {
     expect(useGadgetComposerDock.getState()).toMatchObject({ sessionId: null, open: false });
   });
 
+  it("waits for full screen when opened from the gadget's page, then shows", () => {
+    act(() => openGadgetComposerDock(sessionId, "g1", anchor));
+    renderPopover();
+    expect(screen.queryByTestId("gadget-composer-popover")).toBeNull();
+
+    // The session's panel shows the gadget full screen a moment later.
+    act(() => fillScreen());
+    expect(screen.getByTestId("gadget-composer-popover")).toBeInTheDocument();
+    expect(useGadgetComposerDock.getState()).toMatchObject({ sessionId, open: true, anchor });
+  });
+
   it("says a message couldn't be sent while the session has a parked upload", () => {
     fillScreen();
     entry.failedUploads = [{ tempId: "t1" }];

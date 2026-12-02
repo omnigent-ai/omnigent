@@ -650,33 +650,34 @@ describe("GadgetFrame", () => {
       greet(frameWindow, { type: GADGET_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
       const port = FakeMessageChannel.created.at(-1)!.port1;
       const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
-      act(() => frame.focus());
-      act(() =>
-        onMessage(
-          new MessageEvent("message", {
-            data: {
-              v: 1,
-              kind: "request",
-              id: "s1",
-              method: "ui.v1.selection",
-              params: {
-                selection: {
-                  text: "Signups climbed",
-                  rect: { x: 10, y: 10, width: 40, height: 12 },
-                  occurrence: 1,
-                },
+      let selections = 0;
+      const select = (
+        text: string,
+        rect: { x: number; y: number; width: number; height: number },
+      ) => {
+        act(() => frame.focus());
+        act(() =>
+          onMessage(
+            new MessageEvent("message", {
+              data: {
+                v: 1,
+                kind: "request",
+                id: `s${(selections += 1)}`,
+                method: "ui.v1.selection",
+                params: { selection: { text, rect, occurrence: 1 } },
+                deadlineMs: 5_000,
               },
-              deadlineMs: 5_000,
-            },
-          }),
-        ),
-      );
-      return view;
+            }),
+          ),
+        );
+      };
+      select("Signups climbed", { x: 10, y: 10, width: 40, height: 12 });
+      return { ...view, select };
     }
 
     it("opens the session's composer by the selection while the gadget fills the screen", async () => {
       useGadgetRailRequest.setState({ fullScreenGadgetId: APP.id });
-      selectInFrame("conv_story");
+      const { select } = selectInFrame("conv_story");
 
       fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
 
@@ -690,14 +691,24 @@ describe("GadgetFrame", () => {
       );
       expect(useGadgetRailRequest.getState().exitFullScreen).toBeNull();
       expect(screen.getByTestId("gadget-composer-popover")).toBeInTheDocument();
-      const apply = vi.fn((_quote: GadgetComposerQuote) => true);
-      renderHook(() => useGadgetComposerQuotes("conv_story", apply));
-      expect(apply).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          kind: "reply",
-          text: expect.stringContaining("Signups climbed"),
+
+      // A second Reply moves the composer to the new selection and adds its quote.
+      select("702 weekly signups", { x: 300, y: 200, width: 60, height: 12 });
+      fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
+      await waitFor(() =>
+        expect(useGadgetComposerDock.getState().anchor).toEqual({
+          x: 300,
+          y: 200,
+          width: 60,
+          height: 12,
         }),
       );
+      const apply = vi.fn((_quote: GadgetComposerQuote) => true);
+      renderHook(() => useGadgetComposerQuotes("conv_story", apply));
+      expect(apply.mock.calls.map(([quote]) => quote.text)).toEqual([
+        expect.stringContaining("Signups climbed"),
+        expect.stringContaining("702 weekly signups"),
+      ]);
     });
   });
 });

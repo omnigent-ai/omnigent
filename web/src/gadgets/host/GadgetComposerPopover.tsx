@@ -44,8 +44,12 @@ export function GadgetComposerPopover({
   );
   const open = useGadgetComposerDock((state) => state.open);
   // Leaving full screen any way forgets the dock; the composer goes back to the session page.
+  // Only a real exit counts: opened from the gadget's page, the dock waits while the session's
+  // panel first shows the gadget full screen.
+  const wasFullScreen = useRef(fullScreen);
   useEffect(() => {
-    if (ours && !fullScreen) resetGadgetComposerDock();
+    if (ours && wasFullScreen.current && !fullScreen) resetGadgetComposerDock();
+    wasFullScreen.current = fullScreen;
   }, [ours, fullScreen]);
   if (!ours || !open || !fullScreen) return null;
   return <PopoverFrame sessionId={sessionId} areaRef={areaRef} />;

@@ -58,6 +58,19 @@ export function closeGadgetComposerDock(): void {
   if (useGadgetComposerDock.getState().open) useGadgetComposerDock.setState({ open: false });
 }
 
+/**
+ * `handler` (a send, or a skill sent as a slash command) followed by closing the dock: sending from
+ * the popover closes it. The composer stays mounted, so its cleared draft goes back with it.
+ */
+export function thenCloseGadgetComposerDock<Args extends unknown[]>(
+  handler: (...args: Args) => void,
+): (...args: Args) => void {
+  return (...args) => {
+    handler(...args);
+    closeGadgetComposerDock();
+  };
+}
+
 /** Forgets the dock, for example when its gadget leaves full screen. */
 export function resetGadgetComposerDock(): void {
   useGadgetComposerDock.setState({

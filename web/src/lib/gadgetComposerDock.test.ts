@@ -1,5 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   closeGadgetComposerDock,
   gadgetComposerPosition,
@@ -8,6 +8,7 @@ import {
   reopenGadgetComposerDock,
   resetGadgetComposerDock,
   setGadgetComposerDockElement,
+  thenCloseGadgetComposerDock,
   useGadgetComposerDock,
   useGadgetComposerDockTarget,
   useSessionDraftSummary,
@@ -76,6 +77,20 @@ describe("the composer dock", () => {
     target.rerender({ id: "conv_a" });
     act(() => closeGadgetComposerDock());
     expect(target.result.current).toBeNull();
+  });
+
+  it("closes after a send or a skill sent from it, passing the arguments through", () => {
+    openGadgetComposerDock("conv_a", "g1", null);
+    const send = vi.fn();
+    thenCloseGadgetComposerDock(send)("Make it bars", undefined);
+    expect(send).toHaveBeenCalledExactlyOnceWith("Make it bars", undefined);
+    expect(useGadgetComposerDock.getState().open).toBe(false);
+
+    openGadgetComposerDock("conv_a", "g1", null);
+    const skill = vi.fn();
+    thenCloseGadgetComposerDock(skill)("review", "the chart");
+    expect(skill).toHaveBeenCalledExactlyOnceWith("review", "the chart");
+    expect(useGadgetComposerDock.getState().open).toBe(false);
   });
 
   it("reopens where it last was, and at the bottom for another gadget", () => {
