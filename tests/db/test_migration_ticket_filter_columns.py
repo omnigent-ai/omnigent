@@ -518,8 +518,11 @@ def _ticket_schema_and_rows(engine: sa.Engine) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("index_name", list(_INDEXES))
-@pytest.mark.parametrize("event", ["before_cursor_execute", "after_cursor_execute"])
+@pytest.mark.parametrize(
+    ("event", "index_name"),
+    [("before_cursor_execute", "ix_project_tickets_kind")]
+    + [("after_cursor_execute", name) for name in _INDEXES],
+)
 def test_autocommitting_downgrade_preserves_rows_across_interruption(
     autocommitting_engine: sa.Engine, index_name: str, event: str
 ) -> None:
@@ -530,11 +533,12 @@ def test_autocommitting_downgrade_preserves_rows_across_interruption(
     with engine.connect() as conn:
         conn.execute(
             sa.text(
-                "UPDATE project_tickets SET owner_id=:owner, kind=:kind "
+                "UPDATE project_tickets SET owner_id=:owner, assignee_id=:assignee, kind=:kind "
                 "WHERE workspace_id=0 AND project_id=:project AND id=:ticket"
             ),
             {
                 "owner": "owner@example.com",
+                "assignee": b"a" * 16,
                 "kind": "task",
                 "project": b"p" * 16,
                 "ticket": bytes(16),

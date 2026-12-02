@@ -297,6 +297,11 @@ def test_ticket_rows_are_unique_and_bounded(db_engine: Engine) -> None:
     with db_engine.begin() as conn:
         conn.execute(_ticket(tickets))
         conn.execute(_ticket(tickets, project_id=b"q" * 16))
+        conn.execute(
+            _ticket(
+                tickets, id=b"b" * 16, owner_id="😀" * 256, kind="😀" * 64, assignee_id=b"a" * 16
+            )
+        )
     with pytest.raises(IntegrityError), db_engine.begin() as conn:
         conn.execute(_ticket(tickets))
     oversized_values: list[dict[str, object]] = [
@@ -358,7 +363,7 @@ def test_downgrade_drops_only_the_new_tables_and_upgrade_restores_them(tmp_path:
     """The upgrade adds the five tables and changes no existing table; the downgrade
     removes exactly those five."""
     uri = f"sqlite:///{tmp_path / 'board.db'}"
-    engine = get_or_create_engine(uri)
+    engine = sa.create_engine(uri)
     config = _build_alembic_config(uri)
 
     def migrate(step: Any, target: str) -> None:
@@ -366,7 +371,8 @@ def test_downgrade_drops_only_the_new_tables_and_upgrade_restores_them(tmp_path:
             config.attributes["connection"] = conn
             step(config, target)
 
-    migrate(command.downgrade, _REVISION)
+    migrate(command.upgrade, "8e1a06fad781")
+    migrate(command.upgrade, _REVISION)
     with_tables = _schema(engine)
     # Only this branch steps back: the sibling branch that also starts at _PREVIOUS
     # (scheduled-task notifications) stays applied.
