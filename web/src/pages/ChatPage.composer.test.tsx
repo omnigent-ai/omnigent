@@ -91,6 +91,7 @@ import { CHAT_COLUMN_WIDTH } from "./chatLayout";
 import {
   MobileHeaderControlsProvider,
   MobileHeaderControlsSlot,
+  useSessionControlSlotRef,
 } from "@/shell/MobileHeaderControlsSlot";
 
 // Composer reads workspace files via a TanStack query hook (for "@"-file
@@ -309,7 +310,7 @@ vi.mock("@/lib/goalApi", async (importOriginal) => ({
 import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import { getGoal } from "@/lib/goalApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { Composer, computeIsWorking, takeGadgetComposerQuote } from "./ChatPage";
+import { Composer, computeIsWorking, renderComposerAt, takeGadgetComposerQuote } from "./ChatPage";
 import {
   queueGadgetComposerQuote,
   resetGadgetComposerQuotes,
@@ -464,6 +465,100 @@ describe("Composer focus handle", () => {
     rerender(<Composer {...composerProps({ permissionLevel: 1 })} ref={ref} />);
     act(() => ref.current?.focus());
     expect(textarea()).not.toHaveFocus();
+  });
+});
+
+describe("Composer over a full screen gadget", () => {
+  beforeEach(() => {
+    clearSessionDrafts();
+    useChatStore.setState({
+      conversationId: "conv_dock",
+      sessionHarness: "claude-native",
+      claudePermissionMode: "default",
+      blocks: [],
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+  });
+
+  it("keeps its draft, quote cards included, moving into the popover and back", async () => {
+    const popover = document.createElement("div");
+    popover.dataset.testid = "dock";
+    document.body.append(popover);
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const props = composerProps();
+    const view = render(renderComposerAt(null, <Composer {...props} ref={ref} />));
+    try {
+      // Reply opens it in the popover with the quote; the viewer adds a comment.
+      view.rerender(renderComposerAt(popover, <Composer {...props} ref={ref} />));
+      await waitFor(() => expect(popover.querySelector("textarea")).not.toBeNull());
+      act(() => ref.current?.appendReplyQuote("Signups climbed"));
+      fireEvent.change(textarea(), { target: { value: "Make it bars" } });
+      expect(popover).toContainElement(textarea());
+
+      // Leaving full screen puts it back in place with the same draft.
+      view.rerender(renderComposerAt(null, <Composer {...props} ref={ref} />));
+      await waitFor(() => expect(popover.querySelector("textarea")).toBeNull());
+      expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Signups climbed");
+      expect(textarea()).toHaveValue("Make it bars");
+    } finally {
+      popover.remove();
+    }
+  });
+
+  it("closes its popover on Escape instead of stopping the turn, keeping the draft", () => {
+    const onEscape = vi.fn();
+    const props = composerProps({ isWorking: true, onEscape });
+    render(<Composer {...props} />);
+    fireEvent.change(textarea(), { target: { value: "half a reply" } });
+
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    expect(onEscape).toHaveBeenCalledOnce();
+    expect(props.onStop).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("half a reply");
+  });
+
+  it("shows its host, permission and harness controls only in the Open session menu", () => {
+    const { unmount } = renderWithTooltips(
+      <Composer {...composerProps({ showClaudePermissionMode: true })} />,
+    );
+    expect(screen.getByTestId("composer-permission-chip")).toBeInTheDocument();
+    expect(screen.getByTestId("composer-config-gear")).toBeInTheDocument();
+    unmount();
+
+    renderWithTooltips(
+      <Composer {...composerProps({ showClaudePermissionMode: true, controlsElsewhere: true })} />,
+    );
+    expect(screen.queryByTestId("composer-permission-chip")).toBeNull();
+    expect(screen.queryByTestId("composer-config-gear")).toBeNull();
+    cleanup();
+
+    // With the menu's slots offered, the controls render there.
+    function MenuSlots() {
+      const permission = useSessionControlSlotRef("conv_dock", "permission");
+      const harness = useSessionControlSlotRef("conv_dock", "harness");
+      return (
+        <>
+          <div ref={permission} data-testid="menu-permission" />
+          <div ref={harness} data-testid="menu-harness" />
+        </>
+      );
+    }
+    renderWithTooltips(
+      <MobileHeaderControlsProvider>
+        <MenuSlots />
+        <Composer {...composerProps({ showClaudePermissionMode: true, controlsElsewhere: true })} />
+      </MobileHeaderControlsProvider>,
+    );
+    expect(
+      within(screen.getByTestId("menu-permission")).getByTestId("composer-permission-chip"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("menu-harness")).getByTestId("composer-config-gear"),
+    ).toBeInTheDocument();
   });
 });
 

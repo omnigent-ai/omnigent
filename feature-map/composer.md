@@ -448,6 +448,20 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   comment on it in the gadget's Comments. New session opened from a full screen
   gadget keeps the gadget full screen; its **Create session** menu holds the
   host, permission and harness pickers in one row and starts the session there.
+  While a gadget fills the screen beside a session, **Reply** keeps it there:
+  the session's own composer opens in a popover next to the selection (a sheet
+  along the bottom on a phone) with the quote added, and each later Reply moves
+  it to the new selection and adds a quote card. It is the session page's
+  composer shown through a portal, so draft, sending, queueing and recovery are
+  the session's; its host, permission and harness controls stay in the Open
+  session menu. Escape, a click elsewhere or going back into the gadget closes
+  it, a `Draft · N quotes` badge on the Open session button reopens it, its exit
+  button leaves full screen with the same draft, and sending closes it. A parked
+  attachment failure shows "Couldn't send a message · leave full screen to
+  retry". Reply on a gadget's own page opens the gadget full screen beside its
+  gadget session with that composer open; beside New session (no gadget session
+  yet), Reply keeps full screen and adds the quote to the message the **Create
+  session** menu shows.
 
 ## How to get to it (user POV)
 
@@ -716,6 +730,9 @@ inert while the session is unreachable or structurally read-only, such as a Clau
 Code sub-agent. A cell whose managed sandbox is still launching lists no models until
 its host is bound, unlike the full-screen composer, which previews the sandbox's
 catalog.
+- In a gadget filling the screen beside a session, select text and choose
+  **Reply**: the session's composer opens next to the selection. On a phone it is
+  a sheet along the bottom.
 
 ## Driving it with the repro environment
 
@@ -1260,7 +1277,13 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   composer accepting a queued quote, `web/src/components/chat/SelectionPopup.test.tsx`
   the Reply / Ask in side chat buttons, and `web/src/shell/NewChatDialog.flow.test.tsx`
   ("starts the session from a full screen gadget's Create session menu as Start does")
-  the Create session menu.
+  the Create session menu. `web/src/lib/gadgetComposerDock.test.ts` covers the
+  composer popover's placement and reopening, `web/src/gadgets/host/GadgetComposerPopover.test.tsx`
+  its closing, exit, parked-upload notice, phone sheet and draft badge,
+  `web/src/pages/ChatPage.composer.test.tsx` the composer keeping its draft across
+  the move, Escape closing the popover and its controls staying in the Open
+  session menu, and `web/src/gadgets/host/gadgetSession.test.ts` and
+  `GadgetFrame.test.tsx` the Reply paths.
 
 ## Gotchas
 

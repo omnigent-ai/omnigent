@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,6 +16,8 @@ import type { ServerInfo } from "@/lib/capabilities";
 import { GADGETS_INFO } from "../ui/testUtils";
 import { resetGadgetRailRequests, useGadgetRailRequest } from "@/lib/gadgetRailTabs";
 import { forgetGadgetSessionStarts, setGadgetSessionStarting } from "./gadgetSession";
+import { resetGadgetComposerDock, useGadgetComposerDock } from "@/lib/gadgetComposerDock";
+import { useGadgetComposerQuotes, type GadgetComposerQuote } from "@/lib/gadgetComposerQuotes";
 
 // The New automation form needs the server's agents and hosts; here it only shows its draft.
 vi.mock("../ui/CreateGadgetAutomationDialog", () => ({
@@ -626,5 +628,76 @@ describe("GadgetFrame", () => {
     // The old document's hello can't take over the new mount.
     greet(frame().contentWindow, { type: GADGET_HELLO_MESSAGE_TYPE, ...first });
     expect(posted).not.toHaveBeenCalled();
+  });
+
+  describe("Reply on a selection", () => {
+    afterEach(() => resetGadgetComposerDock());
+
+    function selectInFrame(sessionId: string) {
+      const view = render(
+        <MemoryRouter>
+          <GadgetFrame
+            app={APP}
+            content={CONTENT}
+            onRevisionChanged={() => {}}
+            sessionId={sessionId}
+          />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: GADGET_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      const port = FakeMessageChannel.created.at(-1)!.port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => frame.focus());
+      act(() =>
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "s1",
+              method: "ui.v1.selection",
+              params: {
+                selection: {
+                  text: "Signups climbed",
+                  rect: { x: 10, y: 10, width: 40, height: 12 },
+                  occurrence: 1,
+                },
+              },
+              deadlineMs: 5_000,
+            },
+          }),
+        ),
+      );
+      return view;
+    }
+
+    it("opens the session's composer by the selection while the gadget fills the screen", async () => {
+      useGadgetRailRequest.setState({ fullScreenGadgetId: APP.id });
+      selectInFrame("conv_story");
+
+      fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
+
+      await waitFor(() =>
+        expect(useGadgetComposerDock.getState()).toMatchObject({
+          sessionId: "conv_story",
+          gadgetId: APP.id,
+          open: true,
+          anchor: { x: 10, y: 10, width: 40, height: 12 },
+        }),
+      );
+      expect(useGadgetRailRequest.getState().exitFullScreen).toBeNull();
+      expect(screen.getByTestId("gadget-composer-popover")).toBeInTheDocument();
+      const apply = vi.fn((_quote: GadgetComposerQuote) => true);
+      renderHook(() => useGadgetComposerQuotes("conv_story", apply));
+      expect(apply).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          kind: "reply",
+          text: expect.stringContaining("Signups climbed"),
+        }),
+      );
+    });
   });
 });

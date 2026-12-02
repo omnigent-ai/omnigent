@@ -38,6 +38,7 @@ import {
   gadgetSessionUrl,
 } from "./gadgetPages";
 import { createPreviewRpc } from "./previewRpc";
+import { GadgetComposerPopover } from "./GadgetComposerPopover";
 import {
   CreateGadgetAutomationDialog,
   type GadgetAutomationDraft,
@@ -377,6 +378,7 @@ export function GadgetFrame({
         gadgetSelectionQuote(current, selection),
         goTo,
         latestRef.current.sessionId,
+        selection.rect,
       ).catch(() => undefined);
     },
     [goTo, selection],
@@ -585,6 +587,9 @@ export function GadgetFrame({
   const title = `Gadget: ${app.name}`;
   return (
     <div className="relative flex min-h-[480px] flex-1 flex-col">
+      {sessionId !== undefined && !preview && (
+        <GadgetComposerPopover gadgetId={app.id} sessionId={sessionId} areaRef={frameHostRef} />
+      )}
       {popupPosition && (
         <SelectionPopupActions
           position={popupPosition}

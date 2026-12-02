@@ -24,6 +24,7 @@ import {
   useSessionControlSlotRef,
   type SessionControlSlot,
 } from "@/shell/MobileHeaderControlsSlot";
+import { GadgetDraftBadge } from "../host/GadgetComposerPopover";
 
 // Hover intent: a pointer passing over the button doesn't open the menu, and one moving from
 // the button to the menu doesn't close it.
@@ -299,6 +300,7 @@ export function GadgetOpenSessionButton({
       ) : (
         sessionId !== null && <SessionStatus sessionId={sessionId} />
       )}
+      {sessionId !== null && <GadgetDraftBadge sessionId={sessionId} />}
       {/* Below the menu (z-50), above the gadget and everything else, the sidebar included. A
       press on it is a press outside the menu, which closes it. */}
       {dimming &&

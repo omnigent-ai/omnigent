@@ -12,6 +12,7 @@ import {
   gadgetFillsScreen,
 } from "@/lib/gadgetRailTabs";
 
+import { openGadgetComposerDock, type GadgetSelectionRect } from "@/lib/gadgetComposerDock";
 import type { GadgetActionRequest, GadgetSelection } from "./gadgetBridge";
 import { BridgeError } from "./gadgetBridge";
 import { GADGET_SKILL_INSTRUCTION, gadgetPromptLabel } from "./gadgetBuild";
@@ -621,9 +622,16 @@ export async function quoteInGadgetSession(
   quote: string,
   navigate: GadgetNavigate,
   railSessionId?: string,
+  /** Where the selection was, so the session's composer can open next to it. */
+  anchor: GadgetSelectionRect | null = null,
 ): Promise<void> {
   if (railSessionId !== undefined) {
     queueGadgetComposerQuote(railSessionId, kind, quote);
+    if (kind === "reply" && gadgetFillsScreen(app.id)) {
+      // The gadget stays full screen: the session's composer opens next to the selection.
+      openGadgetComposerDock(railSessionId, app.id, anchor);
+      return;
+    }
     // The quote goes to the composer, which the gadget hides while it fills the screen.
     exitGadgetRailFullScreen(railSessionId);
     return;
@@ -631,6 +639,15 @@ export async function quoteInGadgetSession(
   const sessionId = app.permissions.publish ? await getGadgetGadgetSession(app.id) : null;
   if (sessionId !== null) {
     queueGadgetComposerQuote(sessionId, kind, quote);
+    if (kind === "reply") {
+      // From the gadget's own page: it opens full screen beside its gadget session, with that
+      // session's composer next to where the selection was.
+      openGadgetComposerDock(sessionId, app.id, anchor);
+      await showGadgetInSession(app.id, sessionId).catch(() => undefined);
+      requestGadgetRailTab(sessionId, gadgetRailKey(app.id), { maximize: true });
+      navigate(gadgetSessionUrl(sessionId));
+      return;
+    }
     await openGadgetInSession(app.id, sessionId, navigate);
     return;
   }

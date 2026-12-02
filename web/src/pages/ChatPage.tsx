@@ -16,6 +16,7 @@ import { useDismissOnEscape } from "@/hooks/useDismissOnEscape";
 import {
   type ForwardedRef,
   type FormEvent,
+  type ReactElement,
   forwardRef,
   memo,
   useCallback,
@@ -27,6 +28,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
 import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -263,6 +265,7 @@ import {
 } from "@/lib/sessionHost";
 import { HostBadge } from "@/components/HostBadge";
 import { MobileHeaderControlPortal, SessionControlPortal } from "@/shell/MobileHeaderControlsSlot";
+import { closeGadgetComposerDock, useGadgetComposerDockTarget } from "@/lib/gadgetComposerDock";
 import {
   type McpServerRow,
   BUILTIN_SLASH_COMMANDS,
@@ -1886,6 +1889,19 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   });
 
   const composerReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
+  // A gadget filling the screen over this session can show this composer next to its Reply; the
+  // composer then renders there, so the draft, sending and its controls stay this one's.
+  const dockTarget = useGadgetComposerDockTarget(conversationId ?? null);
+  useEffect(() => {
+    if (dockTarget !== null && showTerminal) terminalFirst?.setView("chat");
+  }, [dockTarget, showTerminal, terminalFirst]);
+  const sendFromDock = useCallback<typeof handleSend>(
+    (...args) => {
+      handleSend(...args);
+      closeGadgetComposerDock();
+    },
+    [handleSend],
+  );
   // A gadget's Reply and Ask in side chat land here like the transcript's own; the
   // terminal view switches to chat first.
   useGadgetComposerQuotes(conversationId ?? null, (quote) =>
@@ -1948,57 +1964,62 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             />
           )}
 
-          <Composer
-            key={sessionUiKey}
-            ref={composerRef}
-            disabled={disabled}
-            status={status}
-            isWorking={isWorking}
-            onSend={handleSend}
-            onNewSession={onNewSession}
-            onSendSlashCommand={handleSendSlashCommand}
-            onStop={onStop}
-            agents={agents}
-            selectedAgentId={selectedAgentId}
-            permissionLevel={permissionLevel}
-            permissionPending={permissionPending}
-            readOnlyReason={readOnlyReason}
-            sendDisabledReason={sendDisabledReason}
-            effortLevels={effortLevels}
-            showEffort={showEffort}
-            showModels={showModels}
-            modelPickerKind={modelPickerKind}
-            codexModelOptions={codexModelOptions}
-            inferenceConfigured={inferenceConfigured}
-            inferenceError={inferenceError}
-            modelsFromLaunchPreview={modelsFromLaunchPreview}
-            modelLabelOptions={modelLabelOptions}
-            showCodexPlanMode={showCodexPlanMode}
-            showClaudePermissionMode={showClaudePermissionMode}
-            showCodexApprovalMode={showCodexApprovalMode}
-            showGoalControl={showGoalControl}
-            runnerOnline={runnerOnline}
-            runnerStarting={
-              sandboxStatus?.stage !== "failed" &&
-              (sandboxLaunching || liveness.kind === "starting")
-            }
-            showClaudeGoalControl={showClaudeGoalControl}
-            showPollyCodexGoalControl={showPollyCodexGoalControl}
-            isTerminalFirst={isTerminalFirst}
-            isNativeWrapper={isNativeWrapper}
-            unreachable={
-              !sandboxLaunching &&
-              (liveness.kind === "host_offline" || liveness.kind === "local_stranded")
-            }
-            sendReconnectsArca={sendReconnectsArca}
-            sandboxStarting={sandboxStarting}
-            onShowReconnectHelp={onShowReconnectHelp}
-            costRoutingEligible={costRoutingEligible}
-            subagentRoutingEligible={subagentRoutingEligible}
-            subAgentLabel={subAgentLabel}
-            wrapperLabel={wrapperLabel}
-            onViewportShrinkPinScroll={pinScrollOnComposerGrowth}
-          />
+          {renderComposerAt(
+            dockTarget,
+            <Composer
+              key={sessionUiKey}
+              ref={composerRef}
+              disabled={disabled}
+              status={status}
+              isWorking={isWorking}
+              onSend={dockTarget ? sendFromDock : handleSend}
+              controlsElsewhere={dockTarget !== null}
+              onEscape={dockTarget ? closeGadgetComposerDock : undefined}
+              onNewSession={onNewSession}
+              onSendSlashCommand={handleSendSlashCommand}
+              onStop={onStop}
+              agents={agents}
+              selectedAgentId={selectedAgentId}
+              permissionLevel={permissionLevel}
+              permissionPending={permissionPending}
+              readOnlyReason={readOnlyReason}
+              sendDisabledReason={sendDisabledReason}
+              effortLevels={effortLevels}
+              showEffort={showEffort}
+              showModels={showModels}
+              modelPickerKind={modelPickerKind}
+              codexModelOptions={codexModelOptions}
+              inferenceConfigured={inferenceConfigured}
+              inferenceError={inferenceError}
+              modelsFromLaunchPreview={modelsFromLaunchPreview}
+              modelLabelOptions={modelLabelOptions}
+              showCodexPlanMode={showCodexPlanMode}
+              showClaudePermissionMode={showClaudePermissionMode}
+              showCodexApprovalMode={showCodexApprovalMode}
+              showGoalControl={showGoalControl}
+              runnerOnline={runnerOnline}
+              runnerStarting={
+                sandboxStatus?.stage !== "failed" &&
+                (sandboxLaunching || liveness.kind === "starting")
+              }
+              showClaudeGoalControl={showClaudeGoalControl}
+              showPollyCodexGoalControl={showPollyCodexGoalControl}
+              isTerminalFirst={isTerminalFirst}
+              isNativeWrapper={isNativeWrapper}
+              unreachable={
+                !sandboxLaunching &&
+                (liveness.kind === "host_offline" || liveness.kind === "local_stranded")
+              }
+              sendReconnectsArca={sendReconnectsArca}
+              sandboxStarting={sandboxStarting}
+              onShowReconnectHelp={onShowReconnectHelp}
+              costRoutingEligible={costRoutingEligible}
+              subagentRoutingEligible={subagentRoutingEligible}
+              subAgentLabel={subAgentLabel}
+              wrapperLabel={wrapperLabel}
+              onViewportShrinkPinScroll={pinScrollOnComposerGrowth}
+            />,
+          )}
 
           {/* Reconnect-or-fork banner when unreachable, nothing otherwise.
           Sits below the composer so its position is consistent with the
@@ -2107,6 +2128,13 @@ interface ComposerHandle {
 }
 
 interface ComposerProps {
+  /**
+   * The composer renders over a full screen gadget, whose Open session menu offers the host,
+   * permission and harness controls; they show only there.
+   */
+  controlsElsewhere?: boolean;
+  /** Escape closes the composer's popover (it doesn't stop the turn there). */
+  onEscape?: () => void;
   onNewSession: () => void;
   status: "idle" | "streaming";
   /** Local stream OR cross-client `session.status: running`. */
@@ -2497,6 +2525,8 @@ function ComposerImpl(
     subAgentLabel = null,
     wrapperLabel = null,
     onViewportShrinkPinScroll,
+    controlsElsewhere = false,
+    onEscape,
   }: ComposerProps,
   ref: ForwardedRef<ComposerHandle>,
 ) {
@@ -4509,6 +4539,12 @@ function ComposerImpl(
       dismissBtwSidechat();
       return;
     }
+    // Over a full screen gadget, Esc closes the composer's popover; the draft stays.
+    if (e.key === "Escape" && onEscape) {
+      e.preventDefault();
+      onEscape();
+      return;
+    }
     // Esc cancels an in-flight turn. When idle it's a no-op — clearing on
     // Esc destroys typed prompts with no undo (common muscle memory after
     // dismissing autocomplete suggestions).
@@ -4972,7 +5008,11 @@ function ComposerImpl(
                 onOpen={savedWorkflows.refresh}
               />
               {!subAgentLabel && composerSessionId && (
-                <MobileHeaderControlPortal sessionId={composerSessionId} popoverSlot="host">
+                <MobileHeaderControlPortal
+                  sessionId={composerSessionId}
+                  popoverSlot="host"
+                  inPlace={!controlsElsewhere}
+                >
                   <HostBadge
                     sessionId={composerSessionId}
                     appearance={isMobile ? "header" : "composer"}
@@ -4991,6 +5031,7 @@ function ComposerImpl(
                 <SessionControlPortal
                   sessionId={composerSessionId}
                   slot="permission"
+                  inPlace={!controlsElsewhere}
                   offered={composerSessionId !== null}
                 >
                   <ComposerPermissionPicker
@@ -5021,6 +5062,7 @@ function ComposerImpl(
               <MobileHeaderControlPortal
                 sessionId={composerSessionId}
                 popoverSlot={composerSessionId === null ? undefined : "harness"}
+                inPlace={!controlsElsewhere}
               >
                 <div className="flex min-w-0 items-center rounded-lg">
                   <SessionHarnessPicker
@@ -5200,6 +5242,11 @@ function ComposerImpl(
 }
 
 export const Composer = memo(forwardRef(ComposerImpl));
+
+/** `composer` in place, or through a portal into `target` (a full screen gadget's popover). */
+export function renderComposerAt(target: HTMLElement | null, composer: ReactElement) {
+  return target === null ? composer : createPortal(composer, target);
+}
 
 // A native terminal session finishes a send's response once the message reaches the
 // terminal, before its agent reports `running`. Measured gaps run 70-350ms.

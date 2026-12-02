@@ -1,5 +1,6 @@
 import { waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resetGadgetComposerDock, useGadgetComposerDock } from "@/lib/gadgetComposerDock";
 
 import type * as IdentityModule from "@/lib/identity";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
@@ -199,6 +200,7 @@ describe("gadget session", () => {
     requestGadgetCreateSessionMenu.mockClear();
     fillsScreen = false;
     forgetGadgetSessionStarts();
+    resetGadgetComposerDock();
     navigate.mockClear();
   });
 
@@ -290,6 +292,51 @@ describe("gadget session", () => {
 
     expect(queueGadgetComposerQuote).toHaveBeenCalledWith("s_rail", "reply", "Card A");
     expect(exitGadgetRailFullScreen).toHaveBeenCalledWith("s_rail");
+  });
+
+  it("keeps full screen and opens the session's composer next to the selection", async () => {
+    fillsScreen = true;
+    const rect = { x: 10, y: 20, width: 30, height: 12 };
+    await quoteInGadgetSession(EDITOR, "reply", "Card A", navigate, "s_rail", rect);
+
+    expect(queueGadgetComposerQuote).toHaveBeenCalledWith("s_rail", "reply", "Card A");
+    expect(exitGadgetRailFullScreen).not.toHaveBeenCalled();
+    expect(useGadgetComposerDock.getState()).toMatchObject({
+      sessionId: "s_rail",
+      gadgetId: "app-1",
+      open: true,
+      anchor: rect,
+    });
+  });
+
+  it("leaves full screen for Ask in side chat, as before", async () => {
+    fillsScreen = true;
+    await quoteInGadgetSession(EDITOR, "side_chat", "Card A", navigate, "s_rail");
+    expect(exitGadgetRailFullScreen).toHaveBeenCalledWith("s_rail");
+    expect(useGadgetComposerDock.getState().open).toBe(false);
+  });
+
+  it("opens the gadget full screen beside its session, with the composer by the selection", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
+        res(ctx.json({ items: [] })),
+      ),
+    );
+    const rect = { x: 10, y: 20, width: 30, height: 12 };
+    await quoteInGadgetSession(EDITOR, "reply", "Card A", navigate, undefined, rect);
+
+    expect(queueGadgetComposerQuote).toHaveBeenCalledWith("s_1", "reply", "Card A");
+    expect(requestGadgetRailTab).toHaveBeenCalledWith("s_1", "gadget:app-1", { maximize: true });
+    expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
+    expect(useGadgetComposerDock.getState()).toMatchObject({
+      sessionId: "s_1",
+      gadgetId: "app-1",
+      open: true,
+      anchor: rect,
+    });
   });
 
   it("queues the action and posts it to the viewer's gadget session, without opening the pane", async () => {
