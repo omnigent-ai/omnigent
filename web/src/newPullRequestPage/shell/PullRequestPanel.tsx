@@ -3883,8 +3883,12 @@ export function PullRequestPanelDetails({
   // repository its commits live in. "head_repository_url" stays absent from older hosts.
   const sourceRepository =
     "head_repository_url" in pr ? { headRepositoryUrl: pr.head_repository_url } : {};
+  // An older host's patch names no head; then a kept previous push's files open at that push.
+  const shownHead = shownPair.outdated
+    ? shownPair.revision.split(":")[1] || undefined
+    : pr.head_sha;
   const fileRevision: PullRequestChangesReviewProps["fileRevision"] = {
-    sha: prDiff.data?.head_sha ?? pr.head_sha,
+    sha: prDiff.data?.head_sha ?? shownHead,
     ...sourceRepository,
   };
   const threadContext: ReviewThreadContext = {

@@ -3375,6 +3375,8 @@ describe("on the new pull request page", () => {
           waitingForLatestPush: true,
         });
         expect(sharedReview.props!.loadDiffFiles).toBeUndefined();
+        // The kept patch names no head, as an older host's doesn't: its files open at its push.
+        expect(sharedReview.props!.fileRevision).toEqual({ sha: "1".repeat(40) });
 
         state.changes = {
           ...state.changes!,
@@ -3398,6 +3400,7 @@ describe("on the new pull request page", () => {
           expect((sharedReview.props!.context as ReviewThreadContext).canCreate).toBe(true),
         );
         expect(sharedReview.props!.loadDiffFiles).toEqual(expect.any(Function));
+        expect(sharedReview.props!.fileRevision).toEqual({ sha: "2".repeat(40) });
       });
 
       it("marks nothing Outdated while the latest push's reads are off", async () => {
