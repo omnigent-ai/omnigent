@@ -36,6 +36,7 @@ import {
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import {
   effortAfterModelChange,
+  modelPickerSelection,
   selectedModelForPicker,
   type NativeModelPickerKind,
 } from "@/lib/composerCapabilities";
@@ -271,6 +272,12 @@ export function SessionHarnessPicker({
   const composerFusionOption = fusionOption(modelOptions);
   const composerFusion = composerFusionOption?.fusion;
   const fusionSelected = composerFusion !== undefined && isFusionModelUid(pickerSelectedModel);
+  const modelSelection = modelPickerSelection(
+    modelOptions,
+    pickerSelectedModel,
+    supportsModelReset,
+    inferenceConfigured,
+  );
   const modelValueForKey = (key: string): string | null => {
     const option = modelOptions.find((model) => model.id === key);
     if (composerFusion !== undefined && key === composerFusionOption?.id)
@@ -288,9 +295,7 @@ export function SessionHarnessPicker({
             </div>
           ) : undefined,
         choices: [
-          ...(supportsModelReset &&
-          !inferenceConfigured &&
-          !modelOptions.some((model) => model.isDefault)
+          ...(modelSelection.offersDefault
             ? [
                 {
                   key: "__default__",
@@ -318,9 +323,7 @@ export function SessionHarnessPicker({
             data: { "data-model-id": model.id },
             modelOption: model,
           })),
-          ...(pickerSelectedModel &&
-          !isFusionModelUid(pickerSelectedModel) &&
-          !modelOptions.some((model) => model.id === pickerSelectedModel)
+          ...(modelSelection.unlistedModel
             ? [
                 {
                   key: "__current__",
@@ -328,7 +331,7 @@ export function SessionHarnessPicker({
                   checked: !routingOn,
                   disabled: true,
                   className: "whitespace-normal break-words",
-                  data: { "data-model-id": pickerSelectedModel },
+                  data: { "data-model-id": modelSelection.unlistedModel },
                 },
               ]
             : []),

@@ -108,6 +108,56 @@ describe("useSlashArgumentStage's keys", () => {
     expect(onChoose).toHaveBeenCalledWith("/model", "opus");
   });
 
+  it.each([
+    { key: "ArrowDown", metaKey: true },
+    { key: "ArrowUp", metaKey: true },
+    { key: "ArrowDown", ctrlKey: true },
+    { key: "ArrowUp", ctrlKey: true },
+    { key: "ArrowDown", altKey: true },
+    { key: "ArrowUp", altKey: true },
+    { key: "ArrowDown", shiftKey: true },
+    { key: "ArrowUp", shiftKey: true },
+  ])("leaves modified arrows to the input: %o", (modified) => {
+    const stage = renderStage({ text: "/model ", draftKey: "session-a" });
+    const preventDefault = vi.fn();
+    expect(
+      stage.result.current.handleKey({ shiftKey: false, ...modified, preventDefault }, intent),
+    ).toBe(false);
+    expect(preventDefault).not.toHaveBeenCalled();
+  });
+
+  it("highlights a disabled current row without applying or filling it", () => {
+    const onChoose = vi.fn();
+    const setText = vi.fn();
+    const current = { value: "retired", label: "retired (current)", current: true, disabled: true };
+    const stage = renderHook(() =>
+      useSlashArgumentStage({
+        text: "/model ",
+        draftKey: "session-a",
+        choices: {
+          "/model": { options: [{ value: "opus", label: "Opus" }, current], status: "ready" },
+        },
+        allowOpen: true,
+        targetRef: { current: null },
+        onChoose,
+        setText,
+      }),
+    );
+    expect(stage.result.current.index).toBe(1);
+    act(() => {
+      stage.result.current.choose(current);
+      stage.result.current.handleKey(key("Enter"), intent);
+      stage.result.current.handleKey(key("Tab"), intent);
+    });
+    expect(onChoose).not.toHaveBeenCalled();
+    expect(setText).not.toHaveBeenCalled();
+    expect(stage.result.current.handleKey({ ...key("Tab"), shiftKey: true }, intent)).toBe(false);
+    act(() => void stage.result.current.handleKey(key("ArrowDown"), intent));
+    expect(stage.result.current.index).toBe(0);
+    act(() => void stage.result.current.handleKey(key("Enter"), intent));
+    expect(onChoose).toHaveBeenCalledWith("/model", "opus");
+  });
+
   it("holds readline navigation when there are no rows", () => {
     const stage = renderHook(() =>
       useSlashArgumentStage({

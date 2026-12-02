@@ -89,8 +89,8 @@ export function useSlashArgumentStage({
   const retryIndex =
     stage !== null && stage.status === "error" && stage.retry ? stage.options.length : -1;
   const count = (stage?.options.length ?? 0) + (retryIndex >= 0 ? 1 : 0);
-  // The highlight belongs to one set of rows: a new filter, session, choice list or Retry
-  // appearing or going highlights the best row again.
+  // Reset the highlight whenever the filter, session, choices or Retry row changes,
+  // even if the same rows later return.
   const rowsKey = stage
     ? [
         draftKey,
@@ -101,7 +101,6 @@ export function useSlashArgumentStage({
       ].join("\n")
     : "";
   const [highlight, setHighlight] = useState({ key: "", index: 0 });
-  // Forgotten as soon as the rows change, so a set of rows that comes back starts fresh too.
   if (highlight.key !== "" && highlight.key !== rowsKey) setHighlight({ key: "", index: 0 });
   // With nothing typed after the command, the highlight starts on the current choice.
   const startIndex =
@@ -122,7 +121,7 @@ export function useSlashArgumentStage({
 
   // A row clicked, or a key pressed, after the draft locked does nothing.
   const choose = (option: SlashArgumentOption) => {
-    if (stage && allowRef.current) onChoose(stage.command, option.value);
+    if (stage && allowRef.current && !option.disabled) onChoose(stage.command, option.value);
   };
 
   // A completed draft puts the caret after the completion once React has committed it.
@@ -136,7 +135,6 @@ export function useSlashArgumentStage({
     target.focus({ preventScroll: true });
     target.setSelectionRange(pending.caret, pending.caret);
     setSelection({ text: pending.text, start: pending.caret, end: pending.caret });
-    // Runs when the completed text arrives as the draft.
   }, [text, targetRef]);
   const complete = (command: string, value: string) => {
     const completed = `${command} ${value}`;
@@ -165,12 +163,13 @@ export function useSlashArgumentStage({
       defaultPrevented: event.defaultPrevented === true,
       nativeEvent: event.nativeEvent,
     });
-    if (event.key === "ArrowDown" || step === "next") {
+    const plainArrow = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+    if ((plainArrow && event.key === "ArrowDown") || step === "next") {
       event.preventDefault();
       move(1);
       return true;
     }
-    if (event.key === "ArrowUp" || step === "previous") {
+    if ((plainArrow && event.key === "ArrowUp") || step === "previous") {
       event.preventDefault();
       move(-1);
       return true;
@@ -185,6 +184,10 @@ export function useSlashArgumentStage({
     }
     const option = stage.options[index];
     if (!option) return false;
+    if (option.disabled && !event.shiftKey && (event.key === "Tab" || event.key === "Enter")) {
+      event.preventDefault();
+      return true;
+    }
     if (event.key === "Tab" && !event.shiftKey) {
       event.preventDefault();
       if (allowRef.current) complete(stage.command, option.value);

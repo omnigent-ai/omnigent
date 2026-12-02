@@ -1,6 +1,8 @@
 // The models /model offers, as argument choices: the session's model rows, and Default when
 // the session can go back to the agent's own model.
 
+import { modelPickerSelection } from "@/lib/composerCapabilities";
+import { formatStatusModelLabel, nativeModelLabel } from "@/lib/composerModelLabel";
 import type { SlashArgumentOption } from "@/lib/slashArgumentStage";
 import type { NativeModelOption } from "@/lib/types";
 
@@ -11,34 +13,40 @@ export function modelArgumentChoices(
   options: readonly NativeModelOption[],
   {
     current,
-    overridden,
-    offersDefault,
+    supportsModelReset,
+    inferenceConfigured,
   }: {
-    /** The model in effect: the session's override, else the agent's. */
     current: string | null;
-    /** Whether `current` is an override the user chose. */
-    overridden: boolean;
-    offersDefault: boolean;
+    supportsModelReset: boolean;
+    inferenceConfigured?: boolean;
   },
 ): SlashArgumentOption[] {
-  const rows = options.map((option) => {
-    const label = option.displayName || option.id;
+  const selection = modelPickerSelection(options, current, supportsModelReset, inferenceConfigured);
+  const rows: SlashArgumentOption[] = options.map((option) => {
+    const label = nativeModelLabel(option);
     const detail = option.model && option.model !== label ? option.model : undefined;
     return {
       value: option.id,
       label,
       ...(detail ? { detail } : {}),
-      current: current !== null && (option.id === current || option.model === current),
+      current: option.id === selection.selectedModelId,
     };
   });
-  if (!offersDefault) return rows;
-  return [
-    ...rows,
-    {
+  if (selection.offersDefault) {
+    rows.unshift({
       value: DEFAULT_MODEL_CHOICE,
       label: "Default",
       detail: "The agent's own model",
-      current: !overridden,
-    },
-  ];
+      current: current === null,
+    });
+  }
+  if (selection.unlistedModel) {
+    rows.push({
+      value: selection.unlistedModel,
+      label: `${formatStatusModelLabel(selection.unlistedModel, options) ?? "Default"} (current)`,
+      current: true,
+      disabled: true,
+    });
+  }
+  return rows;
 }

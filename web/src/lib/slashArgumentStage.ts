@@ -11,6 +11,8 @@ export interface SlashArgumentOption {
   detail?: string;
   /** The choice in effect now. */
   current?: boolean;
+  /** A display-only choice that cannot be applied. */
+  disabled?: boolean;
 }
 
 /** Where a command's choices come from, and whether they've arrived. */

@@ -157,8 +157,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   lists `clear` in `session_event_types`; claude-sdk sessions only when it
   reports `session_claude_sdk_clear`. Otherwise a typed `/clear` goes to the
   harness as text. A claude-sdk `/clear` continues in a new, empty session on
-  the same machine and the view follows it. States: loading, error/retry,
-  unavailable while disconnected, and an incomplete catalog.
+  the same machine and the view follows it. With `chat_composer_codemirror`
+  enabled and CodeMirror rendered, `/model ` lists the session's models inline:
+  Enter applies, Tab fills the draft, Escape closes, and a failed catalog offers Retry.
+  States: loading, error/retry, unavailable while disconnected, and an incomplete catalog.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
   and the new-session composer (textarea or CodeMirror), a leading known
   command or skill is tinted (the main chat's built-ins in any case, as they
@@ -432,6 +434,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   dial, distinct from the new-session composer's effort choice.
 - Press Ctrl+Shift+M (Ctrl on every platform) to open the model picker without
   the gear; press Ctrl+Shift+L to focus the message box.
+- With CodeMirror and `chat_composer_codemirror` enabled, type `/model ` to
+  filter the inline list; Enter applies a row, Tab fills it, and Escape closes it.
+  Retry a failed catalog from the list. The textarea keeps the settings picker.
 - In a new native session on a managed sandbox, open the model picker while it
   shows **Provisioning sandbox…**: it lists the provider's default catalog, the
   rows the new-session picker offered, until the session's host or its own

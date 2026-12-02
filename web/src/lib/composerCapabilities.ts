@@ -2,6 +2,7 @@ import type { NativeModelOption } from "./types";
 import { nativeCodingAgentForHarness } from "./nativeCodingAgents";
 import { codexEffortLevelsForModel } from "./codexNativeModels";
 import { findModelLabelOption } from "./composerModelLabel";
+import { fusionOption, isFusionModelUid } from "./devinFusion";
 import { effortLevelsForFamily, supportsEffortControl } from "./sessionCapabilities";
 
 const EFFORT_LEVELS = ["low", "medium", "high"] as const;
@@ -43,6 +44,27 @@ export function selectedModelForPicker(
     return model ? (findModelLabelOption(options, model)?.id ?? model) : null;
   }
   return requestedModel ?? (kind === "configured" ? reportedModel : null);
+}
+
+/** Shared row selection for the settings picker and inline model menu. */
+export function modelPickerSelection(
+  options: readonly NativeModelOption[],
+  selectedModel: string | null,
+  supportsModelReset: boolean,
+  inferenceConfigured?: boolean,
+) {
+  const fusion = fusionOption(options);
+  return {
+    offersDefault:
+      supportsModelReset && !inferenceConfigured && !options.some((option) => option.isDefault),
+    selectedModelId: fusion && isFusionModelUid(selectedModel) ? fusion.id : selectedModel,
+    unlistedModel:
+      selectedModel &&
+      !isFusionModelUid(selectedModel) &&
+      !options.some((option) => option.id === selectedModel)
+        ? selectedModel
+        : null,
+  };
 }
 
 /** Resolve unlabeled native sessions from their harness; children keep their own capabilities. */

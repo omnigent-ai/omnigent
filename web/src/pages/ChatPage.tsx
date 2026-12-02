@@ -3851,19 +3851,17 @@ function ComposerImpl(
   const argumentChoices = useMemo(() => {
     const choices: Record<string, SlashArgumentChoices> = {};
     if (showModel) {
-      const current = modelPickerKind
-        ? selectedModelForPicker(
-            modelPickerKind,
-            codexModelOptions,
-            sessionModelOverride,
-            sessionLlmModel,
-          )
-        : (sessionModelOverride ?? sessionLlmModel);
+      const current = selectedModelForPicker(
+        modelPickerKind,
+        codexModelOptions,
+        sessionModelOverride,
+        sessionLlmModel,
+      );
       choices["/model"] = {
         options: modelArgumentChoices(codexModelOptions, {
           current,
-          overridden: sessionModelOverride != null,
-          offersDefault: supportsModelReset,
+          supportsModelReset,
+          inferenceConfigured,
         }),
         empty: codexModelOptions.length === 0,
         status: modelCatalogStatus,
@@ -3878,27 +3876,28 @@ function ComposerImpl(
     sessionModelOverride,
     sessionLlmModel,
     supportsModelReset,
+    inferenceConfigured,
     modelCatalogStatus,
     onRetryModelCatalog,
   ]);
   const isCodeMirrorInput = tailTextareaNode !== null && !isComposerTextarea(tailTextareaNode);
+  const canOpenModelArguments =
+    isCodeMirrorInput &&
+    !isReadOnly &&
+    !inputDisabled &&
+    !disabled &&
+    sendDisabledReason === null &&
+    !unreachable &&
+    !hasPendingElicitation &&
+    !mentionOpen &&
+    !mentionListingPending &&
+    !carriesMessageContext(draft, files, sendContext);
   const argumentStage = useSlashArgumentStage({
     text: value,
     draftKey: conversationId ?? null,
     choices: argumentChoices,
     targetRef: textareaRef,
-    allowOpen:
-      isCodeMirrorInput &&
-      inputFocused &&
-      !isReadOnly &&
-      !inputDisabled &&
-      !disabled &&
-      sendDisabledReason === null &&
-      !unreachable &&
-      !hasPendingElicitation &&
-      !mentionOpen &&
-      !mentionListingPending &&
-      !carriesMessageContext(draft, files, sendContext),
+    allowOpen: canOpenModelArguments && inputFocused,
     onChoose: (command, choice) => submit({ text: `${command} ${choice}` }),
     setText: (completed) => {
       setValue(completed);
@@ -4089,7 +4088,8 @@ function ComposerImpl(
   }: { resetNativeInputSession?: boolean; text?: string } = {}) => {
     // The /btw overlay locks the composer — never send while it's open.
     if (composerLockedByBtw) return;
-    const trimmed = (text ?? fullText).trim();
+    const sourceText = text ?? fullText;
+    const trimmed = sourceText.trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
@@ -4171,6 +4171,10 @@ function ComposerImpl(
       // Commands that run here or as a `slash_command` event can't wait in the queue for
       // the host; plain slash text below still goes through `onSend`, which queues it.
       const runCommand = (run: () => void) => {
+        if (text !== undefined) {
+          setValue(sourceText);
+          dirtyRef.current = true;
+        }
         if (sendReconnectsArca) holdCommandForArca();
         else run();
       };
@@ -4183,14 +4187,8 @@ function ComposerImpl(
       if (cmd === "/goal" && showGoal && arg) {
         goalMessage = `/goal ${trimmed.slice(parts[0].length).trim()}`;
       }
-      if (
-        cmd === "/model" &&
-        !arg &&
-        text === undefined &&
-        showModel &&
-        isCodeMirrorInput &&
-        !unreachable
-      ) {
+      if (cmd === "/model" && !arg && text === undefined && showModel && canOpenModelArguments) {
+        tailTextareaRef.current?.focus({ preventScroll: true });
         setValue("/model ");
         dirtyRef.current = true;
         setCommandError(null);
@@ -4258,14 +4256,14 @@ function ComposerImpl(
     // one tool hint at the end.
     const outgoing = buildOutgoingMessage(
       draft,
-      goalMessage ?? authoredOutgoingText(fullText, trimmed),
+      goalMessage ?? authoredOutgoingText(sourceText, trimmed),
       sendContext,
     );
     // Sending while a prior response is streaming is fine — the
     // server queues the message and delivers it to the running task
     // (or starts a fresh one once the current drains). Escape still
     // interrupts.
-    if (trimmed) appendEntry(fullText, storedReplyDraft);
+    if (trimmed) appendEntry(sourceText, storedReplyDraft);
     const sendFiles = files.length > 0 ? files : undefined;
     if (draft.quotes.length > 0) {
       onSend(outgoing.text, sendFiles, outgoing.replyDraft);

@@ -279,6 +279,12 @@ export function useSessionPickerInputs(
   );
   const showEffort =
     shouldShowEffortPicker(capabilitySource, sdkEffortFamily) && effortLevels.length > 0;
+  const catalogStatus = () => {
+    if (codexModelOptions.length > 0 || !probeEnabled || !session?.hostId) return "ready";
+    if (hostProbe.isFetching) return "loading";
+    if (hostProbe.isError) return "error";
+    return "ready";
+  };
   return {
     costRoutingEligible,
     modelPickerKind,
@@ -286,14 +292,7 @@ export function useSessionPickerInputs(
     effortLevels,
     showEffort,
     codexModelOptions,
-    modelCatalogStatus:
-      codexModelOptions.length > 0 || !probeEnabled || !session?.hostId
-        ? "ready"
-        : hostProbe.isFetching && (hostProbeOptions == null || hostProbeOptions.length === 0)
-          ? "loading"
-          : hostProbe.isError
-            ? "error"
-            : "ready",
+    modelCatalogStatus: catalogStatus(),
     onRetryModelCatalog: probeEnabled && session?.hostId ? onRetryModelCatalog : undefined,
     modelLabelOptions: sessionModelOptions,
     modelsFromLaunchPreview,

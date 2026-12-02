@@ -10462,6 +10462,16 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(document.activeElement).toBe(editor);
     });
 
+    it("checks only Default when the picker has no selected override", async () => {
+      const { editor } = await modelComposer();
+      act(() => useChatStore.setState({ sessionModelOverride: null, llmModel: "opus" }));
+      type(editor, "/model ");
+      const row = screen.getByTestId("slash-argument-option-default");
+      expect(within(menu()!).getAllByLabelText("Current")).toHaveLength(1);
+      expect(within(row).getByLabelText("Current")).toBeInTheDocument();
+      expect(editor).toHaveAttribute("aria-activedescendant", row.id);
+    });
+
     it("filters and applies the model through the normal command route", async () => {
       const { editor, props } = await modelComposer();
       act(() => useChatStore.setState({ sessionHarness: "claude-sdk" }));
@@ -10473,6 +10483,19 @@ describe("Composer with the CodeMirror release flag on", () => {
       });
       expect(props.onSend).not.toHaveBeenCalled();
       expect(composerTargetOf(editor)!.value).toBe("");
+    });
+
+    it("records the selected command rather than the filter when a skill takes precedence", async () => {
+      const historyKey = "omnigent:prompt-history:conv_inline_model";
+      localStorage.removeItem(historyKey);
+      onTestFinished(() => localStorage.removeItem(historyKey));
+      setComposerState({ skills: [{ name: "model sonnet", description: "Choose a model" }] });
+      const onSendSlashCommand = vi.fn();
+      const { editor } = await modelComposer({ onSendSlashCommand });
+      type(editor, "/model son");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(onSendSlashCommand).toHaveBeenCalledWith("model sonnet", "");
+      expect(JSON.parse(localStorage.getItem(historyKey) ?? "[]")).toEqual(["/model sonnet"]);
     });
 
     it("applies a clicked model without moving focus", async () => {
@@ -10495,18 +10518,19 @@ describe("Composer with the CodeMirror release flag on", () => {
       });
     });
 
-    it("resets the highlight on filtering so an exact id wins", async () => {
-      const { editor } = await modelComposer({
-        codexModelOptions: [
-          { id: "opus-long", displayName: "Opus Long" },
-          { id: "opus", displayName: "Opus" },
-        ],
-      });
+    it("highlights an unlisted current model without applying it", async () => {
+      const { editor } = await modelComposer();
+      act(() => useChatStore.setState({ sessionModelOverride: "retired", llmModel: null }));
       type(editor, "/model ");
-      fireEvent.keyDown(editor, { key: "ArrowDown" });
-      type(editor, "opus");
+      const row = screen.getByTestId("slash-argument-option-retired");
+      expect(row).toHaveAttribute("aria-disabled", "true");
+      expect(within(row).getByLabelText("Current")).toBeInTheDocument();
+      expect(editor).toHaveAttribute("aria-activedescendant", row.id);
       fireEvent.keyDown(editor, { key: "Enter" });
-      expect(useChatStore.getState().setModel).toHaveBeenCalledWith("opus", expect.anything());
+      fireEvent.click(row);
+      expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
+      fireEvent.keyDown(editor, { key: "ArrowDown" });
+      expect(editor).not.toHaveAttribute("aria-activedescendant", row.id);
     });
 
     it("fills on Tab, leaves the caret at the end, and reopens after Escape and an edit", async () => {
@@ -10532,6 +10556,17 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(menu()).not.toBeNull();
       act(() => insertComposerText(composerTargetOf(editor)!, "/model", 0, "/model ".length));
       fireEvent.submit(editor.closest("form")!);
+      expect(composerTargetOf(editor)!.value).toBe("/model ");
+      expect(menu()).not.toBeNull();
+    });
+
+    it("refocuses and opens the list when a blurred composer submits bare /model", async () => {
+      const { editor } = await modelComposer();
+      type(editor, "/model");
+      act(() => editor.blur());
+      expect(document.activeElement).not.toBe(editor);
+      fireEvent.submit(editor.closest("form")!);
+      expect(document.activeElement).toBe(editor);
       expect(composerTargetOf(editor)!.value).toBe("/model ");
       expect(menu()).not.toBeNull();
     });

@@ -15,8 +15,8 @@ export function slashArgumentOptionId(listId: string, index: number): string {
 
 function statusLine(stage: SlashArgumentStage): string {
   if (stage.status === "loading") return "Loading choices…";
-  if (stage.status === "error") return "Couldn't load the choices.";
-  if (stage.empty) return "No models listed";
+  if (stage.status === "error") return "Couldn’t load the choices.";
+  if (stage.empty) return "None listed for this session.";
   return stage.options.length === 1 ? "1 choice" : `${stage.options.length} choices`;
 }
 
@@ -81,8 +81,13 @@ export function SlashArgumentMenu({
             id={slashArgumentOptionId(listId, index)}
             role="option"
             aria-selected={index === activeIndex}
+            aria-disabled={option.disabled || undefined}
             data-testid={`slash-argument-option-${option.value}`}
-            className={cn(ROW_CLASS, "cursor-pointer", index === activeIndex && ACTIVE_ROW_CLASS)}
+            className={cn(
+              ROW_CLASS,
+              option.disabled ? "text-muted-foreground" : "cursor-pointer",
+              index === activeIndex && ACTIVE_ROW_CLASS,
+            )}
             // The input keeps focus while a row is clicked.
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => onChoose(option)}
