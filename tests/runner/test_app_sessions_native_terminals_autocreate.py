@@ -1946,10 +1946,10 @@ async def test_auto_create_native_terminal_inherits_agent_sandbox(
 async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
     registered: bool, monkeypatch: pytest.MonkeyPatch, latest_instructions: dict[str, str]
 ) -> None:
-    """The first launch and a re-created terminal add the text the latest init carried.
+    """The first launch and a re-created terminal both add the latest init's text.
 
-    A later envelope without the field, as after a failed provider read, keeps it; an
-    explicit "" clears it, and deleting the session drops it.
+    A later envelope without the field, as sent after a failed provider read, keeps
+    the text. An explicit "" clears it, and deleting the session removes it.
     """
     from omnigent.runner.native import orchestration
 
@@ -1970,7 +1970,7 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
     composed: list[str] = []
 
     async def _fake_launch(ctx: Any) -> SessionResourceView:
-        # The Pi launcher's own instructions: the shared composer, for this session.
+        # Build the instructions the way the Pi launcher does for this session.
         composed.append(
             await orchestration._native_startup_instructions(ctx.agent_spec, None, ctx.session_id)
         )
@@ -1996,8 +1996,8 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
         assert response.status_code == 201, response.text
 
     async def relaunch() -> str:
-        # The fake launch registers no terminal, so the ensure arm launches again, as
-        # for a Terminal-view re-create or an idle relaunch.
+        # The fake launch registers no terminal, so this call launches again, as when
+        # the Terminal view re-creates a terminal, or after an idle terminal was closed.
         response = await client.post(
             f"/v1/sessions/{session_id}/resources/terminals",
             json={"terminal": "pi", "session_key": "main", "ensure_native_terminal": True},

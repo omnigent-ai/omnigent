@@ -1,7 +1,8 @@
-"""Registered providers' text rides the session-init message to the runner."""
+"""The session-init message carries the registered providers' text to the runner."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from collections.abc import Callable
@@ -45,7 +46,7 @@ _Register = Callable[[Callable[[], str | None]], _Provider]
 
 @pytest.fixture
 def register(monkeypatch: pytest.MonkeyPatch) -> _Register:
-    """Register providers on a registry of the test's own, so none outlives it."""
+    """Register providers in a registry private to the test, so none outlives it."""
     monkeypatch.setattr(session_instructions, "_providers", [])
 
     def _register(answer: Callable[[], str | None]) -> _Provider:
@@ -91,7 +92,7 @@ async def test_without_a_provider_the_init_message_is_unchanged(register: _Regis
     payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
     envelope = payload[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict)
-    # Every field but the new one, each with the value the builder always sent.
+    # The envelope has every field except session_instructions.
     assert set(envelope) == set(RunnerSessionInitEnvelope.model_fields) - {"session_instructions"}
     original = json.dumps(payload)
 
@@ -212,8 +213,50 @@ async def test_init_call_sites_carry_text_only_with_a_provider(
     assert ("session_instructions" in envelope) is registered
     if provider is not None:
         assert envelope["session_instructions"] == "Project guidance."
-        # Read on a worker thread, never on the event loop's.
+        # The provider ran on a worker thread, not on the event loop's thread.
         assert provider.threads and threading.get_ident() not in provider.threads
+
+
+@pytest.mark.parametrize("site", [_ensure_initialized, _initializer, _bundled_child])
+async def test_no_provider_does_no_instructions_work_and_leaves_the_init_unchanged(
+    site: Callable[..., Any], register: _Register, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no provider registered, a launch does no instructions work.
+
+    with_session_instructions awaits nothing, so it finishes on its first step: it
+    starts no thread, takes no store slot and reads nothing. Each init call site then
+    sends its message without a session_instructions field.
+    """
+    assert not has_session_instructions_providers()
+    work: list[str] = []
+
+    def no_thread(*_args: object, **_kwargs: object) -> object:
+        work.append("worker thread")
+        raise AssertionError("no provider is registered, so no thread should start")
+
+    def no_read(_conversation: Conversation) -> tuple[str | None, bool]:
+        work.append("provider read")
+        raise AssertionError("no provider is registered, so nothing should be read")
+
+    monkeypatch.setattr(session_instructions, "asyncio", SimpleNamespace(to_thread=no_thread))
+    monkeypatch.setattr(session_instructions, "_read_providers", no_read)
+
+    payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
+    original = json.dumps(payload)
+    # A semaphore with no free slot would make the call wait if it tried to take one.
+    call = with_session_instructions(payload, _conversation(), store_slots=asyncio.Semaphore(0))
+    with pytest.raises(StopIteration) as finished:
+        call.send(None)
+    assert finished.value.value is payload
+    assert json.dumps(payload) == original
+
+    bodies: list[dict[str, Any]] = []
+    async with _recording_runner(bodies) as runner:
+        await site(_conversation(), runner, monkeypatch)
+
+    [body] = bodies
+    assert "session_instructions" not in body[SESSION_INIT_PAYLOAD_KEY]
+    assert work == []
 
 
 @pytest.mark.parametrize("registered", [False, True], ids=["no-provider", "provider"])

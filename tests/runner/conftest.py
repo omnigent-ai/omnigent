@@ -925,7 +925,7 @@ def pinned_runner_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 
 @pytest.fixture
 def latest_instructions(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
-    """A fresh map of the session instructions native launches read, by session id."""
+    """Give the test an empty map of saved session instructions, keyed by session id."""
     from omnigent.runner import session_instructions
 
     latest: dict[str, str] = {}
