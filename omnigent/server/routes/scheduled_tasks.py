@@ -2010,6 +2010,10 @@ def create_scheduled_tasks_router(
         """
         _, role = await _require_readable(request, scheduled_task_id)
         runs, next_cursor = store.list_runs(scheduled_task_id, limit=limit, after_id=after)
+        if role != "viewer":
+            for session_id in dict.fromkeys(run.conversation_id for run in runs):
+                if session_id is not None:
+                    await require_session_scope(request, session_id, "read")
         runs = force_fail_stale_runs(store, runs)
         if role == "viewer":
             return {

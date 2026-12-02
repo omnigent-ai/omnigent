@@ -178,13 +178,13 @@ class AgentSessionScope:
             return
         cache: dict[str, Any] = {}
         target = self._get(session_id, cache)
-        if target is None:
-            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
-        if self._own_target(connection, target, cache):
+        if target is not None and self._own_target(connection, target, cache):
             return
         source = self.source(connection, cache)
         if source is None:
             return
+        if target is None:
+            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if self.hidden(target, source, cache):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if operation == "read":

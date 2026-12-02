@@ -2758,7 +2758,7 @@ async def test_run_now_rechecks_deleted_state_before_session_creation(retargeted
     changed = (
         _task(session_mode="continue", session_id="session-changed")
         if retargeted
-        else _task(state="deleted")
+        else _task(state="deleted", session_mode="continue", session_id="session-original")
     )
     store = SequencedScheduledTaskStore([original, changed])
     conversations = FakeConversationStore()

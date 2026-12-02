@@ -2192,7 +2192,13 @@ async def test_delete_removes_task(
     monkeypatch.setattr(
         SqlAlchemyPermissionStore, "delete_for_scheduled_task", record_task_then_delete
     )
-    deleted = await auth_client.delete(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    store.update(task_id, session_mode="continue", session_id=session.id)
+    auth_client._transport.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory"}
+    )
+    deleted = await auth_client.delete(
+        f"/v1/scheduled-tasks/{task_id}", headers=_agent_headers(db_uri)
+    )
     assert deleted.status_code == 200, deleted.text
     # The grants go only once the task is deleted, so a racing grant is refused.
     [task_then] = task_at_grant_delete
@@ -7297,7 +7303,7 @@ async def test_each_run_lists_the_prs_it_created_or_worked_on(
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory,workflows"})
     base = f"/v1/scheduled-tasks/{task_id}"
     # The current task is unbound; historical sessions still determine content access.
-    for suffix in ("run-steps", "run-pull-requests"):
+    for suffix in ("runs", "run-steps", "run-pull-requests"):
         assert (await client.get(f"{base}/{suffix}", headers=headers)).status_code == 404
         assert (await client.get(f"{base}/{suffix}", headers=_headers())).status_code == 200
     selected = await client.patch(
@@ -7307,7 +7313,11 @@ async def test_each_run_lists_the_prs_it_created_or_worked_on(
     assert (await client.delete(base, headers=headers)).status_code == 404
     assert (await client.get(base, headers=_headers())).status_code == 200
     conversations.set_conversation_project(shared, project)
-    for suffix in ("run-steps", "run-pull-requests"):
+    for suffix in ("runs", "run-steps", "run-pull-requests"):
+        assert (await client.get(f"{base}/{suffix}", headers=headers)).status_code == 200
+    assert await conversations.delete_conversation(shared)
+    conversations.set_conversation_project(headers[ORCHESTRATION_SOURCE_HEADER], None)
+    for suffix in ("runs", "run-steps", "run-pull-requests"):
         assert (await client.get(f"{base}/{suffix}", headers=headers)).status_code == 200
     assert (await client.delete(base, headers=headers)).status_code == 200
 

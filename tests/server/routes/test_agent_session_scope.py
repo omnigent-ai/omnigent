@@ -6,6 +6,7 @@ as before, and the scope runs no queries.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -79,7 +80,10 @@ def _listed(response: httpx.Response) -> set[str]:
 
 
 async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled_sessions(
-    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _set_factory(multi_user_app, True)
     client = multi_user_client
@@ -105,7 +109,31 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled
 
     # The list hides the other project's sessions from the agent, not from Alice.
     seen_by_alice = _listed(await client.get(_LIST, headers=_as_user(ALICE)))
+    from omnigent.server.routes._sessions.common import _session_status_cache
+    from omnigent.server.routes.sessions import routes_core
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    stale = (other, alice["unfiled"], alice["own_session"])
+    for session_id in stale:
+        conversations.set_runner_id(session_id, "f" * 32)
+        conversations.set_session_live_status(session_id, "running")
+        _session_status_cache.pop(session_id, None)
+    probed: list[str] = []
+    settle = routes_core._settle_orphaned_running_rows
+
+    def offline(session_ids):
+        probed.extend(session_ids)
+        return {key: SimpleNamespace(runner_online=False, host_online=None) for key in session_ids}
+
+    async def settle_with_offline_runners(rows, **kwargs):
+        await settle(rows, **{**kwargs, "liveness_lookup": offline})
+
+    monkeypatch.setattr(routes_core, "_settle_orphaned_running_rows", settle_with_offline_runners)
     seen_by_agent = _listed(await client.get(_LIST, headers=agent))
+    assert probed == [alice["own_session"]]
+    assert conversations.get_conversation(other).live_status == "running"
+    assert conversations.get_conversation(alice["unfiled"]).live_status == "running"
+    assert conversations.get_conversation(alice["own_session"]).live_status == "idle"
     assert {other, alice["other_child"]} <= seen_by_alice
     assert not {other, alice["other_child"]} & seen_by_agent
     assert readable <= seen_by_agent
