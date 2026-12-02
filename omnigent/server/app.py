@@ -66,8 +66,6 @@ from omnigent.extensions.assets import (
     parse_dev_bundle_overrides,
 )
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
-from omnigent.gadgets.access import GadgetAccess, PermissionStoreGadgetAccess
-from omnigent.gadgets.accounts import DeletedAccountGadgets
 from omnigent.harness_plugins import (
     NativeHarnessProvider,
     native_provider_for_key,
@@ -86,12 +84,12 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.server import (
-    gadgets,
     managed_host_keepalive,
     session_journal,
     session_live_state,
     session_pull_requests,
     shutdown_state,
+    spaces,
     workflows,
 )
 from omnigent.server.auth import (
@@ -146,7 +144,6 @@ from omnigent.server.routes.default_policies import create_default_policies_rout
 from omnigent.server.routes.dictation import create_dictation_router
 from omnigent.server.routes.extension_assets import create_extension_assets_router
 from omnigent.server.routes.extensions import create_extensions_router
-from omnigent.server.routes.gadget_permissions import stores_gadget_grants
 from omnigent.server.routes.harnesses import create_harnesses_router
 from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
@@ -173,6 +170,7 @@ from omnigent.server.routes.sessions import (
     set_server_runner_router,
 )
 from omnigent.server.routes.sharing import create_sharing_router
+from omnigent.server.routes.space_permissions import stores_space_grants
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.server.routes.usage import create_usage_router
 from omnigent.server.routes.user_settings import create_user_settings_router
@@ -199,6 +197,8 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
+from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
+from omnigent.spaces.accounts import DeletedAccountSpaces
 from omnigent.stores import (
     AgentStore,
     ArtifactStore,
@@ -212,7 +212,6 @@ from omnigent.stores.conversation_store import (
     SessionConnectivity,
     runner_seen_is_fresh,
 )
-from omnigent.stores.gadget_store import GadgetStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.memory_store import MemoryStore
@@ -227,6 +226,7 @@ from omnigent.stores.project_store.access import (
 )
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.dispatch import ScheduledTaskDispatchStore
+from omnigent.stores.space_store import SpaceStore
 from omnigent.stores.user_settings_store import (
     open_user_settings_store,
     session_owner_title_instructions,
@@ -447,28 +447,28 @@ class ServerInfoResponse(BaseModel):
     # ``GET /v1/workflows/shared`` lists those shared with the caller: needs
     # ``workflows`` and a store that keeps workflow grants.
     workflow_sharing: bool = False
-    # /v1/gadgets, with the ``gadgets`` feature and a gadget store; absent on older
+    # /v1/spaces, with the ``spaces`` feature and a space store; absent on older
     # servers, which clients treat as unsupported.
-    gadgets: bool = False
-    # Gadgets can be shared through ``/v1/gadgets/{id}/permissions``: needs
-    # ``gadgets`` and a store that keeps gadget grants.
-    gadget_sharing: bool = False
-    # POST /v1/gadgets/{id}/copy makes a copy; needs ``gadgets``. Absent on older servers,
+    spaces: bool = False
+    # Spaces can be shared through ``/v1/spaces/{id}/permissions``: needs
+    # ``spaces`` and a store that keeps space grants.
+    space_sharing: bool = False
+    # POST /v1/spaces/{id}/copy makes a copy; needs ``spaces``. Absent on older servers,
     # which clients treat as unsupported.
-    gadget_copy: bool = False
-    # Gadgets can be shared "Can use as template" and made from under New gadget
-    # (/v1/gadgets/templates, /v1/gadgets/{id}/from-template): needs ``gadget_sharing``.
+    space_copy: bool = False
+    # Spaces can be shared "Can use as template" and made from under New space
+    # (/v1/spaces/templates, /v1/spaces/{id}/from-template): needs ``space_sharing``.
     # Absent on older servers, which clients treat as unsupported.
-    gadget_templates: bool = False
+    space_templates: bool = False
     # Share modes and template links; absent on older servers, which offer neither.
-    gadget_template_links: bool = False
-    # The server can list the gadgets shared with a viewer; without it, "Shared with you"
-    # holds the gadgets the viewer has opened. Absent on older servers (clients treat it as
+    space_template_links: bool = False
+    # The server can list the spaces shared with a viewer; without it, "Shared with you"
+    # holds the spaces the viewer has opened. Absent on older servers (clients treat it as
     # listing).
-    gadget_shared_listing: bool = True
-    # The server can have gadgets shared with the caller at all (Shared with you); absent on
-    # older servers, where gadget_sharing says it.
-    gadget_shared_list: bool = False
+    space_shared_listing: bool = True
+    # The server can have spaces shared with the caller at all (Shared with you); absent on
+    # older servers, where space_sharing says it.
+    space_shared_list: bool = False
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
@@ -1998,8 +1998,8 @@ def create_app(
     host_session_recovery: DeploymentGate = False,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
-    gadget_store: GadgetStore | None = None,
-    gadget_access: GadgetAccess | None = None,
+    space_store: SpaceStore | None = None,
+    space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
 ) -> FastAPI:
     """
@@ -2044,10 +2044,10 @@ def create_app(
         automation access without deleting saved tasks.
     :param preference_store: Optional shared-preference API; no launcher adoption.
     :param memory_store: Optional long-term memory backend; mounts ``/v1/memory`` when set.
-    :param gadget_store: Where gadgets are kept; mounts ``/v1/gadgets`` when set. The
-        routes and the ``sys_gadget_*`` tools also need the ``gadgets`` release feature.
-    :param gadget_access: Who may do what with a gadget; ``None`` gives the owner
-        everything and everyone else their gadget grants in ``permission_store``.
+    :param space_store: Where spaces are kept; mounts ``/v1/spaces`` when set. The
+        routes and the ``sys_space_*`` tools also need the ``spaces`` release feature.
+    :param space_access: Who may do what with a space; ``None`` gives the owner
+        everything and everyone else their space grants in ``permission_store``.
     :param project_access_provider: Project access beyond ownership (levels, shares and
         project-derived session access), consulted only while ``factory`` is on for the
         caller. ``None`` uses the default, which gives the owner MANAGE and shares nothing.
@@ -2515,14 +2515,14 @@ def create_app(
                 otel_publisher=server_metrics_otel,
             )
         )
-        # A deleted account's gadget cleanup noted while gadgets were off goes on once they
+        # A deleted account's space cleanup noted while spaces were off goes on once they
         # are on, without waiting for the next account deletion or registration.
-        deleted_account_gadgets = getattr(app_inst.state, "deleted_account_gadgets", None)
-        if deleted_account_gadgets is not None and app_inst.state.gadgets_available():
+        deleted_account_spaces = getattr(app_inst.state, "deleted_account_spaces", None)
+        if deleted_account_spaces is not None and app_inst.state.spaces_available():
             try:
-                await asyncio.to_thread(deleted_account_gadgets.resume)
+                await asyncio.to_thread(deleted_account_spaces.resume)
             except Exception:
-                _logger.exception("Gadget cleanup of deleted accounts deferred at startup")
+                _logger.exception("Space cleanup of deleted accounts deferred at startup")
         # Runner ``runner_last_seen`` is refreshed per-tunnel from each
         # runner tunnel's ping loop (``runner_tunnel._ping_loop``), inside
         # that handler's ``workspace_scope`` — not from a lifespan sweep,
@@ -2873,8 +2873,8 @@ def create_app(
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
-    app.state.gadgets_available = lambda: (
-        gadget_store is not None and app.state.feature_flags.enabled(Feature.GADGETS)
+    app.state.spaces_available = lambda: (
+        space_store is not None and app.state.feature_flags.enabled(Feature.SPACES)
     )
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
@@ -4223,8 +4223,8 @@ def create_app(
         current_harness_install_enabled = harness_install_enabled(app.state.harness_install)
         frontend_features = app.state.feature_flags.frontend_dict()
         frontend_features[Feature.HARNESS_INSTALL.value] = current_harness_install_enabled
-        # The flag alone doesn't mount the gadget routes; the web reads this to show gadgets.
-        frontend_features[Feature.GADGETS.value] = app.state.gadgets_available()
+        # The flag alone doesn't mount the space routes; the web reads this to show spaces.
+        frontend_features[Feature.SPACES.value] = app.state.spaces_available()
         # installable_harnesses: the exact harness ids the install route accepts
         # (bare ids + native spellings resolving to an npm-installable family),
         # so the SPA offers setup only where it will succeed and never has to
@@ -4310,30 +4310,30 @@ def create_app(
                 "workflows": workflows_available,
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
-                "gadgets": app.state.gadgets_available(),
-                "gadget_sharing": app.state.gadgets_available()
-                and stores_gadget_grants(permission_store),
-                "gadget_copy": app.state.gadgets_available(),
-                "gadget_templates": app.state.gadgets_available()
-                and stores_gadget_grants(permission_store),
-                # Share modes, template links and collection defaults (/v1/gadgets/templates/
-                # {id}, .../use, /v1/gadgets/{id}/share-mode).
-                "gadget_template_links": app.state.gadgets_available()
+                "spaces": app.state.spaces_available(),
+                "space_sharing": app.state.spaces_available()
+                and stores_space_grants(permission_store),
+                "space_copy": app.state.spaces_available(),
+                "space_templates": app.state.spaces_available()
+                and stores_space_grants(permission_store),
+                # Share modes, template links and collection defaults (/v1/spaces/templates/
+                # {id}, .../use, /v1/spaces/{id}/share-mode).
+                "space_template_links": app.state.spaces_available()
                 and (
-                    stores_gadget_grants(permission_store)
+                    stores_space_grants(permission_store)
                     or not isinstance(
-                        getattr(app.state, "gadget_access", None), PermissionStoreGadgetAccess
+                        getattr(app.state, "space_access", None), PermissionStoreSpaceAccess
                     )
                 ),
-                "gadget_shared_listing": getattr(app.state, "gadget_access", None) is None
-                or app.state.gadget_access.lists_shared,
+                "space_shared_listing": getattr(app.state, "space_access", None) is None
+                or app.state.space_access.lists_shared,
                 # Something can reach the viewer as shared: grants in the permission store, or
                 # a deployment's own access rules.
-                "gadget_shared_list": app.state.gadgets_available()
+                "space_shared_list": app.state.spaces_available()
                 and (
-                    stores_gadget_grants(permission_store)
+                    stores_space_grants(permission_store)
                     or not isinstance(
-                        getattr(app.state, "gadget_access", None), PermissionStoreGadgetAccess
+                        getattr(app.state, "space_access", None), PermissionStoreSpaceAccess
                     )
                 ),
                 "session_title_instructions": user_settings_store is not None,
@@ -4729,27 +4729,27 @@ def create_app(
             prefix="/v1",
             tags=["scheduled_tasks"],
         )
-    if gadget_store is not None:
-        resolved_gadget_access = gadget_access or PermissionStoreGadgetAccess(
-            gadget_store, permission_store
+    if space_store is not None:
+        resolved_space_access = space_access or PermissionStoreSpaceAccess(
+            space_store, permission_store
         )
-        app.state.gadget_access = resolved_gadget_access
-        # Deleting an account deletes its gadgets, which live outside the database.
-        if account_store is not None and hasattr(account_store, "attach_gadgets"):
-            app.state.deleted_account_gadgets = DeletedAccountGadgets(
-                gadget_store, resolved_gadget_access, enabled=app.state.gadgets_available
+        app.state.space_access = resolved_space_access
+        # Deleting an account deletes its spaces, which live outside the database.
+        if account_store is not None and hasattr(account_store, "attach_spaces"):
+            app.state.deleted_account_spaces = DeletedAccountSpaces(
+                space_store, resolved_space_access, enabled=app.state.spaces_available
             )
-            account_store.attach_gadgets(app.state.deleted_account_gadgets)
+            account_store.attach_spaces(app.state.deleted_account_spaces)
         app.include_router(
-            gadgets.create_gadgets_router(
-                gadget_store,
-                resolved_gadget_access,
+            spaces.create_spaces_router(
+                space_store,
+                resolved_space_access,
                 conversation_store=conversation_store,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
             ),
             prefix="/v1",
-            tags=["gadgets"],
+            tags=["spaces"],
         )
     if memory_store is not None:
         app.include_router(

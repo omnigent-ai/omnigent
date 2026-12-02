@@ -25,6 +25,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime import pending_inputs
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.scheduled.telemetry import (
@@ -236,13 +237,14 @@ class ManagedStartupInputs:
                 )
             }
         )
-        saved = await asyncio.to_thread(self.conversations.append, session_id, [item])
+        # Joined, so a create undone after a cancellation deletes this input too.
+        saved = await to_thread_joined(self.conversations.append, session_id, [item])
         if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
             raise OmnigentError(
                 "This input id already belongs to a different message", code=ErrorCode.CONFLICT
             )
         if first:
-            await asyncio.to_thread(
+            await to_thread_joined(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
             )
         else:

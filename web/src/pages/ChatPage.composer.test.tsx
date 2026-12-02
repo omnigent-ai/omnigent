@@ -309,12 +309,12 @@ vi.mock("@/lib/goalApi", async (importOriginal) => ({
 import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import { getGoal } from "@/lib/goalApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { Composer, computeIsWorking, takeGadgetComposerQuote } from "./ChatPage";
+import { Composer, computeIsWorking, takeSpaceComposerQuote } from "./ChatPage";
 import {
-  queueGadgetComposerQuote,
-  resetGadgetComposerQuotes,
-  useGadgetComposerQuotes,
-} from "@/lib/gadgetComposerQuotes";
+  queueSpaceComposerQuote,
+  resetSpaceComposerQuotes,
+  useSpaceComposerQuotes,
+} from "@/lib/spaceComposerQuotes";
 import { readAlwaysSteer, writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { appendPromptHistoryEntry } from "@/hooks/usePromptHistory";
 import { withSessionMentionHint } from "@/lib/composerMentions";
@@ -6665,7 +6665,7 @@ describe("Composer reply quotes", () => {
     expect(ref.current?.canTakeQuote()).toBe(true);
     let taken: boolean | undefined;
     act(() => {
-      taken = ref.current?.appendReplyQuote("Quoted from a gadget");
+      taken = ref.current?.appendReplyQuote("Quoted from a space");
     });
     expect(taken).toBe(true);
     unmount();
@@ -6673,7 +6673,7 @@ describe("Composer reply quotes", () => {
     // A read-only composer refuses the quote, so the queue keeps it.
     render(<Composer {...composerProps({ permissionLevel: 1 })} ref={ref} />);
     act(() => {
-      taken = ref.current?.appendReplyQuote("Quoted from a gadget");
+      taken = ref.current?.appendReplyQuote("Quoted from a space");
     });
     expect(taken).toBe(false);
   });
@@ -8116,8 +8116,8 @@ describe("Composer workflow entry point", () => {
   });
 });
 
-// The page's gadget quote consumer, wired as ChatPage wires it, with the real composer.
-function GadgetQuoteHarness({
+// The page's space quote consumer, wired as ChatPage wires it, with the real composer.
+function SpaceQuoteHarness({
   composer,
   permissionPending,
 }: {
@@ -8125,8 +8125,8 @@ function GadgetQuoteHarness({
   permissionPending: boolean;
 }) {
   const ref = useRef<ComponentRef<typeof Composer>>(null);
-  useGadgetComposerQuotes("conv_test", (quote) =>
-    takeGadgetComposerQuote(quote, {
+  useSpaceComposerQuotes("conv_test", (quote) =>
+    takeSpaceComposerQuote(quote, {
       permissionPending,
       composerReadOnly: false,
       showTerminal: false,
@@ -8138,11 +8138,11 @@ function GadgetQuoteHarness({
   return <Composer {...composer} ref={ref} />;
 }
 
-describe("gadget quotes in the composer", () => {
+describe("space quotes in the composer", () => {
   beforeEach(() => {
     clearSessionDrafts();
     localStorage.clear();
-    resetGadgetComposerQuotes();
+    resetSpaceComposerQuotes();
     setComposerState({
       conversationId: "conv_test",
       skills: [],
@@ -8160,45 +8160,45 @@ describe("gadget quotes in the composer", () => {
   afterEach(() => {
     cleanup();
     clearSessionDrafts();
-    resetGadgetComposerQuotes();
+    resetSpaceComposerQuotes();
     vi.restoreAllMocks();
   });
 
   it("waits while permissions load, then takes a quote in a session that has none", () => {
     // A server with permissions off loads every session with no level at all.
     const composer = composerProps({ permissionLevel: null });
-    const view = render(<GadgetQuoteHarness composer={composer} permissionPending />);
-    act(() => queueGadgetComposerQuote("conv_test", "reply", "Quoted from a gadget"));
+    const view = render(<SpaceQuoteHarness composer={composer} permissionPending />);
+    act(() => queueSpaceComposerQuote("conv_test", "reply", "Quoted from a space"));
     expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
 
-    view.rerender(<GadgetQuoteHarness composer={composer} permissionPending={false} />);
-    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted from a gadget");
+    view.rerender(<SpaceQuoteHarness composer={composer} permissionPending={false} />);
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted from a space");
   });
 
   it("takes a quote once a Quick Answer closes, without the page re-rendering", () => {
     useChatStore.setState({ btwSidechat: { question: "q", answer: "a", truncated: false } });
-    render(<GadgetQuoteHarness composer={composerProps()} permissionPending={false} />);
-    act(() => queueGadgetComposerQuote("conv_test", "reply", "Quoted from a gadget"));
+    render(<SpaceQuoteHarness composer={composerProps()} permissionPending={false} />);
+    act(() => queueSpaceComposerQuote("conv_test", "reply", "Quoted from a space"));
     expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
 
     // Only the composer sees the overlay close; the harness is not re-rendered by the test.
     act(() => useChatStore.setState({ btwSidechat: null }));
     expect(screen.getAllByTestId("composer-reply-quote")).toHaveLength(1);
-    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted from a gadget");
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted from a space");
   });
 
   it("keeps a side-chat quote while offline and opens one side chat once reachable", () => {
     const offline = composerProps({ unreachable: true });
-    const view = render(<GadgetQuoteHarness composer={offline} permissionPending={false} />);
-    act(() => queueGadgetComposerQuote("conv_test", "side_chat", "Ask about this"));
+    const view = render(<SpaceQuoteHarness composer={offline} permissionPending={false} />);
+    act(() => queueSpaceComposerQuote("conv_test", "side_chat", "Ask about this"));
     expect(useChatStore.getState().sideChatToOpen).toBeNull();
 
     const openSideChat = vi.spyOn(useChatStore.getState(), "openSideChatWithDraft");
-    view.rerender(<GadgetQuoteHarness composer={composerProps()} permissionPending={false} />);
+    view.rerender(<SpaceQuoteHarness composer={composerProps()} permissionPending={false} />);
     const { sideChatToOpen, sideChatDrafts } = useChatStore.getState();
     expect(sideChatDrafts[sideChatToOpen!.childId]).toBe("Ask about this");
     // Later renders find nothing left to add.
-    view.rerender(<GadgetQuoteHarness composer={composerProps()} permissionPending={false} />);
+    view.rerender(<SpaceQuoteHarness composer={composerProps()} permissionPending={false} />);
     expect(openSideChat).toHaveBeenCalledTimes(1);
   });
 });
