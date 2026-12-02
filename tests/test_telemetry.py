@@ -13,9 +13,11 @@ import pytest
 from omnigent.telemetry.surface import (
     CLIENT_SURFACE_LABEL_KEY,
     CLIENT_SURFACES,
+    SignOffClient,
     classify_surface,
     resolve_client_surface,
     resolve_session_surface,
+    resolve_sign_off_client,
 )
 
 # ── classify_surface ────────────────────────────────────────────────────────
@@ -93,6 +95,47 @@ def test_classify_surface_regular_browser() -> None:
         )
         == "web"
     )
+
+
+# ── resolve_sign_off_client ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("headers", "client", "surface"),
+    [
+        ({"user-agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/124.0"}, "board", "web"),
+        ({"user-agent": "Mozilla/5.0 (Macintosh) Electron/28.0"}, "board", "desktop"),
+        ({"user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)"}, "board", "ios"),
+        ({"user-agent": "omnigent-cli/0.24.0 python-httpx/0.28.1"}, "cli", "cli"),
+        ({"x-omnigent-client": "cli", "user-agent": "python-httpx/0.28"}, "cli", "cli"),
+        # Older clients' bare HTTP library counts as the CLI for telemetry, not here.
+        ({"user-agent": "python-httpx/0.28.1"}, "unknown", "cli"),
+        ({"user-agent": ""}, "unknown", "cli"),
+        ({"user-agent": "curl/8.5.0"}, "unknown", "script"),
+        ({"user-agent": "omnigent-runner/0.24.0 python-httpx/0.28.1"}, "unknown", "runner"),
+        ({"user-agent": "omnigent-client/0.24.0 python-httpx/0.28.1"}, "unknown", "sdk"),
+        ({}, "unknown", "unknown"),
+        # Self-reported: a script that names the board is taken at its word.
+        ({"x-omnigent-client": "web", "user-agent": "curl/8.5.0"}, "board", "web"),
+    ],
+)
+def test_sign_off_client_names_the_board_the_cli_or_unknown(
+    headers: dict[str, str], client: str, surface: str
+) -> None:
+    found = resolve_sign_off_client(headers)
+    assert (found.client, found.surface) == (client, surface)
+
+
+def test_sign_off_client_keeps_the_start_of_a_long_user_agent() -> None:
+    user_agent = "curl/8.5.0 " + "x" * 400
+    found = resolve_sign_off_client({"user-agent": user_agent})
+    assert found == SignOffClient("unknown", "script", user_agent[:200])
+    assert found.as_payload() == {
+        "client": "unknown",
+        "surface": "script",
+        "user_agent": user_agent[:200],
+    }
+    assert resolve_sign_off_client({}).as_payload() == {"client": "unknown", "surface": "unknown"}
 
 
 # ── is_disabled ─────────────────────────────────────────────────────────────

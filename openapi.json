@@ -30354,6 +30354,99 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/tickets/sign-offs": {
+      "get": {
+        "description": "People's sign-offs over the trailing *days*, with the app each came from.\n\nA read-only audit: a sign-off from an unknown app may have been sent with a\nperson's sign-in by something other than the board or the command-line tool.\nApps name themselves, so this is a hint, not proof.",
+        "operationId": "sign_offs_v1_projects__project_id__tickets_sign_offs_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "default": 30,
+              "maximum": 366,
+              "minimum": 1,
+              "title": "Days",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only sign-offs from this app; `unknown` lists the ones to check.",
+            "in": "query",
+            "name": "client",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "board",
+                    "cli",
+                    "unknown",
+                    "not_recorded"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only sign-offs from this app; `unknown` lists the ones to check.",
+              "title": "Client"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Sign Offs V1 Projects  Project Id  Tickets Sign Offs Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sign Offs",
+        "tags": [
+          "project tickets"
+        ]
+      }
+    },
     "/v1/projects/{project_id}/tickets/stages": {
       "get": {
         "operationId": "ticket_stages_v1_projects__project_id__tickets_stages_get",

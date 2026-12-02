@@ -70,6 +70,7 @@ from omnigent.server.project_status_cache import (
     StatusInput,
     invalidate_after_commit,
 )
+from omnigent.server.ticket_review import is_approval_label
 from omnigent.stores.project_store.access import (
     accessible_project_ids,
     find_share,
@@ -84,11 +85,14 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     may_edit_project_rules,
     router_session_id_for_row,
 )
+from omnigent.telemetry.surface import SIGN_OFF_CLIENTS
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 TICKET_ACTIVITY_SESSION_MAX = 100
 STAGES_EDIT_REFUSAL = "Only the project owner or a product approver can change the board's stages"
 TICKET_SUMMARY_SCAN_MAX = 1000
+# People's create and edit events read for a sign-off audit; payloads are encrypted.
+SIGN_OFF_SCAN_MAX = 5000
 # The Inbox lists at most this many open needs-human asks per viewer.
 HUMAN_REQUEST_MAX = 100
 # A cc stays in the Inbox until read, for at most this long.
@@ -319,6 +323,62 @@ def _gate_labels_added(
     keys_before = {label.get("key") for label in before or [] if isinstance(label, dict)}
     keys_after = {label.get("key") for label in after or [] if isinstance(label, dict)}
     return [key for key in GATE_LABELS if key in keys_after and key not in keys_before]
+
+
+def _sign_offs_given(
+    before: list[dict[str, Any]] | None, after: list[dict[str, Any]] | None
+) -> list[str]:
+    """The sign-off and approval labels *after* sets anew or to a new value.
+
+    Gate labels come first in ``GATE_LABELS`` order, then approvals such as ``approved``.
+    """
+
+    def values(labels: list[dict[str, Any]] | None) -> dict[Any, Any]:
+        return {
+            label.get("key"): label.get("value")
+            for label in labels or []
+            if isinstance(label, dict)
+        }
+
+    old, new = values(before), values(after)
+
+    def given(key: Any) -> bool:
+        return key in new and (key not in old or old[key] != new[key])
+
+    approvals = sorted(key for key in new if is_approval_label(key) and given(key))
+    return [*(key for key in GATE_LABELS if given(key)), *approvals]
+
+
+def _sign_off_record(labels: list[str], actor: TicketActor) -> dict[str, Any]:
+    """What a person's sign-off event stores about the app that sent it."""
+    client = actor.client.as_payload() if actor.client is not None else {"client": "unknown"}
+    return {"labels": labels, **client}
+
+
+def _sign_off_entry(row: SqlProjectTicketEvent) -> dict[str, Any] | None:
+    """One sign-off for the audit, or ``None`` when the event gave none."""
+    payload = row.payload
+    record = payload.get("sign_off")
+    if isinstance(record, dict):
+        labels = record.get("labels") or []
+        client = record.get("client")
+        if client not in SIGN_OFF_CLIENTS:
+            client = "unknown"
+    elif row.kind == EVENT_CODES["updated"] and payload.get("gate_labels_added"):
+        record, labels, client = {}, payload["gate_labels_added"], "not_recorded"
+    else:
+        return None
+    return {
+        "ticket_id": row.ticket_id,
+        "event_id": row.id,
+        "position": row.position,
+        "user_id": row.user_id,
+        "labels": labels,
+        "client": client,
+        "surface": record.get("surface"),
+        "user_agent": record.get("user_agent"),
+        "created_at": row.created_at,
+    }
 
 
 PRODUCT_OK_LABEL = "product-ok"
@@ -1457,6 +1517,8 @@ class ProjectTicketStore:
                 updated_at=now,
             )
             session.add(row)
+            person = actor.session_id is None and actor.agent_id is None
+            signed = _sign_offs_given([], row.labels) if person else []
             self._append(
                 session,
                 project,
@@ -1466,6 +1528,7 @@ class ProjectTicketStore:
                 {
                     **body.model_dump(exclude_none=True, exclude={"owner_id"}),
                     **({"owner_id": owner} if owner else {}),
+                    **({"sign_off": _sign_off_record(signed, actor)} if signed else {}),
                     "stage": _stage_snapshot(stage),
                     **({"source": source} if source else {}),
                     **({"mentions": mentions} if mentions else {}),
@@ -2910,6 +2973,12 @@ class ProjectTicketStore:
                 if touches_labels and person
                 else []
             )
+            # Which app sent a person's sign-off, so one from an unknown client stands out.
+            signed = (
+                _sign_offs_given(row.labels, changes.get("labels"))
+                if touches_labels and person
+                else []
+            )
             # One sign-off answers the ask only when it was the last one the ticket waited on.
             label_answers_ask = (
                 bool(gates_added)
@@ -2946,6 +3015,7 @@ class ProjectTicketStore:
                         "changes": changes,
                         **({"stage": _stage_snapshot(target)} if target else {}),
                         **({"gate_labels_added": gates_added} if gates_added else {}),
+                        **({"sign_off": _sign_off_record(signed, actor)} if signed else {}),
                         **({"answered_ask": True} if label_answers_ask else {}),
                     },
                     needs_human_changed=needs_human_changed,
@@ -3195,6 +3265,69 @@ class ProjectTicketStore:
                 ],
                 "has_more": has_more,
                 "last_position": rows[-1].position if rows else after,
+            }
+
+    def sign_offs(
+        self,
+        project_id: str,
+        *,
+        user_id: str | None,
+        since: int,
+        client: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """People's sign-offs since *since*, newest first, with the app each came from.
+
+        Sign-offs from before apps were recorded count as ``not_recorded``. ``counts``
+        covers the whole window; ``data`` holds up to *limit* of them, of *client* only
+        when given. The read stops after ``SIGN_OFF_SCAN_MAX`` events and says so in
+        ``truncated``.
+        """
+        limit = max(1, min(limit, TICKET_PAGE_MAX))
+        with self._session("list_ticket_sign_offs") as session:
+            project = self._project(session, project_id, user_id)
+            rows = session.scalars(
+                select(SqlProjectTicketEvent)
+                .where(
+                    SqlProjectTicketEvent.workspace_id == project.workspace_id,
+                    SqlProjectTicketEvent.project_id == project.id,
+                    SqlProjectTicketEvent.kind.in_(NEW_UPDATE_KINDS),
+                    SqlProjectTicketEvent.session_id.is_(None),
+                    SqlProjectTicketEvent.agent_id.is_(None),
+                    SqlProjectTicketEvent.created_at >= since,
+                )
+                .order_by(
+                    SqlProjectTicketEvent.created_at.desc(), SqlProjectTicketEvent.position.desc()
+                )
+                .limit(SIGN_OFF_SCAN_MAX + 1)
+            ).all()
+            counts = dict.fromkeys((*SIGN_OFF_CLIENTS, "not_recorded"), 0)
+            found: list[dict[str, Any]] = []
+            for row in rows[:SIGN_OFF_SCAN_MAX]:
+                entry = _sign_off_entry(row)
+                if entry is None:
+                    continue
+                counts[entry["client"]] = counts.get(entry["client"], 0) + 1
+                if len(found) < limit and (client is None or entry["client"] == client):
+                    found.append(entry)
+            titles = {
+                row.id: row.title
+                for row in session.execute(
+                    select(SqlProjectTicket.id, SqlProjectTicket.title).where(
+                        SqlProjectTicket.workspace_id == project.workspace_id,
+                        SqlProjectTicket.project_id == project.id,
+                        SqlProjectTicket.id.in_({entry["ticket_id"] for entry in found}),
+                    )
+                )
+            }
+            return {
+                "object": "list",
+                "data": [
+                    {**entry, "ticket_title": titles.get(entry["ticket_id"])} for entry in found
+                ],
+                "counts": counts,
+                "since": since,
+                "truncated": len(rows) > SIGN_OFF_SCAN_MAX,
             }
 
     def link_session(

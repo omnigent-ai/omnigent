@@ -43,6 +43,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { nearestScrollParent } from "@/lib/scrollParent";
 import { useKeepPlaceWhenEarlierLoads } from "./useKeepPlaceWhenEarlierLoads";
+import { TicketSignOffClient } from "./TicketSignOffClient";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useNow } from "@/hooks/useNow";
 import { useViewerId } from "@/hooks/useViewerId";
@@ -2038,6 +2039,7 @@ function TicketActivityItem({
               <>
                 {" "}
                 <ActivityChange event={event} />
+                <TicketSignOffClient payload={event.payload} />
               </>
             )}
           </div>

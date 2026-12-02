@@ -10,6 +10,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from omnigent.telemetry.surface import SignOffClient
+
 TicketStageId = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")]
 TicketStageColor = Literal["gray", "blue", "purple", "pink", "red", "orange", "amber", "green"]
 TicketStageIcon = Literal[
@@ -506,6 +508,8 @@ class TicketActor:
     user_id: str | None
     session_id: str | None = None
     agent_id: str | None = None
+    # A person's request: the app it came from, recorded on the sign-offs it gives.
+    client: SignOffClient | None = None
 
 
 class ImportPullRequest(BaseModel):

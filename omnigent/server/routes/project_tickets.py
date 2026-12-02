@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.exc import StatementError
@@ -139,7 +139,7 @@ from omnigent.server.usage_events import COST_EVENT, record_usage_event, usage_e
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.conversation_store import SessionActivity
 from omnigent.stores.project_ticket_store import ProjectTicketStore
-from omnigent.telemetry.surface import resolve_client_surface
+from omnigent.telemetry.surface import resolve_client_surface, resolve_sign_off_client
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 
@@ -569,7 +569,7 @@ def create_project_tickets_router(
         raw_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
         if raw_source is None:
             refuse_agent_without_source(request, "Ticket tools")
-            return TicketActor(user_id)
+            return TicketActor(user_id, client=resolve_sign_off_client(request.headers))
         if coordination is not None:
             await asyncio.to_thread(
                 refuse_role_side_chat,
@@ -1608,6 +1608,36 @@ def create_project_tickets_router(
         project = await load_project(request, project_id, who)
         with _storage_errors():
             return await project_deploy_status.project_deploy_status(project, store, who.user_id)
+
+    @router.get("/sign-offs")
+    async def sign_offs(
+        request: Request,
+        project_id: str,
+        days: int = Query(30, ge=1, le=366),
+        client: Literal["board", "cli", "unknown", "not_recorded"] | None = Query(
+            None, description="Only sign-offs from this app; `unknown` lists the ones to check."
+        ),
+        limit: int = Query(100, ge=1, le=100),
+    ) -> dict[str, Any]:
+        """People's sign-offs over the trailing *days*, with the app each came from.
+
+        A read-only audit: a sign-off from an unknown app may have been sent with a
+        person's sign-in by something other than the board or the command-line tool.
+        Apps name themselves, so this is a hint, not proof.
+        """
+        from omnigent.db.utils import now_epoch
+
+        who = await actor(request, project_id)
+        since = now_epoch() - days * 86400
+        with _storage_errors():
+            return await asyncio.to_thread(
+                store.sign_offs,
+                project_id,
+                user_id=who.user_id,
+                since=since,
+                client=client,
+                limit=limit,
+            )
 
     async def answer_receipt(
         project_id: str, ticket_id: str, user_id: str | None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 CLIENT_SURFACE_LABEL_KEY = "omnigent.client_surface"
 CLIENT_SURFACE_ENV_VAR = "OMNIGENT_CLIENT_SURFACE"
@@ -57,6 +58,59 @@ def resolve_client_surface(headers: Mapping[str, str]) -> str:
     if surface is not None and surface in CLIENT_SURFACES:
         return surface
     return classify_surface(headers.get("user-agent"))
+
+
+# Surfaces that are the board: the web app in a browser, or the desktop and mobile apps.
+_BOARD_SURFACES = frozenset({"web", "desktop", "ios", "android", "mobile"})
+SIGN_OFF_CLIENTS = ("board", "cli", "unknown")
+# Enough of a User-Agent to tell clients apart in an audit, without storing all of it.
+_SIGN_OFF_USER_AGENT_CHARS = 200
+
+
+@dataclass(frozen=True)
+class SignOffClient:
+    """The app a person's request came from, as recorded on their sign-offs.
+
+    :param client: ``"board"``, ``"cli"`` or ``"unknown"``.
+    :param surface: The request's surface from :func:`resolve_client_surface`, e.g. ``"web"``.
+    :param user_agent: The start of the request's ``User-Agent``, if it sent one.
+    """
+
+    client: str
+    surface: str
+    user_agent: str | None = None
+
+    def as_payload(self) -> dict[str, str]:
+        """The fields to store on a ticket event, leaving out a missing ``user_agent``."""
+        payload = {"client": self.client, "surface": self.surface}
+        if self.user_agent:
+            payload["user_agent"] = self.user_agent
+        return payload
+
+
+def resolve_sign_off_client(headers: Mapping[str, str]) -> SignOffClient:
+    """Name the app a person's sign-off came from: the board, the command-line tool or unknown.
+
+    The command-line tool counts only when it names itself. A bare HTTP library, which
+    :func:`classify_surface` still counts as the CLI for older clients, is unknown here.
+    Clients report all of this themselves, so the result is a hint, not proof.
+
+    :param headers: Request headers (lower-cased keys).
+    :returns: The client, e.g. ``SignOffClient("board", "web", "Mozilla/5.0 ...")``.
+    """
+    surface = resolve_client_surface(headers)
+    user_agent = headers.get("user-agent")
+    if surface in _BOARD_SURFACES:
+        client = "board"
+    elif surface == "cli" and (
+        headers.get("x-omnigent-client") == "cli" or (user_agent or "").startswith("omnigent-cli/")
+    ):
+        client = "cli"
+    else:
+        client = "unknown"
+    return SignOffClient(
+        client, surface, user_agent[:_SIGN_OFF_USER_AGENT_CHARS] if user_agent else None
+    )
 
 
 def resolve_session_surface(
