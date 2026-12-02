@@ -576,7 +576,7 @@ class FactoryRuntime:
         self, user_id: str | None, project_ids: Sequence[str]
     ) -> dict[str, tuple[Project, int]]:
         """The Factory projects among the first ``MAX_LEVELS_BATCH`` of *project_ids*
-        that *user_id* can see, with its level: its own, and those shared with it.
+        that *user_id* can see, with its level: its own at MANAGE, and those shared with it.
 
         Reads the projects by primary key and asks the provider once for the rest.
         """
@@ -592,7 +592,7 @@ class FactoryRuntime:
                 if project is not None and self.project_active(project)
             }
         visible = {
-            key: (project, LEVEL_OWNER)
+            key: (project, LEVEL_MANAGE)
             for key, project in projects.items()
             if project.user_id == user_id
         }
