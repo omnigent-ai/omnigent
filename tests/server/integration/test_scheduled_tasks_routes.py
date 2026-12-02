@@ -956,18 +956,26 @@ async def test_the_reminder_tools_request_continues_its_session(
     assert (task.session_mode, task.session_id, task.kind) == ("continue", session_id, "reminder")
     assert task.agent_id == builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
     assert (task.permission_mode, task.state, task.next_run_at) == (None, "active", fire_at)
+    # A session on a connected host keeps the reminder there.
+    assert (task.execution_target, task.host_id) == ("connected_host", _HOST_ID)
 
 
 _SANDBOX_HOST = "5f0c4a3e2d1b4c6a8e9f0a1b2c3d4e5f"
 
 
 async def _create_sandbox_reminder(
-    client: httpx.AsyncClient, db_uri: str, *, provider: str = "company", **target: object
+    client: httpx.AsyncClient,
+    db_uri: str,
+    *,
+    provider: str = "company",
+    labels: dict[str, str] | None = None,
+    **fields: object,
 ) -> tuple[str, str]:
     """Create the reminder sys_reminder_set asks for in a session in a sandbox.
 
     :param provider: The sandbox's provider.
-    :param target: Target fields to add, e.g. ``execution_target``.
+    :param labels: The session's labels, e.g. the MCP services it runs.
+    :param fields: Fields to add to the request, e.g. ``execution_target``.
     :returns: The reminder's id and its session's.
     """
     from omnigent.stores.host_store import HostStore
@@ -975,7 +983,9 @@ async def _create_sandbox_reminder(
     HostStore(db_uri).reserve_sandbox_host(
         host_id=_SANDBOX_HOST, name="sandbox", user_id="alice@example.com", provider=provider
     )
-    session_id = _owned_session(db_uri, host_id=_SANDBOX_HOST, workspace="/sandbox/ws")
+    session_id = _owned_session(
+        db_uri, host_id=_SANDBOX_HOST, workspace="/sandbox/ws", labels=labels or {}
+    )
     rule, fire_at = _one_time_rule_in(hours=2)
     resp = await client.post(
         "/v1/scheduled-tasks",
@@ -989,7 +999,7 @@ async def _create_sandbox_reminder(
             "session_id": session_id,
             "kind": "reminder",
             "first_run_at": fire_at,
-            **target,
+            **fields,
         },
         headers=_headers(),
     )
@@ -1516,6 +1526,17 @@ async def test_a_continuing_sandbox_task_is_checked_against_the_sandbox_it_keeps
     assert len(older.checked) == 2
 
 
+class _LabeledSelection(_ProviderSelection):
+    """A provider whose sessions record the services they run in their labels."""
+
+    def session_labels(self, services):
+        return {f"test.mcp.{service}": "1" for service in services}
+
+    def selected_services(self, labels):
+        prefix = "test.mcp."
+        return tuple(key.removeprefix(prefix) for key in labels if key.startswith(prefix))
+
+
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
 async def test_a_reminders_services_are_checked_against_its_sessions_sandbox(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
@@ -1523,7 +1544,7 @@ async def test_a_reminders_services_are_checked_against_its_sessions_sandbox(
     """Not against the default provider, where the reminder would never run."""
     import dataclasses
 
-    session_provider = _ProviderSelection()
+    session_provider = _LabeledSelection()
     older = dataclasses.replace(
         _sandbox_deployment().default, provider="older", mcp_selection=session_provider
     )
@@ -1531,18 +1552,24 @@ async def test_a_reminders_services_are_checked_against_its_sessions_sandbox(
         _sandbox_deployment().default, provider="newer", mcp_selection=_RejectAll()
     )
     auth_app.state.sandbox_config = ManagedSandboxDeployment(configs=(newer, older))
-    task_id, _ = await _create_sandbox_reminder(auth_client, db_uri, provider="older")
-    SqlAlchemyScheduledTaskStore(db_uri).update(task_id, mcp_services=("system.ai.github",))
+    services = ["system.ai.github"]
+    # The session already runs the services the reminder asks for.
+    task_id, _ = await _create_sandbox_reminder(
+        auth_client,
+        db_uri,
+        provider="older",
+        labels=session_provider.session_labels(services),
+        mcp_services=services,
+    )
 
     updated = await auth_client.patch(
-        f"/v1/scheduled-tasks/{task_id}",
-        json={"mcp_services": ["system.ai.github"]},
-        headers=_headers(),
+        f"/v1/scheduled-tasks/{task_id}", json={"mcp_services": services}, headers=_headers()
     )
 
     assert updated.status_code == 200, updated.text
-    assert updated.json()["mcp_services"] == ["system.ai.github"]
-    assert session_provider.checked == [(("system.ai.github",), "alice@example.com")]
+    assert updated.json()["mcp_services"] == services
+    # Checked at create and again on the update.
+    assert session_provider.checked == [(tuple(services), "alice@example.com")] * 2
 
 
 async def test_mcp_services_that_do_not_fit_the_column_are_rejected(

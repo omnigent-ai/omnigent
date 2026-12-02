@@ -30,6 +30,7 @@ import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests._helpers.polling import poll_until
 from tests.e2e_ui.conftest import _find_free_port, configure_mock_llm, set_fallback_mock_llm
 from tests.e2e_ui.start_session._managed_replica_server import terminate
 
@@ -162,14 +163,18 @@ def _get(url: str, **params: str) -> Any:
 
 
 def _poll(url: str, ready: Callable[[Any], bool], *, timeout: float = 60) -> Any:
-    deadline = time.monotonic() + timeout
-    last: Any = None
-    while time.monotonic() < deadline:
-        last = _get(url)
-        if ready(last):
-            return last
-        time.sleep(0.25)
-    raise AssertionError(f"Condition not met for {url}: {str(last)[-3000:]}")
+    """Return the body of *url* once *ready* accepts it; on timeout, report the last one."""
+    last: list[Any] = [None]
+
+    def check() -> bool:
+        last[0] = _get(url)
+        return ready(last[0])
+
+    try:
+        poll_until(check, timeout_s=timeout, interval_s=0.25)
+    except AssertionError as exc:
+        raise AssertionError(f"{exc} for {url}: {str(last[0])[-3000:]}") from exc
+    return last[0]
 
 
 def _hold(page: Page) -> None:
@@ -326,5 +331,7 @@ def test_a_reminder_set_in_a_sandbox_session_wakes_that_sandbox(
     assert snapshot["runner_id"] not in (None, first_runner), snapshot["runner_id"]
     assert len(_messages(snapshot, "user", message)) == 1
     assert len(_messages(snapshot, "assistant", fired_reply)) == 1
-    sessions = _get(f"{rig.server}/v1/sessions")["data"]
+    sessions = httpx.get(
+        f"{rig.server}/v1/sessions", params={"visibility": "all"}, timeout=10, trust_env=False
+    ).json()["data"]
     assert [session["id"] for session in sessions] == [session_id]
