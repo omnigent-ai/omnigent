@@ -6,6 +6,7 @@ Use empty CODEX_HOME and OMNIGENT_CONFIG_HOME.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -289,17 +290,21 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                             f"native turn {turn} accounting",
                         )
                     except AssertionError:
-                        record_property(
-                            "native_first_failure_pane",
-                            _tmux(metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"),
-                        )
+                        with contextlib.suppress(subprocess.SubprocessError, OSError):
+                            record_property(
+                                "native_first_failure_pane",
+                                _tmux(
+                                    metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"
+                                ),
+                            )
                         raise
+                    record_property(f"native_first_usage_after_turn_{turn}", json.dumps(usage))
+                    assert usage["output_tokens"] == turn
+                    assert usage["total_cost_usd"] == pytest.approx(turn * 0.000018)
                     record_property(
                         f"native_first_pane_after_turn_{turn}",
                         _tmux(metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"),
                     )
-                    assert usage["output_tokens"] == turn
-                    assert usage["total_cost_usd"] == pytest.approx(turn * 0.000018)
                     _wait_for(
                         lambda: (s := read_bridge_state(bridge_dir)) and s.active_turn_id is None,
                         f"native turn {turn} completion",
@@ -339,18 +344,30 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                 record_property("native_first_entrypoint", first_entrypoint)
                 record_property("native_first_request_contexts", json.dumps(request_contexts))
                 record_property("native_fresh_tui_observations", json.dumps(observations))
-    except AssertionError:
+    except Exception:
         if stack is not None:
             record_property("native_first_stack_logs", stack.log_tail())
             for log in stack.root.rglob("*.log"):
                 lines = log.read_text(errors="replace").splitlines()
                 selected = [
-                    line for line in lines if "pricing" in line.lower() or "hook" in line.lower()
+                    line
+                    for line in lines
+                    if any(
+                        value in line.lower()
+                        for value in (
+                            "pricing",
+                            "hook",
+                            "terminal",
+                            "thread",
+                            "error",
+                            "forwarder",
+                        )
+                    )
                 ]
                 if selected:
                     record_property(
                         "native_first_hook_log_" + str(log.relative_to(stack.root)),
-                        "\n".join(selected[-80:]),
+                        "\n".join(selected[-160:]),
                     )
         record_property("native_first_request_contexts", json.dumps(request_contexts))
         raise
