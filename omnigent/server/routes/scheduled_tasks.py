@@ -1558,7 +1558,7 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
-        await require_automation_scope(request, body.session_id)
+        await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
         _reject_proactive_agent(body.agent_id)
         workflow: Workflow | None = None
         if body.workflow_id is not None:
@@ -2225,8 +2225,8 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
-        await require_automation_scope(request, task.session_id)
-        authorized_session = task.session_id if agent_scope_enabled(request) else None
+        restricted = await require_automation_scope(request, task.session_id, task.project_id)
+        authorized_session = task.session_id if restricted else None
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
             scheduler = _scheduler(request)
             if scheduler is None:
@@ -2280,7 +2280,9 @@ def create_scheduled_tasks_router(
         )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = _require_owned(scheduled_task_id, owner_id)
-        await require_automation_scope(request, stored.session_id)
+        await require_automation_scope(
+            request, stored.session_id, stored.project_id, rrule=stored.rrule
+        )
         _refuse_timer(stored)
         _reject_proactive_agent(body.agent_id)
         existing = without_legacy_sandbox_workspace(stored)
@@ -2508,9 +2510,17 @@ def create_scheduled_tasks_router(
 
         def guard(locked: ScheduledTask) -> None:
             if agent_scope_enabled(request):
-                targets = {locked.session_id, fields.get("session_id", locked.session_id)}
-                for target in targets:
-                    request.app.state.agent_session_scope.require_automation(request, target)
+                for target, destination, rule in (
+                    (locked.session_id, locked.project_id, locked.rrule),
+                    (
+                        fields.get("session_id", locked.session_id),
+                        fields.get("project_id", locked.project_id),
+                        fields.get("rrule", locked.rrule),
+                    ),
+                ):
+                    request.app.state.agent_session_scope.require_automation(
+                        request, target, destination, rrule=rule
+                    )
             if shared_target_guard is not None:
                 shared_target_guard(locked)
             # Checked on the snapshot: if the prompt or workflow changed since, refuse what

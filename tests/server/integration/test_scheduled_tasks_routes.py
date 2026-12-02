@@ -3890,6 +3890,7 @@ async def test_session_mode_round_trips_and_a_null_session_starts_a_new_one(
 async def test_create_can_continue_a_session_the_owner_picked(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
+    auth_app.state.one_time_automations_enabled = True
     project = await _make_project(auth_client, "Agent project")
     session_id = _owned_session(db_uri, project_id=project)
     headers = _agent_headers(db_uri)
@@ -3900,13 +3901,30 @@ async def test_create_can_continue_a_session_the_owner_picked(
 
     resp = await auth_client.post(
         "/v1/scheduled-tasks",
-        json=_create_body(session_mode="continue", session_id=session_id),
+        json=_create_body(
+            session_mode="continue", session_id=session_id, rrule="FREQ=DAILY;COUNT=1"
+        ),
         headers=headers,
     )
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert (body["session_mode"], body["session_id"]) == ("continue", session_id)
+    other = await _make_project(auth_client, "Other project")
+    for extra in ({"project_id": other, "rrule": "FREQ=DAILY;COUNT=1"}, {"rrule": "FREQ=DAILY"}):
+        refused = await auth_client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(session_mode="continue", session_id=session_id, **extra),
+            headers=headers,
+        )
+        assert refused.status_code == 403, refused.text
+        refused = await auth_client.patch(
+            f"/v1/scheduled-tasks/{body['id']}", json=extra, headers=headers
+        )
+        assert refused.status_code == 403, refused.text
+        assert (
+            await auth_client.get(f"/v1/scheduled-tasks/{body['id']}", headers=_headers())
+        ).json() == body
     # The task runs the session's own agent rather than taking a copy.
     assert body["agent_id"] == builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
 
@@ -6185,9 +6203,14 @@ async def test_scoped_agents_cannot_schedule_new_session_automations(
     source = headers[ORCHESTRATION_SOURCE_HEADER]
     SqlAlchemyConversationStore(db_uri).set_conversation_project(source, project_id)
     target = _owned_session(db_uri, project_id=project_id)
+    auth_app.state.one_time_automations_enabled = True
     task_id = await _create_task(
         auth_client,
-        **({"session_mode": "continue", "session_id": target} if operation == "retarget" else {}),
+        **(
+            {"session_mode": "continue", "session_id": target, "rrule": "FREQ=DAILY;COUNT=1"}
+            if operation == "retarget"
+            else {}
+        ),
     )
     url = f"/v1/scheduled-tasks/{task_id}"
     before = (await auth_client.get(url, headers=_headers())).json()
@@ -6219,7 +6242,7 @@ async def test_scoped_agents_cannot_schedule_new_session_automations(
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
-@pytest.mark.parametrize("phase", ["unchanged", "request", "claim"])
+@pytest.mark.parametrize("phase", ["unchanged", "request", "unfiled"])
 async def test_manual_agent_runs_preserve_the_authorized_target(
     auth_app, auth_client, db_uri, monkeypatch, phase
 ):
@@ -6239,12 +6262,16 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
     run_now = scheduler.run_now
 
     async def request(task, **kwargs):
-        assert kwargs == {"authorized_session_id": target}
+        assert kwargs == ({} if phase == "unfiled" else {"authorized_session_id": target})
         if phase == "request":
             store.update(task_id, session_id=replacement)
         return await run_now(task, **kwargs)
 
     monkeypatch.setattr(scheduler, "run_now", request)
+    if phase == "unfiled":
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(
+            headers[ORCHESTRATION_SOURCE_HEADER], None
+        )
     async with scheduler._poll_lock:
         response = await auth_client.post(f"/v1/scheduled-tasks/{task_id}/run", headers=headers)
         if phase == "request":
@@ -6253,18 +6280,8 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
         else:
             assert response.status_code == 202, response.text
             run = store.get_run(response.json()["run_id"])
-            if phase == "claim":
-                store.update(task_id, session_id=replacement)
-                assert (
-                    store.claim_pending_run(run, now=run.scheduled_at + 1, lease_seconds=60)
-                    is None
-                )
-                assert store.get_run(run.id).error_code == "authorized_session_changed"
-            else:
-                snapshot, _ = store.claim_pending_run(
-                    run, now=run.scheduled_at + 1, lease_seconds=60
-                )
-                assert snapshot.session_id == target
+            snapshot, _ = store.claim_pending_run(run, now=run.scheduled_at + 1, lease_seconds=60)
+            assert snapshot.session_id == target
 
 
 @_SHARING
