@@ -1022,9 +1022,12 @@
   }
 }
 
-/* The transparent <main> shows the palette canvas through. */
+/* The transparent <main> shows the palette canvas through. The window-sized shell
+ * also clips what its scroll areas don't, such as screen-reader-only labels below a
+ * scroll box; left unclipped, they let a jump inside a panel scroll the whole shell. */
 .app-shell {
   background: var(--shell-background, var(--background));
+  overflow: clip;
 }
 
 :root:not(.dark) .conversations-sidebar {
