@@ -17,6 +17,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.db_models import SqlPreference, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -27,6 +28,7 @@ from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.seen import seen_key
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.runtime.agent_cache import AgentCache
@@ -187,7 +189,25 @@ async def test_deleting_a_factory_project_removes_its_data_first(
     project_id, other_id = await _create_project(client), await _create_project(client)
     for target in (project_id, other_id):
         _seed(db_uri, target, namespace=namespace)
+    marker = uuid.uuid4().hex
+    for target in (project_id, other_id):
+        app.state.factory.seen.update(
+            "member@example.com", target, lambda state, now: state.mark(marker, 1, now)
+        )
+    project = app.state.factory.project(project_id)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).revoke(
+        project, "member@example.com", actor=cast(str, project.user_id)
+    )
+    former_member_row = sa.select(SqlPreference.key).where(
+        SqlPreference.workspace_id == current_workspace_id(),
+        SqlPreference.user_id == "member@example.com",
+        SqlPreference.key == seen_key(project_id),
+    )
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert connection.execute(former_member_row).first() is None
     before = _factory_rows(db_uri, project_id)
+    assert before.pop("project_shares") == 0
     assert all(before.values())
     if namespace == "release-off":
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
@@ -245,6 +265,9 @@ async def test_deleting_a_factory_project_removes_its_data_first(
     await asyncio.to_thread(app.state.factory._retention_run, "delete-test")
     assert set(_factory_rows(db_uri, project_id).values()) == {0}
     assert all(_factory_rows(db_uri, other_id).values())
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert connection.execute(former_member_row).first() is None
+    assert app.state.factory.seen.get("member@example.com", other_id).read_past(marker, 1)
 
 
 def test_a_factory_project_needs_the_flag_and_the_opt_in(db_uri: str) -> None:

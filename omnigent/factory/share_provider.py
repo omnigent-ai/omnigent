@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
     SqlConversationMetadata,
+    SqlPreference,
     SqlProject,
     SqlProjectIdentity,
     SqlProjectShare,
@@ -37,6 +38,7 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, parse_id
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.seen import seen_key
 from omnigent.factory.ticket_store import DELETE_BATCH
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -284,6 +286,13 @@ class SqlProjectShareProvider:
                     SqlProjectShare.workspace_id == current_workspace_id(),
                     SqlProjectShare.project_id == row.id,
                     SqlProjectShare.user_id == user_id,
+                )
+            )
+            session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == user_id,
+                    SqlPreference.key == seen_key(row.id),
                 )
             )
 
