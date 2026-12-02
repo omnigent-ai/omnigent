@@ -29,7 +29,12 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_hooks
 from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
-from omnigent.server.feature_flags import factory_enabled, resolve_feature_flags
+from omnigent.server.feature_flags import (
+    Feature,
+    FeatureFlags,
+    factory_enabled,
+    resolve_feature_flags,
+)
 from omnigent.server.mcp_registry import McpRegistryConfig, McpService
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.server.routes._sessions.helpers import _record_daily_cost
@@ -465,3 +470,66 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
     if not open_gate:
         assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
     assert session_hooks._worker is None
+
+
+@pytest.mark.asyncio
+async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_background_gate(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.factory.ticket_store import EventActor
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    class OwnerFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return False if feature is Feature.FACTORY else super().enabled(feature)
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            if feature is Feature.FACTORY:
+                return user_id is None  # The owner on a single-user server.
+            return super().enabled_for(feature, user_id)
+
+    workers: list[FactoryNotifications] = []
+    delivered: list[str] = []
+
+    async def idle(worker: FactoryNotifications) -> None:
+        workers.append(worker)
+
+    async def deliver(session: Conversation, text: str, **kwargs: Any) -> bool:
+        delivered.append(session.id)
+        return True
+
+    monkeypatch.setattr(FactoryNotifications, "_run", idle)
+    app = _app(db_uri, tmp_path, "")
+    app.state.feature_flags = OwnerFlags()
+    app.state.factory_background_gate = True
+    async with app.router.lifespan_context(app):
+        await asyncio.sleep(0)
+        [worker] = workers
+        monkeypatch.setattr(worker, "_deliver", deliver)
+        factory = app.state.factory
+        project_id = "1234567890abcdef1234567890abcdef"
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Board", None)
+        factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+        store = SqlAlchemyConversationStore(db_uri)
+        session = store.create_conversation(
+            project_id=project_id, labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+        )
+        assert factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, session.id)
+        factory.tickets.create_ticket(
+            project_id,
+            title="Check the fix",
+            description="",
+            stage_id="open",
+            actor=EventActor(None),
+            events=[("comment", {"text": "@Lead please check"})],
+        )
+        assert factory_enabled(app.state.feature_flags) is False
+        assert factory.project_active(factory.project(project_id))
+        app.state.factory_background_gate = False
+        with recorded_statements(db_uri) as statements:
+            await worker.run_pass()
+        assert statements == [] and delivered == []
+        app.state.factory_background_gate = True
+        await worker.run_pass()
+        assert delivered == [session.id]

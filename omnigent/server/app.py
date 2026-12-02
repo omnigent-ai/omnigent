@@ -2734,9 +2734,7 @@ def create_app(
             else None
         )
         if factory_notifications is not None:
-            factory_notifications.start(
-                turn_end_enabled=lambda: factory_enabled(app.state.feature_flags)
-            )
+            factory_notifications.start(turn_end_enabled=factory_background_open)
         try:
             with monitor_event_loop():
                 yield
