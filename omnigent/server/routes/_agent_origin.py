@@ -270,6 +270,7 @@ def require_agent_origin(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     required: bool = False,
+    require_runner_binding: bool = False,
 ) -> str | None:
     """Bind a runner-marked request to the owner's source session and runner.
 
@@ -282,10 +283,15 @@ def require_agent_origin(
     :param required: Reject requests without a verified source session,
         including on servers without auth. Otherwise UI/API callers and older
         runners, which never send the header, skip verification.
+    :param require_runner_binding: Also require a runner token, from loopback
+        too, whose bound runner is the source session's runner. Allow-listed
+        tokens otherwise authorize any runner. Use it where agent authorship
+        is recorded; it implies ``required``.
     :returns: The source session's canonical id, or ``None`` when verification
         was skipped.
     :raises OmnigentError: 403 when verification fails.
     """
+    required = required or require_runner_binding
     source_id = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
     if required and not source_id:
         raise OmnigentError(f"{action} require a source session", code=ErrorCode.FORBIDDEN)
@@ -302,4 +308,18 @@ def require_agent_origin(
     if origin.missing is not None:
         raise OmnigentError(f"{action} require {origin.missing}", code=ErrorCode.FORBIDDEN)
     (verified_id,) = origin.session_ids
+    if require_runner_binding and _bound_token_runner(request) != origin.runner_id:
+        raise OmnigentError(
+            f"{action} require a runner token bound to the source session's runner",
+            code=ErrorCode.FORBIDDEN,
+        )
     return verified_id
+
+
+def _bound_token_runner(request: Request) -> str | None:
+    """The runner an authorized tunnel token is bound to, with no loopback exemption."""
+    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    allowed_tokens = request.app.state.runner_tunnel_tokens
+    if not token or (allowed_tokens is not None and token not in allowed_tokens):
+        return None
+    return token_bound_runner_id(token)

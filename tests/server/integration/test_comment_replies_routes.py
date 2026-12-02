@@ -148,6 +148,22 @@ async def test_agent_reply_requires_matching_runner_origin(
     assert (
         await auth_client.post(base + "/agent", headers=headers, json={"body": "Wrong runner"})
     ).status_code == 403
+    # The shared helper accepts each of these; agent authorship requires the token's runner.
+    for runner_id, token_header in (
+        ("stable-runner", {RUNNER_TUNNEL_TOKEN_HEADER: token}),
+        ("stable-runner", {}),
+        (token_bound_runner_id("other-runner-token"), {RUNNER_TUNNEL_TOKEN_HEADER: token}),
+    ):
+        unbound = _seed_session_with_grants(db_uri, {OWNER: LEVEL_OWNER})
+        conversations.set_runner_id(unbound, runner_id)
+        question = store.add(unbound, "file.py", "Question?", 0, 1)
+        rejected = await auth_client.post(
+            f"/v1/sessions/{unbound}/comments/{question.id}/replies/agent",
+            headers={**user, ORCHESTRATION_SOURCE_HEADER: unbound, **token_header},
+            json={"body": "Unbound runner"},
+        )
+        assert rejected.status_code == 403, (runner_id, token_header, rejected.text)
+        assert store.get(question.id, unbound).reply_count == 0
     reply_id = response.json()["id"]
     assert (
         await auth_client.delete(f"{base}/{reply_id}", headers={"X-Forwarded-Email": EDITOR})

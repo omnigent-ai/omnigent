@@ -504,7 +504,8 @@ def create_comments_router(
     ) -> CommentReply:
         """Runner tool transport: require a verified runner bound to this session.
 
-        Runner callbacks carry their human owner's credentials and source binding.
+        Runner callbacks carry their human owner's credentials and a tunnel token
+        whose bound runner must be the source session's runner.
         Any editor may delete these unattributed replies, matching comments.
         """
         if conversation_store is None:
@@ -519,7 +520,7 @@ def create_comments_router(
             auth_provider=auth_provider,
             conversation_store=conversation_store,
             permission_store=permission_store,
-            required=True,
+            require_runner_binding=True,
         )
         if source != (normalize_uuid(session_id) or session_id):
             raise OmnigentError(
