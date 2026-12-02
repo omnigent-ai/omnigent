@@ -169,10 +169,17 @@ class FactoryInstructionsProvider:
     def __init__(self, runtime: FactoryRuntime) -> None:
         self._runtime = runtime
 
+    def applies(self, conversation: Conversation) -> bool:
+        """Whether Factory could have text for *conversation*: it's filed in a project and
+        the ``factory`` flag is on, as the caller sees it. Reads nothing, so the server asks
+        it on the event loop and skips the worker thread when it's off."""
+        return bool(conversation.project_id) and self._runtime.enabled_for(None)
+
     def current_instructions(self, conversation: Conversation) -> str | None:
-        if not conversation.project_id or not self._runtime.enabled_for(None):
+        project_id = conversation.project_id
+        if not project_id or not self.applies(conversation):
             return None
-        project = self._runtime.project(conversation.project_id)
+        project = self._runtime.project(project_id)
         if project is None or not self._runtime.project_active(project):
             return None
         blocks = []
