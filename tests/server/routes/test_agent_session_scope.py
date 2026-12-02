@@ -138,6 +138,52 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled
     assert not {other, alice["other_child"]} & seen_by_agent
     assert readable <= seen_by_agent
 
+    from omnigent.server.routes.sessions import routes_items
+
+    parent = conversations.get_conversation(alice["own_session"])
+    foreign = conversations.get_conversation(other)
+    children = {
+        project_id: _session(
+            db_uri,
+            parent.agent_id,
+            kind="sub_agent",
+            parent_conversation_id=parent.id,
+            project_id=project_id,
+        )
+        for project_id in (parent.project_id, foreign.project_id)
+    }
+    summarized: list[str] = []
+    summarize = routes_items._child_session_summaries_from_conversations
+
+    async def record_summaries(rows, *args, **kwargs):
+        summarized.extend(row.id for row in rows)
+        return await summarize(rows, *args, **kwargs)
+
+    monkeypatch.setattr(
+        routes_items, "_child_session_summaries_from_conversations", record_summaries
+    )
+    hidden_child = children[foreign.project_id]
+    assert (await client.get(f"/v1/sessions/{hidden_child}", headers=agent)).status_code == 404
+    for descendants in (False, True):
+        path = f"/v1/sessions/{parent.id}/child_sessions"
+        params: dict[str, Any] = {"descendants": str(descendants).lower(), "limit": 1}
+        summarized.clear()
+        visible: set[str] = set()
+        for page_number in range(2):
+            page = await client.get(path, headers=agent, params=params)
+            visible.update(_listed(page))
+            body = page.json()
+            assert body["has_more"] is (page_number == 0)
+            assert body["last_id"] is not None
+            params["after"] = body["last_id"]
+        assert visible == {children[parent.project_id]}
+        assert summarized == [children[parent.project_id]]
+        assert _listed(
+            await client.get(
+                path, headers=_as_user(ALICE), params={"descendants": str(descendants).lower()}
+            )
+        ) == set(children.values())
+
 
 async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_scoped_too(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
