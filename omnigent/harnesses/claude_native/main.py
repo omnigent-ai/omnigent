@@ -3972,6 +3972,7 @@ def _approved_model_env(
     """Drop model pins outside an enforced allow-list and require an approved default.
 
     Entries are model ids or family aliases, compared without a ``[1m]`` suffix.
+    An alias default is approved when its retained family pin is.
 
     :param env: Launch env holding the family and custom-option pins.
     :param model: The launch default, e.g. ``"databricks-claude-sonnet-5-5"``.
@@ -3994,7 +3995,8 @@ def _approved_model_env(
     if _ANTHROPIC_CUSTOM_MODEL_OPTION_ENV not in kept:
         kept.pop(_ANTHROPIC_CUSTOM_MODEL_OPTION_NAME_ENV, None)
     approved = allowed | {kept[key].split("[", 1)[0] for key in pin_aliases if key in kept}
-    if model.split("[", 1)[0] not in approved:
+    default = model.split("[", 1)[0]
+    if default not in approved and ALIAS_MODEL_ENV_VARS.get(default) not in kept:
         raise click.ClickException(
             f"Claude Code's default model {model!r} is not in this workspace's approved "
             f"models ({', '.join(available_models) or 'none'}). Ask a workspace admin to "

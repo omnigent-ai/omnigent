@@ -14273,6 +14273,22 @@ def test_connect_fallback_prefers_ucode_state(
     assert managed_config.env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == provider_sonnet
     assert "ANTHROPIC_DEFAULT_OPUS_MODEL" not in managed_config.env
 
+    # An enforced allow-list also rejects the default inherited from state.json.
+    managed.write_text(
+        json.dumps(
+            {
+                "availableModels": [provider_sonnet],
+                "enforceAvailableModels": True,
+                "env": {"ANTHROPIC_BASE_URL": base_url},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        click.ClickException, match=re.escape("'system.ai.claude-sonnet-4-6' is not in")
+    ):
+        claude_native.resolve_native_claude_config(spec=None, refresh_models=False)
+
 
 def test_connect_fallback_rejects_ucode_base_url_off_workspace_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -14475,11 +14491,25 @@ _MANAGED_GATEWAY_URL = "https://ws.example/ai-gateway/anthropic"
 
 
 def _connect_host_with_managed_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: dict[str, object]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: dict[str, object],
+    *,
+    detect_ambient: bool = False,
 ) -> None:
     """Set up a managed connect host for ``https://ws.example`` whose Claude Code
-    managed settings are *settings*."""
-    _isolate_to_connect_fallback(monkeypatch)
+    managed settings are *settings*.
+
+    With *detect_ambient*, ambient detection runs for real against those settings,
+    with the other machine credentials it checks absent.
+    """
+    if detect_ambient:
+        monkeypatch.setattr(workflow, "_load_global_auth", lambda: None)
+        monkeypatch.setattr("omnigent.onboarding.ambient._claude_login_detected", lambda: False)
+        monkeypatch.setattr("omnigent.onboarding.ambient._ollama_reachable", lambda: False)
+        monkeypatch.delenv("CLAUDE_CODE_USE_VERTEX", raising=False)
+    else:
+        _isolate_to_connect_fallback(monkeypatch)
     from omnigent.host import databricks_credential as dc
 
     cfg = tmp_path / ".databrickscfg"
@@ -14489,7 +14519,40 @@ def _connect_host_with_managed_settings(
     dc._write_sidecar(cfg, "https://srv", "hid", "launch-tok", "https://ws.example")
     managed = tmp_path / "managed-settings.json"
     managed.write_text(json.dumps(settings), encoding="utf-8")
-    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
+    monkeypatch.setattr(
+        "omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,)
+    )
+
+
+_MANAGED_SONNET_ENV = {
+    "ANTHROPIC_BASE_URL": _MANAGED_GATEWAY_URL,
+    "ANTHROPIC_MODEL": "system.ai.claude-sonnet-5-5",
+}
+
+
+@pytest.mark.parametrize(
+    ("settings", "launch_model"),
+    [
+        ({"env": _MANAGED_SONNET_ENV}, "system.ai.claude-sonnet-5-5"),
+        ({"apiKeyHelper": "gateway-token-helper", "env": _MANAGED_SONNET_ENV}, None),
+        ({"env": {**_MANAGED_SONNET_ENV, "CLAUDE_CODE_USE_GATEWAY": "1"}}, None),
+    ],
+    ids=["uncredentialed", "api-key-helper", "use-gateway"],
+)
+def test_connect_fallback_reads_only_uncredentialed_managed_policy(
+    _isolated_provider_config: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: dict[str, object],
+    launch_model: str | None,
+) -> None:
+    """Ambient detection hands credentialed managed settings to Claude Code's own
+    auth before the broker fallback, so only uncredentialed ones set its model."""
+    _connect_host_with_managed_settings(tmp_path, monkeypatch, settings, detect_ambient=True)
+
+    config = claude_native.resolve_native_claude_config(spec=None, refresh_models=False)
+
+    assert (config.model if config is not None else None) == launch_model
 
 
 async def test_connect_fallback_launches_and_lists_managed_default_model(
@@ -14511,7 +14574,6 @@ async def test_connect_fallback_launches_and_lists_managed_default_model(
                 "ANTHROPIC_MODEL": provider_sonnet,
                 "ANTHROPIC_DEFAULT_SONNET_MODEL": provider_sonnet,
                 "ANTHROPIC_AUTH_TOKEN": "",
-                "CLAUDE_CODE_USE_GATEWAY": "1",
             }
         },
     )
@@ -14582,8 +14644,48 @@ def test_connect_fallback_enforces_managed_approved_models(
     assert config.env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "system.ai.claude-haiku-4-5"
 
 
+@pytest.mark.parametrize("default", ["sonnet", "sonnet[1m]", "system.ai.claude-sonnet-5-5"])
+def test_connect_fallback_approves_alias_default_through_its_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, default: str
+) -> None:
+    """A family-alias default runs its pinned model, so an approved pin approves it."""
+    _connect_host_with_managed_settings(
+        tmp_path,
+        monkeypatch,
+        {
+            "availableModels": ["system.ai.claude-sonnet-5-5"],
+            "enforceAvailableModels": True,
+            "env": {
+                "ANTHROPIC_BASE_URL": _MANAGED_GATEWAY_URL,
+                "ANTHROPIC_MODEL": default,
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-5-5[1m]",
+            },
+        },
+    )
+
+    config = claude_native.resolve_native_claude_config(spec=None, refresh_models=False)
+
+    assert config is not None
+    assert config.model == default
+    assert config.env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "system.ai.claude-sonnet-5-5[1m]"
+
+
+@pytest.mark.parametrize(
+    ("policy_env", "rejected"),
+    [
+        ({}, "system.ai.claude-opus-5-5"),
+        (
+            {
+                "ANTHROPIC_MODEL": "opus",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-5-5",
+            },
+            "opus",
+        ),
+    ],
+    ids=["catalog-default", "alias-with-unapproved-pin"],
+)
 def test_connect_fallback_rejects_default_outside_approved_models(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy_env: dict[str, str], rejected: str
 ) -> None:
     """A launch default outside the enforced allow-list fails visibly instead of
     starting on an unapproved model."""
@@ -14593,14 +14695,12 @@ def test_connect_fallback_rejects_default_outside_approved_models(
         {
             "availableModels": ["system.ai.claude-sonnet-5-5"],
             "enforceAvailableModels": True,
-            "env": {"ANTHROPIC_BASE_URL": _MANAGED_GATEWAY_URL},
+            "env": {"ANTHROPIC_BASE_URL": _MANAGED_GATEWAY_URL, **policy_env},
         },
     )
     monkeypatch.setenv("OMNIGENT_DATABRICKS_GATEWAY_MODEL", "system.ai.claude-opus-5-5")
 
-    with pytest.raises(
-        click.ClickException, match=re.escape("'system.ai.claude-opus-5-5' is not in")
-    ):
+    with pytest.raises(click.ClickException, match=re.escape(f"{rejected!r} is not in")):
         claude_native.resolve_native_claude_config(spec=None, refresh_models=False)
 
 
