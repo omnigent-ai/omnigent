@@ -5,13 +5,18 @@ from __future__ import annotations
 import itertools
 import threading
 import uuid
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
+from omnigent.db.beta_factory_models import (
+    SqlBetaFactoryDoc,
+    SqlBetaFactoryEvent,
+    SqlBetaFactoryQueue,
+)
 from omnigent.db.db_models import SqlProject, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
@@ -79,7 +84,21 @@ def test_claims_hide_in_flight_items_until_their_lease_expires(
     clock.now += 61
     [again] = store.claim("jobs")
     assert (again.id, again.attempts) == (second, 2)
-    store.ack(again)
+    stale = claimed[1]
+    store.retry(stale)
+    assert store.ack(stale) is False
+    with monkeypatch.context() as patch:
+        patch.setitem(kinds.QUEUES, "jobs", replace(kinds.QUEUES["jobs"], max_attempts=1))
+        store.retry(stale)
+    assert store.claim("jobs") == []
+    clock.now += 11
+    assert store.claim("jobs") == []
+    clock.now += 50
+    [latest] = store.claim("jobs")
+    assert (latest.id, latest.attempts) == (second, 3)
+    store.retry(stale)
+    assert store.ack(stale) is False
+    assert store.ack(latest) is True
     clock.now += 300
     assert [item.id for item in store.claim("jobs")] == [later]
 
@@ -98,7 +117,12 @@ def test_concurrent_claims_never_share_an_item(
 
 
 def test_failed_items_back_off_then_become_dead_letters(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, db_uri: str
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     failing = store.enqueue("jobs", project, {"v": 1, "n": 1})
     for attempt, backoff in ((1, 10), (2, 20), (3, None)):
@@ -124,6 +148,43 @@ def test_failed_items_back_off_then_become_dead_letters(
         {"v": 1, "queue": "jobs", "attempts": 3, "item": {"v": 1, "n": 2}},
         expires,
     )
+
+    monkeypatch.setattr(beta_store, "_DEAD_LETTERS", replace(beta_store._DEAD_LETTERS, cap=2))
+    capped = store.enqueue("jobs", project, {"v": 1})
+    for _ in range(3):
+        [item] = store.claim("jobs")
+        clock.now += 61
+    store.retry(item)
+    assert store.claim("jobs") == []
+    assert f"901:{capped}".encode() not in _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
+    assert capped in caplog.text and "BetaCapError" in caplog.text
+
+
+def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    damaged = store.enqueue("jobs", project, {"v": 1})
+    healthy = store.enqueue("jobs", project, {"v": 1, "ok": True})
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryQueue)
+            .where(SqlBetaFactoryQueue.id == damaged)
+            .values(payload=sa.type_coerce(b"private damaged payload", sa.LargeBinary))
+        )
+    [item] = store.claim("jobs")
+    assert item.id == healthy and item.payload == {"v": 1, "ok": True}
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(SqlBetaFactoryQueue.id).where(SqlBetaFactoryQueue.id == damaged)
+            ).first()
+            is None
+        )
+    assert damaged in caplog.text and "ValueError" in caplog.text
+    assert "private damaged payload" not in caplog.text
 
 
 def test_claims_drop_items_of_gated_off_projects(
@@ -213,6 +274,20 @@ def test_purge_runs_stop_at_their_budget_and_after_a_slow_batch(
             store, holder="worker", pacing=pacing, monotonic=partial(next, ticks), sleep=_no_sleep
         )
         assert ran == 2
+    for index in range(2):
+        store.put_doc(project, "seen", f"extra{index}", {"v": 1})
+    clock.now += 31 * 86_400
+    acquire = store.acquire_lease
+    renewals = []
+
+    def lose_lease(*args: Any, **kwargs: Any) -> Any:
+        renewals.append(args)
+        return acquire(*args, **kwargs) if len(renewals) == 1 else None
+
+    monkeypatch.setattr(store, "acquire_lease", lose_lease)
+    assert run_purge(store, holder="worker", sleep=_no_sleep) == 2
+    assert len(renewals) == 2
+    monkeypatch.setattr(store, "acquire_lease", acquire)
     assert run_purge(store, holder="worker", sleep=_no_sleep) == 2
 
 
@@ -310,3 +385,22 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     assert store.get_doc(WORKSPACE_SCOPE, "note", "k") is not None
     assert store.get_doc(USER_SCOPE, "note", "user-hash:k") is not None
     assert store.acquire_lease("sweep", "worker", 1) == {"cursor": None}
+
+    # Pages containing only live projects still pause and stop after a slow query.
+    monkeypatch.setattr(beta_store, "SWEEP_PAGE_MAX", 1)
+    monkeypatch.setattr(store, "deleted_projects", page)
+    pauses: list[float] = []
+    assert run_sweep(store, holder="worker", sleep=pauses.append) == 0
+    assert len(pauses) >= 2 and set(pauses) == {Pacing().pause_seconds}
+    calls = []
+
+    def slow_live_page(after: Any) -> Any:
+        calls.append(after)
+        elapsed[0] += 6
+        return page(after)
+
+    monkeypatch.setattr(store, "deleted_projects", slow_live_page)
+    assert (
+        run_sweep(store, holder="worker", monotonic=lambda: elapsed[0], sleep=pauses.append) == 0
+    )
+    assert calls == [None]
