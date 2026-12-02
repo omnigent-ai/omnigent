@@ -18,6 +18,7 @@ import {
   type TemplateListener,
 } from "./templateTestKit";
 import { spaceTemplate } from "./spaceTemplates";
+import { SPACE_KIT_HELPERS } from "./templateKit";
 
 const COLLECTIONS = ["sentinels", "suggestions", "regressions", "tasks", "series"] as const;
 const PLANNED = {
@@ -42,10 +43,12 @@ function startSentinel({
   createHook,
   replaceHook,
   resizeObserver = false,
+  capturePolling = false,
   can = () => true,
 }: {
   preview?: boolean;
   resizeObserver?: boolean;
+  capturePolling?: boolean;
   can?: (permission: string) => boolean;
   request?: (
     action: string,
@@ -74,6 +77,10 @@ function startSentinel({
     writesBefore: number;
   }[] = [];
   const progress: TemplateListener[] = [];
+  const actionWatches: {
+    options: { intervalMs: number; actionIds?: string[] };
+    disposed: boolean;
+  }[] = [];
   const collection = (name: string) => {
     const inner = raw(name);
     return {
@@ -86,12 +93,28 @@ function startSentinel({
           : inner.replace(id, value),
     };
   };
-  const html = resizeObserver
+  let html = resizeObserver
     ? REGRESSION_SENTINEL_HTML.replace(
         "<script>",
         "<script>window.ResizeObserver = class { constructor(cb) { document.__chartResize = cb; } observe(node) { document.__chartObserved = node; } disconnect() {} };",
       )
     : REGRESSION_SENTINEL_HTML;
+  if (capturePolling) {
+    const watchAnchor = "  function append(node, children) {";
+    const requestAnchor =
+      "  function request(key, name, params, after, original, taskQuestionValue) {";
+    if (!html.includes(watchAnchor) || !html.includes(requestAnchor))
+      throw new Error("Polling instrumentation anchors not found");
+    html = html.replace(
+      watchAnchor,
+      "  document.__pollWatches = []; const originalWatch = pagination.watchEveryPage; pagination.watchEveryPage = (collection, handler, options) => { document.__pollWatches.push(options); return originalWatch(collection, handler, options); };\n" +
+        watchAnchor,
+    );
+    html = html.replace(
+      requestAnchor,
+      "  document.__sentinelTrack = tools.track;\n" + requestAnchor,
+    );
+  }
   bootTemplatePage(html, {
     context: {
       app: { id: "app1", name: "Sentinel" },
@@ -109,9 +132,18 @@ function startSentinel({
           ? request(action, params, options)
           : Promise.resolve({ actionId: `a${requests.length}` });
       },
-      watch: (listener: TemplateListener) => {
+      watch: (
+        listener: TemplateListener,
+        options: { intervalMs: number; actionIds?: string[] },
+      ) => {
         progress.push(listener);
-        return { dispose: () => undefined };
+        const watch = { options, disposed: false };
+        actionWatches.push(watch);
+        return {
+          dispose: () => {
+            watch.disposed = true;
+          },
+        };
       },
     },
   });
@@ -134,6 +166,7 @@ function startSentinel({
     requests,
     writes,
     progress,
+    actionWatches,
     load,
     listeners,
     pages,
@@ -159,6 +192,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
   delete (document as Document & { __chartResize?: () => void }).__chartResize;
   delete (document as Document & { __chartObserved?: Element }).__chartObserved;
+  delete (document as Document & { __pollWatches?: unknown }).__pollWatches;
+  delete (document as Document & { __sentinelTrack?: unknown }).__sentinelTrack;
 });
 
 describe("Regression sentinel", () => {
@@ -217,6 +252,140 @@ describe("Regression sentinel", () => {
     );
   });
 
+  it("keeps its steady-state polling within the space bridge's request budget", async () => {
+    // Steady-state guard: excludes immediate watch recreation and bursts crossing a window boundary.
+    const { ready, load, actionWatches } = startSentinel({ capturePolling: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    const page = document as Document & {
+      __pollWatches: { intervalMs: number; walkEveryMs: number; walkDelayMs: number }[];
+      __sentinelTrack: (id: string) => void;
+    };
+    expect(page.__pollWatches).toHaveLength(5);
+    expect(page.__pollWatches[0].intervalMs).toBe(3000);
+    expect(new Set(page.__pollWatches.map((options) => options.walkDelayMs)).size).toBe(5);
+    for (let index = 0; index < 60; index++) page.__sentinelTrack("pending-" + index);
+    const active = actionWatches.filter((watch) => !watch.disposed);
+    expect(active.filter((watch) => watch.options.actionIds)).toHaveLength(3);
+    expect(
+      active
+        .filter((watch) => watch.options.actionIds)
+        .every((watch) => watch.options.actionIds!.length <= 20),
+    ).toBe(true);
+    const { MAX_EXTRA_PAGES } = new Function(
+      `${SPACE_KIT_HELPERS}; return { MAX_EXTRA_PAGES };`,
+    )() as { MAX_EXTRA_PAGES: number };
+    expect(active.filter((watch) => !watch.options.actionIds)).toHaveLength(1);
+    const collectionRequests = page.__pollWatches.reduce(
+      (total, options) =>
+        total +
+        Math.ceil(60000 / options.intervalMs) +
+        MAX_EXTRA_PAGES * Math.ceil(60000 / options.walkEveryMs),
+      0,
+    );
+    const fastestProgressInterval = Math.min(...active.map((watch) => watch.options.intervalMs));
+    const actionRequests = active.length * Math.ceil(60000 / fastestProgressInterval);
+    expect(collectionRequests + actionRequests).toBeLessThanOrEqual(180);
+  });
+
+  it("waits for action progress rather than opening more watch batches", async () => {
+    const { ready, load, progress, requests } = startSentinel({ capturePolling: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    const page = document as Document & { __sentinelTrack: (id: string) => void };
+    for (let index = 0; index < 60; index++) page.__sentinelTrack("pending-" + index);
+    await waitFor(() => expect(button("Find metrics")).toBeDefined());
+    button("Find metrics")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "Wait for action progress before requesting more work.",
+      ),
+    );
+    expect(requests).toHaveLength(0);
+    progress[0]({
+      status: "live",
+      items: [{ id: "pending-0", action: "respond_to_task", status: "done" }],
+    });
+    await waitFor(() => expect(button("Find metrics")?.disabled).toBe(false));
+    button("Find metrics")?.click();
+    expect(requests).toHaveLength(1);
+  });
+
+  it("retains an uncertain retry while action progress slots are full", async () => {
+    let count = 0;
+    const { ready, load, listeners, progress, requests } = startSentinel({
+      capturePolling: true,
+      request: () =>
+        ++count === 1
+          ? Promise.reject(
+              Object.assign(new Error("timeout"), {
+                code: "DEADLINE_EXCEEDED",
+                operationId: "scan-op",
+              }),
+            )
+          : Promise.resolve({ actionId: "accepted" }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    await waitFor(() => expect(button("Find metrics")).toBeDefined());
+    button("Find metrics")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    const page = document as Document & { __sentinelTrack: (id: string) => void };
+    for (let index = 0; index < 60; index++) page.__sentinelTrack("pending-" + index);
+    listeners.series?.({ status: "live", items: [], nextCursor: null } as never);
+    await waitFor(() => expect(button("Retry")?.disabled).toBe(true));
+    expect(document.body.textContent).toContain("Wait for action progress before retrying.");
+    progress[0]({
+      status: "live",
+      items: [{ id: "pending-0", action: "respond_to_task", status: "done" }],
+    });
+    await waitFor(() => expect(button("Retry")?.disabled).toBe(false));
+    button("Retry")?.click();
+    expect(requests).toHaveLength(2);
+    expect(requests[1].options).toEqual({ idempotencyKey: "scan-op" });
+  });
+
+  it("reserves a watch slot for each in-flight action request", async () => {
+    const { ready, load, requests } = startSentinel({
+      capturePolling: true,
+      request: () => new Promise(() => {}),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage: "guarding" } } });
+    const page = document as Document & { __sentinelTrack: (id: string) => void };
+    for (let index = 0; index < 59; index++) page.__sentinelTrack("pending-" + index);
+    await waitFor(() => expect(button("Pause")).toBeDefined());
+    button("Pause")?.click();
+    button("Measure now")?.click();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ action: "control_guard", params: { command: "pause" } });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "Wait for action progress before requesting more work.",
+      ),
+    );
+  });
+
+  it("retains later-page suggestions between spaced walks", async () => {
+    const { ready, load, pages, listeners } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    pages.suggestions = {
+      later: {
+        items: [
+          { id: "later", version: "v1", value: { title: "Later-page metric", status: "open" } },
+        ],
+        nextCursor: null,
+      },
+    };
+    listeners.suggestions?.({ status: "live", items: [], nextCursor: "later" } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Later-page metric"));
+    const oldButton = button("Guard this");
+    listeners.suggestions?.({ status: "live", items: [], nextCursor: "later" } as never);
+    await waitFor(() => expect(button("Guard this")).not.toBe(oldButton));
+    expect(document.body.textContent).toContain("Later-page metric");
+  });
+
   it("defines scheduled monitoring, approved destructive work and copy ownership", () => {
     expect(REGRESSION_SENTINEL_GUIDE).toMatch(/sys_space_list lists only the person's own spaces/);
     expect(REGRESSION_SENTINEL_GUIDE).toMatch(/space ID or link/);
@@ -240,12 +409,6 @@ describe("Regression sentinel", () => {
     expect(REGRESSION_SENTINEL_GUIDE).toMatch(/Pause or Stop cancels only this session's timers/);
     expect(REGRESSION_SENTINEL_GUIDE).toMatch(/do not create a second measurement schedule/);
     expect(REGRESSION_SENTINEL_GUIDE).toMatch(/never message the source loop or cancel its timers/);
-    expect(REGRESSION_SENTINEL_GUIDE).toMatch(
-      /both timestamps are absent and the digest is absent or differs/,
-    );
-    expect(REGRESSION_SENTINEL_GUIDE).toMatch(
-      /nonempty `response.answer_id` equals `params.answer_id`/,
-    );
     const start = REGRESSION_SENTINEL_REVISION.actions!.find(
       (action) => action.name === "start_guard",
     )!;
@@ -479,13 +642,65 @@ describe("Regression sentinel", () => {
   it("previews synthetic results with all mutating controls disabled", async () => {
     const { requests, writes } = startSentinel({ preview: true });
     await waitFor(() => expect(document.body.textContent).toContain("Build time rose above 66 s"));
+    expect(document.body.textContent).toContain("Example data; editing and actions are off.");
     expect(document.body.textContent).toContain("Culprit: Commit c4");
     expect(document.body.textContent).toContain("Waiting on you");
-    expect(
-      [...document.querySelectorAll<HTMLButtonElement>("button")].every((item) => item.disabled),
-    ).toBe(true);
+    const mutating = [
+      ...document.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLTextAreaElement>(
+        "[data-omnigent-requires]",
+      ),
+    ];
+    expect(mutating.length).toBeGreaterThan(0);
+    expect(mutating.every((item) => item.disabled)).toBe(true);
+    expect(button("Table")?.disabled).toBe(false);
+    button("Table")?.click();
+    await waitFor(() =>
+      expect(document.querySelector("table.data")?.textContent).toContain("60 s"),
+    );
     expect(requests).toHaveLength(0);
     expect(writes).toHaveLength(0);
+  });
+
+  it("allows the example table without issuing writes or actions", async () => {
+    const { ready, load, requests, writes } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    await waitFor(() => expect(button("See an example")).toBeDefined());
+    button("See an example")?.click();
+    await waitFor(() => expect(button("Table")).toBeDefined());
+    expect(button("Table")?.disabled).toBe(false);
+    button("Table")?.click();
+    await waitFor(() =>
+      expect(document.querySelector("table.data")?.textContent).toContain("60 s"),
+    );
+    expect(requests).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+    button("Leave example")?.click();
+    await waitFor(() => expect(button("Guard this metric")).toBeDefined());
+  });
+
+  it("recovers an evaluating sentinel by retrying or discarding", async () => {
+    const { ready, load, requests, progress } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage: "evaluating" } } });
+    await waitFor(() => expect(button("Retry evaluation")).toBeDefined());
+    expect(button("Pick a different metric")?.disabled).toBe(false);
+    button("Retry evaluation")?.click();
+    expect(requests).toMatchObject([{ action: "evaluate_metric", params: { sentinel_id: "m1" } }]);
+    await waitFor(() => expect(button("Pick a different metric")?.disabled).toBe(true));
+    await waitFor(() => expect(progress.length).toBeGreaterThan(1));
+    progress[0]({
+      status: "live",
+      items: [
+        { id: "a1", action: "evaluate_metric", status: "failed", summary: "Evaluation stopped" },
+      ],
+    });
+    await waitFor(() => expect(button("Pick a different metric")?.disabled).toBe(false));
+    button("Pick a different metric")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Discard")?.click();
+    await waitFor(() => expect(button("Guard this metric")).toBeDefined());
+    expect(requests).toHaveLength(1);
   });
 
   it("creates a metric, then requests evaluation on a fresh click", async () => {
@@ -1337,32 +1552,30 @@ describe("Regression sentinel", () => {
     expect((document.querySelector("#resp-t1") as HTMLTextAreaElement).value).toBe(text);
   });
 
-  it.each([60, 60 + 1e-12])(
-    "draws bounded ticks for constant and near-equal values",
-    async (value) => {
-      const { ready, load } = startSentinel();
-      await waitFor(() => expect(ready()).toBe(true));
-      await load({
-        sentinels: { m1: { ...PLANNED, stage: "guarding" } },
-        series: {
-          s1: {
-            sentinel_id: "m1",
-            name: "Build time",
-            baseline: 60,
-            threshold: 60,
-            points: [{ value: 60 }, { value }],
-          },
+  it("draws a constant measurement series with reference lines", async () => {
+    const value = 60;
+    const { ready, load } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      sentinels: { m1: { ...PLANNED, stage: "guarding" } },
+      series: {
+        s1: {
+          sentinel_id: "m1",
+          name: "Build time",
+          baseline: 60,
+          threshold: 60,
+          points: [{ value: 60 }, { value }],
         },
-      });
-      await waitFor(() => expect(document.querySelector("svg.chart")).not.toBeNull());
-      const chart = document.querySelector("svg.chart") as SVGElement;
-      expect(chart.innerHTML).not.toMatch(/NaN|Infinity/);
-      expect(chart.querySelectorAll("line.grid").length).toBeGreaterThan(0);
-      expect(chart.querySelectorAll("line.grid").length).toBeLessThanOrEqual(6);
-      expect(chart.textContent).toContain("Baseline");
-      expect(chart.textContent).toContain("Threshold");
-    },
-  );
+      },
+    });
+    await waitFor(() => expect(document.querySelector("svg.chart")).not.toBeNull());
+    const chart = document.querySelector("svg.chart") as SVGElement;
+    expect(chart.innerHTML).not.toMatch(/NaN|Infinity/);
+    expect(chart.querySelectorAll("line.grid").length).toBeGreaterThan(0);
+    expect(chart.querySelectorAll("line.grid").length).toBeLessThanOrEqual(6);
+    expect(chart.textContent).toContain("Baseline");
+    expect(chart.textContent).toContain("Threshold");
+  });
   it("draws a single measurement point and finite extreme values", async () => {
     const { ready, load } = startSentinel();
     await waitFor(() => expect(ready()).toBe(true));

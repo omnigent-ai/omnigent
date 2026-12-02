@@ -354,6 +354,8 @@ const PAGE_SCRIPT = `
   const OPEN = ["pending", "queued", "running", "needs_input"];
   const NEEDS = ["needs_approval", "needs_input", "blocked"];
   const COLLS = ["sentinels", "suggestions", "regressions", "tasks", "series"];
+  const POLL_INTERVALS = { sentinels: 3000, suggestions: 20000, regressions: 15000, tasks: 7500, series: 15000 };
+  const ACTION_TRACK_LIMIT = 60;
   const ui = { demo: false, preview: false, confirm: null, open: {}, flash: null };
   const pagination = (() => { ${SPACE_KIT_HELPERS} return { watchEveryPage, mergeKnown }; })();
   ${SPACE_INTERACTION_HELPERS}
@@ -371,7 +373,7 @@ const PAGE_SCRIPT = `
       else node.setAttribute(key, value === true ? "" : String(value));
     }
     const required = attrs && attrs["data-omnigent-requires"];
-    if ((required && client && !client.can(required)) || ((ui.demo || ui.preview) && (required || (tag === "button" && !(attrs && attrs["data-example-close"]))))) node.disabled = true;
+    if (required && ((client && !client.can(required)) || ui.demo || ui.preview)) node.disabled = true;
     append(node, children); return node;
   }
   const badge = (label, tone) => h("span", { class: "badge " + (tone || "") }, h("span", { class: "dot", "aria-hidden": "true" }), label);
@@ -445,6 +447,8 @@ const PAGE_SCRIPT = `
   const fresh = new Map(), busy = new Set(), unresolved = new Map(), unresolvedAnswers = new Map(), errs = new Map(), drafts = {}, sentAnswers = new Map();
   const actions = new Map(), tracked = [], recent = [], unresolvedTargets = new Map(), unresolvedRequests = new Map();
   const pendingCreates = {};
+  // Count in-flight sends too, so concurrent receipts cannot exceed three progress-watch batches.
+  const progressCapacityReached = () => tracked.length + busy.size >= ACTION_TRACK_LIMIT;
   let pendingCreate = null, renderQueued = false;
   const chartObserver = typeof window.ResizeObserver === "function" ? new window.ResizeObserver(() => drawChart(current())) : null;
   window.addEventListener("resize", () => drawChart(current()));
@@ -474,7 +478,7 @@ const PAGE_SCRIPT = `
     const c = current(), bound = original || (errs.get(key) && errs.get(key).binding);
     if (bound && !sameBinding(key, bound, c)) return "The target or plan changed.";
     if (c && unresolvedTargets.has(key) && unresolvedTargets.get(key) !== c.id) return "The target changed.";
-    const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+    const allowed = key === "eval" ? ["new", "evaluating", "not_feasible"] : ["planned"];
     const recovery = key === "eval" && unresolved.has(key) && c && c.value.stage === "planned";
     if (!c || (!allowed.includes(c.value.stage) && !recovery)) return "The sentinel moved past this step.";
     if (["eval", "rev", "go"].some((other) => other !== key && busy.has(other))) return "Another request is being sent.";
@@ -493,7 +497,7 @@ const PAGE_SCRIPT = `
     if (doc) setLocal("tasks", doc); else scheduleRender();
   }
   const tools = createActionTools({ client, actions, tracked, recent, busy, unresolved, unresolvedByKey: unresolvedAnswers, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
-    isDisabled: () => ui.demo || ui.preview || !client.can("action"), hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "discard", openStatuses: OPEN,
+    isDisabled: () => ui.demo || ui.preview || !client.can("action") || progressCapacityReached(), hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "discard", openStatuses: OPEN,
     isKeyProtected: (key, name) => ["respond_to_task", "scan_metrics", "control_guard", "measure_now"].includes(name), retryBlockedReason: preStartRetryBlock,
     recoveredMessage: "The earlier request finished. Review the current plan before continuing.",
     currentTarget: current, bindingFor: binding, sameBinding,
@@ -502,10 +506,11 @@ const PAGE_SCRIPT = `
     textFields: { scan_metrics: ["hint", 500], evaluate_metric: ["context", 4000], revise_plan: ["feedback", 4000], start_guard: ["note", 4000], respond_to_task: ["text", 4000] },
   });
   function request(key, name, params, after, original, taskQuestionValue) {
+    if (progressCapacityReached()) { errs.set(key, { message: "Wait for action progress before requesting more work." }); scheduleRender(); return Promise.resolve(null); }
     const pre = ["eval", "rev", "go"].includes(key);
     if (pre) {
       if (protectedBusy()) return Promise.resolve(null);
-      const c = current(), allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+      const c = current(), allowed = key === "eval" ? ["new", "evaluating", "not_feasible"] : ["planned"];
       if (!c || !allowed.includes(c.value.stage) || (key === "go" && (!c.value.plan || !isNum(c.value.plan.revision)))) { errs.set(key, { message: "Review the current plan before continuing." }); scheduleRender(); return Promise.resolve(null); }
     }
     return tools.act(key, name, params, undefined, after, false, taskQuestionValue, original);
@@ -544,7 +549,7 @@ const PAGE_SCRIPT = `
         if (snapshot.status === "live" || (snapshot.status === "stale" && snapshot.items.length)) handler(snapshot);
       }, options),
     };
-    pagination.watchEveryPage(collection, (items, done) => setSnapshot(name, items, done), { intervalMs: 3000, limit: 100, walkEveryMs: 12000, walkDelayMs: index * 300 });
+    pagination.watchEveryPage(collection, (items, done) => setSnapshot(name, items, done), { intervalMs: POLL_INTERVALS[name], limit: 100, walkEveryMs: 60000, walkDelayMs: index * 12000 });
   });
   async function run(key, fn, prefix, lock, question) {
     lock = lock || key;
@@ -573,7 +578,12 @@ const PAGE_SCRIPT = `
     node.__focusKey = draftKey + ":" + (target ? target.id + ":" + (target.createdAt || "") : "");
     node.addEventListener("input", () => { drafts[draftKey] = node.value; }); return node;
   }
-  function errLine(key) { const e = errs.get(key); if (!e) return null; const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : ""; return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": key === "pick" || key === "discard" || key === "feedback" || key.startsWith("dismiss:") || (key.startsWith("resp:") && !key.endsWith(":a")) ? "write" : "action", disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null); }
+  function errLine(key) {
+    const e = errs.get(key); if (!e) return null;
+    const writeRetry = key === "pick" || key === "discard" || key === "feedback" || key.startsWith("dismiss:") || (key.startsWith("resp:") && !key.endsWith(":a"));
+    const blocked = e.retry && !writeRetry && progressCapacityReached() ? "Wait for action progress before retrying." : e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : "";
+    return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": writeRetry ? "write" : "action", disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null);
+  }
   function detailsBox(key, title, content) { const node = h("details", { class: "card" }, h("summary", {}, title), content); node.open = !!ui.open[key]; node.addEventListener("toggle", () => { ui.open[key] = node.open; }); return node; }
   const refAttrs = (doc, label) => ui.demo ? {} : { "data-omnigent-ref": "tasks/" + doc.id, "data-omnigent-label": label };
   const openSessionBtn = (sessionId) => sessionId && !ui.demo ? h("button", { type: "button", class: "small", onclick: () => client.navigation.openSession(sessionId, { display: "tab" }).catch(() => {}) }, "Open session") : null;
@@ -658,7 +668,7 @@ const PAGE_SCRIPT = `
     if (!client.can("write") || protectedBusy() || pendingCreate || busy.has("pick")) return;
     await run("discard", async () => {
       const doc = await cols.sentinels.get(c.id);
-      if (!doc || !["new", "planned", "not_feasible"].includes(doc.value.stage) || !sameBinding("rev", binding("rev", c), doc) || protectedBusy()) throw new Error("The target changed or an action is running. Review it first.");
+      if (!doc || !["new", "evaluating", "planned", "not_feasible"].includes(doc.value.stage) || !sameBinding("rev", binding("rev", c), doc) || protectedBusy()) throw new Error("The target changed or an action is running. Review it first.");
       await cols.sentinels.delete(c.id, { ifVersion: doc.version }); markFresh(fresh, "sentinels", c.id, null); live.sentinels.delete(c.id); ui.confirm = null; scheduleRender();
     });
   }
@@ -739,7 +749,7 @@ const PAGE_SCRIPT = `
     const planPill = document.getElementById("plan-waiting");
     planPill.replaceChildren(...(pillText ? [h("button", { type: "button", class: "needs-pill", onclick: () => { const card = document.querySelector(".attn-target"); if (card && card.scrollIntoView) card.scrollIntoView({ behavior: "smooth", block: "start" }); } }, "⚑ " + pillText)] : []));
     const out = [];
-    if (ui.demo) out.push(h("div", { class: "notice demo" }, "Example data; controls are off.", !ui.preview ? h("button", { type: "button", "data-example-close": "true", onclick: () => { ui.demo = false; scheduleRender(); } }, "Leave example") : null));
+    if (ui.demo) out.push(h("div", { class: "notice demo" }, "Example data; editing and actions are off.", !ui.preview ? h("button", { type: "button", "data-example-close": "true", onclick: () => { ui.demo = false; ui.confirm = null; scheduleRender(); } }, "Leave example") : null));
     if (!ui.demo && !COLLS.every((name) => loaded[name])) { root.replaceChildren(h("p", {}, "Loading…")); return; }
     if (!c) {
       out.push(h("h2", {}, "What should stay fast?"), h("p", { class: "sub" }, "Choose one metric to guard against regressions."), stepper("new"));
@@ -747,7 +757,7 @@ const PAGE_SCRIPT = `
         h("section", { class: "card stack" }, h("h3", {}, "Name a metric"), field("title", { "data-omnigent-requires": "write", placeholder: "e.g. Build time", maxlength: 200 }), field("description", { "data-omnigent-requires": "write", multiline: true, placeholder: "How and where can it be measured?", maxlength: 4000 }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "write", disabled: !complete.sentinels || busy.has("pick") || !!pendingCreate, onclick: () => pick(null) }, "Guard this metric"), errLine("pick"))));
       const suggestions = [...store().suggestions.values()].filter((suggestion) => suggestion.value.status === "open");
       if (suggestions.length) out.push(h("h4", {}, "Suggestions · " + suggestions.length), h("div", { class: "sugg-list" }, suggestions.map((suggestion) => h("section", { class: "card sugg" }, h("strong", {}, suggestion.value.title), h("p", { class: "sub" }, suggestion.value.description || ""), h("div", { class: "row actions" }, h("button", { type: "button", "data-omnigent-requires": "write", disabled: !complete.sentinels || busy.has("pick") || !!pendingCreate || busy.has("dismiss:" + suggestion.id), onclick: () => pick(suggestion) }, "Guard this"), h("button", { type: "button", "data-omnigent-requires": "write", disabled: busy.has("pick") || !!pendingCreate || busy.has("dismiss:" + suggestion.id), onclick: () => dismissSuggestion(suggestion) }, "Dismiss")), errLine("dismiss:" + suggestion.id)))));
-      if (!ui.preview) out.push(h("button", { type: "button", onclick: () => { ui.demo = true; scheduleRender(); } }, "See an example"));
+      if (!ui.preview) out.push(h("button", { type: "button", onclick: () => { ui.demo = true; ui.confirm = null; scheduleRender(); } }, "See an example"));
     } else {
       const v = c.value, pre = ["new", "evaluating", "planned", "not_feasible"].includes(v.stage), pending = protectedBusy();
       const stage = STAGE[v.stage] || ["Status unavailable", ""];
@@ -756,10 +766,10 @@ const PAGE_SCRIPT = `
       out.push(errLine("scan"), errLine("eval"), errLine("rev"), errLine("go"), errLine("feedback"), errLine("control"), errLine("measure"));
       out.push(actionStatus("scan_metrics"), actionStatus("evaluate_metric", "revise_plan", "start_guard"), actionStatus("respond_to_task"));
       if (pre && v.status_note) out.push(h("p", { class: "sub" }, v.status_note));
-      const discardControl = () => ui.confirm === "discard" ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Discard this metric?", "Discard", () => discard(c), pending || busy.has("discard") || !!pendingCreate || !client.can("write")) : h("button", { type: "button", "data-omnigent-requires": "write", disabled: pending || busy.has("discard") || !!pendingCreate, onclick: () => { ui.confirm = "discard"; scheduleRender(); } }, "Pick a different metric");
+      const discardControl = () => ui.confirm === "discard" ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Discard this metric?", "Discard", () => discard(c), pending || busy.has("discard") || !!pendingCreate || ui.demo || ui.preview || !client.can("write")) : h("button", { type: "button", "data-omnigent-requires": "write", disabled: pending || busy.has("discard") || !!pendingCreate, onclick: () => { ui.confirm = "discard"; scheduleRender(); } }, "Pick a different metric");
       if (pre) {
         if (needs.length) out.push(needsPanel(needs));
-        if (v.stage === "new" || v.stage === "not_feasible") out.push(h("section", { class: "card stack" }, h("h3", {}, "Check the metric"), h("p", {}, "Check repeatability, noise, schedule and available tools before planning."), field("context", { "data-omnigent-requires": "action", multiline: true, placeholder: "Measurement context (optional)" }), h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending, onclick: () => request("eval", "evaluate_metric", (drafts.context || "").trim() ? { sentinel_id: c.id, context: drafts.context.trim() } : { sentinel_id: c.id }, undefined, binding("eval", c)) }, "Evaluate"), discardControl()), errLine("discard")));
+        if (["new", "evaluating", "not_feasible"].includes(v.stage)) out.push(h("section", { class: "card stack" }, h("h3", {}, v.stage === "evaluating" ? "Checking the metric" : "Check the metric"), h("p", {}, v.stage === "evaluating" ? (pending ? "An action is in progress. Wait for it to finish." : "Check action progress; if the evaluation stopped, retry it or choose a different metric.") : "Check repeatability, noise, schedule and available tools before planning."), field("context", { "data-omnigent-requires": "action", multiline: true, placeholder: "Measurement context (optional)" }), h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending, onclick: () => request("eval", "evaluate_metric", (drafts.context || "").trim() ? { sentinel_id: c.id, context: drafts.context.trim() } : { sentinel_id: c.id }, undefined, binding("eval", c)) }, v.stage === "evaluating" ? "Retry evaluation" : "Evaluate"), discardControl()), errLine("discard")));
         if (v.stage === "planned") out.push(h("section", { id: "plan-card", class: "card stack" + (planWaiting ? " attn-soft attn-target" : "") }, h("div", { class: "row" }, h("h3", {}, "Plan · revision " + (v.plan && v.plan.revision || 1)), h("span", { class: "spacer" }), planWaiting ? badge("Waiting for your go", "warn") : null), h("p", { class: "t" }, v.plan && v.plan.summary || "Review the plan before starting."), v.plan && v.plan.markdown ? md(v.plan.markdown) : null, v.metric && v.metric.how_measured ? h("p", {}, "Measurement: " + v.metric.how_measured) : null, v.plan && isNum(v.plan.interval_s) ? h("p", {}, "Schedule: " + scheduleText(v.plan.interval_s)) : null, v.plan && v.plan.noise ? h("p", {}, "Noise: " + v.plan.noise) : null, v.plan && v.plan.bisect ? h("p", {}, "Bisect: " + v.plan.bisect) : null, v.plan && v.plan.fix ? h("p", {}, "Fix: " + v.plan.fix) : null, h("h4", {}, "Your call"), field("feedback", { "data-omnigent-requires": "action", multiline: true, placeholder: "Feedback, or leave blank and press Go" }), h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision), onclick: () => { const text = (drafts.feedback || "").trim(); const params = { sentinel_id: c.id }; if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision; if (text) params.note = text; return request("go", "start_guard", params, () => addFeedback(c, text || "Go", "go", "feedback"), binding("go", c)); } }, "Go: start guarding"), h("button", { type: "button", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision), onclick: () => { const text = (drafts.feedback || "").trim(); if (!text) { errs.set("rev", { message: "Add feedback before revising the plan." }); scheduleRender(); return; } if (v.plan && isNum(v.plan.revision)) return request("rev", "revise_plan", { sentinel_id: c.id, plan_revision: v.plan.revision, feedback: text }, () => addFeedback(c, text, "feedback", "feedback"), binding("rev", c)); } }, "Revise plan"), discardControl()), errLine("discard")));
         const feasibility = feasibilityCard(v); out.push(h("div", { class: "grid2", style: "margin-bottom:14px" }, feasibility, metricCard(c)));
         if (mine("series", c).length) out.push(chart(c));
@@ -767,7 +777,7 @@ const PAGE_SCRIPT = `
         if (mine("tasks", c).length) out.push(tasksCard(c));
       } else {
         const copied = v.owner_space_id && v.owner_space_id !== client.context.app.id;
-        const controlBusy = !client.can("action") || busy.has("control") || busy.has("measure") || unresolvedAnswers.has("control") || unresolvedAnswers.has("measure") || !!tools.openAction("control_guard") || !!tools.openAction("measure_now") || !!tools.openAction("start_guard");
+        const controlBusy = ui.demo || ui.preview || !client.can("action") || busy.has("control") || busy.has("measure") || unresolvedAnswers.has("control") || unresolvedAnswers.has("measure") || !!tools.openAction("control_guard") || !!tools.openAction("measure_now") || !!tools.openAction("start_guard");
         const control = (command) => request("control", "control_guard", { command });
         out.push(h("div", { class: "row", style: "margin-bottom:14px" }, v.stage === "guarding" ? h("button", { type: "button", "data-omnigent-requires": "action", disabled: controlBusy, onclick: () => control("pause") }, "Pause") : null,
           v.stage === "paused" || (copied && v.stage === "guarding") ? h("button", { type: "button", "data-omnigent-requires": "action", disabled: controlBusy, onclick: () => control("resume") }, "Resume") : null,
