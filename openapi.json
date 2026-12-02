@@ -6628,6 +6628,110 @@
         "title": "ProactiveAgentToggle",
         "type": "object"
       },
+      "ProjectList": {
+        "description": "Response for `GET /v1/projects`.",
+        "properties": {
+          "data": {
+            "description": "The caller's projects.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectObject"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "object": {
+            "const": "list",
+            "default": "list",
+            "description": "Discriminator; always `\"list\"`.",
+            "title": "Object",
+            "type": "string"
+          },
+          "shared_next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shared Next Cursor"
+          },
+          "shared_projects": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SharedProjectObject"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shared Projects"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "ProjectList",
+        "type": "object"
+      },
+      "ProjectObject": {
+        "description": "A first-class project (see `designs/PROJECTS_PRD.md`).",
+        "properties": {
+          "config": {
+            "additionalProperties": true,
+            "description": "Default session settings as an opaque JSON object (host, workspace, harness, model, reasoning effort, git base-branch, \u2026). Empty when the project stores no defaults. The key vocabulary is owned by the client; the server persists and returns it whole. Values are hints the new-chat dialog pre-fills, not enforced requirements.",
+            "title": "Config",
+            "type": "object"
+          },
+          "created_at": {
+            "description": "Unix epoch seconds at creation.",
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "id": {
+            "description": "Project id (bare 32-char hex).",
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "description": "Human-readable project name, unique per owner.",
+            "title": "Name",
+            "type": "string"
+          },
+          "object": {
+            "const": "project",
+            "default": "project",
+            "description": "Discriminator; always `\"project\"`.",
+            "title": "Object",
+            "type": "string"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Unix epoch seconds of the last write, or `None`.",
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "created_at"
+        ],
+        "title": "ProjectObject",
+        "type": "object"
+      },
       "ProjectOrderRequest": {
         "description": "Rank owned project IDs; unranked projects append in discovery order.\n\nNull selects alphabetical mode without erasing the remembered manual IDs.\nThe serialized preference must fit in 65,535 bytes after compression and\nframing; lists below the 10,000-ID limit can still exceed this byte limit.",
         "properties": {
@@ -15154,6 +15258,66 @@
         "title": "SetSharingRequest",
         "type": "object"
       },
+      "SharedProjectObject": {
+        "description": "A shared project with the caller's permission level.",
+        "properties": {
+          "config": {
+            "additionalProperties": true,
+            "title": "Config",
+            "type": "object"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "object": {
+            "const": "project",
+            "default": "project",
+            "title": "Object",
+            "type": "string"
+          },
+          "permission_level": {
+            "format": "int64",
+            "title": "Permission Level",
+            "type": "integer"
+          },
+          "shared": {
+            "const": true,
+            "default": true,
+            "title": "Shared",
+            "type": "boolean"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "created_at",
+          "permission_level"
+        ],
+        "title": "SharedProjectObject",
+        "type": "object"
+      },
       "SharedWorkflowList": {
         "description": "One page of the workflows other people shared with the caller, for\n`GET /v1/workflows/shared`, ordered by ID.",
         "properties": {
@@ -21281,7 +21445,7 @@
     },
     "/v1/projects": {
       "get": {
-        "description": "List the caller's projects.\n\nWithout `limit` or `after` this returns every project in the\ncaller's display order, as the sidebar needs. The additive\n`shared_projects` field holds the first shared page by name. When more are shared,\n`shared_next_cursor` continues them through\n`GET /v1/factory/shared-projects`. With `limit` or `after`, it\nreturns one creation-ordered page of their own.\n\n**Returns:** `{\"object\": \"list\", \"data\": [...]}`, plus `first_id`, `last_id` and `has_more` for a page.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated in multi-user mode, 400 for an unknown `after`.",
+        "description": "List the caller's projects.\n\nWithout `limit` or `after` this returns every project in the\ncaller's display order, as the sidebar needs. When Factory is available,\n`shared_projects` holds the first shared page by name. When more are shared,\n`shared_next_cursor` continues them through\n`GET /v1/factory/shared-projects`. With `limit` or `after`, it\nreturns one creation-ordered page of their own.\n\n**Returns:** `{\"object\": \"list\", \"data\": [...]}`, plus `first_id`, `last_id` and `has_more` for a page.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated in multi-user mode, 400 for an unknown `after`.",
         "operationId": "list_projects_v1_projects_get",
         "parameters": [
           {
@@ -21326,9 +21490,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "title": "Response List Projects V1 Projects Get",
-                  "type": "object"
+                  "$ref": "#/components/schemas/ProjectList"
                 }
               }
             },
