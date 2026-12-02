@@ -45,7 +45,7 @@ def test_identity_proposals_table_round_trips_and_resumes(tmp_path: Path) -> Non
                     " project_id BLOB NOT NULL, id BLOB NOT NULL,"
                     " identity_id VARCHAR(64) NOT NULL,"
                     " instructions BLOB NOT NULL, reason BLOB NOT NULL,"
-                    " base_hash VARCHAR(64) NOT NULL, created_by_user_id VARCHAR(128),"
+                    " base_hash VARCHAR(64) NOT NULL, created_by_user_id VARCHAR(256),"
                     " created_by_session_id BLOB, ticket_id BLOB, created_at BIGINT NOT NULL,"
                     " PRIMARY KEY (workspace_id, project_id, id))"
                 )

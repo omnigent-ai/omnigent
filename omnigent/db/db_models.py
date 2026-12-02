@@ -1282,7 +1282,7 @@ class SqlProjectIdentityProposal(OmnigentBase):
     reason: Mapped[str] = mapped_column(EnvelopedText(8191), nullable=False)
     # SHA-256 of the text it replaces, so a stale proposal can't overwrite newer text.
     base_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    created_by_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     created_by_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     ticket_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)

@@ -1101,11 +1101,24 @@ def create_projects_router(
     ) -> None:
         """Post the owner's own note on the ticket that asked for the change.
 
-        As their comment it answers a needs-human ask routed to them, and the
-        asking agent hears the outcome.
+        It answers the ticket's open question only when the proposing session asked
+        it; any other ask, such as a sign-off request, stays open for its own answer.
         """
         if ticket_store is None or proposal.ticket_id is None:
             return
+        try:
+            ticket = await asyncio.to_thread(
+                ticket_store.get, project.id, proposal.ticket_id, user_id=user_id
+            )
+        except OmnigentError as exc:
+            logger.info("Couldn't note a resolved persona proposal on its ticket: %s", exc)
+            return
+        ask = ticket.get("waiting_on") or {}
+        answers_ask = (
+            proposal.session_id is not None
+            and ask.get("ask_kind") == "question"
+            and ask.get("raised_by_session_id") == proposal.session_id
+        )
         if proposal.identity_id == LEAD_IDENTITY_ID:
             target, timing = (
                 "the Lead's charter",
@@ -1128,7 +1141,10 @@ def create_projects_router(
                 ticket_store.comment,
                 project.id,
                 proposal.ticket_id,
-                CommentOnTicket(text=text, audience="human"),
+                # A work update records the outcome without answering anyone's ask.
+                CommentOnTicket(
+                    text=text, audience="human", kind="comment" if answers_ask else "execution"
+                ),
                 TicketActor(user_id),
             )
         except OmnigentError as exc:

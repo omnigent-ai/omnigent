@@ -42,7 +42,7 @@ def upgrade() -> None:
             sa.Column("instructions", BoundedBinary(16383), nullable=False),
             sa.Column("reason", BoundedBinary(8191), nullable=False),
             sa.Column("base_hash", sa.String(64), nullable=False),
-            sa.Column("created_by_user_id", sa.String(128), nullable=True),
+            sa.Column("created_by_user_id", sa.String(256), nullable=True),
             sa.Column("created_by_session_id", Uuid16(), nullable=True),
             sa.Column("ticket_id", Uuid16(), nullable=True),
             sa.Column("created_at", sa.BigInteger(), nullable=False),

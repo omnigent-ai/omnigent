@@ -247,6 +247,51 @@ async def test_resolving_posts_the_owners_note_on_the_asking_ticket(
     )
 
 
+async def test_resolving_leaves_an_ask_the_proposer_didnt_raise_open(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Another session's question stays open; the owner's note is only a work update."""
+    setup = await _setup(multi_user_client, db_uri)
+    tickets = f"{setup['path']}/tickets"
+    ticket = (
+        await multi_user_client.post(tickets, json={"title": "t"}, headers=_as_user(ALICE))
+    ).json()
+    other, token = _agent_session(db_uri, setup["project"]["id"])
+    asked = await multi_user_client.patch(
+        f"{tickets}/{ticket['id']}",
+        json={
+            "add_labels": [{"key": "needs-human", "value": "Which release?"}],
+            "comment": f"@{ALICE} which release should this go in?",
+            "audience": "human",
+        },
+        headers={**_as_user(ALICE), **token, ORCHESTRATION_SOURCE_HEADER: other},
+    )
+    assert asked.status_code == 200, asked.text
+    proposal = (await _propose(multi_user_client, setup, ticket_id=ticket["id"])).json()[
+        "proposal"
+    ]
+    dismissed = await multi_user_client.delete(
+        f"{setup['path']}/identities/proposals/{proposal['id']}", headers=_as_user(ALICE)
+    )
+    assert dismissed.status_code == 200, dismissed.text
+    stored = (
+        await multi_user_client.get(f"{tickets}/{ticket['id']}", headers=_as_user(ALICE))
+    ).json()
+    stored = stored.get("ticket", stored)
+    assert "needs-human" in {label["key"] for label in stored["labels"]}
+    notes = (
+        await multi_user_client.get(
+            f"{tickets}/{ticket['id']}/events",
+            params={"kind": "execution"},
+            headers=_as_user(ALICE),
+        )
+    ).json()["data"]
+    assert [note["payload"]["text"] for note in notes] == [
+        "Dismissed the proposed change to the Reviewer role's instructions, so nothing changed."
+    ]
+    assert notes[0]["user_id"] == ALICE and notes[0]["session_id"] is None
+
+
 async def test_removing_a_role_drops_its_proposals(
     multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:
