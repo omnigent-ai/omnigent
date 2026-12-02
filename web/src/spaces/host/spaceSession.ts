@@ -212,6 +212,12 @@ function markPending(appId: string, actionId?: string, message?: string): void {
   });
 }
 
+/** Whether this tab opened New session for `appId`'s space session recently, and it isn't started. */
+function hasPendingStart(appId: string): boolean {
+  const current = pendingStarts.get(appId);
+  return current !== undefined && Date.now() - current.at <= PENDING_TTL_MS;
+}
+
 /**
  * Adds a request to the session the viewer is about to start for the space, so requests made
  * before it starts all go in its first message; returns that message's requests.
@@ -631,9 +637,16 @@ export async function quoteInSpaceSession(
     if (kind === "reply") {
       // From the space's own page: it opens full screen beside its space session, with that
       // session's composer next to where the selection was.
-      openSpaceComposerDock(sessionId, app.id, anchor);
-      await showSpaceInSession(app.id, sessionId).catch(() => undefined);
-      requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: true });
+      // Only once the space is linked there: a failed link shows the session without it, and a
+      // dock left waiting would open later by itself.
+      const linked = await showSpaceInSession(app.id, sessionId).then(
+        () => true,
+        () => false,
+      );
+      if (linked) {
+        openSpaceComposerDock(sessionId, app.id, anchor);
+        requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: true });
+      }
       navigate(spaceSessionUrl(sessionId));
       return;
     }
@@ -645,21 +658,23 @@ export async function quoteInSpaceSession(
     .map((line) => `> ${line}`)
     .join("\n");
   if (app.permissions.publish) {
-    // Quotes add up in the message that starts the space session, like requested actions.
-    const requests = addPendingRequest(app.id, quoted);
-    const prompt = `${[composeSpaceSessionPrompt(app), ...requests].join("\n\n")}\n\n`;
+    // New session may already hold this space's start message, as the viewer edited it: the
+    // quote goes after that text, so a quote they removed doesn't come back. A fresh composer
+    // gets the start message with this quote.
+    const continuing = hasPendingStart(app.id);
+    addPendingRequest(app.id, quoted);
+    const prompt = `${composeSpaceSessionPrompt(app)}\n\n${quoted}\n\n`;
+    const append = continuing ? `${quoted}\n\n` : undefined;
     if (kind === "reply" && spaceFillsScreen(app.id)) {
       // The space stays full screen; the Create session menu beside it shows the message.
-      navigate(spaceBoardNewSessionUrl(app.id, prompt, { fullScreen: true }));
-      requestSpaceCreateSessionMenu({
-        prompt,
-        spaceId: app.id,
-        spaceName: app.name,
-        fromSelection: true,
-      });
+      navigate(spaceBoardNewSessionUrl(app.id, prompt, { fullScreen: true, append }));
+      // Once added to the viewer's own text, the menu shows that whole draft instead.
+      requestSpaceCreateSessionMenu(
+        continuing ? null : { prompt, spaceId: app.id, spaceName: app.name, fromSelection: true },
+      );
       return;
     }
-    navigate(spaceBoardNewSessionUrl(app.id, prompt));
+    navigate(spaceBoardNewSessionUrl(app.id, prompt, { append }));
     return;
   }
   navigate(spaceBoardNewSessionUrl(app.id, composeSpaceContextPrompt(`${quoted}\n\n`, app)));

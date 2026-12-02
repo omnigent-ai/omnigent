@@ -315,6 +315,26 @@ describe("space session", () => {
     expect(useSpaceComposerDock.getState().open).toBe(false);
   });
 
+  it("leaves the composer closed when the space can't be linked to its session", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) => res(ctx.status(403))),
+    );
+    await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate, undefined, {
+      x: 1,
+      y: 2,
+      width: 3,
+      height: 4,
+    });
+
+    expect(queueSpaceComposerQuote).toHaveBeenCalledWith("s_1", "reply", "Card A");
+    expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
+    expect(requestSpaceRailTab).not.toHaveBeenCalled();
+    expect(useSpaceComposerDock.getState()).toMatchObject({ sessionId: null, open: false });
+  });
+
   it("opens the space full screen beside its session, with the composer by the selection", async () => {
     server.use(
       rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
@@ -1079,14 +1099,14 @@ describe("space session", () => {
       );
     });
 
-    it("keeps full screen and shows each Reply in the Create session menu's message", async () => {
+    it("keeps full screen and shows the first Reply's message in the Create session menu", async () => {
       await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
-      await quoteInSpaceSession(EDITOR, "reply", "Card B", navigate);
 
-      const opened = parse(navigate.mock.calls[1][0]);
+      const opened = parse(navigate.mock.calls[0][0]);
       expect(opened.searchParams.get("space")).toBe("app-1");
+      expect(opened.searchParams.get("prompt_append")).toBeNull();
       const prompt = opened.searchParams.get("prompt") ?? "";
-      expect(prompt).toContain("> Card A\n\n> Card B");
+      expect(prompt).toContain("> Card A");
       expect(requestSpaceCreateSessionMenu).toHaveBeenLastCalledWith({
         prompt,
         spaceId: "app-1",
@@ -1096,30 +1116,38 @@ describe("space session", () => {
       expect(exitSpaceRailFullScreen).not.toHaveBeenCalled();
     });
 
-    it("adds the same quote once, as it does a repeated action request", async () => {
+    it("adds a later Reply after New session's own text, so a quote the viewer removed stays removed", async () => {
       await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
-      await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+      await quoteInSpaceSession(EDITOR, "reply", "Card B", navigate);
 
-      const prompt = parse(navigate.mock.calls[1][0]).searchParams.get("prompt") ?? "";
-      expect(prompt.split("> Card A")).toHaveLength(2);
+      const opened = parse(navigate.mock.calls[1][0]);
+      expect(opened.searchParams.get("space")).toBe("app-1");
+      // Only the new quote is added to the message New session holds.
+      expect(opened.searchParams.get("prompt_append")).toBe("> Card B\n\n");
+      // A fresh composer would get the start message with just this quote.
+      expect(opened.searchParams.get("prompt")).toContain("> Card B");
+      expect(opened.searchParams.get("prompt")).not.toContain("Card A");
+      // The menu then shows the whole draft, not a message Omnigent wrote.
+      expect(requestSpaceCreateSessionMenu).toHaveBeenLastCalledWith(null);
     });
 
-    it("keeps earlier Replies when Ask in side chat leaves full screen", async () => {
+    it("adds Ask in side chat's quote after the earlier Reply when it leaves full screen", async () => {
       await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
       await quoteInSpaceSession(EDITOR, "side_chat", "Card B", navigate);
 
       const opened = parse(navigate.mock.calls[1][0]);
       expect(opened.searchParams.get("space")).toBeNull();
-      expect(opened.searchParams.get("prompt")).toContain("> Card A\n\n> Card B");
+      expect(opened.searchParams.get("prompt_append")).toBe("> Card B\n\n");
       expect(requestSpaceCreateSessionMenu).toHaveBeenCalledOnce();
     });
 
-    it("keeps a quote with an action requested before it", async () => {
+    it("adds a quote after an action requested before it", async () => {
       await openSpaceSession(EDITOR, "Space action\n{}", navigate, { deliver: true });
       await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
 
-      const prompt = parse(navigate.mock.calls[1][0]).searchParams.get("prompt") ?? "";
-      expect(prompt).toContain("Space action\n{}\n\n> Card A");
+      expect(parse(navigate.mock.calls[1][0]).searchParams.get("prompt_append")).toBe(
+        "> Card A\n\n",
+      );
     });
   });
 

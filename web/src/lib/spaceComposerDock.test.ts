@@ -8,6 +8,7 @@ import {
   reopenSpaceComposerDock,
   resetSpaceComposerDock,
   setSpaceComposerDockElement,
+  spaceComposerScrollBudget,
   thenCloseSpaceComposerDock,
   useSpaceComposerDock,
   useSpaceComposerDockTarget,
@@ -78,8 +79,38 @@ describe("where the composer popover goes in the space", () => {
     });
   });
 
+  it("keeps a popover taller than the space at the top edge, for its scroll caps to fit", () => {
+    expect(
+      spaceComposerPosition(
+        { width: 600, height: 300 },
+        { x: 100, y: 120, width: 100, height: 20 },
+        { width: 500, height: 900 },
+      ),
+    ).toEqual({ left: 8, top: 8 });
+  });
+
   it("opens at the bottom center without a selection", () => {
     expect(spaceComposerPosition(AREA, null, SIZE)).toEqual({ left: 250, top: 592 });
+  });
+});
+
+describe("the composer's scroll caps in the popover", () => {
+  it("leave a draft that fits as it is", () => {
+    // 600 of room, 200 of it the composer's fixed rows: quotes and attachments fit.
+    expect(spaceComposerScrollBudget(600, 500, 200, 100)).toEqual({ input: 300, attachments: 200 });
+  });
+
+  it("shrink an oversized draft's quotes and attachments so the whole popover fits", () => {
+    const budget = spaceComposerScrollBudget(400, 950, 500, 250);
+    // The fixed rows (Send among them) take 200; the rest share 200.
+    expect(budget).toEqual({ input: 120, attachments: 80 });
+    expect(950 - 500 - 250 + budget.input + budget.attachments).toBe(400);
+    // Applying them is stable: the capped popover measures as fitting.
+    expect(spaceComposerScrollBudget(400, 400, budget.input, budget.attachments)).toEqual(budget);
+  });
+
+  it("never caps the input below a usable height", () => {
+    expect(spaceComposerScrollBudget(150, 600, 300, 0).input).toBe(48);
   });
 });
 

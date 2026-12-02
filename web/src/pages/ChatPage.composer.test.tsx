@@ -44,7 +44,9 @@ import {
   createElement,
   createRef,
   StrictMode,
+  useEffect,
   useRef,
+  useState,
   type ComponentRef,
   type ReactElement,
 } from "react";
@@ -88,6 +90,11 @@ import * as filesApi from "@/lib/filesApi";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { composerContextToLabels } from "@/lib/composerContextAdapters";
 import { CHAT_COLUMN_WIDTH } from "./chatLayout";
+import {
+  resetSpaceRailRequests,
+  takeSpaceSessionMenuRequest,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import {
   MobileHeaderControlsProvider,
   MobileHeaderControlsSlot,
@@ -506,6 +513,8 @@ describe("Composer over a full screen space", () => {
       view.rerender(<Composer {...props} ref={ref} portalTarget={null} />);
       expect(popover.querySelector("textarea")).toBeNull();
       expect(screen.getAllByTestId("composer-reply-quote")).toHaveLength(2);
+      // The comment typed before the move is still there, in its place after the first card.
+      expect(screen.getByLabelText("Reply text before quote 2")).toHaveValue("Make it bars");
     } finally {
       popover.remove();
     }
@@ -653,6 +662,81 @@ describe("Composer over a full screen space", () => {
     expect(
       within(screen.getByTestId("menu-host")).getByTestId("composer-host-select"),
     ).toBeInTheDocument();
+  });
+});
+
+describe("Composer over a full screen space, with its Open session menu closed", () => {
+  // The space's Open session menu: it mounts the composer's control slots only while open, and
+  // opens when the composer asks.
+  function OpenSessionMenu() {
+    const requested = useSpaceRailRequest((state) => state.sessionMenuRequested === "conv_dock");
+    const [open, setOpen] = useState(false);
+    useEffect(() => {
+      if (requested && takeSpaceSessionMenuRequest("conv_dock")) setOpen(true);
+    }, [requested]);
+    const permission = useSessionControlSlotRef("conv_dock", "permission");
+    const harness = useSessionControlSlotRef("conv_dock", "harness");
+    if (!open) return null;
+    return (
+      <div data-testid="open-session-menu">
+        <div ref={permission} />
+        <div ref={harness} />
+      </div>
+    );
+  }
+
+  function renderDocked(props: Partial<Parameters<typeof Composer>[0]> = {}) {
+    useChatStore.setState({
+      conversationId: "conv_dock",
+      sessionHarness: "codex-native",
+      codexApprovalMode: "ask-for-approval",
+      llmModel: "sonnet",
+    });
+    renderWithTooltips(
+      <MobileHeaderControlsProvider>
+        <OpenSessionMenu />
+        <Composer
+          {...composerProps({
+            controlsElsewhere: true,
+            showCodexApprovalMode: true,
+            isTerminalFirst: true,
+            isNativeWrapper: true,
+            showModels: true,
+            modelPickerKind: "claude",
+            codexModelOptions: CLAUDE_MODEL_OPTIONS,
+            ...props,
+          })}
+        />
+      </MobileHeaderControlsProvider>,
+    );
+  }
+
+  afterEach(() => {
+    cleanup();
+    resetSpaceRailRequests();
+  });
+
+  it("opens the menu and the model picker for /model", async () => {
+    renderDocked();
+    expect(screen.queryByTestId("open-session-menu")).toBeNull();
+    fireEvent.change(textarea(), { target: { value: "/model " } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(await screen.findByTestId("composer-agent-menu")).toBeInTheDocument();
+    expect(screen.getByTestId("open-session-menu")).toBeInTheDocument();
+  });
+
+  it("opens the menu and the permission picker for /permissions", async () => {
+    renderDocked();
+    fireEvent.change(textarea(), { target: { value: "/permissions" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByTestId("composer-permission-menu")).toBeVisible();
+    expect(textarea()).toHaveValue("");
+  });
+
+  it("opens the menu and the model picker for Ctrl+Shift+M", async () => {
+    renderDocked();
+    fireEvent.keyDown(document.body, { key: "M", code: "KeyM", ctrlKey: true, shiftKey: true });
+    expect(await screen.findByTestId("composer-agent-menu")).toBeInTheDocument();
   });
 });
 

@@ -110,7 +110,9 @@ export function spaceDraftLabel(quotes: number): string {
   return `Draft · ${quotes} ${quotes === 1 ? "quote" : "quotes"}`;
 }
 
-const MARGIN = 8;
+/** The gap the popover keeps from the space's edges. */
+export const SPACE_COMPOSER_MARGIN = 8;
+const MARGIN = SPACE_COMPOSER_MARGIN;
 
 /**
  * Where the composer popover goes in the space's `area` (its size, in its own coordinates):
@@ -137,4 +139,37 @@ export function spaceComposerPosition(
   const top =
     below + size.height + MARGIN <= area.height ? below : above >= MARGIN ? above : maxTop;
   return { left, top: clamp(top, MARGIN, maxTop) };
+}
+
+/** The heights the composer's scrolling regions get, so the whole popover fits. */
+export interface SpaceComposerScrollBudget {
+  input: number;
+  attachments: number;
+}
+
+const MIN_INPUT_HEIGHT = 48;
+const MIN_ATTACHMENTS_HEIGHT = 40;
+// Attachments get at most this share of the room when both can't fit.
+const ATTACHMENTS_SHARE = 0.4;
+
+/**
+ * Caps for the composer's input (quotes and text) and attachment rows, so a popover of
+ * `frameHeight` fits in `available` with its Send row in view. The rest of the popover keeps its
+ * height. Caps are never below what already fits, so applying them is stable.
+ */
+export function spaceComposerScrollBudget(
+  available: number,
+  frameHeight: number,
+  inputHeight: number,
+  attachmentsHeight: number,
+): SpaceComposerScrollBudget {
+  const room = available - (frameHeight - inputHeight - attachmentsHeight);
+  if (inputHeight + attachmentsHeight <= room) {
+    return { input: room - attachmentsHeight, attachments: room - inputHeight };
+  }
+  const attachments = Math.min(
+    attachmentsHeight,
+    Math.max(MIN_ATTACHMENTS_HEIGHT, Math.round(room * ATTACHMENTS_SHARE)),
+  );
+  return { input: Math.max(MIN_INPUT_HEIGHT, room - attachments), attachments };
 }

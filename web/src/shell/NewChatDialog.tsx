@@ -3,7 +3,7 @@ import {
   updateNestedSessionDraft,
   removeNestedSessionDraft,
 } from "@/lib/nestedSessionDrafts";
-import { SPACE_START_PARAM } from "@/spaces/host/spacePages";
+import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useComposerContext } from "@/hooks/useComposerContext";
@@ -2401,6 +2401,8 @@ function NewChatLandingContent({
   const replaceSearchParams = useReplaceSearchParams();
   const [searchParams] = useSearchParams();
   const linkedPrompt = searchParams.get("prompt");
+  // Text to add after the message already here (a space's later Reply); without one, the prompt.
+  const linkedAppend = searchParams.get(PROMPT_APPEND_PARAM);
   const handoffToken = searchParams.get(NEW_SESSION_HANDOFF_PARAM);
   // A copied message replaces the whole draft, even with no text or files. Read
   // once: the link effect below releases the token.
@@ -2681,17 +2683,21 @@ function NewChatLandingContent({
   useEffect(() => {
     if (!searchParams.has("prompt") && handoffToken === null) return;
     if (linkedPrompt?.trim()) {
-      setMessage(linkedPrompt);
-      clearTaggedMentionsRef.current();
-      // The link's text is literal, so the parked copy carries none of the old tags.
+      const current = draftRef.current.message;
+      const appending = Boolean(linkedAppend?.trim()) && current.trim() !== "";
+      const next = appending ? `${current.trimEnd()}\n\n${linkedAppend}` : linkedPrompt;
+      setMessage(next);
+      // Added text keeps the message's tags; a replacing link's text is literal, so the parked
+      // copy carries none of the old tags.
+      if (!appending) clearTaggedMentionsRef.current();
       writeLandingDraft(draftState, {
         ...draftRef.current,
-        message: linkedPrompt,
-        mentions: undefined,
+        message: next,
+        ...(appending ? {} : { mentions: undefined }),
         fromLink: true,
       });
       syncsParkedDraftRef.current = true;
-      keptLinkedRef.current = keepLinkedPrompt(siblingSourceId, linkedPrompt);
+      keptLinkedRef.current = keepLinkedPrompt(siblingSourceId, next);
     } else if (handoff !== null) {
       // The handoff replaced the draft, so a prompt kept for this composer is stale.
       keptLinkedRef.current = null;
@@ -2700,11 +2706,13 @@ function NewChatLandingContent({
     // Consume the link once so returning to the composer preserves edits.
     const remaining = new URLSearchParams(searchParams);
     remaining.delete("prompt");
+    remaining.delete(PROMPT_APPEND_PARAM);
     remaining.delete(NEW_SESSION_HANDOFF_PARAM);
     forgetNewSessionHandoff(handoffToken);
     replaceSearchParams(remaining);
   }, [
     linkedPrompt,
+    linkedAppend,
     handoffToken,
     handoff,
     searchParams,

@@ -1450,6 +1450,12 @@ function LandingNavigationProbe() {
       <button type="button" onClick={() => navigate("?prompt=Another+request")}>
         Open another prompt link
       </button>
+      <button
+        type="button"
+        onClick={() => navigate("?prompt=Start+note%0A%0A%3E+Card+B&prompt_append=%3E+Card+B")}
+      >
+        Open a prompt link that adds to the message
+      </button>
     </>
   );
 }
@@ -1641,6 +1647,24 @@ describe("prompt URL handoff", () => {
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Edited by the user");
     fireEvent.click(screen.getByRole("button", { name: "Open another prompt link" }));
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Another request");
+  });
+
+  it("adds a link's added text after the message the viewer edited, or takes its prompt when empty", () => {
+    renderLanding({}, "/?prompt=Start+note%0A%0A%3E+Card+A");
+    const input = () => screen.getByTestId("new-chat-landing-input");
+    // The viewer removed the first quote and wrote their own words.
+    fireEvent.change(input(), { target: { value: "Start note\n\nMy comment" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(input()).toHaveValue("Start note\n\nMy comment\n\n> Card B");
+    expect(screen.getByTestId("landing-location")).not.toHaveTextContent("prompt_append");
+
+    fireEvent.change(input(), { target: { value: "" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(input()).toHaveValue("Start note\n\n> Card B");
   });
 
   it("overrides an old draft with a new link, then restores subsequent edits", () => {
@@ -4028,7 +4052,7 @@ describe("NewChatLandingScreen", () => {
     expect(screen.getByTestId("new-chat-landing-input")).not.toHaveClass("min-h-[42px]");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveClass("md:min-h-[42px]");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveClass(
-      "max-h-[180px]",
+      "max-h-[min(180px,var(--composer-input-max-height,180px))]",
       "overflow-y-auto",
       "p-0",
       "text-ui",

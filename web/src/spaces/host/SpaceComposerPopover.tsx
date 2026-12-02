@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import { Minimize2Icon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
@@ -12,10 +20,14 @@ import {
   useSessionDraftSummary,
   resetSpaceComposerDock,
   setSpaceComposerDockElement,
+  SPACE_COMPOSER_MARGIN,
+  spaceComposerScrollBudget,
+  type SpaceComposerScrollBudget,
   useSpaceComposerDock,
 } from "@/lib/spaceComposerDock";
 import { exitSpaceRailFullScreen, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { cn } from "@/lib/utils";
+import { useSessionControlSlotRef } from "@/shell/MobileHeaderControlsSlot";
 
 const WIDTH = 576;
 
@@ -74,6 +86,23 @@ export function SpaceComposerPopover({
   return <PopoverFrame sessionId={sessionId} areaRef={areaRef} />;
 }
 
+/** The session composer's own controls, in the phone sheet's header. */
+function SheetControls({ sessionId }: { sessionId: string }) {
+  const host = useSessionControlSlotRef(sessionId, "host");
+  const permission = useSessionControlSlotRef(sessionId, "permission");
+  const harness = useSessionControlSlotRef(sessionId, "harness");
+  return (
+    <div
+      data-testid="space-composer-sheet-controls"
+      className="flex min-w-0 flex-wrap items-center gap-1 px-3 pt-2 empty:hidden"
+    >
+      <div ref={host} className="empty:hidden" />
+      <div ref={permission} className="empty:hidden" />
+      <div ref={harness} className="empty:hidden" />
+    </div>
+  );
+}
+
 function PopoverFrame({
   sessionId,
   areaRef,
@@ -89,6 +118,8 @@ function PopoverFrame({
   const frameRef = useRef<HTMLDivElement>(null);
   const [area, setArea] = useState({ width: 0, height: 0 });
   const [size, setSize] = useState({ width: WIDTH, height: 0 });
+  // Caps for the composer's scrolling regions, so a tall draft keeps Send in view.
+  const [budget, setBudget] = useState<SpaceComposerScrollBudget | null>(null);
 
   // The composer renders into the body through a portal from the session page.
   const bodyRef = useCallback((element: HTMLDivElement | null) => {
@@ -102,6 +133,17 @@ function PopoverFrame({
     const measure = () => {
       setArea({ width: areaElement.clientWidth, height: areaElement.clientHeight });
       setSize({ width: frame.offsetWidth, height: frame.offsetHeight });
+      const input = frame.querySelector<HTMLElement>("[data-composer-input-area]");
+      const attachments = frame.querySelector<HTMLElement>("[data-composer-attachments]");
+      const next = spaceComposerScrollBudget(
+        areaElement.clientHeight - 2 * SPACE_COMPOSER_MARGIN,
+        frame.offsetHeight,
+        input?.offsetHeight ?? 0,
+        attachments?.offsetHeight ?? 0,
+      );
+      setBudget((current) =>
+        current?.input === next.input && current.attachments === next.attachments ? current : next,
+      );
     };
     measure();
     if (typeof ResizeObserver === "undefined") return undefined;
@@ -150,7 +192,15 @@ function PopoverFrame({
           ? keyboardInset > 0
             ? { bottom: keyboardInset }
             : undefined
-          : { left: position.left, top: position.top, width: Math.min(WIDTH, area.width - 16) }
+          : ({
+              left: position.left,
+              top: position.top,
+              width: Math.min(WIDTH, area.width - 16),
+              ...(budget && {
+                "--composer-input-max-height": `${budget.input}px`,
+                "--composer-attachments-max-height": `${budget.attachments}px`,
+              }),
+            } as CSSProperties)
       }
       className={cn(
         "z-30 flex flex-col rounded-xl border border-border bg-background shadow-lg",
@@ -160,6 +210,9 @@ function PopoverFrame({
             "absolute",
       )}
     >
+      {/* A phone has no Open session menu over the space: the composer's host, permission and
+      harness controls show in the sheet instead. */}
+      {isMobile && <SheetControls sessionId={sessionId} />}
       <div className="flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground">
         <span className="min-w-0 flex-1 truncate">
           {parked ? (

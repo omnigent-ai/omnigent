@@ -261,7 +261,11 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
         data-composer-input-area
         className={cn(
           panel && "flex min-h-0 flex-1 flex-col overflow-y-auto",
-          !panel && slots?.inputPrefix && "max-h-[320px] overflow-y-auto",
+          // A host can lower these caps with CSS variables, as a space's composer popover does
+          // to keep Send in view.
+          !panel &&
+            slots?.inputPrefix &&
+            "max-h-[var(--composer-input-max-height,320px)] overflow-y-auto",
         )}
       >
         <ComposerEngineContext.Provider value={renderedEngine}>
@@ -625,8 +629,9 @@ export function ComposerInputArea({ className, ...props }: ComponentPropsWithout
 export function ComposerChipRow({ className, ...props }: ComponentPropsWithoutRef<"div">) {
   return (
     <div
+      data-composer-attachments
       className={cn(
-        "-mt-1 flex max-h-[208px] flex-wrap items-start gap-2 overflow-y-auto pt-1 pb-2",
+        "-mt-1 flex max-h-[var(--composer-attachments-max-height,208px)] flex-wrap items-start gap-2 overflow-y-auto pt-1 pb-2",
         COMPOSER_CONTENT_INSET_CLASS,
         className,
       )}
@@ -670,7 +675,7 @@ export const ComposerTextarea = forwardRef<
     <textarea
       ref={ref}
       className={cn(
-        "composer-input-text relative max-h-[180px] w-full resize-none overflow-y-auto border-none bg-transparent p-0 text-ui text-foreground outline-none [scrollbar-width:none] placeholder:text-muted-foreground disabled:opacity-60 md:min-h-[42px] md:select-text [&::-webkit-scrollbar]:hidden",
+        "composer-input-text relative max-h-[min(180px,var(--composer-input-max-height,180px))] w-full resize-none overflow-y-auto border-none bg-transparent p-0 text-ui text-foreground outline-none [scrollbar-width:none] placeholder:text-muted-foreground disabled:opacity-60 md:min-h-[42px] md:select-text [&::-webkit-scrollbar]:hidden",
         className,
       )}
       {...props}

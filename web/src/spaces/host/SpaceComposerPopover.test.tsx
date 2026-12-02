@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRef } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { stubIOSKeyboard } from "@/test/iosKeyboard";
 import {
   openSpaceComposerDock,
@@ -9,6 +9,10 @@ import {
 } from "@/lib/spaceComposerDock";
 import { resetSpaceRailRequests, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
+import {
+  MobileHeaderControlsProvider,
+  useSessionControlSlotOffered,
+} from "@/shell/MobileHeaderControlsSlot";
 import { SpaceComposerPopover, SpaceDraftBadge } from "./SpaceComposerPopover";
 
 const entry = vi.hoisted(() => ({ failedUploads: [] as unknown[] }));
@@ -168,6 +172,95 @@ describe("the session's composer over a full screen space", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Leave full screen to retry" }));
     expect(useSpaceRailRequest.getState().exitFullScreen).toEqual({ conversationId: sessionId });
+  });
+
+  it("caps the composer's quotes and attachments so Send stays in a short window", () => {
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
+    fillScreen();
+    const sizes = new Map<string, number>([
+      ["area", 400],
+      ["frame", 950],
+      ["input", 500],
+      ["attachments", 250],
+    ]);
+    const kind = (element: HTMLElement) =>
+      element.dataset.testid === "space-composer-popover"
+        ? "frame"
+        : element.hasAttribute("data-composer-input-area")
+          ? "input"
+          : element.hasAttribute("data-composer-attachments")
+            ? "attachments"
+            : element.dataset.testid === "area"
+              ? "area"
+              : null;
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return sizes.get(kind(this) ?? "") ?? 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return sizes.get(kind(this) ?? "") ?? 0;
+    });
+    let resize = () => {};
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          resize = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const area = createRef<HTMLDivElement>();
+    render(
+      <div ref={area} data-testid="area">
+        <SpaceComposerPopover spaceId="g1" sessionId={sessionId} areaRef={area} />
+      </div>,
+    );
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    // The session page's composer renders into the body.
+    const body = screen.getByTestId("space-composer-popover-body");
+    const input = document.createElement("div");
+    input.setAttribute("data-composer-input-area", "");
+    const attachments = document.createElement("div");
+    attachments.setAttribute("data-composer-attachments", "");
+    body.append(input, attachments);
+    act(() => resize());
+
+    const popover = screen.getByTestId("space-composer-popover");
+    // 400 tall, 8 from each edge: 384 of room, 200 of it the fixed rows with Send.
+    expect(popover.style.getPropertyValue("--composer-input-max-height")).toBe("110px");
+    expect(popover.style.getPropertyValue("--composer-attachments-max-height")).toBe("74px");
+    expect(popover.style.top).toBe("8px");
+  });
+
+  it("shows the composer's host, permission and harness controls in the phone sheet", () => {
+    fillScreen();
+    device.mobile = true;
+    function ComposerControls() {
+      const host = useSessionControlSlotOffered(sessionId, "host");
+      const permission = useSessionControlSlotOffered(sessionId, "permission");
+      const harness = useSessionControlSlotOffered(sessionId, "harness");
+      return <output data-testid="offered">{[host, permission, harness].join(",")}</output>;
+    }
+    const area = createRef<HTMLDivElement>();
+    render(
+      <MobileHeaderControlsProvider>
+        <div ref={area}>
+          <SpaceComposerPopover spaceId="g1" sessionId={sessionId} areaRef={area} />
+        </div>
+        <ComposerControls />
+      </MobileHeaderControlsProvider>,
+    );
+    expect(screen.getByTestId("offered")).toHaveTextContent("false,false,false");
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    expect(screen.getByTestId("space-composer-sheet-controls")).toBeInTheDocument();
+    expect(screen.getByTestId("offered")).toHaveTextContent("true,true,true");
   });
 
   it("is a sheet along the bottom on a phone, above the iOS keyboard", () => {
