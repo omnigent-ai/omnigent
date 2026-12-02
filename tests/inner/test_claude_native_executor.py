@@ -333,10 +333,16 @@ async def test_run_turn_points_auth_commands_at_a_remedy_reachable_from_the_host
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("free_bytes", [4096, 512 * 1024 * 1024])
-async def test_run_turn_holds_a_message_until_the_transcript_disk_has_space(
+@pytest.mark.parametrize(
+    ("transcript_known", "full_filesystem"),
+    [(True, "transcript"), (True, "bridge"), (False, "bridge")],
+)
+async def test_run_turn_holds_a_message_until_delivery_disks_have_space(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     free_bytes: int,
+    transcript_known: bool,
+    full_filesystem: str,
 ) -> None:
     """
     A full disk holds the message before typing and delivers once space returns.
@@ -345,15 +351,17 @@ async def test_run_turn_holds_a_message_until_the_transcript_disk_has_space(
     the web transcript missing and later reporting a delivery failure.
     """
     transcript = tmp_path / "projects" / "session.jsonl"
-    (tmp_path / claude_bridge._STATE_FILE).write_text(
-        json.dumps({"transcript_path": str(transcript)}), encoding="utf-8"
-    )
+    if transcript_known:
+        (tmp_path / claude_bridge._STATE_FILE).write_text(
+            json.dumps({"transcript_path": str(transcript)}), encoding="utf-8"
+        )
+    constrained_directory = transcript.parent if full_filesystem == "transcript" else tmp_path
     checked: list[Path] = []
     typed: list[str] = []
 
     def fake_disk_usage(path: Path) -> SimpleNamespace:
         checked.append(Path(path))
-        available = free_bytes if len(checked) == 1 else 512 * 1024 * 1024
+        available = free_bytes if Path(path) == constrained_directory else 512 * 1024 * 1024
         return SimpleNamespace(total=1 << 40, used=(1 << 40) - available, free=available)
 
     def fake_inject_user_message(
@@ -367,25 +375,23 @@ async def test_run_turn_holds_a_message_until_the_transcript_disk_has_space(
     monkeypatch.setattr(claude_native_executor, "_HOST_DISK_POLL_S", 0.0, raising=False)
 
     executor = ClaudeNativeExecutor(tmp_path)
-    events = [
-        event
-        async for event in executor.run_turn(
-            messages=[{"role": "user", "content": "hello from web"}],
-            tools=[],
-            system_prompt="ignored",
-        )
-    ]
-
-    assert typed == ["hello from web"]
-    assert events == (
-        [
-            TextChunk(text=claude_native_executor._HOST_DISK_WAIT_MESSAGE),
-            TurnComplete(response=None),
-        ]
-        if free_bytes == 4096
-        else [TurnComplete(response=None)]
+    turn = executor.run_turn(
+        messages=[{"role": "user", "content": "hello from web"}],
+        tools=[],
+        system_prompt="ignored",
     )
-    assert checked == [transcript.parent] if free_bytes > 4096 else [transcript.parent] * 2
+    try:
+        if free_bytes == 4096:
+            assert await turn.__anext__() == TextChunk(
+                text=claude_native_executor._HOST_DISK_WAIT_MESSAGE
+            )
+            assert typed == []
+            free_bytes = 512 * 1024 * 1024
+        assert [event async for event in turn] == [TurnComplete(response=None)]
+    finally:
+        await turn.aclose()
+    assert constrained_directory in checked
+    assert typed == ["hello from web"]
 
 
 @pytest.mark.asyncio
@@ -400,7 +406,7 @@ async def test_run_turn_cancels_a_full_disk_hold_without_failing(
     )
     monkeypatch.setattr(
         claude_native_executor,
-        "_transcript_disk_full",
+        "_delivery_disk_full",
         Mock(return_value=True),
     )
     injected = Mock()

@@ -1034,6 +1034,13 @@ describe("index.css floating panes", () => {
     );
   });
 
+  it("paints a split's chat pane on the lone chat card's dark surface", () => {
+    const chatSurface = ruleFor(
+      '.dark .app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id], .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface], .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface] > [data-chat-pane-body-host]',
+    );
+    expect(chatSurface).toContain("background: var(--floating-card-canvas)");
+  });
+
   it("sets the cards' canvas on the shell, where the sidebar width it is placed by is known", () => {
     // A token declared on :root would read the width there, where it is never set.
     expect(indexCssSource.match(/--floating-card-canvas:/g)).toHaveLength(1);

@@ -17,7 +17,13 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
-from omnigent.db.utils import _build_alembic_config, clear_engine_cache
+from omnigent.db.utils import (
+    _build_alembic_config,
+    _get_current_db_revision,
+    _get_head_db_revision,
+    _initialize_or_verify_schema,
+    clear_engine_cache,
+)
 
 _COMMON = "47d3e8fc3e25"
 _FACTORY = "086cb9e32408"
@@ -73,6 +79,8 @@ def test_merge_reconciles_both_schema_branches(
     # Downgrading the merge keeps both schemas and restores both parent markers.
     _migrate(uri, engine, "downgrade", _FACTORY)
     assert _versions(engine) == {_FACTORY, _NOTIFICATIONS}
+    assert _get_current_db_revision(engine) == tuple(sorted((_FACTORY, _NOTIFICATIONS)))
     assert "project_tickets" in set(sa.inspect(engine).get_table_names())
-    _migrate(uri, engine, "upgrade", _MERGE_REVISION)
-    assert _versions(engine) == {_MERGE_REVISION}
+    _initialize_or_verify_schema(engine, uri)
+    assert _versions(engine) == {_get_head_db_revision(uri)}
+    assert {"project_tickets", "beta_factory_docs"} <= set(sa.inspect(engine).get_table_names())

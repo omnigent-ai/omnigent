@@ -106,6 +106,7 @@ import {
 import {
   effectivePageSort,
   groupPageRows,
+  withHeldRow,
   pageSortOptions,
   pageDisplayModified,
   shownPageDisplay,
@@ -347,11 +348,21 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
   const filtersApply = narrowed || hiddenRepositories.length > 0;
   // With no PRs at all, the controls that narrow the list would only point at nothing.
   const controlsShown = placeholder !== undefined || emptyState === undefined || filtersApply;
+  // The row whose menu is open, as it was when the menu opened: a change that regroups or filters
+  // it out would draw it in another group, which closes its menu.
+  const [menuRow, setMenuRow] = useState<PullRequestListRow | null>(null);
+  const allRowsRef = useRef(allRows);
+  allRowsRef.current = allRows;
+  const onRowMenuOpenChange = useCallback((url: string, open: boolean) => {
+    if (open) setMenuRow(allRowsRef.current.find((row) => row.url === url) ?? null);
+    else setMenuRow((held) => (held?.url === url ? null : held));
+  }, []);
   const rows = useMemo(() => {
-    if (!narrowed) return allRows;
+    const held = withHeldRow(allRows, menuRow);
+    if (!narrowed) return held;
     const kept = new Set(listFilters.keep(viewEntries).map((entry) => entry.row.url));
-    return allRows.filter((row) => kept.has(row.url));
-  }, [allRows, listFilters, narrowed, viewEntries]);
+    return held.filter((row) => kept.has(row.url) || row === menuRow);
+  }, [allRows, menuRow, listFilters, narrowed, viewEntries]);
   const collapsed = useMemo(() => new Set(view.collapsed), [view.collapsed]);
   const [selection, setSelection] = useState<ReadonlySet<string>>(() => new Set());
   const [anchorUrl, setAnchorUrl] = useState<string>();
@@ -359,6 +370,12 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
   // The panel reuses one list across sessions, and the page reads as one account at a time:
   // another session's or account's selection isn't this one's.
   const scopeKey = `${conversationId}\n${selectionScope ?? ""}`;
+  // Another session's or account's list holds no row of this one for its menu.
+  const [menuScope, setMenuScope] = useState(scopeKey);
+  if (menuScope !== scopeKey) {
+    setMenuScope(scopeKey);
+    setMenuRow(null);
+  }
   const [selectionSession, setSelectionSession] = useState(scopeKey);
   if (selectionSession !== scopeKey) {
     setSelectionSession(scopeKey);
@@ -1941,6 +1958,7 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
                                 onOpen={open}
                                 onToggle={toggle}
                                 onToggleStack={toggleStack}
+                                onMenuOpenChange={onRowMenuOpenChange}
                               />
                             </Fragment>
                           );

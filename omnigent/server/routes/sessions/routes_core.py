@@ -285,6 +285,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
+from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_orchestration import (
     require_archive_outside_source_lineage,
@@ -1904,10 +1905,13 @@ def register_core_routes(
                     # ``initial_items`` are already persisted and forwarded by
                     # now, so suppress the runner's recovery turn or they run
                     # twice.
-                    init_body = build_runner_session_init_payload(
+                    init_body = await with_session_instructions(
+                        build_runner_session_init_payload(
+                            conv,
+                            server_version=VERSION,
+                            suppress_recovery_turn=True,
+                        ),
                         conv,
-                        server_version=VERSION,
-                        suppress_recovery_turn=True,
                     )
                 except Exception:
                     # Must not fail the create, but the degradation loses the
@@ -4362,13 +4366,16 @@ def register_core_routes(
                     try:
                         runner_init_resp = await _runner_client.post(
                             "/v1/sessions",
-                            json=build_runner_session_init_payload(
-                                conv,
-                                server_version=VERSION,
-                                suppress_recovery_turn=(
-                                    suppress_recovery_turn
-                                    or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                            json=await with_session_instructions(
+                                build_runner_session_init_payload(
+                                    conv,
+                                    server_version=VERSION,
+                                    suppress_recovery_turn=(
+                                        suppress_recovery_turn
+                                        or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                                    ),
                                 ),
+                                conv,
                             ),
                             timeout=10.0,
                         )

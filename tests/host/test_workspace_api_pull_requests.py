@@ -1526,12 +1526,23 @@ async def test_a_hosts_refusal_reason_reaches_the_client(
         ("pull_request_changed", ["pull_request_changed"]),
         ("invalid_input", ["invalid_input"]),
         ("read_only_code_host", ["read_only_code_host"]),
+        ("sandbox_account", ["sandbox_account"]),
         ("merge_queue_full", []),
         ("<b>Click here</b>", []),
         ("", []),
         (None, []),
     ],
-    ids=["comment", "head", "input", "read-only", "other-known", "arbitrary", "empty", "none"],
+    ids=[
+        "comment",
+        "head",
+        "input",
+        "read-only",
+        "sandbox",
+        "other-known",
+        "arbitrary",
+        "empty",
+        "none",
+    ],
 )
 async def test_only_an_allowed_reason_from_the_host_is_attached(
     tmp_path: Path, reason: str | None, attached: list[str]
@@ -1567,6 +1578,7 @@ def test_a_pull_request_failure_carries_only_its_reason() -> None:
         "pull_request_changed",
         "invalid_input",
         "read_only_code_host",
+        "sandbox_account",
         *github_images.IMAGE_REFUSAL_REASONS,
     } == workspace_api.PULL_REQUEST_FAILURE_REASONS
 

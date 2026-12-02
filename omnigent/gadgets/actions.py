@@ -23,6 +23,10 @@ MAX_ACTION_SUMMARY = 4000
 ACTION_STATES = ("queued", "running", "done", "failed", "cancelled")
 _IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+MAX_AUTOMATION_NAME = 200
+MAX_AUTOMATION_PROMPT = 4000
+# An iCalendar RRULE body such as FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0.
+_RRULE = re.compile(r"^[A-Z]+=[A-Za-z0-9,+-]+(;[A-Z]+=[A-Za-z0-9,+-]+)*$")
 
 
 def validate_actions(value: Any, validate_schema) -> list[dict]:
@@ -52,6 +56,30 @@ def validate_actions(value: Any, validate_schema) -> list[dict]:
             action["params"] = item["params"]
         actions.append(action)
     return actions
+
+
+def validate_automation(value: Any) -> dict | None:
+    """Normalize the automation a revision suggests, which New automation starts from."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {"name", "prompt", "schedule"}:
+        raise InvalidInput("automation has a name, a prompt and an optional schedule")
+    name, prompt = value.get("name"), value.get("prompt")
+    if not isinstance(name, str) or not 0 < len(name.strip()) <= MAX_AUTOMATION_NAME:
+        raise InvalidInput(f"automation needs a name of at most {MAX_AUTOMATION_NAME} characters")
+    if not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= MAX_AUTOMATION_PROMPT:
+        raise InvalidInput(
+            f"automation needs a prompt of at most {MAX_AUTOMATION_PROMPT} characters"
+        )
+    automation = {"name": name.strip(), "prompt": prompt.strip()}
+    schedule = value.get("schedule")
+    if schedule is not None:
+        if not isinstance(schedule, str) or len(schedule) > 200 or not _RRULE.fullmatch(schedule):
+            raise InvalidInput(
+                "automation schedule must be an RRULE such as FREQ=DAILY;BYHOUR=9;BYMINUTE=0"
+            )
+        automation["schedule"] = schedule
+    return automation
 
 
 def validate_request(actions: list[dict], name: Any, params: Any) -> tuple[str, dict]:

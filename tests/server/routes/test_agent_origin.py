@@ -1,0 +1,329 @@
+"""Which session and runner an agent's request verifiably comes from.
+
+``resolve_agent_origin`` checks the runner headers on an agent's request and reports
+only what verifies; ``require_agent_origin`` refuses what doesn't. Each case below
+is a spoof the checks catch or a caller they let through.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from starlette.requests import HTTPConnection, Request
+
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, UnifiedAuthProvider
+from omnigent.server.routes import _agent_origin
+from omnigent.server.routes._agent_origin import (
+    AgentOrigin,
+    require_agent_origin,
+    resolve_agent_origin,
+)
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+_ALICE = "alice@example.com"
+_BOB = "bob@example.com"
+_TOKEN = "runner-binding-token"
+_OTHER_TOKEN = "another-runner-token"
+_RUNNERS = {
+    "token": token_bound_runner_id(_TOKEN),
+    "other": token_bound_runner_id(_OTHER_TOKEN),
+    "stable": "stable-runner",
+}
+# Stands for the source session's id in a header or a result.
+SOURCE = "<source>"
+_UNKNOWN = "9" * 32
+
+
+@dataclass(frozen=True)
+class Case:
+    """One agent request's setup, and what each check makes of it.
+
+    Alice calls. Her source session is bound to ``bound``; Bob's session, the
+    bystander, is bound to the token's runner.
+    """
+
+    name: str
+    #: The source header, ``SOURCE`` for the source session's id; ``None`` omits it.
+    source: str | None = SOURCE
+    #: The runner token header; ``None`` omits it.
+    token: str | None = _TOKEN
+    #: The source session's runner, a key of ``_RUNNERS``; ``None`` leaves it unbound.
+    bound: str | None = "token"
+    #: Alice's grant on the source session.
+    grant: int | None = LEVEL_OWNER
+    auth: bool = True
+    allowed: frozenset[str] | None = None
+    loopback: bool = False
+    #: What the resolver reports.
+    agent: bool = True
+    verified: tuple[str, ...] = ("source",)
+    missing: str | None = None
+    #: ``require_agent_origin`` without and with ``required``: ``SOURCE``, ``None``,
+    #: or the end of its 403 message.
+    optional: str | None = SOURCE
+    required: str | None = SOURCE
+
+
+def _refused(name: str, missing: str, **setup: Any) -> Case:
+    """A named source session that doesn't verify, refused with or without ``required``."""
+    return Case(name, verified=(), missing=missing, optional=missing, required=missing, **setup)
+
+
+def _unverified_token(name: str, **setup: Any) -> Case:
+    """A runner token alone that verifies no session; only ``required`` refuses it."""
+    return Case(
+        name, source=None, verified=(), optional=None, required="a source session", **setup
+    )
+
+
+_OWNED = "an owned source session"
+_TOKEN_REFUSED = "an authorized runner token"
+_BOUND = "the source session's bound runner"
+CASES = [
+    Case("bound-token"),
+    Case("allow-listed-token", bound="stable", allowed=frozenset({_TOKEN})),
+    Case("loopback-without-token", bound="stable", token=None, loopback=True),
+    Case(
+        "loopback-without-token-despite-allow-list",
+        bound="stable",
+        token=None,
+        allowed=frozenset({_TOKEN}),
+        loopback=True,
+    ),
+    Case("loopback-token-off-allow-list", allowed=frozenset({_OTHER_TOKEN}), loopback=True),
+    Case("auth-off", auth=False, grant=None, optional=None),
+    _refused("unowned-source", _OWNED, grant=None),
+    _refused("read-only-source", _OWNED, grant=LEVEL_READ),
+    _refused("unknown-source", _OWNED, source=_UNKNOWN),
+    _refused("empty-source", "a source session", source=""),
+    _refused("source-on-another-runner", _BOUND, bound="other"),
+    _refused("token-for-another-runner", _BOUND, token=_OTHER_TOKEN),
+    _refused("unbound-source", _BOUND, bound=None),
+    _refused("unbound-source-allow-listed-token", _BOUND, bound=None, allowed=frozenset({_TOKEN})),
+    _refused("token-runner-source-without-token", _BOUND, token=None, loopback=True),
+    _refused("source-without-token", _TOKEN_REFUSED, token=None),
+    _refused("empty-token", _TOKEN_REFUSED, token=""),
+    _refused("token-off-allow-list", _TOKEN_REFUSED, bound="stable", allowed=frozenset({"x"})),
+    _refused(
+        "allow-list-without-token",
+        _TOKEN_REFUSED,
+        bound="stable",
+        token=None,
+        allowed=frozenset({_TOKEN}),
+    ),
+    Case(
+        "auth-off-source-on-another-runner",
+        auth=False,
+        grant=None,
+        bound="other",
+        verified=(),
+        missing=_BOUND,
+        optional=None,
+        required=_BOUND,
+    ),
+    Case(
+        "auth-off-unknown-source",
+        auth=False,
+        source=_UNKNOWN,
+        verified=(),
+        missing="a source session",
+        optional=None,
+        required="a source session",
+    ),
+    # Without a source header, the token speaks for Alice's sessions on its runner.
+    Case("token-only", source=None, optional=None, required="a source session"),
+    Case(
+        "token-only-auth-off",
+        source=None,
+        auth=False,
+        grant=None,
+        verified=("source", "bystander"),
+        optional=None,
+        required="a source session",
+    ),
+    Case(
+        "token-only-loopback-off-allow-list",
+        source=None,
+        allowed=frozenset({_OTHER_TOKEN}),
+        loopback=True,
+        optional=None,
+        required="a source session",
+    ),
+    _unverified_token("token-only-without-owned-sessions", bound="other"),
+    _unverified_token("token-only-allow-listed", allowed=frozenset({_TOKEN})),
+    _unverified_token("token-only-off-allow-list", allowed=frozenset({_OTHER_TOKEN})),
+    _unverified_token("token-only-empty-token", token=""),
+    Case(
+        "no-runner-headers",
+        source=None,
+        token=None,
+        agent=False,
+        verified=(),
+        optional=None,
+        required="a source session",
+    ),
+]
+
+
+def _connection(
+    headers: dict[str, str],
+    *,
+    allowed: frozenset[str] | None = None,
+    loopback: bool = False,
+    websocket: bool = False,
+) -> HTTPConnection:
+    scope = {
+        "type": "websocket" if websocket else "http",
+        "headers": [(key.lower().encode(), value.encode()) for key, value in headers.items()],
+        "client": ("127.0.0.1" if loopback else "192.0.2.10", 12345),
+        "app": SimpleNamespace(state=SimpleNamespace(runner_tunnel_tokens=allowed)),
+    }
+    return HTTPConnection(scope) if websocket else Request(scope)
+
+
+def arrange(
+    case: Case, db_uri: str, *, websocket: bool = False
+) -> tuple[Any, dict[str, Any], dict[str, str]]:
+    """Store the case's sessions; return its connection, resolver arguments and ids."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    source = conversations.create_conversation(runner_id=_RUNNERS.get(case.bound or ""))
+    if case.grant is not None:
+        permissions.grant(_ALICE, source.id, case.grant)
+    bystander = conversations.create_conversation(runner_id=_RUNNERS["token"])
+    permissions.grant(_BOB, bystander.id, LEVEL_OWNER)
+    headers = {}
+    if case.source is not None:
+        headers[ORCHESTRATION_SOURCE_HEADER] = source.id if case.source == SOURCE else case.source
+    if case.token is not None:
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = case.token
+    connection = _connection(
+        headers, allowed=case.allowed, loopback=case.loopback, websocket=websocket
+    )
+    arguments = {
+        "owner": _ALICE if case.auth else RESERVED_USER_LOCAL,
+        "auth_provider": (
+            UnifiedAuthProvider(source="header", local_single_user=False) if case.auth else None
+        ),
+        "conversation_store": conversations,
+        "permission_store": permissions,
+    }
+    return connection, arguments, {"source": source.id, "bystander": bystander.id}
+
+
+def _expected_origin(case: Case, ids: dict[str, str]) -> AgentOrigin:
+    return AgentOrigin(
+        is_agent=case.agent,
+        session_ids=frozenset(ids[name] for name in case.verified),
+        runner_id=_RUNNERS[case.bound] if case.verified and case.bound else None,
+        missing=case.missing,
+    )
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
+def test_the_resolver_reports_only_what_verifies(case: Case, db_uri: str) -> None:
+    connection, arguments, ids = arrange(case, db_uri)
+
+    assert resolve_agent_origin(connection, **arguments) == _expected_origin(case, ids)
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
+def test_require_agent_origin_refuses_what_does_not_verify(
+    case: Case, required: bool, db_uri: str
+) -> None:
+    connection, arguments, ids = arrange(case, db_uri)
+    expected = case.required if required else case.optional
+
+    def call() -> str | None:
+        return require_agent_origin(
+            connection, action="Agent changes", required=required, **arguments
+        )
+
+    if expected is None or expected == SOURCE:
+        assert call() == (ids["source"] if expected else None)
+    else:
+        with pytest.raises(OmnigentError) as refused:
+            call()
+        assert (refused.value.message, refused.value.code) == (
+            f"Agent changes require {expected}",
+            ErrorCode.FORBIDDEN,
+        )
+
+
+def test_a_websocket_resolves_like_a_request(db_uri: str) -> None:
+    for case in (CASES[0], _refused("unowned-source", _OWNED, grant=None)):
+        connection, arguments, ids = arrange(case, db_uri, websocket=True)
+
+        assert resolve_agent_origin(connection, **arguments) == _expected_origin(case, ids)
+
+
+def test_a_named_session_that_fails_verification_verifies_no_other_session(db_uri: str) -> None:
+    """The runner's other sessions don't stand in for a spoofed source session."""
+    connection, arguments, _ = arrange(_refused("unowned-source", _OWNED, grant=None), db_uri)
+    sibling = arguments["conversation_store"].create_conversation(runner_id=_RUNNERS["token"])
+    arguments["permission_store"].grant(_ALICE, sibling.id, LEVEL_OWNER)
+    token_only = _connection({RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN})
+
+    assert resolve_agent_origin(connection, **arguments) == AgentOrigin(
+        is_agent=True, missing=_OWNED
+    )
+    assert resolve_agent_origin(token_only, **arguments).session_ids == {sibling.id}
+
+
+def test_a_runner_token_with_more_sessions_than_are_checked_overflows_instead_of_truncating(
+    db_uri: str,
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+
+    def bind_owned_session() -> str:
+        session = conversations.create_conversation(runner_id=_RUNNERS["token"])
+        permissions.grant(_ALICE, session.id, LEVEL_OWNER)
+        return session.id
+
+    def resolve() -> AgentOrigin:
+        return resolve_agent_origin(
+            _connection({RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}),
+            owner=_ALICE,
+            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+            conversation_store=conversations,
+            permission_store=permissions,
+        )
+
+    bound = {bind_owned_session() for _ in range(_agent_origin.MAX_RUNNER_SESSIONS)}
+    assert resolve() == AgentOrigin(
+        is_agent=True, session_ids=frozenset(bound), runner_id=_RUNNERS["token"]
+    )
+
+    bound.add(bind_owned_session())
+    # The runner lookup is bounded, in a stable order.
+    listed = conversations.list_conversations_by_runner_id(_RUNNERS["token"], limit=3)
+    assert [session.id for session in listed] == sorted(bound)[:3]
+    assert resolve() == AgentOrigin(is_agent=True, overflow=True)
+
+
+def test_a_persons_request_reads_no_store() -> None:
+    class Unreadable:
+        def __getattr__(self, name: str) -> Any:
+            raise AssertionError(f"a person's request read {name}")
+
+    origin = resolve_agent_origin(
+        _connection({"X-Forwarded-Email": _ALICE}),
+        owner=_ALICE,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        conversation_store=Unreadable(),  # type: ignore[arg-type]
+        permission_store=Unreadable(),  # type: ignore[arg-type]
+    )
+
+    assert origin == AgentOrigin(is_agent=False)
