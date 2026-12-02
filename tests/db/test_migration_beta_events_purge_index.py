@@ -21,7 +21,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
 )
 
-_PREVIOUS = "3fd40a1aedd8"
+_PREVIOUS = "130b0e8d0e13"
 _REVISION = "46dcd45ae38a"
 _TABLE = "beta_factory_events"
 _OLD_INDEX = "ix_beta_factory_events_purge"
@@ -70,13 +70,28 @@ def _assert_schema(engine: Engine, *, upgraded: bool, visible: bool | None = Non
                 ).scalars()
             )
         assert states == {"YES" if (not upgraded if visible is None else visible) else "NO"}
+    elif engine.dialect.name == "cockroachdb":
+        with engine.connect() as connection:
+            states = set(
+                connection.execute(
+                    sa.text(
+                        f"SELECT visible FROM [SHOW INDEXES FROM {_TABLE}] "
+                        "WHERE index_name = :name"
+                    ),
+                    {"name": _OLD_INDEX},
+                ).scalars()
+            )
+        assert states == {not upgraded if visible is None else visible}
 
 
 def test_upgrade_stages_the_index_and_downgrade_restores_visibility(
     db_uri: str, engine: Engine
 ) -> None:
     """Keep both correctly ordered indexes and all rows across a round trip."""
-    _assert_schema(engine, upgraded=True)
+    # CockroachDB creates fresh schemas from metadata, without visibility DDL.
+    _assert_schema(
+        engine, upgraded=True, visible=True if engine.dialect.name == "cockroachdb" else None
+    )
     events = SqlBetaFactoryEvent.__table__
     row = {
         "workspace_id": 7,
@@ -101,10 +116,10 @@ def test_upgrade_stages_the_index_and_downgrade_restores_visibility(
 
 
 @pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
-def test_unstamped_rerun_does_no_ddl(
+def test_retry_after_version_stamp_failure(
     db_uri: str, engine: Engine, monkeypatch: pytest.MonkeyPatch, direction: str
 ) -> None:
-    """Losing the version stamp after committed DDL requires no repeated DDL."""
+    """A retry skips committed DDL and repeats any changes that rolled back."""
     upgrading = direction == "upgrade"
     step = command.upgrade if upgrading else command.downgrade
     start, target = (_PREVIOUS, _REVISION) if upgrading else (_REVISION, _PREVIOUS)
@@ -119,18 +134,27 @@ def test_unstamped_rerun_does_no_ddl(
         with pytest.raises(OperationalError):
             _migrate(db_uri, engine, step, target)
     assert _get_current_db_revision(engine) == start
-    _assert_schema(engine, upgraded=upgrading)
+    # PostgreSQL's ordinary downgrade drop rolls back with the failed stamp.
+    drop_rolled_back = engine.dialect.name == "postgresql" and not upgrading
+    _assert_schema(engine, upgraded=upgrading or drop_rolled_back)
 
     with monkeypatch.context() as patch:
         create = Mock(side_effect=AssertionError("repeated create"))
-        drop = Mock(side_effect=AssertionError("repeated drop"))
+        drop = (
+            Mock(wraps=op.drop_index)
+            if drop_rolled_back
+            else Mock(side_effect=AssertionError("repeated drop"))
+        )
         execute = Mock(side_effect=AssertionError("repeated visibility change"))
         patch.setattr(op, "create_index", create)
         patch.setattr(op, "drop_index", drop)
         patch.setattr(op, "execute", execute)
         _migrate(db_uri, engine, step, target)
         create.assert_not_called()
-        drop.assert_not_called()
+        if drop_rolled_back:
+            drop.assert_called_once_with(_NEW_INDEX, table_name=_TABLE)
+        else:
+            drop.assert_not_called()
         execute.assert_not_called()
     _assert_schema(engine, upgraded=upgrading)
     assert _get_current_db_revision(engine) == target
@@ -147,16 +171,40 @@ def test_retry_after_failure_between_steps(
     _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
     _migrate(db_uri, engine, command.upgrade, start)
     original_create = op.create_index
+    cockroach = engine.dialect.name == "cockroachdb"
+    created = False
 
     def fail_between_steps(*args: Any, **kwargs: Any) -> None:
+        nonlocal created
         if upgrading:
             original_create(*args, **kwargs)
+            created = True
+            if cockroach:
+                # Let the migration commit the create before injecting the failure.
+                return
         raise OperationalError("DDL", {}, RuntimeError("connection lost between steps"))
 
-    with monkeypatch.context() as patch:
-        patch.setattr(op, "create_index" if upgrading else "drop_index", fail_between_steps)
-        with pytest.raises(OperationalError):
-            _migrate(db_uri, engine, step, target)
+    def fail_after_commit(
+        conn: sa.Connection,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        if created and statement == "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE":
+            raise OperationalError(statement, {}, RuntimeError("connection lost after commit"))
+
+    if cockroach and upgrading:
+        sa.event.listen(engine, "before_cursor_execute", fail_after_commit)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(op, "create_index" if upgrading else "drop_index", fail_between_steps)
+            with pytest.raises(OperationalError):
+                _migrate(db_uri, engine, step, target)
+    finally:
+        if cockroach and upgrading:
+            sa.event.remove(engine, "before_cursor_execute", fail_after_commit)
     assert _get_current_db_revision(engine) == start
     _assert_schema(engine, upgraded=True, visible=True)
 

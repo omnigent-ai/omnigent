@@ -1,12 +1,12 @@
 """Stage a stream-led beta events purge index.
 
 Revision ID: 46dcd45ae38a
-Revises: 3fd40a1aedd8
+Revises: 130b0e8d0e13
 
 Add ix_beta_factory_events_purge_by_stream for bounded per-stream purges. Keep
 ix_beta_factory_events_purge with its original day-led columns. Schema and
 application releases can deploy independently; the purge is correct with either
-index. PostgreSQL builds and drops the new index concurrently.
+index. PostgreSQL builds the new index concurrently.
 
 Before the old index is dropped, check the purge's latency and EXPLAIN plans in
 development and staging, then for several days in a representative production
@@ -37,7 +37,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "46dcd45ae38a"
-down_revision: str | None = "3fd40a1aedd8"
+down_revision: str | None = "130b0e8d0e13"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -112,10 +112,12 @@ def upgrade() -> None:
     _publish_schema_changes()
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
-        if _postgres_index_valid() is not True:
-            with op.get_context().autocommit_block():
-                if _postgres_index_valid() is False:
-                    op.drop_index(_NEW_INDEX, table_name=_TABLE, postgresql_concurrently=True)
+        # Inspect inside the block so the read cannot start an unowned transaction.
+        with op.get_context().autocommit_block():
+            valid = _postgres_index_valid()
+            if valid is False:
+                op.drop_index(_NEW_INDEX, table_name=_TABLE, postgresql_concurrently=True)
+            if valid is not True:
                 op.create_index(_NEW_INDEX, _TABLE, _COLUMNS, postgresql_concurrently=True)
     elif not sa.inspect(bind).has_index(_TABLE, _NEW_INDEX):
         op.create_index(_NEW_INDEX, _TABLE, _COLUMNS)
@@ -127,10 +129,7 @@ def downgrade() -> None:
     """Restore the original index's visibility before removing the replacement."""
     _publish_schema_changes()
     _set_old_visibility(True)
+    # A downgrade may run in a caller-owned transaction that Alembic cannot commit.
     if sa.inspect(op.get_bind()).has_index(_TABLE, _NEW_INDEX):
-        if op.get_bind().dialect.name == "postgresql":
-            with op.get_context().autocommit_block():
-                op.drop_index(_NEW_INDEX, table_name=_TABLE, postgresql_concurrently=True)
-        else:
-            op.drop_index(_NEW_INDEX, table_name=_TABLE)
-            _publish_schema_changes()
+        op.drop_index(_NEW_INDEX, table_name=_TABLE)
+        _publish_schema_changes()
