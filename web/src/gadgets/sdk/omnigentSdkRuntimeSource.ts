@@ -60,6 +60,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var pending = new Map();
   var watches = new Set();
   var requestCounter = 0;
+  // Pages an earlier frame read, each used by at most one watch and dropped by any write.
+  var seeds = [];
 
   function randomKey() {
     var bytes = new Uint8Array(16);
@@ -123,6 +125,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     if (data.kind === 'init' && initContext === null && data.context && typeof data.context === 'object') {
       initContext = data.context;
+      seeds = Array.isArray(data.context.cachedReads) ? data.context.cachedReads.slice() : [];
       startPermissionGuards(initContext);
       var waiters = connectWaiters;
       connectWaiters = [];
@@ -292,6 +295,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   function call(method, params, options, operationId, watchRead) {
     options = options || {};
+    if (MUTATING.indexOf(method) !== -1) {
+      seeds = [];
+    }
     if (disposed) {
       return rejected('DISPOSED', 'The Omnigent client was disposed', operationId);
     }
@@ -403,19 +409,24 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
   }
 
-  // The first page the host kept from an earlier frame's watch of this collection, or null.
-  function cachedWatchPage(name, limit) {
-    var reads = initContext && Array.isArray(initContext.cachedReads) ? initContext.cachedReads : [];
-    for (var i = 0; i < reads.length; i += 1) {
-      var read = reads[i];
+  // Takes the seed for this collection and limit: a seed serves one watch, used or not. It must
+  // hold items and not be expired by this frame's clock; otherwise the watch starts loading.
+  function takeSeed(name, limit) {
+    for (var i = 0; i < seeds.length; i += 1) {
+      var read = seeds[i];
       if (read && read.method === 'data.v1.list' && read.params && read.params.collection === name &&
-          read.params.limit === limit && read.params.cursor === undefined &&
-          read.result && Array.isArray(read.result.items) && read.result.items.length > 0) {
-        return {
-          items: read.result.items,
-          nextCursor: typeof read.result.nextCursor === 'string' ? read.result.nextCursor : null,
-          readAt: typeof read.readAt === 'string' ? read.readAt : null,
-        };
+          read.params.limit === limit && read.params.cursor === undefined) {
+        seeds.splice(i, 1);
+        var expiresAt = typeof read.expiresAt === 'string' ? Date.parse(read.expiresAt) : NaN;
+        if (read.result && Array.isArray(read.result.items) && read.result.items.length > 0 &&
+            expiresAt > Date.now()) {
+          return {
+            items: read.result.items,
+            nextCursor: typeof read.result.nextCursor === 'string' ? read.result.nextCursor : null,
+            readAt: typeof read.readAt === 'string' ? read.readAt : null,
+          };
+        }
+        return null;
       }
     }
     return null;
@@ -495,7 +506,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var snapshot = { status: 'loading', items: [], nextCursor: null, updatedAt: null, error: null };
         // A page an earlier frame of this app read with the same arguments shows at once, live
         // and marked cached, until this watch's own first read replaces or discards it.
-        var remembered = cachedWatchPage(name, limit);
+        var remembered = takeSeed(name, limit);
         if (remembered !== null) {
           snapshot = { status: 'live', items: remembered.items, nextCursor: remembered.nextCursor, updatedAt: remembered.readAt, error: null, cached: true };
         }

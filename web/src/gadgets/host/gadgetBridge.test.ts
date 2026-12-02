@@ -847,7 +847,9 @@ describe("startGadgetBridge", () => {
 
       port.fromFrame(watchList("r3"));
       await waitFor(() => expect(port.responseFor("r3")).toMatchObject({ ok: true }));
-      expect(cache.readsFor(cacheContext)).toEqual([{ ...keptPage, readAt: expect.any(String) }]);
+      expect(cache.readsFor(cacheContext)).toEqual([
+        { ...keptPage, readAt: expect.any(String), expiresAt: expect.any(String) },
+      ]);
     });
 
     it("does not keep a page the frame is refused for its size, and forgets the older one", async () => {

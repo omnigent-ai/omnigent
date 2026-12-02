@@ -215,6 +215,8 @@ export interface GadgetCachedRead {
   result: { items: unknown[]; nextCursor: string | null };
   /** When the host read it (ISO 8601). */
   readAt: string;
+  /** When the frame must stop using it (ISO 8601). */
+  expiresAt: string;
 }
 
 export interface GadgetInitMessage {

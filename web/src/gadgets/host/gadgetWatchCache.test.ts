@@ -18,7 +18,7 @@ const read = (
   collection = "cards",
   limit = 100,
   items: unknown[] = [{ id: "c1" }],
-): Omit<GadgetCachedRead, "readAt"> => ({
+): Omit<GadgetCachedRead, "readAt" | "expiresAt"> => ({
   method: "data.v1.list",
   params: { collection, limit },
   result: { items, nextCursor: null },
@@ -26,7 +26,7 @@ const read = (
 
 function stored(
   cache: ReturnType<typeof createGadgetWatchCache>,
-  entry: Omit<GadgetCachedRead, "readAt">,
+  entry: Omit<GadgetCachedRead, "readAt" | "expiresAt">,
 ) {
   cache.store(CONTEXT, entry, cache.begin(CONTEXT));
 }
@@ -36,7 +36,9 @@ describe("gadget watch cache", () => {
     const cache = createGadgetWatchCache();
     stored(cache, read());
 
-    expect(cache.readsFor(CONTEXT)).toEqual([{ ...read(), readAt: expect.any(String) }]);
+    expect(cache.readsFor(CONTEXT)).toEqual([
+      { ...read(), readAt: expect.any(String), expiresAt: expect.any(String) },
+    ]);
     const others: Partial<GadgetWatchCacheContext>[] = [
       { sessionId: "session-2" },
       { sessionId: null },
@@ -90,21 +92,32 @@ describe("gadget watch cache", () => {
 
   it("evicts the least recently used read past the per-gadget cap", () => {
     const cache = createGadgetWatchCache({ maxEntriesPerGadget: 2 });
+    const other = { ...CONTEXT, sessionId: "session-2" };
     stored(cache, read("a"));
-    stored(cache, read("b"));
+    cache.store(other, read("b"), cache.begin(other));
+    // Only the older entry is used, so FIFO would evict it and LRU evicts the other.
     cache.readsFor(CONTEXT);
-    stored(cache, read("c"));
+    cache.store(other, read("c"), cache.begin(other));
 
-    expect(cache.readsFor(CONTEXT).map((entry) => entry.params.collection)).toEqual(["b", "c"]);
+    expect(cache.readsFor(CONTEXT).map((entry) => entry.params.collection)).toEqual(["a"]);
+    expect(cache.readsFor(other).map((entry) => entry.params.collection)).toEqual(["c"]);
+  });
+
+  it("gives each read an expiry one lifetime after it was stored", () => {
+    const cache = createGadgetWatchCache({ ttlMs: 60_000 }, () =>
+      Date.parse("2026-01-02T03:04:05.000Z"),
+    );
+    stored(cache, read());
+    expect(cache.readsFor(CONTEXT)[0].expiresAt).toBe("2026-01-02T03:05:05.000Z");
   });
 
   it("keeps the total under the byte cap, dropping the oldest, and refuses one oversized read", () => {
     const big = (name: string) => read(name, 100, ["x".repeat(400)]);
-    const cache = createGadgetWatchCache({ maxBytes: 1_100 });
+    const cache = createGadgetWatchCache({ maxBytes: 1_300 });
     stored(cache, big("a"));
     stored(cache, big("b"));
     stored(cache, big("c"));
-    expect(cache.size().bytes).toBeLessThanOrEqual(1_100);
+    expect(cache.size().bytes).toBeLessThanOrEqual(1_300);
     expect(cache.readsFor(CONTEXT).map((entry) => entry.params.collection)).toEqual(["b", "c"]);
 
     stored(cache, read("huge", 100, ["y".repeat(2_000)]));

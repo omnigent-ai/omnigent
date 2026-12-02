@@ -303,7 +303,7 @@ describe("GadgetFrame", () => {
       expect(initFor({ sessionId: "session-1" })).not.toHaveProperty("cachedReads");
       keep();
       expect(initFor({ sessionId: "session-1" }).cachedReads).toEqual([
-        { ...page, readAt: expect.any(String) },
+        { ...page, readAt: expect.any(String), expiresAt: expect.any(String) },
       ]);
     });
 
@@ -311,6 +311,9 @@ describe("GadgetFrame", () => {
       keep({ ...frameContext, sessionId: "session-2" });
       keep({ ...frameContext, viewerId: "7" });
       keep({ ...frameContext, capabilities: ["data.read", "data.write"] });
+      keep({ ...frameContext, appId: "app-2" });
+      keep({ ...frameContext, revisionId: "rev-2" });
+      keep({ ...frameContext, permissions: { writeData: false, publish: false } });
       expect(initFor({ sessionId: "session-1" })).not.toHaveProperty("cachedReads");
       expect(initFor({})).not.toHaveProperty("cachedReads");
       keep({ ...frameContext, sessionId: null });

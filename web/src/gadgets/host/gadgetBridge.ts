@@ -584,6 +584,12 @@ export function toWireError(error: unknown): GadgetWireError {
   return { code: "INTERNAL", message: "The request failed." };
 }
 
+/** Whether a response may be sent; the cache keeps only pages the frame receives. */
+function fitsMessageBudget(message: GadgetResponseMessage): boolean {
+  const size = serializedByteLength(message);
+  return size !== undefined && size <= GADGET_LIMITS.maxMessageBytes;
+}
+
 function isKeptWatchRead(
   message: GadgetRequestMessage,
   rpcParams: Record<string, unknown>,
@@ -626,8 +632,7 @@ export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBrid
     if (closed) {
       return;
     }
-    const size = serializedByteLength(message);
-    if (message.ok && (size === undefined || size > GADGET_LIMITS.maxMessageBytes)) {
+    if (message.ok && !fitsMessageBudget(message)) {
       respond({
         v: GADGET_PROTOCOL_VERSION,
         kind: "response",
@@ -794,14 +799,14 @@ export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBrid
       if (keeping && keptRead) {
         const page = sdkResult as GadgetCachedRead["result"];
         // Keep it only when the frame will receive it: an oversized page is refused below.
-        const size = serializedByteLength({
+        const response: GadgetResponseMessage = {
           v: GADGET_PROTOCOL_VERSION,
           kind: "response",
           id: message.id,
           ok: true,
           result: sdkResult,
-        });
-        if (size !== undefined && size <= GADGET_LIMITS.maxMessageBytes) {
+        };
+        if (fitsMessageBudget(response)) {
           keeping.cache.store(keeping.context, { ...keptRead, result: page }, token);
         } else {
           keeping.cache.drop(keeping.context, keptRead);

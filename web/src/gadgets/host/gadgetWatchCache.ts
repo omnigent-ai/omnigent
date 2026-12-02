@@ -72,7 +72,7 @@ export interface GadgetWatchCache {
   /** Keeps a read, stamped with the time it was stored; a page with no items is not kept. */
   store: (
     context: GadgetWatchCacheContext,
-    read: Omit<GadgetCachedRead, "readAt">,
+    read: Omit<GadgetCachedRead, "readAt" | "expiresAt">,
     token: string,
   ) => void;
   /** Forgets one read, for example after its fresh read failed. */
@@ -158,7 +158,12 @@ export function createGadgetWatchCache(
       remove(key);
       // An empty page is never served: gadget code may create defaults when it sees one.
       if (read.result.items.length === 0) return;
-      const stamped: GadgetCachedRead = { ...read, readAt: new Date(now()).toISOString() };
+      const stored = now();
+      const stamped: GadgetCachedRead = {
+        ...read,
+        readAt: new Date(stored).toISOString(),
+        expiresAt: new Date(stored + ttlMs).toISOString(),
+      };
       const bytes = serializedByteLength(stamped);
       if (bytes === undefined || bytes > maxBytes) return;
       entries.set(key, {

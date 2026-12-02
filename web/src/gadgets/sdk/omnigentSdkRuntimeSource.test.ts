@@ -672,6 +672,7 @@ describe("omnigent SDK runtime", () => {
             params: { collection: "cards", limit: 100 },
             result: { items: [{ id: "c1" }], nextCursor: "n1" },
             readAt: "2026-01-02T03:04:05.000Z",
+            expiresAt: "2999-01-01T00:00:00.000Z",
           },
         ],
       };
@@ -725,6 +726,7 @@ describe("omnigent SDK runtime", () => {
               params: { collection: "cards", limit: 100 },
               result: { items: [], nextCursor: null },
               readAt: "2026-01-02T03:04:05.000Z",
+              expiresAt: "2999-01-01T00:00:00.000Z",
             },
           ],
         }));
@@ -732,6 +734,85 @@ describe("omnigent SDK runtime", () => {
         expect(snapshots).toEqual([
           { status: "loading", items: [], nextCursor: null, updatedAt: null, error: null },
         ]);
+      });
+
+      const startCards = () =>
+        client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      const answerPoll = async (result: unknown) => {
+        respond(hostPort, { id: lastRequestId(hostPort), ...(result as object) });
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      const emptyLoading = {
+        status: "loading",
+        items: [],
+        nextCursor: null,
+        updatedAt: null,
+        error: null,
+      };
+
+      it("gives the seed to one watch only, so a recreated watch starts loading", async () => {
+        const first = startCards();
+        await answerPoll({ ok: true, result: { items: [{ id: "c2" }], nextCursor: null } });
+        first.dispose();
+        snapshots.length = 0;
+        startCards();
+        expect(snapshots).toEqual([emptyLoading]);
+      });
+
+      it.each([
+        ["a delete", () => client.data.collection("cards").delete("c1", { ifVersion: "v1" })],
+        ["a create", () => client.data.collection("cards").create({ title: "t" })],
+        [
+          "a replace",
+          () => client.data.collection("cards").replace("c1", { title: "t" }, { ifVersion: "v1" }),
+        ],
+      ])("drops every seed once the client sends %s", async (_label, write) => {
+        void write().catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(0);
+        startCards();
+        expect(snapshots).toEqual([emptyLoading]);
+      });
+
+      it("does not seed a watch started after a failed first read or a fresh empty page", async () => {
+        const first = startCards();
+        await answerPoll({ ok: false, error: { code: "UNAVAILABLE", message: "down" } });
+        first.dispose();
+        snapshots.length = 0;
+        startCards();
+        expect(snapshots).toEqual([emptyLoading]);
+
+        const empty = startCards();
+        await answerPoll({ ok: true, result: { items: [], nextCursor: null } });
+        empty.dispose();
+        snapshots.length = 0;
+        startCards();
+        expect(snapshots).toEqual([emptyLoading]);
+      });
+
+      it("ignores a seed that expired before the watch started", async () => {
+        vi.setSystemTime(new Date("2999-01-01T00:00:01.000Z"));
+        startCards();
+        expect(snapshots).toEqual([emptyLoading]);
+      });
+
+      it.each([[undefined], ["soon"]])("ignores a seed whose expiry is %s", async (expiresAt) => {
+        const runtime = loadRuntime();
+        const seed = { ...cachedContext.cachedReads?.[0], expiresAt } as never;
+        ({ client, hostPort } = await connected(runtime, {
+          ...cachedContext,
+          cachedReads: [seed],
+        }));
+        startCards();
+        expect(snapshots).toEqual([emptyLoading]);
+      });
+
+      it("spends a seed only on the watch with its collection and limit", () => {
+        client.data.collection("notes").watch((snapshot) => snapshots.push(snapshot));
+        client.data
+          .collection("cards")
+          .watch((snapshot) => snapshots.push(snapshot), { limit: 10 });
+        startCards();
+        expect(snapshots.map((snapshot) => snapshot.cached)).toEqual([undefined, undefined, true]);
       });
 
       it("matches only the same collection and limit", () => {
