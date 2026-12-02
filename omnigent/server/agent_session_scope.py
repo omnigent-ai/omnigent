@@ -202,16 +202,38 @@ class AgentSessionScope:
         ):
             raise OmnigentError("This agent cannot change that session", code=ErrorCode.FORBIDDEN)
 
-    def require_automation(self, connection: HTTPConnection, session_id: str | None) -> None:
+    def require_automation(
+        self,
+        connection: HTTPConnection,
+        session_id: str | None,
+        project_id: str | None = None,
+        *,
+        rrule: str | None = None,
+    ) -> bool:
         """Scoped agents may schedule only a session whose scope can be checked."""
+        restricted = self.source(connection) is not None
         if session_id is not None:
             self.require(connection, session_id)
-        elif self.source(connection) is not None:
+        elif restricted:
             # Deferred creation has no persisted origin to enforce when the task fires.
             raise OmnigentError(
                 "Project-scoped agents can only manage automations that continue a session",
                 code=ErrorCode.FORBIDDEN,
             )
+
+        if restricted and project_id is not None:
+            self.project_for_create(connection, None, project_id, True)
+        if restricted and rrule is not None:
+            from omnigent.server.scheduled.rrule import is_one_time_rule
+
+            if not is_one_time_rule(rrule):
+                raise OmnigentError(
+                    "Project-scoped agents can only edit one-time automations "
+                    "for an existing session; "
+                    "ask the owner to manage recurring automations",
+                    code=ErrorCode.FORBIDDEN,
+                )
+        return restricted
 
     def hidden_ids(self, connection: HTTPConnection, conversations: list[Any]) -> set[str]:
         if not agent_scope_enabled(connection):
@@ -378,12 +400,23 @@ async def require_session_scope(
         )
 
 
-async def require_automation_scope(connection: HTTPConnection, session_id: str | None) -> None:
+async def require_automation_scope(
+    connection: HTTPConnection,
+    session_id: str | None,
+    project_id: str | None = None,
+    *,
+    rrule: str | None = None,
+) -> bool:
     """Check a scheduled target, including tasks that would create a new session."""
     if agent_scope_enabled(connection):
-        await asyncio.to_thread(
-            connection.app.state.agent_session_scope.require_automation, connection, session_id
+        return await asyncio.to_thread(
+            connection.app.state.agent_session_scope.require_automation,
+            connection,
+            session_id,
+            project_id,
+            rrule=rrule,
         )
+    return False
 
 
 async def scope_session_create(connection: HTTPConnection, body: Any) -> None:

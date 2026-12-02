@@ -562,7 +562,10 @@ async def test_delivery_log_failure_does_not_fail_the_run(store, monkeypatch) ->
 # A one-time task (a reminder) is already completed with no next run when its claimed
 # run continues the session; delivery and settlement must work the same.
 @pytest.mark.parametrize("one_time", [False, True])
-async def test_continued_session_fire_runs_on_the_claimed_run(store, one_time) -> None:
+@pytest.mark.parametrize("missing_pinned", [False, True])
+async def test_continued_session_fire_runs_on_the_claimed_run(
+    store, one_time, missing_pinned
+) -> None:
     claimed = _claim(store, one_time=one_time, session_mode="continue", session_id=_CONV_ID)
     if one_time:
         settled = store.get(claimed.task.id)
@@ -575,12 +578,20 @@ async def test_continued_session_fire_runs_on_the_claimed_run(store, one_time) -
     async def dispatch(conv: Any, task: ScheduledTask) -> None:
         seen.append((conv.id, store.list_runs(task.id)[0][0]))
 
+    if missing_pinned:
+        conversations.existing.clear()
+        claimed.lease.run.trigger_key = f"manual:{uuid.uuid4().hex}:session:{_CONV_ID}"
     executor = ClaimedRunExecutor(
         _deps(store, conversation_store=conversations), launch_dispatch=dispatch
     )
     await executor.fire(claimed.task, claimed.lease)
 
     assert conversations.created == []
+    if missing_pinned:
+        assert seen == []
+        [run] = _runs(store, claimed.task)
+        assert (run.status, run.error_code) == ("failed", "continued_session_missing")
+        return
     # The session goes on the run only once the prompt is delivered, so recovery
     # of an interrupted send fails the run instead of judging an earlier turn.
     assert [(conv_id, run.status, run.conversation_id) for conv_id, run in seen] == [
