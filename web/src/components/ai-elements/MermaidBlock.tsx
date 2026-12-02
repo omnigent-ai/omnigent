@@ -3,7 +3,16 @@ import { useMarkFullscreenOverlayOpen } from "@/hooks/useMarkFullscreenOverlayOp
 import { getEmbedRoot } from "@/lib/host";
 import { cn } from "@/lib/utils";
 import type { ComponentProps, ReactNode, RefObject } from "react";
-import { cloneElement, isValidElement, useCallback, useEffect, useRef, useState } from "react";
+import {
+  cloneElement,
+  createContext,
+  isValidElement,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 
 // Streamdown portals fullscreen to document.body, outside the embed's scoped CSS.
@@ -29,18 +38,17 @@ export function isMermaidPre(children: ReactNode): boolean {
   );
 }
 
-// Reuse the sanitized inline SVG without rerunning Mermaid or copying toolbar icons.
-function MermaidFullscreen({ blockRef }: { blockRef: RefObject<HTMLDivElement | null> }) {
+// The rendered diagram is Mermaid's own <svg id="mermaid-…"> — scope to it so
+// we don't clone a toolbar/zoom-control icon (all 16×16 <svg>s in the block).
+const DIAGRAM_SVG = 'svg[id^="mermaid-"]';
+
+const MermaidFullscreenContext = createContext<((svgMarkup: string) => void) | null>(null);
+
+// Holds the fullscreen view above its diagrams so it stays open when their blocks remount.
+export function MermaidFullscreenScope({ children }: { children: ReactNode }) {
   const [svgMarkup, setSvgMarkup] = useState<string | null>(null);
   const close = useCallback(() => setSvgMarkup(null), []);
   useMarkFullscreenOverlayOpen(svgMarkup != null);
-
-  const openFullscreen = useCallback(() => {
-    // The rendered diagram is Mermaid's own <svg id="mermaid-…"> — scope to it so
-    // we don't clone a toolbar/zoom-control icon (all 16×16 <svg>s in the block).
-    const svg = blockRef.current?.querySelector('svg[id^="mermaid-"]');
-    setSvgMarkup(svg ? svg.outerHTML : null);
-  }, [blockRef]);
 
   useEffect(() => {
     if (svgMarkup == null) return;
@@ -91,20 +99,41 @@ function MermaidFullscreen({ blockRef }: { blockRef: RefObject<HTMLDivElement | 
       : null;
 
   return (
-    <>
-      <Button
-        aria-label="View fullscreen"
-        className="size-6 bg-sidebar/80 text-muted-foreground hover:bg-sidebar/80 hover:text-foreground dark:hover:bg-sidebar/80 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur"
-        onClick={openFullscreen}
-        size="icon-sm"
-        title="View fullscreen"
-        type="button"
-        variant="ghost"
-      >
-        <FullscreenIcon />
-      </Button>
+    <MermaidFullscreenContext.Provider value={setSvgMarkup}>
+      {children}
       {overlay}
-    </>
+    </MermaidFullscreenContext.Provider>
+  );
+}
+
+// Reuse the sanitized inline SVG without rerunning Mermaid or copying toolbar icons.
+function MermaidFullscreenButton({ blockRef }: { blockRef: RefObject<HTMLDivElement | null> }) {
+  const showFullscreen = useContext(MermaidFullscreenContext);
+  // A click while the block is still drawing (as a remounted block redraws) opens once drawn.
+  const [waiting, setWaiting] = useState(false);
+  const openDrawn = useCallback(() => {
+    const svg = blockRef.current?.querySelector(DIAGRAM_SVG);
+    if (svg) showFullscreen?.(svg.outerHTML);
+    return svg != null;
+  }, [blockRef, showFullscreen]);
+  const onDrawn = useCallback(() => {
+    setWaiting(false);
+    openDrawn();
+  }, [openDrawn]);
+  useMermaidDrawn(blockRef, waiting ? onDrawn : undefined);
+
+  return (
+    <Button
+      aria-label="View fullscreen"
+      className="size-6 bg-sidebar/80 text-muted-foreground hover:bg-sidebar/80 hover:text-foreground dark:hover:bg-sidebar/80 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur"
+      onClick={() => setWaiting(!openDrawn())}
+      size="icon-sm"
+      title="View fullscreen"
+      type="button"
+      variant="ghost"
+    >
+      <FullscreenIcon />
+    </Button>
   );
 }
 
@@ -143,14 +172,16 @@ export function MermaidBlock({
 }) {
   const blockRef = useRef<HTMLDivElement>(null);
   useMermaidDrawn(blockRef, onDrawn);
-  return (
+  const scoped = useContext(MermaidFullscreenContext) !== null;
+  const content = (
     <div ref={blockRef} className={cn("chat-mermaid relative", className)}>
       {block}
       <div className="absolute top-2 right-2 z-20 flex items-center rounded-md border border-sidebar bg-sidebar/80 px-1.5 py-1 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur">
-        <MermaidFullscreen blockRef={blockRef} />
+        <MermaidFullscreenButton blockRef={blockRef} />
       </div>
     </div>
   );
+  return scoped ? content : <MermaidFullscreenScope>{content}</MermaidFullscreenScope>;
 }
 
 function MermaidPre({ children }: ComponentProps<"pre">) {

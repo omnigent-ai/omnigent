@@ -54,7 +54,13 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { MarkdownErrorBoundary } from "./MarkdownErrorBoundary";
 import { mermaidOptionsForTheme } from "./MermaidError";
-import { FullscreenIcon, isMermaidPre, MermaidBlock, MERMAID_NO_FULLSCREEN } from "./MermaidBlock";
+import {
+  FullscreenIcon,
+  isMermaidPre,
+  MermaidBlock,
+  MermaidFullscreenScope,
+  MERMAID_NO_FULLSCREEN,
+} from "./MermaidBlock";
 
 import {
   CHAT_LINK_SAFETY,
@@ -859,26 +865,27 @@ export const MessageResponse = memo(
               <ChartFenceContext.Provider value={renderCharts}>
                 {/* Streamdown is memoized and its comparator ignores the mermaid prop,
               so remount on theme change to recolor already-rendered diagrams. */}
-                <Streamdown
-                  key={themeMode}
-                  // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
-                  className={cn(
-                    "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
-                    className,
-                  )}
-                  plugins={STREAMDOWN_PLUGINS}
-                  // Let links open on a plain click (and cmd/ctrl-click in a new tab)
-                  // instead of Streamdown's default "Open external link?" modal.
-                  linkSafety={CHAT_LINK_SAFETY}
-                  {...props}
-                  BlockComponent={StreamingTextBlock}
-                  components={messageComponents}
-                  controls={messageControls}
-                  mermaid={mermaidOptions}
-                  remarkPlugins={remarkPlugins}
-                  // Block remote image fetches that can exfiltrate data through URLs.
-                  rehypePlugins={rehypePlugins}
-                />
+                <MermaidFullscreenScope key={themeMode}>
+                  <Streamdown
+                    // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
+                    className={cn(
+                      "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+                      className,
+                    )}
+                    plugins={STREAMDOWN_PLUGINS}
+                    // Let links open on a plain click (and cmd/ctrl-click in a new tab)
+                    // instead of Streamdown's default "Open external link?" modal.
+                    linkSafety={CHAT_LINK_SAFETY}
+                    {...props}
+                    BlockComponent={StreamingTextBlock}
+                    components={messageComponents}
+                    controls={messageControls}
+                    mermaid={mermaidOptions}
+                    remarkPlugins={remarkPlugins}
+                    // Block remote image fetches that can exfiltrate data through URLs.
+                    rehypePlugins={rehypePlugins}
+                  />
+                </MermaidFullscreenScope>
               </ChartFenceContext.Provider>
             </StreamingTextContext.Provider>
           </LocalReviewCommentRendererContext.Provider>

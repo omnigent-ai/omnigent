@@ -499,6 +499,115 @@ describe("BlockRenderer dispatch", () => {
     expect(container.querySelector("[data-footnote-ref]")).toHaveTextContent("1");
   });
 
+  describe("a streamed reply's diagram fullscreen view", () => {
+    const originalGetBBox = Object.getOwnPropertyDescriptor(SVGElement.prototype, "getBBox");
+    beforeEach(() => {
+      // Streamdown draws a diagram only once it is reported visible; jsdom has no SVG layout.
+      vi.stubGlobal(
+        "IntersectionObserver",
+        class {
+          private readonly callback: IntersectionObserverCallback;
+          constructor(callback: IntersectionObserverCallback) {
+            this.callback = callback;
+          }
+          observe(target: Element) {
+            this.callback(
+              [{ isIntersecting: true, target } as IntersectionObserverEntry],
+              this as unknown as IntersectionObserver,
+            );
+          }
+          unobserve() {}
+          disconnect() {}
+          takeRecords() {
+            return [];
+          }
+        },
+      );
+      Object.defineProperty(SVGElement.prototype, "getBBox", {
+        configurable: true,
+        value: () => ({ x: 0, y: 0, width: 100, height: 40 }),
+      });
+    });
+    afterEach(() => {
+      cleanup();
+      vi.unstubAllGlobals();
+      if (originalGetBBox) Object.defineProperty(SVGElement.prototype, "getBBox", originalGetBBox);
+      else delete (SVGElement.prototype as { getBBox?: unknown }).getBBox;
+    });
+
+    const renderSettlingReply = async (tail: string) => {
+      const text = `Flow:\n\n\`\`\`mermaid\nflowchart LR\n  Alpha --> Beta\n\`\`\`\n\nDone.${tail}`;
+      const queryClient = new QueryClient();
+      const view = (sessionStatus: "running" | "idle") => (
+        <TestProviders queryClient={queryClient} fileViewerContext={FILE_VIEWER_NOOP}>
+          <BlockRenderer
+            items={[
+              {
+                kind: "text",
+                itemId: sessionStatus === "idle" ? "t1" : null,
+                text,
+                final: sessionStatus === "idle",
+                streamKey: "text#0",
+              },
+            ]}
+            sessionStatus={sessionStatus}
+          />
+        </TestProviders>
+      );
+      const { container, rerender } = render(view("running"));
+      await waitFor(() => expect(container.querySelector('svg[id^="mermaid-"]')).not.toBeNull(), {
+        timeout: 10_000,
+      });
+      return { settle: () => rerender(view("idle")) };
+    };
+    const settleRenders = () =>
+      act(
+        () =>
+          new Promise((resolve) => {
+            setTimeout(resolve, 500);
+          }),
+      );
+    const replies = [
+      ["a plain reply", ""],
+      [
+        "a reply with a reference link",
+        "\n\nSee the [guide][docs].\n\n[docs]: https://example.com/docs",
+      ],
+    ];
+
+    it.each(replies)(
+      "stays open as %s settles",
+      async (_case, tail) => {
+        const { settle } = await renderSettlingReply(tail);
+        fireEvent.click(screen.getByTitle("View fullscreen"));
+        expect(screen.getByTitle("Exit fullscreen")).toBeInTheDocument();
+
+        settle();
+        await settleRenders();
+        expect(screen.queryByTitle("Exit fullscreen")).toBeInTheDocument();
+        expect(
+          document.querySelector('[data-fullscreen-overlay] svg[id^="mermaid-"]'),
+        ).not.toBeNull();
+      },
+      15_000,
+    );
+
+    it.each(replies)(
+      "opens when clicked as %s settles",
+      async (_case, tail) => {
+        const { settle } = await renderSettlingReply(tail);
+        settle();
+        fireEvent.click(screen.getByTitle("View fullscreen"));
+        await settleRenders();
+        expect(screen.queryByTitle("Exit fullscreen")).toBeInTheDocument();
+        expect(
+          document.querySelector('[data-fullscreen-overlay] svg[id^="mermaid-"]'),
+        ).not.toBeNull();
+      },
+      15_000,
+    );
+  });
+
   it.each([
     ["a definition", "See [a][docs].\n\n[docs]: https://example.com", true],
     ["no space after the colon", "[docs]:/docs", true],
