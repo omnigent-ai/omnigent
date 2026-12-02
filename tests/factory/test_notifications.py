@@ -37,6 +37,7 @@ from omnigent.factory.stages import REVIEW_STAGE_SETTING
 from omnigent.factory.ticket_store import (
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_DIGEST,
+    NOTIFICATION_HANDOFF_PENDING,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
@@ -354,8 +355,11 @@ async def test_delivered_text_is_fenced_and_cant_close_its_block(board: _Board) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
 async def test_comments_default_to_the_human_from_the_router_and_answering_workers(
     board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupted: bool,
 ) -> None:
     project = board.project()
     lead = board.lead(project)
@@ -389,6 +393,31 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
     )
     assert (audience(worker), audience(other)) == ("human", "agents")
     board.comment(project, ticket, "Europe.")
+    assert audience(worker) == "agents"
+
+    await board.worker.run_pass()
+    board.comment(project, ticket, "Why did it happen again?")
+    replies: list[str] = []
+    should_fail = interrupted
+
+    async def reply_during_delivery(session: Any, text: str, **options: Any) -> bool:
+        nonlocal should_fail
+        assert board.factory.tickets.awaiting_worker(project.id, ticket)
+        if should_fail:
+            should_fail = False
+            raise RuntimeError("Delivery interrupted before acceptance")
+        replies.append(audience(worker, "The cache was cold again."))
+        return await board.sent(session, text, **options)
+
+    monkeypatch.setattr(board.worker, "_deliver", reply_during_delivery)
+    if interrupted:
+        assert await board.worker.run_pass()
+        assert board.states(project, ticket)[-1] == NOTIFICATION_HANDOFF_PENDING
+        board.worker = FactoryNotifications(board.factory, reply_during_delivery)
+    await board.worker.run_pass()
+    assert replies == ["human"]
+    assert board.states(project, ticket)[-2] == NOTIFICATION_QUEUED
+    assert not board.factory.tickets.awaiting_worker(project.id, ticket)
     assert audience(worker) == "agents"
 
 
@@ -647,7 +676,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         await asyncio.wait_for(scanned.wait(), 2)
     board.comment(project, ticket, "Please continue")
     assert await writer.run_pass()
-    assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+    assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
     assert lead not in board.sent.to()
     if recovery == "startup":
         receiver.start(turn_end_enabled=lambda: True)

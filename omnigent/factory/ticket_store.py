@@ -55,6 +55,8 @@ NOTIFICATION_SKIPPED = 2
 NOTIFICATION_DIGEST = 3
 NOTIFICATION_AWAITING_WORKER = 4
 NOTIFICATION_ESCALATED = 5
+# A worker may answer during delivery; keep the handoff retryable until it settles.
+NOTIFICATION_HANDOFF_PENDING = 6
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
 NOTIFICATION_STATES = frozenset(
@@ -65,6 +67,7 @@ NOTIFICATION_STATES = frozenset(
         NOTIFICATION_DIGEST,
         NOTIFICATION_AWAITING_WORKER,
         NOTIFICATION_ESCALATED,
+        NOTIFICATION_HANDOFF_PENDING,
     }
 )
 
@@ -821,9 +824,9 @@ class SqlAlchemyProjectTicketStore:
         event: TicketEvent,
         state: int,
         *,
-        expected: int | None = None,
+        expected: int | tuple[int, ...] | None = None,
     ) -> bool:
-        """Move *event* to *state*, only from *expected* when given; returns whether it moved.
+        """Move *event* to *state* from any *expected* state; return whether it moved.
 
         Addresses the event by its full key, including its workspace, so the
         cross-workspace worker can call it.
@@ -831,8 +834,10 @@ class SqlAlchemyProjectTicketStore:
         :raises TicketStoreError: When *state* or *expected* is not in :data:`NOTIFICATION_STATES`.
         """
         _require_state(state)
-        if expected is not None:
-            _require_state(expected)
+        expected_states = (expected,) if isinstance(expected, int) else expected
+        if expected_states is not None:
+            for expected_state in expected_states:
+                _require_state(expected_state)
 
         def write(session: Session) -> bool:
             row = session.get(
@@ -840,7 +845,9 @@ class SqlAlchemyProjectTicketStore:
                 (event.workspace_id, event.project_id, event.ticket_id, event.id),
                 with_for_update=True,
             )
-            if row is None or (expected is not None and row.notification_state != expected):
+            if row is None or (
+                expected_states is not None and row.notification_state not in expected_states
+            ):
                 return False
             row.notification_state = state
             return True
@@ -1073,7 +1080,9 @@ def _latest_event_query(key: tuple[int, str, str], kind: str) -> Any:
 def _awaiting_filter(key: tuple[int, str, str]) -> tuple[Any, ...]:
     workspace_id, project, ticket = key
     return (
-        SqlProjectTicketEvent.notification_state == NOTIFICATION_AWAITING_WORKER,
+        SqlProjectTicketEvent.notification_state.in_(
+            (NOTIFICATION_AWAITING_WORKER, NOTIFICATION_HANDOFF_PENDING)
+        ),
         SqlProjectTicketEvent.workspace_id == workspace_id,
         SqlProjectTicketEvent.project_id == project,
         SqlProjectTicketEvent.ticket_id == ticket,

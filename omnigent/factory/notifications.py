@@ -14,9 +14,9 @@ while Factory is on for that owner and the project has turned it on. Each turn a
 the event's author, at the level they hold when it's delivered: a comment never lets
 the agent that gets it do more than its author could. An author who has lost access
 gets the event ``SKIPPED``. Other projects'
-events are ``SKIPPED``, so they never fill a page. An event leaves ``PENDING`` only
-once, and a turn saved for it is keyed by the event and session, so a pass repeated
-after a crash, or on another server, delivers it once.
+events are ``SKIPPED``, so they never fill a page. Worker handoffs become answerable
+before delivery and remain retryable until settled. Turns use stable event/session
+keys, so retries after a crash or on another server do not duplicate delivery.
 
 The worker recovers pending events at startup and periodically, and ticket writes
 and turn ends wake it sooner. Every pass checks the deployment-wide gate before
@@ -61,6 +61,7 @@ from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.ticket_store import (
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_DIGEST,
+    NOTIFICATION_HANDOFF_PENDING,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
@@ -234,7 +235,7 @@ class FactoryNotifications:
                 return False
             page = await asyncio.to_thread(
                 self._runtime.tickets.pending_notifications,
-                (NOTIFICATION_PENDING,),
+                (NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
                 after=self._cursor,
             )
             for (workspace_id, project_id), events in groupby(
@@ -283,7 +284,7 @@ class FactoryNotifications:
                 self._runtime.tickets.set_notification_state,
                 event,
                 state,
-                expected=NOTIFICATION_PENDING,
+                expected=(NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
             )
 
     async def _event(self, project: Project, event: TicketEvent) -> int | None:
@@ -300,7 +301,22 @@ class FactoryNotifications:
                 project.id,
             )
             return NOTIFICATION_SKIPPED
+        handoff_started = False
         for tier in plan.tiers:
+            if (
+                not handoff_started
+                and event.kind == "comment"
+                and event.actor.session_id is None
+                and any(delivery.worker for delivery in tier)
+            ):
+                handoff_started = await asyncio.to_thread(
+                    self._runtime.tickets.set_notification_state,
+                    event,
+                    NOTIFICATION_HANDOFF_PENDING,
+                    expected=(NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
+                )
+                if not handoff_started:
+                    return None
             taken: list[_Delivery] = []
             pending = False
             for delivery in tier:
