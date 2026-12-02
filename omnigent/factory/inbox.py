@@ -37,7 +37,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.seen import CC_MAX_AGE_SECONDS, SEEN_ROWS_PAGE_MAX, SeenState
 from omnigent.factory.ticket_store import TICKET_PAGE_MAX, Ticket, parse_id
 from omnigent.runtime.telemetry import telemetry_enabled
-from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, level_satisfies
+from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
 
 _logger = logging.getLogger(__name__)
 
@@ -55,7 +55,7 @@ def _reader(caller: FactoryCaller) -> str:
 def _require_reader(caller: FactoryCaller) -> None:
     if caller.user_id is None and caller.project.user_id is not None:
         raise OmnigentError("Sign in to work on this board", code=ErrorCode.FORBIDDEN)
-    if not level_satisfies(caller.level, LEVEL_READ):
+    if caller.level < LEVEL_READ:
         raise OmnigentError("This needs Viewer access to the project", code=ErrorCode.FORBIDDEN)
 
 

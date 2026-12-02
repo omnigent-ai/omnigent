@@ -20,7 +20,7 @@ from omnigent.factory import inbox
 from omnigent.factory.seen import SeenState, SqlAlchemyFactorySeenStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT
+from omnigent.server.auth import LEVEL_EDIT
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_routes import (
@@ -64,7 +64,7 @@ async def _inbox(client: httpx.AsyncClient, headers: dict[str, str]) -> list[tup
 
 async def test_a_cc_waits_in_the_inbox_until_it_is_read(board: Any, db_uri: str) -> None:
     client, project_id, url = board
-    _share(db_uri, project_id, LEVEL_COMMENT)
+    _share(db_uri, project_id, LEVEL_EDIT)
     ticket = _ok(await client.post(url, json={"title": "Copy"}, headers=AS_ALICE))["id"]
     comment = _ok(
         await client.post(
@@ -144,7 +144,7 @@ async def test_a_failed_inbox_update_doesnt_fail_the_write(
     _share(db_uri, project_id, LEVEL_EDIT)
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None
-    SqlProjectShareProvider(db_uri).grant(project, CAROL, LEVEL_COMMENT, actor=ALICE)
+    SqlProjectShareProvider(db_uri).grant(project, CAROL, LEVEL_EDIT, actor=ALICE)
     ticket = _ok(await client.post(url, json={"title": "Bob's"}, headers=AS_BOB))["id"]
     # Bob's row can't be written; everyone else's can.
     original = SqlAlchemyFactorySeenStore.update
@@ -186,7 +186,7 @@ async def test_the_inbox_rechecks_access_and_reads_a_bounded_set_of_tickets(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, project_id, url = board
-    _share(db_uri, project_id, LEVEL_COMMENT)
+    _share(db_uri, project_id, LEVEL_EDIT)
     tickets = []
     for index in range(3):
         ticket = _ok(await client.post(url, json={"title": f"t{index}"}, headers=AS_ALICE))["id"]
@@ -206,7 +206,7 @@ async def test_the_inbox_rechecks_access_and_reads_a_bounded_set_of_tickets(
 
 async def test_people_mark_what_they_have_read(board: Any, db_uri: str) -> None:
     client, project_id, url = board
-    _share(db_uri, project_id, LEVEL_COMMENT)
+    _share(db_uri, project_id, LEVEL_EDIT)
     ticket = _ok(await client.post(url, json={"title": "Read me"}, headers=AS_ALICE))["id"]
     read_state = f"/v1/projects/{project_id}/read-state"
     [state] = _ok(await client.get(read_state, headers=AS_BOB))["data"]
@@ -233,7 +233,7 @@ async def test_people_mark_what_they_have_read(board: Any, db_uri: str) -> None:
 
 async def test_deleting_the_project_removes_everyones_read_state(board: Any, db_uri: str) -> None:
     client, project_id, url = board
-    _share(db_uri, project_id, LEVEL_COMMENT)
+    _share(db_uri, project_id, LEVEL_EDIT)
     ticket = _ok(await client.post(url, json={"title": "t"}, headers=AS_ALICE))["id"]
     for headers in (AS_ALICE, AS_BOB):
         _ok(await client.post(f"{url}/{ticket}/seen", json={"position": 0}, headers=headers))
