@@ -18,8 +18,9 @@ from starlette.requests import HTTPConnection, Request
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import AuthProvider
+from omnigent.server.auth import LEVEL_READ, AuthProvider
 from omnigent.server.feature_flags import factory_enabled
+from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._agent_origin import (
     is_agent_connection,
     resolve_agent_origin,
@@ -187,6 +188,15 @@ class AgentSessionScope:
         if target is None:
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if self.hidden(target, source, cache):
+            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+        if self._permission_store is not None and not check_session_access(
+            self._owner(connection),
+            target.id,
+            LEVEL_READ,
+            self._permission_store,
+            self._conversations,
+            conversation=target,
+        ):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if operation == "read":
             return
