@@ -480,6 +480,13 @@ def test_registry_codes_are_unique_and_clear_of_the_reserved_codes() -> None:
     assert kinds.LEASE_QUEUE_CODE not in queue_codes
 
 
+def test_registered_streams_fit_within_the_unknown_stream_retention() -> None:
+    assert all(
+        stream.ttl_days <= beta_store.UNKNOWN_STREAM_TTL_DAYS
+        for stream in kinds.EVENT_STREAMS.values()
+    )
+
+
 def test_only_factory_code_imports_the_beta_package() -> None:
     package_root = Path(omnigent.__file__).parent
     factory = package_root / "factory"
