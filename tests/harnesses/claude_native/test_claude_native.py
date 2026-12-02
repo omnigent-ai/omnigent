@@ -14218,6 +14218,7 @@ def test_connect_fallback_prefers_ucode_state(
                 env={
                     "ANTHROPIC_BASE_URL": base_url,
                     "ANTHROPIC_CUSTOM_HEADERS": "User-Agent: ucode/0.1.0 claude/2.1.0",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-5-5[1m]",
                     "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "0",
                 },
             )
@@ -14247,6 +14248,30 @@ def test_connect_fallback_prefers_ucode_state(
     # But the bearer is still our own broker command, not ucode's.
     assert config.api_key_helper is not None
     assert "omnigent.host.databricks_credential token" in config.api_key_helper
+
+    # The admin's default in managed settings replaces state.json's model choices.
+    provider_sonnet = "global.anthropic.claude-sonnet-5-5-v1:0"
+    managed = tmp_path / "managed-settings.json"
+    managed.write_text(
+        json.dumps(
+            {
+                "env": {
+                    "ANTHROPIC_BASE_URL": base_url,
+                    "ANTHROPIC_MODEL": provider_sonnet,
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": provider_sonnet,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
+
+    managed_config = claude_native.resolve_native_claude_config(spec=None, refresh_models=False)
+
+    assert managed_config is not None
+    assert managed_config.model == provider_sonnet
+    assert managed_config.env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == provider_sonnet
+    assert "ANTHROPIC_DEFAULT_OPUS_MODEL" not in managed_config.env
 
 
 def test_connect_fallback_rejects_ucode_base_url_off_workspace_host(
@@ -14279,8 +14304,8 @@ def test_connect_fallback_rejects_ucode_base_url_off_workspace_host(
         },
     )
     monkeypatch.setattr("omnigent.onboarding.ucode_state.read_ucode_state", lambda url: state)
-    ug_settings = tmp_path / "ucode-settings.json"
-    ug_settings.write_text(
+    managed = tmp_path / "managed-settings.json"
+    managed.write_text(
         json.dumps(
             {
                 "env": {
@@ -14291,7 +14316,7 @@ def test_connect_fallback_rejects_ucode_base_url_off_workspace_host(
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(claude_native, "_UCODE_CLAUDE_SETTINGS_PATH", ug_settings)
+    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
 
     config = claude_native.resolve_native_claude_config(spec=None, refresh_models=False)
 
@@ -14446,68 +14471,49 @@ def test_connect_fallback_drops_credential_env_keys(
     assert config.api_key_helper is not None
 
 
-def _connect_host_with_opus_first_ucode_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> str:
-    """Set up a managed connect host whose ucode state.json lists Opus first.
+_MANAGED_GATEWAY_URL = "https://ws.example/ai-gateway/anthropic"
 
-    :returns: The workspace gateway base URL ucode routes through.
-    """
+
+def _connect_host_with_managed_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: dict[str, object]
+) -> None:
+    """Set up a managed connect host for ``https://ws.example`` whose Claude Code
+    managed settings are *settings*."""
     _isolate_to_connect_fallback(monkeypatch)
     from omnigent.host import databricks_credential as dc
-    from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
 
     cfg = tmp_path / ".databrickscfg"
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
     monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
     dc._write_profile(cfg, "https://ws.example")
     dc._write_sidecar(cfg, "https://srv", "hid", "launch-tok", "https://ws.example")
-    gateway_url = "https://ws.example/ai-gateway/anthropic"
-    state = UcodeWorkspaceState(
-        workspace_url="https://ws.example",
-        agents={
-            "claude": UcodeAgentState(
-                model="system.ai.claude-opus-5-5",
-                env={
-                    "ANTHROPIC_BASE_URL": gateway_url,
-                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-5-5[1m]",
-                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-5-5[1m]",
-                },
-            )
-        },
-    )
-    monkeypatch.setattr("omnigent.onboarding.ucode_state.read_ucode_state", lambda url: state)
-    monkeypatch.setattr(
-        claude_native, "_UCODE_CLAUDE_SETTINGS_PATH", tmp_path / "ucode-settings.json"
-    )
-    return gateway_url
+    managed = tmp_path / "managed-settings.json"
+    managed.write_text(json.dumps(settings), encoding="utf-8")
+    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
 
 
-async def test_connect_fallback_launches_and_lists_ug_admin_default_model(
+async def test_connect_fallback_launches_and_lists_managed_default_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ug's generated settings for a model-provider route set the admin default and
-    the approved family pins; they replace state.json's Opus-first model choices."""
-    gateway_url = _connect_host_with_opus_first_ucode_state(tmp_path, monkeypatch)
+    """ug's managed settings for a model-provider route set the launch default and
+    the family pins the picker lists, while the broker keeps minting the bearer."""
     provider_sonnet = "global.anthropic.claude-sonnet-5-5-v1:0"
-    (tmp_path / "ucode-settings.json").write_text(
-        json.dumps(
-            {
-                "apiKeyHelper": "ug-token-helper",
-                "env": {
-                    "ANTHROPIC_BASE_URL": gateway_url,
-                    "ANTHROPIC_CUSTOM_HEADERS": (
-                        "x-databricks-use-coding-agent-mode: true\n"
-                        "Databricks-Model-Provider-Service: bedrock-claude"
-                    ),
-                    "ANTHROPIC_MODEL": provider_sonnet,
-                    "ANTHROPIC_DEFAULT_SONNET_MODEL": provider_sonnet,
-                    "ANTHROPIC_AUTH_TOKEN": "",
-                    "CLAUDE_CODE_USE_GATEWAY": "1",
-                },
+    _connect_host_with_managed_settings(
+        tmp_path,
+        monkeypatch,
+        {
+            "env": {
+                "ANTHROPIC_BASE_URL": _MANAGED_GATEWAY_URL,
+                "ANTHROPIC_CUSTOM_HEADERS": (
+                    "x-databricks-use-coding-agent-mode: true\n"
+                    "Databricks-Model-Provider-Service: bedrock-claude"
+                ),
+                "ANTHROPIC_MODEL": provider_sonnet,
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": provider_sonnet,
+                "ANTHROPIC_AUTH_TOKEN": "",
+                "CLAUDE_CODE_USE_GATEWAY": "1",
             }
-        ),
-        encoding="utf-8",
+        },
     )
 
     config = claude_native.resolve_native_claude_config(spec=None, refresh_models=False)
@@ -14515,7 +14521,6 @@ async def test_connect_fallback_launches_and_lists_ug_admin_default_model(
     assert config is not None
     assert config.model == provider_sonnet
     assert config.env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == provider_sonnet
-    assert "ANTHROPIC_DEFAULT_OPUS_MODEL" not in config.env
     assert "ANTHROPIC_AUTH_TOKEN" not in config.env
     assert (
         "Databricks-Model-Provider-Service: bedrock-claude"
@@ -14526,14 +14531,13 @@ async def test_connect_fallback_launches_and_lists_ug_admin_default_model(
 
     canonical = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}
 
-    async def _probe_resolving_aliases(
-        probed: claude_native.ClaudeNativeUcodeConfig,
-    ) -> claude_native.ClaudeModelProbe:
+    async def _probe_resolving_aliases(probed: object) -> claude_native.ClaudeModelProbe:
+        del probed
         # Claude Code resolves an unpinned family alias to its canonical id.
         rows = [
             {
                 "id": tier,
-                "model": probed.env.get(f"ANTHROPIC_DEFAULT_{tier.upper()}_MODEL", model_id),
+                "model": config.env.get(f"ANTHROPIC_DEFAULT_{tier.upper()}_MODEL", model_id),
                 "displayName": tier.title(),
             }
             for tier, model_id in canonical.items()
@@ -14552,38 +14556,21 @@ async def test_connect_fallback_launches_and_lists_ug_admin_default_model(
 def test_connect_fallback_enforces_managed_approved_models(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An enforced managed allow-list drops pins outside it and declares the approved
-    ids; managed settings outrank the settings file ``ug claude`` passes."""
-    gateway_url = _connect_host_with_opus_first_ucode_state(tmp_path, monkeypatch)
-    approved = ["system.ai.claude-sonnet-5-5", "system.ai.claude-haiku-4-5"]
-    managed = tmp_path / "managed-settings.json"
-    managed.write_text(
-        json.dumps(
-            {
-                "availableModels": approved,
-                "enforceAvailableModels": True,
-                "env": {
-                    "ANTHROPIC_BASE_URL": gateway_url,
-                    "ANTHROPIC_MODEL": "system.ai.claude-sonnet-5-5",
-                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-5-5[1m]",
-                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-5-5[1m]",
-                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "system.ai.claude-haiku-4-5",
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
-    (tmp_path / "ucode-settings.json").write_text(
-        json.dumps(
-            {
-                "env": {
-                    "ANTHROPIC_BASE_URL": gateway_url,
-                    "ANTHROPIC_MODEL": "system.ai.claude-haiku-4-5",
-                }
-            }
-        ),
-        encoding="utf-8",
+    """An enforced managed allow-list drops the family pins outside it."""
+    _connect_host_with_managed_settings(
+        tmp_path,
+        monkeypatch,
+        {
+            "availableModels": ["system.ai.claude-sonnet-5-5", "haiku"],
+            "enforceAvailableModels": True,
+            "env": {
+                "ANTHROPIC_BASE_URL": _MANAGED_GATEWAY_URL,
+                "ANTHROPIC_MODEL": "system.ai.claude-sonnet-5-5",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-5-5[1m]",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-5-5[1m]",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "system.ai.claude-haiku-4-5",
+            },
+        },
     )
 
     config = claude_native.resolve_native_claude_config(spec=None, refresh_models=False)
@@ -14593,7 +14580,6 @@ def test_connect_fallback_enforces_managed_approved_models(
     assert "ANTHROPIC_DEFAULT_OPUS_MODEL" not in config.env
     assert config.env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "system.ai.claude-sonnet-5-5[1m]"
     assert config.env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "system.ai.claude-haiku-4-5"
-    assert config.routable_models == tuple(approved)
 
 
 def test_connect_fallback_rejects_default_outside_approved_models(
@@ -14601,17 +14587,16 @@ def test_connect_fallback_rejects_default_outside_approved_models(
 ) -> None:
     """A launch default outside the enforced allow-list fails visibly instead of
     starting on an unapproved model."""
-    gateway_url = _connect_host_with_opus_first_ucode_state(tmp_path, monkeypatch)
-    (tmp_path / "ucode-settings.json").write_text(
-        json.dumps(
-            {
-                "availableModels": ["system.ai.claude-sonnet-5-5"],
-                "enforceAvailableModels": True,
-                "env": {"ANTHROPIC_BASE_URL": gateway_url},
-            }
-        ),
-        encoding="utf-8",
+    _connect_host_with_managed_settings(
+        tmp_path,
+        monkeypatch,
+        {
+            "availableModels": ["system.ai.claude-sonnet-5-5"],
+            "enforceAvailableModels": True,
+            "env": {"ANTHROPIC_BASE_URL": _MANAGED_GATEWAY_URL},
+        },
     )
+    monkeypatch.setenv("OMNIGENT_DATABRICKS_GATEWAY_MODEL", "system.ai.claude-opus-5-5")
 
     with pytest.raises(
         click.ClickException, match=re.escape("'system.ai.claude-opus-5-5' is not in")
