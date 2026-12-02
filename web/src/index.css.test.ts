@@ -745,7 +745,7 @@ describe("index.css native safe-area layout on the rendered WorkspacePanel", () 
       {
         container: shell,
         // The panel reads session snapshots for its tab labels, and the URL for
-        // a gadget filling the screen.
+        // a space filling the screen.
         wrapper: ({ children }) =>
           createElement(
             MemoryRouter,
@@ -1928,9 +1928,9 @@ describe("index.css pane strip window-corner inset", () => {
   });
 });
 
-describe("gadget Create session dimming", () => {
+describe("space Create session dimming", () => {
   const rule = topLevelRules(indexCssSource).find((candidate) =>
-    candidate.selector.includes("[data-gadget-session-scrim]"),
+    candidate.selector.includes("[data-space-session-scrim]"),
   );
 
   it("drops the sidebar under the dimming only while the root is marked", () => {
@@ -1947,9 +1947,9 @@ describe("gadget Create session dimming", () => {
       `.conversations-sidebar { z-index: 50; }\n${rule?.selector} { ${rule?.body} }`,
       () => {
         expect(getComputedStyle(sidebar).zIndex).toBe("50");
-        root.setAttribute("data-gadget-session-scrim", "");
+        root.setAttribute("data-space-session-scrim", "");
         expect(getComputedStyle(sidebar).zIndex).toBe("auto");
-        root.removeAttribute("data-gadget-session-scrim");
+        root.removeAttribute("data-space-session-scrim");
         expect(getComputedStyle(sidebar).zIndex).toBe("50");
       },
     );

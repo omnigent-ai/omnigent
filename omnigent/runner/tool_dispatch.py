@@ -73,7 +73,6 @@ from omnigent.models.model_override import (
 )
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
-from omnigent.runner.gadget_tools import GADGET_TOOL_NAMES, execute_gadget_tool
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
@@ -81,6 +80,7 @@ from omnigent.runner.journal_tools import (
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
+from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.spec.types import MEMORY_TOOL_NAMES
 from omnigent.tools import ToolManager
@@ -500,9 +500,9 @@ _SCHEDULED_TASK_TOOLS = frozenset(
 # Priority 5l.2: The session journal — the runner proxies the server's
 # /v1/sessions/{id}/journal routes (see omnigent/runner/journal_tools.py).
 _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
-# Gadgets: the runner proxies the server's /v1/gadgets routes
-# (see omnigent/runner/gadget_tools.py). Registered when the server enables gadgets.
-_GADGET_TOOLS = GADGET_TOOL_NAMES
+# Spaces: the runner proxies the server's /v1/spaces routes
+# (see omnigent/runner/space_tools.py). Registered when the server enables spaces.
+_SPACE_TOOLS = SPACE_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
@@ -576,7 +576,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _POLICY_TOOLS
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
-    | _GADGET_TOOLS
+    | _SPACE_TOOLS
     | _USER_INBOX_TOOLS
     | _MEMORY_TOOLS
     | _TERMINAL_TOOLS
@@ -1102,7 +1102,7 @@ _ALL_LOCAL_TOOLS = (
     | _POLICY_TOOLS
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
-    | _GADGET_TOOLS
+    | _SPACE_TOOLS
     | _USER_INBOX_TOOLS
     | _MEMORY_TOOLS
 )
@@ -8555,7 +8555,7 @@ async def execute_tool(
     :param call_id: The harness's tool call ID, when the caller has one; the
         journal tools key their writes on it.
     :param invocation_id: The harness's output item ID for this call (see
-        :func:`get_item_id`), when the caller has one; the gadget tools key derived
+        :func:`get_item_id`), when the caller has one; the space tools key derived
         operation IDs on it.
     :param session_workspace: The session's own server-stored workspace, e.g.
         ``Path("/repo")``; ``None`` when it has none, or
@@ -8850,8 +8850,8 @@ async def execute_tool(
                 call_id=call_id,
                 publish_event=publish_event,
             )
-        elif tool_name in _GADGET_TOOLS:
-            output = await execute_gadget_tool(
+        elif tool_name in _SPACE_TOOLS:
+            output = await execute_space_tool(
                 tool_name,
                 arguments,
                 server_client=server_client,
@@ -11277,7 +11277,7 @@ def _execute_skill_tool(
     :param runner_workspace: The runner's workspace path for
         host-scope skill discovery.
     :param workflows_enabled: Whether the server enables workflow skills; the
-        others, such as ``gadget``, follow the spec's tool groups.
+        others, such as ``space``, follow the spec's tool groups.
     :returns: Tool output string.
     """
     from omnigent.spec.skill_sources import framework_skills
