@@ -31,11 +31,9 @@ function ownsReply(reply: Pick<CommentReply, "author_kind" | "created_by">) {
 }
 
 function replyName(reply: Pick<CommentReply, "author_kind" | "created_by">) {
-  return reply.author_kind === "agent"
-    ? (reply.created_by ?? "Agent")
-    : ownsReply(reply)
-      ? "You"
-      : (reply.created_by ?? "You");
+  if (reply.author_kind === "agent") return reply.created_by ?? "Agent";
+  if (ownsReply(reply) || reply.created_by === null) return "You";
+  return reply.created_by;
 }
 
 export function CommentThread(props: CommentThreadProps) {
@@ -44,19 +42,70 @@ export function CommentThread(props: CommentThreadProps) {
 
 function ThreadDraft({ comment, selected, onSelect, ...props }: CommentThreadProps) {
   const [body, setBody] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const submission = useRef<symbol | null>(null);
+  const focusOnOpen = useRef(false);
+  const addReply = useAddCommentReply(comment.conversation_id, comment.id);
+  const sender = useOptionalCommentSender();
   const count = comment.reply_count ?? 0;
+
+  async function submit(askAgent: boolean) {
+    if (!body.trim() || submission.current || !props.canEdit) return false;
+    const token = Symbol();
+    const submittedBody = body;
+    submission.current = token;
+    setPending(true);
+    setError(null);
+    let saved = false;
+    try {
+      await addReply.mutateAsync(submittedBody.trim());
+      saved = true;
+      if (submission.current === token) {
+        setBody((current) => (current === submittedBody ? "" : current));
+      }
+      if (askAgent && props.canAddress && sender) {
+        await sender.mutateAsync({ comment_ids: [comment.id] });
+      }
+      return true;
+    } catch (failure) {
+      const message = failure instanceof Error ? failure.message : "Could not save reply.";
+      setError(saved ? `Reply saved. Could not ask agent: ${message}` : message);
+      return false;
+    } finally {
+      if (submission.current === token) {
+        submission.current = null;
+        setPending(false);
+      }
+    }
+  }
+  if (!selected && count === 0 && !props.canEdit) return null;
   return (
     <div
       className="space-y-2.5 border-t border-border pt-2.5 text-foreground"
       onClick={(event) => event.stopPropagation()}
     >
       {selected ? (
-        <SelectedThread {...props} comment={comment} body={body} setBody={setBody} />
+        <SelectedThread
+          {...props}
+          comment={comment}
+          body={body}
+          setBody={setBody}
+          error={error}
+          setError={setError}
+          pending={pending || addReply.isPending}
+          submit={submit}
+          hasSender={sender !== null}
+          focusOnOpen={focusOnOpen.current}
+        />
       ) : (
         <button
           type="button"
           aria-expanded={false}
-          onClick={onSelect}
+          onClick={() => {
+            focusOnOpen.current = true;
+            onSelect?.();
+          }}
           className="block max-w-full truncate text-left text-[11px] text-muted-foreground hover:text-foreground"
         >
           {count ? (
@@ -80,9 +129,21 @@ function SelectedThread({
   now,
   body,
   setBody,
+  error,
+  setError,
+  pending,
+  submit: save,
+  hasSender,
+  focusOnOpen,
 }: Omit<CommentThreadProps, "selected"> & {
   body: string;
   setBody: (body: string) => void;
+  error: string | null;
+  setError: (error: string | null) => void;
+  pending: boolean;
+  submit: (askAgent: boolean) => Promise<boolean>;
+  hasSender: boolean;
+  focusOnOpen: boolean;
 }) {
   const repliesQuery = useCommentReplies(
     comment.conversation_id,
@@ -90,18 +151,16 @@ function SelectedThread({
     true,
     comment.updated_at,
   );
-  const addReply = useAddCommentReply(comment.conversation_id, comment.id);
   const deleteReply = useDeleteCommentReply(comment.conversation_id, comment.id);
-  const sender = useOptionalCommentSender();
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(error !== null);
   const [showEarlier, setShowEarlier] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const composing = useRef(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const thread = useRef<HTMLDivElement>(null);
   const firstReply = useRef<HTMLDivElement>(null);
-  const submitting = useRef(false);
-  const [askingAgent, setAskingAgent] = useState(false);
+  useEffect(() => {
+    if (focusOnOpen) (textarea.current ?? thread.current)?.focus();
+  }, [focusOnOpen]);
   useEffect(() => {
     if (showEarlier) firstReply.current?.focus();
   }, [showEarlier]);
@@ -109,31 +168,16 @@ function SelectedThread({
     (textarea.current ?? thread.current)?.focus();
   }
   const replies = repliesQuery.data ?? [];
-  const pending = addReply.isPending || askingAgent;
   const canSubmit = !!body.trim() && !pending;
 
   async function submit(askAgent: boolean) {
-    if (!canSubmit || submitting.current) return;
-    submitting.current = true;
-    setError(null);
-    let saved = false;
-    try {
-      await addReply.mutateAsync(body.trim());
-      saved = true;
-      setBody("");
-      setExpanded(false);
-      if (askAgent && canAddress && sender) {
-        setAskingAgent(true);
-        await sender.mutateAsync({ comment_ids: [comment.id] });
-      }
-    } catch (failure) {
-      const message = failure instanceof Error ? failure.message : "Could not save reply.";
-      setError(saved ? `Reply saved. Could not ask agent: ${message}` : message);
+    if (!canSubmit) return;
+    const success = await save(askAgent);
+    if (success) {
+      if (document.activeElement !== textarea.current) setExpanded(false);
+    } else {
       setExpanded(true);
       textarea.current?.focus();
-    } finally {
-      submitting.current = false;
-      setAskingAgent(false);
     }
   }
 
@@ -195,7 +239,7 @@ function SelectedThread({
                 <button
                   type="button"
                   aria-label="Delete reply"
-                  disabled={deleteReply.isPending}
+                  disabled={deleteReply.isPending && deleteReply.variables === reply.id}
                   className="shrink-0 text-[11px] text-muted-foreground opacity-0 hover:text-destructive group-hover/reply:opacity-100 group-focus-within/reply:opacity-100 [@media(hover:none)]:opacity-100"
                   onClick={() => {
                     setError(null);
@@ -208,7 +252,9 @@ function SelectedThread({
                     });
                   }}
                 >
-                  Delete
+                  {deleteReply.isPending && deleteReply.variables === reply.id
+                    ? "Deleting…"
+                    : "Delete"}
                 </button>
               )}
             </div>
@@ -274,7 +320,7 @@ function SelectedThread({
               >
                 Cancel
               </Button>
-              {canAddress && sender && (
+              {canAddress && hasSender && (
                 <Button
                   type="button"
                   size="xs"

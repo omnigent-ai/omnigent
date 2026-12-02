@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { isMacPlatform } from "@/lib/hotkeys";
@@ -15,14 +15,21 @@ const mocks = vi.hoisted(() => ({
   sender: true,
   senderPending: false,
   query: vi.fn(),
+  loadError: false,
+  refetch: vi.fn(),
+  deleting: null as string | null,
 }));
 vi.mock("@/hooks/useCommentReplies", () => ({
   useCommentReplies: (...args: unknown[]) => {
     mocks.query(...args);
-    return { data: mocks.replies };
+    return { data: mocks.replies, isError: mocks.loadError, refetch: mocks.refetch };
   },
   useAddCommentReply: () => ({ mutateAsync: mocks.add, isPending: mocks.pending }),
-  useDeleteCommentReply: () => ({ mutate: mocks.remove }),
+  useDeleteCommentReply: () => ({
+    mutate: mocks.remove,
+    isPending: mocks.deleting !== null,
+    variables: mocks.deleting,
+  }),
 }));
 vi.mock("@/hooks/CommentSenderContext", () => ({
   useOptionalCommentSender: () =>
@@ -52,6 +59,9 @@ function reply(id: string, author_kind: "user" | "agent", created_by: string | n
 }
 beforeEach(() => {
   mocks.query.mockClear();
+  mocks.loadError = false;
+  mocks.refetch.mockReset();
+  mocks.deleting = null;
   mocks.add.mockReset().mockResolvedValue({});
   mocks.send.mockReset().mockResolvedValue({});
   mocks.senderPending = false;
@@ -102,11 +112,20 @@ it("keeps drafts on Cancel and Escape and saves Reply without sending", async ()
   expect(mocks.send).not.toHaveBeenCalled();
 });
 it("saves before Ask agent sends only this comment", async () => {
+  let resolveSave!: (value: object) => void;
+  mocks.add.mockReturnValue(
+    new Promise((resolve) => {
+      resolveSave = resolve;
+    }),
+  );
   render(panel());
   const input = screen.getByRole("textbox");
   fireEvent.focus(input);
   fireEvent.change(input, { target: { value: "Explain this" } });
   fireEvent.click(screen.getByText("Ask agent"));
+  expect(mocks.add).toHaveBeenCalledWith("Explain this");
+  expect(mocks.send).not.toHaveBeenCalled();
+  await act(async () => resolveSave({}));
   await waitFor(() => expect(mocks.send).toHaveBeenCalledWith({ comment_ids: ["comment"] }));
   expect(mocks.add.mock.invocationCallOrder[0]).toBeLessThan(
     mocks.send.mock.invocationCallOrder[0]!,
@@ -186,7 +205,9 @@ it.each([0, 4])(
     expect(button).toHaveFocus();
     await user.keyboard("{Enter}");
     expect(onSelect).toHaveBeenCalledOnce();
-    expect(screen.getByRole("textbox")).toBeTruthy();
+    expect(screen.getByRole("textbox")).toHaveFocus();
+    await user.keyboard("Continue typing");
+    expect(screen.getByRole("textbox")).toHaveValue("Continue typing");
   },
 );
 
@@ -197,10 +218,10 @@ it("keeps a pending shortcut submission focused and read-only, then restores a f
       rejectSave = reject;
     }),
   );
+  const user = userEvent.setup();
   const { rerender } = render(panel());
   const input = screen.getByRole("textbox");
-  input.focus();
-  fireEvent.change(input, { target: { value: "Keep draft" } });
+  await user.type(input, "Keep draft");
   fireEvent.keyDown(input, {
     key: "Enter",
     ...(isMacPlatform() ? { metaKey: true } : { ctrlKey: true }),
@@ -211,11 +232,16 @@ it("keeps a pending shortcut submission focused and read-only, then restores a f
   expect(input).toHaveAttribute("readonly");
   expect(input).toHaveAttribute("aria-busy", "true");
   expect(input).toHaveFocus();
+  mocks.pending = false;
+  rerender(panel());
   rejectSave(new Error("Thread is full"));
   expect(await screen.findByRole("alert")).toHaveTextContent("Thread is full");
   expect(input).toHaveFocus();
   expect(input).toHaveValue("Keep draft");
-  fireEvent.change(input, { target: { value: "Edited draft" } });
+  expect(input).not.toHaveAttribute("readonly");
+  await user.clear(input);
+  await user.type(input, "Edited draft");
+  expect(input).toHaveValue("Edited draft");
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
@@ -256,7 +282,7 @@ it.each([true, false])("restores composer focus after delete (success=%s)", asyn
   if (!success) expect(screen.getByRole("alert")).toHaveTextContent("Cannot delete reply");
 });
 
-it("focuses the first revealed reply and resets disclosure/errors while retaining drafts", async () => {
+it("focuses the first revealed reply and resets disclosure while retaining drafts and errors", async () => {
   mocks.add.mockRejectedValue(new Error("Try again"));
   const { rerender } = render(panel());
   fireEvent.click(screen.getByText("Show 1 earlier reply"));
@@ -269,8 +295,90 @@ it("focuses the first revealed reply and resets disclosure/errors while retainin
   rerender(panel({ selected: false }));
   rerender(panel());
   expect(screen.getByRole("textbox")).toHaveValue("Retained");
-  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent("Try again");
   expect(screen.queryByText("Body 1")).toBeNull();
   rerender(panel({ comment: { ...comment, id: "different-comment" } }));
   expect(screen.getByRole("textbox")).toHaveValue("");
+});
+
+it.each(["success", "save failure", "send failure"])(
+  "retains submission ownership across deselect/reselect (%s)",
+  async (outcome) => {
+    let resolve!: (value: object) => void;
+    let reject!: (error: Error) => void;
+    const deferred = new Promise((accept, fail) => {
+      resolve = accept;
+      reject = fail;
+    });
+    if (outcome === "send failure") mocks.send.mockReturnValue(deferred);
+    else mocks.add.mockReturnValue(deferred);
+    const user = userEvent.setup();
+    const view = render(panel());
+    await user.type(screen.getByRole("textbox"), "Original draft");
+    await user.click(screen.getByText("Ask agent"));
+    if (outcome === "send failure") await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    view.rerender(panel({ selected: false }));
+    view.rerender(panel());
+    const input = screen.getByRole("textbox");
+    expect(input).toHaveAttribute("readonly");
+    await user.click(input);
+    expect(screen.getByRole("button", { name: "Reply" })).toBeDisabled();
+    await user.keyboard(isMacPlatform() ? "{Meta>}{Enter}{/Meta}" : "{Control>}{Enter}{/Control}");
+    expect(mocks.add).toHaveBeenCalledOnce();
+    view.rerender(panel({ selected: false }));
+    await act(async () => {
+      if (outcome === "success") resolve({});
+      else reject(new Error("Unavailable"));
+    });
+    view.rerender(panel());
+    expect(screen.getByRole("textbox")).not.toHaveAttribute("readonly");
+    if (outcome === "success") expect(screen.getByRole("textbox")).toHaveValue("");
+    else
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        outcome === "send failure"
+          ? "Reply saved. Could not ask agent: Unavailable"
+          : "Unavailable",
+      );
+  },
+);
+it("keeps a successful shortcut composer expanded for the next reply", async () => {
+  const user = userEvent.setup();
+  render(panel());
+  const input = screen.getByRole("textbox");
+  await user.type(input, "First");
+  await user.keyboard(isMacPlatform() ? "{Meta>}{Enter}{/Meta}" : "{Control>}{Enter}{/Control}");
+  await waitFor(() => expect(input).toHaveValue(""));
+  expect(input).toHaveFocus();
+  await user.keyboard("Second");
+  expect(input).toHaveValue("Second");
+  expect(screen.getByRole("button", { name: "Reply" })).toBeEnabled();
+});
+it("hides the empty disclosure for read-only users", () => {
+  render(panel({ selected: false, canEdit: false, comment: { ...comment, reply_count: 0 } }));
+  expect(screen.queryByRole("button")).toBeNull();
+});
+it("disables and labels only the deleting reply", () => {
+  mocks.deleting = "3";
+  render(panel());
+  fireEvent.click(screen.getByText("Show 1 earlier reply"));
+  const buttons = screen.getAllByRole("button", { name: "Delete reply" });
+  expect(buttons[0]).toBeEnabled();
+  expect(buttons[1]).toBeDisabled();
+  expect(buttons[1]).toHaveTextContent("Deleting…");
+});
+it("recovers a failed reply load with Retry", async () => {
+  mocks.loadError = true;
+  mocks.replies = [];
+  const view = render(panel());
+  const user = userEvent.setup();
+  mocks.refetch.mockImplementation(() => {
+    mocks.loadError = false;
+    mocks.replies = [reply("recovered", "agent", null)];
+    view.rerender(panel());
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent("Could not load replies.");
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(mocks.refetch).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("Body recovered")).toBeTruthy();
 });
