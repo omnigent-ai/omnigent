@@ -134,6 +134,7 @@ def create_identity(
 ) -> dict[str, Any]:
     """Add an identity (Manager or more); an agent's is marked as agent-created."""
     _require_level(caller, LEVEL_MANAGE, "Adding an identity")
+    factory.require_coordination(caller.source_session_id, "Adding identities")
     identity = factory.identities.create_identity(
         caller.project.id,
         actor_user_id=caller.user_id,
@@ -160,6 +161,7 @@ def update_identity(
     A rename keeps the identity's id, so whatever refers to it by id follows.
     """
     _require_level(caller, LEVEL_MANAGE, "Editing an identity")
+    factory.require_coordination(caller.source_session_id, "Editing identities")
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,

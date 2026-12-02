@@ -40,6 +40,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -548,6 +549,17 @@ async def test_the_owners_agents_in_the_project_start_identities_but_never_the_l
     for headers in (AS_BOB, _from_agent(db_uri, BOB)):
         refused = await _start(client, project_id, identity_id, headers)
         assert refused.status_code == 403 and "owner" in refused.text, refused.text
+    side_chat = _agent_in(db_uri, project_id)
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        side_chat[ORCHESTRATION_SOURCE_HEADER],
+        {SIDE_CHAT_SOURCE_LABEL_KEY: started.json()["session_id"]},
+    )
+    refused = await _start(client, project_id, identity_id, side_chat)
+    assert refused.status_code == 403 and "role's own session" in refused.text, refused.text
+    created = await client.post(
+        f"/v1/projects/{project_id}/identities", json={"name": "Delegate"}, headers=side_chat
+    )
+    assert created.status_code == 403 and "role's own session" in created.text, created.text
     retire = f"/v1/projects/{project_id}/identities/{identity_id}/retire"
     assert (await client.post(retire, json={"reason": "Done"}, headers=HEADERS)).status_code == 200
     assert (await _start(client, project_id, identity_id, agent)).status_code == 400
