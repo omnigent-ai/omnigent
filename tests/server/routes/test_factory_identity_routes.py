@@ -14,12 +14,13 @@ import pytest_asyncio
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.routes.test_factory_routes import (
     ALICE,
     AS_ALICE,
     AS_BOB,
+    BOB,
     _from_agent,
     _project,
     _share,
@@ -56,7 +57,7 @@ async def _create(client: httpx.AsyncClient, project_id: str, name: str, **body:
     return created.json()["id"]
 
 
-@pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE])
+@pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
 async def test_each_identity_action_takes_its_level_and_owner_rules_take_the_owner(
     board: Any, db_uri: str, level: int | None
 ) -> None:
@@ -79,7 +80,7 @@ async def test_each_identity_action_takes_its_level_and_owner_rules_take_the_own
         headers=AS_BOB,
     )
     assert edited.status_code == (200 if manager else 403), edited.text
-    # Below the owner, the run-as-owner rules hold at every level.
+    # Owner-only rules check projects.user_id, so they hold at every level, MANAGE too.
     for method, suffix, payload in (
         ("PATCH", f"/{pm}", {"session_overrides": {"model": "m2", "agent_id": "a-1"}}),
         ("PATCH", f"/{pm}", {"session_overrides": {"permission_mode": "plan"}}),
@@ -242,13 +243,13 @@ async def test_the_service_rechecks_levels_for_callers_that_skip_the_routes(
 ) -> None:
     from omnigent.factory import identities
     from omnigent.factory.access import FactoryCaller
-    from omnigent.server.auth import LEVEL_OWNER
 
     _client, app, project_id = board
     factory = app.state.factory
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None
-    agent_of_owner = FactoryCaller(ALICE, project, LEVEL_OWNER, uuid.uuid4().hex)
+    # The owner holds MANAGE, like a Manager; only projects.user_id tells them apart.
+    agent_of_owner = FactoryCaller(ALICE, project, LEVEL_MANAGE, uuid.uuid4().hex)
     for caller, call in (
         (FactoryCaller("bob@example.com", project, LEVEL_EDIT), identities.create_identity),
         (FactoryCaller(None, project, LEVEL_MANAGE), identities.create_identity),
@@ -261,3 +262,32 @@ async def test_the_service_rechecks_levels_for_callers_that_skip_the_routes(
         with pytest.raises(OmnigentError) as caught:
             call(factory, caller, *positional, **argument)
         assert caught.value.code == ErrorCode.FORBIDDEN, (caller, call)
+
+
+async def test_a_manager_is_refused_each_owner_only_identity_action_the_owner_takes(
+    board: Any, db_uri: str
+) -> None:
+    """Owner-only actions check projects.user_id, so MANAGE alone never passes them."""
+    from omnigent.factory import identities
+    from omnigent.factory.access import FactoryCaller
+
+    _client, app, project_id = board
+    factory = app.state.factory
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    manager = FactoryCaller(BOB, project, LEVEL_MANAGE)
+    owner = FactoryCaller(ALICE, project, LEVEL_MANAGE)
+    assert factory.project_level(project, BOB) == factory.project_level(project, ALICE)
+    qa = identities.create_identity(factory, manager, name="QA")["id"]
+    for call, kwargs in (
+        (identities.retire_identity, {"reason": "Done"}),
+        (identities.restore_identity, {}),
+        (identities.set_router, {}),
+        (identities.delete_identity, {}),
+    ):
+        with pytest.raises(OmnigentError) as caught:
+            call(factory, manager, qa, **kwargs)
+        assert caught.value.code == ErrorCode.FORBIDDEN, call
+        call(factory, owner, qa, **kwargs)
+    assert identities.get_identity(factory, owner, LEAD)["is_lead"]

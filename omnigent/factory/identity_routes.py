@@ -22,7 +22,7 @@ from omnigent.factory.identity_store import (
     SESSION_OVERRIDE_KEYS,
 )
 from omnigent.factory.module import gate
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER
+from omnigent.server.auth import LEVEL_MANAGE
 
 #: Default page of ``GET /v1/projects/{project_id}/identities``.
 IDENTITY_PAGE = 50
@@ -89,10 +89,10 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
     reader = Annotated[FactoryCaller, Depends(gate(access))]
     manager = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE))]
-    owner = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_OWNER))]
-    owner_in_person = Annotated[
-        FactoryCaller, Depends(gate(access, min_level=LEVEL_OWNER, human_only=True))
-    ]
+    # Owner-only actions check projects.user_id in the service, which refuses a Manager
+    # with 403 like any caller who can see the project; no level stands for the owner.
+    owner = Annotated[FactoryCaller, Depends(gate(access))]
+    owner_in_person = Annotated[FactoryCaller, Depends(gate(access, human_only=True))]
     identities_path = "/projects/{project_id}/identities"
     identity_path = identities_path + "/{identity_id}"
 

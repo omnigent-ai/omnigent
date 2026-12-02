@@ -198,7 +198,12 @@ def test_the_mandate_needs_manage_from_anyone_but_the_owner(
     # The owner needs no level, and a level never opens an owner-only key: a Manager
     # is refused each one, which the owner, checked by projects.user_id, then changes.
     assert settings.update(project_id, actor_user_id=OWNER, changes=change)
-    for owner_only in ({"board_readers": []}, {"enabled": True}, {"router_identity": "x"}):
+    # Turning Factory on creates the Lead, which the router setting then names.
+    for owner_only in (
+        {"board_readers": []},
+        {"enabled": True},
+        {"router_identity": LEAD_IDENTITY_UUID},
+    ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(
                 project_id, actor_user_id=MANAGER, actor_level=LEVEL_MANAGE, changes=owner_only
