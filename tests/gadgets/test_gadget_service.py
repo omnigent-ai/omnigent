@@ -749,6 +749,133 @@ def test_a_unique_rule_refuses_duplicates_and_frees_a_deleted_value(gadgets: Fix
     )
 
 
+def test_hill_climber_rule_guard_accepts_budgeted_records(gadgets: Fixture) -> None:
+    # Mirrors the template's count and reference rules in hillClimberTemplate.ts.
+    # The 4 KiB headroom below MAX_GUARD_BYTES covers pending-operation metadata,
+    # a maximum-size Unicode actor, and the series reference-index operation.
+    collections = {
+        "climbs": {"type": "object", "properties": {"title": {"type": "string"}}},
+        "suggestions": {"type": "object", "properties": {"status": {"type": "string"}}},
+        "hypotheses": {"type": "object", "properties": {"climb_id": {"type": "string"}}},
+        "tasks": {
+            "type": "object",
+            "properties": {"climb_id": {"type": "string"}, "hypothesis_id": {"type": "string"}},
+        },
+        "series": {"type": "object", "properties": {"climb_id": {"type": "string"}}},
+    }
+    rules = [
+        {"name": "one_climb", "kind": "max_records", "collection": "climbs", "max": 1},
+        {
+            "name": "some_suggestions",
+            "kind": "max_records",
+            "collection": "suggestions",
+            "max": 30,
+            "where": {"status": "open"},
+        },
+        {
+            "name": "retained_suggestions",
+            "kind": "max_records",
+            "collection": "suggestions",
+            "max": 100,
+        },
+        *[
+            {
+                "name": rule_name,
+                "kind": "reference",
+                "collection": collection,
+                "field": "climb_id",
+                "target": "climbs",
+                "on_delete": "cascade",
+            }
+            for rule_name, collection in (
+                ("hypothesis_climb", "hypotheses"),
+                ("task_climb", "tasks"),
+                ("series_climb", "series"),
+            )
+        ],
+        {
+            "name": "task_hypothesis",
+            "kind": "reference",
+            "collection": "tasks",
+            "field": "hypothesis_id",
+            "target": "hypotheses",
+            "on_delete": "unset",
+        },
+    ]
+    service = GadgetService(gadgets.store, gadgets.access, GadgetViewer("😀" * 256))
+    app = service.create("Synthetic climb")
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": collections,
+            "constraints": rules,
+        },
+    )
+    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+
+    def call(collection: str, method: str, **params):
+        return service.rpc(
+            app["id"],
+            app["published_revision"],
+            "data.v1." + method,
+            {"collection": collection, **params},
+        )
+
+    def size(value: object) -> int:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+    climb_id = "c" * 64
+    climb = call(
+        "climbs",
+        "create",
+        id=climb_id,
+        value={"title": "Metric", "stage": "planned"},
+        operation_id="c" * 128,
+    )
+    value = {
+        "title": "Metric",
+        "stage": "planned",
+        "feedback": [{"text": "😀" * 1000} for _ in range(6)] + [{"text": ""}],
+    }
+    value["feedback"][-1]["text"] = "x" * (26624 - size(value))
+    assert size(value) == 26624
+    assert len(value["feedback"][-1]["text"]) <= 4000
+    updated = call(
+        "climbs",
+        "replace",
+        id=climb_id,
+        value=value,
+        if_version=climb["version"],
+        operation_id="u" * 128,
+    )
+    assert updated["value"] == value
+    series = {"climb_id": climb_id, "name": "Metric", "points": []}
+    while size(series) < 26624 - 540:
+        series["points"].append({"value": 1, "label": "l" * 200, "note": "n" * 300})
+    series["points"].append({"value": 1, "label": "", "note": ""})
+    remaining = 26624 - size(series)
+    series["points"][-1]["label"] = "l" * min(remaining, 200)
+    series["points"][-1]["note"] = "n" * max(0, remaining - 200)
+    assert size(series) == 26624
+    assert len(series["points"]) <= 200 and len(series["points"][-1]["note"]) <= 300
+    saved = call("series", "create", id="s" * 64, value=series, operation_id="s" * 128)
+    assert saved["value"] == series
+    assert call("series", "get", id="s" * 64)["value"] == series
+    oversized = {
+        **series,
+        "points": [
+            *series["points"],
+            *[{"value": 1, "label": "l" * 200, "note": "n" * 300} for _ in range(10)],
+        ],
+    }
+    assert 30720 < size(oversized) < 32768
+    with pytest.raises(CapacityExceeded, match="too large"):
+        call("series", "create", id="z" * 64, value=oversized, operation_id="z" * 128)
+
+
 def test_rule_state_is_bounded_by_its_bytes_not_a_record_count(
     gadgets: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

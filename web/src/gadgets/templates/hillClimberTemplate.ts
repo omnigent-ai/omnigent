@@ -566,7 +566,7 @@ const PAGE_SCRIPT = `
   const unresolvedAnswers = new Map();
   const errs = new Map();
   const drafts = {};
-  const keys = {};
+  const pendingCreates = {};
   const sentAnswers = new Map(); // task id -> answer already sent to the agent
   const actions = new Map();
   const tracked = [];
@@ -670,12 +670,22 @@ const PAGE_SCRIPT = `
     return null;
   }
 
+  function preStartRetryBlock(key) {
+    const c = theClimb();
+    const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+    if (!c || !allowed.includes(c.value.stage)) return "The climb has moved past this step.";
+    const names = { eval: "evaluate_climb", rev: "revise_plan", go: "start_climb" };
+    if (["eval", "rev", "go"].some((other) => other !== key && busy.has(other))) return "Another pre-start request is still being sent.";
+    if ([...actions.values()].some((a) => OPEN.includes(a.status) && Object.values(names).includes(a.action) && !(unresolved.has(key) && a.action === names[key]))) return "Another pre-start action is still running.";
+    return "";
+  }
   async function act(key, name, params, idem, onAccepted, retrying) {
     const preStart = ["eval", "rev", "go"].includes(key);
     const pending = preStart ? unresolved : name === "respond_to_task" ? unresolvedAnswers : null;
     if (ui.demo || ui.preview || busy.has(key) || (preStart && busy.has("reset"))) return null;
     if (preStart && unresolved.size && !(retrying && unresolved.has(key))) return null;
     if (pending === unresolvedAnswers && pending.has(key) && !retrying) return null;
+    if (preStart && retrying && preStartRetryBlock(key)) { scheduleRender(); return null; }
     busy.add(key); errs.delete(key); scheduleRender();
     let receipt;
     try {
@@ -740,8 +750,10 @@ const PAGE_SCRIPT = `
   function errLine(key) {
     const e = errs.get(key);
     if (!e) return null;
+    const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : "";
     return h("p", { class: "error", role: "alert" }, e.message + " ",
-      e.retry ? h("button", { type: "button", class: "link", onclick: () => e.retry() }, "Retry") : null);
+      e.retry ? h("button", { type: "button", class: "link", disabled: !!blocked, onclick: () => e.retry() }, "Retry") : null,
+      blocked ? " " + blocked : null);
   }
   function badge(text, tone) {
     return h("span", { class: "badge " + (tone || "") }, h("span", { class: "dot" }), text);
@@ -928,25 +940,29 @@ const PAGE_SCRIPT = `
   function pick(sugg) {
     const key = sugg ? "pick:" + sugg.id : "own";
     return run(key, async () => {
-      let value;
-      if (sugg) {
+      let value = pendingCreates[key] && pendingCreates[key].value;
+      if (!value && sugg) {
         const s = sugg.value;
         value = { title: s.title.slice(0, 200), stage: "new", source: "suggested", updated_at: nowIso() };
         if (s.description) value.description = s.description;
         if ((s.evidence || []).length) value.evidence = s.evidence.slice(0, 20);
         if (s.metric && s.metric.name) value.metric = Object.assign({}, s.metric);
-      } else {
+      } else if (!value) {
         const title = (drafts["own-title"] || "").trim();
         if (!title) throw new Error("Name the target first.");
         value = { title, stage: "new", source: "user", updated_at: nowIso() };
         const desc = (drafts["own-desc"] || "").trim();
         if (desc) value.description = desc;
       }
-      if (!keys[key]) keys[key] = "pick-" + Math.random().toString(36).slice(2);
-      const doc = await cols.climbs.create(value, { idempotencyKey: keys[key] });
-      keys[key] = null;
+      if (!pendingCreates[key]) pendingCreates[key] = { value: JSON.parse(JSON.stringify(value)), id: "pick-" + Math.random().toString(36).slice(2) };
+      value = pendingCreates[key].value;
+      const doc = await cols.climbs.create(value, { idempotencyKey: pendingCreates[key].id });
+      delete pendingCreates[key];
       setLocal("climbs", doc);
-      if (!sugg) { drafts["own-title"] = ""; drafts["own-desc"] = ""; }
+      if (!sugg) {
+        if ((drafts["own-title"] || "").trim() === value.title) drafts["own-title"] = "";
+        if ((drafts["own-desc"] || "").trim() === (value.description || "")) drafts["own-desc"] = "";
+      }
       // Request right away: the host accepts an action only shortly after the click.
       if (canAct() && !(await act("eval", "evaluate_climb", {}))) {
         const e = errs.get("eval");
@@ -1071,21 +1087,22 @@ const PAGE_SCRIPT = `
         h("span", { class: "muted" }, (f.kind === "agent" ? "Agent" : f.by || "You") + (f.at ? " · " + rel(f.at) : "") + (f.kind === "go" ? " · said go" : "") + ": "), f.text)),
       fb.length > 3 ? h("button", { type: "button", class: "small", "aria-expanded": expanded ? "true" : "false", onclick: () => { ui.open[key] = !expanded; scheduleRender(); } }, expanded ? "Show fewer" : "Show all (" + fb.length + ")") : null);
   }
-  // The document limit counts compact JSON in UTF-8, including the rest of the climb.
+  // The 30 KiB guard also holds operation metadata and reference-index updates.
+  const RECORD_BUDGET = 26 * 1024;
   function jsonBytes(value) { return unescape(encodeURIComponent(JSON.stringify(value))).length; }
   function fitFeedback(value, entry) {
     value.feedback = (value.feedback || []).concat([entry]).slice(-50);
-    while (value.feedback.length > 1 && jsonBytes(value) > 32768) value.feedback.shift();
-    if (jsonBytes(value) > 32768) {
+    while (value.feedback.length > 1 && jsonBytes(value) > RECORD_BUDGET) value.feedback.shift();
+    if (jsonBytes(value) > RECORD_BUDGET) {
       const chars = Array.from(entry.text);
       let low = 0, high = chars.length;
       while (low < high) {
         const middle = Math.ceil((low + high) / 2);
         entry.text = chars.slice(0, middle).join("");
-        if (jsonBytes(value) <= 32768) low = middle; else high = middle - 1;
+        if (jsonBytes(value) <= RECORD_BUDGET) low = middle; else high = middle - 1;
       }
       entry.text = chars.slice(0, low).join("");
-      if (!entry.text || jsonBytes(value) > 32768) throw new Error("The climb has no room for this note.");
+      if (!entry.text || jsonBytes(value) > RECORD_BUDGET) throw new Error("The climb has no room for this note.");
     }
   }
   // Runs after the action request went out, so a failure here retries the note only.
@@ -1489,11 +1506,17 @@ const PAGE_SCRIPT = `
         v.result ? h("div", { class: "small-text", style: "margin-top:2px" }, "Result: " + v.result) : null);
     };
     const add = () => run("hyp", async () => {
-      const title = (drafts["hyp-new"] || "").trim();
-      if (!title) throw new Error("Describe the idea first.");
-      const doc = await cols.hypotheses.create({ climb_id: c.id, title, status: "proposed", source: "user", order: Date.now(), updated_at: nowIso() });
+      const createKey = "hyp:" + c.id;
+      if (!pendingCreates[createKey]) {
+        const title = (drafts["hyp-new"] || "").trim();
+        if (!title) throw new Error("Describe the idea first.");
+        pendingCreates[createKey] = { value: { climb_id: c.id, title, status: "proposed", source: "user", order: Date.now(), updated_at: nowIso() }, id: "hyp-" + Math.random().toString(36).slice(2) };
+      }
+      const pending = pendingCreates[createKey];
+      const doc = await cols.hypotheses.create(pending.value, { idempotencyKey: pending.id });
+      delete pendingCreates[createKey];
       setLocal("hypotheses", doc);
-      drafts["hyp-new"] = "";
+      if ((drafts["hyp-new"] || "").trim() === pending.value.title) drafts["hyp-new"] = "";
     });
     return h("div", { class: "card" },
       h("div", { class: "row", style: "justify-content:space-between" }, h("h3", { style: "margin:0" }, "Hypotheses"),
@@ -1594,7 +1617,7 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "## Collections",
   "",
-  "- `climbs`: at most one record (rule `one_climb`); this is the climb. `metric`, `feasibility` and `plan` as above; `feedback` (the conversation: kinds feedback, go and context from the person, agent from you; keep at most 50 and drop oldest entries or shorten the newest as needed to fit the entire serialized UTF-8 record within 32,768 bytes), `evidence` (sessions that motivated it), `status_note` (a one-line live status shown next to the controls), `stall_timer_id` (the stall check's timer; see Checking for stalls).",
+  "- `climbs`: at most one record (rule `one_climb`); this is the climb. `metric`, `feasibility` and `plan` as above; `feedback` (the conversation: kinds feedback, go and context from the person, agent from you; keep at most 50 and drop oldest entries or shorten the newest as needed to fit the entire serialized UTF-8 record within 26,624 bytes, leaving room in the 30,720-byte rule guard for operation metadata), `evidence` (sessions that motivated it), `status_note` (a one-line live status shown next to the controls), `stall_timer_id` (the stall check's timer; see Checking for stalls).",
   "- `suggestions`: candidate targets from `scan_sessions` (title, description, evidence, draft metric). The page sets `status`: `open`, `picked` (became the climb), `dismissed`, or `not_feasible` (picked, evaluated as not climbable, then discarded). Always set status explicitly. At most 30 may be open and at most 100 suggestions total are retained; before scanning, delete the oldest dismissed suggestions as needed to make room, retaining the rest for deduplication.",
   "- `hypotheses`: ideas to try. Status proposed, queued, testing, then won, lost, inconclusive or dropped. `delta` is the change in the primary metric's units caused by the change (negative is good when lower is better). Source `user` means the person added it on the page: try those early unless clearly worse, and say why if you drop one.",
   "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Link one to its hypothesis with `hypothesis_id` where it applies, and set `session_id` to the session doing the work so the person can open it. A task of kind `ship` carries one kept change from its pull request to a measured rollout (see Shipping a win).",
@@ -1651,7 +1674,7 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "- Write ISO 8601 UTC timestamps in `at` and `updated_at`.",
   "- Read a record right before replacing it, and retry on a conflict.",
-  "- `series.points` holds at most 200 runs and the whole serialized UTF-8 series record must fit within 32,768 bytes. Before each write, thin the oldest runs that were not a new best, keeping the baseline; if needed thin old bests too, then shorten point notes or labels. Never discard the baseline or newest point.",
+  "- `series.points` holds at most 200 runs and the whole serialized UTF-8 series record must fit within 26,624 bytes, leaving room in the 30,720-byte rule guard for operation metadata and reference updates. Before each write, thin the oldest runs that were not a new best, keeping the baseline; if needed thin old bests too, then shorten point notes or labels. Never discard the baseline or newest point.",
   '- The page\'s "See an example climb" view and the template preview show made-up data kept in the page; they never write records.',
   "- Write for a reader: short, specific summaries, and no internal IDs in them.",
 ].join("\n");

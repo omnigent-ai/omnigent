@@ -428,7 +428,8 @@ the header menu), and each place is a separate entry point.
   person can revise the plan or approve it with **Go**, then follow the climb,
   hypotheses and metric series and approve or answer tasks waiting on them. A
   separate **Conversation** card shows the latest three notes or all notes.
-  **Pause** stops after the current step; **Resume** continues, **Stop** wraps up
+  **See an example climb** shows a read-only example; **Suggest more** and the
+  hypothesis **Add** box propose further ideas. **Pause** stops after the current step; **Resume** continues, **Stop** wraps up
   with the best result, and **Climb further** continues a finished climb. With
   gadgets on, sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because gadget tabs and full screen live only in
@@ -1730,8 +1731,9 @@ its discoverability.
   starts the climb with **Go**, and responds to approvals or questions. Before
   starting, **Pick a different target** → **Discard** removes the target and
   its plan; a not-climbable target can take more context via **Re-evaluate**.
-  **Pause**, **Resume**, **Stop**, and **Climb further** request the corresponding state
-  changes, including continuing a finished climb. Its template tests cover these
+  **See an example climb** opens sample data; **Suggest more** requests hypotheses
+  and the **Add** box adds the person's idea. **Pause**, **Resume**, **Stop**, and
+  **Climb further** request state changes, including continuing a finished climb. Its template tests cover these
   actions. Once a story is built, Data story drops its
   "How this works" guide. Neither Data story nor Where was I has a way back to an
   earlier look on the page; the gadget session restores one
