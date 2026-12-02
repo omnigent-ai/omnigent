@@ -46,7 +46,12 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
-from tests.server.helpers import build_agent_bundle, create_test_agent
+from tests.server.helpers import (
+    RecordingRunner,
+    build_agent_bundle,
+    create_test_agent,
+    install_recording_runner,
+)
 from tests.server.integration.test_managed_launch_failure_teardown import (
     _Env,
 )
@@ -363,36 +368,6 @@ async def test_refused_delivery_retains_input_until_explicit_retry(
         await runner.aclose()
 
 
-def _capture_runner(
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[httpx.AsyncClient, list[tuple[str, str]], list[tuple[str, str | None, bool]]]:
-    """Route the server's runner calls to a client that records each method and path.
-
-    Also returns each runner lookup as ``(session_id, routed runner_id, for_control)``.
-    """
-    requests: list[tuple[str, str]] = []
-    lookups: list[tuple[str, str | None, bool]] = []
-
-    def answer(runner_request: httpx.Request) -> httpx.Response:
-        requests.append((runner_request.method, runner_request.url.path))
-        return httpx.Response(202, json={"queued": True})
-
-    runner = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://runner")
-
-    async def get_runner_client(
-        session_id: str,
-        *_: Any,
-        conversation: Any = None,
-        for_control: bool = False,
-        **__: Any,
-    ) -> httpx.AsyncClient:
-        lookups.append((session_id, getattr(conversation, "runner_id", None), for_control))
-        return runner
-
-    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
-    return runner, requests, lookups
-
-
 @pytest.mark.parametrize("child", [False, True], ids=["managed", "child"])
 async def test_cancelled_bundled_create_finishes_only_without_parent(
     startup_env: _Env,
@@ -404,9 +379,7 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
     env = startup_env
     observer = SqlAlchemyConversationStore(db_uri)
     metadata = {"host_type": "managed", "initial_input": _INPUT}
-    runner = None
-    runner_requests: list[tuple[str, str]] = []
-    runner_lookups: list[tuple[str, str | None, bool]] = []
+    runner: RecordingRunner | None = None
     if child:
         agent = await create_test_agent(env.client)
         parent = await env.client.post("/v1/sessions", json={"agent_id": agent["id"]})
@@ -414,7 +387,7 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
         parent_id = parent.json()["id"]
         observer.set_runner_id(parent_id, "parent-runner")
         metadata["parent_session_id"] = parent_id
-        runner, runner_requests, runner_lookups = _capture_runner(monkeypatch)
+        runner = install_recording_runner(monkeypatch)
 
     launched = asyncio.Event()
     launch = routes_core._run_managed_launch
@@ -457,12 +430,13 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
             await request
         release_save.set()
         if child:
+            assert runner is not None
             assert interrupted == [session_id]
             # The stopped child is undone: removed, and dropped from its parent's runner.
             assert observer.get_conversation(session_id) is None
-            assert ("DELETE", f"/v1/sessions/{session_id}") in runner_requests
+            assert ("DELETE", f"/v1/sessions/{session_id}") in runner.requests
             # Released through the runner it inherited, on the control path.
-            assert (session_id, "parent-runner", True) in runner_lookups
+            assert (session_id, "parent-runner", True) in runner.lookups
             assert observer.list_pending_inputs(session_id) == []
             assert not launched.is_set()
             assert env.app.state.managed_launches.get(session_id) is None
@@ -483,7 +457,7 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
             lambda: not routes_core._unattended_work.difference(unattended_before), timeout_s=5
         )
         if runner is not None:
-            await runner.aclose()
+            await runner.client.aclose()
     if not child:
         assert "failed after its request was cancelled" not in caplog.text
 
@@ -501,7 +475,7 @@ async def test_cancelled_bundled_child_insert_is_undone(
     assert parent.status_code == 201, parent.text
     parent_id = parent.json()["id"]
     observer.set_runner_id(parent_id, "parent-runner")
-    runner, runner_requests, runner_lookups = _capture_runner(monkeypatch)
+    runner = install_recording_runner(monkeypatch)
     inserted: list[str] = []
     stored, delivered = threading.Event(), threading.Event()
     create_from_bundle = routes_core._create_session_from_bundle
@@ -530,12 +504,72 @@ async def test_cancelled_bundled_child_insert_is_undone(
             await request
     finally:
         delivered.set()
-        await runner.aclose()
+        await runner.client.aclose()
     [child_id] = inserted
     assert observer.get_conversation(child_id) is None
-    assert ("DELETE", f"/v1/sessions/{child_id}") in runner_requests
+    assert ("DELETE", f"/v1/sessions/{child_id}") in runner.requests
     # Released through the runner it inherited, on the control path.
-    assert (child_id, "parent-runner", True) in runner_lookups
+    assert (child_id, "parent-runner", True) in runner.lookups
+
+
+async def test_cancelled_child_undo_outlasts_another_cancel(
+    startup_env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child's request cancelled again while its create is undone still undoes all of it."""
+    env = startup_env
+    observer = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(env.client)
+    parent = await env.client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    observer.set_runner_id(parent_id, "parent-runner")
+    releasing, released = asyncio.Event(), asyncio.Event()
+
+    async def held_release(runner_request: httpx.Request) -> httpx.Response:
+        # Releasing the runner session is the undo's first step; deleting the session follows.
+        if runner_request.method == "DELETE":
+            releasing.set()
+            await released.wait()
+        return httpx.Response(202, json={"queued": True})
+
+    runner = install_recording_runner(monkeypatch, held_release)
+    saving: asyncio.Queue[str] = asyncio.Queue()
+
+    async def stalled_enqueue(session_id: str, *_: Any, **__: Any) -> None:
+        saving.put_nowait(session_id)
+        await asyncio.Future()
+
+    monkeypatch.setattr(env.app.state.startup_inputs, "enqueue", stalled_enqueue)
+    request = asyncio.create_task(
+        env.client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": parent_id,
+                "host_type": "managed",
+                "initial_input": _INPUT,
+            },
+        )
+    )
+    try:
+        session_id = await asyncio.wait_for(saving.get(), timeout=5)
+        request.cancel()
+        await asyncio.wait_for(releasing.wait(), timeout=5)
+        request.cancel()
+        # The request waits out its undo instead of ending at the second cancel.
+        await asyncio.sleep(0.2)
+        assert not request.done()
+        assert observer.get_conversation(session_id) is not None
+        released.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        released.set()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        await runner.client.aclose()
+    assert observer.get_conversation(session_id) is None
+    assert runner.requests[-1] == ("DELETE", f"/v1/sessions/{session_id}")
 
 
 async def test_cancelled_bundled_validation_leaves_no_session(
