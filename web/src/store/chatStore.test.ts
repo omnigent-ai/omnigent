@@ -61,7 +61,7 @@ import {
   requestCloseDuringLaunch,
   setTerminalLaunching,
 } from "@/lib/terminals";
-import { savedAttachmentsSettled } from "@/lib/storedAttachments";
+import { resetStoredAttachments, savedAttachmentsSettled } from "@/lib/storedAttachments";
 import {
   clearUnsentSends,
   loadSendAttachments,
@@ -15701,6 +15701,13 @@ describe("a send cut off by a reload", () => {
     });
     let answer: (() => void) | undefined;
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/v1/sessions/conv_existing/resources/files")) {
+        return mockResponse({
+          id: "file_real_abc123",
+          name: "photo.png",
+          metadata: { filename: "photo.png", bytes: 10, created_at: 0 },
+        });
+      }
       if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
         return new Promise<Response>((resolve) => {
           answer = () => resolve(mockResponse({ queued: true, item_id: "ci_mock" }));
@@ -15709,16 +15716,23 @@ describe("a send cut off by a reload", () => {
       return defaultFetchHandler(input, init);
     });
 
-    const sending = useChatStore.getState().send("rerun the failing test", "agent_xyz");
+    const photo = new File(["fake-bytes"], "photo.png", { type: "image/png" });
+    const sending = useChatStore.getState().send("rerun the failing test", "agent_xyz", [photo]);
     await vi.waitFor(() => expect(answer).toBeDefined());
-    expect(peekUnsentSend("conv_existing")).toEqual({
+    const record = peekUnsentSend("conv_existing")!;
+    expect(record).toEqual({
       stableId: expect.any(String),
       text: "rerun the failing test",
       authorId: "user_a",
+      filesKey: expect.stringMatching(/\/send:/),
     });
+    const saved = await loadSendAttachments([record]);
+    expect(saved.get(record.stableId)?.map((file) => file.name)).toEqual(["photo.png"]);
     answer!();
     await sending;
     expect(peekUnsentSend("conv_existing")).toBeNull();
+    await savedAttachmentsSettled();
+    expect(await loadSendAttachments([record])).toEqual(new Map());
   });
 
   it("doesn't keep a side chat's send, which its composer can't take back", async () => {
@@ -15856,7 +15870,7 @@ describe("a send cut off by a reload", () => {
         stableId: second!.stableId,
         text: "then the type checker",
         authorId: "user_a",
-        hasFiles: true,
+        filesKey: expect.stringMatching(new RegExp(`/send:${second!.stableId}$`)),
       },
     ]);
     useChatStore.getState().dequeueMessage(first!.queueId);
@@ -15999,6 +16013,7 @@ describe("a send cut off by a reload", () => {
       { stableId: "stable_queued", text: "then explain this", authorId: "user_a", files: [log] },
     ]);
     await savedAttachmentsSettled();
+    const records = [...peekUnsentSends("conv_reload"), ...peekQueuedSends("conv_reload")];
 
     await useChatStore.getState().switchTo("conv_reload");
 
@@ -16014,7 +16029,27 @@ describe("a send cut off by a reload", () => {
     expect(peekUnsentSend("conv_reload")).toBeNull();
     expect(peekQueuedSends("conv_reload")).toEqual([]);
     // The composer holds them now; the records' copies are deleted.
-    expect(await loadSendAttachments(["stable_reload", "stable_queued"])).toEqual(new Map());
+    expect(await loadSendAttachments(records)).toEqual(new Map());
+  });
+
+  it("brings back the text of a send whose saved attachments are gone", async () => {
+    seedSession("conv_reload", []);
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_reload",
+      text: "rerun the failing test",
+      authorId: "user_a",
+      files: [new File(["png"], "screenshot.png", { type: "image/png" })],
+    });
+    await resetStoredAttachments();
+
+    await useChatStore.getState().switchTo("conv_reload");
+
+    await vi.waitFor(() => expect(useChatStore.getState().failedSendDraft).not.toBeNull());
+    expect(useChatStore.getState().failedSendDraft).toMatchObject({
+      text: "rerun the failing test",
+      files: [],
+    });
+    expect(peekUnsentSend("conv_reload")).toBeNull();
   });
 
   it("restores the queue once the unanswered send ahead of it proves delivered", async () => {

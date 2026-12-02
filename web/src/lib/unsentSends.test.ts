@@ -51,11 +51,12 @@ describe("unsent-send records", () => {
     rememberUnsentSend("conv_1", { ...send, files });
 
     rememberQueuedSends("conv_1", []);
-    expect(peekUnsentSends("conv_1")).toEqual([{ ...send, hasFiles: true }]);
-    const saved = await loadSendAttachments(["s1"]);
+    const records = peekUnsentSends("conv_1");
+    expect(records).toEqual([{ ...send, filesKey: expect.stringMatching(/\/send:s1$/) }]);
+    const saved = await loadSendAttachments(records);
     expect(saved.get("s1")?.map((file) => file.name)).toEqual(["screenshot.png"]);
 
     forgetUnsentSend("conv_1", "s1");
-    expect(await loadSendAttachments(["s1"])).toEqual(new Map());
+    expect(await loadSendAttachments(records)).toEqual(new Map());
   });
 });

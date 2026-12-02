@@ -2,15 +2,53 @@ import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { serializeReplyDraft, type StoredReplyDraft } from "./replyDraft";
+import type * as StoredAttachments from "./storedAttachments";
+import { installWebLocks } from "@/test/webLocks";
 
 const key = "omnigent.sessionDrafts";
+
+/** Hold the next page's load of its drafts' saved attachments until the returned call. */
+function holdAttachmentLoad(): () => void {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  vi.doMock("./storedAttachments", async (importOriginal) => {
+    const actual = await importOriginal<typeof StoredAttachments>();
+    return {
+      ...actual,
+      takeAttachments: async (keys: readonly string[]) => {
+        await released;
+        return actual.takeAttachments(keys);
+      },
+    };
+  });
+  return release;
+}
+
+/** A draft with an attachment, saved by this page for the next. */
+async function saveDraftWithAttachment(conversationId: string) {
+  const { setSessionDraft } = await import("./sessionDrafts");
+  const { savedAttachmentsSettled } = await import("./storedAttachments");
+  const file = new File(["data"], "notes.txt", { type: "text/plain" });
+  setSessionDraft(conversationId, { text: "look at this", files: [file] });
+  await savedAttachmentsSettled();
+  const saved: string = JSON.parse(sessionStorage.getItem(key)!)[conversationId].filesKey;
+  return saved;
+}
+
+const fileNames = (files: readonly File[] | undefined) => files?.map((file) => file.name);
 
 describe("session drafts", () => {
   beforeEach(() => {
     vi.resetModules();
     sessionStorage.clear();
   });
-  afterEach(() => sessionStorage.clear());
+  afterEach(() => {
+    sessionStorage.clear();
+    vi.doUnmock("./storedAttachments");
+    Reflect.deleteProperty(navigator, "locks");
+  });
   afterEach(cleanup);
 
   it("loads legacy string drafts as plain text without inferring cards", async () => {
@@ -33,7 +71,7 @@ describe("session drafts", () => {
     setSessionDraft("conversation", { text, replyDraft, files: [file] });
     expect(getSessionDraft("conversation")?.files).toEqual([file]);
     expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
-      conversation: { text, replyDraft, filesKey: expect.stringMatching(/^draft:/) },
+      conversation: { text, replyDraft, filesKey: expect.stringMatching(/\/draft:/) },
     });
     await savedAttachmentsSettled();
 
@@ -80,6 +118,57 @@ describe("session drafts", () => {
 
     expect(reloaded.getSessionDraft("conversation")?.files.map((file) => file.name)).toEqual([
       "screenshot.png",
+      "notes.txt",
+    ]);
+  });
+
+  it("doesn't give a draft cleared while its attachments load to the one typed next", async () => {
+    await saveDraftWithAttachment("conversation");
+
+    vi.resetModules();
+    const release = holdAttachmentLoad();
+    const reloaded = await import("./sessionDrafts");
+    reloaded.setSessionDraft("conversation", { text: "", files: [] });
+    reloaded.setSessionDraft("conversation", { text: "something else", files: [] });
+    release();
+    await reloaded.sessionDraftFilesLoaded();
+
+    expect(reloaded.getSessionDraft("conversation")).toEqual({ text: "something else", files: [] });
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({ conversation: "something else" });
+  });
+
+  it("moves a draft's loading attachments with it when its session gets its real id", async () => {
+    await saveDraftWithAttachment("temp_conversation");
+
+    vi.resetModules();
+    const release = holdAttachmentLoad();
+    const reloaded = await import("./sessionDrafts");
+    reloaded.promoteSessionDraft("temp_conversation", "conversation");
+    release();
+    await reloaded.sessionDraftFilesLoaded();
+
+    expect(fileNames(reloaded.getSessionDraft("conversation")?.files)).toEqual(["notes.txt"]);
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
+      conversation: { text: "look at this", filesKey: expect.any(String) },
+    });
+  });
+
+  it("leaves a duplicated tab's attachments to it", async () => {
+    installWebLocks();
+    const savedKey = await saveDraftWithAttachment("conversation");
+    const tabStore = await import("./storedAttachments");
+
+    // A duplicate starts with a copy of the tab's sessionStorage, and so the same key.
+    vi.resetModules();
+    const duplicate = await import("./sessionDrafts");
+    await duplicate.sessionDraftFilesLoaded();
+    expect(fileNames(duplicate.getSessionDraft("conversation")?.files)).toEqual(["notes.txt"]);
+    const screenshot = new File(["png"], "screenshot.png", { type: "image/png" });
+    duplicate.setSessionDraft("conversation", { text: "look at this", files: [screenshot] });
+    duplicate.setSessionDraft("conversation", { text: "", files: [] });
+    await (await import("./storedAttachments")).savedAttachmentsSettled();
+
+    expect(fileNames((await tabStore.loadAttachments([savedKey])).get(savedKey))).toEqual([
       "notes.txt",
     ]);
   });

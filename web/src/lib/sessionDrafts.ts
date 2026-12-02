@@ -4,7 +4,12 @@ import { readComposerDraft, type ComposerDraft } from "./replyDraft";
 import type { Comment } from "@/hooks/useComments";
 import { isLocalReviewComment } from "./localReviewComments";
 import { randomUUID } from "./randomUUID";
-import { forgetAttachments, loadAttachments, saveAttachments } from "./storedAttachments";
+import {
+  attachmentsKey,
+  forgetAttachments,
+  saveAttachments,
+  takeAttachments,
+} from "./storedAttachments";
 
 export interface SessionDraft extends ComposerDraft {
   files: File[];
@@ -23,9 +28,9 @@ const retiredDraftIds = new Set<string>();
 // How many times this tab has written each id's draft, emptied ones included.
 const draftRevisions = new Map<string, number>();
 
-// The key of each draft's attachments in IndexedDB (see `storedAttachments`), which this tab owns.
+// The key of each draft's attachments in IndexedDB (see `storedAttachments`).
 const draftFileKeys = new Map<string, string>();
-// Drafts whose saved attachments this page is still loading.
+// Drafts whose attachments an earlier page saved, which this page is still loading.
 const loadingDraftFiles = new Map<string, string>();
 
 function noteDraftWrite(conversationId: string): void {
@@ -87,7 +92,7 @@ function saveDraftFiles(): void {
     if (!keepsFiles(draft) || loadingDraftFiles.has(id)) continue;
     let key = draftFileKeys.get(id);
     if (key === undefined) {
-      key = `draft:${randomUUID()}`;
+      key = attachmentsKey(`draft:${randomUUID()}`);
       draftFileKeys.set(id, key);
     }
     saveAttachments(key, draft.files);
@@ -134,16 +139,23 @@ function saveDraftsToStorage(): void {
 
 const sessionDrafts = loadDraftsFromStorage();
 
-/** Give the drafts read from storage the attachments saved with them. */
+/** Give the drafts read from storage the attachments saved with them, under this page's keys. */
 async function loadDraftFiles(): Promise<void> {
   if (loadingDraftFiles.size === 0) return;
-  const loaded = await loadAttachments([...loadingDraftFiles.values()]);
-  for (const [id, key] of loadingDraftFiles) {
+  const taken = await takeAttachments([...loadingDraftFiles.values()]);
+  for (const [id, savedKey] of loadingDraftFiles) {
     const draft = sessionDrafts.get(id);
-    const files = loaded.get(key);
-    if (draft && files) sessionDrafts.set(id, { ...draft, files: [...draft.files, ...files] });
+    const found = taken.get(savedKey);
+    taken.delete(savedKey);
+    draftFileKeys.delete(id);
+    if (draft && found) {
+      sessionDrafts.set(id, { ...draft, files: [...draft.files, ...found.files] });
+      draftFileKeys.set(id, found.key);
+    }
   }
   loadingDraftFiles.clear();
+  // Those of drafts cleared, sent or retired while they loaded.
+  for (const { key } of taken.values()) forgetAttachments(key);
   saveDraftsToStorage();
   notifyListeners();
 }
@@ -179,6 +191,8 @@ export function setSessionDraft(conversationId: string, draft: SessionDraft): vo
   const reviewComments = draft.reviewComments ?? sessionDrafts.get(conversationId)?.reviewComments;
   if (draft.text === "" && draft.files.length === 0 && !reviewComments?.length) {
     sessionDrafts.delete(conversationId);
+    // Attachments still loading belong to the draft just cleared, not to one typed next.
+    loadingDraftFiles.delete(conversationId);
   } else {
     sessionDrafts.set(conversationId, { ...draft, ...(reviewComments ? { reviewComments } : {}) });
   }
@@ -202,6 +216,7 @@ export function retireSessionDraft(conversationId: string): SessionDraft | undef
   retiredDraftIds.add(conversationId);
   if (draft === undefined) return undefined;
   sessionDrafts.delete(conversationId);
+  loadingDraftFiles.delete(conversationId);
   saveDraftsToStorage();
   notifyListeners();
   return draft;
@@ -233,8 +248,19 @@ export function promoteSessionDraft(
   temporaryConversationId: string,
   conversationId: string,
 ): SessionDraft | undefined {
-  const draft = retireSessionDraft(temporaryConversationId);
+  const draft = sessionDrafts.get(temporaryConversationId);
+  retiredDraftIds.add(temporaryConversationId);
   if (draft === undefined) return undefined;
+  sessionDrafts.delete(temporaryConversationId);
+  const replaced = draftFileKeys.get(conversationId);
+  if (replaced !== undefined) forgetAttachments(replaced);
+  // Its saved attachments, loaded or still loading, move with it.
+  for (const keys of [draftFileKeys, loadingDraftFiles]) {
+    const key = keys.get(temporaryConversationId);
+    keys.delete(temporaryConversationId);
+    if (key === undefined) keys.delete(conversationId);
+    else keys.set(conversationId, key);
+  }
   noteDraftWrite(conversationId);
   sessionDrafts.set(conversationId, draft);
   saveDraftsToStorage();

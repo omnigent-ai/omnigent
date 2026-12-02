@@ -1,6 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  attachmentsKey,
   forgetAttachments,
   loadAttachments,
   resetStoredAttachments,
@@ -8,6 +9,7 @@ import {
   saveAttachments,
   savedAttachmentsSettled,
 } from "./storedAttachments";
+import { installWebLocks } from "@/test/webLocks";
 
 const screenshot = () => new File(["png bytes"], "screenshot.png", { type: "image/png" });
 
@@ -15,62 +17,116 @@ async function contents(files: File[] | undefined) {
   return Promise.all((files ?? []).map(async (file) => [file.name, file.type, await file.text()]));
 }
 
+/** Another page of this origin, with its own module state. */
+async function anotherPage() {
+  vi.resetModules();
+  return import("./storedAttachments");
+}
+
 describe("stored attachments", () => {
   afterEach(async () => {
     vi.restoreAllMocks();
+    Reflect.deleteProperty(navigator, "locks");
     await resetStoredAttachments();
   });
 
-  it("brings saved files back to the next page and deletes them when forgotten", async () => {
-    saveAttachments("send:one", [screenshot()]);
+  it("brings saved files back to the next page, which takes them under its own key", async () => {
+    const key = attachmentsKey("send:one");
+    saveAttachments(key, [screenshot()]);
     await savedAttachmentsSettled();
 
-    vi.resetModules();
-    const nextPage = await import("./storedAttachments");
-    const loaded = await nextPage.loadAttachments(["send:one", "send:other"]);
-    expect([...loaded.keys()]).toEqual(["send:one"]);
-    expect(await contents(loaded.get("send:one"))).toEqual([
+    const nextPage = await anotherPage();
+    const loaded = await nextPage.loadAttachments([key, attachmentsKey("send:other")]);
+    expect([...loaded.keys()]).toEqual([key]);
+    expect(await contents(loaded.get(key))).toEqual([["screenshot.png", "image/png", "png bytes"]]);
+
+    const taken = (await nextPage.takeAttachments([key])).get(key)!;
+    expect(taken.key).not.toBe(key);
+    expect(taken.key.startsWith(nextPage.attachmentsKey(""))).toBe(true);
+    expect(await contents((await nextPage.loadAttachments([taken.key])).get(taken.key))).toEqual([
       ["screenshot.png", "image/png", "png bytes"],
     ]);
+  });
 
-    nextPage.forgetAttachments("send:one");
-    expect(await nextPage.loadAttachments(["send:one"])).toEqual(new Map());
+  it("leaves an open page's attachments to it, and deletes them once it has gone", async () => {
+    const held = installWebLocks();
+    const owner = await anotherPage();
+    const key = owner.attachmentsKey("draft:shared");
+    owner.saveAttachments(key, [screenshot()]);
+    await owner.savedAttachmentsSettled();
+
+    // A duplicate of this tab, which started with the same key.
+    const duplicate = await anotherPage();
+    expect((await duplicate.takeAttachments([key])).size).toBe(1);
+    duplicate.forgetAttachments(key);
+    await duplicate.savedAttachmentsSettled();
+    expect((await owner.loadAttachments([key])).size).toBe(1);
+
+    // This page reloads: the next one takes its attachments, and the old key goes.
+    held.delete([...held].find((name) => name.endsWith(key.split("/")[0]!))!);
+    const reloaded = await anotherPage();
+    expect((await reloaded.takeAttachments([key])).size).toBe(1);
+    expect(await reloaded.loadAttachments([key])).toEqual(new Map());
   });
 
   it("doesn't let a delete overtake the save before it", async () => {
-    saveAttachments("draft:a", [screenshot()]);
-    forgetAttachments("draft:a");
+    const [first, second] = [attachmentsKey("draft:a"), attachmentsKey("draft:b")];
+    saveAttachments(first, [screenshot()]);
+    forgetAttachments(first);
     const replacement = new File(["text"], "notes.txt", { type: "text/plain" });
-    saveAttachments("draft:b", [screenshot()]);
-    forgetAttachments("draft:b");
-    saveAttachments("draft:b", [replacement]);
+    saveAttachments(second, [screenshot()]);
+    forgetAttachments(second);
+    saveAttachments(second, [replacement]);
 
-    const loaded = await loadAttachments(["draft:a", "draft:b"]);
-    expect([...loaded.keys()]).toEqual(["draft:b"]);
-    expect(await contents(loaded.get("draft:b"))).toEqual([["notes.txt", "text/plain", "text"]]);
+    const loaded = await loadAttachments([first, second]);
+    expect([...loaded.keys()]).toEqual([second]);
+    expect(await contents(loaded.get(second))).toEqual([["notes.txt", "text/plain", "text"]]);
   });
 
-  it("deletes files saved more than a day ago", async () => {
+  it("saves files again after a delete asked for while they loaded", async () => {
+    const key = attachmentsKey("draft:a");
+    saveAttachments(key, [screenshot()]);
+    const loading = loadAttachments([key]);
+    forgetAttachments(key);
+    saveAttachments(key, (await loading).get(key)!);
+
+    expect((await loadAttachments([key])).size).toBe(1);
+  });
+
+  it("deletes files saved more than a day ago, but an open page's", async () => {
+    const held = installWebLocks();
+    const owner = await anotherPage();
     const savedAt = Date.now();
     vi.spyOn(Date, "now").mockReturnValue(savedAt);
-    saveAttachments("send:old", [screenshot()]);
-    await savedAttachmentsSettled();
+    const key = owner.attachmentsKey("send:old");
+    owner.saveAttachments(key, [screenshot()]);
+    await owner.savedAttachmentsSettled();
 
     vi.spyOn(Date, "now").mockReturnValue(savedAt + SAVED_ATTACHMENTS_TTL_MS + 1);
-    expect(await loadAttachments(["send:fresh"])).toEqual(new Map());
+    const otherPage = await anotherPage();
+    expect(await otherPage.loadAttachments([otherPage.attachmentsKey("send:fresh")])).toEqual(
+      new Map(),
+    );
+    vi.spyOn(Date, "now").mockReturnValue(savedAt);
+    expect((await owner.loadAttachments([key])).size).toBe(1);
+
+    held.clear();
+    vi.spyOn(Date, "now").mockReturnValue(savedAt + SAVED_ATTACHMENTS_TTL_MS + 1);
+    await otherPage.loadAttachments([otherPage.attachmentsKey("send:fresh")]);
     // Back within the day, the record is still gone: the load deleted it.
     vi.spyOn(Date, "now").mockReturnValue(savedAt);
-    expect(await loadAttachments(["send:old"])).toEqual(new Map());
+    expect(await owner.loadAttachments([key])).toEqual(new Map());
   });
 
   it("loads nothing, without failing, where IndexedDB is unavailable", async () => {
-    vi.resetModules();
     vi.stubGlobal("indexedDB", undefined);
     try {
-      const page = await import("./storedAttachments");
-      page.saveAttachments("send:one", [screenshot()]);
+      const page = await anotherPage();
+      const key = page.attachmentsKey("send:one");
+      page.saveAttachments(key, [screenshot()]);
       await page.savedAttachmentsSettled();
-      expect(await page.loadAttachments(["send:one"])).toEqual(new Map());
+      expect(await page.loadAttachments([key])).toEqual(new Map());
+      expect(await page.takeAttachments([key])).toEqual(new Map());
     } finally {
       vi.unstubAllGlobals();
     }

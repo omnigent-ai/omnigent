@@ -3,7 +3,12 @@
 // wake) without persisting it, and the queue lives in memory, so a reload would otherwise lose them.
 import { isPageHiding } from "./pageLifecycle";
 import { readComposerDraft, type StoredReplyDraft } from "./replyDraft";
-import { forgetAttachments, loadAttachments, saveAttachments } from "./storedAttachments";
+import {
+  attachmentsKey,
+  forgetAttachments,
+  loadAttachments,
+  saveAttachments,
+} from "./storedAttachments";
 
 export interface UnsentSend {
   stableId: string;
@@ -11,8 +16,8 @@ export interface UnsentSend {
   replyDraft?: StoredReplyDraft;
   /** The sender (`getCurrentUserId`), so another account in this tab can't recover it. */
   authorId: string;
-  /** Its attachments were saved too (see `loadSendAttachments`). */
-  hasFiles?: true;
+  /** Where its attachments were saved, if it has any (see `loadSendAttachments`). */
+  filesKey?: string;
 }
 
 /** A message to record, with the attachments it carries. */
@@ -24,14 +29,14 @@ const QUEUED_SENDS_KEY = "omnigent.queuedSends";
 function parseSend(entry: unknown): UnsentSend | null {
   const draft = readComposerDraft(entry);
   if (!draft?.text || typeof entry !== "object" || entry === null) return null;
-  const { stableId, authorId, hasFiles } = entry as {
+  const { stableId, authorId, filesKey } = entry as {
     stableId?: unknown;
     authorId?: unknown;
-    hasFiles?: unknown;
+    filesKey?: unknown;
   };
   // A record with no sender can't be matched to the viewer.
   if (typeof stableId !== "string" || typeof authorId !== "string") return null;
-  return { ...draft, stableId, authorId, ...(hasFiles === true ? { hasFiles } : {}) };
+  return { ...draft, stableId, authorId, ...(typeof filesKey === "string" ? { filesKey } : {}) };
 }
 
 /**
@@ -77,25 +82,24 @@ function write(records: Record<string, unknown>, key: string): void {
   }
 }
 
-const filesKey = (stableId: string) => `send:${stableId}`;
-
 function withFiles({ files = [], ...send }: SendWithFiles): UnsentSend {
   if (files.length === 0) return send;
-  saveAttachments(filesKey(send.stableId), files);
-  return { ...send, hasFiles: true };
+  const filesKey = attachmentsKey(`send:${send.stableId}`);
+  saveAttachments(filesKey, files);
+  return { ...send, filesKey };
 }
 
 /** Delete the attachments of `dropped` records that no record holds any longer. */
 function forgetDroppedFiles(dropped: readonly UnsentSend[]): void {
-  if (!dropped.some((send) => send.hasFiles)) return;
+  if (!dropped.some((send) => send.filesKey)) return;
   const held = new Set(
     [
       ...Object.values(read(UNSENT_SENDS_KEY, parseUnsentList)),
       ...Object.values(read(QUEUED_SENDS_KEY, parseQueue)),
-    ].flatMap((sends) => sends.filter((send) => send.hasFiles).map((send) => send.stableId)),
+    ].flatMap((sends) => sends.flatMap((send) => send.filesKey ?? [])),
   );
-  for (const send of dropped) {
-    if (send.hasFiles && !held.has(send.stableId)) forgetAttachments(filesKey(send.stableId));
+  for (const { filesKey } of dropped) {
+    if (filesKey && !held.has(filesKey)) forgetAttachments(filesKey);
   }
 }
 
@@ -157,14 +161,14 @@ export function peekQueuedSends(conversationId: string): UnsentSend[] {
   return read(QUEUED_SENDS_KEY, parseQueue)[conversationId] ?? [];
 }
 
-/** The saved attachments of the messages `stableIds`, leaving out those with none. */
+/** The saved attachments of `sends` by stable id, leaving out those with none. */
 export async function loadSendAttachments(
-  stableIds: readonly string[],
+  sends: readonly UnsentSend[],
 ): Promise<Map<string, File[]>> {
-  const saved = await loadAttachments(stableIds.map(filesKey));
+  const saved = await loadAttachments(sends.flatMap((send) => send.filesKey ?? []));
   return new Map(
-    stableIds.flatMap((stableId) => {
-      const files = saved.get(filesKey(stableId));
+    sends.flatMap(({ stableId, filesKey }) => {
+      const files = filesKey === undefined ? undefined : saved.get(filesKey);
       return files ? [[stableId, files] as const] : [];
     }),
   );

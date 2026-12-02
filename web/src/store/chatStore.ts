@@ -9090,7 +9090,7 @@ function unsentSendToRestore(
     return null;
   }
   // Consuming the records deletes their attachments, so load those first.
-  if (attachments === undefined && [...unsent, ...queued].some((send) => send.hasFiles)) {
+  if (attachments === undefined && [...unsent, ...queued].some((send) => send.filesKey)) {
     restoreUnsentSendWithAttachments(conversationId, items, [...unsent, ...queued]);
     return null;
   }
@@ -9178,12 +9178,10 @@ function restoreUnsentSendWithAttachments(
   sends: readonly UnsentSend[],
 ): void {
   attachmentRestores.add(conversationId);
-  void loadSendAttachments(sends.filter((send) => send.hasFiles).map((send) => send.stableId)).then(
-    (attachments) => {
-      attachmentRestores.delete(conversationId);
-      applyRestoredUnsentSend(conversationId, items, attachments);
-    },
-  );
+  void loadSendAttachments(sends).then((attachments) => {
+    attachmentRestores.delete(conversationId);
+    applyRestoredUnsentSend(conversationId, items, attachments);
+  });
 }
 
 /** Put a restore finished after its bind painted straight onto the session's entry. */
