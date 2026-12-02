@@ -284,6 +284,29 @@ class ConversationLaunchPricingStore:
             row = self._context(session, conversation_id, context_id, lock=False)
             return LaunchContextRecord.from_row(row) if row is not None else None
 
+    def history_before(
+        self, conversation_id: str, *, runner_id: str, admission_id: str
+    ) -> int | None:
+        """Read the current admission's boundary independently of recovered receipts."""
+        query = (
+            select(SqlLaunchPricingAdmission.sequence)
+            .join(
+                SqlConversationMetadata,
+                (SqlConversationMetadata.workspace_id == SqlLaunchPricingAdmission.workspace_id)
+                & (SqlConversationMetadata.id == SqlLaunchPricingAdmission.conversation_id),
+            )
+            .where(
+                SqlLaunchPricingAdmission.workspace_id == current_workspace_id(),
+                SqlLaunchPricingAdmission.conversation_id == conversation_id,
+                SqlLaunchPricingAdmission.id == admission_id,
+                SqlLaunchPricingAdmission.runner_id == runner_id,
+                SqlLaunchPricingAdmission.closed.is_(False),
+                SqlConversationMetadata.runner_id == runner_id,
+            )
+        )
+        with self._read("launch_pricing_read_history_boundary") as session:
+            return session.scalar(query)
+
     def account_usage(
         self,
         conversation_id: str,

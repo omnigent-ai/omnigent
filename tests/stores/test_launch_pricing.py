@@ -98,11 +98,29 @@ def test_lost_acknowledgement_cannot_reactivate_a_retired_launch(
     )
     assert first != second
     assert _current_reference(session) == second
+    assert (
+        session.service.store.history_before(
+            session.session_id, runner_id="runner-pricing", admission_id=session.admission_id
+        )
+        == 2
+    )
 
     new_admission = session.service.store.begin_admission(session.session_id, "runner-pricing")
     assert new_admission != session.admission_id
+    assert (
+        session.service.store.history_before(
+            session.session_id, runner_id="runner-pricing", admission_id=session.admission_id
+        )
+        is None
+    )
     assert session.service.publish(session.session_id, "runner-pricing", first_report) == first
     assert _current_reference(session) == second
+    assert (
+        session.service.store.history_before(
+            session.session_id, runner_id="runner-pricing", admission_id=new_admission
+        )
+        == 0
+    )
     unseen_report = _report(session, sequence=1 if historical else 3, historical=historical)
     with pytest.raises(StaleLaunchReport, match="superseded"):
         session.service.publish(
@@ -120,6 +138,12 @@ def test_lost_acknowledgement_cannot_reactivate_a_retired_launch(
         late = session.service.publish(session.session_id, "runner-pricing", reauthorized)
         assert late not in {first, second, newest}
         assert _current_reference(session) == newest
+        assert (
+            session.service.store.history_before(
+                session.session_id, runner_id="runner-pricing", admission_id=new_admission
+            )
+            == 4
+        )
 
 
 @pytest.mark.parametrize("historical", [False, True])
@@ -149,6 +173,12 @@ def test_out_of_order_launch_report_cannot_replace_newer_identity(
         assert result is not None
         assert result.usage["input_tokens"] == 2_000_000
         assert result.usage["total_cost_usd"] == 30
+        assert (
+            session.service.store.history_before(
+                session.session_id, runner_id="runner-pricing", admission_id=session.admission_id
+            )
+            == 2
+        )
         for sequence in (2, 3):
             with pytest.raises(StaleLaunchReport, match="must precede"):
                 session.service.publish(
@@ -166,7 +196,19 @@ def test_out_of_order_launch_report_cannot_replace_newer_identity(
             session.service.publish(
                 session.session_id, "another-runner", _report(session, historical=True)
             )
+        assert (
+            session.service.store.history_before(
+                session.session_id, runner_id="another-runner", admission_id=session.admission_id
+            )
+            is None
+        )
         session.service.store.close_session(session.session_id)
+        assert (
+            session.service.store.history_before(
+                session.session_id, runner_id="runner-pricing", admission_id=session.admission_id
+            )
+            is None
+        )
         with pytest.raises(StaleLaunchReport, match="closed"):
             session.service.publish(
                 session.session_id, "runner-pricing", _report(session, historical=True)
@@ -185,8 +227,20 @@ def test_launch_ownership_and_usage_are_workspace_and_session_scoped(
     context_id = session.service.publish(session.session_id, "runner-pricing", report)
     other = session.store.create_conversation(runner_id="runner-pricing")
     assert session.service.store.get(other.id, context_id) is None
+    assert (
+        session.service.store.history_before(
+            other.id, runner_id="runner-pricing", admission_id=session.admission_id
+        )
+        is None
+    )
     with workspace_scope(42):
         assert session.service.store.get(session.session_id, context_id) is None
+        assert (
+            session.service.store.history_before(
+                session.session_id, runner_id="runner-pricing", admission_id=session.admission_id
+            )
+            is None
+        )
         assert (
             session.service.store.account_usage(
                 session.session_id,

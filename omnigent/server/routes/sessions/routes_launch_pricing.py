@@ -61,4 +61,13 @@ def register_launch_pricing_routes(
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid launch pricing report") from exc
-        return {"context_id": context_id}
+        response = {"context_id": context_id}
+        history_before = await asyncio.to_thread(
+            store.history_before,
+            conversation.id,
+            runner_id=conversation.runner_id,
+            admission_id=body.admission_id.hex,
+        )
+        if history_before is not None:
+            response["historical_before"] = str(history_before)
+        return response
