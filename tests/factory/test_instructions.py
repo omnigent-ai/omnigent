@@ -7,6 +7,7 @@ the owner, so text that spells a wrapper tag in any form can't open a second blo
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from collections.abc import Iterator
@@ -30,6 +31,11 @@ from omnigent.factory.instructions import (
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.runner.session_init_protocol import (
+    SESSION_INIT_PAYLOAD_KEY,
+    build_runner_session_init_payload,
+)
+from omnigent.server import session_instructions
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
@@ -215,3 +221,52 @@ def test_a_closed_gate_gives_nothing_and_reads_no_factory_store(
     reads = [statement for statement in statements if not statement.startswith("PRAGMA")]
     assert len(reads) == 1 and "FROM projects" in reads[0]
     assert set(runtime._stores) == {"projects"}
+
+
+async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_read(
+    db_uri: str, runtime: FactoryRuntime, flag: dict[str, bool], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lead = _session(_project(db_uri), LEAD_IDENTITY_UUID)
+    session = Conversation(
+        id=lead.id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=lead.id,
+        agent_id="agent_instr",
+        project_id=lead.project_id,
+        labels=lead.labels,
+    )
+    provider = FactoryInstructionsProvider(runtime)
+    monkeypatch.setattr(session_instructions, "_providers", [provider])
+    reads: list[str] = []
+    read = provider.current_instructions
+
+    def recorded(conversation: Conversation) -> str | None:
+        reads.append(conversation.id)
+        return read(conversation)
+
+    monkeypatch.setattr(provider, "current_instructions", recorded)
+    hops: list[Any] = []
+    real = asyncio.to_thread
+
+    async def to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        hops.append(func)
+        return await real(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", to_thread)
+    payload = build_runner_session_init_payload(session, server_version="1.0")
+
+    flag["on"] = False
+    with _statements(db_uri) as statements:
+        sent = await session_instructions.with_session_instructions(payload, session)
+    envelope = sent[SESSION_INIT_PAYLOAD_KEY]
+    assert isinstance(envelope, dict) and envelope["session_instructions"] == ""
+    assert hops == [] and reads == [] and statements == [] and runtime._stores == {}
+
+    # With the flag on, the provider is read on a worker thread, as before.
+    flag["on"] = True
+    sent = await session_instructions.with_session_instructions(payload, session)
+    envelope = sent[SESSION_INIT_PAYLOAD_KEY]
+    assert isinstance(envelope, dict)
+    assert str(envelope["session_instructions"]).startswith(UNTRUSTED_INPUT_NOTICE)
+    assert hops == [session_instructions._read_providers] and reads == [session.id]
