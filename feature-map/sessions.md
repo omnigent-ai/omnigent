@@ -445,8 +445,8 @@ the header menu), and each place is a separate entry point.
   **Pick a different target** (with a confirmation). While keeping,
   **Pause**, **Resume**, **Stop** and **Keep going** continue the queue, and the
   Queue and Drift cards show each record's state with **Dismiss** — which asks
-  for a confirmation and is refused while the record's doc PR is open or an
-  answer to its question is still unresolved. A picked suggestion the person
+  for a confirmation naming the open questions it withdraws, and is refused
+  while the record's doc PR is open. A picked suggestion the person
   set aside comes back with **Offer again** once the target is gone. **See an
   example queue** shows a read-only example. With spaces on,
   sessions keep this side panel even when

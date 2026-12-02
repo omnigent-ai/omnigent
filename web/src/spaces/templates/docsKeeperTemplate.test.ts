@@ -695,7 +695,7 @@ describe("docs keeper template", () => {
     expect(writes.length).toBe(refused);
   });
 
-  it("blocks dismissing an item while its merge approval is unsent or unresolved", async () => {
+  it("disables dismissing an item while its answer request is unsent or unresolved", async () => {
     let failRequest: ((error: unknown) => void) | undefined;
     const { load, requests, ready } = startKeeper({
       request: (action) =>
@@ -712,7 +712,7 @@ describe("docs keeper template", () => {
       tasks: { t1: { ...MERGE_TASK, item_id: "i1" } },
     });
     await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
-    // While the approval request is still in flight, its question-scoped lock holds Dismiss off.
+    // While the answer request is still in flight, its question-scoped lock holds Dismiss off.
     button("Approve")?.click();
     expect(requests[0].action).toBe("respond_to_task");
     await waitFor(() => expect((button("Dismiss") as HTMLButtonElement).disabled).toBe(true));
@@ -1089,11 +1089,12 @@ describe("docs keeper revision", () => {
       /Dismissing a record withdraws its open questions and approvals; nothing waits on a dismissed record/,
     );
     expect(guideText).toMatch(
-      /marks a dismissed record's unanswered, `todo` and `running` tasks `skipped` \("withdrawn: its record was dismissed"\)/,
+      /skips its unanswered, `todo` and `running` tasks \(`skipped`, "withdrawn: its record was dismissed"\)/,
     );
     expect(guideText).toMatch(
-      /A question whose item or drift is dismissed or finished is hidden and refused: do no work for it/,
+      /Hidden and refused: do no work for a question whose item or drift is dismissed, finished, or unlinked by retention/,
     );
+    expect(guideText).toMatch(/never deletes one with a waiting task/);
     // A delayed planning request must refuse once the keeper is past planning.
     const evaluate = DOCS_KEEPER_REVISION.actions?.find((item) => item.name === "evaluate_target");
     for (const text of [evaluate?.description ?? "", revise?.description ?? ""]) {
@@ -1120,7 +1121,7 @@ describe("docs keeper revision", () => {
     );
     expect(schedules).toMatch(/sys_timer_set using the plan's `cadence_interval_s`, `repeat` true/);
     expect(schedules).toMatch(/never to the loop/);
-    expect(schedules).toMatch(/refuses the interval \(under 120 seconds or over 1,000,000\)/);
+    expect(schedules).toMatch(/refuses the interval \(under 120 or over 1,000,000 seconds\)/);
     expect(schedules).toMatch(/do not pretend a schedule exists/);
     expect(schedules).toMatch(/cancel both timers \(sys_timer_cancel\) and clear both timer IDs/);
     // Generic stall-check wording is covered by the shared kit's tests.
@@ -1174,21 +1175,6 @@ describe("docs keeper revision", () => {
     expect(guide).toMatch(/The adopted copy stays `paused`; a pass runs only after Resume/);
     // The prescribed decision lands in `note`, which the drift schema declares and bounds.
     expect(DOCS_KEEPER_DRIFT_SCHEMA.properties.note).toEqual({ type: "string", maxLength: 500 });
-    const driftDecision = {
-      keeper_id: "k1",
-      page: "docs/quickstart.md",
-      finding: "Names the removed --watch flag.",
-      status: "fixing",
-      open: true,
-      pr_open: true,
-      doc_pr: "#62",
-      note: "Drive it here",
-    };
-    const allowed = new Set(Object.keys(DOCS_KEEPER_DRIFT_SCHEMA.properties));
-    for (const key of Object.keys(driftDecision)) expect(allowed).toContain(key);
-    expect((driftDecision.note as string).length).toBeLessThanOrEqual(
-      (DOCS_KEEPER_DRIFT_SCHEMA.properties.note as { maxLength: number }).maxLength,
-    );
   });
 
   it("drives each doc PR to merge-ready and waits for approval before merging", () => {
@@ -1198,9 +1184,21 @@ describe("docs keeper revision", () => {
     expect(pass).toMatch(/address review comments/);
     expect(pass).toMatch(/Merging waits for the person/);
     expect(pass).toMatch(/needs_approval[^.]*kind `merge`/);
-    expect(pass).toMatch(/Advance the `checkpoint` only/);
+    expect(pass).toMatch(/advance the checkpoint over it/);
     expect(pass).toMatch(/Never mark an item `merged`[^.]*while its doc pull request is unmerged/);
     expect(pass).toMatch(/never merge without an approved `merge` task/);
+    // Ingestion is oldest-first in bounded batches, and the checkpoint advances per batch, so
+    // finished history behind it can be trimmed: a backlog of 151 no-change pull requests is
+    // ingested in batches within the 150-record cap, the checkpoint moves over each finished
+    // batch, and trimming behind it reclaims the slots — nothing stalls and no PR is skipped.
+    expect(pass).toMatch(/oldest first/);
+    expect(pass).toMatch(/bounded batch/);
+    expect(pass).toMatch(/past `checking`, advance the checkpoint over it/);
+    expect(pass).toMatch(/Oldest first keeps finished history trimmable, so the caps never stall/);
+    expect(guide).toMatch(/Work oldest first, in batches sized to the caps/);
+    expect(guide).toMatch(
+      /never one newer than the checkpoint or one that still has a waiting task/,
+    );
     const start = DOCS_KEEPER_REVISION.actions?.find((action) => action.name === "start_keeper");
     expect(start?.description).toMatch(
       /A doc pull request is done only once it is reviewed, green and merged/,
