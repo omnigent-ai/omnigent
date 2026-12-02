@@ -49,6 +49,8 @@ LEAD_NAME = "Lead"
 #: that reviews the project's work, and the retired ones
 #: (``{identity_id: {"retired_at": ..., "reason": ...}}``).
 ROUTER_SETTING = "router_identity"
+#: The identity whose sessions sign off changes for the owner (``approved``), chosen
+#: by the owner in person; its name and instructions are the owner's to change.
 REVIEWER_SETTING = "reviewer_identity"
 RETIRED_SETTING = "retired_roles"
 RETIRE_REASON_MAX_CHARS = 200
@@ -60,7 +62,7 @@ SESSION_OVERRIDES_MAX_BYTES = 8_192
 IDENTITY_PAGE_MAX = 100
 
 _STRING_OVERRIDES = frozenset(
-    {"host_id", "workspace", "base_branch", "model", "effort", "agent_id", "harness"}
+    {"host_id", "workspace", "base_branch", "model", "effort", "harness"}
 )
 #: Keys an identity may override. ``cost_control``, ``subagent_routing`` and
 #: ``mcp_services`` hold any JSON value; the rest are typed below.
@@ -77,7 +79,6 @@ SESSION_OVERRIDE_KEYS = _STRING_OVERRIDES | {
 #: rules compare ``projects.user_id``, never a level: a Manager holds MANAGE too.
 OWNER_ONLY_OVERRIDE_KEYS = frozenset(
     {
-        "agent_id",
         "harness",
         "permission_mode",
         "terminal_launch_args",
@@ -93,6 +94,8 @@ _RESERVED_NAMES = frozenset({"lead", "orchestrator"})
 _T = TypeVar("_T")
 #: ``set_active_session`` without an expected value replaces whatever is bound.
 _ANY_SESSION = object()
+#: Omitting an agent reference keeps it; explicit None clears it.
+UNCHANGED_AGENT = object()
 
 
 @dataclass(frozen=True)
@@ -106,6 +109,7 @@ class ProjectIdentity:
     created_by_session_id: str | None
     created_at: int
     updated_at: int | None
+    agent_id: str | None = None
 
     @property
     def is_lead(self) -> bool:
@@ -125,6 +129,7 @@ def _identity(row: SqlProjectIdentity) -> ProjectIdentity:
         project_id=row.project_id,
         id=row.id,
         name=row.name,
+        agent_id=row.agent_id,
         instructions=row.instructions,
         session_overrides=_stored_overrides(row.session_overrides),
         active_session_id=row.active_session_id,
@@ -140,6 +145,15 @@ def _project_not_found() -> OmnigentError:
 
 def _invalid(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+
+
+def _agent_reference(value: object) -> str | None:
+    if value is None:
+        return None
+    parsed = parse_id(value) if isinstance(value, str) else None
+    if parsed is None:
+        raise _invalid("agent_id must be an agent UUID or null")
+    return parsed
 
 
 def _name(name: str) -> str:
@@ -275,6 +289,14 @@ def effective_router(settings: Mapping[str, Any], identity_ids: list[str]) -> st
     return present[0] if present else None
 
 
+def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
+    """The identity the owner chose to review the project's changes, if any."""
+    chosen = settings.get(REVIEWER_SETTING)
+    return (
+        chosen if isinstance(chosen, str) and chosen not in retired_identities(settings) else None
+    )
+
+
 def identity_ids(session: Session, project_id: str) -> list[str]:
     """The project's identity ids, oldest first; the count cap keeps this one page."""
     stmt = (
@@ -301,9 +323,10 @@ def _forget_identity(project: SqlProject, identity_id: str) -> None:
         settings[RETIRED_SETTING] = retired
     elif named:
         settings.pop(RETIRED_SETTING)
-    if settings.get(ROUTER_SETTING) == identity_id:
-        settings.pop(ROUTER_SETTING)
-        named = True
+    for setting in (ROUTER_SETTING, REVIEWER_SETTING):
+        if settings.get(setting) == identity_id:
+            settings.pop(setting)
+            named = True
     if named:
         config[FACTORY_CONFIG_KEY] = settings
         project.config = encode_config(config)
@@ -435,6 +458,7 @@ class SqlAlchemyProjectIdentityStore:
         instructions: str = "",
         session_overrides: Mapping[str, Any] | None = None,
         created_by_session_id: str | None = None,
+        agent_id: str | None = None,
     ) -> ProjectIdentity:
         """Create an identity; *created_by_session_id* marks one an agent made.
 
@@ -449,6 +473,7 @@ class SqlAlchemyProjectIdentityStore:
         project_id = parsed
         stored_name, stored_instructions = _name(name), _instructions(instructions)
         stored_overrides = _overrides(session_overrides or {})
+        stored_agent = _agent_reference(agent_id)
         creator = parse_id(created_by_session_id)
         if created_by_session_id and creator is None:
             raise _invalid("created_by_session_id is not a session id")
@@ -461,7 +486,8 @@ class SqlAlchemyProjectIdentityStore:
                 project,
                 actor_user_id,
                 creator is not None,
-                _owner_only_changes(None, stored_overrides),
+                _owner_only_changes(None, stored_overrides)
+                + (["agent_id"] if stored_agent is not None else []),
                 "set",
             )
             names = self._other_names(session, project_id, exclude_id=None)
@@ -482,6 +508,7 @@ class SqlAlchemyProjectIdentityStore:
                 name=stored_name,
                 instructions=stored_instructions,
                 session_overrides=stored_overrides,
+                agent_id=stored_agent,
                 created_by_session_id=creator,
                 created_at=now_epoch(),
             )
@@ -564,6 +591,7 @@ class SqlAlchemyProjectIdentityStore:
         name: str | None = None,
         instructions: str | None = None,
         session_overrides: Mapping[str, Any] | None = None,
+        agent_id: object = UNCHANGED_AGENT,
     ) -> ProjectIdentity | None:
         """Change the given fields; *session_overrides* replaces the whole overlay.
 
@@ -601,6 +629,19 @@ class SqlAlchemyProjectIdentityStore:
                 raise OmnigentError(
                     "Agents can't edit an identity a person created", code=ErrorCode.FORBIDDEN
                 )
+            settings = decode_config(project.config).get(FACTORY_CONFIG_KEY)
+            if row.id == reviewer_identity(settings if isinstance(settings, dict) else {}):
+                changed = [
+                    field
+                    for field, value, current in (
+                        ("name", stored_name, row.name),
+                        ("instructions", stored_instructions, row.instructions),
+                    )
+                    if value is not None and value != current
+                ]
+                _require_owner_in_person(
+                    project, actor_user_id, by_agent, changed, "change the Reviewer's"
+                )
             if stored_name is not None and stored_name != row.name:
                 if row.id == LEAD_IDENTITY_UUID:
                     raise _invalid("the Lead can't be renamed")
@@ -612,6 +653,9 @@ class SqlAlchemyProjectIdentityStore:
                 row.name = stored_name
             if stored_instructions is not None and stored_instructions != row.instructions:
                 row.instructions = stored_instructions
+            if agent_id is not UNCHANGED_AGENT:
+                _require_owner_in_person(project, actor_user_id, by_agent, ["agent_id"], "set")
+                row.agent_id = _agent_reference(agent_id)
             if session_overrides is not None:
                 _require_owner_in_person(
                     project,

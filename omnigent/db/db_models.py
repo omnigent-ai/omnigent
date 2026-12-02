@@ -1146,8 +1146,8 @@ class SqlProjectTicketEvent(OmnigentBase):
     """
     SQLAlchemy model for the ``project_ticket_events`` table.
 
-    One entry in a ticket's append-only activity. Only ``notification_state``
-    changes after insert, as the delivery worker hands the event to its readers.
+    One entry in a ticket's activity. Its content is immutable; the delivery worker
+    updates ``notification_state`` and the payload's reserved handoff metadata.
 
     :param position: The event's order within its ticket, from 0.
     :param kind: Event kind code, owned by the ticket store.

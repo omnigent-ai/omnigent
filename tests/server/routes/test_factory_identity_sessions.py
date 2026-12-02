@@ -153,7 +153,8 @@ async def _project_with_identity(
         project_id,
         actor_user_id=ALICE,
         name="Reviewer",
-        session_overrides={"agent_id": IDENTITY_AGENT_ID, "workspace": "/work/reviewer"},
+        agent_id=IDENTITY_AGENT_ID,
+        session_overrides={"workspace": "/work/reviewer"},
     )
     return project_id, identity.id
 
@@ -312,6 +313,7 @@ async def test_clients_cant_set_the_identity_label(
             {"model_override": "m1", "reasoning_effort": "high"},
         ),
         ({"model": "m1"}, {"model_override"}, {}),
+        ({"agent_id": IDENTITY_AGENT_ID}, set(), {}),
         ({"use_worktree": True, "base_branch": "main"}, set(), {"git": {"base_branch": "main"}}),
         ({"use_worktree": True}, {"git"}, {}),
         # A request that picks how it runs drops the identity's permission mode.
@@ -649,12 +651,14 @@ async def test_session_create_holds_identity_starts_to_the_same_rules(
         refused = await start_as(identity_id, headers, **extra)
         assert refused.status_code == 403, (extra, refused.text)
         assert route in refused.text, refused.text
-    for headers, message in (
+    # Scope is checked first, before an out-of-project caller learns the role's start route.
+    for headers, reason in (
         (elsewhere, "Agent-created sessions stay in their source project"),
         (_token_only(ALICE), "A single verified project is required"),
     ):
         refused = await start_as(identity_id, headers)
-        assert refused.status_code == 403 and message in refused.text, refused.text
+        assert refused.status_code == 403 and reason in refused.text, refused.text
+        assert route not in refused.text
     for identity, headers in (("orchestrator", placed), (identity_id, spoofed)):
         assert (await start_as(identity, headers)).status_code == 403
     # Even while the identity works, so the agent never learns its session this way.
@@ -709,7 +713,7 @@ async def test_an_agent_spec_that_skips_approval_never_starts_an_identity_sessio
     as_identity = {"project_id": project_id, "project_identity_id": identity_id}
     for agent_id in (YOLO_AGENT_ID, SDK_BYPASS_AGENT_ID):
         SqlAlchemyProjectIdentityStore(db_uri).update_identity(
-            project_id, identity_id, actor_user_id=ALICE, session_overrides={"agent_id": agent_id}
+            project_id, identity_id, actor_user_id=ALICE, agent_id=agent_id
         )
         for refused in (
             await _start(client, project_id, identity_id),
@@ -721,7 +725,7 @@ async def test_an_agent_spec_that_skips_approval_never_starts_an_identity_sessio
     unreadable = uuid.uuid4().hex
     SqlAlchemyAgentStore(db_uri).create(unreadable, "unreadable", f"{unreadable}/missing")
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
-        project_id, identity_id, actor_user_id=ALICE, session_overrides={"agent_id": unreadable}
+        project_id, identity_id, actor_user_id=ALICE, agent_id=unreadable
     )
     refused = await _start(client, project_id, identity_id)
     assert refused.status_code == 400 and "Couldn't read" in refused.text, refused.text
@@ -741,7 +745,8 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         project_id,
         identity_id,
         actor_user_id=ALICE,
-        session_overrides={"agent_id": parent, "workspace": "/work/reviewer"},
+        agent_id=parent,
+        session_overrides={"workspace": "/work/reviewer"},
     )
     agent = _agent_in(db_uri, project_id, placed=True)
 
@@ -1311,9 +1316,13 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     # The identity runs its starter's harness, so the starter's mode could carry over.
     identities = SqlAlchemyProjectIdentityStore(db_uri)
-    placement = {"agent_id": NATIVE_AGENT_ID, "workspace": "/work/reviewer"}
+    placement = {"workspace": "/work/reviewer"}
     identities.update_identity(
-        project_id, identity_id, actor_user_id=ALICE, session_overrides=placement
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=NATIVE_AGENT_ID,
+        session_overrides=placement,
     )
     mode = "plan" if creator == "plan" else "bypassPermissions"
     agent = _agent_in(
@@ -1576,8 +1585,8 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
             project_id,
             identity_id,
             actor_user_id=ALICE,
+            agent_id=NATIVE_AGENT_ID,
             session_overrides={
-                "agent_id": NATIVE_AGENT_ID,
                 "host_id": host_id,
                 "workspace": "/work/reviewer",
             },
@@ -1814,7 +1823,7 @@ async def test_role_launch_flags_are_checked_in_each_layer(
         )
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    overrides: dict[str, Any] = {"agent_id": NATIVE_AGENT_ID}
+    overrides: dict[str, Any] = {}
     if layer == "identity":
         overrides["terminal_launch_args"] = [flag]
     identities = SqlAlchemyProjectIdentityStore(db_uri)
@@ -1822,14 +1831,20 @@ async def test_role_launch_flags_are_checked_in_each_layer(
         from dataclasses import replace
 
         legacy = replace(
-            identities.get_identity(project_id, identity_id), session_overrides=overrides
+            identities.get_identity(project_id, identity_id),
+            agent_id=NATIVE_AGENT_ID,
+            session_overrides=overrides,
         )
         monkeypatch.setattr(
             SqlAlchemyProjectIdentityStore, "get_identity", lambda *args, **kwargs: legacy
         )
     else:
         identities.update_identity(
-            project_id, identity_id, actor_user_id=ALICE, session_overrides=overrides
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            agent_id=NATIVE_AGENT_ID,
+            session_overrides=overrides,
         )
     if layer == "project":
         SqlAlchemyProjectStore(db_uri).update(

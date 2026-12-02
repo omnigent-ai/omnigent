@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import threading
 import uuid
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -239,6 +238,7 @@ def test_the_mandate_needs_manage_from_anyone_but_the_owner(
         {"board_readers": []},
         {"enabled": True},
         {"router_identity": LEAD_IDENTITY_UUID},
+        {"review_stage": "review"},
     ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(
@@ -261,9 +261,11 @@ def test_known_settings_are_checked_before_they_are_stored(
             "enabled": True,
             "mandate": "a" * PROJECT_MANDATE_MAX_BYTES,
             "board_readers": [other],
+            "review_stage": "code_review",
         },
     )
     assert accepted is not None and factory_settings(accepted.config)["board_readers"] == [other]
+    assert factory_settings(accepted.config)["review_stage"] == "code_review"
     for changes in (
         {"enabled": "yes"},
         {"mandate": 7},
@@ -277,6 +279,8 @@ def test_known_settings_are_checked_before_they_are_stored(
         {"board_readers": [project_id]},
         {"board_readers": [uuid.uuid4().hex for _ in range(MAX_BOARD_READERS + 1)]},
         {"stages": default_stages().document()},
+        {"review_stage": "Code Review"},
+        {"review_stage": ["review"]},
     ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(project_id, actor_user_id=OWNER, changes=changes)
@@ -814,9 +818,3 @@ def test_get_lead_cannot_enable_settings_left_by_an_older_server(
     assert enabled is not None and enabled.config == {"factory": {"enabled": True}}
     assert settings._identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
     assert factory_turned_on(settings.snapshot(enabled))
-
-
-@pytest.fixture(autouse=True)
-def _default_workspace() -> Iterator[None]:
-    with workspace_scope(0):
-        yield
