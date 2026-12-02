@@ -153,7 +153,17 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
     monkeypatch: pytest.MonkeyPatch,
     record_property,
 ) -> None:
-    """Real startup and resume keep the producer's original provider and public rates."""
+    """Real native turns retain original rates through HTTP publication and ledger storage."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.harnesses.codex_native import forwarder
+    from omnigent.harnesses.codex_native.pricing import NativeCodexUsageEvent
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.operator_agents import operator_agent_store, post_operator_session
+    from tests._helpers.server_runner import server_runner
+    from tests._helpers.session import bundle_files
+
     reason = cli_unavailable_reason("codex")
     if reason is not None:
         pytest.skip(f"requires a runnable 'codex' CLI; {reason}")
@@ -186,24 +196,81 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
     thread_id: str | None = None
     original_identity = None
     observations = []
-    session_id, admission_id = uuid4().hex, uuid4().hex
     publications = []
     contexts = {}
+    sources = {}
+    received_frames = {}
 
-    def acknowledge(request: httpx.Request) -> httpx.Response:
+    async def acknowledge(response: httpx.Response) -> None:
+        request = response.request
+        if not request.url.path.endswith("/launch-pricing"):
+            return
         assert request.url.path == f"/v1/sessions/{session_id}/launch-pricing"
+        await response.aread()
+        assert response.status_code == 200, response.text
         report = json.loads(request.content)
         publications.append(report)
-        context_id = contexts.setdefault(report["invocation_id"], uuid4().hex)
-        return httpx.Response(200, json={"context_id": context_id})
+        contexts.setdefault(report["invocation_id"], response.json()["context_id"])
 
-    accounting_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(acknowledge), base_url="https://accounting.example.test"
-    )
-    pricing = RunnerLaunchPricing(accounting_client)
-    pricing.bind_admission(session_id, admission_id)
-    process_order = HarnessProcessManager(tmp_parent=tmp_path / "process-order")
+    resources = contextlib.ExitStack()
+    accounting_client = None
     try:
+        stack = resources.enter_context(
+            server_runner(
+                tmp_path / "accounting",
+                workspace=workspace,
+                server_env={
+                    "OMNIGENT_LAUNCH_PRICING_CONTEXTS": "1",
+                    "OPENAI_API_KEY": "fixture-key",
+                    "OPENAI_BASE_URL": gateway.host + "/v1",
+                    "DATABRICKS_CONFIG_PROFILE": None,
+                },
+            )
+        )
+        resources.enter_context(
+            operator_agent_store(
+                stack.base_url,
+                stack.database_uri,
+                stack.artifact_location,
+            )
+        )
+        setup_client = resources.enter_context(
+            httpx.Client(base_url=stack.base_url, trust_env=False)
+        )
+        created = post_operator_session(
+            setup_client.post,
+            "/v1/sessions",
+            bundle_files(
+                {
+                    "config.yaml": json.dumps(
+                        {
+                            "spec_version": 1,
+                            "name": "native-pricing-" + uuid4().hex,
+                            "instructions": "Reply with the requested marker.",
+                            "executor": {
+                                "type": "omnigent",
+                                "config": {"harness": "codex-native"},
+                            },
+                        }
+                    ).encode(),
+                }
+            ),
+        )
+        assert created.status_code == 201, created.text
+        session_id = created.json()["session_id"]
+        store = SqlAlchemyConversationStore(stack.database_uri)
+        assert store.set_runner_id(session_id, stack.runner_id)
+        ledger = store.launch_pricing
+        assert ledger is not None
+        admission_id = ledger.begin_admission(session_id, stack.runner_id)
+        accounting_client = httpx.AsyncClient(
+            base_url=stack.base_url,
+            event_hooks={"response": [acknowledge]},
+            trust_env=False,
+        )
+        pricing = RunnerLaunchPricing(accounting_client)
+        pricing.bind_admission(session_id, admission_id)
+        process_order = HarnessProcessManager(tmp_parent=tmp_path / "process-order")
         for phase, expected_input_rate, expected_output_rate in (
             ("fresh", 7, 11),
             ("resumed", 70, 110),
@@ -283,7 +350,11 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                 pricing.prepare_native(
                     session_id, owner, reserve_sequence=process_order.reserve_pricing_sequence
                 )
-                client = CodexAppServerClient(app_server.socket_path, client_name="native-pricing")
+                client = CodexAppServerClient(
+                    app_server.socket_path,
+                    client_name="native-pricing",
+                    pricing_owner=owner,
+                )
                 await client.connect()
                 if thread_id is None:
                     response = await client.request(
@@ -345,6 +416,15 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                     pricing=ModelPricingConfig(input_per_million=70, output_per_million=110),
                 )
                 phase_usage = []
+                sources[phase] = owner
+                received_frames[phase] = []
+                coalescer = forwarder._SessionUsageCoalescer(
+                    accounting_client,
+                    session_id,
+                    model="mock-model",
+                    pricing_owner=owner,
+                )
+                tracker = forwarder._CodexElicitationTaskTracker()
                 for turn in range(2):
                     await client.request(
                         "turn/start",
@@ -358,6 +438,17 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                             if event.get("method") == "thread/tokenUsage/updated":
                                 assert event["params"]["threadId"] == thread_id
                                 phase_usage.append(event["params"]["tokenUsage"])
+                                assert isinstance(event, NativeCodexUsageEvent)
+                                received_frames[phase].append(event)
+                                await forwarder._handle_event(
+                                    accounting_client,
+                                    session_id=session_id,
+                                    bridge_dir=bridge_dir,
+                                    event=event,
+                                    usage_coalescer=coalescer,
+                                    elicitation_tracker=tracker,
+                                    expected_thread_id=thread_id,
+                                )
                             if event.get("method") in {"turn/completed", "turn/failed"}:
                                 assert event["method"] == "turn/completed", event
                                 assert event["params"]["turn"]["status"] == "completed", event
@@ -377,6 +468,14 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                     assert await owner.publish_thread(binding) == context_id
                     assert original_identity.rates.input_per_million == 7
                 assert phase_usage
+                await tracker.close()
+                accounted = store.get_conversation(session_id)
+                assert accounted is not None and accounted.session_usage is not None
+                expected_tokens = 2 if phase == "fresh" else 4
+                expected_cost = 0.000036 if phase == "fresh" else 0.000396
+                assert accounted.session_usage["input_tokens"] == expected_tokens
+                assert accounted.session_usage["output_tokens"] == expected_tokens
+                assert accounted.session_usage["total_cost_usd"] == pytest.approx(expected_cost)
                 observations.append(
                     {
                         "phase": phase,
@@ -386,6 +485,7 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                         "publication": publication,
                         "acknowledged_context_id": context_id,
                         "usage_frames": phase_usage,
+                        "accounted_usage": dict(accounted.session_usage),
                     }
                 )
             finally:
@@ -405,9 +505,36 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
         assert gateway.auth_headers_seen
         assert set(gateway.auth_headers_seen) == {f"Bearer {FRESH_TOKEN}"}
         assert len(publications) == len(contexts) == 2
+        original_frame = received_frames["fresh"][-1]
+        late = forwarder._SessionUsageCoalescer(
+            accounting_client,
+            session_id,
+            model="mock-model",
+            pricing_owner=sources["fresh"],
+        )
+        late.record(original_frame["params"], pricing_frame=original_frame.pricing_frame)
+        await late.flush()
+        after_late = store.get_conversation(session_id)
+        assert after_late is not None
+        assert after_late.session_usage == observations[-1]["accounted_usage"]
+        with store._session("test_native_pricing_current_context") as database:
+            current = database.scalar(
+                select(SqlConversationMetadata.launch_pricing_context_id).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == session_id,
+                )
+            )
+        assert current == observations[-1]["acknowledged_context_id"]
         record_property("native_provider_observations", json.dumps(observations))
+        record_property("native_http_ledger_verified", "true")
     finally:
-        await accounting_client.aclose()
-        gateway.shutdown()
-        gateway.server_close()
-        gateway_thread.join(timeout=5)
+        try:
+            if accounting_client is not None:
+                await accounting_client.aclose()
+        finally:
+            try:
+                resources.close()
+            finally:
+                gateway.shutdown()
+                gateway.server_close()
+                gateway_thread.join(timeout=5)

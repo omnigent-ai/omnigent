@@ -572,6 +572,99 @@ async def test_resume_seed_survives_replay_without_consuming_or_tagging_usage(
     assert "launch_pricing_context_id" not in posts.posts[0][1]["data"]
 
 
+async def test_owned_wire_frame_retains_its_original_context_after_process_retirement(
+    resumed_owner, native_connection, tmp_path: Path
+) -> None:
+    from uuid import uuid4
+
+    import httpx
+
+    from omnigent.harnesses.codex_native.pricing import NativeCodexUsageEvent
+    from omnigent.runner.launch_pricing import RunnerLaunchPricing
+
+    client, websocket = native_connection
+    before_connect = native.client_for_transport(
+        "ws://127.0.0.1:12345", pricing_owner=resumed_owner
+    )
+    before_connect.bind_pricing_owner(resumed_owner)
+    with pytest.raises(ValueError, match="cannot be replaced"):
+        before_connect.bind_pricing_owner(replace(resumed_owner))
+    with pytest.raises(RuntimeError, match="before connecting"):
+        client.bind_pricing_owner(resumed_owner)
+    client._pricing_owner = resumed_owner
+    context_id = uuid4().hex
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    server.post.return_value = httpx.Response(
+        200,
+        json={"context_id": context_id},
+        request=httpx.Request("POST", "https://server.test/launch-pricing"),
+    )
+    pricing = RunnerLaunchPricing(server)
+    pricing.bind_admission("session", uuid4().hex)
+    pricing.prepare_native("session", resumed_owner, reserve_sequence=Mock(return_value=2**32))
+    result = {
+        "thread": {"id": "owned", "status": {"type": "idle"}},
+        "modelProvider": "omnigent_provider",
+    }
+    seed = _usage_event("owned", (23, 7, 5), (1, 0, 1))
+    seed["params"]["tokenUsage"]["total"]["cacheWriteInputTokens"] = 6
+
+    async def reply(raw: str) -> None:
+        await _send_resume_reply(websocket, raw, result, [seed])
+
+    websocket.send = reply
+    response = await native._resume_codex_thread_with_pricing(
+        client,
+        "owned",
+        {"threadId": "owned", "excludeTurns": True},
+        resumed_owner,
+    )
+    binding = resumed_owner.confirm_thread("owned", response)
+    assert binding is not None
+    stream = client.iter_events()
+    seeded = await anext(stream)
+    assert isinstance(seeded, NativeCodexUsageEvent)
+    paid = _usage_event("owned", (30, 9, 8), (7, 2, 3))
+    paid["params"]["tokenUsage"]["total"]["cacheWriteInputTokens"] = 8
+    await websocket.responses.put(json.dumps(paid))
+    async with asyncio.timeout(2):
+        observed = await anext(stream)
+    assert isinstance(observed, NativeCodexUsageEvent)
+    assert json.loads(json.dumps(observed)) == paid
+    assert "fixture-private-key" not in repr(observed)
+    assert observed.pricing_frame.context is not None
+    resumed_owner.retire()
+    assert await resumed_owner.publish_thread(binding) is None
+    posts = _RecordingClient()
+    usage = forwarder._SessionUsageCoalescer(
+        posts,
+        "session",
+        baseline=(23, 7, 5),
+        pricing_owner=resumed_owner,
+    )
+    tracker = forwarder._CodexElicitationTaskTracker()
+    try:
+        await forwarder._handle_event(
+            posts,
+            session_id="session",
+            bridge_dir=tmp_path,
+            event=observed,
+            usage_coalescer=usage,
+            elicitation_tracker=tracker,
+            expected_thread_id="owned",
+        )
+    finally:
+        await tracker.close()
+        await stream.aclose()
+    data = posts.posts[0][1]["data"]
+    assert data["launch_pricing_context_id"] == context_id
+    assert data["cumulative_input_tokens"] == 30
+    assert data["cumulative_cache_read_input_tokens"] == 9
+    assert data["cumulative_output_tokens"] == 8
+    assert data["cumulative_cache_creation_input_tokens"] == 8
+    assert resumed_owner.observe_usage(paid) is None
+
+
 @pytest.mark.parametrize(
     "fault",
     [

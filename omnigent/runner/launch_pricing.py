@@ -175,7 +175,15 @@ class RunnerLaunchPricing:
 
             return publish
 
-        owner.prepare_publisher(prepare)
+        owner.prepare_publisher(
+            prepare,
+            session_id=session_id,
+            is_current=lambda: (
+                self._lifetimes.get(session_id) is lifetime
+                and self._admissions.get(session_id) is not None
+                and self._server_client is not None
+            ),
+        )
 
     async def context_for_native(
         self,

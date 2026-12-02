@@ -74,6 +74,10 @@ from omnigent.harnesses.codex_native.elicitation import (
 from omnigent.harnesses.codex_native.pricing import (
     NativeCodexPricingOwner,
     NativeCodexThreadPricing,
+    NativeCodexUsageBaseline,
+    NativeCodexUsageContext,
+    NativeCodexUsageEvent,
+    NativeCodexUsageFrame,
 )
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.native._native_forwarder_health import (
@@ -2326,6 +2330,11 @@ class _SessionUsageCoalescer:
             pricing_owner if isinstance(pricing_owner, NativeCodexPricingOwner) else None
         )
         self.native_thread_pricing: NativeCodexThreadPricing | None = None
+        self._pending_frame: NativeCodexUsageFrame | None = None
+        self._pending_thread_id: str | None = None
+        self._pending_revision = 0
+        self._flush_lock = asyncio.Lock()
+        self._last_priced_raw: NativeCodexUsageBaseline | None = None
 
     def confirm_thread_pricing(self, thread_id: str, response: CodexMessage) -> None:
         """Retain actual thread confirmation without activating cumulative accounting."""
@@ -2335,7 +2344,13 @@ class _SessionUsageCoalescer:
             else None
         )
 
-    def record(self, params: _JsonObject, model: str | None = None) -> None:
+    def record(
+        self,
+        params: _JsonObject,
+        model: str | None = None,
+        *,
+        pricing_frame: NativeCodexUsageFrame | None = None,
+    ) -> None:
         """
         Record the latest usage values from one Codex notification.
 
@@ -2353,6 +2368,20 @@ class _SessionUsageCoalescer:
         data = _session_usage_data_from_params(params)
         if data is None:
             return
+        self._pending_revision += 1
+        if data.keys() & _CUMULATIVE_TOKEN_KEYS:
+            self._pending_thread_id = _thread_id_from_params(params)
+            usage = params.get("tokenUsage")
+            raw = NativeCodexUsageBaseline.from_usage(
+                usage.get("total") if isinstance(usage, dict) else None
+            )
+            self._pending_frame = (
+                pricing_frame
+                if pricing_frame is not None
+                and pricing_frame.raw == raw
+                and pricing_frame.thread_id == self._pending_thread_id
+                else None
+            )
         if self._baseline is not None:
             for key, inherited in zip(_CUMULATIVE_TOKEN_KEYS, self._baseline, strict=True):
                 if key in data:
@@ -2366,13 +2395,28 @@ class _SessionUsageCoalescer:
         :returns: None after the pending usage update has been
             attempted.
         """
+        async with self._flush_lock:
+            await self._flush_pending()
+
+    async def _flush_pending(self) -> None:
         if not self._pending:
             return
+        revision = self._pending_revision
+        frame = self._pending_frame
         data = {
             key: value
             for key, value in self._pending.items()
             if self._last_posted.get(key) != value
         }
+        if (
+            not data
+            and frame is not None
+            and self._last_priced_raw is not None
+            and frame.raw != self._last_priced_raw
+        ):
+            data = {
+                key: value for key, value in self._pending.items() if key in _CUMULATIVE_TOKEN_KEYS
+            }
         if not data:
             self._pending.clear()
             return
@@ -2390,6 +2434,29 @@ class _SessionUsageCoalescer:
         # counts changed) — the server reprices cumulative tokens into
         # ``total_cost_usd`` per turn and needs the model each time.
         payload: _JsonObject = dict(data)
+        priced_frame = False
+        if (
+            self._pricing_owner is not None
+            and self._pending_thread_id is not None
+            and data.keys() & _CUMULATIVE_TOKEN_KEYS
+        ):
+            mode = self._pricing_owner.usage_context_for_frame(
+                self._session_id, self._pending_thread_id, frame
+            )
+            if isinstance(mode, NativeCodexUsageContext) and frame is not None:
+                priced_frame = True
+                payload["launch_pricing_context_id"] = mode.context_id
+                payload.update(
+                    {f"cumulative_{key}": value for key, value in frame.raw.as_report().items()}
+                )
+            elif mode is None:
+                for key in _CUMULATIVE_TOKEN_KEYS:
+                    payload.pop(key, None)
+                    data.pop(key, None)
+        if not payload:
+            if revision == self._pending_revision:
+                self._pending.clear()
+            return
         if self._model:
             payload["model"] = self._model
         response = await _post_session_event(
@@ -2401,7 +2468,10 @@ class _SessionUsageCoalescer:
         _log_failed_session_event_post("external_session_usage", response)
         if response is not None and response.status_code < 400:
             self._last_posted.update(data)
-            self._pending.clear()
+            if priced_frame and frame is not None:
+                self._last_priced_raw = frame.raw
+            if revision == self._pending_revision:
+                self._pending.clear()
 
     async def close(self) -> None:
         """
@@ -2943,7 +3013,11 @@ async def supervise_forwarder(
     # durable items per AP session so an older retry cannot land after a newer item.
     _conversation_item_locks.set({})
     if client is None:
-        client = client_for_transport(app_server_url, client_name="omnigent-codex-forwarder")
+        client = client_for_transport(
+            app_server_url,
+            client_name="omnigent-codex-forwarder",
+            **({"pricing_owner": pricing_owner} if pricing_owner is not None else {}),
+        )
         await client.connect()
     from omnigent.cli_auth import open_server_client
 
@@ -4363,6 +4437,7 @@ async def _handle_event(
         codex_client=codex_client,
         forwarder_state=event_state,
         on_status_edge=_child_turn_status_recorder(forwarder_state, params) if is_child else None,
+        pricing_frame=event.pricing_frame if isinstance(event, NativeCodexUsageEvent) else None,
     ):
         if child_coalescer is not None:
             await child_coalescer.flush()
@@ -5373,6 +5448,7 @@ async def _maybe_handle_turn_event(
     codex_client: CodexAppServerClient | None,
     forwarder_state: _CodexForwarderState | None,
     on_status_edge: Callable[[_CodexTurnStatusEdge], None] | None = None,
+    pricing_frame: NativeCodexUsageFrame | None = None,
 ) -> bool:
     """
     Handle turn/thread-level Codex events.
@@ -5534,7 +5610,7 @@ async def _maybe_handle_turn_event(
         )
         return True
     if method == "thread/tokenUsage/updated":
-        _handle_usage_update(usage_coalescer, params, forwarder_state)
+        _handle_usage_update(usage_coalescer, params, forwarder_state, pricing_frame=pricing_frame)
         # Flush immediately so the web UI cost badge updates live mid-turn.
         # Codex emits these only every few seconds; the coalescer dedups, so the
         # turn-boundary flush becomes a cheap no-op.
@@ -5964,6 +6040,8 @@ def _handle_usage_update(
     usage_coalescer: _SessionUsageCoalescer,
     params: _JsonObject,
     forwarder_state: _CodexForwarderState | None = None,
+    *,
+    pricing_frame: NativeCodexUsageFrame | None = None,
 ) -> None:
     """
     Record a Codex usage notification without blocking visible output.
@@ -5975,7 +6053,11 @@ def _handle_usage_update(
     :returns: None.
     """
     model = forwarder_state.model if forwarder_state is not None else None
-    usage_coalescer.record(params, model=model)
+    usage_coalescer.record(
+        params,
+        model=model,
+        **({"pricing_frame": pricing_frame} if pricing_frame is not None else {}),
+    )
 
 
 async def _handle_turn_plan_updated(

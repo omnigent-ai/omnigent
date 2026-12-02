@@ -2422,8 +2422,13 @@ def _persist_native_cumulative_usage(
     cin = _coerce_cumulative_field(data, "cumulative_input_tokens", numeric=False)
     cout = _coerce_cumulative_field(data, "cumulative_output_tokens", numeric=False)
     ccache = _coerce_cumulative_field(data, "cumulative_cache_read_input_tokens", numeric=False)
+    cwrite = (
+        _coerce_cumulative_field(data, "cumulative_cache_creation_input_tokens", numeric=False)
+        if data.get("launch_pricing_context_id")
+        else None
+    )
     subagent_costs = _subagent_costs_from_report(data)
-    if cost is None and policy_cost is None and cin is None and cout is None:
+    if cost is None and policy_cost is None and cin is None and cout is None and cwrite is None:
         return None
 
     # Deliberately a FRESH read — never a caller-supplied row. This row is the
@@ -2446,6 +2451,7 @@ def _persist_native_cumulative_usage(
                 ("input_tokens", cin),
                 ("output_tokens", cout),
                 ("cache_read_input_tokens", ccache),
+                ("cache_creation_input_tokens", cwrite),
             )
             if value is not None
         }
@@ -2467,6 +2473,9 @@ def _persist_native_cumulative_usage(
         if captured is not None:
             _record_daily_cost(conv, captured.cost_delta_usd, conversation_store)
             return _priced_cost_for_display(captured.usage)
+        raise OmnigentError(
+            "Native usage pricing context is unavailable", code=ErrorCode.INVALID_INPUT
+        )
     current: dict[str, Any] = dict(conv.session_usage) if conv and conv.session_usage else {}
     # Native usage is cumulative (SET semantics), so the per-turn delta
     # for the daily rollup is new_total - old_total. Capture the old
@@ -2686,6 +2695,10 @@ async def _persist_external_session_usage(
         "cumulative_output_tokens",
     )
     has_cumulative = any(body.data.get(k) is not None for k in _CUMULATIVE_USAGE_KEYS)
+    has_cumulative = has_cumulative or bool(
+        body.data.get("launch_pricing_context_id")
+        and body.data.get("cumulative_cache_creation_input_tokens") is not None
+    )
     if raw_tokens is None and raw_window is None and not has_cumulative:
         raise OmnigentError(
             "external_session_usage requires at least one of "

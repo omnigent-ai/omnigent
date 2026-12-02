@@ -17,6 +17,7 @@ from omnigent.harnesses.codex_native.pricing import (
     NativeCodexPricingCandidate,
     NativeCodexPricingOwner,
     NativeCodexUsageBaseline,
+    NativeCodexUsageEvent,
 )
 from omnigent.inner.executor import RuntimeConnectionIssuer
 from omnigent.launch_pricing import (
@@ -27,6 +28,7 @@ from omnigent.launch_pricing import (
 )
 from omnigent.runner.launch_pricing import RunnerLaunchPricing
 from omnigent.runtime.harnesses.process_manager import _HarnessHttpClient
+from tests.harnesses.codex_native.forwarder._support import _RecordingClient, _usage_event
 
 
 @pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])
@@ -856,6 +858,196 @@ async def test_optional_native_publication_preserves_failures_and_cancellation(
     else:
         assert await owner.publish_thread(binding) is None
     publish.assert_awaited_once_with(binding)
+
+
+@pytest.fixture
+def native_publisher(native_producer):
+    from omnigent.harnesses.codex_native.forwarder import _SessionUsageCoalescer
+
+    owner, binding, _ = native_producer
+    context_id = uuid4().hex
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    server.post.return_value = httpx.Response(
+        200,
+        json={"context_id": context_id},
+        request=httpx.Request("POST", "https://server.test/launch-pricing"),
+    )
+    pricing = RunnerLaunchPricing(server)
+    pricing.bind_admission("session", uuid4().hex)
+    pricing.prepare_native("session", owner, reserve_sequence=Mock(return_value=2**32))
+    posts = _RecordingClient()
+    coalescer = _SessionUsageCoalescer(
+        posts,
+        "session",
+        baseline=(23, 7, 5),
+        pricing_owner=owner,
+    )
+    return owner, binding, pricing, server, posts, coalescer, context_id
+
+
+@pytest.mark.parametrize("first_write", ["accepted", "rejected", "timeout", "cancelled"])
+async def test_native_legacy_choice_survives_failed_writes_and_forwarder_replacement(
+    native_publisher, first_write: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.codex_native import forwarder
+
+    owner, binding, _, server, posts, usage, _ = native_publisher
+    frame = _usage_event("owned", (30, 9, 8), (7, 2, 3))
+    receipt = owner.observe_usage(frame)
+    assert receipt is not None
+    usage.record(frame["params"], pricing_frame=receipt)
+    if first_write == "cancelled":
+        started = asyncio.Event()
+
+        async def cancelled_post(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        posts.post = cancelled_post
+        task = asyncio.create_task(usage.flush())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        if first_write != "accepted":
+            response = httpx.Response(400, request=httpx.Request("POST", "https://server.test"))
+            posts.post = AsyncMock(
+                side_effect=(
+                    [httpx.ReadTimeout("response lost"), response]
+                    if first_write == "timeout"
+                    else [response]
+                )
+            )
+            monkeypatch.setattr(forwarder, "_sleep", AsyncMock())
+        await usage.flush()
+    assert await owner.publish_thread(binding) is None
+    server.post.assert_not_awaited()
+    replacement_posts = _RecordingClient()
+    replacement = forwarder._SessionUsageCoalescer(
+        replacement_posts,
+        "session",
+        baseline=(23, 7, 5),
+        pricing_owner=owner,
+    )
+    replacement.record(frame["params"], pricing_frame=receipt)
+    await replacement.flush()
+    assert replacement_posts.posts[0][1]["data"]["cumulative_input_tokens"] == 7
+    assert "launch_pricing_context_id" not in replacement_posts.posts[0][1]["data"]
+
+
+async def test_native_acknowledgement_arriving_after_legacy_write_cannot_adopt_its_baseline(
+    native_publisher,
+) -> None:
+    owner, binding, _, server, posts, usage, _ = native_publisher
+    entered, release = asyncio.Event(), asyncio.Event()
+    response = server.post.return_value
+
+    async def pending(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return response
+
+    server.post.side_effect = pending
+    task = asyncio.create_task(owner.publish_thread(binding))
+    await entered.wait()
+    try:
+        event = _usage_event("owned", (30, 9, 8), (7, 2, 3))
+        usage.record(event["params"], pricing_frame=owner.observe_usage(event))
+        await usage.flush()
+    finally:
+        release.set()
+    assert await task is None
+    assert await owner.publish_thread(binding) is None
+    server.post.assert_awaited_once()
+    assert "launch_pricing_context_id" not in posts.posts[0][1]["data"]
+
+
+async def test_native_frames_keep_raw_cache_counters_separate_from_inherited_child_offset(
+    native_publisher,
+) -> None:
+    owner, binding, _, _, posts, usage, context_id = native_publisher
+    assert await owner.publish_thread(binding) == context_id
+    for writes in (8, 9, 9):
+        event = _usage_event("owned", (30, 9, 8), (7, 2, 3))
+        event["params"]["tokenUsage"]["total"]["cacheWriteInputTokens"] = writes
+        usage.record(event["params"], pricing_frame=owner.observe_usage(event))
+        usage.record(
+            {"threadId": "owned", "tokenUsage": {"total": {}, "modelContextWindow": 258400}}
+        )
+        await usage.flush()
+    assert len(posts.posts) == 2
+    for (_, post), writes in zip(posts.posts, (8, 9), strict=True):
+        data = post["data"]
+        assert data["launch_pricing_context_id"] == context_id
+        assert data["cumulative_input_tokens"] == 30
+        assert data["cumulative_cache_read_input_tokens"] == 9
+        assert data["cumulative_output_tokens"] == 8
+        assert data["cumulative_cache_creation_input_tokens"] == writes
+
+
+@pytest.mark.parametrize("change", ["forget", "disable", "exit", "foreign", "json", "mutated"])
+async def test_unwitnessed_native_frames_cannot_reprice_an_acknowledged_producer(
+    native_publisher, change: str
+) -> None:
+    import json
+
+    owner, binding, pricing, _, posts, usage, context_id = native_publisher
+    assert await owner.publish_thread(binding) == context_id
+    if change == "forget":
+        pricing.forget_session("session")
+        pricing.bind_admission("session", uuid4().hex)
+    elif change == "disable":
+        pricing.bind_admission("session", None)
+    elif change == "exit":
+        owner.process.returncode = 0
+    event = _usage_event("owned", (30, 9, 8), (7, 2, 3))
+    if change == "foreign":
+        source = replace(owner)
+        receipt = source.observe_usage(event)
+    else:
+        receipt = owner.observe_usage(event)
+    if change == "json":
+        assert receipt is not None
+        wire = json.loads(json.dumps(NativeCodexUsageEvent(event, receipt)))
+        assert wire == event and not hasattr(wire, "pricing_frame")
+        receipt = None
+    elif change == "mutated":
+        event["params"]["tokenUsage"]["total"]["inputTokens"] = 31
+    usage.record(event["params"], pricing_frame=receipt)
+    await usage.flush()
+    assert all("launch_pricing_context_id" not in post["data"] for _, post in posts.posts)
+    assert all("cumulative_input_tokens" not in post["data"] for _, post in posts.posts)
+
+
+async def test_native_flush_keeps_newer_frames_while_a_previous_post_is_pending(
+    native_publisher,
+) -> None:
+    owner, binding, _, _, posts, usage, context_id = native_publisher
+    assert await owner.publish_thread(binding) == context_id
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_post = posts.post
+
+    async def blocked_post(*args, **kwargs):
+        response = await original_post(*args, **kwargs)
+        if len(posts.posts) == 1:
+            entered.set()
+            await release.wait()
+        return response
+
+    posts.post = blocked_post
+    event = _usage_event("owned", (30, 9, 8), (7, 2, 3))
+    usage.record(event["params"], pricing_frame=owner.observe_usage(event))
+    first = asyncio.create_task(usage.flush())
+    await entered.wait()
+    event = _usage_event("owned", (32, 9, 9), (2, 0, 1))
+    usage.record(event["params"], pricing_frame=owner.observe_usage(event))
+    second = asyncio.create_task(usage.flush())
+    release.set()
+    await asyncio.gather(first, second)
+    await usage.flush()
+    assert [post["data"]["cumulative_input_tokens"] for _, post in posts.posts] == [30, 32]
+    assert all(post["data"]["launch_pricing_context_id"] == context_id for _, post in posts.posts)
 
 
 @pytest.mark.parametrize("first_result", ["accepted", "timeout", "unsupported", "malformed"])

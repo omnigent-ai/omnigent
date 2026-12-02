@@ -77,6 +77,7 @@ from omnigent.harnesses.codex_native.launch_args import (
 from omnigent.harnesses.codex_native.pricing import (
     NativeCodexPricingCandidate,
     NativeCodexPricingOwner,
+    NativeCodexUsageEvent,
 )
 from omnigent.harnesses.codex_native.process_registry import (
     CodexNativeProcessOwnerLock,
@@ -1323,12 +1324,14 @@ class CodexAppServerClient:
         *,
         ws_url: str | None = None,
         client_name: str = "omnigent",
+        pricing_owner: NativeCodexPricingOwner | None = None,
     ) -> None:
         if socket_path is None and ws_url is None:
             raise ValueError("CodexAppServerClient requires socket_path or ws_url")
         self._socket_path = socket_path
         self._ws_url = ws_url
         self._client_name = client_name
+        self._pricing_owner = pricing_owner
         self._ws: ClientConnection | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._pending_requests: dict[int, asyncio.Future[CodexMessage]] = {}
@@ -1337,6 +1340,14 @@ class CodexAppServerClient:
         self._event_observers: dict[object, Callable[[CodexMessage], None]] = {}
         self._next_id = 1
         self._subscribed_thread_ids: set[str] = set()
+
+    def bind_pricing_owner(self, owner: NativeCodexPricingOwner) -> None:
+        """Bind the original process authority before opening its event connection."""
+        if self._ws is not None:
+            raise RuntimeError("Native pricing must be bound before connecting")
+        if self._pricing_owner is not None and self._pricing_owner is not owner:
+            raise ValueError("Native pricing owner cannot be replaced")
+        self._pricing_owner = owner
 
     async def connect(self) -> None:
         """
@@ -1604,6 +1615,10 @@ class CodexAppServerClient:
                     except Exception:
                         self._event_observers.pop(token, None)
                         _logger.exception("Codex notification observer failed")
+                if isinstance(self._pricing_owner, NativeCodexPricingOwner):
+                    frame = self._pricing_owner.observe_usage(message)
+                    if frame is not None:
+                        message = NativeCodexUsageEvent(message, frame)
                 await self._events.put(message)
         except asyncio.CancelledError:
             cancelled = True
@@ -5267,6 +5282,7 @@ def client_for_transport(
     transport: str,
     *,
     client_name: str = "omnigent",
+    pricing_owner: NativeCodexPricingOwner | None = None,
 ) -> CodexAppServerClient:
     """
     Build an app-server client for a persisted transport string.
@@ -5290,8 +5306,12 @@ def client_for_transport(
     :returns: A client configured for the transport (not yet connected).
     """
     if transport.startswith(("ws://", "wss://")):
-        return CodexAppServerClient(ws_url=transport, client_name=client_name)
-    return CodexAppServerClient(Path(transport), client_name=client_name)
+        client = CodexAppServerClient(ws_url=transport, client_name=client_name)
+    else:
+        client = CodexAppServerClient(Path(transport), client_name=client_name)
+    if pricing_owner is not None:
+        client.bind_pricing_owner(pricing_owner)
+    return client
 
 
 def normalize_codex_permission_launch_args(
@@ -5622,6 +5642,7 @@ async def preload_codex_thread_for_resume(
     client = client_for_transport(
         transport,
         client_name="omnigent-codex-native-preload",
+        **({"pricing_owner": pricing_owner} if pricing_owner is not None else {}),
     )
     retained = False
     try:

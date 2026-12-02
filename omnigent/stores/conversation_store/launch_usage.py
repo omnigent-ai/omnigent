@@ -102,8 +102,12 @@ def apply_launch_usage(
     if report.inclusive_input:
         # A delayed cache split cannot charge already-counted input a second time.
         cached = min(counts.get("cache_read_input_tokens", 0), counts.get("input_tokens", 0))
-        if "input_tokens" in counts or "output_tokens" in counts:
-            counts["total_tokens"] = counts.get("input_tokens", 0) + counts.get("output_tokens", 0)
+        if counts.keys() & {"input_tokens", "output_tokens", "cache_creation_input_tokens"}:
+            counts["total_tokens"] = (
+                counts.get("input_tokens", 0)
+                + counts.get("output_tokens", 0)
+                + counts.get("cache_creation_input_tokens", 0)
+            )
         if "input_tokens" in counts:
             counts["input_tokens"] -= cached
             counts["cache_read_input_tokens"] = cached

@@ -284,24 +284,31 @@ async def test_launch_pricing_history_negotiation_preserves_legacy_acknowledgeme
 
 
 @pytest.mark.parametrize("replacement_first", [False, True])
+@pytest.mark.parametrize("automatic", [False, True], ids=["direct", "forwarder"])
 async def test_native_acknowledgements_price_only_each_producers_new_usage(
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     replacement_first: bool,
+    automatic: bool,
+    tmp_path: Path,
 ) -> None:
     from types import SimpleNamespace
 
     from sqlalchemy import select
 
     from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.harnesses.codex_native import forwarder as codex_forwarder
     from omnigent.harnesses.codex_native.app_server import _codex_provider_launch
     from omnigent.harnesses.codex_native.pricing import (
         NativeCodexPricingOwner,
         NativeCodexUsageBaseline,
+        NativeCodexUsageEvent,
     )
     from omnigent.onboarding.provider_config import FamilyConfig, ModelPricingConfig, ProviderEntry
     from omnigent.runner.launch_pricing import RunnerLaunchPricing
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+    from tests.harnesses.codex_native.forwarder._support import _usage_event
 
     monkeypatch.setenv("OMNIGENT_LAUNCH_PRICING_CONTEXTS", "1")
     agent = await create_test_agent(client)
@@ -315,7 +322,7 @@ async def test_native_acknowledgements_price_only_each_producers_new_usage(
     pricing = RunnerLaunchPricing(client)
     pricing.bind_admission(session_id, admission)
 
-    def producer(input_rate: float, output_rate: float, prior: int):
+    def producer(input_rate: float, output_rate: float, prior: int, write_rate: float):
         provider = ProviderEntry(
             name="selected-native-provider",
             kind="key",
@@ -324,7 +331,9 @@ async def test_native_acknowledgements_price_only_each_producers_new_usage(
                     base_url="https://model.example.test/v1",
                     api_key="fixture-key",
                     pricing=ModelPricingConfig(
-                        input_per_million=input_rate, output_per_million=output_rate
+                        input_per_million=input_rate,
+                        output_per_million=output_rate,
+                        cache_write_per_million=write_rate,
                     ),
                 )
             },
@@ -341,8 +350,11 @@ async def test_native_acknowledgements_price_only_each_producers_new_usage(
         assert binding is not None and binding.usage_baseline is not None
         return owner, binding
 
-    original, original_binding = producer(7, 11, 0)
-    replacement, replacement_binding = producer(70, 110, 2)
+    original, original_binding = producer(7, 11, 0, 13)
+    replacement, replacement_binding = producer(70, 110, 2, 130)
+    order = HarnessProcessManager(tmp_parent=tmp_path / "process-order")
+    for owner in (original, replacement):
+        pricing.prepare_native(session_id, owner, reserve_sequence=order.reserve_pricing_sequence)
     contexts = {}
     publications = [
         ("original", original, original_binding, 2**32),
@@ -355,6 +367,7 @@ async def test_native_acknowledgements_price_only_each_producers_new_usage(
             session_id, owner, binding, process_sequence=sequence
         )
         assert context is not None
+        assert await owner.publish_thread(binding) == context
         contexts[name] = context
     assert contexts["original"] != contexts["replacement"]
     assert (
@@ -364,7 +377,36 @@ async def test_native_acknowledgements_price_only_each_producers_new_usage(
         == 2 * 2**32 + replacement_binding.sequence
     )
 
+    coalescers = {
+        name: codex_forwarder._SessionUsageCoalescer(
+            client,
+            session_id,
+            model="fixture-native-model",
+            pricing_owner=owner,
+        )
+        for name, owner in (("original", original), ("replacement", replacement))
+    }
+    tracker = codex_forwarder._CodexElicitationTaskTracker()
+
+    async def forward(name: str, tokens: int, writes: int = 0) -> None:
+        owner = original if name == "original" else replacement
+        event = _usage_event("owned", (tokens, 0, tokens), (1, 0, 1))
+        event["params"]["tokenUsage"]["total"]["cacheWriteInputTokens"] = writes
+        frame = owner.observe_usage(event)
+        assert frame is not None
+        await codex_forwarder._handle_event(
+            client,
+            session_id=session_id,
+            bridge_dir=tmp_path,
+            event=NativeCodexUsageEvent(event, frame),
+            usage_coalescer=coalescers[name],
+            elicitation_tracker=tracker,
+            expected_thread_id="owned",
+        )
+
     async def report(name: str, tokens: int) -> None:
+        if automatic:
+            await forward(name, tokens)
         response = await client.post(
             f"/v1/sessions/{session_id}/events",
             json={
@@ -392,6 +434,28 @@ async def test_native_acknowledgements_price_only_each_producers_new_usage(
     assert usage["total_cost_usd"] == pytest.approx(
         (3 * 7 + 3 * 11 + 2 * 70 + 2 * 110) / 1_000_000
     )
+    invalid = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "external_session_usage",
+            "data": {
+                "launch_pricing_context_id": uuid.uuid4().hex,
+                "cumulative_input_tokens": 1_000_000,
+                "cumulative_output_tokens": 1_000_000,
+                "model": "fixture-native-model",
+            },
+        },
+    )
+    assert invalid.status_code == 400, invalid.text
+    assert store.get_conversation(session_id).session_usage == usage
+    if automatic:
+        await forward("original", 3, writes=1)
+        after_write = store.get_conversation(session_id).session_usage
+        assert after_write["input_tokens"] == after_write["output_tokens"] == 5
+        assert after_write["cache_creation_input_tokens"] == 1
+        assert after_write["total_tokens"] == 11
+        assert after_write["total_cost_usd"] == pytest.approx(0.000414 + 13 / 1_000_000)
+    await tracker.close()
     with store._session("test_native_current_launch_reference") as database:
         current = database.scalar(
             select(SqlConversationMetadata.launch_pricing_context_id).where(

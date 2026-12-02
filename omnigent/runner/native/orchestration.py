@@ -5584,6 +5584,7 @@ async def _auto_create_codex_terminal(
         write_bridge_startup_timeout,
         write_bridge_state,
     )
+    from omnigent.harnesses.codex_native.pricing import NativeCodexPricingOwner
     from omnigent.inner.codex_executor import codex_extended_catalog_env
 
     launch_config = await _codex_native_launch_config(
@@ -6192,11 +6193,13 @@ async def _auto_create_codex_terminal(
         ws_url=codex_ws_url,
         client_name="omnigent-codex-native-auto",
     )
+    pricing_owner = getattr(app_server, "pricing_owner", None)
+    if isinstance(pricing_owner, NativeCodexPricingOwner):
+        event_client.bind_pricing_owner(pricing_owner)
     retained_resume_client: CodexAppServerClient | None = None
     terminal_cli: _CodexTerminalCli | None = None
     if launch_config.external_session_id is not None:
         from omnigent.harnesses.codex_native.main import _find_codex_rollout
-        from omnigent.harnesses.codex_native.pricing import NativeCodexPricingOwner
 
         try:
             resume_rollout = await asyncio.to_thread(

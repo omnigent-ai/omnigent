@@ -11,10 +11,11 @@ import tomllib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
-from uuid import uuid4
+from typing import TYPE_CHECKING, Literal, Protocol
+from uuid import UUID, uuid4
 
 from omnigent.launch_pricing import LaunchPricingIdentity
+from omnigent.util.json_types import JsonObject
 
 if TYPE_CHECKING:
     from omnigent.onboarding.provider_config import ProviderEntry
@@ -224,6 +225,35 @@ class NativeCodexThreadPricing:
     sequence: int = field(default=0, repr=False, compare=False)
 
 
+@dataclass(frozen=True)
+class NativeCodexUsageContext:
+    """An acknowledged context for one producer, thread and owning session."""
+
+    session_id: str
+    context_id: str
+    binding: NativeCodexThreadPricing = field(repr=False)
+
+
+@dataclass(frozen=True)
+class NativeCodexUsageFrame:
+    """Freeze a received frame's source and raw counters before buffering it."""
+
+    owner: NativeCodexPricingOwner = field(repr=False)
+    thread_id: str
+    raw: NativeCodexUsageBaseline
+    binding: NativeCodexThreadPricing | None = field(default=None, repr=False)
+    context: NativeCodexUsageContext | None = field(default=None, repr=False)
+    resume: NativeCodexResumeUsageCapture | None = field(default=None, repr=False)
+
+
+class NativeCodexUsageEvent(dict[str, object]):
+    """Keep parent-owned frame evidence outside the JSON notification fields."""
+
+    def __init__(self, message: JsonObject, frame: NativeCodexUsageFrame) -> None:
+        super().__init__(message)
+        self.pricing_frame = frame
+
+
 @dataclass
 class NativeCodexPricingOwner:
     """One owned app-server's checked startup authority and thread confirmations."""
@@ -244,6 +274,17 @@ class NativeCodexPricingOwner:
     _initial_process: _OwnedProcess = field(init=False, repr=False)
     _initial_candidate: NativeCodexPricingCandidate = field(init=False, repr=False)
     _publisher: NativeCodexPricingPublisher | None = field(default=None, init=False, repr=False)
+    _publisher_session: str | None = field(default=None, init=False, repr=False)
+    _publisher_current: Callable[[], bool] | None = field(default=None, init=False, repr=False)
+    _usage_contexts: dict[str, NativeCodexUsageContext] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _usage_modes: dict[tuple[str, str], NativeCodexUsageContext | Literal["legacy"]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _resume_captures: dict[str, NativeCodexResumeUsageCapture] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         self._initial_process = self.process
@@ -262,11 +303,22 @@ class NativeCodexPricingOwner:
         self._retired = True
         self._confirmations.clear()
         self._publisher = None
+        self._publisher_current = None
 
-    def prepare_publisher(self, factory: Callable[[], NativeCodexPricingPublisher | None]) -> None:
+    def prepare_publisher(
+        self,
+        factory: Callable[[], NativeCodexPricingPublisher | None],
+        *,
+        session_id: str | None = None,
+        is_current: Callable[[], bool] | None = None,
+    ) -> None:
         """Reserve a publisher once for this process, including across reconnects."""
         if self._live() and self._publisher is None:
-            self._publisher = factory()
+            publisher = factory()
+            if publisher is not None:
+                self._publisher = publisher
+                self._publisher_session = session_id
+                self._publisher_current = is_current
 
     async def publish_thread(self, binding: NativeCodexThreadPricing) -> str | None:
         """Only the original live producer may use its session-bound publisher."""
@@ -274,6 +326,8 @@ class NativeCodexPricingOwner:
             not self.is_current(binding)
             or binding.usage_baseline is None
             or self._publisher is None
+            or self._usage_modes.get((self._publisher_session or "", binding.thread_id))
+            == "legacy"
         ):
             return None
         try:
@@ -281,7 +335,96 @@ class NativeCodexPricingOwner:
         except (RuntimeError, TypeError, ValueError):
             _logger.warning("Native launch pricing unavailable; retaining legacy accounting")
             return None
-        return context_id if self.is_current(binding) else None
+        if not self.is_current(binding) or (
+            self._publisher_current is not None and not self._publisher_current()
+        ):
+            return None
+        session_id = self._publisher_session
+        if session_id is not None:
+            if self._usage_modes.get((session_id, binding.thread_id)) == "legacy":
+                return None
+            claim = self._publication_claims.get(binding.invocation_id)
+            try:
+                valid_context = context_id is not None and UUID(context_id).hex == context_id
+            except (AttributeError, TypeError, ValueError):
+                valid_context = False
+            if (
+                valid_context
+                and context_id is not None
+                and claim is not None
+                and claim[0] == session_id
+            ):
+                self._usage_contexts.setdefault(
+                    binding.invocation_id, NativeCodexUsageContext(session_id, context_id, binding)
+                )
+        return context_id
+
+    def observe_usage(self, message: JsonObject) -> NativeCodexUsageFrame | None:
+        """Witness only complete counters received from this live, original process."""
+        if not self._live() or message.get("method") != "thread/tokenUsage/updated":
+            return None
+        params = message.get("params")
+        if not isinstance(params, dict):
+            return None
+        thread_id = params.get("threadId")
+        usage = params.get("tokenUsage")
+        raw = NativeCodexUsageBaseline.from_usage(
+            usage.get("total") if isinstance(usage, dict) else None
+        )
+        if not isinstance(thread_id, str) or not thread_id or raw is None:
+            return None
+        binding = self._confirmations.get(thread_id)
+        context = self._usage_contexts.get(binding.invocation_id) if binding is not None else None
+        if self._publisher_current is None or not self._publisher_current():
+            context = None
+        return NativeCodexUsageFrame(
+            self, thread_id, raw, binding, context, self._resume_captures.get(thread_id)
+        )
+
+    def usage_context_for_frame(
+        self, session_id: str, thread_id: str, frame: NativeCodexUsageFrame | None
+    ) -> NativeCodexUsageContext | Literal["legacy"] | None:
+        """An attempted legacy write permanently prevents adoption of its original baseline."""
+        key = (session_id, thread_id)
+        mode = self._usage_modes.get(key)
+        if mode == "legacy":
+            return mode
+        context = None
+        if frame is not None and frame.owner is self and frame.thread_id == thread_id:
+            context = frame.context
+            if (
+                context is None
+                and self._live()
+                and (self._publisher_current is not None and self._publisher_current())
+            ):
+                binding = self._confirmations.get(thread_id)
+                if binding is not None and (
+                    frame.binding is binding
+                    or (
+                        frame.resume is not None
+                        and self._resume_captures.get(thread_id) is frame.resume
+                        and frame.raw == binding.usage_baseline
+                    )
+                ):
+                    context = self._usage_contexts.get(binding.invocation_id)
+            if context is not None and (
+                context.session_id != session_id
+                or context.binding.thread_id != thread_id
+                or self._usage_contexts.get(context.binding.invocation_id) is not context
+            ):
+                context = None
+        if isinstance(mode, NativeCodexUsageContext):
+            return mode if context is mode else None
+        if context is not None:
+            self._usage_modes[key] = context
+            return context
+        if any(
+            context.session_id == session_id and context.binding.thread_id == thread_id
+            for context in self._usage_contexts.values()
+        ):
+            return None
+        self._usage_modes[key] = "legacy"
+        return "legacy"
 
     def note_fresh_thread(self, thread_id: str) -> None:
         """Only a controlled fresh launch proves zero, never an unrecognized resume."""
@@ -292,7 +435,9 @@ class NativeCodexPricingOwner:
         """Retain the first boundary across later subscriptions to the same producer."""
         if not self._live() or not thread_id or thread_id in self._baselines:
             return None
-        return NativeCodexResumeUsageCapture(thread_id, self.process, self.candidate)
+        capture = NativeCodexResumeUsageCapture(thread_id, self.process, self.candidate)
+        self._resume_captures[thread_id] = capture
+        return capture
 
     def finish_resume_usage(
         self,
