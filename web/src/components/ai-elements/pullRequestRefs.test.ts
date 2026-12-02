@@ -127,6 +127,10 @@ describe("splitPullRequestRefs", () => {
     ["PRs 1,\n2", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-1`]],
     // An owner that starts like the word form is still an explicit reference.
     ["pr-team/app#12", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-team/app/12`]],
+    [
+      "PR 12 and name_corp/app#34",
+      [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`, `${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/34`],
+    ],
   ])("links %j", (text, hrefs) => {
     expect(refHrefs(text)).toEqual(hrefs);
   });
