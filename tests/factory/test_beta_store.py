@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,11 @@ import sqlalchemy as sa
 import zstandard
 
 import omnigent
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
+from omnigent.db.beta_factory_models import (
+    SqlBetaFactoryDoc,
+    SqlBetaFactoryEvent,
+    SqlBetaFactoryQueue,
+)
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.envelope import ENVELOPE_FORMAT
 from omnigent.db.utils import get_or_create_engine
@@ -193,6 +198,27 @@ def test_document_writes_are_rate_limited_per_project_and_kind(
     assert store.put_doc(project, "note", "a", {"v": 3}) is True
 
 
+def test_queue_writes_are_rate_limited_per_project_and_queue(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limited = replace(kinds.QUEUES["jobs"], writes_per_second=1.0, burst=2)
+    monkeypatch.setitem(kinds.QUEUES, "jobs", limited)
+    monkeypatch.setitem(kinds.QUEUES, "other", replace(limited, code=902))
+    assert store.enqueue("jobs", project, {"v": 1}) is not None
+    assert store.enqueue("jobs", project, {"v": 1}) is not None
+    with pytest.raises(BetaRateLimitError):
+        store.enqueue("jobs", project, {"v": 1})
+    assert store.enqueue("jobs", uuid.uuid4().hex, {"v": 1}) is not None
+    assert store.enqueue("other", project, {"v": 1}) is not None
+    clock.now += 1
+    assert store.enqueue("jobs", project, {"v": 1}) is not None
+    with pytest.raises(BetaRateLimitError):
+        store.enqueue("jobs", project, {"v": 1})
+
+
 def test_events_append_to_their_day_and_read_in_bounded_pages(
     store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
@@ -324,6 +350,59 @@ def test_rows_are_scoped_to_their_workspace(
         assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
         for index in range(5):
             assert store.put_doc(project, "note", f"k{index}", {"v": 1}) is True
+
+
+def test_queue_mutations_leave_other_workspaces_unchanged(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.factory.test_beta_workers import _docs
+
+    with workspace_scope(1):
+        queued = {store.enqueue("jobs", project, {"v": 1}) for _ in range(3)}
+    with workspace_scope(2):
+        assert store.claim("jobs") == []
+        local_id = store.enqueue("jobs", project, {"v": 1})
+        [local] = store.claim("jobs")
+        assert local.id == local_id
+        store.retry(local)
+        clock.now += 10
+        [local] = store.claim("jobs")
+        assert store.ack(local)
+    with workspace_scope(1):
+        items = store.claim("jobs")
+        assert {item.id for item in items} == queued
+    rows = (
+        sa.select(SqlBetaFactoryQueue)
+        .where(SqlBetaFactoryQueue.workspace_id == 1)
+        .order_by(SqlBetaFactoryQueue.id)
+    )
+    with get_or_create_engine(db_uri).connect() as connection:
+        before = connection.execute(rows).all()
+    with workspace_scope(2):
+        assert store.ack(items[0]) is False
+        store.retry(items[1])
+        with monkeypatch.context() as patch:
+            patch.setitem(kinds.QUEUES, "jobs", replace(kinds.QUEUES["jobs"], max_attempts=1))
+            store.retry(items[2])
+        assert store.claim("jobs") == []
+        assert _docs(db_uri, project, kinds.DEAD_LETTER_KIND_CODE, workspace=2) == {}
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert connection.execute(rows).all() == before
+    with workspace_scope(1):
+        assert store.claim("jobs") == []
+        assert all(store.ack(item) for item in items)
+        dead = store.enqueue("jobs", project, {"v": 1})
+        [item] = store.claim("jobs")
+        with monkeypatch.context() as patch:
+            patch.setitem(kinds.QUEUES, "jobs", replace(kinds.QUEUES["jobs"], max_attempts=1))
+            store.retry(item)
+        assert f"901:{dead}".encode() in _docs(db_uri, project, kinds.DEAD_LETTER_KIND_CODE, 1)
+    with workspace_scope(2):
+        assert _docs(db_uri, project, kinds.DEAD_LETTER_KIND_CODE, workspace=2) == {}
 
 
 def test_a_closed_gate_drops_every_call_without_a_query(
