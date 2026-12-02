@@ -193,6 +193,16 @@ class FakeAgentCache:
     def load(self, agent_id: str, bundle_location: str, **_: Any) -> _FakeLoadedAgent:
         return _FakeLoadedAgent(self._harness, self._reasoning_effort, self._permission_mode)
 
+    def load_spec(self, agent_id: str, bundle_location: str, **_: Any) -> Any:
+        from omnigent.spec import AgentSpec, ExecutorSpec
+
+        executor = _FakeExecutor(self._harness, self._reasoning_effort, self._permission_mode)
+        return AgentSpec(
+            spec_version=1,
+            name="assistant",
+            executor=ExecutorSpec(type=executor.type, config=executor.config),
+        )
+
 
 class FakeScheduledTaskStore:
     """Records update/create_run calls and serves get() from a dict."""
@@ -4835,20 +4845,66 @@ def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() 
 
 
 @pytest.mark.asyncio
-async def test_a_run_starts_from_a_copy_of_the_source_session() -> None:
+@pytest.mark.parametrize(
+    ("role", "mode", "harness", "spec_mode", "refused"),
+    [
+        (False, None, "claude-native", None, False),
+        (False, "bypassPermissions", "claude-native", None, False),
+        (True, None, "claude-native", None, False),
+        (True, "default", "claude-native", None, False),
+        (True, "bypassPermissions", "claude-native", None, True),
+        (True, "default", "claude-native", "bypassPermissions", True),
+        (True, None, "cursor-native", None, True),
+        (True, "ask", "cursor-native", None, False),
+        (True, "read-only", "codex-native", None, False),
+    ],
+)
+async def test_a_run_starts_from_a_copy_of_the_source_session(
+    role: bool,
+    mode: str | None,
+    harness: str,
+    spec_mode: str | None,
+    refused: bool,
+) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if role else {}
+    conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+        id=conversation_id, agent_id="ag_1", labels=labels
+    )
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(source_session_id="conv_source", permission_mode=mode)}
+    )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
         launched.append(conv)
 
-    on_fire = build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)
+    on_fire = build_on_fire(
+        _deps(
+            store,
+            conversation_store=conv_store,
+            agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash")}),
+            agent_cache=FakeAgentCache(harness, permission_mode=spec_mode),
+        ),
+        launch_dispatch=_launch,
+    )
     await on_fire(0, "task_1")
     await _drain()
 
     assert conv_store.created == []
+    if refused:
+        assert conv_store.forked == [] and conv_store.host_bindings == [] and launched == []
+        assert [(run["status"], run["error_code"]) for run in store.runs] == [
+            ("failed", "permission_mode_not_allowed")
+        ]
+        return
     (fork,) = conv_store.forked
+    if role:
+        assert fork["extra_labels"][ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+        assert fork["override_terminal_launch_args"] == role_permission_args(harness, mode)
     assert (fork["source_id"], fork["agent_id"]) == ("conv_source", "ag_1")
     assert fork["title"].startswith("nightly (")
     # The run rebuilds its native transcript from its own copy, never another session's file.

@@ -130,6 +130,10 @@ async def resolve_project_session_create(
     identity_updates: dict[str, Any] = {}
     identity_active: str | None = None
     if identity_id is not None and factory is not None and factory.enabled_for(user_id):
+        if getattr(body, "parent_session_id", None) is not None:
+            raise OmnigentError(
+                "An identity session cannot have a parent session", code=ErrorCode.INVALID_INPUT
+            )
         start = await asyncio.to_thread(
             factory.identity_session_fields,
             project,
