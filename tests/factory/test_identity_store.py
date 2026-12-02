@@ -10,18 +10,36 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import SqlProjectShare, current_workspace_id, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     LEAD_NAME,
+    OWNER_ONLY_OVERRIDE_KEYS,
+    SESSION_OVERRIDE_KEYS,
     SqlAlchemyProjectIdentityStore,
 )
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.stores.project_store.access import LEVEL_MANAGE
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
+# Owner-only because they pick the host, checkout and MCP credentials that run as the owner.
+PLACEMENT_AND_TOOL_OVERRIDES: dict[str, Any] = {
+    "host_id": "host-1",
+    "workspace": "/srv/board",
+    "base_branch": "release",
+    "use_worktree": True,
+    "mcp_services": ["search"],
+}
+MANAGER_OVERRIDES: dict[str, Any] = {
+    "model": "m1",
+    "effort": "high",
+    "cost_control": {"max_usd": 5},
+    "subagent_routing": {"default": "m1"},
+}
 
 
 @pytest.fixture
@@ -33,6 +51,28 @@ def store(db_uri: str) -> SqlAlchemyProjectIdentityStore:
 def project(db_uri: str) -> str:
     project_id = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project_id, "Board", OWNER)
+    return project_id
+
+
+@pytest.fixture
+def managed_project(db_uri: str, store: SqlAlchemyProjectIdentityStore) -> str:
+    """A Factory project where MANAGER holds a stored MANAGE share, as sharing stores it."""
+    project_id = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project_id, "Managed", OWNER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProjectShare).values(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                user_id=MANAGER,
+                level=LEVEL_MANAGE,
+                created_at=0,
+                created_by=OWNER,
+            )
+        )
     return project_id
 
 
@@ -158,7 +198,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
             name="Bad",
             session_overrides=overrides,
         )
-    # A manager may set placement and model keys, never what runs as the owner.
+    # A manager may set model keys, never what runs as the owner.
     _refused(
         ErrorCode.FORBIDDEN,
         store.create_identity,
@@ -178,12 +218,12 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         project,
         identity.id,
         actor_user_id=MANAGER,
-        session_overrides={**kept, "model": "m2", "use_worktree": True},
+        session_overrides={**kept, "model": "m2", "effort": "high"},
     )
     assert moved is not None and moved.session_overrides == {
         **kept,
         "model": "m2",
-        "use_worktree": True,
+        "effort": "high",
     }
     _refused(
         ErrorCode.FORBIDDEN,
@@ -196,6 +236,75 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
     cleared = store.update_identity(
         project, identity.id, actor_user_id=OWNER, session_overrides={}
     )
+    assert cleared is not None and cleared.session_overrides == {}
+
+
+def test_only_model_effort_cost_and_routing_are_open_to_managers() -> None:
+    assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
+    assert set(PLACEMENT_AND_TOOL_OVERRIDES) <= OWNER_ONLY_OVERRIDE_KEYS
+
+
+@pytest.mark.parametrize(("key", "value"), sorted(PLACEMENT_AND_TOOL_OVERRIDES.items()))
+def test_a_manager_cant_set_placement_or_tool_overrides(
+    store: SqlAlchemyProjectIdentityStore, managed_project: str, key: str, value: Any
+) -> None:
+    project = managed_project
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.create_identity,
+        project,
+        actor_user_id=MANAGER,
+        name="Runner",
+        session_overrides={key: value},
+    )
+    placed = store.create_identity(
+        project, actor_user_id=OWNER, name="Runner", session_overrides={key: value}
+    )
+    assert placed.session_overrides == {key: value}
+
+    plain = store.create_identity(project, actor_user_id=MANAGER, name="Plain")
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.update_identity,
+        project,
+        plain.id,
+        actor_user_id=MANAGER,
+        session_overrides={key: value},
+    )
+    # Clearing the owner's choice is a change too.
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.update_identity,
+        project,
+        placed.id,
+        actor_user_id=MANAGER,
+        session_overrides={},
+    )
+    updated = store.update_identity(
+        project, plain.id, actor_user_id=OWNER, session_overrides={key: value}
+    )
+    assert updated is not None and updated.session_overrides == {key: value}
+
+
+def test_a_manager_still_sets_model_effort_cost_and_routing(
+    store: SqlAlchemyProjectIdentityStore, managed_project: str
+) -> None:
+    project = managed_project
+    tuned = store.create_identity(
+        project, actor_user_id=MANAGER, name="Tuned", session_overrides=MANAGER_OVERRIDES
+    )
+    assert tuned.session_overrides == MANAGER_OVERRIDES
+    retuned = {
+        "model": "m2",
+        "effort": "low",
+        "cost_control": {"max_usd": 1},
+        "subagent_routing": {"default": "m2"},
+    }
+    changed = store.update_identity(
+        project, tuned.id, actor_user_id=MANAGER, session_overrides=retuned
+    )
+    assert changed is not None and changed.session_overrides == retuned
+    cleared = store.update_identity(project, tuned.id, actor_user_id=MANAGER, session_overrides={})
     assert cleared is not None and cleared.session_overrides == {}
 
 
