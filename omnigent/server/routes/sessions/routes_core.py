@@ -4271,7 +4271,9 @@ def register_core_routes(
             role_source = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if role_source is None:
                 raise _session_not_found()
-            if await is_role_session(role_source, project_store, user_id=user_id):
+            if await is_role_session(
+                role_source, project_store, conversation_store, user_id=user_id
+            ):
                 refuse_role_session_skip_mode(role_skip_choice)
         family_pin_value: str | None = None
         if body.family_pinned is not None:

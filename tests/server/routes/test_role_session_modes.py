@@ -17,6 +17,7 @@ from omnigent.server.role_session_modes import (
     ROLE_SESSION_CREATE_STATE,
     approval_skipping_choice,
     drop_stored_skip_modes,
+    is_role_session,
     is_role_session_create,
     refuse_role_session_start,
     refuse_stored_skip_modes,
@@ -34,15 +35,70 @@ CLAUDE_ARGS = PERMISSION_LAUNCH_ARGS["claude-native"]
 SKIPPING_CHOICES: list[dict[str, Any]] = [
     {"terminal_launch_args": CLAUDE_ARGS["bypassPermissions"]},
     {"terminal_launch_args": CLAUDE_ARGS["dontAsk"]},
+    {"terminal_launch_args": ["--permission-mode=bypassPermissions"]},
     {"terminal_launch_args": ["--model", "m1", "--dangerously-skip-permissions"]},
     {"terminal_launch_args": PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"]},
+    {"terminal_launch_args": ["-c", "approval_policy=never"]},
     {"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}},
+]
+# Other spellings with which some harness's launch args choose its permissions.
+PERMISSION_SPELLINGS: list[list[str]] = [
+    ["-a", "never"],
+    ["-anever"],
+    ["--ask-for-approval=never"],
+    ["--settings", '{"permissions": {"defaultMode": "bypassPermissions"}}'],
+    ["--allow-dangerously-skip-permissions"],
+    ["--sandbox", "danger-full-access"],
+    ["--profile", "unattended"],
+    ["--yolo"],
+    ["-y"],
+    ["-f"],
+    ["--force"],
+    ["--approval-mode", "yolo"],
+    ["--allowedTools", "Bash"],
+    # A mode that keeps approvals, followed by one that doesn't.
+    [*CLAUDE_ARGS["auto"], *CLAUDE_ARGS["bypassPermissions"]],
 ]
 
 
 @pytest.mark.parametrize("mode", sorted(APPROVAL_SKIPPING_PERMISSION_MODES))
 def test_every_approval_skipping_mode_is_found(mode: str) -> None:
     assert approval_skipping_choice(permission_mode=mode) == mode
+
+
+@pytest.mark.parametrize("args", PERMISSION_SPELLINGS)
+def test_role_launch_args_choose_no_mode_in_any_other_spelling(args: list[str]) -> None:
+    """Lead and role sessions take a mode only from permission_mode or a harness's own args."""
+    assert approval_skipping_choice(terminal_launch_args=args) is not None
+
+
+@pytest.mark.parametrize(
+    ("harness", "mode"),
+    [
+        (harness, mode)
+        for harness, modes in PERMISSION_LAUNCH_ARGS.items()
+        for mode in modes
+        if mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+    ],
+)
+def test_each_harnesss_own_args_for_a_mode_that_keeps_approvals_pass(harness, mode) -> None:
+    args = PERMISSION_LAUNCH_ARGS[harness][mode]
+    assert approval_skipping_choice(terminal_launch_args=["--model", "m1", *args]) is None
+
+
+async def test_a_lead_counts_even_when_the_caller_cant_read_its_project() -> None:
+    """The project is read as the session's owner when the caller can't see it."""
+    from types import SimpleNamespace
+
+    lead = SimpleNamespace(id="lead", project_id="p1", labels={})
+    project = SimpleNamespace(main_session_id="lead")
+    projects = SimpleNamespace(
+        get=lambda project_id, *, user_id: project if user_id == "owner" else None
+    )
+    conversations = SimpleNamespace(get_session_owner=lambda session_id: "owner")
+    assert await is_role_session(lead, projects, conversations, user_id="co-owner")
+    worker = SimpleNamespace(id="worker", project_id="p1", labels={})
+    assert not await is_role_session(worker, projects, conversations, user_id="co-owner")
 
 
 @pytest.mark.parametrize(
@@ -64,6 +120,9 @@ def test_auto_and_modes_that_ask_are_not_skipping(choice: dict[str, Any]) -> Non
 def test_stored_skipping_settings_are_dropped_at_start_but_auto_is_kept() -> None:
     """Settings saved before the rule start the session in its default mode instead."""
     payload = {"permission_mode": "bypassPermissions", "terminal_launch_args": ["--yolo"]}
+    drop_stored_skip_modes(payload, project_id="p1")
+    assert payload == {}
+    payload = {"terminal_launch_args": ["--permission-mode=bypassPermissions"]}
     drop_stored_skip_modes(payload, project_id="p1")
     assert payload == {}
     payload = {"permission_mode": "auto", "terminal_launch_args": CLAUDE_ARGS["auto"]}
@@ -203,6 +262,7 @@ async def test_saved_role_settings_refuse_a_skipping_mode(
     for change in (
         {"permission_mode": "bypassPermissions"},
         {"terminal_launch_args": ["--dangerously-skip-permissions"]},
+        {"terminal_launch_args": ["--permission-mode=bypassPermissions"]},
     ):
         refused = await project_client.patch(path, json={"config": {**config, **change}})
         assert refused.status_code == 400, refused.text
