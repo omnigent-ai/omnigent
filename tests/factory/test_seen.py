@@ -140,6 +140,12 @@ def test_rows_are_read_by_key_prefix_and_written_under_their_lock(
     assert [project for project, _ in rest] == projects[2:] and end is None
     assert first[0][1].seen == {_ticket(1): (2, first[0][1].seen[_ticket(1)][1])}
     assert store.get(PERSON, uuid.uuid4().hex) == SeenState()
+    selected = dict(store.get_many(PERSON, [projects[0], projects[2], uuid.uuid4().hex]))
+    assert set(selected) == {projects[0], projects[2]}
+    assert selected[projects[0]].seen == first[0][1].seen
+    assert store.get_many("absent@example.test", projects) == []
+    with pytest.raises(ValueError, match="invalid board page"):
+        store.get_many(PERSON, projects * 100)
 
     # Concurrent writers to one row all land.
     barrier = threading.Barrier(6)

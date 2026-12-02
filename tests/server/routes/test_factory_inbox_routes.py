@@ -195,10 +195,12 @@ async def test_the_inbox_rechecks_access_and_reads_a_bounded_set_of_tickets(
     assert {ticket for _, ticket in await _inbox(client, AS_BOB)} == set(tickets)
     monkeypatch.setattr(inbox, "HUMAN_REQUEST_MAX", 2)
     with recorded_statements(db_uri) as statements:
-        first = _ok(await client.get(INBOX, headers=AS_BOB))
+        first = _ok(await client.get(INBOX, params={"limit": 1}, headers=AS_BOB))
         assert len(first["data"]) == 2
     assert len([sql for sql in statements if "FROM project_tickets" in sql]) == 2
     assert first["next_cursor"] is not None
+    # A new earlier board must not displace the unfinished board from its cursor.
+    client._transport.app.state.factory.seen.update(BOB, "0" * 32, lambda state, now: None)
     with recorded_statements(db_uri) as statements:
         second = _ok(
             await client.get(INBOX, params={"after": first["next_cursor"]}, headers=AS_BOB)

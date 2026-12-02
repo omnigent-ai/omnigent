@@ -214,6 +214,24 @@ class SqlAlchemyFactorySeenStore:
             )
             return SeenState.parse(row.value if row is not None else None)
 
+    def get_many(self, user_id: str, project_ids: Sequence[str]) -> list[tuple[str, SeenState]]:
+        """Read a frozen Inbox page by finite primary keys in the current workspace."""
+        if len(project_ids) > SEEN_ROWS_PAGE_MAX or any(
+            parse_id(value) is None for value in project_ids
+        ):
+            raise ValueError("invalid board page")
+        if not project_ids:
+            return []
+        with self._session("read_inbox_board_page") as session:
+            rows = session.execute(
+                select(SqlPreference.key, SqlPreference.value).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == user_id,
+                    SqlPreference.key.in_([seen_key(value) for value in project_ids]),
+                )
+            ).all()
+        return [(key.removeprefix(SEEN_KEY_PREFIX), SeenState.parse(value)) for key, value in rows]
+
     def update(
         self, user_id: str, project_id: str, change: Callable[[SeenState, int], None]
     ) -> SeenState:

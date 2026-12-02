@@ -274,22 +274,23 @@ def _item(project: Project, ticket: Ticket, reason: str, entry: dict[str, Any]) 
 
 
 def _request_cursor(
-    after: str | None, limit: int
-) -> tuple[str | None, str | None, int, tuple[Any, ...] | None]:
-    """Decode a board page and the last consumed candidate within it."""
+    after: str | None,
+) -> tuple[list[str] | None, str | None, tuple[Any, ...] | None]:
+    """Decode a frozen set of boards and the last consumed candidate within it."""
     if after is None or parse_id(after) is not None:
-        return parse_id(after), None, limit, None
+        return None, parse_id(after), None
     try:
-        if len(after) > 512 or not after.startswith("inbox:"):
+        if len(after) > 8192 or not after.startswith("inbox:"):
             raise ValueError
-        start, end, size, candidate = json.loads(after[6:])
+        boards, next_page, candidate = json.loads(after[6:])
         if (
-            (start is not None and (not isinstance(start, str) or parse_id(start) != start))
-            or not isinstance(end, str)
-            or parse_id(end) != end
-            or end is None
-            or type(size) is not int
-            or not 1 <= size <= SEEN_ROWS_PAGE_MAX
+            not isinstance(boards, list)
+            or not 1 <= len(boards) <= SEEN_ROWS_PAGE_MAX
+            or any(not isinstance(value, str) or parse_id(value) != value for value in boards)
+            or (
+                next_page is not None
+                and (not isinstance(next_page, str) or parse_id(next_page) != next_page)
+            )
             or not isinstance(candidate, list)
             or len(candidate) != 5
             or type(candidate[0]) is not int
@@ -301,7 +302,7 @@ def _request_cursor(
             or candidate[3] not in ("ask", "cc")
         ):
             raise ValueError
-        return start, end, size, tuple(candidate)
+        return boards, next_page, tuple(candidate)
     except (ValueError, TypeError):
         raise OmnigentError("malformed cursor", code=ErrorCode.INVALID_INPUT) from None
 
@@ -325,15 +326,12 @@ def requests(
     """
     if not user_id or user_id == RESERVED_USER_LOCAL:
         return {"object": "list", "data": [], "next_cursor": None, "asks_more": False}
-    start, end, limit, consumed = _request_cursor(after, limit)
-    limit = min(max(limit, 1), SEEN_ROWS_PAGE_MAX)
-    rows, cursor = factory.seen.boards(user_id, after=start, limit=limit)
-    if end is not None:
-        if cursor is not None or any(project_id > end for project_id, _ in rows):
-            cursor = end
-        rows = [(project_id, state) for project_id, state in rows if project_id <= end]
-    elif rows:
-        end = rows[-1][0]
+    board_ids, cursor, consumed = _request_cursor(after)
+    if board_ids is None:
+        rows, cursor = factory.seen.boards(user_id, after=cursor, limit=limit)
+        board_ids = [project_id for project_id, _ in rows]
+    else:
+        rows = factory.seen.get_many(user_id, board_ids)
     waiting = {project_id: state for project_id, state in rows if state.asks or state.cc}
     visible = factory.visible_projects(user_id, list(waiting))
     candidates: list[tuple[str, str, dict[str, Any], SeenState]] = []
@@ -358,7 +356,7 @@ def requests(
         if key not in read:
             if len(read) >= HUMAN_REQUEST_MAX:
                 cursor = "inbox:" + json.dumps(
-                    [start, end, limit, last_consumed], separators=(",", ":")
+                    [board_ids, cursor, last_consumed], separators=(",", ":")
                 )
                 break
             read[key] = factory.tickets.get_ticket(project_id, entry["ticket_id"])
