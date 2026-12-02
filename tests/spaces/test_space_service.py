@@ -896,7 +896,7 @@ def test_bug_burndown_rule_guard_accepts_budgeted_records(spaces: Fixture) -> No
         == answered
     )
 
-    # The old 26 KiB budget did not leave room for the populated index.
+    # The full uniqueness index must leave room for the pending record.
     oversized = {
         "title": "Bugs",
         "stage": "planned",

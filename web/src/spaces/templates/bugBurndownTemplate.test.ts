@@ -7,8 +7,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   BUG_BURNDOWN_GUIDE,
   BUG_BURNDOWN_HTML,
+  BUG_BURNDOWN_POLLING,
   BUG_BURNDOWN_REVISION,
 } from "./bugBurndownTemplate";
+import { SPACE_INTERACTION_HELPERS, SPACE_KIT_HELPERS } from "./templateKit";
 import {
   SERVER_SCHEMA_KEYWORDS,
   bootTemplatePage,
@@ -64,8 +66,24 @@ function startPage({
     options?: { idempotencyKey?: string },
   ) => Promise<{ actionId: string }>;
 } = {}) {
-  const { listeners, writes, collection, failing } = recordingCollections();
-  const watches: { listener: TemplateListener; disposed: boolean }[] = [];
+  const { listeners, writes, collection: rawCollection, failing, pages } = recordingCollections();
+  const collectionWatches: { name: string; options: { intervalMs?: number; limit?: number } }[] =
+    [];
+  const collection = (name: string) => {
+    const inner = rawCollection(name);
+    return {
+      ...inner,
+      watch: (listener: TemplateListener, options: { intervalMs?: number; limit?: number }) => {
+        collectionWatches.push({ name, options });
+        return inner.watch(listener);
+      },
+    };
+  };
+  const watches: {
+    listener: TemplateListener;
+    disposed: boolean;
+    options: { actionIds?: string[]; intervalMs?: number };
+  }[] = [];
   const requests: { action: string; params: Record<string, unknown>; writesBefore: number }[] = [];
   const requestOptions: ({ idempotencyKey?: string } | undefined)[] = [];
   const client = {
@@ -86,8 +104,11 @@ function startPage({
           ? request(action, options)
           : Promise.resolve({ actionId: `a${requests.length}` });
       },
-      watch: (listener: TemplateListener) => {
-        const watch = { listener, disposed: false };
+      watch: (
+        listener: TemplateListener,
+        options: { actionIds?: string[]; intervalMs?: number },
+      ) => {
+        const watch = { listener, disposed: false, options };
         watches.push(watch);
         return {
           dispose: () => {
@@ -102,6 +123,9 @@ function startPage({
   return {
     requests,
     requestOptions,
+    pages,
+    collectionWatches,
+    watches,
     writes,
     failing,
     progress: (item: {
@@ -268,6 +292,21 @@ describe("bug burndown page", () => {
       });
     },
   );
+  it("retains later-page issues between paced continuation walks", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: running } });
+    page.pages.issues = {
+      next: { items: [{ id: "i1", version: "v1", value: issue }], nextCursor: null },
+    };
+    page.listeners.issues({ status: "live", items: [], nextCursor: "next" } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("example/widgets#42"));
+    page.listeners.issues({ status: "live", items: [], nextCursor: "next" } as never);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 40);
+    });
+    expect(document.body.textContent).toContain("example/widgets#42");
+  });
   it("recovers an uncertain evaluation after the same queue becomes planned", async () => {
     let attempt = 0;
     const page = startPage({
@@ -589,27 +628,53 @@ describe("bug burndown page", () => {
     await waitFor(() => expect(document.body.textContent).toContain("This queue is too large"));
     expect(page.writes).toHaveLength(0);
   });
-  it("fits saved feedback within the queue's guard budget", async () => {
-    const page = startPage();
-    await waitFor(() => expect(page.ready()).toBe(true));
-    await page.load({
-      queues: {
-        q1: {
-          ...planned,
-          description: "x".repeat(4000),
-          feedback: [{ text: "y".repeat(2500), kind: "feedback" }],
+  it.each([
+    { label: "an absent timestamp", updatedAt: undefined, previous: [], noteLength: 4000 },
+    {
+      label: "a seconds-precision timestamp",
+      updatedAt: "2026-01-01T12:00:00Z",
+      previous: [],
+      noteLength: 4000,
+    },
+    {
+      label: "older feedback",
+      updatedAt: undefined,
+      previous: [{ text: "y".repeat(2500), kind: "feedback" }],
+      noteLength: 1600,
+    },
+  ])(
+    "fits saved feedback within the queue's guard budget with $label",
+    async ({ updatedAt, previous, noteLength }) => {
+      const page = startPage();
+      await waitFor(() => expect(page.ready()).toBe(true));
+      await page.load({
+        queues: {
+          q1: {
+            ...planned,
+            description: "x".repeat(4000),
+            feedback: previous,
+            ...(updatedAt ? { updated_at: updatedAt } : {}),
+          },
         },
-      },
-    });
-    await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
-    type("feedback", "z".repeat(1600));
-    button("Go: start the burndown")?.click();
-    await waitFor(() => expect(page.writes).toHaveLength(1));
-    expect(jsonBytes(page.writes[0].value)).toBeLessThanOrEqual(7168);
-    expect((page.writes[0].value as { feedback: { text: string }[] }).feedback.at(-1)?.text).toBe(
-      "z".repeat(1600),
-    );
-  });
+      });
+      await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
+      const note = "z".repeat(noteLength);
+      type("feedback", note);
+      button("Go: start the burndown")?.click();
+      await waitFor(() => expect(page.writes).toHaveLength(1));
+      expect(page.requests).toHaveLength(1);
+      expect(page.requests[0].params.note).toBe(note);
+      expect(jsonBytes(page.writes[0].value)).toBeLessThanOrEqual(7168);
+      const saved = page.writes[0].value as { updated_at: string; feedback: { text: string }[] };
+      expect(saved.updated_at).toMatch(/\.\d{3}Z$/);
+      expect(saved.feedback.at(-1)?.text).toBe(note.slice(0, saved.feedback.at(-1)?.text.length));
+      expect(saved.feedback.at(-1)?.text.length).toBeGreaterThan(0);
+      if (noteLength === 4000) {
+        expect(jsonBytes(page.writes[0].value)).toBe(7168);
+        expect(saved.feedback.at(-1)?.text.length).toBeLessThan(4000);
+      } else expect(saved.feedback.at(-1)?.text).toBe(note);
+    },
+  );
   it("shows and retries a failed feedback save after the queue starts without resending Go", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));
@@ -680,6 +745,48 @@ describe("bug burndown page", () => {
     });
     await waitFor(() => expect(document.body.textContent).toContain("Second scan failed."));
     expect(document.body.textContent).toContain("First scan failed.");
+  });
+  it("bounds pending action watches and permits a retry when a slot frees", async () => {
+    let resolveFirst!: (receipt: { actionId: string }) => void;
+    let count = 0;
+    const page = startPage({
+      request: () =>
+        new Promise((resolve) => {
+          if (++count === 1) resolveFirst = resolve;
+        }),
+    });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    const tasks = Object.fromEntries(
+      Array.from({ length: BUG_BURNDOWN_POLLING.maxTrackedActions }, (_, index) => [
+        "t" + index,
+        { ...task, title: "Question " + index },
+      ]),
+    );
+    await page.load({ queues: { q1: running }, tasks });
+    await waitFor(() => expect(document.getElementById("opt-t0-0")).not.toBeNull());
+    for (let index = 0; index < BUG_BURNDOWN_POLLING.maxTrackedActions; index++)
+      (document.getElementById("opt-t" + index + "-0") as HTMLButtonElement).click();
+    button("Check for issues now")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Too many actions are still in progress"),
+    );
+    expect(page.requests).toHaveLength(BUG_BURNDOWN_POLLING.maxTrackedActions);
+    resolveFirst({ actionId: "a1" });
+    await waitFor(() =>
+      expect(page.watches.some((watch) => watch.options.actionIds?.includes("a1"))).toBe(true),
+    );
+    page.progress({
+      id: "a1",
+      action: "respond_to_task",
+      status: "done",
+      params: page.requests[0].params,
+    });
+    await waitFor(() => expect(button("Retry")?.disabled).toBe(false));
+    button("Retry")?.click();
+    await waitFor(() =>
+      expect(page.requests).toHaveLength(BUG_BURNDOWN_POLLING.maxTrackedActions + 1),
+    );
+    expect(page.requests.at(-1)?.action).toBe("refresh_queue");
   });
   it("shows an accepted Go refusal returned with done status", async () => {
     const page = startPage();
@@ -840,6 +947,47 @@ describe("bug burndown page", () => {
 });
 
 describe("bug burndown revision", () => {
+  it("keeps worst-case collection and progress polling under the bridge budget", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load();
+    const extraPages = Number(SPACE_KIT_HELPERS.match(/var MAX_EXTRA_PAGES = (\d+)/)?.[1]);
+    const batchSize = Number(SPACE_INTERACTION_HELPERS.match(/i \+= (\d+)/)?.[1]);
+    expect(extraPages).toBe(9);
+    expect(batchSize).toBe(20);
+    expect(BUG_BURNDOWN_HTML).toContain(`const POLLING = ${JSON.stringify(BUG_BURNDOWN_POLLING)};`);
+    expect(BUG_BURNDOWN_HTML).toContain(
+      "walkEveryMs: POLLING.walkEveryMs, walkDelayMs: index * POLLING.walkStaggerMs",
+    );
+    expect(page.collectionWatches).toHaveLength(COLLECTIONS.length);
+    for (const { name, options } of page.collectionWatches) {
+      expect(options.intervalMs).toBe(
+        BUG_BURNDOWN_POLLING.intervalMs[name as keyof typeof BUG_BURNDOWN_POLLING.intervalMs],
+      );
+    }
+    expect(page.watches[0].options.intervalMs).toBe(BUG_BURNDOWN_POLLING.defaultProgressMs);
+    await waitFor(() => expect(button("Find queues")).toBeDefined());
+    button("Find queues")?.click();
+    await waitFor(() =>
+      expect(page.watches.some((watch) => watch.options.actionIds?.length === 1)).toBe(true),
+    );
+    expect(
+      page.watches.find((watch) => watch.options.actionIds?.length === 1)?.options.intervalMs,
+    ).toBe(BUG_BURNDOWN_POLLING.trackedProgressMs);
+    const collectionReads = page.collectionWatches.reduce(
+      (total, watch) =>
+        total +
+        60000 / watch.options.intervalMs! +
+        (60000 / BUG_BURNDOWN_POLLING.walkEveryMs) * extraPages,
+      0,
+    );
+    const progressReads =
+      60000 / BUG_BURNDOWN_POLLING.defaultProgressMs +
+      (Math.ceil(BUG_BURNDOWN_POLLING.maxTrackedActions / batchSize) * 60000) /
+        BUG_BURNDOWN_POLLING.trackedProgressMs;
+    expect(collectionReads + progressReads).toBe(141);
+    expect(collectionReads + progressReads).toBeLessThanOrEqual(180);
+  });
   it("matches the guard integration test's actual rules", () => {
     const fixture = JSON.parse(
       readFileSync("../tests/spaces/bug_burndown_guard_rules.json", "utf8"),
