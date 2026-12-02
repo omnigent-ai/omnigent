@@ -325,16 +325,18 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   name (the later one gets a suffix such as `@README.md (file)`), Attach to
   agent from the file viewer (adds a token at the end).
 - `context-breakdown`: the context ring in the in-session workspace bar shows
-  the measured share of the window on hover; clicking it opens a breakdown of
-  what fills the window. The server resolves every row against the last turn's
-  reported usage it reads in the same request, and the popover only renders
-  them: the header and Free space are measured; the system prompt, attachments
-  and conversation history are size-based estimates; Other is the measured
+  the measured share of the window on hover, with a "Click for breakdown" hint
+  in a session; clicking it opens a breakdown of what fills the window. The
+  server resolves every row against the last turn's reported usage it reads in
+  the same request, and the popover only renders them: the header and Free
+  space are measured; the system prompt, attachments and conversation history
+  are size-based estimates; Other is the measured
   total minus those estimates (tool schemas, harness-added content, the last
   reply) and says so when the estimates exceed the total. The system prompt
   follows how the harness receives instructions: no figure and "Not delivered
   by this harness" where it has no channel for them. Tool definitions list the
-  agent's MCP servers and tool counts without a size. Each attachment shows its
+  agent's MCP servers and tool counts without a size. The per-file attachment
+  list is folded behind a "Show N attachments" toggle. Each attachment shows its
   size and whether it was sent inline (with an estimate, or "Size only" for
   PDFs and other binary files), saved to the workspace, or not delivered (file
   removed, or a native harness could not write it to disk); a native harness

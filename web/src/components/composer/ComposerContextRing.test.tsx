@@ -102,6 +102,27 @@ describe("ComposerContextRing", () => {
     );
   });
 
+  it("hints at the breakdown in the tooltip only when a click opens one", async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderRing(1000, 123);
+    await user.tab();
+    expect(await screen.findByText("12% context used")).toBeInTheDocument();
+    expect(screen.queryByText("Click for breakdown")).not.toBeInTheDocument();
+    unmount();
+
+    renderRing(1000, 123, "conv_1");
+    await user.tab();
+    expect(await screen.findByText("Click for breakdown")).toHaveClass(
+      "text-neutral-400",
+      "dark:text-muted-foreground",
+    );
+    // Positioned against the ring, not parked off-screen for want of an anchor.
+    const wrapper = screen
+      .getByText("Click for breakdown")
+      .closest<HTMLElement>("[data-radix-popper-content-wrapper]");
+    await waitFor(() => expect(wrapper?.style.transform).not.toContain("-200%"));
+  });
+
   it("fits the SVG to the painted ring so its padding does not widen the label gap", () => {
     renderRing(1000, 490);
     const svg = screen.getByTestId("composer-context-ring").querySelector("svg");
@@ -205,6 +226,8 @@ describe("ComposerContextRing", () => {
     rerender(ring(false, 51_000, 100_000));
     await waitFor(() => expect(getSessionContextBreakdown).toHaveBeenCalledTimes(7));
     await user.keyboard("{Escape}");
+    // Closing hands focus back to the ring that opened it.
+    expect(screen.getByTestId("composer-context-ring")).toHaveFocus();
     await user.click(screen.getByTestId("composer-context-ring"));
     const reopened = await screen.findByRole("dialog", { name: "Context window breakdown" });
     // The refresh never settles here, so this is the cached latest figure.

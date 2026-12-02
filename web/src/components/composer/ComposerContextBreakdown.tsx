@@ -1,5 +1,7 @@
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
+import { ChevronRightIcon } from "lucide-react";
 
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { formatTokenCount } from "@/lib/formatCost";
 import type {
   ContextBreakdownAttachment,
@@ -109,6 +111,32 @@ function attachmentRow(attachment: ContextBreakdownAttachment, index: number) {
   );
 }
 
+/** The per-file attachment rows, folded by default to keep the breakdown short. */
+function AttachmentList({ attachments }: { attachments: ContextBreakdownAttachment[] }) {
+  const [open, setOpen] = useState(false);
+  const count = attachments.length;
+  return (
+    <li className="pl-3">
+      <Collapsible open={open} onOpenChange={setOpen}>
+        <CollapsibleTrigger className="-mx-1.5 flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+          <ChevronRightIcon
+            aria-hidden
+            className={cn("size-3 transition-transform", open && "rotate-90")}
+          />
+          {open
+            ? "Hide attachments"
+            : `Show ${count} ${count === 1 ? "attachment" : "attachments"}`}
+        </CollapsibleTrigger>
+        <CollapsibleContent>
+          <ul className="mt-1.5 flex flex-col gap-1.5" aria-label="Attachments">
+            {attachments.map(attachmentRow)}
+          </ul>
+        </CollapsibleContent>
+      </Collapsible>
+    </li>
+  );
+}
+
 /** The row title for a category the server resolved. */
 function categoryLabel(category: ContextBreakdownCategory): string {
   switch (category.kind) {
@@ -185,7 +213,9 @@ export function ComposerContextBreakdown({
                 source={category.source}
                 detail={category.detail}
               />
-              {category.kind === "attachments" ? breakdown.attachments.map(attachmentRow) : null}
+              {category.kind === "attachments" && breakdown.attachments.length > 0 ? (
+                <AttachmentList attachments={breakdown.attachments} />
+              ) : null}
             </Fragment>
           ))}
         </ul>

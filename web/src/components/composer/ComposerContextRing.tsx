@@ -101,6 +101,11 @@ export function ComposerContextRing({
       <p className="tabular-nums text-neutral-400 leading-tight dark:text-muted-foreground">
         {formatTokenCount(tokensUsed)} / {formatTokenCount(contextWindow)} tokens
       </p>
+      {sessionId != null && (
+        <p className="text-neutral-400 leading-tight dark:text-muted-foreground">
+          Click for breakdown
+        </p>
+      )}
     </TooltipContent>
   );
   if (sessionId == null) {
@@ -116,9 +121,10 @@ export function ComposerContextRing({
     <Popover open={open} onOpenChange={setOpen}>
       {/* The tooltip stays quiet while the breakdown it summarizes is open. */}
       <Tooltip open={tooltipOpen && !open} onOpenChange={setTooltipOpen}>
-        <TooltipTrigger asChild>
-          <PopoverTrigger asChild>{ring}</PopoverTrigger>
-        </TooltipTrigger>
+        {/* PopoverTrigger drops refs, so the tooltip anchors through the inner trigger. */}
+        <PopoverTrigger asChild>
+          <TooltipTrigger asChild>{ring}</TooltipTrigger>
+        </PopoverTrigger>
         {tooltip}
       </Tooltip>
       <PopoverContent

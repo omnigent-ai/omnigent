@@ -1,4 +1,5 @@
 import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type {
@@ -56,6 +57,52 @@ function renderBreakdown(
       status={status}
     />,
   );
+}
+
+function withAttachments(): SessionContextBreakdown {
+  return breakdown({
+    categories: [
+      row("attachments", 1_600, {
+        count: 4,
+        detail: "Plus 1 sent without an estimate, counted in Other",
+      }),
+      row("history", 10_000),
+    ],
+    attachments: [
+      {
+        fileId: "file_1",
+        filename: "shot.png",
+        contentType: "image/png",
+        bytes: 2_048,
+        delivery: "inline",
+        estimatedTokens: 1_600,
+      },
+      {
+        fileId: "file_2",
+        filename: "spec.pdf",
+        contentType: "application/pdf",
+        bytes: 4_096,
+        delivery: "inline",
+        estimatedTokens: null,
+      },
+      {
+        fileId: "file_3",
+        filename: "logs.zip",
+        contentType: "application/zip",
+        bytes: 1_024,
+        delivery: "workspace",
+        estimatedTokens: null,
+      },
+      {
+        fileId: "file_4",
+        filename: "old.csv",
+        contentType: null,
+        bytes: null,
+        delivery: "missing",
+        estimatedTokens: null,
+      },
+    ],
+  });
 }
 
 afterEach(cleanup);
@@ -135,51 +182,10 @@ describe("ComposerContextBreakdown", () => {
     expect(screen.queryByTestId("context-row-free")).not.toBeInTheDocument();
   });
 
-  it("lists each attachment under its row with its size and how it reached the model", () => {
-    const data = breakdown({
-      categories: [
-        row("attachments", 1_600, {
-          count: 4,
-          detail: "Plus 1 sent without an estimate, counted in Other",
-        }),
-        row("history", 10_000),
-      ],
-      attachments: [
-        {
-          fileId: "file_1",
-          filename: "shot.png",
-          contentType: "image/png",
-          bytes: 2_048,
-          delivery: "inline",
-          estimatedTokens: 1_600,
-        },
-        {
-          fileId: "file_2",
-          filename: "spec.pdf",
-          contentType: "application/pdf",
-          bytes: 4_096,
-          delivery: "inline",
-          estimatedTokens: null,
-        },
-        {
-          fileId: "file_3",
-          filename: "logs.zip",
-          contentType: "application/zip",
-          bytes: 1_024,
-          delivery: "workspace",
-          estimatedTokens: null,
-        },
-        {
-          fileId: "file_4",
-          filename: "old.csv",
-          contentType: null,
-          bytes: null,
-          delivery: "missing",
-          estimatedTokens: null,
-        },
-      ],
-    });
-    renderBreakdown(data);
+  it("lists each attachment under its row with its size and how it reached the model", async () => {
+    const user = userEvent.setup();
+    renderBreakdown(withAttachments());
+    await user.click(screen.getByRole("button", { name: "Show 4 attachments" }));
 
     expect(screen.getByTestId("context-row-attachments")).toHaveTextContent("Attachments (4)");
     expect(screen.getByTestId("context-row-attachments")).toHaveTextContent("~1.6K");
@@ -193,7 +199,49 @@ describe("ComposerContextBreakdown", () => {
     // The files sit between their row and the next one.
     const items = screen.getAllByRole("listitem");
     expect(items[0]).toHaveAttribute("data-testid", "context-row-attachments");
-    expect(items[5]).toHaveAttribute("data-testid", "context-row-history");
+    expect(items[6]).toHaveAttribute("data-testid", "context-row-history");
+  });
+
+  it("folds the attachment list behind a toggle that starts collapsed", async () => {
+    const user = userEvent.setup();
+    renderBreakdown(withAttachments());
+
+    const toggle = screen.getByRole("button", { name: "Show 4 attachments" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("context-row-attachments")).toHaveTextContent("Attachments (4)");
+    expect(screen.queryByText("shot.png · 2.0 KB")).not.toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveTextContent("Hide attachments");
+    expect(screen.getByRole("list", { name: "Attachments" }).children).toHaveLength(4);
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("Show 4 attachments");
+    expect(screen.queryByText("shot.png · 2.0 KB")).not.toBeInTheDocument();
+  });
+
+  it("opens and closes the attachment list from the keyboard", async () => {
+    const user = userEvent.setup();
+    const data = withAttachments();
+    renderBreakdown({ ...data, attachments: data.attachments.slice(0, 1) });
+
+    await user.tab();
+    const toggle = screen.getByRole("button", { name: "Show 1 attachment" });
+    expect(toggle).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("shot.png · 2.0 KB")).toBeInTheDocument();
+    await user.keyboard(" ");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("offers no attachment toggle when no attachment is listed", () => {
+    renderBreakdown(breakdown({ categories: [row("attachments", 0, { count: 0 })] }));
+
+    expect(screen.getByTestId("context-row-attachments")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
   it("keeps the measured header when the breakdown is loading or unavailable", () => {
