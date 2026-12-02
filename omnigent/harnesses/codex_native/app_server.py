@@ -1334,6 +1334,7 @@ class CodexAppServerClient:
         self._pending_requests: dict[int, asyncio.Future[CodexMessage]] = {}
         # ``None`` marks the end of the event stream (reader exited).
         self._events: asyncio.Queue[CodexMessage | None] = asyncio.Queue()
+        self._event_observers: dict[object, Callable[[CodexMessage], None]] = {}
         self._next_id = 1
         self._subscribed_thread_ids: set[str] = set()
 
@@ -1548,6 +1549,16 @@ class CodexAppServerClient:
                 return
             yield message
 
+    @contextlib.contextmanager
+    def observe_events(self, observer: Callable[[CodexMessage], None]) -> Iterator[None]:
+        """Observe received notifications without consuming the forwarder's event queue."""
+        token = object()
+        self._event_observers[token] = observer
+        try:
+            yield
+        finally:
+            self._event_observers.pop(token, None)
+
     async def _reader_loop(self) -> None:
         """
         Read messages from the websocket and route responses/events.
@@ -1587,6 +1598,12 @@ class CodexAppServerClient:
                     if future is not None and not future.done():
                         future.set_result(message)
                     continue
+                for token, observer in tuple(self._event_observers.items()):
+                    try:
+                        observer(message)
+                    except Exception:
+                        self._event_observers.pop(token, None)
+                        _logger.exception("Codex notification observer failed")
                 await self._events.put(message)
         except asyncio.CancelledError:
             cancelled = True
@@ -5532,6 +5549,33 @@ def _restamp_codex_rollout_model_provider(rollout_path: Path, model_provider: st
             tmp.unlink(missing_ok=True)
 
 
+async def _resume_codex_thread_with_pricing(
+    client: CodexAppServerClient,
+    thread_id: str,
+    params: CodexParams,
+    pricing_owner: NativeCodexPricingOwner | None,
+) -> CodexMessage:
+    """Capture the pre-inference resume seed through the existing subscription."""
+    if not isinstance(pricing_owner, NativeCodexPricingOwner):
+        return await client.request("thread/resume", params)
+    capture = pricing_owner.begin_resume_usage(thread_id)
+    if capture is None:
+        return await client.request("thread/resume", params)
+    with client.observe_events(capture.observe):
+        response = await client.request("thread/resume", params)
+        result = response.get("result")
+        thread = result.get("thread") if isinstance(result, dict) else None
+        baseline = (
+            await capture.wait()
+            if pricing_owner.confirm_thread(thread_id, response) is not None
+            and isinstance(thread, dict)
+            and thread.get("status") == {"type": "idle"}
+            else None
+        )
+        pricing_owner.finish_resume_usage(capture, baseline)
+    return response
+
+
 async def preload_codex_thread_for_resume(
     transport: str,
     thread_id: str,
@@ -5541,6 +5585,7 @@ async def preload_codex_thread_for_resume(
     cwd: Path | None = None,
     model_provider: str | None = None,
     rollout_path: Path | None = None,
+    pricing_owner: NativeCodexPricingOwner | None = None,
 ) -> CodexAppServerClient | None:
     """
     Load an existing Codex thread into a freshly started app-server.
@@ -5565,6 +5610,8 @@ async def preload_codex_thread_for_resume(
         because its effective provider differs, e.g. under a managed config, or
         because the thread's recorded provider is no longer configured.
         None surfaces that refusal.
+    :param pricing_owner: Original checked producer, capturing a raw usage seed
+        before the terminal or another model turn can start.
     :returns: The subscribed client when retained, otherwise None.
     :raises RuntimeError: If the app-server rejects the resume.
     """
@@ -5618,7 +5665,9 @@ async def preload_codex_thread_for_resume(
             params["cwd"] = str(effective_cwd)
         resume_params: CodexParams = {"threadId": thread_id, "excludeTurns": True, **params}
         try:
-            await client.request("thread/resume", resume_params)
+            await _resume_codex_thread_with_pricing(
+                client, thread_id, resume_params, pricing_owner
+            )
         except CodexAppServerResponseError as exc:
             if rollout_path is None:
                 raise
@@ -5645,8 +5694,11 @@ async def preload_codex_thread_for_resume(
             await asyncio.to_thread(
                 _restamp_codex_rollout_model_provider, rollout_path, current_provider
             )
-            await client.request(
-                "thread/resume", {**resume_params, "modelProvider": current_provider}
+            await _resume_codex_thread_with_pricing(
+                client,
+                thread_id,
+                {**resume_params, "modelProvider": current_provider},
+                pricing_owner,
             )
         if retain_client:
             retained = True

@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import sys
 import tomllib
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from websockets.asyncio.client import ClientConnection
 
 from omnigent.harnesses.codex_native import app_server as native
 from omnigent.harnesses.codex_native import forwarder
-from omnigent.harnesses.codex_native.pricing import NativeCodexPricingCandidate
+from omnigent.harnesses.codex_native.pricing import (
+    NativeCodexPricingCandidate,
+    NativeCodexUsageBaseline,
+)
 from omnigent.onboarding.provider_config import FamilyConfig, ModelPricingConfig, ProviderEntry
-from tests.harnesses.codex_native.forwarder._support import _RecordingClient
+from tests.harnesses.codex_native.forwarder._support import _RecordingClient, _usage_event
+from tests.harnesses.codex_native.session.test_subscription import _FakeCodexWebSocket
 
 
 @pytest.fixture
@@ -444,3 +451,237 @@ async def test_native_startup_checks_the_owned_client_without_an_extra_probe(
     client.request.return_value = {"result": {"config": {}}}
     await server._pin_effective_model_provider(client)
     assert server.connected_pricing_candidate is None
+
+
+@pytest.fixture
+async def resumed_owner(owned_server, selected_launch):
+    _, _, config = selected_launch
+    await owned_server._pin_effective_model_provider(
+        SimpleNamespace(request=AsyncMock(return_value={"result": {"config": config}}))
+    )
+    assert owned_server.pricing_owner is not None
+    return owned_server.pricing_owner
+
+
+@pytest.fixture
+async def native_connection():
+    websocket = _FakeCodexWebSocket()
+    client = native.CodexAppServerClient(ws_url="ws://127.0.0.1:12345")
+    client._ws = cast(ClientConnection, websocket)
+    client._reader_task = asyncio.create_task(client._reader_loop())
+    try:
+        yield client, websocket
+    finally:
+        await client.close()
+
+
+async def _send_resume_reply(websocket, raw: str, result: dict, events: list[dict]) -> None:
+    websocket.sent.append(raw)
+    request = json.loads(raw)
+    await websocket.responses.put(json.dumps({"id": request["id"], "result": result}))
+    for event in events:
+        await websocket.responses.put(json.dumps(event))
+
+
+@pytest.mark.parametrize(
+    "total",
+    [
+        None,
+        [],
+        {"inputTokens": 1, "outputTokens": 1},
+        {"inputTokens": True, "cachedInputTokens": 0, "outputTokens": 1},
+        {"inputTokens": -1, "cachedInputTokens": 0, "outputTokens": 1},
+        {"inputTokens": 1.5, "cachedInputTokens": 0, "outputTokens": 1},
+        {"inputTokens": 1, "cachedInputTokens": 2, "outputTokens": 1},
+        {"inputTokens": 1, "cachedInputTokens": 0, "outputTokens": "1"},
+        {
+            "inputTokens": 1,
+            "cachedInputTokens": 0,
+            "outputTokens": 1,
+            "cacheWriteInputTokens": True,
+        },
+        {"inputTokens": 1, "cachedInputTokens": 0, "outputTokens": 1, "cacheWriteInputTokens": -1},
+    ],
+)
+def test_native_usage_seed_requires_complete_nonnegative_integer_counters(total: object) -> None:
+    assert NativeCodexUsageBaseline.from_usage(total) is None
+
+
+async def test_resume_seed_survives_replay_without_consuming_or_tagging_usage(
+    resumed_owner, native_connection
+) -> None:
+    client, websocket = native_connection
+    initial = _usage_event("owned", (23, 7, 5), (1, 0, 1))
+    initial["params"]["tokenUsage"]["total"]["cacheWriteInputTokens"] = 6
+    batches = [
+        [
+            _usage_event("other", (99, 9, 9), (1, 0, 1)),
+            initial,
+        ],
+        [_usage_event("owned", (30, 9, 8), (7, 2, 3))],
+    ]
+    result = {
+        "thread": {"id": "owned", "status": {"type": "idle"}},
+        "modelProvider": "omnigent_provider",
+    }
+
+    async def reply(raw: str) -> None:
+        await _send_resume_reply(websocket, raw, result, batches.pop(0))
+
+    websocket.send = reply
+    failed_observer = Mock(side_effect=ValueError("observer failed"))
+    with client.observe_events(failed_observer):
+        response = await native._resume_codex_thread_with_pricing(
+            client, "owned", {"threadId": "owned", "excludeTurns": True}, resumed_owner
+        )
+    first = resumed_owner.confirm_thread("owned", response)
+    assert first.usage_baseline.as_report() == {
+        "input_tokens": 23,
+        "cache_read_input_tokens": 7,
+        "output_tokens": 5,
+        "cache_creation_input_tokens": 6,
+    }
+    response = await native._resume_codex_thread_with_pricing(
+        client, "owned", {"threadId": "owned", "excludeTurns": True}, resumed_owner
+    )
+    assert resumed_owner.confirm_thread("owned", response) == first
+    assert failed_observer.call_count == 1
+    assert not client._event_observers
+    assert [client._events.get_nowait()["params"]["threadId"] for _ in range(3)] == [
+        "other",
+        "owned",
+        "owned",
+    ]
+    assert [json.loads(raw)["method"] for raw in websocket.sent] == [
+        "thread/resume",
+        "thread/resume",
+    ]
+    posts = _RecordingClient()
+    usage = forwarder._SessionUsageCoalescer(posts, "session", pricing_owner=resumed_owner)
+    usage.confirm_thread_pricing("owned", response)
+    assert usage.native_thread_pricing == first
+    usage.record(_usage_event("owned", (30, 9, 8), (7, 2, 3))["params"])
+    await usage.flush()
+    assert posts.posts[0][1]["data"]["cumulative_input_tokens"] == 30
+    assert "launch_pricing_context_id" not in posts.posts[0][1]["data"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "malformed",
+        "active-before",
+        "active-after",
+        "missing-status",
+        "active-status",
+        "provider",
+        "thread",
+        "missing-seed",
+    ],
+)
+async def test_unproven_resume_seed_stays_unknown_after_a_later_fresh_claim(
+    resumed_owner, native_connection, fault: str
+) -> None:
+    client, websocket = native_connection
+    result = {
+        "thread": {"id": "owned", "status": {"type": "idle"}},
+        "modelProvider": "omnigent_provider",
+    }
+    seed = _usage_event("owned", (23, 7, 5), (1, 0, 1))
+    events = [seed]
+    active = {"method": "turn/started", "params": {"threadId": "owned"}}
+    if fault == "malformed":
+        invalid = copy.deepcopy(seed)
+        invalid["params"]["tokenUsage"]["total"]["inputTokens"] = True
+        events.insert(0, invalid)
+    elif fault == "active-before":
+        events.insert(0, active)
+    elif fault == "active-after":
+        events.append(active)
+    elif fault == "missing-status":
+        result["thread"].pop("status")
+    elif fault == "active-status":
+        result["thread"]["status"] = {"type": "active", "activeFlags": []}
+    elif fault == "provider":
+        result["modelProvider"] = "other"
+    elif fault == "thread":
+        result["thread"]["id"] = "other"
+    elif fault == "missing-seed":
+        events.clear()
+
+    async def reply(raw: str) -> None:
+        await _send_resume_reply(websocket, raw, result, events)
+
+    websocket.send = reply
+    await native._resume_codex_thread_with_pricing(
+        client, "owned", {"threadId": "owned", "excludeTurns": True}, resumed_owner
+    )
+    assert "owned" in resumed_owner._baselines and resumed_owner._baselines["owned"] is None
+    resumed_owner.note_fresh_thread("owned")
+    assert resumed_owner._baselines["owned"] is None
+    assert resumed_owner.begin_resume_usage("owned") is None
+    assert not client._event_observers
+
+
+@pytest.mark.parametrize("change", ["exit", "retire", "process", "candidate"])
+async def test_late_resume_seed_cannot_become_a_replacement_producers_baseline(
+    resumed_owner, native_connection, change: str
+) -> None:
+    client, websocket = native_connection
+    result = {
+        "thread": {"id": "owned", "status": {"type": "idle"}},
+        "modelProvider": "omnigent_provider",
+    }
+
+    async def reply(raw: str) -> None:
+        if change == "exit":
+            resumed_owner.process.returncode = 0
+        elif change == "retire":
+            resumed_owner.retire()
+        elif change == "process":
+            resumed_owner.process = Mock(spec=asyncio.subprocess.Process, returncode=None)
+        else:
+            resumed_owner.candidate = replace(resumed_owner.candidate)
+        await _send_resume_reply(
+            websocket, raw, result, [_usage_event("owned", (23, 7, 5), (1, 0, 1))]
+        )
+
+    websocket.send = reply
+    await native._resume_codex_thread_with_pricing(
+        client, "owned", {"threadId": "owned", "excludeTurns": True}, resumed_owner
+    )
+    assert not resumed_owner._baselines
+    assert not client._event_observers
+
+
+async def test_cancelled_resume_cleans_observer_and_does_not_seed_the_next_attempt(
+    resumed_owner, native_connection
+) -> None:
+    client, websocket = native_connection
+    requested = asyncio.Event()
+
+    async def blocked_reply(raw: str) -> None:
+        requested.set()
+        await asyncio.Event().wait()
+
+    websocket.send = blocked_reply
+    task = asyncio.create_task(
+        native._resume_codex_thread_with_pricing(
+            client, "owned", {"threadId": "owned", "excludeTurns": True}, resumed_owner
+        )
+    )
+    await requested.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not client._event_observers and not client._pending_requests
+    assert resumed_owner.begin_resume_usage("owned") is not None
+
+
+async def test_only_a_controlled_new_thread_can_start_with_zero_usage(resumed_owner) -> None:
+    response = {"result": {"thread": {"id": "fresh"}, "modelProvider": "omnigent_provider"}}
+    assert resumed_owner.confirm_thread("fresh", response).usage_baseline is None
+    resumed_owner.note_fresh_thread("fresh")
+    confirmed = resumed_owner.confirm_thread("fresh", response)
+    assert confirmed.usage_baseline == NativeCodexUsageBaseline(0, 0, 0)
+    assert resumed_owner.begin_resume_usage("fresh") is None

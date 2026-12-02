@@ -19,6 +19,7 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexAppServerClient,
     CodexNativeAppServer,
     _codex_provider_launch,
+    preload_codex_thread_for_resume,
     resolve_native_codex_launch,
 )
 from omnigent.inner.codex_harness import _build_codex_executor
@@ -271,12 +272,29 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                         },
                     )
                     thread_id = response["result"]["thread"]["id"]
+                    owner.note_fresh_thread(thread_id)
                 else:
+                    await client.close()
+                    client = await preload_codex_thread_for_resume(
+                        str(app_server.socket_path),
+                        thread_id,
+                        cwd=workspace,
+                        retain_client=True,
+                        pricing_owner=owner,
+                    )
+                    assert client is not None
                     response = await client.request(
                         "thread/resume", {"threadId": thread_id, "excludeTurns": True}
                     )
                 binding = owner.confirm_thread(thread_id, response)
                 assert binding is not None and binding.thread_id == thread_id
+                assert binding.usage_baseline is not None
+                assert binding.usage_baseline.as_report() == {
+                    "input_tokens": 0 if phase == "fresh" else 2,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 0 if phase == "fresh" else 2,
+                    "cache_creation_input_tokens": 0,
+                }
                 assert binding.identity.provider_name == "selected-native-provider"
                 assert binding.identity.rates is not None
                 assert binding.identity.rates.input_per_million == expected_input_rate
@@ -321,6 +339,7 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                         "phase": phase,
                         "version": app_server.codex_cli_version,
                         "provider": binding.identity.model_dump(mode="json"),
+                        "raw_usage_baseline": binding.usage_baseline.as_report(),
                         "usage_frames": phase_usage,
                     }
                 )

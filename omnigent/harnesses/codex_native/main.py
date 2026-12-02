@@ -77,6 +77,7 @@ from omnigent.harnesses.codex_native.forwarder import (
     codex_rollout_last_turn_model,
     supervise_forwarder,
 )
+from omnigent.harnesses.codex_native.pricing import NativeCodexPricingOwner
 from omnigent.harnesses.codex_native.state import read_launch_state, write_launch_state
 from omnigent.host.daemon_launch import (
     error_text,
@@ -1274,6 +1275,13 @@ async def _prepare_codex_terminal(
                         app_server.codex_cli_version
                     ),
                     rollout_path=resume_rollout,
+                    **(
+                        {"pricing_owner": app_server.pricing_owner}
+                        if isinstance(
+                            getattr(app_server, "pricing_owner", None), NativeCodexPricingOwner
+                        )
+                        else {}
+                    ),
                 )
                 write_bridge_state(
                     bridge_dir,

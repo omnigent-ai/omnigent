@@ -6185,6 +6185,7 @@ async def _auto_create_codex_terminal(
     terminal_cli: _CodexTerminalCli | None = None
     if launch_config.external_session_id is not None:
         from omnigent.harnesses.codex_native.main import _find_codex_rollout
+        from omnigent.harnesses.codex_native.pricing import NativeCodexPricingOwner
 
         try:
             resume_rollout = await asyncio.to_thread(
@@ -6214,6 +6215,13 @@ async def _auto_create_codex_terminal(
                             terminal_cli.codex_cli_version
                         ),
                         rollout_path=resume_rollout,
+                        **(
+                            {"pricing_owner": app_server.pricing_owner}
+                            if isinstance(
+                                getattr(app_server, "pricing_owner", None), NativeCodexPricingOwner
+                            )
+                            else {}
+                        ),
                     )
                     break
                 except Exception as exc:
