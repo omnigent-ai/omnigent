@@ -12,16 +12,16 @@ import {
   workingInParallelGuide,
 } from "./templateKit";
 
-export const EXPERIMENT_RUNNER_MAX_CADENCE_HOURS = 277;
+export const AB_TESTER_MAX_CADENCE_HOURS = 277;
 
-export const EXPERIMENT_RUNNER_PLAN_BUDGET = 7 * 1024;
-export const EXPERIMENT_RUNNER_RECORD_BUDGET = 26 * 1024;
-export const EXPERIMENT_RUNNER_CHILD_RECORD_BUDGETS = {
+export const AB_TESTER_PLAN_BUDGET = 7 * 1024;
+export const AB_TESTER_RECORD_BUDGET = 26 * 1024;
+export const AB_TESTER_CHILD_RECORD_BUDGETS = {
   series: 26 * 1024,
   tasks: 26 * 1024,
   task_before_response: 20 * 1024,
 } as const;
-export const EXPERIMENT_RUNNER_RECORD_RESERVES = {
+export const AB_TESTER_RECORD_RESERVES = {
   description: 2048,
   evidence: 1536,
   feasibility: 2560,
@@ -32,7 +32,7 @@ export const EXPERIMENT_RUNNER_RECORD_RESERVES = {
 } as const;
 
 // Domain checks embedded in the page; the guide requires the same checks before external writes.
-export const EXPERIMENT_RUNNER_SHUTDOWN_SCOPE_HELPERS = `
+export const AB_TESTER_SHUTDOWN_SCOPE_HELPERS = `
   function shutdownScopeIssue(value, requested, observed) {
     const flag = (value.approved_plan || value.plan || {}).flag || {};
     if (!flag.key || !flag.targeting) return "No approved experiment flag and population are available.";
@@ -42,9 +42,9 @@ export const EXPERIMENT_RUNNER_SHUTDOWN_SCOPE_HELPERS = `
   }
 `;
 // Kit candidate: validate per-field byte reserves and the remaining metadata budget.
-export const EXPERIMENT_RUNNER_RECORD_BUDGET_HELPERS = `
-  const MAX_CADENCE_HOURS = ${EXPERIMENT_RUNNER_MAX_CADENCE_HOURS};
-  const CHILD_RECORD_BUDGETS = ${JSON.stringify(EXPERIMENT_RUNNER_CHILD_RECORD_BUDGETS)};
+export const AB_TESTER_RECORD_BUDGET_HELPERS = `
+  const MAX_CADENCE_HOURS = ${AB_TESTER_MAX_CADENCE_HOURS};
+  const CHILD_RECORD_BUDGETS = ${JSON.stringify(AB_TESTER_CHILD_RECORD_BUDGETS)};
   function childRecordBudgetIssue(name, value) {
     const budget = name === "series" ? CHILD_RECORD_BUDGETS.series : name === "tasks" ? (value.response ? CHILD_RECORD_BUDGETS.tasks : CHILD_RECORD_BUDGETS.task_before_response) : null;
     if (budget === null || jsonBytes(value) <= budget) return "";
@@ -59,17 +59,17 @@ export const EXPERIMENT_RUNNER_RECORD_BUDGET_HELPERS = `
     for (const key of ["plan", "approved_plan"]) if (value[key] !== undefined && jsonBytes(value[key]) > PLAN_BUDGET) return "The " + key + " exceeds the 7 KiB plan budget. Use Revise to shorten it.";
     for (const [key, budget] of Object.entries(RECORD_RESERVES)) if (key !== "metadata" && value[key] !== undefined && jsonBytes(value[key]) > budget) return "The " + key + " exceeds its record reserve. Ask the space session to shorten it.";
     const metadata = Object.fromEntries(Object.entries(value).filter(([key]) => !["plan", "approved_plan"].includes(key) && !(key in RECORD_RESERVES)));
-    if (jsonBytes(metadata) > RECORD_RESERVES.metadata) return "Experiment metadata exceeds its record reserve. Ask the space session to shorten the title and observation notes or remove redundant observed labels, preserving approved scope and owner IDs, then retry.";
+    if (jsonBytes(metadata) > RECORD_RESERVES.metadata) return "A/B test metadata exceeds its record reserve. Ask the space session to shorten the title and observation notes or remove redundant observed labels, preserving approved scope and owner IDs, then retry.";
     if (jsonBytes(value) > RECORD_BUDGET) return "The experiment exceeds its record budget.";
     return "";
   }
 `;
 
-export const EXPERIMENT_RUNNER_EXPERIMENTS_COLLECTION = "experiments";
-export const EXPERIMENT_RUNNER_SUGGESTIONS_COLLECTION = "suggestions";
-export const EXPERIMENT_RUNNER_TASKS_COLLECTION = "tasks";
-export const EXPERIMENT_RUNNER_SERIES_COLLECTION = "series";
-export const EXPERIMENT_RUNNER_STEPS_COLLECTION = "steps";
+export const AB_TESTER_EXPERIMENTS_COLLECTION = "experiments";
+export const AB_TESTER_SUGGESTIONS_COLLECTION = "suggestions";
+export const AB_TESTER_TASKS_COLLECTION = "tasks";
+export const AB_TESTER_SERIES_COLLECTION = "series";
+export const AB_TESTER_STEPS_COLLECTION = "steps";
 
 const id = (max: number) => ({ type: "string", minLength: 1, maxLength: max });
 const text = (max: number) => ({ type: "string", maxLength: max });
@@ -102,7 +102,7 @@ const metric = {
     how_measured: id(500),
   },
 };
-export const EXPERIMENT_RUNNER_PLAN_SCHEMA = {
+export const AB_TESTER_PLAN_SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: [
@@ -171,7 +171,7 @@ export const EXPERIMENT_RUNNER_PLAN_SCHEMA = {
     cadence_hours: {
       type: "number",
       minimum: 1,
-      maximum: EXPERIMENT_RUNNER_MAX_CADENCE_HOURS,
+      maximum: AB_TESTER_MAX_CADENCE_HOURS,
       default: 24,
     },
     guardrail_action: {
@@ -183,7 +183,7 @@ export const EXPERIMENT_RUNNER_PLAN_SCHEMA = {
   },
 };
 
-export const EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA = {
+export const AB_TESTER_EXPERIMENT_SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: ["title", "stage"],
@@ -211,8 +211,8 @@ export const EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA = {
         unblockers: list(text(100), 3),
       },
     },
-    plan: EXPERIMENT_RUNNER_PLAN_SCHEMA,
-    approved_plan: EXPERIMENT_RUNNER_PLAN_SCHEMA,
+    plan: AB_TESTER_PLAN_SCHEMA,
+    approved_plan: AB_TESTER_PLAN_SCHEMA,
     approved_at: text(30),
     feedback: list(
       {
@@ -264,7 +264,7 @@ export const EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA = {
     updated_at: text(30),
   },
 };
-export const EXPERIMENT_RUNNER_SUGGESTION_SCHEMA = {
+export const AB_TESTER_SUGGESTION_SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: ["title", "status"],
@@ -276,7 +276,7 @@ export const EXPERIMENT_RUNNER_SUGGESTION_SCHEMA = {
     updated_at: time,
   },
 };
-export const EXPERIMENT_RUNNER_TASK_SCHEMA = {
+export const AB_TESTER_TASK_SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: ["experiment_id", "title", "status"],
@@ -322,7 +322,7 @@ export const EXPERIMENT_RUNNER_TASK_SCHEMA = {
     updated_at: time,
   },
 };
-export const EXPERIMENT_RUNNER_SERIES_SCHEMA = {
+export const AB_TESTER_SERIES_SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: ["experiment_id", "name", "role", "points"],
@@ -355,7 +355,7 @@ export const EXPERIMENT_RUNNER_SERIES_SCHEMA = {
     updated_at: time,
   },
 };
-export const EXPERIMENT_RUNNER_STEP_SCHEMA = {
+export const AB_TESTER_STEP_SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: ["experiment_id", "step", "percentage", "status"],
@@ -525,7 +525,7 @@ details > summary { cursor: pointer; color: var(--text-2); font-weight: 600; mar
 `;
 
 const PAGE_BODY = `<div class="topbar">
-  <h1 class="row" style="gap:6px"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 2 H13 M8 2 V8 L3 17 Q3 18 5 18 H15 Q17 18 17 17 L12 8 V2 M6 12 H14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>Experiment runner</h1>
+  <h1 class="row" style="gap:6px"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 2 H13 M8 2 V8 L3 17 Q3 18 5 18 H15 Q17 18 17 17 L12 8 V2 M6 12 H14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>A/B tester</h1>
   <span id="crumb" class="crumb"></span>
   <span class="spacer"></span>
   <span id="needs-top"></span>
@@ -536,14 +536,14 @@ const PAGE_BODY = `<div class="topbar">
 const PAGE_SCRIPT = `
 (async () => {
   "use strict";
-  const PLAN_BUDGET = ${EXPERIMENT_RUNNER_PLAN_BUDGET};
-  const RECORD_RESERVES = ${JSON.stringify(EXPERIMENT_RUNNER_RECORD_RESERVES)};
-  ${EXPERIMENT_RUNNER_SHUTDOWN_SCOPE_HELPERS}
-  ${EXPERIMENT_RUNNER_RECORD_BUDGET_HELPERS}
+  const PLAN_BUDGET = ${AB_TESTER_PLAN_BUDGET};
+  const RECORD_RESERVES = ${JSON.stringify(AB_TESTER_RECORD_RESERVES)};
+  ${AB_TESTER_SHUTDOWN_SCOPE_HELPERS}
+  ${AB_TESTER_RECORD_BUDGET_HELPERS}
   const OPEN = ["pending", "queued", "running", "needs_input"];
   const NEEDS = ["needs_approval", "needs_input", "blocked"];
   const COLLS = ["experiments", "suggestions", "tasks", "series", "steps"];
-  // Leave bridge-budget headroom for action progress and user requests.
+  // Leave bridge-budget headroom; nominal walk offsets do not prevent startup/recreation bursts.
   const POLL_INTERVAL_MS = { experiments: 3000, tasks: 5000, steps: 5000, series: 15000, suggestions: 15000 };
   const WALK_EVERY_MS = 60000;
   const WALK_STAGGER_MS = 3000;
@@ -1031,7 +1031,7 @@ const PAGE_SCRIPT = `
   }
   const scrollPage = (top) => { if (typeof window.scrollTo === "function") window.scrollTo(0, top); };
   function setDemo(on) { ui.demo = on; store = on ? demo : live; ui.confirm = null; scheduleRender(); scrollPage(0); }
-  const demoBanner = () => h("div", { class: "notice demo", role: "note" }, h("span", {}, h("strong", {}, "Example experiment. "), "Made-up data showing what a running experiment looks like. Buttons are off here."),
+  const demoBanner = () => h("div", { class: "notice demo", role: "note" }, h("span", {}, h("strong", {}, "Example A/B test. "), "Made-up data showing what a running A/B test looks like. Buttons are off here."),
     h("button", { type: "button", class: "small", onclick: () => setDemo(false) }, "Back to picking a change"));
 
   function render() {
@@ -1061,7 +1061,7 @@ const PAGE_SCRIPT = `
   function stepper(stage) {
     const map = { new: 1, evaluating: 1, not_feasible: 1, planned: 2, running: 3, paused: 3, done: 3 };
     const idx = stage ? (map[stage] === undefined ? 1 : map[stage]) : 0;
-    const names = ["Target", "Feasibility", "Plan", "Experiment"];
+    const names = ["Target", "Feasibility", "Plan", "A/B test"];
     return h("div", { class: "stepper", role: "list" }, names.map((n, i) => {
       let cls = "step", mark = "";
       if (i < idx || (stage === "done" && i === 3)) { cls += " done"; mark = " ✓"; }
@@ -1079,8 +1079,8 @@ const PAGE_SCRIPT = `
       stepper(null),
       h("section", { class: "grid2" }, scanCard(), ownCard()),
       errLine("reset"), suggestionsSection(),
-      h("p", { class: "muted small-text", style: "margin-top:20px" }, "Want to see a running experiment? ",
-        h("button", { type: "button", class: "link small-text", onclick: () => setDemo(true) }, "See an example experiment")),
+      h("p", { class: "muted small-text", style: "margin-top:20px" }, "Want to see a running A/B test? ",
+        h("button", { type: "button", class: "link small-text", onclick: () => setDemo(true) }, "See an example A/B test")),
     ];
   }
   function scanCard() {
@@ -1202,7 +1202,7 @@ const PAGE_SCRIPT = `
     const rest = [...store.suggestions.values()].filter((s) => ["open", "saved"].includes(s.value.status || "open")).sort(byCreated);
     if (!rest.length) return null;
     return h("div", { style: "margin-top:14px" }, detailsBox("others", "Other suggestions from the scan (" + rest.length + ")", [
-      h("p", { class: "sub small-text" }, "This Experiment runner works on one target. To experiment one of these, create another Experiment runner from the template and enter it there as your own target."),
+      h("p", { class: "sub small-text" }, "This A/B tester works on one target. To test another change, create another A/B tester and enter it there."),
       rest.map((s) => h("div", Object.assign({ class: "item" }, refAttrs("suggestions", s, s.value.title)),
         h("div", { class: "t" }, s.value.title), s.value.description ? inlineMd(s.value.description, "sub small-text") : null)),
     ]));
@@ -1307,7 +1307,7 @@ const PAGE_SCRIPT = `
     return run("reset", async () => {
       const cur = await cols.experiments.get(c.id);
       if (cur) {
-        if (cur.value.approved_plan || !["new", "planned", "not_feasible"].includes(cur.value.stage)) throw new Error("This experiment has already started or is being evaluated; it cannot be discarded.");
+        if (cur.value.approved_plan || !["new", "planned", "not_feasible"].includes(cur.value.stage)) throw new Error("This A/B test has already started or is being evaluated; it cannot be discarded.");
         status = cur.value.stage === "not_feasible" ? "not_feasible" : "saved";
         attempted = true;
         await cols.experiments.delete(c.id, { ifVersion: cur.version });
@@ -1471,7 +1471,7 @@ const PAGE_SCRIPT = `
     if (ctl || start) out.push(actionStatus(ctl || start));
     out.push(turnOffControl(c), errLine("off"), errLine("check"), errLine("ctl"), errLine("rev"), errLine("fb"), errLine("go"));
     if (["running", "paused"].includes(v.stage) && !copied) out.push(h("button", { type: "button", "data-omnigent-requires": "action", disabled: !!openAction("check_experiment") || busy.has("check"), onclick: () => act("check", "check_experiment", { experiment_id: c.id }) }, "Check now"));
-    if (copied) out.push(h("div", { class: "notice" }, "Copied experiment. Source timers and approvals are not used here. Resume first revalidates the flag and plan; it cannot change the flag."));
+    if (copied) out.push(h("div", { class: "notice" }, "Copied A/B test. Source timers and approvals are not used here. Resume first revalidates the flag and plan; it cannot change the flag."));
     if (v.stage === "paused" || v.stage === "done") out.push(h("div", { class: "notice" }, "Monitoring is " + (v.stage === "done" ? "stopped" : "paused") + ". The flag may still expose treatment. Turning it off needs an approved task."));
     const needs = waitingTasks(c);
     if (needs.length) out.push(needsPanel(needs));
@@ -1600,14 +1600,14 @@ const PAGE_SCRIPT = `
 })();
 `;
 
-export const EXPERIMENT_RUNNER_HTML = `<!DOCTYPE html>
+export const AB_TESTER_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="omnigent-template" content="experiment-runner">
+<meta name="omnigent-template" content="ab-tester">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="claude:viewport-fit-sides" content="cover">
-<title>Experiment runner</title>
+<title>A/B tester</title>
 <style>${PAGE_STYLE}</style>
 </head>
 <body>
@@ -1617,12 +1617,12 @@ ${PAGE_BODY}
 </html>
 `;
 
-export const EXPERIMENT_RUNNER_GUIDE = [
-  "# Experiment runner",
+export const AB_TESTER_GUIDE = [
+  "# A/B tester",
   "",
-  "One A/B experiment per space. Update records, not HTML. Investigate read-only before Go. Go covers scheduled metric reads; changing shared systems still needs approval.",
+  "One A/B test per space. Update records, not HTML. Investigate read-only before Go. Go covers scheduled metric reads; changing shared systems still needs approval.",
   "",
-  "## Single-owner experiment",
+  "## Single-owner A/B test",
   "",
   "Before Go with no owner, handle evaluation/plans/input here. Go records owner_session_id/owner_space_id. Verify ownership with sys_session_get_info and that loop_session_id is a direct child. Refuse other/missing owners: no work, new loops or timer cancellation. Only the owner replaces a confirmed ended loop; send refusal proves nothing. Rules are not server-enforced. On refusal clear only matching nonempty response.answer_id and params.answer_id, with if_version/conflict re-read.",
   "",
@@ -1683,9 +1683,9 @@ export const EXPERIMENT_RUNNER_GUIDE = [
     additionalBullets: ["Never run flag writes in parallel or expand approval scope."],
   }),
   ...checkingForStallsGuide({
-    templateName: "Experiment runner",
+    templateName: "A/B tester",
     coordinator: "loop",
-    workUnit: "experiment",
+    workUnit: "A/B test",
     startCondition: "starts or resumes",
     stopCondition: "is paused, stopped or done",
     staleSigns: "late checks, uncertain flag writes, stale tasks, or PRs waiting on review/CI",
@@ -1703,25 +1703,25 @@ const boundPlanParams = {
     request_id: id(100),
   },
 };
-export const EXPERIMENT_RUNNER_REVISION: CreateSpaceRevisionRequest = {
-  html: EXPERIMENT_RUNNER_HTML,
+export const AB_TESTER_REVISION: CreateSpaceRevisionRequest = {
+  html: AB_TESTER_HTML,
   sdk_version: 1,
   capabilities: ["data.read", "data.write"],
   collections: {
-    experiments: EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA,
-    suggestions: EXPERIMENT_RUNNER_SUGGESTION_SCHEMA,
-    tasks: EXPERIMENT_RUNNER_TASK_SCHEMA,
-    series: EXPERIMENT_RUNNER_SERIES_SCHEMA,
-    steps: EXPERIMENT_RUNNER_STEP_SCHEMA,
+    experiments: AB_TESTER_EXPERIMENT_SCHEMA,
+    suggestions: AB_TESTER_SUGGESTION_SCHEMA,
+    tasks: AB_TESTER_TASK_SCHEMA,
+    series: AB_TESTER_SERIES_SCHEMA,
+    steps: AB_TESTER_STEP_SCHEMA,
   },
-  guide: EXPERIMENT_RUNNER_GUIDE,
+  guide: AB_TESTER_GUIDE,
   constraints: [
     {
       name: "one_experiment",
       kind: "max_records",
       collection: "experiments",
       max: 1,
-      message: "One experiment per space. Create another Experiment runner for a different change.",
+      message: "One A/B test per space. Create another A/B tester for a different change.",
     },
     {
       name: "open_suggestions",

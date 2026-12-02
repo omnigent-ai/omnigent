@@ -4,11 +4,10 @@
 import { DATA_STORY_REVISION } from "./dataStoryTemplate";
 import type { CreateSpaceRevisionRequest } from "../api/spaceApi";
 import { HILL_CLIMBER_REVISION } from "./hillClimberTemplate";
-import { EXPERIMENT_RUNNER_REVISION } from "./experimentRunnerTemplate";
+import { AB_TESTER_REVISION } from "./abTesterTemplate";
 import { WHERE_WAS_I_REVISION } from "./whereWasITemplate";
 
-export type SpaceTemplateId =
-  "where-was-i" | "data-story" | "hill-climber" | "experiment-runner" | "blank";
+export type SpaceTemplateId = "where-was-i" | "data-story" | "hill-climber" | "ab-tester" | "blank";
 
 export interface SpaceTemplate {
   id: SpaceTemplateId;
@@ -62,20 +61,19 @@ const messages = {
   climbSuggestScan: "Find targets in my sessions from the last 2 weeks",
   climbSuggestOwn: "Climb the wall time of our test suite",
   climbSuggestLocal: "Keep experiments local: nothing in staging or production",
-  experimentName: "Experiment runner",
-  experimentDescription:
-    "Runs a production A/B test with daily metric checks, guardrail stops and a readout. Every ramp waits for you.",
-  experimentShowsChange:
+  abTesterName: "A/B tester",
+  abTesterDescription:
+    "Runs an A/B test behind a feature flag, checks daily metrics and guardrails, and asks before each ramp.",
+  abTesterShowsChange:
     "A change from recent sessions or one you name, with read-only flag, metric and sample-size checks",
-  experimentShowsPlan:
+  abTesterShowsPlan:
     "A plan with variants, success and guardrail metrics, ramp steps and a clear guardrail stop setting",
-  experimentShowsRunning:
-    "Daily per-variant charts, ramp-step history, tasks and what waits on you",
-  experimentShowsReadout:
+  abTesterShowsRunning: "Daily per-variant charts, ramp-step history, tasks and what waits on you",
+  abTesterShowsReadout:
     "A readout with uncertainty and a recommendation; shipping or killing still needs approval",
-  experimentSuggestScan: "Find a change in my recent sessions that needs a production A/B test",
-  experimentSuggestOwn: "Test compact search results behind a feature flag",
-  experimentSuggestGuardrails:
+  abTesterSuggestScan: "Find a change in my recent sessions that needs a production A/B test",
+  abTesterSuggestOwn: "Test compact search results behind a feature flag",
+  abTesterSuggestGuardrails:
     "Ask me first when a guardrail breaks; ask me before every flag change",
   blankName: "Blank",
   blankDescription: "An empty space. Describe what it should do in its session.",
@@ -127,21 +125,21 @@ export const SPACE_TEMPLATES: readonly SpaceTemplate[] = [
     revision: HILL_CLIMBER_REVISION,
   },
   {
-    id: "experiment-runner",
-    name: messages.experimentName,
-    description: messages.experimentDescription,
+    id: "ab-tester",
+    name: messages.abTesterName,
+    description: messages.abTesterDescription,
     shows: [
-      messages.experimentShowsChange,
-      messages.experimentShowsPlan,
-      messages.experimentShowsRunning,
-      messages.experimentShowsReadout,
+      messages.abTesterShowsChange,
+      messages.abTesterShowsPlan,
+      messages.abTesterShowsRunning,
+      messages.abTesterShowsReadout,
     ],
     suggestions: [
-      messages.experimentSuggestScan,
-      messages.experimentSuggestOwn,
-      messages.experimentSuggestGuardrails,
+      messages.abTesterSuggestScan,
+      messages.abTesterSuggestOwn,
+      messages.abTesterSuggestGuardrails,
     ],
-    revision: EXPERIMENT_RUNNER_REVISION,
+    revision: AB_TESTER_REVISION,
   },
   {
     id: "blank",

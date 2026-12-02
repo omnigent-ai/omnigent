@@ -1739,7 +1739,7 @@ its discoverability.
   idea. **Pause**, **Resume**, **Stop**, and **Climb further** request state changes,
   including continuing a finished climb. Its template tests cover these actions.
 
-  Experiment runner adds one production A/B test per space: pick a suggested or
+  A/B tester adds one production A/B test per space: pick a suggested or
   named change, check flag access and per-variant metrics read-only, and review
   the sample-size estimate and plan. **Go: approve this plan** saves that exact
   revision; the first ramp and every later ramp still need task approval.
@@ -1771,8 +1771,8 @@ its discoverability.
   experiment paused until the person resumes it.
   The running view shows paired variant charts with guardrail thresholds,
   bounded ramp history, Waiting on you, Conversation and the final readout.
-  Its preview and **See an example experiment** use made-up data with controls
-  off. `web/src/spaces/templates/experimentRunnerTemplate.test.ts` covers the
+  Its preview and **See an example A/B test** use made-up data with controls
+  off. `web/src/spaces/templates/abTesterTemplate.test.ts` covers the
   revision contract, approval bindings, example mode and controls.
 
   Once a story is built, Data story drops its "How this works" guide. Neither Data

@@ -5,20 +5,20 @@ import { waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
-  EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA,
-  EXPERIMENT_RUNNER_GUIDE,
-  EXPERIMENT_RUNNER_HTML,
-  EXPERIMENT_RUNNER_PLAN_SCHEMA,
-  EXPERIMENT_RUNNER_PLAN_BUDGET,
-  EXPERIMENT_RUNNER_MAX_CADENCE_HOURS,
-  EXPERIMENT_RUNNER_RECORD_BUDGET,
-  EXPERIMENT_RUNNER_CHILD_RECORD_BUDGETS,
-  EXPERIMENT_RUNNER_RECORD_RESERVES,
-  EXPERIMENT_RUNNER_RECORD_BUDGET_HELPERS,
-  EXPERIMENT_RUNNER_SHUTDOWN_SCOPE_HELPERS,
-  EXPERIMENT_RUNNER_REVISION,
-  EXPERIMENT_RUNNER_SERIES_SCHEMA,
-} from "./experimentRunnerTemplate";
+  AB_TESTER_EXPERIMENT_SCHEMA,
+  AB_TESTER_GUIDE,
+  AB_TESTER_HTML,
+  AB_TESTER_PLAN_SCHEMA,
+  AB_TESTER_PLAN_BUDGET,
+  AB_TESTER_MAX_CADENCE_HOURS,
+  AB_TESTER_RECORD_BUDGET,
+  AB_TESTER_CHILD_RECORD_BUDGETS,
+  AB_TESTER_RECORD_RESERVES,
+  AB_TESTER_RECORD_BUDGET_HELPERS,
+  AB_TESTER_SHUTDOWN_SCOPE_HELPERS,
+  AB_TESTER_REVISION,
+  AB_TESTER_SERIES_SCHEMA,
+} from "./abTesterTemplate";
 import { spaceTemplate } from "./spaceTemplates";
 import { SPACE_INTERACTION_HELPERS, SPACE_KIT_HELPERS } from "./templateKit";
 import {
@@ -123,7 +123,7 @@ type ReplaceHook = (
 ) => Promise<TemplateDoc>;
 
 // The shared VM and recording store keep host mechanics out of the scenarios.
-function startRunner({
+function startTester({
   preview = false,
   readOnly = false,
   deletionAware = false,
@@ -186,7 +186,7 @@ function startRunner({
   const watches: { listener: TemplateListener; options?: { actionIds?: string[] } }[] = [];
   const client = {
     context: {
-      app: { id: "app1", name: "Experiment runner" },
+      app: { id: "app1", name: "A/B tester" },
       revisionId: "r1",
       viewer: { displayName: "viewer@example.com" },
       preview,
@@ -210,7 +210,7 @@ function startRunner({
       },
     },
   };
-  bootTemplatePage(EXPERIMENT_RUNNER_HTML, client);
+  bootTemplatePage(AB_TESTER_HTML, client);
   const load = async (records: Records = {}) => {
     await waitFor(() => expect(COLLECTIONS.every((name) => data.listeners[name])).toBe(true));
     const seeded = await Promise.all(
@@ -354,14 +354,8 @@ function budgetChecks() {
     "PLAN_BUDGET",
     "RECORD_BUDGET",
     "RECORD_RESERVES",
-    EXPERIMENT_RUNNER_RECORD_BUDGET_HELPERS +
-      ";return { recordBudgetIssue, childRecordBudgetIssue };",
-  )(
-    jsonBytes,
-    EXPERIMENT_RUNNER_PLAN_BUDGET,
-    EXPERIMENT_RUNNER_RECORD_BUDGET,
-    EXPERIMENT_RUNNER_RECORD_RESERVES,
-  ) as {
+    AB_TESTER_RECORD_BUDGET_HELPERS + ";return { recordBudgetIssue, childRecordBudgetIssue };",
+  )(jsonBytes, AB_TESTER_PLAN_BUDGET, AB_TESTER_RECORD_BUDGET, AB_TESTER_RECORD_RESERVES) as {
     recordBudgetIssue: (value: Record<string, unknown>) => string;
     childRecordBudgetIssue: (name: string, value: Record<string, unknown>) => string;
   };
@@ -380,21 +374,20 @@ function fillSerializedRecord(
   expect(jsonBytes(value)).toBe(budget);
 }
 
-const action = (name: string) =>
-  EXPERIMENT_RUNNER_REVISION.actions!.find((entry) => entry.name === name)!;
+const action = (name: string) => AB_TESTER_REVISION.actions!.find((entry) => entry.name === name)!;
 
-describe("Experiment runner revision contract", () => {
+describe("A/B tester revision contract", () => {
   it("preserves real newlines and Markdown headings", () => {
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("\n\n## Single-owner experiment\n");
-    expect(EXPERIMENT_RUNNER_GUIDE).not.toContain("\\n");
+    expect(AB_TESTER_GUIDE).toContain("\n\n## Single-owner A/B test\n");
+    expect(AB_TESTER_GUIDE).not.toContain("\\n");
     expect(
-      EXPERIMENT_RUNNER_GUIDE.split("\n").filter((line) => line.startsWith("## ")).length,
+      AB_TESTER_GUIDE.split("\n").filter((line) => line.startsWith("## ")).length,
     ).toBeGreaterThanOrEqual(8);
   });
 
-  it("keeps page polling within the bridge request budget", () => {
+  it("keeps steady-state page polling within the bridge request budget", () => {
     const minute = 60000;
-    const poll = /const POLL_INTERVAL_MS = \{([^}]*)\}/.exec(EXPERIMENT_RUNNER_HTML)?.[1] || "";
+    const poll = /const POLL_INTERVAL_MS = \{([^}]*)\}/.exec(AB_TESTER_HTML)?.[1] || "";
     const intervals = Object.fromEntries(
       [...poll.matchAll(/(\w+): (\d+)/g)].map((match) => [match[1], Number(match[2])]),
     );
@@ -406,25 +399,23 @@ describe("Experiment runner revision contract", () => {
       series: 15000,
       suggestions: 15000,
     });
-    const walk = Number(/const WALK_EVERY_MS = (\d+)/.exec(EXPERIMENT_RUNNER_HTML)?.[1]);
+    const walk = Number(/const WALK_EVERY_MS = (\d+)/.exec(AB_TESTER_HTML)?.[1]);
     expect(walk).toBe(60000);
-    expect(EXPERIMENT_RUNNER_HTML).toContain("const WALK_STAGGER_MS = 3000");
-    expect(EXPERIMENT_RUNNER_HTML).toContain("intervalMs: POLL_INTERVAL_MS[name]");
-    expect(EXPERIMENT_RUNNER_HTML).toContain(
+    expect(AB_TESTER_HTML).toContain("const WALK_STAGGER_MS = 3000");
+    expect(AB_TESTER_HTML).toContain("intervalMs: POLL_INTERVAL_MS[name]");
+    expect(AB_TESTER_HTML).toContain(
       "walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS",
     );
     const extraPages = Number(/var MAX_EXTRA_PAGES = (\d+)/.exec(SPACE_KIT_HELPERS)?.[1]);
     const batchSize = Number(/i \+= (\d+)/.exec(SPACE_INTERACTION_HELPERS)?.[1]);
-    const batchInterval = Number(
-      /actionIds: tracked\.slice\(i, i \+ \d+\), intervalMs: (\d+)/.exec(
-        SPACE_INTERACTION_HELPERS,
-      )?.[1],
+    // Configuration guard only: excludes recreated-watch polls and boundary-crossing walk bursts.
+    const progressIntervals = [...SPACE_INTERACTION_HELPERS.matchAll(/intervalMs: (\d+)/g)].map(
+      (match) => Number(match[1]),
     );
-    const generalInterval = Number(
-      /client\.agent\.watch\(\(s\) => mergeActions\(s\.items\), \{ intervalMs: (\d+)/.exec(
-        SPACE_INTERACTION_HELPERS,
-      )?.[1],
-    );
+    expect(progressIntervals.length).toBeGreaterThan(0);
+    const fastestProgressInterval = Math.min(...progressIntervals);
+    expect(Number.isFinite(fastestProgressInterval)).toBe(true);
+    expect(fastestProgressInterval).toBeGreaterThan(0);
     // The server's followed-open-action cap bounds the steady-state tracked progress batches.
     const maxOpen = Number(
       /MAX_OPEN_ACTIONS = (\d+)/.exec(readFileSync("../omnigent/spaces/service.py", "utf8"))?.[1],
@@ -436,33 +427,32 @@ describe("Experiment runner revision contract", () => {
       0,
     );
     const continuationPages = COLLECTIONS.length * (minute / walk) * extraPages;
-    const progress =
-      minute / generalInterval + Math.ceil(maxOpen / batchSize) * (minute / batchInterval);
+    const progress = (1 + Math.ceil(maxOpen / batchSize)) * (minute / fastestProgressInterval);
     expect({ firstPages, continuationPages, progress }).toEqual({
       firstPages: 52,
       continuationPages: 45,
-      progress: 39,
+      progress: 48,
     });
     expect(firstPages + continuationPages + progress).toBeLessThanOrEqual(180);
   });
 
   it("registers a complete gallery entry", () => {
-    const template = spaceTemplate("experiment-runner");
-    expect(template?.name).toBe("Experiment runner");
-    expect(template?.revision).toBe(EXPERIMENT_RUNNER_REVISION);
+    const template = spaceTemplate("ab-tester");
+    expect(template?.name).toBe("A/B tester");
+    expect(template?.revision).toBe(AB_TESTER_REVISION);
     expect(template?.shows).toHaveLength(4);
     expect(template?.suggestions.length).toBeGreaterThan(0);
   });
 
   it("uses only server schema keywords and stays within revision limits", () => {
-    for (const schema of Object.values(EXPERIMENT_RUNNER_REVISION.collections!)) {
+    for (const schema of Object.values(AB_TESTER_REVISION.collections!)) {
       expect([...schemaKeywords(schema)].filter((key) => !SERVER_SCHEMA_KEYWORDS.has(key))).toEqual(
         [],
       );
     }
-    expect(new TextEncoder().encode(EXPERIMENT_RUNNER_HTML).length).toBeLessThan(1024 * 1024);
-    expect(new TextEncoder().encode(EXPERIMENT_RUNNER_GUIDE).length).toBeLessThanOrEqual(16 * 1024);
-    const actions = EXPERIMENT_RUNNER_REVISION.actions!;
+    expect(new TextEncoder().encode(AB_TESTER_HTML).length).toBeLessThan(1024 * 1024);
+    expect(new TextEncoder().encode(AB_TESTER_GUIDE).length).toBeLessThanOrEqual(16 * 1024);
+    const actions = AB_TESTER_REVISION.actions!;
     expect(actions.length).toBeLessThanOrEqual(16);
     expect(new Set(actions.map((entry) => entry.name)).size).toBe(actions.length);
     for (const entry of actions) {
@@ -471,36 +461,32 @@ describe("Experiment runner revision contract", () => {
         [...schemaKeywords(entry.params)].filter((key) => !SERVER_SCHEMA_KEYWORDS.has(key)),
       ).toEqual([]);
     }
-    expect(EXPERIMENT_RUNNER_REVISION.capabilities).toEqual(["data.read", "data.write"]);
-    for (const match of EXPERIMENT_RUNNER_HTML.matchAll(/act\([^,]+, "([^"]+)"/g)) {
+    expect(AB_TESTER_REVISION.capabilities).toEqual(["data.read", "data.write"]);
+    for (const match of AB_TESTER_HTML.matchAll(/act\([^,]+, "([^"]+)"/g)) {
       expect(actions.some((entry) => entry.name === match[1])).toBe(true);
     }
   });
 
   it("defaults to ask_first in both draft and approved plan schemas", () => {
-    expect(EXPERIMENT_RUNNER_PLAN_SCHEMA.properties.guardrail_action).toEqual({
+    expect(AB_TESTER_PLAN_SCHEMA.properties.guardrail_action).toEqual({
       type: "string",
       enum: ["ask_first", "stop_automatically"],
       default: "ask_first",
     });
-    expect(EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA.properties.plan).toBe(EXPERIMENT_RUNNER_PLAN_SCHEMA);
-    expect(EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA.properties.approved_plan).toBe(
-      EXPERIMENT_RUNNER_PLAN_SCHEMA,
-    );
-    expect(EXPERIMENT_RUNNER_PLAN_SCHEMA.properties.cadence_hours.default).toBe(24);
+    expect(AB_TESTER_EXPERIMENT_SCHEMA.properties.plan).toBe(AB_TESTER_PLAN_SCHEMA);
+    expect(AB_TESTER_EXPERIMENT_SCHEMA.properties.approved_plan).toBe(AB_TESTER_PLAN_SCHEMA);
+    expect(AB_TESTER_PLAN_SCHEMA.properties.cadence_hours.default).toBe(24);
   });
 
   it("honors automatic stops only from the exact Go-approved plan", () => {
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Only the person can choose stop_automatically");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
+    expect(AB_TESTER_GUIDE).toContain("Only the person can choose stop_automatically");
+    expect(AB_TESTER_GUIDE).toContain(
       "Honor stop_automatically ONLY from approved_plan.guardrail_action",
     );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("approved_plan.revision equals plan.revision");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Never use plan.guardrail_action alone");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
-      "no monitoring or automatic stop uses a pending revision",
-    );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("deep copy of that exact plan in approved_plan");
+    expect(AB_TESTER_GUIDE).toContain("approved_plan.revision equals plan.revision");
+    expect(AB_TESTER_GUIDE).toContain("Never use plan.guardrail_action alone");
+    expect(AB_TESTER_GUIDE).toContain("no monitoring or automatic stop uses a pending revision");
+    expect(AB_TESTER_GUIDE).toContain("deep copy of that exact plan in approved_plan");
     expect(action("start_experiment").params?.required).toEqual(["experiment_id", "plan_revision"]);
     expect(action("start_experiment").description).toContain("params.note");
     expect(action("revise_plan").description).toContain("Increment plan.revision");
@@ -510,69 +496,63 @@ describe("Experiment runner revision contract", () => {
   });
 
   it("forbids every other flag change without an approved task", () => {
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
+    expect(AB_TESTER_GUIDE).toContain(
       "No other flag change is allowed without an approved needs_approval task",
     );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
+    expect(AB_TESTER_GUIDE).toContain(
       "first allocation, each ramp, non-shutdown reductions, restarts, 100% and removal all wait",
     );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("answer and reject never authorize it");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Go approves the plan, not a ramp");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
-      "The flag stays where it is until the person approves",
-    );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
-      "A guardrail breach invalidates outstanding ramp approvals",
-    );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Claim a waiting task running with if_version");
+    expect(AB_TESTER_GUIDE).toContain("answer and reject never authorize it");
+    expect(AB_TESTER_GUIDE).toContain("Go approves the plan, not a ramp");
+    expect(AB_TESTER_GUIDE).toContain("The flag stays where it is until the person approves");
+    expect(AB_TESTER_GUIDE).toContain("A guardrail breach invalidates outstanding ramp approvals");
+    expect(AB_TESTER_GUIDE).toContain("Claim a waiting task running with if_version");
   });
 
   it("checks connected tools and sample feasibility read-only, guardrails first", () => {
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("rough power or sample-size estimate");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
-      "success and EVERY guardrail metric readable per variant",
-    );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("code can ship behind the flag");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Evaluate guardrails FIRST");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("BOTH variants' achieved samples");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("inconclusive");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
+    expect(AB_TESTER_GUIDE).toContain("rough power or sample-size estimate");
+    expect(AB_TESTER_GUIDE).toContain("success and EVERY guardrail metric readable per variant");
+    expect(AB_TESTER_GUIDE).toContain("code can ship behind the flag");
+    expect(AB_TESTER_GUIDE).toContain("Evaluate guardrails FIRST");
+    expect(AB_TESTER_GUIDE).toContain("BOTH variants' achieved samples");
+    expect(AB_TESTER_GUIDE).toContain("inconclusive");
+    expect(AB_TESTER_GUIDE).toContain(
       "effect in success-metric units with lower/upper uncertainty interval",
     );
   });
 
   it("owns a durable daily check and a separate hourly stall timer", () => {
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Default cadence is daily (86400 seconds)");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Timers persist only for top-level sessions");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("refuses intervals below 120 seconds");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("durable is false");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Pause and Stop cancel BOTH");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("`seconds` 3600, `repeat` true");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Never message the source loop or cancel its timers");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Retain approved_plan for shutdown scope");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("sys_session_send only reaches direct children");
+    expect(AB_TESTER_GUIDE).toContain("Default cadence is daily (86400 seconds)");
+    expect(AB_TESTER_GUIDE).toContain("Timers persist only for top-level sessions");
+    expect(AB_TESTER_GUIDE).toContain("refuses intervals below 120 seconds");
+    expect(AB_TESTER_GUIDE).toContain("durable is false");
+    expect(AB_TESTER_GUIDE).toContain("Pause and Stop cancel BOTH");
+    expect(AB_TESTER_GUIDE).toContain("`seconds` 3600, `repeat` true");
+    expect(AB_TESTER_GUIDE).toContain("Never message the source loop or cancel its timers");
+    expect(AB_TESTER_GUIDE).toContain("Retain approved_plan for shutdown scope");
+    expect(AB_TESTER_GUIDE).toContain("sys_session_send only reaches direct children");
   });
 
   it("bounds one experiment, metric points, ramp history and retained tasks", () => {
-    expect(EXPERIMENT_RUNNER_REVISION.constraints).toContainEqual(
+    expect(AB_TESTER_REVISION.constraints).toContainEqual(
       expect.objectContaining({ collection: "experiments", kind: "max_records", max: 1 }),
     );
-    expect(EXPERIMENT_RUNNER_REVISION.constraints).toContainEqual(
+    expect(AB_TESTER_REVISION.constraints).toContainEqual(
       expect.objectContaining({ collection: "steps", kind: "max_records", max: 8 }),
     );
-    expect(EXPERIMENT_RUNNER_REVISION.constraints).toContainEqual(
+    expect(AB_TESTER_REVISION.constraints).toContainEqual(
       expect.objectContaining({
         collection: "tasks",
         max: 40,
         where: { status: "needs_approval" },
       }),
     );
-    expect(EXPERIMENT_RUNNER_REVISION.constraints).toContainEqual(
+    expect(AB_TESTER_REVISION.constraints).toContainEqual(
       expect.objectContaining({ collection: "tasks", max: 100 }),
     );
-    expect(EXPERIMENT_RUNNER_SERIES_SCHEMA.properties.points.maxItems).toBe(120);
+    expect(AB_TESTER_SERIES_SCHEMA.properties.points.maxItems).toBe(120);
     for (const collection of ["tasks", "series", "steps"])
-      expect(EXPERIMENT_RUNNER_REVISION.constraints).toContainEqual(
+      expect(AB_TESTER_REVISION.constraints).toContainEqual(
         expect.objectContaining({
           collection,
           field: "experiment_id",
@@ -580,7 +560,7 @@ describe("Experiment runner revision contract", () => {
           on_delete: "cascade",
         }),
       );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("26,624 bytes");
+    expect(AB_TESTER_GUIDE).toContain("26,624 bytes");
     expect(
       jsonBytes({ ...RUNNING, feedback: [{ text: "Example plan approved", kind: "go" }] }),
     ).toBeLessThan(26624);
@@ -593,9 +573,9 @@ describe("Experiment runner revision contract", () => {
       }),
     ).toBeLessThanOrEqual(8064);
     const checks = budgetChecks(),
-      childBudgets = EXPERIMENT_RUNNER_CHILD_RECORD_BUDGETS;
+      childBudgets = AB_TESTER_CHILD_RECORD_BUDGETS;
     const points = Array.from(
-      { length: EXPERIMENT_RUNNER_SERIES_SCHEMA.properties.points.maxItems },
+      { length: AB_TESTER_SERIES_SCHEMA.properties.points.maxItems },
       (_, index) => ({
         ...SERIES.points[0],
         at: new Date(Date.UTC(2026, 0, 1) + index * 86400000).toISOString(),
@@ -653,18 +633,16 @@ describe("Experiment runner revision contract", () => {
         result: answeredTask.result + "x",
       }),
     ).toContain("fresh asked_at and approval");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
-      "series/tasks 26,624 bytes; tasks before response 20,480",
-    );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("preserving the newest observation");
+    expect(AB_TESTER_GUIDE).toContain("series/tasks 26,624 bytes; tasks before response 20,480");
+    expect(AB_TESTER_GUIDE).toContain("preserving the newest observation");
   });
 });
 
-describe("Experiment runner page", () => {
+describe("A/B tester page", () => {
   it("boots the preview with synthetic running state, paired charts and controls off", async () => {
-    const app = startRunner({ preview: true });
+    const app = startTester({ preview: true });
     await app.load();
-    await waitFor(() => expect(document.body.textContent).toContain("Example experiment."));
+    await waitFor(() => expect(document.body.textContent).toContain("Example A/B test."));
     expect(document.body.textContent).toContain("Made-up data");
     expect(document.body.textContent).toContain("Ramp-step history");
     expect(document.querySelectorAll("[data-chart]")).toHaveLength(4);
@@ -679,10 +657,10 @@ describe("Experiment runner page", () => {
   });
 
   it("shows the example without saving it, and returns to target selection", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load();
-    button("See an example experiment").click();
-    await waitFor(() => expect(document.body.textContent).toContain("Example experiment."));
+    button("See an example A/B test").click();
+    await waitFor(() => expect(document.body.textContent).toContain("Example A/B test."));
     button("Back to picking a change").click();
     await waitFor(() => expect(document.body.textContent).toContain("What change should we test?"));
     expect(app.requests).toEqual([]);
@@ -690,7 +668,7 @@ describe("Experiment runner page", () => {
   });
 
   it("creates one named experiment and requests its read-only evaluation", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load();
     fill("own-title", "Compact result cards");
     fill("own-desc", "Test result density behind a feature flag.");
@@ -722,7 +700,7 @@ describe("Experiment runner page", () => {
       status: "open",
       evidence: [{ title: "Result card benchmark", note: "A local win needs a production test." }],
     };
-    const app = startRunner();
+    const app = startTester();
     await app.load({ suggestions: { s1: suggestion } });
     button("Test this").click();
     await waitFor(() => expect(app.writes).toHaveLength(2));
@@ -743,7 +721,7 @@ describe("Experiment runner page", () => {
 
   it("dismisses only suggestions still eligible after a fresh read", async () => {
     const suggestion = { title: "Search density", status: "open" };
-    const app = startRunner();
+    const app = startTester();
     await app.load({ suggestions: { s1: suggestion } });
     const dismiss = button("Dismiss");
     await app.collection("suggestions").replace("s1", { ...suggestion, status: "picked" });
@@ -757,7 +735,7 @@ describe("Experiment runner page", () => {
 
   it("does not silently omit missing plan revisions on Go or Revise", async () => {
     const { revision: _missing, ...incomplete } = PLAN;
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: { ...PLANNED, plan: incomplete } } });
     button("Go: approve this plan").click();
     await waitFor(() => expect(document.body.textContent).toContain("plan has no valid revision"));
@@ -769,7 +747,7 @@ describe("Experiment runner page", () => {
   });
 
   it("binds re-evaluation to the existing plan revision", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: { ...PLANNED, stage: "not_feasible" } } });
     button("Re-evaluate").click();
     await waitFor(() => expect(app.requests).toHaveLength(1));
@@ -782,7 +760,7 @@ describe("Experiment runner page", () => {
   });
 
   it("keeps the last target when an empty reconnecting snapshot arrives", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: PLANNED } });
     app.listeners.experiments({ status: "reconnecting", items: [] });
     await waitFor(() => expect(document.getElementById("conn")?.textContent).toBe("Reconnecting…"));
@@ -792,7 +770,7 @@ describe("Experiment runner page", () => {
 
   it("does not deadlock pre-start controls after an uncertain scan", async () => {
     let calls = 0;
-    const app = startRunner({
+    const app = startTester({
       request: () =>
         ++calls === 1
           ? Promise.reject(
@@ -813,7 +791,7 @@ describe("Experiment runner page", () => {
 
   it("discard restores picked suggestions to saved, not the open cap", async () => {
     const suggestion = { title: "Synthetic candidate", status: "picked" };
-    const app = startRunner({ deletionAware: true });
+    const app = startTester({ deletionAware: true });
     await app.load({ experiments: { e1: PLANNED }, suggestions: { s1: suggestion } });
     button("Pick a different target").click();
     await waitFor(() => expect(document.body.textContent).toContain("Discard this target"));
@@ -829,7 +807,7 @@ describe("Experiment runner page", () => {
   });
 
   it("sends the scan hint through a declared action", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load();
     fill("scan-hint", "Search ranking");
     button("Scan recent sessions").click();
@@ -843,7 +821,7 @@ describe("Experiment runner page", () => {
 
   it("shows ask_first when the draft setting is absent", async () => {
     const { guardrail_action: _removed, ...withoutSetting } = PLAN;
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: { ...PLANNED, plan: withoutSetting } } });
     expect(document.querySelector("[data-safety='draft']")?.textContent).toContain("Ask me first");
     expect(document.body.textContent).toContain(
@@ -852,7 +830,7 @@ describe("Experiment runner page", () => {
   });
 
   it("Go binds the current revision and requests before saving feedback", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: PLANNED } });
     button("Go: approve this plan").click();
     await waitFor(() => expect(app.writes).toHaveLength(1));
@@ -883,7 +861,7 @@ describe("Experiment runner page", () => {
 
   it("retries a definite request refusal without writing approval first", async () => {
     let calls = 0;
-    const app = startRunner({
+    const app = startTester({
       request: () =>
         ++calls === 1
           ? Promise.reject(Object.assign(new Error("Click again"), { code: "PERMISSION_DENIED" }))
@@ -900,7 +878,7 @@ describe("Experiment runner page", () => {
   });
 
   it("does not repeat Go when only saving its feedback fails", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: PLANNED } });
     app.failing.experiments = 1;
     button("Go: approve this plan").click();
@@ -911,7 +889,7 @@ describe("Experiment runner page", () => {
   });
 
   it("revises with exact bindings and does not enable a draft auto-stop", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: PLANNED } });
     fill("fb-plan", "Choose stop_automatically for this experiment.");
     button("Revise plan with feedback").click();
@@ -929,7 +907,7 @@ describe("Experiment runner page", () => {
   });
 
   it("uses approved safety settings, never an unapproved running draft", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: {
         e1: { ...RUNNING, plan: { ...PLAN, revision: 2, guardrail_action: "stop_automatically" } },
@@ -946,7 +924,7 @@ describe("Experiment runner page", () => {
 
   it("shows a current Go-approved automatic stop prominently", async () => {
     const automatic = { ...PLAN, guardrail_action: "stop_automatically" };
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: { ...RUNNING, plan: automatic, approved_plan: automatic } },
     });
@@ -962,7 +940,7 @@ describe("Experiment runner page", () => {
   });
 
   it("disables automatic stop display while an edited plan waits for Go", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: {
         e1: {
@@ -984,7 +962,7 @@ describe("Experiment runner page", () => {
   });
 
   it("routes a task answer with question and unique answer identity before saving it", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: RUNNING }, tasks: { t1: TASK } });
     button("Approve").click();
     await waitFor(() => expect(app.writes).toHaveLength(1));
@@ -1016,7 +994,7 @@ describe("Experiment runner page", () => {
   });
 
   it.each(["option", "free text"])("keeps blocked questions answerable with %s", async (mode) => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: RUNNING },
       tasks: {
@@ -1042,7 +1020,7 @@ describe("Experiment runner page", () => {
   });
 
   it.each(["Pause", "Resume"])("requests %s without a page flag write", async (label) => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: { ...RUNNING, stage: label === "Resume" ? "paused" : "running" } },
     });
@@ -1065,7 +1043,7 @@ describe("Experiment runner page", () => {
 
   it("requires Stop confirmation and disables its confirmation during a request", async () => {
     let accept!: (receipt: { actionId: string }) => void;
-    const app = startRunner({
+    const app = startTester({
       request: () =>
         new Promise((resolve) => {
           accept = resolve;
@@ -1084,7 +1062,7 @@ describe("Experiment runner page", () => {
 
   it("shows copied state without treating source approval as automatic-stop authority", async () => {
     const automatic = { ...PLAN, guardrail_action: "stop_automatically" };
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: {
         e1: {
@@ -1095,7 +1073,7 @@ describe("Experiment runner page", () => {
         },
       },
     });
-    expect(document.body.textContent).toContain("Copied experiment");
+    expect(document.body.textContent).toContain("Copied A/B test");
     expect(document.querySelector("[data-safety='approved']")?.textContent).toContain(
       "Ask me first",
     );
@@ -1105,7 +1083,7 @@ describe("Experiment runner page", () => {
   });
 
   it("renders bounded per-variant lines, thresholds, tables and a readout", async () => {
-    const app = startRunner();
+    const app = startTester();
     const percentages = [1, 2, 5, 10, 20, 30, 40, 50];
     const plan = {
       ...PLAN,
@@ -1117,7 +1095,7 @@ describe("Experiment runner page", () => {
       })),
     };
     const points = Array.from(
-      { length: EXPERIMENT_RUNNER_SERIES_SCHEMA.properties.points.maxItems },
+      { length: AB_TESTER_SERIES_SCHEMA.properties.points.maxItems },
       (_, index) => ({
         ...SERIES.points[0],
         at: new Date(Date.UTC(2026, 0, 1) + index * 86400000).toISOString(),
@@ -1176,7 +1154,7 @@ describe("Experiment runner page", () => {
   });
 
   it("keeps constant-valued guardrails finite", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: RUNNING },
       series: {
@@ -1193,7 +1171,7 @@ describe("Experiment runner page", () => {
   });
 
   it("never retries a stale Go against a revised plan", async () => {
-    const app = startRunner({
+    const app = startTester({
       request: () =>
         Promise.reject(Object.assign(new Error("Click again"), { code: "PERMISSION_DENIED" })),
     });
@@ -1212,7 +1190,7 @@ describe("Experiment runner page", () => {
   });
 
   it("rejects an oversized UTF-8 action before requesting or saving it", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: PLANNED } });
     fill("fb-plan", "界".repeat(3000));
     button("Revise plan with feedback").click();
@@ -1223,7 +1201,7 @@ describe("Experiment runner page", () => {
 
   it("keeps an uncertain control interlocked and retries its original operation", async () => {
     let calls = 0;
-    const app = startRunner({
+    const app = startTester({
       request: () =>
         ++calls === 1
           ? Promise.reject(
@@ -1247,7 +1225,7 @@ describe("Experiment runner page", () => {
 
   it("does not replace an answer that won while its request was in flight", async () => {
     let accept!: (receipt: { actionId: string }) => void;
-    const app = startRunner({
+    const app = startTester({
       request: () =>
         new Promise((resolve) => {
           accept = resolve;
@@ -1277,7 +1255,7 @@ describe("Experiment runner page", () => {
       from_percentage: 25,
       to_percentage: 0,
     };
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: { ...RUNNING, stage: "paused", guardrail_status: "awaiting_approval" } },
       tasks: { t1: offTask },
@@ -1303,7 +1281,7 @@ describe("Experiment runner page", () => {
     expect(action("revise_plan").description).toContain(
       "Preserve guardrail_stop and kill-to-zero/control tasks unchanged",
     );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
+    expect(AB_TESTER_GUIDE).toContain(
       "Do NOT require a matching plan revision or a running stage for a shutdown",
     );
   });
@@ -1318,7 +1296,7 @@ describe("Experiment runner page", () => {
       from_percentage: 25,
       to_percentage: 0,
     };
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: { ...RUNNING, stage, plan: { ...PLAN, revision: 2 } } },
       tasks: { t1: offTask },
@@ -1334,14 +1312,14 @@ describe("Experiment runner page", () => {
     expect(action("respond_to_task").description).toContain(
       "bypass stage and plan revision checks in ANY stage",
     );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
+    expect(AB_TESTER_GUIDE).toContain(
       "Preserve guardrail_stop and kill-to-control approvals across revisions and Stop",
     );
   });
 
   it("blocks Go until feedback is revised or cleared", async () => {
     const automatic = { ...PLAN, guardrail_action: "stop_automatically" };
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: { ...PLANNED, plan: automatic } } });
     fill("fb-plan", "Use ask me first instead");
     await waitFor(() => expect(button("Go: approve this plan").disabled).toBe(true));
@@ -1358,13 +1336,11 @@ describe("Experiment runner page", () => {
     expect(action("start_experiment").description).toContain(
       "If params.note asks for ANY plan change, refuse without starting",
     );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
-      "Never ignore a note contradicting the displayed plan",
-    );
+    expect(AB_TESTER_GUIDE).toContain("Never ignore a note contradicting the displayed plan");
   });
 
   it("uses plain-language safety settings and a daily cadence", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: PLANNED } });
     const card = document.querySelector("[data-safety='draft']")!;
     expect(card.textContent).toContain("Ask me first (default)");
@@ -1376,7 +1352,7 @@ describe("Experiment runner page", () => {
   });
 
   it("keeps exposure and charts visible while a running plan revision waits", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: {
         e1: {
@@ -1400,7 +1376,7 @@ describe("Experiment runner page", () => {
   it.each(["running", "paused", "planned", "done"])(
     "confirms a live-bound turn-off while %s",
     async (stage) => {
-      const app = startRunner();
+      const app = startTester();
       await app.load({
         experiments: {
           e1: {
@@ -1441,18 +1417,18 @@ describe("Experiment runner page", () => {
   );
 
   it("makes Check now reachable and evaluation refuse active experiments", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: RUNNING } });
     button("Check now").click();
     await waitFor(() => expect(app.requests[0]?.action).toBe("check_experiment"));
     expect(action("evaluate_experiment").description).toContain(
       "Refuse if running, paused or approved_plan exists",
     );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("space session, which cancels its OWN timers");
+    expect(AB_TESTER_GUIDE).toContain("space session, which cancels its OWN timers");
   });
 
   it("does not show a zero-step denominator when a copy clears approval", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: {
         e1: {
@@ -1469,11 +1445,11 @@ describe("Experiment runner page", () => {
   });
 
   it("keeps declared-field plain-ASCII schema sizing inside its real reserve", () => {
-    const properties = EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA.properties;
-    expect(jsonBytes(schemaAsciiMaximum(EXPERIMENT_RUNNER_PLAN_SCHEMA))).toBeLessThanOrEqual(
-      EXPERIMENT_RUNNER_PLAN_BUDGET,
+    const properties = AB_TESTER_EXPERIMENT_SCHEMA.properties;
+    expect(jsonBytes(schemaAsciiMaximum(AB_TESTER_PLAN_SCHEMA))).toBeLessThanOrEqual(
+      AB_TESTER_PLAN_BUDGET,
     );
-    for (const [key, reserve] of Object.entries(EXPERIMENT_RUNNER_RECORD_RESERVES)) {
+    for (const [key, reserve] of Object.entries(AB_TESTER_RECORD_RESERVES)) {
       const maximum =
         key === "metadata"
           ? schemaAsciiMaximum({
@@ -1482,7 +1458,7 @@ describe("Experiment runner page", () => {
                 Object.entries(properties).filter(
                   ([field]) =>
                     !["plan", "approved_plan"].includes(field) &&
-                    !(field in EXPERIMENT_RUNNER_RECORD_RESERVES),
+                    !(field in AB_TESTER_RECORD_RESERVES),
                 ),
               ),
             })
@@ -1505,28 +1481,25 @@ describe("Experiment runner page", () => {
       }
       expect(jsonBytes(value)).toBe(target);
     };
-    const properties = EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA.properties;
-    const maximalPlan = schemaAsciiMaximum(EXPERIMENT_RUNNER_PLAN_SCHEMA) as Record<
-      string,
-      unknown
-    >;
-    fillReserve(maximalPlan, EXPERIMENT_RUNNER_PLAN_BUDGET, EXPERIMENT_RUNNER_PLAN_SCHEMA);
+    const properties = AB_TESTER_EXPERIMENT_SCHEMA.properties;
+    const maximalPlan = schemaAsciiMaximum(AB_TESTER_PLAN_SCHEMA) as Record<string, unknown>;
+    fillReserve(maximalPlan, AB_TESTER_PLAN_BUDGET, AB_TESTER_PLAN_SCHEMA);
     const metadataSchema = {
       type: "object",
       properties: Object.fromEntries(
         Object.entries(properties).filter(
           ([key]) =>
-            !["plan", "approved_plan"].includes(key) && !(key in EXPERIMENT_RUNNER_RECORD_RESERVES),
+            !["plan", "approved_plan"].includes(key) && !(key in AB_TESTER_RECORD_RESERVES),
         ),
       ),
     };
     const metadata = schemaAsciiMaximum(metadataSchema) as Record<string, unknown>;
-    fillReserve(metadata, EXPERIMENT_RUNNER_RECORD_RESERVES.metadata, metadataSchema);
+    fillReserve(metadata, AB_TESTER_RECORD_RESERVES.metadata, metadataSchema);
     const record = { ...metadata, plan: maximalPlan, approved_plan: maximalPlan } as Record<
       string,
       unknown
     >;
-    for (const [key, reserve] of Object.entries(EXPERIMENT_RUNNER_RECORD_RESERVES)) {
+    for (const [key, reserve] of Object.entries(AB_TESTER_RECORD_RESERVES)) {
       if (key === "metadata") continue;
       const fieldSchema = properties[key as keyof typeof properties];
       const wrapperSchema = { type: "object", properties: { value: fieldSchema } };
@@ -1540,23 +1513,18 @@ describe("Experiment runner page", () => {
       "PLAN_BUDGET",
       "RECORD_BUDGET",
       "RECORD_RESERVES",
-      EXPERIMENT_RUNNER_RECORD_BUDGET_HELPERS + ";return recordBudgetIssue;",
-    )(
-      jsonBytes,
-      EXPERIMENT_RUNNER_PLAN_BUDGET,
-      EXPERIMENT_RUNNER_RECORD_BUDGET,
-      EXPERIMENT_RUNNER_RECORD_RESERVES,
-    ) as (record: Record<string, unknown>) => string;
+      AB_TESTER_RECORD_BUDGET_HELPERS + ";return recordBudgetIssue;",
+    )(jsonBytes, AB_TESTER_PLAN_BUDGET, AB_TESTER_RECORD_BUDGET, AB_TESTER_RECORD_RESERVES) as (
+      record: Record<string, unknown>,
+    ) => string;
     expect(budgetIssue(record)).toBe("");
     const actualKitBudget = new Function(
       SPACE_INTERACTION_HELPERS + ";return RECORD_BUDGET;",
     )() as number;
-    expect(EXPERIMENT_RUNNER_RECORD_BUDGET).toBe(actualKitBudget);
+    expect(AB_TESTER_RECORD_BUDGET).toBe(actualKitBudget);
     expect(jsonBytes(record)).toBeLessThanOrEqual(actualKitBudget);
-    expect(EXPERIMENT_RUNNER_HTML).toContain(
-      "const PLAN_BUDGET = " + EXPERIMENT_RUNNER_PLAN_BUDGET,
-    );
-    expect(EXPERIMENT_RUNNER_HTML).toContain(JSON.stringify(EXPERIMENT_RUNNER_RECORD_RESERVES));
+    expect(AB_TESTER_HTML).toContain("const PLAN_BUDGET = " + AB_TESTER_PLAN_BUDGET);
+    expect(AB_TESTER_HTML).toContain(JSON.stringify(AB_TESTER_RECORD_RESERVES));
   });
 
   it("refuses to approve a plan over the per-plan byte budget", async () => {
@@ -1572,7 +1540,7 @@ describe("Experiment runner page", () => {
         how_measured: String.fromCodePoint(0x10000).repeat(500),
       },
     };
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: { ...PLANNED, plan: huge } } });
     button("Go: approve this plan").click();
     await waitFor(() => expect(document.body.textContent).toContain("7 KiB plan budget"));
@@ -1581,7 +1549,7 @@ describe("Experiment runner page", () => {
   });
 
   it("refuses a drifted observed flag instead of authorizing an unrelated flag", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: {
         e1: {
@@ -1601,7 +1569,7 @@ describe("Experiment runner page", () => {
 
   it("refuses forged shutdown scope and uses the approved plan ahead of an edited draft", () => {
     const scopeIssue = new Function(
-      EXPERIMENT_RUNNER_SHUTDOWN_SCOPE_HELPERS + ";return shutdownScopeIssue;",
+      AB_TESTER_SHUTDOWN_SCOPE_HELPERS + ";return shutdownScopeIssue;",
     )() as (value: unknown, requested: unknown, observed?: unknown) => string;
     const experiment = { ...RUNNING, plan: { ...PLAN, flag: { ...PLAN.flag, key: "draft_flag" } } };
     expect(
@@ -1625,12 +1593,12 @@ describe("Experiment runner page", () => {
     expect(action("respond_to_task").description).toContain(
       "On scope mismatch refuse and follow the guide’s resolve_scope input path",
     );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("NEVER flag_state");
+    expect(AB_TESTER_GUIDE).toContain("NEVER flag_state");
   });
 
   it("turns off after an intervening ramp without treating old exposure as a precondition", async () => {
     let accept!: (receipt: { actionId: string }) => void;
-    const app = startRunner({
+    const app = startTester({
       request: () =>
         new Promise((resolve) => {
           accept = resolve;
@@ -1659,7 +1627,7 @@ describe("Experiment runner page", () => {
       flag_state: { ...flag_state, percentage: 25 },
     });
     const issue = new Function(
-      EXPERIMENT_RUNNER_SHUTDOWN_SCOPE_HELPERS + ";return shutdownScopeIssue;",
+      AB_TESTER_SHUTDOWN_SCOPE_HELPERS + ";return shutdownScopeIssue;",
     )() as (value: unknown, params: unknown, observed: unknown) => string;
     expect(issue(RUNNING, app.requests[0].params, { ...flag_state, percentage: 25 })).toBe("");
     expect(app.requests[0].params.from_percentage).toBe(5);
@@ -1672,7 +1640,7 @@ describe("Experiment runner page", () => {
   });
 
   it("shows a refused shutdown result instead of implying control was served", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: { ...RUNNING, flag_state: { percentage: 25 } } } });
     button("Turn the flag off").click();
     await waitFor(() =>
@@ -1702,7 +1670,7 @@ describe("Experiment runner page", () => {
   });
 
   it("disables a copied space's turn-off until adoption", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: {
         e1: { ...RUNNING, owner_space_id: "source-space", flag_state: { percentage: 25 } },
@@ -1714,7 +1682,7 @@ describe("Experiment runner page", () => {
 
   it("blocks plan controls while a shutdown request is in flight", async () => {
     let accept!: (receipt: { actionId: string }) => void;
-    const app = startRunner({
+    const app = startTester({
       request: () =>
         new Promise((resolve) => {
           accept = resolve;
@@ -1741,7 +1709,7 @@ describe("Experiment runner page", () => {
   });
 
   it("offers read-only breach recovery after rejecting a stop", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: { ...RUNNING, stage: "paused", guardrail_status: "awaiting_approval" } },
       tasks: {
@@ -1759,13 +1727,13 @@ describe("Experiment runner page", () => {
     expect(action("check_experiment").description).toContain(
       "Fresh passing guardrails clear a rejected/dismissed breach to ok, leave paused",
     );
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
+    expect(AB_TESTER_GUIDE).toContain(
       "Rejecting a guardrail_stop only skips that task, not this recovery path",
     );
   });
 
   it("keeps the focused feedback textarea node during IME input", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: PLANNED } });
     const field = document.getElementById("fb-plan") as HTMLTextAreaElement;
     field.focus();
@@ -1788,7 +1756,7 @@ describe("Experiment runner page", () => {
   });
 
   it("does not require an observed percentage before approving control delivery", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({ experiments: { e1: RUNNING } });
     expect(button("Turn the flag off").disabled).toBe(false);
     button("Turn the flag off").click();
@@ -1802,7 +1770,7 @@ describe("Experiment runner page", () => {
   });
 
   it("refuses an unrelated shutdown task before requesting or saving approval", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: RUNNING },
       tasks: {
@@ -1826,7 +1794,7 @@ describe("Experiment runner page", () => {
   });
 
   it("does not let copied shutdown responses deadlock adoption", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: { ...RUNNING, owner_space_id: "source-space" } },
       tasks: {
@@ -1852,7 +1820,7 @@ describe("Experiment runner page", () => {
       detail: "The error-rate guardrail broke.",
       asked_at: "2026-11-30T10:00:00Z",
     };
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: {
         e1: {
@@ -1878,14 +1846,14 @@ describe("Experiment runner page", () => {
         to_percentage: 0,
       },
     });
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Every shutdown task must store these fields");
+    expect(AB_TESTER_GUIDE).toContain("Every shutdown task must store these fields");
     expect(action("respond_to_task").description).toContain(
       "fill missing binding fields from the canonical plan; refuse explicit mismatches",
     );
   });
 
   it("offers a read-only scope-resolution question after observed drift", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: {
         e1: {
@@ -1908,7 +1876,7 @@ describe("Experiment runner page", () => {
   });
 
   it("retains adopted shutdown scope when a later draft targets another flag", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: {
         e1: {
@@ -1933,7 +1901,7 @@ describe("Experiment runner page", () => {
       flag_key: PLAN.flag.key,
       population: PLAN.flag.targeting,
     });
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Retain approved_plan for shutdown scope");
+    expect(AB_TESTER_GUIDE).toContain("Retain approved_plan for shutdown scope");
     expect(action("control_experiment").description).toContain(
       "if approved_at is missing return to planned",
     );
@@ -1946,7 +1914,7 @@ describe("Experiment runner page", () => {
     ]),
   )("blocks %s exposure increases while shutdown is pending (%s)", async (kind, mode) => {
     let accept!: (receipt: { actionId: string }) => void;
-    const app = startRunner({
+    const app = startTester({
       request: () =>
         new Promise((resolve) => {
           accept = resolve;
@@ -1997,7 +1965,7 @@ describe("Experiment runner page", () => {
 
   it("fits a suggested multi-byte description instead of refusing the pick", async () => {
     const description = String.fromCodePoint(0x10000).repeat(1500);
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       suggestions: { s1: { title: "Synthetic suggestion", status: "open", description } },
     });
@@ -2008,15 +1976,13 @@ describe("Experiment runner page", () => {
     };
     expect(value.description.length).toBeGreaterThan(0);
     expect(description.startsWith(value.description)).toBe(true);
-    expect(jsonBytes(value.description)).toBeLessThanOrEqual(
-      EXPERIMENT_RUNNER_RECORD_RESERVES.description,
-    );
+    expect(jsonBytes(value.description)).toBeLessThanOrEqual(AB_TESTER_RECORD_RESERVES.description);
   });
 
   it.each(["blocked", "needs_approval"])(
     "does not lock controls for a refused kill stored as %s with an old approve",
     async (status) => {
-      const app = startRunner();
+      const app = startTester();
       await app.load({
         experiments: { e1: { ...RUNNING, flag_state: { percentage: 25 } } },
         tasks: {
@@ -2036,12 +2002,10 @@ describe("Experiment runner page", () => {
         expect(action(name).description).toContain(
           "never leave needs_approval with an approve response",
         );
-      expect(EXPERIMENT_RUNNER_GUIDE).toContain(
+      expect(AB_TESTER_GUIDE).toContain(
         "blocked with reason/next step (resolve_scope), or skipped",
       );
-      expect(EXPERIMENT_RUNNER_GUIDE).toContain(
-        "Ramp and ship execution require nonempty approved_at",
-      );
+      expect(AB_TESTER_GUIDE).toContain("Ramp and ship execution require nonempty approved_at");
       expect(action("respond_to_task").description).toContain(
         "Ramp and ship execution require nonempty approved_at",
       );
@@ -2049,7 +2013,7 @@ describe("Experiment runner page", () => {
   );
 
   it("locks a running shutdown task without depending on a saved approve", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: { ...RUNNING, flag_state: { percentage: 25 } } },
       tasks: { shutdown: { ...TASK, kind: "kill", status: "running", to_percentage: 0 } },
@@ -2070,7 +2034,7 @@ describe("Experiment runner page", () => {
     async (retry) => {
       let accept!: (receipt: { actionId: string }) => void;
       let attempts = 0;
-      const app = startRunner({
+      const app = startTester({
         request: () =>
           retry && ++attempts === 1
             ? Promise.reject(
@@ -2133,15 +2097,15 @@ describe("Experiment runner page", () => {
   );
 
   it("caps cadence at the durable timer boundary", () => {
-    expect(EXPERIMENT_RUNNER_PLAN_SCHEMA.properties.cadence_hours.maximum).toBe(277);
-    expect(EXPERIMENT_RUNNER_MAX_CADENCE_HOURS * 3600).toBeLessThanOrEqual(1000000);
-    expect((EXPERIMENT_RUNNER_MAX_CADENCE_HOURS + 1) * 3600).toBeGreaterThan(1000000);
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Cadence is capped at 277 hours");
-    expect(EXPERIMENT_RUNNER_GUIDE).toContain("above 1,000,000 seconds");
+    expect(AB_TESTER_PLAN_SCHEMA.properties.cadence_hours.maximum).toBe(277);
+    expect(AB_TESTER_MAX_CADENCE_HOURS * 3600).toBeLessThanOrEqual(1000000);
+    expect((AB_TESTER_MAX_CADENCE_HOURS + 1) * 3600).toBeGreaterThan(1000000);
+    expect(AB_TESTER_GUIDE).toContain("Cadence is capped at 277 hours");
+    expect(AB_TESTER_GUIDE).toContain("above 1,000,000 seconds");
   });
 
   it.each([277, 278])("validates cadence %s hours before Go", async (hours) => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: { ...PLANNED, plan: { ...PLAN, cadence_hours: hours } } },
     });
@@ -2157,7 +2121,7 @@ describe("Experiment runner page", () => {
 
   it("rejects an unsupported approved cadence before Resume schedules timers", async () => {
     const plan = { ...PLAN, cadence_hours: 278 };
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: { e1: { ...RUNNING, stage: "paused", plan, approved_plan: plan } },
     });
@@ -2167,7 +2131,7 @@ describe("Experiment runner page", () => {
   });
 
   it("explains how to recover from a metadata reserve refusal", async () => {
-    const app = startRunner();
+    const app = startTester();
     await app.load({
       experiments: {
         e1: {
@@ -2196,7 +2160,7 @@ describe("Experiment runner page", () => {
   it("re-reads a storage conflict and preserves a winning answer plus unrelated fields", async () => {
     let race = true;
     const winner = { decision: "reject", text: "Keep control", answer_id: "storage-winner" };
-    const app = startRunner({
+    const app = startTester({
       versioned: true,
       replaceHook: async (name, id, value, options, replace) => {
         if (name === "tasks" && race) {
@@ -2245,7 +2209,7 @@ describe("Experiment runner page", () => {
 
   it("retries experiment feedback on storage conflict without losing concurrent fields", async () => {
     let race = true;
-    const app = startRunner({
+    const app = startTester({
       versioned: true,
       replaceHook: async (name, id, value, options, replace) => {
         if (name === "experiments" && race) {
@@ -2280,38 +2244,36 @@ describe("Experiment runner page", () => {
 
   it("accepts an exact readout reserve and rejects one extra byte", () => {
     const readout = { summary: "", effect: 0, lower: -1, upper: 1, recommendation: "inconclusive" };
-    fillSerializedRecord(readout, EXPERIMENT_RUNNER_RECORD_RESERVES.readout, [
-      [readout, "summary", 1600],
-    ]);
+    fillSerializedRecord(readout, AB_TESTER_RECORD_RESERVES.readout, [[readout, "summary", 1600]]);
     const value = { ...RUNNING, readout },
       check = budgetChecks().recordBudgetIssue;
     expect(check(value)).toBe("");
     const over = { ...value, readout: { ...readout, summary: readout.summary + "x" } };
-    expect(jsonBytes(over.readout)).toBe(EXPERIMENT_RUNNER_RECORD_RESERVES.readout + 1);
+    expect(jsonBytes(over.readout)).toBe(AB_TESTER_RECORD_RESERVES.readout + 1);
     expect(check(over)).toContain("readout exceeds its record reserve");
   });
 
   it("accepts exact combined metadata and rejects one extra byte", () => {
-    const properties = EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA.properties;
+    const properties = AB_TESTER_EXPERIMENT_SCHEMA.properties;
     const metadataSchema = {
       type: "object",
       properties: Object.fromEntries(
         Object.entries(properties).filter(
           ([key]) =>
-            !["plan", "approved_plan"].includes(key) && !(key in EXPERIMENT_RUNNER_RECORD_RESERVES),
+            !["plan", "approved_plan"].includes(key) && !(key in AB_TESTER_RECORD_RESERVES),
         ),
       ),
     };
     const metadata = schemaAsciiMaximum(metadataSchema) as Record<string, unknown>;
     const characters = Array.from(metadata.title as string);
-    let remaining = EXPERIMENT_RUNNER_RECORD_RESERVES.metadata - jsonBytes(metadata);
+    let remaining = AB_TESTER_RECORD_RESERVES.metadata - jsonBytes(metadata);
     for (let i = 0; remaining > 0 && i < characters.length; i++) {
       const extra = Math.min(3, remaining);
       characters[i] = extra === 3 ? String.fromCodePoint(0x10000) : extra === 2 ? "界" : "é";
       remaining -= extra;
     }
     metadata.title = characters.join("");
-    expect(jsonBytes(metadata)).toBe(EXPERIMENT_RUNNER_RECORD_RESERVES.metadata);
+    expect(jsonBytes(metadata)).toBe(AB_TESTER_RECORD_RESERVES.metadata);
     const value = { ...metadata, plan: PLAN, approved_plan: PLAN },
       check = budgetChecks().recordBudgetIssue;
     expect(check(value)).toBe("");
@@ -2319,14 +2281,14 @@ describe("Experiment runner page", () => {
     expect(index).toBeGreaterThanOrEqual(0);
     characters[index] = "é";
     const overMetadata = { ...metadata, title: characters.join("") };
-    expect(jsonBytes(overMetadata)).toBe(EXPERIMENT_RUNNER_RECORD_RESERVES.metadata + 1);
+    expect(jsonBytes(overMetadata)).toBe(AB_TESTER_RECORD_RESERVES.metadata + 1);
     expect(check({ ...overMetadata, plan: PLAN, approved_plan: PLAN })).toContain(
       "metadata exceeds its record reserve",
     );
   });
 
   it("does not allow read-only viewers to request or write", async () => {
-    const app = startRunner({ readOnly: true });
+    const app = startTester({ readOnly: true });
     await app.load({ experiments: { e1: PLANNED } });
     expect(button("Go: approve this plan").disabled).toBe(true);
     expect(button("Go: approve this plan").title).toBe("Read-only access");

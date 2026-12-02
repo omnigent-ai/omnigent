@@ -52,7 +52,7 @@ const TEMPLATE_ICONS: Record<SpaceTemplate["id"], LucideIcon> = {
   "where-was-i": HistoryIcon,
   "data-story": ChartLineIcon,
   "hill-climber": MountainIcon,
-  "experiment-runner": FlaskConicalIcon,
+  "ab-tester": FlaskConicalIcon,
   blank: FilePlusIcon,
 };
 
