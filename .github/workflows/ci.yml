@@ -190,6 +190,30 @@ jobs:
           OMNIGENT_TEST_TIMEOUT_SCALE: "4"
         run: |
           mkdir -p artifacts artifacts/progress "$(dirname "$COVERAGE_FILE")"
+          # Prints memory, disk and the largest processes every 30 seconds,
+          # so a runner shutdown leaves evidence of what was using resources.
+          if [ "${{ matrix.group }}" = "server-rest" ]; then
+            (
+              resource_monitor_sleep_pid=
+              trap '[ -z "$resource_monitor_sleep_pid" ] || kill "$resource_monitor_sleep_pid" 2>/dev/null || true; exit 0' TERM INT
+              while :; do
+                sleep 30 &
+                resource_monitor_sleep_pid=$!
+                wait "$resource_monitor_sleep_pid" || true
+                {
+                  date -u '+%Y-%m-%dT%H:%M:%SZ'
+                  free -m
+                  uptime
+                  df -h / "$RUNNER_TEMP"
+                  printf 'Process count: '
+                  ps -e -o pid= | wc -l
+                  ps -eo rss,pid,etime,cmd --sort=-rss | head -6 | cut -c 1-120
+                } 2>&1 | sed 's/^/[resource-monitor] /' || true
+              done
+            ) &
+            resource_monitor_pid=$!
+            trap 'kill "$resource_monitor_pid" 2>/dev/null || true; wait "$resource_monitor_pid" 2>/dev/null || true' EXIT
+          fi
           # matrix.paths is unquoted on purpose: it word-splits into pytest args.
           # Default workers match the standard runner's 4 vCPUs.
           # shellcheck disable=SC2086
