@@ -1134,6 +1134,41 @@ async def test_an_update_cannot_keep_a_reminder_in_a_sandbox_without_its_session
 
 
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+async def test_a_refused_reminder_update_deletes_the_agent_copy_it_took(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The new agent is copied before the update is refused, so the copy goes too."""
+    auth_app.state.sandbox_config = _sandbox_deployment()
+    task_id, session_id = await _create_sandbox_reminder(auth_client, db_uri)
+    copy_id = uuid.uuid4().hex
+    copied: list[str] = []
+
+    def _copy(
+        agent_store: object, artifact_store: object, agent: SimpleNamespace, user_id: object
+    ) -> SimpleNamespace:
+        # Stands in for an agent shared by another user, which binding copies;
+        # this app has no fixture for one.
+        copied.append(agent.id)
+        return SimpleNamespace(id=copy_id)
+
+    monkeypatch.setattr(scheduled_tasks_routes, "agent_for_user", _copy)
+    deleted: list[str] = []
+    monkeypatch.setattr(auth_app.state.agent_store, "delete", deleted.append)
+    codex = builtin_agent_id(CODEX_NATIVE_AGENT_NAME)
+
+    refused = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json={"agent_id": codex}, headers=_headers()
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert (copied, deleted) == ([codex], [copy_id])
+    _assert_runs_in_the_sandbox(db_uri, task_id, session_id)
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
 async def test_moving_a_reminder_off_its_sessions_sandbox_leaves_the_sandbox_host(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
