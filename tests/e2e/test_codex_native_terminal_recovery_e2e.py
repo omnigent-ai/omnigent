@@ -448,6 +448,15 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                     assert artifact["identity"]["rates"]["input_per_million"] == 7
                     assert _app_server_pid(rotated.socket_path) == original_pid
                     _wait_for_pane_text(metadata["tmux_socket"], "gateway says hello")
+                    witness = (
+                        "Native clear pricing witness: observed creation for thread="
+                        + rotated.thread_id
+                    )
+                    assert any(
+                        witness in log.read_text(errors="replace")
+                        for log in stack.root.rglob("*.log")
+                    )
+                    record_property("native_rotation_creation_witness", witness)
                     record_property("native_rotation_command", "/new")
                     record_property("native_rotation_first_entrypoint", first_entrypoint)
                     record_property("native_rotation_session_id", session_id)

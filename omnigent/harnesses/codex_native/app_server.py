@@ -75,6 +75,7 @@ from omnigent.harnesses.codex_native.launch_args import (
     without_codex_positional_prompt,
 )
 from omnigent.harnesses.codex_native.pricing import (
+    NativeCodexFreshStartHook,
     NativeCodexPricingCandidate,
     NativeCodexPricingOwner,
     NativeCodexUsageBaseline,
@@ -1730,6 +1731,7 @@ class CodexAppServerClient:
                         self._event_observers.pop(token, None)
                         _logger.exception("Codex notification observer failed")
                 if isinstance(self._pricing_owner, NativeCodexPricingOwner):
+                    self._pricing_owner.observe_fresh_start(message)
                     frame = self._pricing_owner.observe_usage(message)
                     if frame is not None:
                         message = NativeCodexUsageEvent(message, frame)
@@ -3208,6 +3210,7 @@ class CodexNativeAppServer:
                 if self.policy_hook_disabled_reason is None:
                     try:
                         await self._trust_policy_hooks(client=startup_client)
+                        await self._bind_clear_pricing_hook(startup_client)
                     except Exception as exc:  # noqa: BLE001 - degrade, never block startup
                         self._disable_policy_hook(f"Codex policy hook could not be trusted: {exc}")
             finally:
@@ -3313,6 +3316,36 @@ class CodexNativeAppServer:
                 effective,
             )
             self.config_overrides = overrides
+
+    async def _bind_clear_pricing_hook(self, client: CodexAppServerClient) -> None:
+        """Bind native lifecycle evidence only after its exact declaration is trusted."""
+        owner = self.pricing_owner
+        if not self.initial_pricing_hook or owner is None:
+            return
+        try:
+            listed = await asyncio.wait_for(
+                client.request("hooks/list", {"cwds": [str(self.cwd)]}), timeout=1.0
+            )
+            command = cast(
+                str,
+                _codex_initial_pricing_hook(self.bridge_dir, self.python_executable)["command"],
+            )
+            matches = [
+                witness
+                for entry in _our_policy_hooks_from_list(listed, str(self.cwd))
+                if (
+                    witness := NativeCodexFreshStartHook.capture(
+                        self.codex_home / _CODEX_HOOKS_FILE, entry, command
+                    )
+                )
+                is not None
+            ]
+            if self.pricing_owner is owner and owner._live() and len(matches) == 1:
+                owner._fresh_start_hook = matches[0]
+        except Exception:  # noqa: BLE001 - optional accounting cannot block startup
+            _logger.warning(
+                "Native clear pricing witness unavailable; retaining legacy accounting"
+            )
 
     async def _trust_policy_hooks(self, *, client: CodexAppServerClient | None = None) -> None:
         """
@@ -3701,6 +3734,24 @@ def _turn_router_advertised(bridge_dir: Path) -> bool:
     return read_router_endpoint(bridge_dir, filename=ADVERTISEMENT_FILE) is not None
 
 
+def _codex_initial_pricing_hook(bridge_dir: Path, python_executable: str | None) -> _JsonObject:
+    return {
+        "type": "command",
+        "command": shlex.join(
+            [
+                python_executable or sys.executable,
+                "-I",
+                "-m",
+                _POLICY_HOOK_MODULE,
+                "initial-pricing",
+                "--bridge-dir",
+                str(bridge_dir),
+            ]
+        ),
+        "timeout": 5,
+    }
+
+
 def _codex_policy_hooks_settings(
     bridge_dir: Path,
     python_executable: str | None,
@@ -3747,27 +3798,9 @@ def _codex_policy_hooks_settings(
         "UserPromptSubmit": [{"hooks": prompt_submit}],
     }
     if initial_pricing:
-        hooks["PreModelRequest"] = [
-            {
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": shlex.join(
-                            [
-                                python_executable or sys.executable,
-                                "-I",
-                                "-m",
-                                _POLICY_HOOK_MODULE,
-                                "initial-pricing",
-                                "--bridge-dir",
-                                str(bridge_dir),
-                            ]
-                        ),
-                        "timeout": 5,
-                    }
-                ]
-            }
-        ]
+        initial = _codex_initial_pricing_hook(bridge_dir, python_executable)
+        hooks["PreModelRequest"] = [{"hooks": [initial]}]
+        hooks["SessionStart"] = [{"matcher": "^clear$", "hooks": [initial]}]
     return {"hooks": hooks}
 
 

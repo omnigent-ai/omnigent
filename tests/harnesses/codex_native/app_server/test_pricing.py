@@ -823,6 +823,243 @@ def _admit_initial_pricing(owner, client, *, bind_primary: bool = True):
     return pricing, server, context_id
 
 
+def _clear_hook_registration(server) -> dict:
+    native._write_codex_policy_hooks_file(
+        server.codex_home, server.bridge_dir, server.python_executable, initial_pricing=True
+    )
+    path = server.codex_home / "hooks.json"
+    return {
+        "key": f"{path}:session_start:0:0",
+        "eventName": "sessionStart",
+        "handlerType": "command",
+        "command": native._codex_initial_pricing_hook(server.bridge_dir, server.python_executable)[
+            "command"
+        ],
+        "async": False,
+        "matcher": "^clear$",
+        "sourcePath": str(path),
+        "source": "user",
+        "displayOrder": 9,
+        "enabled": True,
+        "trustStatus": "trusted",
+    }
+
+
+def _clear_started(registration: dict, thread_id: str) -> dict:
+    return {
+        "method": "hook/started",
+        "params": {
+            "threadId": thread_id,
+            "run": {
+                "id": f"session-start:{registration['displayOrder']}:{registration['sourcePath']}",
+                "eventName": "sessionStart",
+                "handlerType": "command",
+                "executionMode": "sync",
+                "scope": "thread",
+                "sourcePath": registration["sourcePath"],
+                "source": "user",
+                "displayOrder": registration["displayOrder"],
+                "status": "running",
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "disabled",
+        "untrusted",
+        "resume-matcher",
+        "wildcard-matcher",
+        "other-command",
+        "other-key",
+        "other-path",
+        "other-source",
+        "async",
+        "other-handler",
+        "invalid-order",
+        "changed-declaration",
+        "retired",
+        "not-enabled",
+    ],
+)
+async def test_clear_pricing_requires_the_exact_trusted_native_registration(
+    owned_server, resumed_owner, fault: str | None
+) -> None:
+    registration = _clear_hook_registration(owned_server)
+    changes = {
+        "disabled": ("enabled", False),
+        "untrusted": ("trustStatus", "untrusted"),
+        "resume-matcher": ("matcher", "^resume$"),
+        "wildcard-matcher": ("matcher", ".*"),
+        "other-command": ("command", "unrelated-command"),
+        "other-key": ("key", "other-handler"),
+        "other-path": ("sourcePath", "/another/hooks.json"),
+        "other-source": ("source", "project"),
+        "async": ("async", True),
+        "other-handler": ("handlerType", "mcpTool"),
+        "invalid-order": ("displayOrder", True),
+    }
+    if fault in changes:
+        key, value = changes[fault]
+        registration[key] = value
+    if fault == "changed-declaration":
+        path = owned_server.codex_home / "hooks.json"
+        payload = json.loads(path.read_text())
+        payload["hooks"]["SessionStart"][0]["matcher"] = "^resume$"
+        path.write_text(json.dumps(payload))
+    owned_server.initial_pricing_hook = fault != "not-enabled"
+
+    async def reply(method: str, params: dict) -> dict:
+        assert method == "hooks/list" and params == {"cwds": [str(owned_server.cwd)]}
+        if fault == "retired":
+            resumed_owner.retire()
+        return {"result": {"data": [{"cwd": str(owned_server.cwd), "hooks": [registration]}]}}
+
+    await owned_server._bind_clear_pricing_hook(
+        SimpleNamespace(request=AsyncMock(side_effect=reply))
+    )
+    assert (resumed_owner._fresh_start_hook is not None) is (fault is None)
+    assert not resumed_owner._baselines and not resumed_owner._confirmations
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "before-rotation",
+        "after-rotation",
+        "other-id",
+        "other-event",
+        "other-handler",
+        "async",
+        "other-scope",
+        "other-path",
+        "other-source",
+        "other-order",
+        "completed",
+        "hook-payload",
+        "changed-file",
+        "retired",
+        "lifetime",
+        "provider",
+        "legacy",
+        "nonzero-before-witness",
+        "zero-before-witness",
+        "unknown-baseline",
+    ],
+)
+async def test_clear_lifecycle_witness_reaches_the_owned_reader_before_model_pricing(
+    owned_server, resumed_owner, native_connection, fault: str | None
+) -> None:
+    from uuid import uuid4
+
+    registration = _clear_hook_registration(owned_server)
+    owned_server.initial_pricing_hook = True
+    await owned_server._bind_clear_pricing_hook(
+        SimpleNamespace(
+            request=AsyncMock(
+                return_value={
+                    "result": {"data": [{"cwd": str(owned_server.cwd), "hooks": [registration]}]}
+                }
+            )
+        )
+    )
+    assert resumed_owner._fresh_start_hook is not None
+    client, websocket = native_connection
+    pricing, server, context_id = _admit_initial_pricing(resumed_owner, client)
+    rotation = fault in {"before-rotation", "after-rotation"}
+    thread_id = "replacement" if rotation else "owned"
+    session_id = "replacement-session" if rotation else "session"
+    if rotation:
+        pricing.bind_admission(session_id, uuid4().hex)
+    if fault == "after-rotation":
+        assert resumed_owner.activate_rotated_session(session_id, thread_id)
+    event = _clear_started(registration, thread_id)
+    changes = {
+        "other-id": ("id", "session-start:another"),
+        "other-event": ("eventName", "preModelRequest"),
+        "other-handler": ("handlerType", "mcpTool"),
+        "async": ("executionMode", "async"),
+        "other-scope": ("scope", "turn"),
+        "other-path": ("sourcePath", "/another/hooks.json"),
+        "other-source": ("source", "project"),
+        "other-order": ("displayOrder", True),
+        "completed": ("status", "completed"),
+    }
+    if fault in changes:
+        key, value = changes[fault]
+        event["params"]["run"][key] = value
+    if fault == "hook-payload":
+        event = {"hook_event_name": "SessionStart", "source": "clear", "session_id": thread_id}
+    elif fault == "changed-file":
+        (owned_server.codex_home / "hooks.json").write_text("{}")
+    elif fault == "retired":
+        resumed_owner.retire()
+    elif fault == "lifetime":
+        pricing.forget_session(session_id)
+    elif fault == "legacy":
+        frame = resumed_owner.observe_usage(_usage_event(thread_id, (1, 0, 1), (1, 0, 1)))
+        assert resumed_owner.usage_context_for_frame(session_id, thread_id, frame) == "legacy"
+    elif fault == "nonzero-before-witness":
+        resumed_owner.observe_usage(_usage_event(thread_id, (1, 0, 1), (1, 0, 1)))
+    elif fault == "zero-before-witness":
+        resumed_owner.observe_usage(_usage_event(thread_id, (0, 0, 0), (0, 0, 0)))
+    elif fault == "unknown-baseline":
+        capture = resumed_owner.begin_resume_usage(thread_id)
+        resumed_owner.finish_resume_usage(capture, None)
+    await websocket.responses.put(json.dumps(event))
+    async with asyncio.timeout(1):
+        assert await anext(client.iter_events()) == event
+    if fault == "before-rotation":
+        assert resumed_owner.activate_rotated_session(session_id, thread_id)
+    if fault not in {
+        None,
+        "before-rotation",
+        "after-rotation",
+        "provider",
+        "zero-before-witness",
+        "lifetime",
+    }:
+        assert resumed_owner._baselines.get(thread_id) is None
+        server.post.assert_not_awaited()
+        return
+    assert resumed_owner._baselines[thread_id] == NativeCodexUsageBaseline(0, 0, 0)
+    server.post.assert_not_awaited()
+
+    async def reply(raw: str) -> None:
+        await _send_resume_reply(
+            websocket,
+            raw,
+            {
+                "thread": {"id": thread_id},
+                "modelProvider": "changed" if fault == "provider" else "omnigent_provider",
+            },
+            [],
+        )
+
+    websocket.send = reply
+    await client.publish_initial_pricing()
+    if fault in {"provider", "legacy", "lifetime"}:
+        server.post.assert_not_awaited()
+        return
+    server.post.assert_awaited_once()
+    assert server.post.await_args.kwargs["json"]["baseline"] == {
+        "input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "output_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+    assert json.loads(websocket.sent[0])["params"]["threadId"] == thread_id
+    frame = resumed_owner.observe_usage(_usage_event(thread_id, (1, 0, 1), (1, 0, 1)))
+    assert (
+        resumed_owner.usage_context_for_frame(session_id, thread_id, frame).context_id
+        == context_id
+    )
+
+
 @pytest.mark.parametrize(
     "fault",
     [

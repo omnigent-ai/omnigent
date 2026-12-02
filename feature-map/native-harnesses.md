@@ -1168,8 +1168,11 @@ Cross-harness journeys:
   follow-up after configured rates change. Reset variants continue through a
   native `/new` and a first message in either entry point: the replacement has
   its own session admission and context, while the same native process keeps
-  its original rates. A reset does not by itself establish zero counters, and
-  previously reported legacy usage cannot acquire a new baseline. The model
+  its original rates. Its fresh boundary requires the native notification for
+  the exact trusted clear-only lifecycle handler, with its declaration unchanged;
+  a reset ID or HTTP hook payload alone cannot supply it. Resumes, forks,
+  missing witnesses and previously reported legacy usage cannot acquire that
+  boundary. The model
   endpoint is local and the ledger is real. Standalone CLI admission, child/fork
   delegation, other transfer paths,
   durable recovery, live providers and other platforms remain separate gates.

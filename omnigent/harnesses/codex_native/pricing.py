@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -285,6 +286,84 @@ class NativeCodexUsageEvent(dict[str, object]):
         self.pricing_frame = frame
 
 
+@dataclass(frozen=True)
+class NativeCodexFreshStartHook:
+    """The native registry's trusted handler matching only a cleared new thread."""
+
+    path: Path
+    digest: bytes = field(repr=False)
+    order: int
+
+    @classmethod
+    def capture(
+        cls, path: Path, registration: Mapping[str, object], command: str
+    ) -> NativeCodexFreshStartHook | None:
+        try:
+            data = path.read_bytes()
+            payload = json.loads(data)
+            groups = payload["hooks"]["SessionStart"]
+            handler = groups[0]["hooks"][0]
+            if (
+                not isinstance(handler, dict)
+                or groups[0]["matcher"] != "^clear$"
+                or len(groups[0]["hooks"]) != 1
+                or handler.get("type") != "command"
+                or handler.get("command") != command
+                or handler.get("async", False) is not False
+            ):
+                return None
+        except (OSError, ValueError, TypeError, KeyError, IndexError):
+            return None
+        order = registration.get("displayOrder")
+        if (
+            registration.get("key") != f"{path}:session_start:0:0"
+            or registration.get("eventName") != "sessionStart"
+            or registration.get("handlerType") != "command"
+            or registration.get("sourcePath") != str(path)
+            or registration.get("source") != "user"
+            or registration.get("matcher") != "^clear$"
+            or registration.get("command") != command
+            or registration.get("async") is not False
+            or registration.get("enabled") is not True
+            or registration.get("trustStatus") not in {"trusted", "managed"}
+            or type(order) is not int
+            or order < 0
+        ):
+            return None
+        return cls(path, hashlib.sha256(data).digest(), order)
+
+    def thread_from_event(self, message: Mapping[str, object]) -> str | None:
+        if message.get("method") != "hook/started":
+            return None
+        params = message.get("params")
+        run = params.get("run") if isinstance(params, dict) else None
+        if not isinstance(params, dict) or not isinstance(run, dict):
+            return None
+        thread_id = params.get("threadId")
+        if (
+            not isinstance(thread_id, str)
+            or not thread_id
+            or run.get("id") != f"session-start:{self.order}:{self.path}"
+            or run.get("eventName") != "sessionStart"
+            or run.get("handlerType") != "command"
+            or run.get("executionMode") != "sync"
+            or run.get("scope") != "thread"
+            or run.get("sourcePath") != str(self.path)
+            or run.get("source") != "user"
+            or type(run.get("displayOrder")) is not int
+            or run.get("displayOrder") != self.order
+            or run.get("status") != "running"
+        ):
+            return None
+        try:
+            unchanged = hmac.compare_digest(
+                hashlib.sha256(self.path.read_bytes()).digest(), self.digest
+            )
+        except OSError:
+            return None
+        return thread_id if unchanged else None
+
+
 @dataclass
 class NativeCodexPricingOwner:
     """One owned app-server's checked startup authority and thread confirmations."""
@@ -330,6 +409,10 @@ class NativeCodexPricingOwner:
     _initial_usage_capture: NativeCodexResumeUsageCapture | None = field(
         default=None, init=False, repr=False
     )
+    _fresh_start_hook: NativeCodexFreshStartHook | None = field(
+        default=None, init=False, repr=False
+    )
+    _observed_nonzero_threads: set[str] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._initial_process = self.process
@@ -526,6 +609,8 @@ class NativeCodexPricingOwner:
         )
         if not isinstance(thread_id, str) or not thread_id or raw is None:
             return None
+        if any(raw.as_report().values()):
+            self._observed_nonzero_threads.add(thread_id)
         binding = self._confirmations.get(thread_id)
         context = self._usage_contexts.get(binding.invocation_id) if binding is not None else None
         if context is not None and not self._session_publisher_current(context.session_id):
@@ -593,6 +678,21 @@ class NativeCodexPricingOwner:
         """Only a controlled fresh launch proves zero, never an unrecognized resume."""
         if self._live() and thread_id:
             self._baselines.setdefault(thread_id, NativeCodexUsageBaseline(0, 0, 0))
+
+    def observe_fresh_start(self, message: JsonObject) -> None:
+        """Native matcher selection proves clear; hook HTTP input supplies no authority."""
+        if self._live() and self._fresh_start_hook is not None:
+            thread_id = self._fresh_start_hook.thread_from_event(message)
+            if (
+                thread_id is not None
+                and thread_id not in self._baselines
+                and thread_id not in self._observed_nonzero_threads
+                and not any(key[1] == thread_id for key in self._usage_modes)
+            ):
+                self.note_fresh_thread(thread_id)
+                _logger.debug(
+                    "Native clear pricing witness: observed creation for thread=%s", thread_id
+                )
 
     def begin_resume_usage(self, thread_id: str) -> NativeCodexResumeUsageCapture | None:
         """Retain the first boundary across later subscriptions to the same producer."""

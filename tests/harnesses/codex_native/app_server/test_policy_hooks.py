@@ -562,6 +562,7 @@ async def test_initial_pricing_hook_requires_admission_candidate_and_supported_c
         path = server.codex_home / "hooks.json"
         hooks = json.loads(path.read_text())["hooks"] if path.exists() else {}
         assert ("PreModelRequest" in hooks) is expected
+        assert ("SessionStart" in hooks) is expected
         if version is None or version >= (0, 129, 0):
             assert "PreToolUse" in hooks and "UserPromptSubmit" in hooks
     finally:
