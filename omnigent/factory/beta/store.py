@@ -3,9 +3,12 @@
 The beta contract ("Beta tables" in ``docs/DATABASE_BEST_PRACTICES.md``) applies:
 data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't open.
 
-- **Gate:** every call except :meth:`~SqlAlchemyBetaFactoryStore.delete_project`
-  asks the caller's gate first; when it's closed, reads return empty and writes are
+- **Gate:** every call except the project-delete and retention ones asks the
+  caller's gate first; when it's closed, reads return empty and writes are
   dropped, with no query.
+- **Scopes and keys:** a kind's documents live only in its declared scope (a
+  project, a user's own scope or the workspace's), and every key, written or read,
+  must match its kind's opaque key format.
 - **Pool:** the store has a small engine of its own, so beta load can't starve the
   core pool.
 - **Bounded queries:** every query names a primary-key prefix and has a limit.
@@ -24,7 +27,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
+import re
+import secrets
 import threading
 import time
 import uuid
@@ -35,19 +41,26 @@ from functools import partial
 from typing import Any, Generic, TypeVar
 
 import zstandard
-from sqlalchemy import LargeBinary, delete, select, tuple_, type_coerce, update
+from sqlalchemy import LargeBinary, delete, or_, select, tuple_, type_coerce, update
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
+from omnigent.db.account_authority import require_active_account
 from omnigent.db.beta_factory_models import (
     BETA_FACTORY_DOC_KEY_MAX_BYTES,
     SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
 )
-from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, SqlProject, current_workspace_id
+from omnigent.db.db_models import (
+    DEFAULT_WORKSPACE_ID,
+    SqlPreference,
+    SqlProject,
+    current_workspace_id,
+)
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, open_envelope
 from omnigent.db.keyset import keyset_after
+from omnigent.db.preference_rows import insert_preference_row_if_missing, upsert_preference_row
 from omnigent.db.utils import (
     create_small_pool_engine,
     make_named_managed_session_maker,
@@ -58,21 +71,27 @@ from omnigent.factory.beta.kinds import (
     DEAD_LETTER_KIND_CODE,
     DOC_KINDS,
     EVENT_STREAMS,
+    ID,
     LEASE_QUEUE_CODE,
     QUEUES,
+    REVISION,
     DocKind,
     EventStream,
+    Scope,
     WorkQueue,
+    key_format,
 )
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
-#: Reserved project ids: the workspace's own scope, and the per-user scope, whose
-#: document keys start with the user's hash. Caps count per scope, so under
-#: USER_SCOPE they cover every user; a feature needing per-user caps enforces them.
+#: The workspace's own scope id, for documents no project owns.
 WORKSPACE_SCOPE = "0" * 32
-USER_SCOPE = "0" * 31 + "1"
+#: Each user's scope id is these 8 reserved bytes followed by 8 random bytes.
+USER_SCOPE_PREFIX = "0" * 15 + "1"
+#: Reserved scope ids start with one of these; a uuid4 project id never does.
+RESERVED_SCOPE_PREFIXES = ("0" * 16, USER_SCOPE_PREFIX)
 #: Largest page a read returns.
 PAGE_MAX = 100
 #: Most events one append writes.
@@ -104,14 +123,20 @@ SWEEP_PAGE_MAX = 100
 
 _HINT = "/*+ MAX_EXECUTION_TIME(1000) */"
 _TOTAL_KEY = b"total"
+_USER_SCOPE_KEY = "factory_user_scope"
+_USER_SCOPE_TTL_DAYS = 30
 _DAY_SECONDS = 86_400
 #: What reading a damaged row raises: ValueError for a bad envelope, JSON or UTF-8,
 #: ZstdError for a corrupt compression frame, the missing-cipher error for encrypted
 #: data, and RecursionError for JSON nested too deeply to parse.
 _UNREADABLE = (ValueError, zstandard.ZstdError, EnvelopeCipherUnavailableError, RecursionError)
 
+# Keyed by the item's queue code, then its id.
 _DEAD_LETTERS = DocKind(
-    code=DEAD_LETTER_KIND_CODE, cap=DEAD_LETTER_CAP, ttl_days=DEAD_LETTER_TTL_DAYS
+    code=DEAD_LETTER_KIND_CODE,
+    cap=DEAD_LETTER_CAP,
+    key=key_format(REVISION, ID),
+    ttl_days=DEAD_LETTER_TTL_DAYS,
 )
 
 _ItemT = TypeVar("_ItemT")
@@ -123,11 +148,27 @@ class BetaStoreError(ValueError):
 
 
 class BetaCapError(BetaStoreError):
-    """A new document would pass its kind's or its project's cap."""
+    """A new document would pass its kind's or its scope's cap.
+
+    :param limit: The limit's name: a kind's name, or ``"total"`` for the scope's.
+    :param cap: The limit.
+    """
+
+    def __init__(self, limit: str, cap: int) -> None:
+        what = "documents of all kinds" if limit == "total" else f"{limit} documents"
+        super().__init__(f"at most {cap:,} {what} in one project or scope")
+        self.limit, self.cap = limit, cap
 
 
 class BetaRateLimitError(BetaStoreError):
-    """This pod's write rate for the (project, kind) is spent."""
+    """This pod's write rate for the (scope, kind) is spent.
+
+    :param retry_after_seconds: Seconds until one more write fits.
+    """
+
+    def __init__(self, message: str, *, retry_after_seconds: int) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class BetaValueTooLargeError(BetaStoreError):
@@ -172,6 +213,20 @@ class QueueItem:
     payload: dict[str, Any]
     attempts: int
     created_at: int
+
+
+def is_reserved_scope(scope_id: str) -> bool:
+    """Whether *scope_id* (bare hex) is a reserved scope rather than a project's id."""
+    return scope_id.startswith(RESERVED_SCOPE_PREFIXES)
+
+
+def scope_of(scope_id: str) -> Scope | None:
+    """Which kind of scope *scope_id* (bare hex) is; ``None`` for an unassigned reserved id."""
+    if not is_reserved_scope(scope_id):
+        return Scope.PROJECT
+    if scope_id == WORKSPACE_SCOPE:
+        return Scope.WORKSPACE
+    return Scope.USER if scope_id.startswith(USER_SCOPE_PREFIX) else None
 
 
 def day_of(epoch_seconds: float) -> int:
@@ -220,10 +275,24 @@ def _project(value: str) -> str:
         raise BetaStoreError("not an id") from exc
 
 
-def _doc_kind(name: str) -> DocKind:
+def _doc_kind(name: str, scope_id: str) -> DocKind:
+    """The kind *name*, refused outside its declared scope."""
     if name not in DOC_KINDS:
         raise BetaStoreError(f"unknown document kind {name!r}")
-    return DOC_KINDS[name]
+    spec = DOC_KINDS[name]
+    if scope_of(scope_id) is not spec.scope:
+        raise BetaStoreError(f"{name} documents live only in a {spec.scope.value} scope")
+    return spec
+
+
+def _limit_name(code: int) -> str:
+    names = [name for name, kind in DOC_KINDS.items() if kind.code == code]
+    return names[0] if names else "dead_letter"
+
+
+def _retry_after(rate: float) -> int:
+    """Seconds until an empty bucket refilling at *rate* holds a token again."""
+    return max(1, math.ceil(1 / rate))
 
 
 def _stream(name: str) -> EventStream:
@@ -250,12 +319,20 @@ def _lease_pk(name: str) -> tuple[Any, ...]:
     )
 
 
-def _key(key: str) -> bytes:
+#: A key prefix may hold only characters some key format allows.
+_KEY_PREFIX = re.compile("[0-9A-Za-z_.:-]*")
+
+
+def _key(spec: DocKind, key: str) -> bytes:
+    """*key* as stored, refused unless it matches its kind's opaque key format."""
     raw = key.encode()
     if not raw:
         raise BetaStoreError("a document key can't be empty")
     if len(raw) > BETA_FACTORY_DOC_KEY_MAX_BYTES:
         raise BetaValueTooLargeError(f"a key is at most {BETA_FACTORY_DOC_KEY_MAX_BYTES} bytes")
+    if not spec.key.matches(key):
+        # The key isn't echoed: one that fails may hold text that must not be logged.
+        raise BetaStoreError(f"a key of this kind has the form {spec.key}")
     return raw
 
 
@@ -306,6 +383,21 @@ def _opened_lease(stored: bytes) -> dict[str, Any] | None:
     ):
         return None
     return lease
+
+
+def _opened_attention(stored: bytes) -> dict[str, Any] | None:
+    attention = _opened(stored)
+    if (
+        attention is None
+        or attention["v"] != 1
+        or not isinstance(attention.get("project_id"), str)
+        or not isinstance(attention.get("message_id"), str)
+        or not isinstance(attention.get("status"), str)
+        or type(attention.get("generation")) is not int
+        or attention["generation"] < 0
+    ):
+        return None
+    return attention
 
 
 def _doc_pk(workspace: int, project: str, code: int, key: bytes) -> tuple[Any, ...]:
@@ -366,6 +458,69 @@ class SqlAlchemyBetaFactoryStore:
         """Close the beta pool's connections."""
         self._engine.dispose()
 
+    def get_user_scope(self, user_id: str | None) -> str | None:
+        """Read the caller's stored scope, without creating one when it is missing.
+
+        Callers pass only the authenticated user or an event's owner, after checking
+        the project's opt-in. ``None`` uses the single-user preference namespace.
+        The beta gate checks the account of the current request or hook, so a hook
+        must run in the event owner's account scope before it calls this method.
+        """
+        if not self._gate(USER_SCOPE_PREFIX + "0" * 16):
+            return None
+        with self._session("get_user_scope") as session:
+            scope = session.execute(
+                select(SqlPreference.value).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == (RESERVED_USER_LOCAL if user_id is None else user_id),
+                    SqlPreference.key == _USER_SCOPE_KEY,
+                )
+            ).scalar_one_or_none()
+        if isinstance(scope, str) and re.fullmatch(USER_SCOPE_PREFIX + r"[0-9a-f]{16}", scope):
+            return scope
+        return None
+
+    def ensure_user_scope(self, user_id: str | None) -> str | None:
+        """Return the caller's scope, creating it on their first write.
+
+        Returns None while the beta gate is closed.
+
+        Use :meth:`get_user_scope` for reads and check the project's opt-in first.
+        The beta gate checks the account of the current request or hook, so a hook
+        must run in the event owner's account scope before it calls this method.
+        """
+        scope = self.get_user_scope(user_id)
+        if scope is not None:
+            return scope
+        if not self._gate(USER_SCOPE_PREFIX + "0" * 16):
+            return None
+        scope = USER_SCOPE_PREFIX + secrets.token_bytes(8).hex()
+
+        def write(session: Session) -> str:
+            require_active_account(session, user_id)
+            preference_user = RESERVED_USER_LOCAL if user_id is None else user_id
+            insert_preference_row_if_missing(
+                session, user_id=preference_user, key=_USER_SCOPE_KEY, value=scope
+            )
+            saved = session.scalar(
+                select(SqlPreference.value)
+                .where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user,
+                    SqlPreference.key == _USER_SCOPE_KEY,
+                )
+                .with_for_update()
+            )
+            if isinstance(saved, str) and re.fullmatch(USER_SCOPE_PREFIX + r"[0-9a-f]{16}", saved):
+                return saved
+            # Only a malformed existing preference is replaced, under the row lock.
+            upsert_preference_row(
+                session, user_id=preference_user, key=_USER_SCOPE_KEY, value=scope
+            )
+            return scope
+
+        return self._write("create_user_scope", write)
+
     # ── Documents ───────────────────────────────────────────────────────────
 
     def put_doc(self, project_id: str, kind: str, key: str, payload: dict[str, Any]) -> bool:
@@ -377,14 +532,19 @@ class SqlAlchemyBetaFactoryStore:
         :raises BetaCapError: When a new key would pass a cap. Don't retry it in a loop.
         :raises BetaValueTooLargeError: When the key or stored payload is too large.
         """
-        project, spec, raw_key = _project(project_id), _doc_kind(kind), _key(key)
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key = _key(spec, key)
         _require_version(payload)
         if not self._gate(project):
             return False
         workspace = current_workspace_id()
         bucket = ("doc", workspace, project, spec.code)
         if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
-            raise BetaRateLimitError(f"too many {kind} writes for this project")
+            raise BetaRateLimitError(
+                f"too many {kind} writes for this project or scope",
+                retry_after_seconds=_retry_after(spec.writes_per_second),
+            )
         now = int(self._clock())
 
         def write(session: Session) -> None:
@@ -397,9 +557,90 @@ class SqlAlchemyBetaFactoryStore:
             raise
         return True
 
+    def put_attention(
+        self,
+        project_id: str,
+        owner_id: str | None,
+        session_id: str,
+        message_id: str,
+        status: str,
+        *,
+        generation: int,
+    ) -> bool:
+        """Mark a session once per latest user message, evicting the oldest at 500.
+
+        The caller checks the event owner's flag first. This operation asks the
+        project's gate, so the hook does not depend on the account of the thread it runs on.
+        The kind counter serializes eviction and insertion across workers.
+        ``generation`` is the captured exclusive transcript position; older events are ignored.
+        """
+        project = _project(project_id)
+        if not self._gate(project):
+            return False
+        scope = self.ensure_user_scope(owner_id)
+        if scope is None:
+            return False
+        spec = _doc_kind("attention", scope)
+        key = _key(spec, session_id)
+        workspace, now = current_workspace_id(), int(self._clock())
+        table = SqlBetaFactoryDoc
+
+        def write(session: Session) -> bool:
+            counter_pk = _doc_pk(workspace, scope, COUNTER_KIND_CODE, spec.code.to_bytes(2, "big"))
+            counter = session.execute(
+                select(table.payload).where(*counter_pk).with_for_update()
+            ).first()
+            if counter is None:
+                self._count(session, workspace, scope, spec, 0, now)
+            pk = _doc_pk(workspace, scope, spec.code, key)
+            found = session.execute(
+                select(type_coerce(table.payload, LargeBinary)).where(*pk).with_for_update()
+            ).first()
+            previous = _opened_attention(found[0]) if found is not None else None
+            if previous is not None and (
+                previous.get("message_id") == message_id or previous["generation"] >= generation
+            ):
+                return False
+            bucket = ("doc", workspace, scope, spec.code)
+            if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
+                raise BetaRateLimitError(
+                    "too many attention writes for this user",
+                    retry_after_seconds=_retry_after(spec.writes_per_second),
+                )
+            if found is None and counter is not None and counter.payload.get("n", 0) >= spec.cap:
+                oldest = session.execute(
+                    select(table.doc_key)
+                    .where(
+                        table.workspace_id == workspace,
+                        table.project_id == scope,
+                        table.kind == spec.code,
+                    )
+                    .order_by(table.updated_at, table.doc_key)
+                    .limit(1)
+                    .with_for_update()
+                ).first()
+                if oldest is not None:
+                    session.execute(
+                        delete(table).where(*_doc_pk(workspace, scope, spec.code, oldest.doc_key))
+                    )
+                    self._count(session, workspace, scope, spec, -1, now)
+            payload = {
+                "v": 1,
+                "project_id": project,
+                "message_id": message_id,
+                "status": status,
+                "generation": generation,
+            }
+            self._upsert(session, workspace, scope, spec, key, now, lambda _: payload)
+            return True
+
+        return self._write("put_attention", write)
+
     def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
         """The document, or ``None`` when missing, unreadable or gated off."""
-        project, spec, raw_key = _project(project_id), _doc_kind(kind), _key(key)
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key = _key(spec, key)
         if not self._gate(project):
             return None
         stmt = select(*_DOC_COLUMNS).where(
@@ -419,7 +660,10 @@ class SqlAlchemyBetaFactoryStore:
         limit: int = 50,
     ) -> Page[Doc]:
         """A kind's documents in key order, optionally only keys starting with *prefix*."""
-        project, spec, limit = _project(project_id), _doc_kind(kind), _limit(limit)
+        project, limit = _project(project_id), _limit(limit)
+        spec = _doc_kind(kind, project)
+        if not _KEY_PREFIX.fullmatch(prefix):
+            raise BetaStoreError("a key prefix holds only characters keys may hold")
         if not self._gate(project):
             return Page([])
         key = SqlBetaFactoryDoc.doc_key
@@ -452,7 +696,9 @@ class SqlAlchemyBetaFactoryStore:
 
         :returns: Whether it existed; ``False`` when gated off.
         """
-        project, spec, raw_key = _project(project_id), _doc_kind(kind), _key(key)
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key = _key(spec, key)
         if not self._gate(project):
             return False
         workspace = current_workspace_id()
@@ -576,8 +822,13 @@ class SqlAlchemyBetaFactoryStore:
 
         Not gated: it runs when the project is deleted. Events go first, then
         documents, with the counters last. Callers loop, pacing, until it returns 0.
+        Run the kinds' cleaners (``omnigent.factory.beta.cleanup``) first.
+
+        :raises BetaStoreError: For a reserved scope, which no project delete removes.
         """
         project, workspace = _project(project_id), current_workspace_id()
+        if is_reserved_scope(project):
+            raise BetaStoreError("a reserved scope isn't a project")
         tables: tuple[tuple[Any, tuple[Any, ...], tuple[Any, ...]], ...] = (
             (
                 SqlBetaFactoryEvent,
@@ -612,6 +863,53 @@ class SqlAlchemyBetaFactoryStore:
                 return deleted
         return 0
 
+    def delete_with_reverse_docs(
+        self, project_id: str, kind: str, *, reverse_kind: str, key_field: str
+    ) -> int:
+        """Delete up to :data:`DELETE_BATCH` of a project's *kind* documents, each with the
+        workspace-scope *reverse_kind* document its payload's *key_field* names.
+
+        Each batch is one transaction, so a reverse document never outlives the document
+        that points at it. A reverse document goes only while its payload's
+        ``project_id`` is this project's, so a claim another project has taken since
+        stays. Not gated: it runs when the project is deleted.
+
+        :returns: How many *kind* documents went; callers loop until it returns 0.
+        """
+        project, workspace = _project(project_id), current_workspace_id()
+        source, reverse = _doc_kind(kind, project), _doc_kind(reverse_kind, WORKSPACE_SCOPE)
+        docs, now = SqlBetaFactoryDoc, int(self._clock())
+        batch = (
+            select(*_DOC_COLUMNS)
+            .where(docs.workspace_id == workspace, docs.project_id == project)
+            .where(docs.kind == source.code)
+            .order_by(docs.doc_key)
+            .limit(DELETE_BATCH)
+            .with_for_update()
+        )
+        raw_payload = type_coerce(docs.payload, LargeBinary)
+
+        def write(session: Session) -> int:
+            rows = list(session.execute(batch))
+            for row in rows:
+                target = (_opened(row[1]) or {}).get(key_field)
+                if isinstance(target, str) and reverse.key.matches(target):
+                    pk = _doc_pk(workspace, WORKSPACE_SCOPE, reverse.code, target.encode())
+                    found = session.execute(select(raw_payload).where(*pk).with_for_update())
+                    claim = found.first()
+                    if (
+                        claim is not None
+                        and (_opened(claim[0]) or {}).get("project_id") == project
+                    ):
+                        session.execute(delete(docs).where(*pk))
+                        self._count(session, workspace, WORKSPACE_SCOPE, reverse, -1, now)
+                pk = _doc_pk(workspace, project, source.code, row.doc_key)
+                session.execute(delete(docs).where(*pk))
+                self._count(session, workspace, project, source, -1, now)
+            return len(rows)
+
+        return self._write("delete_docs_with_reverse", write)
+
     # ── Queue ───────────────────────────────────────────────────────────────
 
     def enqueue(
@@ -629,7 +927,10 @@ class SqlAlchemyBetaFactoryStore:
         workspace = current_workspace_id()
         bucket = ("queue", workspace, project, spec.code)
         if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
-            raise BetaRateLimitError(f"too many {queue} items for this project")
+            raise BetaRateLimitError(
+                f"too many {queue} items for this project",
+                retry_after_seconds=_retry_after(spec.writes_per_second),
+            )
         now, item_id = int(self._clock()), uuid.uuid4().hex
 
         def write(session: Session) -> None:
@@ -831,10 +1132,9 @@ class SqlAlchemyBetaFactoryStore:
     def purge_steps(self) -> list[Callable[[], int]]:
         """The purge's steps; each call deletes up to :data:`DELETE_BATCH` expired rows.
 
-        Expired documents first, then events past the longest TTL and abandoned
-        worker leases. Per-stream
-        expiry requires a stream-led index and is deferred. Each runs across workspaces
-        over a purge index, so
+        Expired documents first, then each stream's events past its TTL, then any
+        event past the longest TTL and abandoned worker leases. Each runs across
+        workspaces over a purge index, so
         its lease must sit in one fixed workspace, ``DEFAULT_WORKSPACE_ID`` (0), for
         every pod to contend for it; :func:`~omnigent.factory.beta.workers.run_purge`
         takes it there. Not gated: retention runs while Factory is off.
@@ -843,7 +1143,8 @@ class SqlAlchemyBetaFactoryStore:
         longest = max([UNKNOWN_STREAM_TTL_DAYS, *(stream.ttl_days for stream in streams)])
         return [
             self._purge_documents,
-            partial(self._purge_events, longest),
+            *(partial(self._purge_events, stream.code, stream.ttl_days) for stream in streams),
+            partial(self._purge_events, None, longest),
             self._purge_worker_leases,
         ]
 
@@ -879,9 +1180,24 @@ class SqlAlchemyBetaFactoryStore:
         """Delete a batch of expired documents and move their counters down with them."""
         docs, now = SqlBetaFactoryDoc, int(self._clock())
         key = (docs.workspace_id, docs.project_id, docs.kind, docs.doc_key)
+        remaining = docs.__table__.alias("remaining_documents")
+        has_documents = (
+            select(1)
+            .where(
+                remaining.c.workspace_id == docs.workspace_id,
+                remaining.c.project_id == docs.project_id,
+                remaining.c.kind != COUNTER_KIND_CODE,
+            )
+            .exists()
+        )
+        # Keep counters until their scope's documents are gone. A rewrite between
+        # purge batches must still find its document counted under the caps.
         batch = (
             select(*key)
-            .where(docs.expires_day < day_of(now))
+            .where(
+                docs.expires_day < day_of(now),
+                or_(docs.kind != COUNTER_KIND_CODE, ~has_documents),
+            )
             .order_by(docs.expires_day, *key)
             .limit(DELETE_BATCH)
             .with_for_update(skip_locked=True)
@@ -893,6 +1209,8 @@ class SqlAlchemyBetaFactoryStore:
                 session.execute(delete(docs).where(tuple_(*key).in_(rows)))
             per_project: defaultdict[tuple[int, str], Counter[int]] = defaultdict(Counter)
             for workspace, project, kind, _ in rows:
+                if kind == COUNTER_KIND_CODE:
+                    continue
                 per_project[(workspace, project)][kind] += 1
             for (workspace, project), kinds in sorted(per_project.items()):
                 for code, count in sorted(kinds.items()):
@@ -904,12 +1222,14 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("purge_documents", write)
 
-    def _purge_events(self, ttl_days: int) -> int:
-        """Delete a batch across all streams older than *ttl_days*."""
+    def _purge_events(self, stream: int | None, ttl_days: int) -> int:
+        """Delete a batch of events older than *ttl_days*, of one stream or of any."""
         events = SqlBetaFactoryEvent
         key = (events.day, events.workspace_id, events.project_id, events.stream, events.id)
         batch = select(*key).prefix_with(_HINT, dialect="mysql")
         batch = batch.where(events.day < day_of(self._clock()) - ttl_days)
+        if stream is not None:
+            batch = batch.where(events.stream == stream)
         batch = batch.order_by(*key).limit(DELETE_BATCH)
 
         def write(session: Session) -> int:
@@ -956,7 +1276,7 @@ class SqlAlchemyBetaFactoryStore:
                 ids = [
                     project
                     for owner, project in page
-                    if owner == workspace and project not in (WORKSPACE_SCOPE, USER_SCOPE)
+                    if owner == workspace and not is_reserved_scope(project)
                 ]
                 existing = select(SqlProject.id).where(
                     SqlProject.workspace_id == workspace, SqlProject.id.in_(ids)
@@ -1007,6 +1327,8 @@ class SqlAlchemyBetaFactoryStore:
         expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
         values = {"payload": payload, "updated_at": now, "expires_day": expires}
         if found is not None:
+            if spec.scope is Scope.USER:
+                self._count(session, workspace, project, spec, 0, now)
             session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
             return
         self._count(session, workspace, project, spec, 1, now)
@@ -1040,12 +1362,28 @@ class SqlAlchemyBetaFactoryStore:
     ) -> None:
         pk = _doc_pk(workspace, project, COUNTER_KIND_CODE, key)
         found = session.execute(
-            select(SqlBetaFactoryDoc.payload).where(*pk).with_for_update()
+            select(SqlBetaFactoryDoc.payload, SqlBetaFactoryDoc.expires_day)
+            .where(*pk)
+            .with_for_update()
         ).first()
+        user = scope_of(project) is Scope.USER
+        if user and found is None and delta < 0:
+            return
         count = max(0, int(found.payload.get("n", 0)) if found is not None else 0) + delta
         if cap is not None and delta > 0 and count > cap:
-            raise BetaCapError(f"at most {cap} documents ({key.hex()} counter)")
-        values = {"payload": {"v": 1, "n": max(0, count)}, "updated_at": now}
+            limit = "total" if key == _TOTAL_KEY else _limit_name(int.from_bytes(key, "big"))
+            raise BetaCapError(limit, cap)
+        expires = None
+        if user:
+            if delta >= 0:
+                expires = day_of(now) + _USER_SCOPE_TTL_DAYS
+            elif found is not None:
+                expires = found.expires_day
+        values = {
+            "payload": {"v": 1, "n": max(0, count)},
+            "updated_at": now,
+            "expires_day": expires,
+        }
         if found is not None:
             session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
             return
@@ -1055,7 +1393,6 @@ class SqlAlchemyBetaFactoryStore:
                 project_id=project,
                 kind=COUNTER_KIND_CODE,
                 doc_key=key,
-                expires_day=None,
                 **values,
             )
         )
