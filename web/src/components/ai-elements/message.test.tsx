@@ -657,24 +657,21 @@ it.each([
   ["opens it once drawn", <svg id="mermaid-late" />, 0, true],
   ["lapses if it draws much later", <svg id="mermaid-late" />, PENDING_FULLSCREEN_MS, false],
   ["stays closed when it fails to draw", <div data-testid="mermaid-error" />, 0, false],
-])(
-  "a fullscreen click before the diagram draws %s",
-  async (_case, drawn, delayMs, opens) => {
-    vi.useFakeTimers();
-    try {
-      const { rerender } = render(<MermaidBlock block={<div />} />);
-      fireEvent.click(screen.getByTitle("View fullscreen"));
-      expect(screen.queryByTitle("Exit fullscreen")).toBeNull();
+])("a fullscreen click before the diagram draws %s", async (_case, drawn, delayMs, opens) => {
+  vi.useFakeTimers();
+  try {
+    const { rerender } = render(<MermaidBlock block={<div />} />);
+    fireEvent.click(screen.getByTitle("View fullscreen"));
+    expect(screen.queryByTitle("Exit fullscreen")).toBeNull();
 
-      act(() => vi.advanceTimersByTime(delayMs));
-      rerender(<MermaidBlock block={drawn} />);
-      await act(async () => {});
-      expect(screen.queryByTitle("Exit fullscreen") !== null).toBe(opens);
-    } finally {
-      vi.useRealTimers();
-    }
-  },
-);
+    act(() => vi.advanceTimersByTime(delayMs));
+    rerender(<MermaidBlock block={drawn} />);
+    await act(async () => {});
+    expect(screen.queryByTitle("Exit fullscreen") !== null).toBe(opens);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("drops a pending fullscreen click once another diagram's view opens", async () => {
   const diagrams = (first: ReactNode) => (
