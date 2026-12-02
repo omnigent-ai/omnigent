@@ -2681,10 +2681,27 @@ def create_app(
 
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
+        launch_pricing_cleanup_task: asyncio.Task[None] | None = None
+        if conversation_store.launch_pricing is not None and artifact_store is not None:
+            from omnigent.server.launch_pricing import (
+                LaunchPricingService,
+                run_launch_pricing_cleanup,
+            )
+
+            launch_pricing_cleanup_task = asyncio.create_task(
+                run_launch_pricing_cleanup(
+                    LaunchPricingService(conversation_store.launch_pricing, artifact_store)
+                ),
+                name="launch-pricing-artifact-cleanup",
+            )
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if launch_pricing_cleanup_task is not None:
+                launch_pricing_cleanup_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await launch_pricing_cleanup_task
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()

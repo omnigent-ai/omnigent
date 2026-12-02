@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import dataclasses
 import json
 import os
 import shutil
@@ -4523,13 +4524,204 @@ async def test_late_interrupt_failure_preserves_a_connected_replacement() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    "transport_kind",
+    [
+        "static",
+        "dynamic",
+        "other-endpoint",
+        "other-secret",
+        "other-options",
+        "unbrokered",
+        "rotation-during-connect",
+        "options-during-connect",
+        "profile",
+        "static-profile",
+        "derived-profile",
+        "other-profile",
+        "unmarked-profile",
+        "untrusted-profile",
+        "profile-during-connect",
+        "profile-resolver-during-connect",
+    ],
+)
+async def test_connected_pricing_requires_applied_broker_authority(
+    monkeypatch: pytest.MonkeyPatch, transport_kind: str
+) -> None:
+    from omnigent.inner import claude_model_access as model_access
+    from omnigent.inner import claude_sdk_executor as ex
+    from omnigent.inner.model_auth import _TrustedExecutable
+    from omnigent.launch_pricing import PricingTransport
+
+    endpoint, secret = "https://provider.example/v1", "test-provider-key"
+    profile = "selected-profile" if "profile" in transport_kind else None
+    command = (
+        "test-profile-helper"
+        if profile is not None and transport_kind != "static-profile"
+        else f"printf %s {secret}"
+        if transport_kind != "dynamic"
+        else "test-token-helper"
+    )
+    mint = AsyncMock()
+    if profile is not None:
+        executable = _TrustedExecutable(Path("/trusted/profile-auth"), (1, 2))
+        monkeypatch.setattr(model_access, "_resolve_auth_executable", lambda: executable)
+        monkeypatch.setattr(model_access, "_pin_auth_python_runtime", lambda value: value)
+        monkeypatch.setattr(model_access, "mint_profile_token", mint)
+    if transport_kind == "derived-profile":
+        monkeypatch.setattr(
+            ex,
+            "_resolve_gateway_env",
+            lambda *_args, **_kwargs: {
+                "ANTHROPIC_BASE_URL": endpoint,
+                model_access.HELPER_ENV: "derived-profile-helper",
+            },
+        )
+    executor = ex.ClaudeSDKExecutor(
+        gateway=True,
+        base_url_override=None if transport_kind == "derived-profile" else endpoint,
+        gateway_auth_command=None if transport_kind == "derived-profile" else command,
+        databricks_profile=profile,
+    )
+    if profile is not None:
+        access = model_access.resolve_claude_model_access(
+            {"ANTHROPIC_BASE_URL": endpoint, model_access.HELPER_ENV: command},
+            databricks_profile="other-profile" if transport_kind == "other-profile" else profile,
+        )
+        if transport_kind == "unmarked-profile":
+            access = dataclasses.replace(access, credential=lambda: secret)
+        elif transport_kind == "untrusted-profile":
+            access = dataclasses.replace(access, auth_executable=None)
+    else:
+        access = ex.ClaudeModelAccess(
+            base_url="https://other.example/v1"
+            if transport_kind == "other-endpoint"
+            else endpoint,
+            auth_header="authorization",
+            credential=lambda: secret,
+            static_credential_value="other-key" if transport_kind == "other-secret" else secret,
+        )
+    if transport_kind != "unbrokered":
+        executor._prepared_cli = ex.PreparedClaudeCli(
+            cli_path=None,
+            enable_native_tools=True,
+            sandboxed=True,
+            model_access=access,
+            _egress_handle=Mock(auth_token=None),
+        )
+    else:
+        monkeypatch.setattr(executor, "_route_options_through_gateway_shim", AsyncMock())
+    sdk = _sdk_types()
+    connected = asyncio.Event()
+    release = asyncio.Event()
+
+    class Client(_SDKClient):
+        async def connect(self):
+            connected.set()
+            await release.wait()
+            if transport_kind == "rotation-during-connect":
+                access._adopt_credential(
+                    ex.ClaudeModelAccess(
+                        base_url=endpoint,
+                        auth_header="authorization",
+                        credential=lambda: "new-key",
+                        static_credential_value="new-key",
+                    )
+                )
+            elif transport_kind == "options-during-connect":
+                self.options.env["ANTHROPIC_BASE_URL"] = "https://other.example/v1"
+            elif transport_kind == "profile-during-connect":
+                access._adopt_credential(
+                    model_access.resolve_claude_model_access(
+                        {"ANTHROPIC_BASE_URL": endpoint, model_access.HELPER_ENV: command},
+                        databricks_profile="other-profile",
+                    )
+                )
+            elif transport_kind == "profile-resolver-during-connect":
+                access._adopt_credential(dataclasses.replace(access, credential=lambda: secret))
+
+        async def set_model(self, _model):
+            return None
+
+    sdk.ClaudeSDKClient = Client
+    options = sdk.ClaudeAgentOptions(
+        env={
+            "ANTHROPIC_BASE_URL": (
+                "https://other.example/v1" if transport_kind == "other-options" else endpoint
+            ),
+            "ANTHROPIC_AUTH_TOKEN": access.placeholder,
+        }
+    )
+    issuer = ex.RuntimeConnectionIssuer()
+    challenge = "ab" * 32
+    task = asyncio.create_task(
+        executor._get_or_create_client_state(
+            sdk, session_key="session", options=options, model=None, runtime_connections=issuer
+        )
+    )
+    try:
+        async with asyncio.timeout(5):
+            await connected.wait()
+            assert not executor._clients and issuer._sequence == 0
+            release.set()
+            state = await task
+        connection = state.runtime_connection
+        assert connection is not None
+        transport = connection.pricing_transport
+        assert (transport is not None) is (
+            transport_kind in {"static", "static-profile", "profile", "derived-profile"}
+        )
+        assert issuer.pricing_receipt(connection, challenge) is None
+        issuer.negotiate_pricing(challenge)
+        receipt = issuer.pricing_receipt(connection, challenge)
+        assert (receipt is not None) is (transport is not None)
+        if receipt is not None:
+            expected = PricingTransport(
+                "claude-sdk",
+                "" if transport_kind == "derived-profile" else endpoint,
+                "" if transport_kind == "derived-profile" else command,
+                databricks_profile=profile,
+            )
+            assert receipt.transport_digest == expected.fingerprint(challenge)
+            serialized = receipt.model_dump_json()
+            assert secret not in serialized and endpoint not in serialized
+            assert secret not in repr(connection)
+            if profile is not None:
+                assert profile not in serialized and profile not in repr(connection)
+            assert issuer.pricing_receipt(connection, "cd" * 32) is None
+
+        options.env.clear()
+        executor._extra_env["ANTHROPIC_BASE_URL"] = "https://later.example/v1"
+        reused = await executor._get_or_create_client_state(
+            sdk,
+            session_key="session",
+            options=options,
+            model="later-model",
+            runtime_connections=issuer,
+        )
+        assert reused is state and reused.runtime_connection is connection
+        assert reused.runtime_connection.pricing_transport is transport
+        assert issuer.pricing_receipt(connection, challenge) == receipt
+        mint.assert_not_awaited()
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await executor.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize("shared_issuer", [False, True])
 async def test_runtime_connections_follow_connected_clients_and_survive_model_changes(
     monkeypatch: pytest.MonkeyPatch,
+    shared_issuer: bool,
 ) -> None:
     from omnigent.inner import claude_sdk_executor as ex
 
     connections = Mock(wraps=ex.ExecutorRuntimeConnection)
-    monkeypatch.setattr(ex, "ExecutorRuntimeConnection", connections)
+    monkeypatch.setattr("omnigent.inner.executor.ExecutorRuntimeConnection", connections)
     connected: list[_SDKClient] = []
 
     class Client(_SDKClient):
@@ -4545,18 +4737,24 @@ async def test_runtime_connections_follow_connected_clients_and_survive_model_ch
     sdk.ClaudeSDKClient = Client
     executor = ex.ClaudeSDKExecutor()
     replacement = ex.ClaudeSDKExecutor()
+    issuer = ex.RuntimeConnectionIssuer() if shared_issuer else None
     options = sdk.ClaudeAgentOptions()
     assert not executor._clients and connections.call_count == 0
     try:
         first = await executor._get_or_create_client(
-            sdk, session_key="first", options=options, model=None
+            sdk, session_key="first", options=options, model=None, runtime_connections=issuer
         )
         original = executor._clients["first"].runtime_connection
         assert original is not None and original.harness == "claude-sdk"
         assert original.session_key == "first"
+        assert original.sequence == 1 and original.issuer_id is not None
         assert (
             await executor._get_or_create_client(
-                sdk, session_key="first", options=options, model="example-model"
+                sdk,
+                session_key="first",
+                options=options,
+                model="example-model",
+                runtime_connections=issuer,
             )
             is first
         )
@@ -4564,20 +4762,26 @@ async def test_runtime_connections_follow_connected_clients_and_survive_model_ch
         first.set_model.assert_awaited_once_with("example-model")
 
         await executor._get_or_create_client(
-            sdk, session_key="second", options=options, model=None
+            sdk, session_key="second", options=options, model=None, runtime_connections=issuer
         )
         sibling = executor._clients["second"].runtime_connection
         assert sibling is not None and sibling.session_key == "second"
         await executor.close_session("first")
-        await executor._get_or_create_client(sdk, session_key="first", options=options, model=None)
+        await executor._get_or_create_client(
+            sdk, session_key="first", options=options, model=None, runtime_connections=issuer
+        )
         relaunched = executor._clients["first"].runtime_connection
         await replacement._get_or_create_client(
-            sdk, session_key="first", options=options, model=None
+            sdk, session_key="first", options=options, model=None, runtime_connections=issuer
         )
         replaced = replacement._clients["first"].runtime_connection
         assert relaunched is not None and replaced is not None
         assert len({item.id for item in [original, sibling, relaunched, replaced]}) == 4
         assert connections.call_count == len(connected) == 4
+        assert [item.sequence for item in [original, sibling, relaunched]] == [1, 2, 3]
+        assert {item.issuer_id for item in [original, sibling, relaunched]} == {original.issuer_id}
+        assert replaced.sequence == (4 if shared_issuer else 1)
+        assert (replaced.issuer_id == original.issuer_id) is shared_issuer
     finally:
         await executor.close()
         await replacement.close()
@@ -4595,7 +4799,7 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_timeout(monke
 
     monkeypatch.setattr(cse, "_CONNECT_TIMEOUT_SECONDS", 0.2)
     connections = Mock(wraps=cse.ExecutorRuntimeConnection)
-    monkeypatch.setattr(cse, "ExecutorRuntimeConnection", connections)
+    monkeypatch.setattr("omnigent.inner.executor.ExecutorRuntimeConnection", connections)
 
     class _StubClient:
         def __init__(self, options, transport=None) -> None:
@@ -6136,8 +6340,8 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_error() -> No
     options = ClaudeAgentOptions()
 
     with (
-        patch.object(
-            ex, "ExecutorRuntimeConnection", wraps=ex.ExecutorRuntimeConnection
+        patch(
+            "omnigent.inner.executor.ExecutorRuntimeConnection", wraps=ex.ExecutorRuntimeConnection
         ) as connections,
         pytest.raises(RuntimeError) as excinfo,
     ):

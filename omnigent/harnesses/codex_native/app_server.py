@@ -74,6 +74,14 @@ from omnigent.harnesses.codex_native.launch_args import (
     without_codex_config_profile,
     without_codex_positional_prompt,
 )
+from omnigent.harnesses.codex_native.pricing import (
+    NATIVE_CODEX_FRESH_START_MATCHER,
+    NativeCodexFreshStartHook,
+    NativeCodexPricingCandidate,
+    NativeCodexPricingOwner,
+    NativeCodexUsageBaseline,
+    NativeCodexUsageEvent,
+)
 from omnigent.harnesses.codex_native.process_registry import (
     CodexNativeProcessOwnerLock,
     acquire_codex_native_process_owner_lock,
@@ -119,6 +127,7 @@ from omnigent.inner.databricks_executor import (
     _databricks_gateway_host,
     _read_databrickscfg_host,
 )
+from omnigent.launch_pricing import LaunchPricingIdentity
 from omnigent.models.codex_model_vocabulary import codex_spawn_model
 from omnigent.native import native_bridge_common, policy_allow_cache
 from omnigent.process_logging import (
@@ -1318,19 +1327,162 @@ class CodexAppServerClient:
         *,
         ws_url: str | None = None,
         client_name: str = "omnigent",
+        pricing_owner: NativeCodexPricingOwner | None = None,
     ) -> None:
         if socket_path is None and ws_url is None:
             raise ValueError("CodexAppServerClient requires socket_path or ws_url")
         self._socket_path = socket_path
         self._ws_url = ws_url
         self._client_name = client_name
+        self._pricing_owner = pricing_owner
         self._ws: ClientConnection | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._pending_requests: dict[int, asyncio.Future[CodexMessage]] = {}
         # ``None`` marks the end of the event stream (reader exited).
         self._events: asyncio.Queue[CodexMessage | None] = asyncio.Queue()
+        self._event_observers: dict[object, Callable[[CodexMessage], None]] = {}
         self._next_id = 1
         self._subscribed_thread_ids: set[str] = set()
+        self._initial_pricing_lock = asyncio.Lock()
+
+    def bind_pricing_owner(self, owner: NativeCodexPricingOwner) -> None:
+        """Bind the original process authority before opening its event connection."""
+        if self._ws is not None:
+            raise RuntimeError("Native pricing must be bound before connecting")
+        if self._pricing_owner is not None and self._pricing_owner is not owner:
+            raise ValueError("Native pricing owner cannot be replaced")
+        self._pricing_owner = owner
+
+    def observe_initial_tui_thread(self, event: CodexMessage) -> None:
+        """Witness creation by the runner's controlled fresh TUI on this connection."""
+        owner = self._pricing_owner
+        if (
+            not isinstance(owner, NativeCodexPricingOwner)
+            or not owner._publisher_live()
+            or owner._primary_thread_id is not None
+            or self._ws is None
+            or event.get("method") != "thread/started"
+        ):
+            return
+        params = event.get("params")
+        thread = params.get("thread") if isinstance(params, dict) else None
+        if not isinstance(thread, dict):
+            return
+        thread_id = thread.get("id")
+        status = thread.get("status")
+        response = {"result": {"thread": thread}}
+        if not isinstance(thread_id, str) or not thread_id:
+            return
+        matched = owner._matches_thread(thread_id, response)
+        _logger.debug(
+            "Native fresh TUI pricing witness: empty=%s idle=%s matched=%s",
+            thread.get("turns") == [],
+            isinstance(status, dict) and status.get("type") == "idle",
+            matched,
+        )
+        if (
+            thread.get("turns") == []
+            and isinstance(status, dict)
+            and status.get("type") == "idle"
+            and matched
+        ):
+            owner.note_fresh_thread(thread_id)
+            owner.confirm_thread(thread_id, response)
+            owner.bind_primary_thread(thread_id)
+
+    async def publish_initial_pricing(self) -> None:
+        """Confirm a controlled fresh boundary or observe complete zero counters."""
+        owner = self._pricing_owner
+        _logger.debug(
+            "Native initial pricing source: owner=%s connected=%s",
+            isinstance(owner, NativeCodexPricingOwner),
+            self._ws is not None,
+        )
+        if not isinstance(owner, NativeCodexPricingOwner) or self._ws is None:
+            return
+        capture = None
+        try:
+            async with asyncio.timeout(3.0), self._initial_pricing_lock:
+                thread_id = owner._primary_thread_id
+                if thread_id is not None and owner._publisher_live():
+                    binding = owner._confirmations.get(thread_id)
+                    if owner._usage_modes.get(
+                        (owner._publisher_session or "", thread_id)
+                    ) == "legacy" or (
+                        binding is not None and binding.invocation_id in owner._usage_contexts
+                    ):
+                        return
+                    if owner._baselines.get(thread_id) == NativeCodexUsageBaseline(0, 0, 0):
+                        response = await self.request(
+                            "thread/resume", {"threadId": thread_id, "excludeTurns": False}
+                        )
+                        binding = owner.confirm_thread(thread_id, response)
+                        if binding is not None:
+                            await owner.publish_thread(binding)
+                        return
+                capture = await owner.begin_initial_usage()
+                _logger.debug(
+                    "Native initial pricing admission: capture=%s primary=%s publisher=%s "
+                    "current=%s sealed=%s prior_capture=%s legacy=%s",
+                    capture is not None,
+                    owner._primary_thread_id is not None,
+                    owner._publisher is not None,
+                    owner._publisher_live(),
+                    owner._primary_thread_id in owner._baselines,
+                    owner._primary_thread_id in owner._resume_captures,
+                    owner._usage_modes.get(
+                        (owner._publisher_session or "", owner._primary_thread_id or "")
+                    )
+                    == "legacy",
+                )
+                if capture is None:
+                    return
+                with self.observe_events(capture.observe):
+                    # Including history requests the native token-counter replay.
+                    response = await self.request(
+                        "thread/resume", {"threadId": capture.thread_id, "excludeTurns": False}
+                    )
+                    binding = owner.confirm_thread(capture.thread_id, response)
+                    baseline = await capture.wait_initial_zero() if binding is not None else None
+                    _logger.debug(
+                        "Native initial pricing snapshot: matched=%s observed=%s raw=%s zero=%s",
+                        binding is not None,
+                        capture._observed,
+                        capture._baseline.as_report() if capture._baseline is not None else None,
+                        baseline is not None,
+                    )
+                    owner.finish_resume_usage(capture, baseline)
+                    binding = owner.confirm_thread(capture.thread_id, response)
+                    if binding is not None and baseline is not None:
+                        context_id = await owner.publish_thread(binding)
+                        _logger.debug(
+                            "Native initial pricing publication: acknowledged=%s",
+                            context_id is not None,
+                        )
+        except Exception:  # noqa: BLE001 - optional accounting cannot block a turn
+            _logger.warning("Initial native pricing unavailable; retaining legacy accounting")
+        finally:
+            if capture is not None:
+                owner.end_initial_usage(capture)
+
+    async def prepare_initial_pricing(self) -> None:
+        """Subscribe before the native creation hook completes, without choosing a baseline."""
+        owner = self._pricing_owner
+        if not isinstance(owner, NativeCodexPricingOwner) or self._ws is None:
+            return
+        try:
+            async with asyncio.timeout(3.0), self._initial_pricing_lock:
+                thread_id = owner._pending_rotation_thread_id or owner._primary_thread_id
+                if (
+                    thread_id is not None
+                    and owner._live()
+                    and (owner._pending_rotation_thread_id is not None or owner._publisher_live())
+                ):
+                    await self.request(
+                        "thread/resume", {"threadId": thread_id, "excludeTurns": False}
+                    )
+        except Exception:  # noqa: BLE001 - optional accounting cannot block a turn
+            _logger.warning("Native pricing subscription unavailable; retaining legacy accounting")
 
     async def connect(self) -> None:
         """
@@ -1543,6 +1695,16 @@ class CodexAppServerClient:
                 return
             yield message
 
+    @contextlib.contextmanager
+    def observe_events(self, observer: Callable[[CodexMessage], None]) -> Iterator[None]:
+        """Observe received notifications without consuming the forwarder's event queue."""
+        token = object()
+        self._event_observers[token] = observer
+        try:
+            yield
+        finally:
+            self._event_observers.pop(token, None)
+
     async def _reader_loop(self) -> None:
         """
         Read messages from the websocket and route responses/events.
@@ -1582,6 +1744,17 @@ class CodexAppServerClient:
                     if future is not None and not future.done():
                         future.set_result(message)
                     continue
+                for token, observer in tuple(self._event_observers.items()):
+                    try:
+                        observer(message)
+                    except Exception:
+                        self._event_observers.pop(token, None)
+                        _logger.exception("Codex notification observer failed")
+                if isinstance(self._pricing_owner, NativeCodexPricingOwner):
+                    self._pricing_owner.observe_fresh_start(message)
+                    frame = self._pricing_owner.observe_usage(message)
+                    if frame is not None:
+                        message = NativeCodexUsageEvent(message, frame)
                 await self._events.put(message)
         except asyncio.CancelledError:
             cancelled = True
@@ -2521,6 +2694,8 @@ class CodexNativeAppServer:
     :param config_overrides: Codex ``-c`` config override values. After
         :meth:`start`, a ``model_provider`` pin names the provider Codex
         actually runs, which a managed config layer can force.
+    :param pricing_candidate: Frozen parent selection, checked against startup
+        config. A native thread and its cumulative baseline still need confirmation.
     :param developer_instructions: Optional raw ``AgentSpec.instructions``
         (author-supplied, not framework-composed) appended to the private
         session config before app-server startup.
@@ -2590,6 +2765,20 @@ class CodexNativeAppServer:
     config_overrides: list[str]
     cwd: Path
     bridge_dir: Path
+    pricing_candidate: NativeCodexPricingCandidate | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
+    connected_pricing_candidate: LaunchPricingIdentity | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    pricing_owner: NativeCodexPricingOwner | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _pricing_probe: object | None = field(default=None, init=False, repr=False, compare=False)
+    initial_pricing_hook: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    initial_pricing_client: CodexAppServerClient | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     developer_instructions: str | None = None
     ap_server_url: str | None = None
     ap_auth_headers: dict[str, str] | None = None
@@ -2727,6 +2916,7 @@ class CodexNativeAppServer:
         :raises OmnigentError: ``WORKSPACE_MISSING`` when the session's working
             directory was removed, e.g. a deleted git worktree.
         """
+        self._retire_pricing_owner()
         if not self.cwd.is_dir():
             # Spawning in it would only fail with a bare ENOENT; name the cause.
             raise OmnigentError(
@@ -2885,6 +3075,12 @@ class CodexNativeAppServer:
                 # is the switch for the first-message routing hook. Same
                 # rendezvous-as-switch shape as the subagent router above.
                 turn_routing=_turn_router_advertised(self.bridge_dir),
+                initial_pricing=(
+                    self.initial_pricing_hook
+                    and self.pricing_candidate is not None
+                    and codex_version is not None
+                    and codex_version >= _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
+                ),
             )
             if self.ap_server_url:
                 write_policy_hook_config(
@@ -3034,6 +3230,7 @@ class CodexNativeAppServer:
                 if self.policy_hook_disabled_reason is None:
                     try:
                         await self._trust_policy_hooks(client=startup_client)
+                        await self._bind_clear_pricing_hook(startup_client)
                     except Exception as exc:  # noqa: BLE001 - degrade, never block startup
                         self._disable_policy_hook(f"Codex policy hook could not be trusted: {exc}")
             finally:
@@ -3085,6 +3282,7 @@ class CodexNativeAppServer:
         :param client: Initialized startup client.
         :returns: None.
         """
+        self._retire_pricing_owner()
         if (
             self.codex_cli_version is not None
             and self.codex_cli_version < _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
@@ -3093,6 +3291,10 @@ class CodexNativeAppServer:
             for override in self.config_overrides
         ):
             return
+        pricing_probe = object()
+        self._pricing_probe = pricing_probe
+        process = self.proc
+        candidate = self.pricing_candidate
         try:
             response = await asyncio.wait_for(
                 client.request("config/read", {"includeLayers": False, "cwd": str(self.cwd)}),
@@ -3101,8 +3303,24 @@ class CodexNativeAppServer:
         except Exception:  # the launch's own pin is still usable
             _logger.warning("Could not read Codex's effective model provider", exc_info=True)
             return
+        if (
+            self._pricing_probe is not pricing_probe
+            or self.proc is not process
+            or self.pricing_candidate is not candidate
+        ):
+            return
         result = response.get("result")
         config = result.get("config") if isinstance(result, dict) else None
+        if candidate is not None and isinstance(config, dict):
+            self.connected_pricing_candidate = candidate.matching_config(
+                config, launch_cwd=self.cwd
+            )
+            if (
+                self.connected_pricing_candidate is not None
+                and self.proc is not None
+                and self.proc.returncode is None
+            ):
+                self.pricing_owner = NativeCodexPricingOwner(candidate, self.proc)
         effective = config.get("model_provider") if isinstance(config, dict) else None
         if not isinstance(effective, str) or not effective:
             return
@@ -3118,6 +3336,38 @@ class CodexNativeAppServer:
                 effective,
             )
             self.config_overrides = overrides
+
+    async def _bind_clear_pricing_hook(self, client: CodexAppServerClient) -> None:
+        """Bind native lifecycle evidence only after its exact declaration is trusted."""
+        owner = self.pricing_owner
+        if not self.initial_pricing_hook or owner is None:
+            return
+        try:
+            listed = await asyncio.wait_for(
+                client.request("hooks/list", {"cwds": [str(self.cwd)]}), timeout=1.0
+            )
+            command = cast(
+                str,
+                _codex_initial_pricing_hook(
+                    self.bridge_dir, self.python_executable, prepare_only=True
+                )["command"],
+            )
+            matches = [
+                witness
+                for entry in _our_policy_hooks_from_list(listed, str(self.cwd))
+                if (
+                    witness := NativeCodexFreshStartHook.capture(
+                        self.codex_home / _CODEX_HOOKS_FILE, entry, command
+                    )
+                )
+                is not None
+            ]
+            if self.pricing_owner is owner and owner._live() and len(matches) == 1:
+                owner._fresh_start_hook = matches[0]
+        except Exception:  # noqa: BLE001 - optional accounting cannot block startup
+            _logger.warning(
+                "Native clear pricing witness unavailable; retaining legacy accounting"
+            )
 
     async def _trust_policy_hooks(self, *, client: CodexAppServerClient | None = None) -> None:
         """
@@ -3261,12 +3511,22 @@ class CodexNativeAppServer:
         else:
             _logger.info(message, self.policy_hook_disabled_reason)
 
+    def _retire_pricing_owner(self) -> None:
+        """Keep prior forwarders fenced even when this wrapper is restarted."""
+        if self.pricing_owner is not None:
+            self.pricing_owner.retire()
+        self.pricing_owner = None
+        self.connected_pricing_candidate = None
+        self._pricing_probe = None
+        self.initial_pricing_client = None
+
     async def close(self) -> None:
         """
         Stop the app-server subprocess.
 
         :returns: None.
         """
+        self._retire_pricing_owner()
         if self.proc is not None and self.proc.returncode is None:
             _terminate_process_tree(self.proc)
             try:
@@ -3496,11 +3756,33 @@ def _turn_router_advertised(bridge_dir: Path) -> bool:
     return read_router_endpoint(bridge_dir, filename=ADVERTISEMENT_FILE) is not None
 
 
+def _codex_initial_pricing_hook(
+    bridge_dir: Path, python_executable: str | None, *, prepare_only: bool = False
+) -> _JsonObject:
+    return {
+        "type": "command",
+        "command": shlex.join(
+            [
+                python_executable or sys.executable,
+                "-I",
+                "-m",
+                _POLICY_HOOK_MODULE,
+                "initial-pricing",
+                "--bridge-dir",
+                str(bridge_dir),
+                *(["--prepare-only"] if prepare_only else []),
+            ]
+        ),
+        "timeout": 5,
+    }
+
+
 def _codex_policy_hooks_settings(
     bridge_dir: Path,
     python_executable: str | None,
     *,
     turn_routing: bool = False,
+    initial_pricing: bool = False,
 ) -> _JsonObject:
     """
     Build the ``hooks.json`` payload registering the policy hook.
@@ -3520,6 +3802,8 @@ def _codex_policy_hooks_settings(
         endpoint for this session, i.e. it launched with Smart Routing on.
         ``False`` leaves the first-message routing hook unregistered, so a
         session that will never route pays no per-prompt round trip.
+    :param initial_pricing: Register the optional first-counter probe only for
+        an admitted session on a supported CLI.
     :returns: A ``hooks.json``-shaped dict.
     """
     hook: _JsonObject = {
@@ -3533,13 +3817,23 @@ def _codex_policy_hooks_settings(
     prompt_submit: list[_JsonObject] = [hook]
     if turn_routing:
         prompt_submit.append(_codex_route_turn_hook(bridge_dir, python_executable))
-    return {
-        "hooks": {
-            "PreToolUse": [{"hooks": [hook]}],
-            "PostToolUse": [{"hooks": [hook, observer]}],
-            "UserPromptSubmit": [{"hooks": prompt_submit}],
-        }
+    hooks: _JsonObject = {
+        "PreToolUse": [{"hooks": [hook]}],
+        "PostToolUse": [{"hooks": [hook, observer]}],
+        "UserPromptSubmit": [{"hooks": prompt_submit}],
     }
+    if initial_pricing:
+        initial = _codex_initial_pricing_hook(bridge_dir, python_executable)
+        hooks["PreModelRequest"] = [{"hooks": [initial]}]
+        hooks["SessionStart"] = [
+            {
+                "matcher": NATIVE_CODEX_FRESH_START_MATCHER,
+                "hooks": [
+                    _codex_initial_pricing_hook(bridge_dir, python_executable, prepare_only=True)
+                ],
+            }
+        ]
+    return {"hooks": hooks}
 
 
 def _codex_route_turn_hook(bridge_dir: Path, python_executable: str | None) -> _JsonObject:
@@ -3590,6 +3884,7 @@ def _write_codex_policy_hooks_file(
     router_session_id: str | None = None,
     user_hooks_source: Path | None = None,
     turn_routing: bool = False,
+    initial_pricing: bool = False,
 ) -> None:
     """
     Write ``hooks.json`` into the private CODEX_HOME (atomically).
@@ -3612,10 +3907,16 @@ def _write_codex_policy_hooks_file(
     :param turn_routing: ``True`` when the session launched with Smart Routing
         on, which registers the ``UserPromptSubmit`` first-message routing
         hook.
+    :param initial_pricing: Register the optional first-counter observation.
     :returns: None.
     """
     payloads: list[Mapping[str, object]] = [
-        _codex_policy_hooks_settings(bridge_dir, python_executable, turn_routing=turn_routing)
+        _codex_policy_hooks_settings(
+            bridge_dir,
+            python_executable,
+            turn_routing=turn_routing,
+            initial_pricing=initial_pricing,
+        )
     ]
     if router_bridge_dir is not None:
         payloads.append(
@@ -4289,6 +4590,7 @@ def build_codex_native_server(
     reconcile_process_registry: bool = True,
     terminal_launch_args: Sequence[str] = (),
     active_harnesses: Collection[str] | None = None,
+    pricing_candidate: NativeCodexPricingCandidate | None = None,
 ) -> CodexNativeAppServer:
     """
     Build a configured native Codex app-server process wrapper.
@@ -4314,6 +4616,8 @@ def build_codex_native_server(
     :param extra_config_overrides: Additional ``-c`` config overrides
         appended after Databricks routing overrides, e.g. MCP server
         registration for the Omnigent tool relay.
+    :param pricing_candidate: Frozen selection from the real launch resolver;
+        omitted by discovery clients and older callers.
     :param developer_instructions: Optional raw ``AgentSpec.instructions``
         (author-supplied, not framework-composed) appended to Codex's
         private per-session config.
@@ -4411,6 +4715,7 @@ def build_codex_native_server(
         config_profile=codex_config_profile(terminal_launch_args),
         cwd=cwd,
         bridge_dir=bridge_dir,
+        pricing_candidate=pricing_candidate,
         session_id=session_id,
         developer_instructions=developer_instructions,
         ap_server_url=ap_server_url,
@@ -4450,6 +4755,8 @@ class NativeCodexLaunch:
         on the sign-in screen and never start a thread on its own. Lets a
         headless caller fail the turn fast with an actionable error instead
         of burning the thread-start timeout.
+    :param pricing_candidate: Optional static provider metadata owned by this
+        launch, separate from process configuration and reuse comparisons.
     """
 
     config_overrides: list[str]
@@ -4457,6 +4764,9 @@ class NativeCodexLaunch:
     profile: str | None
     summary: str = ""
     login_required: bool = False
+    pricing_candidate: NativeCodexPricingCandidate | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
 
 _MODEL_PROVIDER_OVERRIDE_PREFIX = "model_provider="
@@ -4718,6 +5028,7 @@ def _codex_provider_launch(entry: ProviderEntry, model: str | None) -> NativeCod
         model=pinned,
         profile=None,
         summary=f"provider {entry.name!r} (model={pinned})",
+        pricing_candidate=NativeCodexPricingCandidate.capture(entry, overrides),
     )
 
 
@@ -5192,6 +5503,7 @@ def client_for_transport(
     transport: str,
     *,
     client_name: str = "omnigent",
+    pricing_owner: NativeCodexPricingOwner | None = None,
 ) -> CodexAppServerClient:
     """
     Build an app-server client for a persisted transport string.
@@ -5215,8 +5527,12 @@ def client_for_transport(
     :returns: A client configured for the transport (not yet connected).
     """
     if transport.startswith(("ws://", "wss://")):
-        return CodexAppServerClient(ws_url=transport, client_name=client_name)
-    return CodexAppServerClient(Path(transport), client_name=client_name)
+        client = CodexAppServerClient(ws_url=transport, client_name=client_name)
+    else:
+        client = CodexAppServerClient(Path(transport), client_name=client_name)
+    if pricing_owner is not None:
+        client.bind_pricing_owner(pricing_owner)
+    return client
 
 
 def normalize_codex_permission_launch_args(
@@ -5474,6 +5790,37 @@ def _restamp_codex_rollout_model_provider(rollout_path: Path, model_provider: st
             tmp.unlink(missing_ok=True)
 
 
+async def _resume_codex_thread_with_pricing(
+    client: CodexAppServerClient,
+    thread_id: str,
+    params: CodexParams,
+    pricing_owner: NativeCodexPricingOwner | None,
+) -> CodexMessage:
+    """Capture the pre-inference resume seed through the existing subscription."""
+    if not isinstance(pricing_owner, NativeCodexPricingOwner):
+        return await client.request("thread/resume", params)
+    capture = pricing_owner.begin_resume_usage(thread_id)
+    if capture is None:
+        response = await client.request("thread/resume", params)
+    else:
+        with client.observe_events(capture.observe):
+            response = await client.request("thread/resume", params)
+            result = response.get("result")
+            thread = result.get("thread") if isinstance(result, dict) else None
+            baseline = (
+                await capture.wait()
+                if pricing_owner.confirm_thread(thread_id, response) is not None
+                and isinstance(thread, dict)
+                and thread.get("status") == {"type": "idle"}
+                else None
+            )
+            pricing_owner.finish_resume_usage(capture, baseline)
+    binding = pricing_owner.confirm_thread(thread_id, response)
+    if binding is not None:
+        await pricing_owner.publish_thread(binding)
+    return response
+
+
 async def preload_codex_thread_for_resume(
     transport: str,
     thread_id: str,
@@ -5483,6 +5830,7 @@ async def preload_codex_thread_for_resume(
     cwd: Path | None = None,
     model_provider: str | None = None,
     rollout_path: Path | None = None,
+    pricing_owner: NativeCodexPricingOwner | None = None,
 ) -> CodexAppServerClient | None:
     """
     Load an existing Codex thread into a freshly started app-server.
@@ -5507,12 +5855,15 @@ async def preload_codex_thread_for_resume(
         because its effective provider differs, e.g. under a managed config, or
         because the thread's recorded provider is no longer configured.
         None surfaces that refusal.
+    :param pricing_owner: Original checked producer, capturing a raw usage seed
+        before the terminal or another model turn can start.
     :returns: The subscribed client when retained, otherwise None.
     :raises RuntimeError: If the app-server rejects the resume.
     """
     client = client_for_transport(
         transport,
         client_name="omnigent-codex-native-preload",
+        **({"pricing_owner": pricing_owner} if pricing_owner is not None else {}),
     )
     retained = False
     try:
@@ -5560,7 +5911,9 @@ async def preload_codex_thread_for_resume(
             params["cwd"] = str(effective_cwd)
         resume_params: CodexParams = {"threadId": thread_id, "excludeTurns": True, **params}
         try:
-            await client.request("thread/resume", resume_params)
+            await _resume_codex_thread_with_pricing(
+                client, thread_id, resume_params, pricing_owner
+            )
         except CodexAppServerResponseError as exc:
             if rollout_path is None:
                 raise
@@ -5587,8 +5940,11 @@ async def preload_codex_thread_for_resume(
             await asyncio.to_thread(
                 _restamp_codex_rollout_model_provider, rollout_path, current_provider
             )
-            await client.request(
-                "thread/resume", {**resume_params, "modelProvider": current_provider}
+            await _resume_codex_thread_with_pricing(
+                client,
+                thread_id,
+                {**resume_params, "modelProvider": current_provider},
+                pricing_owner,
             )
         if retain_client:
             retained = True

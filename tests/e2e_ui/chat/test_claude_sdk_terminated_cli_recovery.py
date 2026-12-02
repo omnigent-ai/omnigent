@@ -13,6 +13,7 @@ import psutil
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests._helpers.claude_sdk import claude_sdk_cli_processes
 from tests.e2e_ui._claude_sdk_session import CLAUDE_SDK_TEST_MODEL, create_claude_sdk_session
 from tests.e2e_ui.conftest import _ensure_runner_online, _server_state
 
@@ -33,33 +34,13 @@ def _claude_cli_pids(agent_name: str) -> set[int]:
     clients, including the runner's background title generation, from fault
     injection.
     """
-    try:
-        descendants = psutil.Process(int(_server_state["runner_pid"])).children(recursive=True)
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
-        return set()
-    pids: set[int] = set()
-    for proc in descendants:
-        try:
-            name = (proc.name() or "").lower()
-            args = proc.cmdline() or []
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-        try:
-            model = args[args.index("--model") + 1]
-        except (ValueError, IndexError):
-            continue
-        if model != CLAUDE_SDK_TEST_MODEL:
-            continue
-        cmd = " ".join(args)
-        if "stream-json" not in cmd:
-            continue
-        if name == "claude" or "/claude" in cmd.lower():
-            try:
-                if proc.environ().get("HARNESS_CLAUDE_SDK_AGENT_NAME") == agent_name:
-                    pids.add(proc.pid)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-    return pids
+    return set(
+        claude_sdk_cli_processes(
+            int(_server_state["runner_pid"]),
+            model=CLAUDE_SDK_TEST_MODEL,
+            agent_name=agent_name,
+        )
+    )
 
 
 def _single_cli_launch(pids: set[int]) -> set[int]:

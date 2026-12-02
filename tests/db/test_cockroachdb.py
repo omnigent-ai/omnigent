@@ -30,6 +30,8 @@ from omnigent.db.utils import (
 @pytest.mark.parametrize(
     ("branches", "supported"),
     [
+        (("3fd40a1aedd8", "c51f8d9a27b6"), True),
+        (("8a4f1e9c2b07", "c51f8d9a27b6"), False),
         (("086cb9e32408", "8e1a06fad781"), True),
         (("8a4f1e9c2b07", "8e1a06fad781"), False),
     ],

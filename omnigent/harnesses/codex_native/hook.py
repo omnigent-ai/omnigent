@@ -66,10 +66,33 @@ def main(argv: list[str] | None = None) -> int:
         return _main_evaluate_policy(raw_argv[1:])
     if raw_argv and raw_argv[0] == "route-turn":
         return _main_route_turn(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "initial-pricing":
+        return _main_initial_pricing(raw_argv[1:])
     print(
         f"omnigent codex hook: unknown subcommand {raw_argv[:1]!r}",
         file=sys.stderr,
     )
+    return 0
+
+
+def _main_initial_pricing(argv: list[str]) -> int:
+    """Pause the first model request for an optional parent-owned zero observation."""
+    parser = argparse.ArgumentParser(
+        prog="python -m omnigent.harnesses.codex_native.hook initial-pricing"
+    )
+    parser.add_argument("--bridge-dir", required=True)
+    parser.add_argument("--prepare-only", action="store_true")
+    args = parser.parse_args(argv)
+    # The session user can forge hook input; only the parent's native socket
+    # can establish the original thread, provider and complete raw counters.
+    sys.stdin.read()
+    relay = read_relay_policy_config(Path(args.bridge_dir))
+    if relay is not None:
+        url, token, _session_id = relay
+        path = "/hook/codex/initial-pricing"
+        if args.prepare_only:
+            path += "/prepare"
+        _post_json(url.rstrip("/") + path, token, {}, 4.0)
     return 0
 
 

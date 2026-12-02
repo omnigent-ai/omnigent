@@ -60,6 +60,7 @@ from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
 from omnigent.inner.native_attachments import parse_data_uri
+from omnigent.launch_pricing import launch_pricing_enabled
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runner.identity import (
@@ -1217,7 +1218,7 @@ def register_events_routes(
         request: Request,
         session_id: str,
         body: SessionEventInput | list[SessionEventInput],
-    ) -> dict[str, bool | str] | list[dict[str, bool | str]]:
+    ) -> Mapping[str, object] | list[Mapping[str, object]]:
         """
         Route entry for :func:`_post_event_impl`.
 
@@ -1246,7 +1247,7 @@ def register_events_routes(
                 # per-append overhead outlasts that. Each run of batchable entries is
                 # authorized once and appended in one store call; every other entry
                 # keeps the per-entry path, in order.
-                acks: list[dict[str, bool | str]] = []
+                acks: list[Mapping[str, object]] = []
                 for batchable, run in itertools.groupby(body, key=_is_batchable_external_item):
                     if not batchable:
                         for event in run:
@@ -1446,7 +1447,7 @@ def register_events_routes(
         session_id: str,
         body: SessionEventInput,
         in_flight: contextlib.ExitStack | None = None,
-    ) -> dict[str, bool | str]:
+    ) -> Mapping[str, object]:
         """
         Submit a session event (input message, tool output,
         approval, or interrupt).
@@ -3386,7 +3387,36 @@ def register_events_routes(
                     permission_store=permission_store,
                 ),
             )
-            return {"queued": False, "child_session_id": child_id}
+            child_result: dict[str, object] = {"queued": False, "child_session_id": child_id}
+            from omnigent.runner.session_init_protocol import (
+                SESSION_INIT_PAYLOAD_KEY,
+                SESSION_INIT_PROTOCOL_VERSION,
+            )
+
+            if (
+                body.data.get("launch_pricing_protocol") == SESSION_INIT_PROTOCOL_VERSION
+                and _has_bound_runner_authority(request, conv)
+                and launch_pricing_enabled()
+            ):
+                from omnigent.server.runner_session_init import build_native_child_pricing_envelope
+                from omnigent.version import VERSION
+
+                try:
+                    child = await asyncio.to_thread(conversation_store.get_conversation, child_id)
+                    thread_id = body.data.get("thread_id")
+                    if child is not None and isinstance(thread_id, str):
+                        envelope = await build_native_child_pricing_envelope(
+                            conv,
+                            child,
+                            thread_id=thread_id,
+                            conversation_store=conversation_store,
+                            server_version=VERSION,
+                        )
+                        if envelope is not None:
+                            child_result[SESSION_INIT_PAYLOAD_KEY] = envelope
+                except Exception:
+                    _logger.warning("Native child pricing admission unavailable", exc_info=True)
+            return child_result
         if body.type == _EXTERNAL_DEVIN_SUBAGENT_START_TYPE:
             child_id = await _persist_external_devin_subagent_start(
                 session_id,
@@ -4100,7 +4130,10 @@ def register_events_routes(
             _runner_needs_session_init
             or (
                 conv.runner_id is not None
-                and _is_native_terminal_session(conv)
+                and (
+                    _is_native_terminal_session(conv)
+                    or (launch_pricing_enabled() and conv.kind != "sub_agent")
+                )
                 and initializer is not None
                 and not initializer.is_initialized(conv, runner_client)
             )

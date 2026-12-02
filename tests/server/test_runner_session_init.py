@@ -32,6 +32,7 @@ from omnigent.stores.conversation_store import (
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    ConversationStore,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -74,10 +75,74 @@ def _conversation() -> Conversation:
     )
 
 
-@pytest.mark.asyncio
-async def test_initializer_shares_result_for_one_tunnel_generation(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "boundary",
+    ["current", "disabled", "no-store", "parent", "agent", "runner", "thread", "kind", "unbound"],
+)
+async def test_native_child_pricing_envelope_retains_an_independent_admission(
+    monkeypatch: pytest.MonkeyPatch, boundary: str
 ) -> None:
+    from omnigent._wrapper_labels import CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
+    from omnigent.server.runner_session_init import build_native_child_pricing_envelope
+
+    monkeypatch.setenv("OMNIGENT_LAUNCH_PRICING_CONTEXTS", "0" if boundary == "disabled" else "1")
+    parent = _conversation()
+    child = replace(
+        parent,
+        id="child_init",
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        labels={CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "native-child"},
+    )
+    if boundary == "parent":
+        child = replace(child, parent_conversation_id="foreign")
+    elif boundary == "agent":
+        child = replace(child, agent_id="foreign")
+    elif boundary == "runner":
+        child = replace(child, runner_id="foreign")
+    elif boundary == "thread":
+        child = replace(child, labels={CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "foreign"})
+    elif boundary == "kind":
+        child = replace(child, kind="default")
+    elif boundary == "unbound":
+        parent = replace(parent, runner_id=None)
+        child = replace(child, runner_id=None)
+    store = Mock(spec=ConversationStore)
+    store.launch_pricing = None if boundary == "no-store" else Mock()
+    if store.launch_pricing is not None:
+        store.launch_pricing.begin_admission.return_value = "a" * 32
+    envelope = await build_native_child_pricing_envelope(
+        parent,
+        child,
+        thread_id="native-child",
+        conversation_store=store,
+        server_version="0.6.0.dev0",
+    )
+    if boundary != "current":
+        assert envelope is None
+        if store.launch_pricing is not None:
+            store.launch_pricing.begin_admission.assert_not_called()
+        return
+    assert envelope is not None
+    parsed = parse_runner_session_init_envelope({"session_init": envelope})
+    assert parsed is not None and parsed.session_id == child.id
+    assert parsed.snapshot.parent_session_id == parent.id
+    assert parsed.snapshot.labels[CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY] == "native-child"
+    assert parsed.launch_pricing_admission_id == "a" * 32
+    assert parsed.suppress_recovery_turn
+    store.launch_pricing.begin_admission.assert_called_once_with(
+        child.id, parent.runner_id, reuse_current=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pricing_enabled", [False, True], ids=["legacy", "pricing"])
+async def test_initializer_shares_result_for_one_tunnel_generation(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    pricing_enabled: bool,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_LAUNCH_PRICING_CONTEXTS", "1" if pricing_enabled else "0")
     monkeypatch.setattr(
         "omnigent.server.runner_session_init._read_build_info", lambda: (123.0, "a" * 40)
     )
@@ -88,9 +153,13 @@ async def test_initializer_shares_result_for_one_tunnel_generation(
     )
     registry = _Registry()
     client = _Client()
+    store = Mock(spec=ConversationStore)
+    pricing = store.launch_pricing = Mock()
+    pricing.begin_admission.side_effect = ["a" * 32, "b" * 32, "c" * 32]
     initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
         registry,
         server_version="0.6.0.dev0",
+        conversation_store=store,
     )
     conversation = _conversation()
 
@@ -112,10 +181,14 @@ async def test_initializer_shares_result_for_one_tunnel_generation(
     assert len(client.calls) == 1
     assert client.calls[0]["session_init"]["snapshot"]["workspace"] == "/tmp/workspace"
     assert client.calls[0]["session_init"]["smart_routing_available"] is True
+    assert client.calls[0]["session_init"]["launch_pricing_admission_id"] == (
+        "a" * 32 if pricing_enabled else None
+    )
 
     cached = await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
     assert cached is first_response
     assert len(client.calls) == 1
+    assert pricing.begin_admission.call_count == int(pricing_enabled)
     decisions = [
         record
         for record in caplog.records
@@ -157,6 +230,12 @@ async def test_initializer_shares_result_for_one_tunnel_generation(
     assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
     await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
     assert initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
+    assert [call["session_init"]["launch_pricing_admission_id"] for call in client.calls] == (
+        ["a" * 32, "b" * 32, "c" * 32] if pricing_enabled else [None] * 3
+    )
+    assert [args.args for args in pricing.begin_admission.call_args_list] == (
+        [(conversation.id, conversation.runner_id)] * 3 if pricing_enabled else []
+    )
     conversation.agent_id = "different_agent"
     assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
     conversation.agent_id = "agent_init"
@@ -196,6 +275,8 @@ async def test_initializer_evicts_rejected_result_for_retry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_initializer", [True, False], ids=["shared", "fallback"])
+@pytest.mark.parametrize("pricing_enabled", [False, True], ids=["legacy", "pricing"])
 @pytest.mark.parametrize(
     ("payload", "expected_ready"),
     [
@@ -208,9 +289,13 @@ async def test_session_init_readiness_is_explicit_and_backward_compatible(
     monkeypatch: pytest.MonkeyPatch,
     payload: dict[str, Any],
     expected_ready: bool,
+    use_initializer: bool,
+    pricing_enabled: bool,
 ) -> None:
     """Only a current runner response suppresses the terminal ensure."""
     from omnigent.server.routes import sessions as sessions_routes
+
+    monkeypatch.setenv("OMNIGENT_LAUNCH_PRICING_CONTEXTS", "1" if pricing_enabled else "0")
 
     async def _noop_recovered(*_args: Any, **_kwargs: Any) -> None:
         return None
@@ -221,23 +306,36 @@ async def test_session_init_readiness_is_explicit_and_backward_compatible(
         "omnigent.server.child_session_recovery.restore_active_children", _noop_recovered
     )
 
-    class _Initializer:
-        async def initialize(self, *_args: Any, **_kwargs: Any) -> httpx.Response:
-            return httpx.Response(
-                201,
-                json=payload,
-                request=httpx.Request("POST", "http://runner/v1/sessions"),
-            )
+    response = httpx.Response(
+        201,
+        json=payload,
+        request=httpx.Request("POST", "http://runner/v1/sessions"),
+    )
+    initializer = Mock(initialize=AsyncMock(return_value=response))
+    client = Mock(post=AsyncMock(return_value=response))
+    store = Mock(spec=ConversationStore)
+    pricing = store.launch_pricing = Mock()
+    pricing.begin_admission.return_value = "a" * 32
 
     ready = await sessions_routes._ensure_runner_session_initialized(
         "conv_init",
         _conversation(),
-        object(),  # type: ignore[arg-type]
-        object(),  # type: ignore[arg-type]
-        initializer=_Initializer(),  # type: ignore[arg-type]
+        client,
+        store,
+        initializer=initializer if use_initializer else None,
     )
 
     assert ready is expected_ready
+    if use_initializer:
+        initializer.initialize.assert_awaited_once()
+        client.post.assert_not_awaited()
+        pricing.begin_admission.assert_not_called()
+    else:
+        client.post.assert_awaited_once()
+        envelope = parse_runner_session_init_envelope(client.post.call_args.kwargs["json"])
+        assert envelope is not None
+        assert envelope.launch_pricing_admission_id == ("a" * 32 if pricing_enabled else None)
+        assert pricing.begin_admission.call_count == int(pricing_enabled)
 
 
 def test_reconnect_init_envelope_carries_fork_history_directives(db_uri: str) -> None:

@@ -8629,6 +8629,8 @@ def start_tool_relay(
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
+    initial_codex_pricing: Callable[[], Awaitable[None]] | None = None,
+    prepare_codex_pricing: Callable[[], Awaitable[None]] | None = None,
 ) -> ClaudeNativeToolRelay:
     """
     Start the shared relay for native-harness Omnigent tool calls.
@@ -8655,6 +8657,10 @@ def start_tool_relay(
         for each ``/hook/observe-tool`` payload; the runner uses it to
         record native file-mutating tool calls in the session's filesystem
         registry.
+    :param initial_codex_pricing: Optional parent-owned observation of the
+        original Codex process. Hook payloads supply no pricing authority.
+    :param prepare_codex_pricing: Optional subscription before the native
+        creation hook finishes; this supplies no baseline or publication.
     :returns: Started relay handle. Call :meth:`close` when done.
     """
     token = secrets.token_urlsafe(32)
@@ -8684,6 +8690,8 @@ def start_tool_relay(
         session_id=session_id,
         bridge_dir=bridge_dir,
         file_change_observer=file_change_observer,
+        initial_codex_pricing=initial_codex_pricing,
+        prepare_codex_pricing=prepare_codex_pricing,
     )
     httpd, advertised_url = _start_bridge_http_server(handler_cls)
     relay_info: _JsonObject = {
@@ -8983,6 +8991,8 @@ def _tool_relay_handler_factory(
     session_id: str | None = None,
     bridge_dir: Path | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
+    initial_codex_pricing: Callable[[], Awaitable[None]] | None = None,
+    prepare_codex_pricing: Callable[[], Awaitable[None]] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """
     Create an HTTP handler class for active-turn tool calls.
@@ -9028,6 +9038,8 @@ def _tool_relay_handler_factory(
                 "/hook/pi/extension-ui",
                 "/hook/observe-tool",
                 "/hook/claude/event",
+                "/hook/codex/initial-pricing",
+                "/hook/codex/initial-pricing/prepare",
             ):
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
@@ -9037,6 +9049,23 @@ def _tool_relay_handler_factory(
             payload = self._read_json_body()
             if payload is None:
                 self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            if self.path in {
+                "/hook/codex/initial-pricing",
+                "/hook/codex/initial-pricing/prepare",
+            }:
+                observe = (
+                    prepare_codex_pricing
+                    if self.path.endswith("/prepare")
+                    else initial_codex_pricing
+                )
+                if observe is not None and not (closed is not None and closed.is_set()):
+                    future = asyncio.run_coroutine_threadsafe(_await_tool_result(observe()), loop)
+                    try:
+                        future.result(timeout=3.5)
+                    except Exception:  # noqa: BLE001 - optional accounting cannot block a turn
+                        future.cancel()
+                self._send_json({})
                 return
             if self.path == "/hook/observe-tool":
                 from omnigent.runner.pr_observer import observe_hook
@@ -9365,7 +9394,11 @@ def _tool_relay_handler_factory(
                 length = int(length_raw)
             except ValueError:
                 return None
-            if self.path == "/hook/observe-tool" and not 0 <= length <= 1_048_576:
+            if self.path in (
+                "/hook/observe-tool",
+                "/hook/codex/initial-pricing",
+                "/hook/codex/initial-pricing/prepare",
+            ) and not (0 <= length <= 1_048_576):
                 return None
             try:
                 payload = json.loads(self.rfile.read(length) or b"{}")

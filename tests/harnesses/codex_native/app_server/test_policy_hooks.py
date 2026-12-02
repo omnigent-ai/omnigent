@@ -515,6 +515,60 @@ async def test_trust_failure_is_fail_open_with_reason(
         await server.close()
 
 
+@pytest.mark.parametrize(
+    ("version", "admitted", "has_candidate", "expected"),
+    [
+        (None, True, True, False),
+        ((0, 128, 0), True, True, False),
+        ((0, 165, 0), True, True, False),
+        ((0, 166, 0), True, True, True),
+        ((0, 172, 0), True, True, True),
+        ((0, 166, 0), False, True, False),
+        ((0, 166, 0), True, False, False),
+    ],
+)
+async def test_initial_pricing_hook_requires_admission_candidate_and_supported_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version,
+    admitted: bool,
+    has_candidate: bool,
+    expected: bool,
+) -> None:
+    from omnigent.harnesses.codex_native.app_server import _codex_provider_launch
+    from omnigent.onboarding.provider_config import FamilyConfig, ProviderEntry
+
+    source = tmp_path / "source"
+    source.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(source))
+    _set_codex_version(monkeypatch, version)
+    _disable_codex_startup_rpc(monkeypatch)
+    launch = _codex_provider_launch(
+        ProviderEntry(
+            name="fixture",
+            kind="key",
+            families={
+                "openai": FamilyConfig(base_url="http://127.0.0.1:12345/v1", api_key="fixture")
+            },
+        ),
+        "mock-model",
+    )
+    assert launch is not None and launch.pricing_candidate is not None
+    server = _test_app_server(tmp_path, tmp_path / "private", tmp_path / "bridge", tmp_path)
+    server.pricing_candidate = launch.pricing_candidate if has_candidate else None
+    server.initial_pricing_hook = admitted
+    await server.start()
+    try:
+        path = server.codex_home / "hooks.json"
+        hooks = json.loads(path.read_text())["hooks"] if path.exists() else {}
+        assert ("PreModelRequest" in hooks) is expected
+        assert ("SessionStart" in hooks) is expected
+        if version is None or version >= (0, 129, 0):
+            assert "PreToolUse" in hooks and "UserPromptSubmit" in hooks
+    finally:
+        await server.close()
+
+
 def test_policy_hooks_timeout_outlasts_the_hooks_request_budget() -> None:
     """The codex hook timeout must outlast the hook's own AP request budget.
 

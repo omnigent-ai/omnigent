@@ -75,9 +75,12 @@ class _FakeGatewayHandler(http.server.BaseHTTPRequestHandler):
         # codex polls /models on startup; an empty list keeps it quiet.
         self._send(200, "application/json", json.dumps({"models": []}).encode())
 
+    def _observe_request(self, body: bytes) -> None:
+        pass
+
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", 0))
-        self.rfile.read(length)
+        self._observe_request(self.rfile.read(length))
         auth = self.headers.get("Authorization", "")
         self.server.auth_headers_seen.append(auth)
         if auth != f"Bearer {FRESH_TOKEN}":

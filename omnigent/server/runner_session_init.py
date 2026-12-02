@@ -11,10 +11,15 @@ from uuid import uuid4
 
 import httpx
 
+from omnigent._wrapper_labels import CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
-from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.runner.session_init_protocol import (
+    SESSION_INIT_PAYLOAD_KEY,
+    SESSION_INIT_PROTOCOL_VERSION,
+    build_runner_session_init_payload,
+)
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.update_check import _read_build_info
 
@@ -83,6 +88,68 @@ def is_session_agent_removed(response: httpx.Response) -> bool:
 
 
 _logger = logging.getLogger(__name__)
+
+
+async def attach_launch_pricing_admission(
+    payload: dict[str, object],
+    conversation: Conversation,
+    conversation_store: ConversationStore | None,
+    *,
+    reuse_current: bool = False,
+) -> None:
+    """Fence pricing reports to this initialization of the bound runner."""
+    from omnigent.launch_pricing import launch_pricing_enabled
+
+    envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
+    if (
+        not launch_pricing_enabled()
+        or conversation_store is None
+        or conversation_store.launch_pricing is None
+        or conversation.runner_id is None
+        or not isinstance(envelope, dict)
+        or envelope.get("protocol_version") != SESSION_INIT_PROTOCOL_VERSION
+    ):
+        return
+    envelope["launch_pricing_admission_id"] = await asyncio.to_thread(
+        conversation_store.launch_pricing.begin_admission,
+        conversation.id,
+        conversation.runner_id,
+        **({"reuse_current": True} if reuse_current else {}),
+    )
+
+
+async def build_native_child_pricing_envelope(
+    parent: Conversation,
+    child: Conversation,
+    *,
+    thread_id: str,
+    conversation_store: ConversationStore,
+    server_version: str,
+) -> dict[str, object] | None:
+    """Admit the bound runner's native child without initializing another runtime."""
+    from omnigent.launch_pricing import launch_pricing_enabled
+
+    if (
+        not launch_pricing_enabled()
+        or not thread_id
+        or parent.agent_id is None
+        or parent.runner_id is None
+        or child.id == parent.id
+        or child.kind != "sub_agent"
+        or child.parent_conversation_id != parent.id
+        or child.agent_id != parent.agent_id
+        or child.runner_id != parent.runner_id
+        or child.labels.get(CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) != thread_id
+    ):
+        return None
+    payload = build_runner_session_init_payload(
+        child, server_version=server_version, suppress_recovery_turn=True
+    )
+    await attach_launch_pricing_admission(payload, child, conversation_store, reuse_current=True)
+    envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
+    if isinstance(envelope, dict) and envelope.get("launch_pricing_admission_id") is not None:
+        return envelope
+    return None
 
 
 class RunnerSessionInitializer:
@@ -273,6 +340,9 @@ class RunnerSessionInitializer:
             )
 
             async def post_session_init() -> httpx.Response:
+                await attach_launch_pricing_admission(
+                    payload, conversation, self._conversation_store
+                )
                 if self._conversation_store is not None and self._file_store is not None:
                     from omnigent.server.routes._sessions.helpers import (
                         _filesystem_attachment_in_history,

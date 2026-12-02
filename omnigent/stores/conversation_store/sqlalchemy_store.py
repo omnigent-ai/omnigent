@@ -1093,6 +1093,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Omnigent) gets the correct lock strategy for each table group.
         self._supports_for_update = self._conv_engine.dialect.name != "sqlite"
         self._meta_supports_for_update = self._engine.dialect.name != "sqlite"
+        from omnigent.stores.conversation_store.launch_pricing import (
+            ConversationLaunchPricingStore,
+        )
+
+        self.launch_pricing = ConversationLaunchPricingStore(
+            self._session,
+            self._session_immediate,
+            supports_for_update=self._meta_supports_for_update,
+        )
         # SQLite rowid is monotonically increasing absent deletions; it serves
         # as an insertion-ordered tiebreaker for timestamp ties. Note: without
         # the AUTOINCREMENT keyword, SQLite may reuse a rowid if the max-rowid
@@ -7880,6 +7889,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             for host in hosts:
                 delete_unused_host_in_session(session, host)
 
+        for owner_id in subtree_ids:
+            if self.launch_pricing is not None:
+                self.launch_pricing.close_session(owner_id)
+                after = None
+                while True:
+                    after = self.launch_pricing.retire_session_page(owner_id, after)
+                    if after is None:
+                        break
         for batch_ids in batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE):
             run_write_transaction(
                 self._session_immediate,

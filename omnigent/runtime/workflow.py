@@ -52,6 +52,7 @@ from omnigent.inner.model_egress import (
     UCODE_SIGNER_BINDING_ID,
     registered_model_provider_binding,
 )
+from omnigent.launch_pricing import capture_launch_environment
 from omnigent.llms import Client as LLMClient
 from omnigent.models.model_catalog import resolve_catalog_model
 from omnigent.models.model_override import is_databricks_model_id
@@ -603,6 +604,20 @@ def _origin_of(base_url: str) -> str:
 
 
 def configure_agent_harness_with_provider(
+    env: dict[str, str],
+    entry: ProviderEntry,
+    *,
+    harness_type: AgentHarnessType,
+) -> None:
+    """Apply transport configuration and capture its nonsecret pricing identity."""
+    from omnigent.launch_pricing import record_applied_provider
+
+    _configure_agent_harness_with_provider(env, entry, harness_type=harness_type)
+    if entry.kind not in {SUBSCRIPTION_KIND, CLI_CONFIG_KIND}:
+        record_applied_provider(_provider_harness_name(harness_type), entry)
+
+
+def _configure_agent_harness_with_provider(
     env: dict[str, str],
     entry: ProviderEntry,
     *,
@@ -1373,6 +1388,7 @@ def _add_claude_sdk_skills_env(
         env["HARNESS_CLAUDE_SDK_BUNDLE_DIR"] = str(workdir)
 
 
+@capture_launch_environment("claude-sdk")
 def _build_claude_sdk_spawn_env(
     spec: AgentSpec,
     *,
@@ -1742,6 +1758,7 @@ def _apply_codex_tool_switches(env: dict[str, str], spec: AgentSpec) -> None:
         env["HARNESS_CODEX_DISABLE_NATIVE_TOOLS"] = "true"
 
 
+@capture_launch_environment("codex")
 def _build_codex_spawn_env(
     spec: AgentSpec,
     *,
@@ -1819,6 +1836,7 @@ def _build_codex_spawn_env(
     return env
 
 
+@capture_launch_environment("pi")
 def _build_pi_spawn_env(
     spec: AgentSpec,
     *,
@@ -1884,6 +1902,7 @@ def _build_pi_spawn_env(
     return env
 
 
+@capture_launch_environment("qwen")
 def _build_qwen_spawn_env(
     spec: AgentSpec,
     *,
@@ -2344,6 +2363,7 @@ def _set_openai_agents_reasoning_item_id_policy_env(
     env["HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY"] = value
 
 
+@capture_launch_environment("openai-agents")
 def _build_openai_agents_sdk_spawn_env(spec: AgentSpec) -> dict[str, str]:
     """
     Build the env-var dict the openai-agents harness wrap reads.

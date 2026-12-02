@@ -44,6 +44,7 @@ import httpx
 import pytest
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.launch_pricing import LaunchEnvironment, LaunchPricingIdentity
 from omnigent.native.owner_claim import current_pid_namespace, read_owner_claim, write_owner_claim
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses.paths import resolve_harness_tmp_parent
@@ -153,6 +154,33 @@ async def test_get_client_before_start_raises(
     """
     with pytest.raises(RuntimeError, match="before start"):
         await manager.get_client("conv_x", _TEST_HARNESS_NAME)
+
+
+@pytest.mark.parametrize("previous", [0, 1, 2**31 - 2, 2**31 - 1, 2**31])
+def test_pricing_reservations_keep_process_order_and_exhaust_without_wrapping(
+    manager: HarnessProcessManager, previous: int
+) -> None:
+    manager._launch_sequences["session"] = previous
+    first = manager.reserve_pricing_sequence("session")
+    if previous < 2**31 - 1:
+        assert first == (previous + 1) * 2**32
+        assert first is not None and 0 < first < 2**63 and first % 2**32 == 0
+    else:
+        assert first is None
+    assert manager.reserve_pricing_sequence("other") == 2**32
+    assert manager.reserve_pricing_sequence("") is None
+    manager._shutting_down = True
+    before_shutdown = dict(manager._launch_sequences)
+    assert manager.reserve_pricing_sequence("session") is None
+    assert manager.reserve_pricing_sequence("new") is None
+    assert manager._launch_sequences == before_shutdown
+    manager._shutting_down = False
+    assert manager.reserve_pricing_sequence("session") == (
+        (previous + 2) * 2**32 if previous < 2**31 - 2 else None
+    )
+    assert manager._launch_sequences["session"] == (
+        min(previous + 2, 2**31 - 1) if first is not None else previous
+    )
 
 
 @pytest.mark.parametrize(
@@ -427,15 +455,30 @@ async def test_get_client_caches_subprocess(
     """
     await manager.start()
     try:
-        client_a = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
+        client_a = await manager.get_client(
+            "conv_a",
+            _TEST_HARNESS_NAME,
+            env=LaunchEnvironment(
+                {}, LaunchPricingIdentity(harness="test", provider_name="first")
+            ),
+        )
         pid_first = (await client_a.get("/pid")).json()["pid"]
         # Same conv_id again — should hit the cached client.
-        client_a_again = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
+        client_a_again = await manager.get_client(
+            "conv_a",
+            _TEST_HARNESS_NAME,
+            env=LaunchEnvironment(
+                {}, LaunchPricingIdentity(harness="test", provider_name="second")
+            ),
+        )
         assert client_a_again is client_a
         pid_second = (await client_a_again.get("/pid")).json()["pid"]
         # Same subprocess proves no respawn happened on the
         # second call.
         assert pid_first == pid_second
+        assert client_a.launch_pricing_invocation is client_a_again.launch_pricing_invocation
+        assert client_a.launch_pricing_invocation is not None
+        assert client_a.launch_pricing_invocation.identity.provider_name == "first"
     finally:
         await manager.shutdown()
 
@@ -974,10 +1017,27 @@ async def test_get_client_respawns_on_harness_change(
         client_first = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
         pid_first = (await client_first.get("/pid")).json()["pid"]
         manager.mark_in_flight("conv_a", "resp_switch")
+        native_sequence = manager.reserve_pricing_sequence("conv_a")
+        assert native_sequence is not None
 
         # Same conversation, DIFFERENT harness → must respawn.
         client_second = await manager.get_client("conv_a", "test2")
         pid_second = (await client_second.get("/pid")).json()["pid"]
+
+        assert client_first.launch_pricing_invocation is not None
+        assert client_second.launch_pricing_invocation is not None
+        assert (
+            client_first.launch_pricing_invocation.id != client_second.launch_pricing_invocation.id
+        )
+        assert (
+            client_first.launch_pricing_invocation.sequence
+            < client_second.launch_pricing_invocation.sequence
+        )
+        assert (
+            client_first.launch_pricing_invocation.sequence
+            < native_sequence
+            < client_second.launch_pricing_invocation.sequence
+        )
 
         # Different PID proves the harness-change branch tore down the old
         # subprocess and spawned a new one. Same PID would mean the switch

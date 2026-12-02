@@ -2084,6 +2084,77 @@ async def _create_native_child(client: httpx.AsyncClient, name: str) -> dict[str
     return child_resp.json()
 
 
+@pytest.mark.parametrize("boundary", ["current", "disabled", "legacy", "protocol", "unbound"])
+async def test_codex_child_pricing_negotiates_only_with_the_bound_runner(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    """Registration keeps legacy peers unchanged and reuses only the child's own fence."""
+    from omnigent._wrapper_labels import CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        parse_runner_session_init_envelope,
+    )
+    from omnigent.stores.conversation_store.launch_pricing import ConversationLaunchPricingStore
+
+    monkeypatch.setenv("OMNIGENT_LAUNCH_PRICING_CONTEXTS", "0" if boundary == "disabled" else "1")
+    agent = await create_test_agent(client, name="native-child-pricing")
+    token = "native-pricing-runner-token"
+    runner_id = token_bound_runner_id(token)
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation(
+        agent_id=agent["id"], runner_id=runner_id, harness_override="codex-native"
+    )
+    store.set_labels(parent.id, {"omnigent.wrapper": "codex-native-ui"})
+    original_begin = ConversationLaunchPricingStore.begin_admission
+    admissions = []
+
+    def begin_admission(self, conversation_id, bound_runner_id, **kwargs):
+        admissions.append((conversation_id, bound_runner_id, kwargs))
+        return original_begin(self, conversation_id, bound_runner_id, **kwargs)
+
+    monkeypatch.setattr(ConversationLaunchPricingStore, "begin_admission", begin_admission)
+    data: dict[str, object] = {"thread_id": "native-child"}
+    if boundary != "legacy":
+        data["launch_pricing_protocol"] = (
+            999 if boundary == "protocol" else SESSION_INIT_PROTOCOL_VERSION
+        )
+    headers = {} if boundary == "unbound" else {RUNNER_TUNNEL_TOKEN_HEADER: token}
+    responses = []
+    for _ in range(2):
+        response = await client.post(
+            f"/v1/sessions/{parent.id}/events",
+            json={"type": "external_codex_subagent_start", "data": data},
+            headers=headers,
+        )
+        assert response.status_code == 202, response.text
+        responses.append(response.json())
+    child_id = responses[0]["child_session_id"]
+    assert responses[1]["child_session_id"] == child_id and child_id != parent.id
+    child = store.get_conversation(child_id)
+    assert child is not None and child.parent_conversation_id == parent.id
+    assert child.runner_id == runner_id and child.agent_id == parent.agent_id
+    assert child.labels[CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY] == "native-child"
+    if boundary != "current":
+        assert all("session_init" not in body for body in responses)
+        assert admissions == []
+        return
+    envelopes = [parse_runner_session_init_envelope(body) for body in responses]
+    first, second = envelopes
+    assert first is not None and second is not None
+    assert first.session_id == child_id and first.agent_id == parent.agent_id
+    assert first.snapshot.parent_session_id == parent.id
+    assert first.snapshot.labels[CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY] == "native-child"
+    assert first.launch_pricing_admission_id is not None
+    assert second.launch_pricing_admission_id == first.launch_pricing_admission_id
+    assert admissions == [(child_id, runner_id, {"reuse_current": True})] * 2
+    original = store.get_conversation(parent.id)
+    assert original is not None and original.runner_id == runner_id
+
+
 @pytest.mark.parametrize(
     "effort,reset_model", [("max", "default"), ("default", "off"), (None, "reset")]
 )
@@ -2690,10 +2761,12 @@ async def test_non_subagent_session_not_healed_via_parent(
 
 
 @pytest.mark.parametrize("recovery_path", ["heal", "refresh"])
+@pytest.mark.parametrize("pricing_enabled", [False, True], ids=["legacy", "pricing"])
 async def test_sdk_subagent_recovery_skips_session_init(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     recovery_path: str,
+    pricing_enabled: bool,
 ) -> None:
     """
     For SDK (non-native) sub-agents, message-send after heal must NOT call
@@ -2705,6 +2778,7 @@ async def test_sdk_subagent_recovery_skips_session_init(
     This test pins the contract: the heal path sets
     ``_runner_needs_session_init = False`` for non-native harnesses.
     """
+    monkeypatch.setenv("OMNIGENT_LAUNCH_PRICING_CONTEXTS", "1" if pricing_enabled else "0")
     parent = await _create_parent_with_subagents(
         client,
         name="msg-heal-sdk-no-init",

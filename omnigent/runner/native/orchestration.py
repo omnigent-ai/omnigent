@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         CodexNativeAppServer,
     )
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.harnesses.codex_native.pricing import NativeCodexPricingPreparer
     from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
     from omnigent.harnesses.opencode_native.client import OpenCodeClient
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
@@ -344,6 +345,76 @@ async def teardown_codex_native_app_server(session_id: str) -> None:
         _AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
     with contextlib.suppress(Exception):
         await app_server.close()
+
+
+def _codex_pricing_hook_backend(
+    session_id: str, bridge_dir: Path
+) -> tuple[CodexNativeAppServer, str, CodexNativeBridgeState | None] | None:
+    """Resolve a hook only through the committed bridge and original owned backend."""
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state
+
+    state = read_bridge_state(bridge_dir)
+    target_session_id = state.session_id if state is not None else session_id
+    backend_key = _codex_backend_key_for_session(target_session_id, state)
+    if session_id not in {target_session_id, backend_key}:
+        return None
+    app_server = _AUTO_CODEX_APP_SERVERS.get(backend_key)
+    _logger.debug(
+        "Native initial pricing hook: server=%s bridge=%s owner=%s client=%s",
+        app_server is not None,
+        _AUTO_CODEX_BRIDGE_DIRS.get(backend_key) == bridge_dir,
+        app_server is not None and app_server.pricing_owner is not None,
+        app_server is not None and app_server.initial_pricing_client is not None,
+    )
+    if (
+        app_server is not None
+        and _AUTO_CODEX_BRIDGE_DIRS.get(backend_key) == bridge_dir
+        and (state is None or state.socket_path == app_server.listen_url)
+        and app_server.initial_pricing_hook
+        and app_server.pricing_owner is not None
+        and app_server.initial_pricing_client is not None
+        and app_server.initial_pricing_client._pricing_owner is app_server.pricing_owner
+    ):
+        return app_server, target_session_id, state
+    return None
+
+
+async def publish_codex_initial_pricing(
+    session_id: str, bridge_dir: Path, *, prepare_only: bool = False
+) -> None:
+    """A hook may request an observation, but cannot choose its source or counters."""
+    resolved = _codex_pricing_hook_backend(session_id, bridge_dir)
+    if resolved is None:
+        return
+    app_server, target_session_id, state = resolved
+    owner = app_server.pricing_owner
+    client = app_server.initial_pricing_client
+    if owner is None or client is None:
+        return
+    if owner._publisher_session != target_session_id and (
+        state is None
+        or not state.thread_id
+        or not owner.activate_rotated_session(target_session_id, state.thread_id)
+    ):
+        return
+    if prepare_only:
+        await client.prepare_initial_pricing()
+        return
+    if owner._pending_rotation_thread_id is not None:
+        if not await owner.wait_for_rotation():
+            return
+        refreshed = _codex_pricing_hook_backend(session_id, bridge_dir)
+        if (
+            refreshed is None
+            or refreshed[0] is not app_server
+            or app_server.pricing_owner is not owner
+            or app_server.initial_pricing_client is not client
+        ):
+            return
+        _, target_session_id, state = refreshed
+        if owner._publisher_session != target_session_id:
+            return
+    await client.publish_initial_pricing()
 
 
 async def teardown_all_codex_native_app_servers() -> None:
@@ -5510,6 +5581,8 @@ async def _auto_create_codex_terminal(
     server_client: httpx.AsyncClient | None = None,
     session_init: RunnerSessionInitEnvelope | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
+    prepare_codex_pricing: NativeCodexPricingPreparer | None = None,
+    codex_pricing_admitted: Callable[[str], bool] | None = None,
 ) -> SessionResourceView:
     """
     Auto-create a Codex terminal for a codex-native session.
@@ -5586,6 +5659,7 @@ async def _auto_create_codex_terminal(
         write_bridge_startup_timeout,
         write_bridge_state,
     )
+    from omnigent.harnesses.codex_native.pricing import NativeCodexPricingOwner
     from omnigent.inner.codex_executor import codex_extended_catalog_env
 
     launch_config = await _codex_native_launch_config(
@@ -6112,6 +6186,7 @@ async def _auto_create_codex_terminal(
             *mcp_overrides,
             *_codex_memory_overrides,
         ],
+        pricing_candidate=_codex_launch.pricing_candidate,
         bridge_dir=bridge_dir,
         ap_server_url=launch_config.policy_server_url,
         ap_auth_headers=policy_headers,
@@ -6175,8 +6250,22 @@ async def _auto_create_codex_terminal(
     if ensure_comment_relay is not None:
         await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
 
+    app_server.initial_pricing_hook = bool(
+        prepare_codex_pricing is not None
+        and codex_pricing_admitted is not None
+        and codex_pricing_admitted(session_id)
+    )
     app_server.listen_url = codex_ws_url
     await app_server.start()
+    try:
+        if prepare_codex_pricing is not None and app_server.pricing_owner is not None:
+            prepare_codex_pricing(session_id, app_server.pricing_owner)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await app_server.close()
+        await _shutdown_session_router_async(session_id, _codex_router)
+        await _shutdown_session_turn_router_async(session_id, _codex_turn_router)
+        raise
     _AUTO_CODEX_APP_SERVERS[session_id] = app_server
     _AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
 
@@ -6184,6 +6273,9 @@ async def _auto_create_codex_terminal(
         ws_url=codex_ws_url,
         client_name="omnigent-codex-native-auto",
     )
+    pricing_owner = getattr(app_server, "pricing_owner", None)
+    if isinstance(pricing_owner, NativeCodexPricingOwner):
+        event_client.bind_pricing_owner(pricing_owner)
     retained_resume_client: CodexAppServerClient | None = None
     terminal_cli: _CodexTerminalCli | None = None
     if launch_config.external_session_id is not None:
@@ -6217,6 +6309,13 @@ async def _auto_create_codex_terminal(
                             terminal_cli.codex_cli_version
                         ),
                         rollout_path=resume_rollout,
+                        **(
+                            {"pricing_owner": app_server.pricing_owner}
+                            if isinstance(
+                                getattr(app_server, "pricing_owner", None), NativeCodexPricingOwner
+                            )
+                            else {}
+                        ),
                     )
                     break
                 except Exception as exc:
@@ -6272,6 +6371,8 @@ async def _auto_create_codex_terminal(
             _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
             raise
 
+    app_server.initial_pricing_client = event_client
+
     apply_plan_mode = (
         functools.partial(
             _apply_codex_launch_plan_mode,
@@ -6295,15 +6396,29 @@ async def _auto_create_codex_terminal(
     # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
     # and ``parent_os_env`` below, launch_terminal falls back to
     # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
-    # Fresh sessions pass no thread id so the TUI creates the thread and the
-    # background task adopts it. Resume sessions pass the persisted
-    # external_session_id so the runner-owned TUI reopens the existing
-    # app-server thread.
+    # Fresh launches let the TUI create its thread; resumes keep their id.
     # The app-server and event client are live by this point, so the pre-launch
     # setup (arg build + config resolve) shares the terminal launch's teardown
     # below: a raise here must still close them and drop the
     # ``_AUTO_CODEX_APP_SERVERS`` entry, or the failure leaks the app-server.
+    fresh_pricing_observer: Callable[[_JsonObject], None] | None = None
     try:
+        if (
+            launch_config.external_session_id is None
+            and app_server.initial_pricing_hook
+            and isinstance(pricing_owner, NativeCodexPricingOwner)
+            and not launch_config.terminal_launch_args
+        ):
+            terminal_cli = await _resolve_codex_terminal_cli(
+                workspace=workspace, app_server=app_server, resume=False
+            )
+            if (
+                terminal_cli.command is None
+                and not terminal_cli.codex_args
+                and terminal_cli.codex_cli_version is not None
+                and terminal_cli.codex_cli_version >= (0, 166, 0)
+            ):
+                fresh_pricing_observer = event_client.observe_initial_tui_thread
         if launch_config.external_session_id is not None:
             if launch_config.reasoning_effort:
                 # A resumed thread runs the rollout's effort, not the config pin.
@@ -6416,6 +6531,11 @@ async def _auto_create_codex_terminal(
                 subagent_router=_codex_router,
                 turn_router=_codex_turn_router,
                 relaunch_terminal=relaunch_terminal,
+                **(
+                    {"on_thread_started": fresh_pricing_observer}
+                    if fresh_pricing_observer is not None
+                    else {}
+                ),
             )
             if launch_config.external_session_id is None
             else _codex_forward_known_thread(
@@ -6700,6 +6820,7 @@ async def _codex_discover_thread_and_forward(
     subagent_router: SubagentRouter | None = None,
     turn_router: TurnRouter | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
+    on_thread_started: Callable[[_JsonObject], None] | None = None,
 ) -> None:
     """
     Adopt the fresh Codex TUI's thread, then mirror it into the Omnigent session.
@@ -6755,6 +6876,7 @@ async def _codex_discover_thread_and_forward(
     :param turn_router: First-message routing endpoint this launch
         started, torn down alongside the subagent one.
     :param relaunch_terminal: Forwarded to :func:`supervise_forwarder`.
+    :param on_thread_started: Original checked creation observer for a controlled fresh TUI.
     """
     from omnigent.harnesses.codex_native.bridge import (
         CODEX_NATIVE_DIRECT_THREAD_START_TIMEOUT_SECONDS,
@@ -6770,6 +6892,7 @@ async def _codex_discover_thread_and_forward(
         supervise_forwarder,
         wait_for_thread_started,
     )
+    from omnigent.harnesses.codex_native.pricing import NativeCodexPricingOwner
     from omnigent.runner._entry import (
         _make_auth_token_factory,
         _RunnerDatabricksAuth,
@@ -6803,20 +6926,28 @@ async def _codex_discover_thread_and_forward(
     startup_pending_recorded = False
     sign_in_recorded = False
     cancelled = False
+    pricing_discovery_kwargs: dict[str, Any] = (
+        {"on_started": on_thread_started} if on_thread_started is not None else {}
+    )
     try:
         while True:
             try:
                 if login_required or startup_pending_recorded:
                     # No deadline: the turn-facing cause is already recorded,
                     # so this wait only serves a possible interactive sign-in.
-                    thread_started = wait_for_thread_started(event_client, timeout=None)
+                    thread_started = wait_for_thread_started(
+                        event_client, timeout=None, **pricing_discovery_kwargs
+                    )
                 elif thread_start_timeout_seconds is not None:
                     thread_started = wait_for_thread_started(
                         event_client,
                         timeout=thread_start_timeout_seconds,
+                        **pricing_discovery_kwargs,
                     )
                 else:
-                    thread_started = wait_for_thread_started(event_client)
+                    thread_started = wait_for_thread_started(
+                        event_client, **pricing_discovery_kwargs
+                    )
                 thread_id = (
                     await thread_started
                     if terminal_instance is None
@@ -6994,6 +7125,9 @@ async def _codex_discover_thread_and_forward(
                     )
                 return
 
+        pricing_owner = getattr(app_server, "pricing_owner", None)
+        if isinstance(pricing_owner, NativeCodexPricingOwner):
+            pricing_owner.bind_primary_thread(thread_id)
         if login_required or sign_in_recorded:
             # The sign-in is done: a turn arriving during Plan setup waits for the state.
             clear_bridge_startup_error(bridge_dir)
@@ -7073,6 +7207,7 @@ async def _codex_discover_thread_and_forward(
             client=event_client,
             auth=_RunnerDatabricksAuth(auth_factory),
             relaunch_terminal=relaunch_terminal,
+            pricing_owner=getattr(app_server, "pricing_owner", None),
         )
     except asyncio.CancelledError:
         cancelled = True
@@ -7169,6 +7304,7 @@ async def _codex_forward_known_thread(
             client=client,
             auth=_RunnerDatabricksAuth(auth_factory),
             relaunch_terminal=relaunch_terminal,
+            pricing_owner=getattr(app_server, "pricing_owner", None),
         )
     except asyncio.CancelledError:
         cancelled = True
@@ -11187,6 +11323,8 @@ class NativeLaunchContext:
     resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None
+    prepare_codex_pricing: NativeCodexPricingPreparer | None = None
+    codex_pricing_admitted: Callable[[str], bool] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -11336,6 +11474,8 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
             server_client=ctx.server_client,
             session_init=ctx.session_init,
             ensure_comment_relay=ctx.ensure_comment_relay,
+            prepare_codex_pricing=ctx.prepare_codex_pricing,
+            codex_pricing_admitted=ctx.codex_pricing_admitted,
         )
 
     try:

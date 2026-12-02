@@ -302,6 +302,7 @@ def test_forwarder_rotation_failure_preserves_old_target(
             :returns: None.
             """
             self.session_id = session_id
+            self._pricing_owner = None
             self.flushed = False
             self.closed = False
 

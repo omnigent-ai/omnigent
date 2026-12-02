@@ -5,11 +5,14 @@ Use empty CODEX_HOME and OMNIGENT_CONFIG_HOME.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -94,6 +97,529 @@ def _wait_for_pane_text(socket: str, text: str) -> None:
     except AssertionError as exc:
         pane = _tmux(socket, "capture-pane", "-p", "-S", "-1000")
         raise AssertionError(f"{exc}\nLast pane contents:\n{pane}") from exc
+
+
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize(
+    ("first_entrypoint", "rotate_session", "rotation_command", "gate_admission"),
+    [
+        pytest.param("terminal", False, None, False, id="terminal"),
+        pytest.param("web", False, None, False, id="web"),
+        pytest.param("terminal", True, "/new", False, id="terminal-rotate"),
+        pytest.param("web", True, "/new", False, id="web-rotate"),
+        pytest.param("terminal", True, "/clear", False, id="terminal-clear"),
+        pytest.param("web", True, "/clear", False, id="web-clear"),
+        pytest.param("terminal", True, "/new", True, id="terminal-pending-new"),
+        pytest.param("terminal", True, "/clear", True, id="terminal-pending-clear"),
+    ],
+)
+def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
+    tmp_path: Path,
+    first_entrypoint: str,
+    rotate_session: bool,
+    rotation_command: str | None,
+    gate_admission: bool,
+    record_property,
+) -> None:
+    """Real runner admission and the first native hook publish before model work."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.harnesses.codex_native.app_server import client_for_transport
+    from omnigent.harnesses.codex_native.bridge import codex_terminal_interactive
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.operator_agents import operator_agent_store
+    from tests._helpers.server_runner import server_runner
+    from tests.e2e._codex_loopback_resume import clean_codex_env
+    from tests.e2e.test_codex_gateway_stale_bearer_e2e import (
+        FRESH_TOKEN,
+        _FakeGateway,
+        _FakeGatewayHandler,
+    )
+
+    request_contexts = []
+    request_details = []
+    session_id = None
+    store = None
+    stack = None
+    bridge_dir = None
+
+    def current_context(target_session_id: str | None = None):
+        target_session_id = target_session_id or session_id
+        assert store is not None and session_id is not None
+        assert target_session_id is not None
+        with store._session("test_observe_initial_native_pricing") as database:
+            return database.scalar(
+                select(SqlConversationMetadata.launch_pricing_context_id).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == target_session_id,
+                )
+            )
+
+    class ObserveBeforeResponse(_FakeGatewayHandler):
+        def _observe_request(self, body: bytes) -> None:
+            payload = json.loads(body)
+            target_session_id = session_id
+            observed_bridge = (
+                read_bridge_state(bridge_dir)
+                if gate_admission and bridge_dir is not None
+                else None
+            )
+            if observed_bridge is not None and observed_bridge.thread_id == (
+                payload.get("client_metadata") or {}
+            ).get("thread_id"):
+                target_session_id = observed_bridge.session_id
+            context_id = current_context(target_session_id)
+            request_details.append(
+                {
+                    "context_id": context_id,
+                    "observed_session_id": target_session_id,
+                    "observed_bridge_thread_id": observed_bridge.thread_id
+                    if observed_bridge
+                    else None,
+                    "path": self.path,
+                    "generate": payload.get("generate"),
+                    "model": payload.get("model"),
+                    "prompt_cache_key": payload.get("prompt_cache_key"),
+                    "native_session_id": self.headers.get("session_id"),
+                    "native_conversation_id": self.headers.get("conversation_id"),
+                    "native_thread_id": (payload.get("client_metadata") or {}).get("thread_id"),
+                    "originator": self.headers.get("originator"),
+                    "client_metadata_keys": sorted(payload.get("client_metadata") or {}),
+                    "response_format": (payload.get("text") or {}).get("format"),
+                    "keys": sorted(payload),
+                    "has_turn_prompt": (
+                        f"Reply with a greeting for {first_entrypoint} turn" in body.decode()
+                    ),
+                }
+            )
+
+    gateway = _FakeGateway()
+    gateway.RequestHandlerClass = ObserveBeforeResponse
+    thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    thread.start()
+    try:
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        source_home = tmp_path / "source-codex-home"
+        source_home.mkdir()
+        (source_home / "config.toml").write_text(
+            "analytics.enabled=false\nfeedback.enabled=false\nfeatures.plugins=false\n"
+            'otel.metrics_exporter="none"\ncheck_for_update_on_startup=false\n'
+        )
+        config_home = tmp_path / "config"
+        config_home.mkdir()
+        provider = {
+            "kind": "key",
+            "default": True,
+            "openai": {
+                "base_url": gateway.host + "/v1",
+                "api_key": FRESH_TOKEN,
+                "pricing": {"input_per_million": 7, "output_per_million": 11},
+            },
+        }
+        config_path = config_home / "config.yaml"
+        config_path.write_text(yaml.safe_dump({"providers": {"first-native": provider}}))
+        environment = {
+            "CODEX_HOME": str(source_home),
+            "OMNIGENT_CONFIG_HOME": str(config_home),
+            "OMNIGENT_LAUNCH_PRICING_CONTEXTS": "1",
+            "OPENAI_API_KEY": FRESH_TOKEN,
+            "OPENAI_BASE_URL": gateway.host + "/v1",
+            "OMNIGENT_LOG_LEVEL": "DEBUG",
+            "OMNIGENT_HARNESS_STDERR_ENABLED": "1",
+        }
+        admission_gate = tmp_path / "session-admission"
+        admission_gate.mkdir()
+        server_bootstrap = None
+        if gate_admission:
+            server_bootstrap = f"""
+import asyncio
+from pathlib import Path
+import omnigent.server.app as server_app
+
+gate = Path({str(admission_gate)!r})
+original_create_app = server_app.create_app
+
+class SessionAdmissionGate:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope['type'] == 'http' and scope['method'] == 'POST'
+                and scope['path'] == '/v1/sessions' and (gate / 'armed').exists()):
+            (gate / 'entered').touch()
+            while not (gate / 'release').exists():
+                await asyncio.sleep(0.01)
+        await self.app(scope, receive, send)
+
+def create_app(*args, **kwargs):
+    app = original_create_app(*args, **kwargs)
+    app.add_middleware(SessionAdmissionGate)
+    return app
+
+server_app.create_app = create_app
+from omnigent.cli import main
+main()
+"""
+        with server_runner(
+            tmp_path / "stack",
+            workspace=workspace,
+            base_env=clean_codex_env(tmp_path),
+            server_env=environment,
+            server_bootstrap=server_bootstrap,
+        ) as stack:
+            stack.start_runner(env=environment)
+            store = SqlAlchemyConversationStore(stack.database_uri)
+            with (
+                operator_agent_store(stack.base_url, stack.database_uri, stack.artifact_location),
+                httpx.Client(base_url=stack.base_url, timeout=60, trust_env=False) as client,
+            ):
+                spec = yaml.safe_load(
+                    _materialize_codex_agent_spec(tmp_path, model="mock-model").read_text()
+                )
+                spec["name"] = f"first-native-{uuid.uuid4().hex[:8]}"
+                spec["spawn"] = False
+                spec["os_env"]["cwd"] = str(workspace)
+                created = post_operator_session(
+                    client.post,
+                    "/v1/sessions",
+                    bundle_files({"codex-native-ui.yaml": yaml.safe_dump(spec).encode()}),
+                    metadata={
+                        "workspace": str(workspace),
+                        "labels": {
+                            WRAPPER_LABEL_KEY: CODEX_NATIVE_WRAPPER_VALUE,
+                            UI_MODE_LABEL_KEY: UI_MODE_TERMINAL_VALUE,
+                        },
+                    },
+                )
+                assert created.is_success, created.text
+                session_id = created.json()["session_id"]
+                bound = client.patch(
+                    f"/v1/sessions/{session_id}", json={"runner_id": stack.runner_id}
+                )
+                assert bound.is_success, bound.text
+                terminal = client.post(
+                    f"/v1/sessions/{session_id}/resources/terminals",
+                    json={
+                        "terminal": "codex",
+                        "session_key": "main",
+                        "ensure_native_terminal": True,
+                    },
+                )
+                assert terminal.status_code == 200, terminal.text
+                bridge_dir = (
+                    stack.runner_home
+                    / ".omnigent"
+                    / "codex-native"
+                    / bridge_dir_for_bridge_id(session_id).name
+                )
+                state = _wait_for(lambda: read_bridge_state(bridge_dir), "fresh TUI thread")
+                record_property("native_first_thread_id", state.thread_id)
+                assert current_context() is None, "a thread ID must not fabricate a zero baseline"
+                original_pid = _app_server_pid(state.socket_path)
+                metadata = terminal.json()["metadata"]
+                hooks = json.loads((Path(state.codex_home) / "hooks.json").read_text())
+                assert "PreModelRequest" in hooks["hooks"]
+
+                async def list_hooks():
+                    observer = client_for_transport(
+                        state.socket_path, client_name="native-pricing-inspection"
+                    )
+                    await observer.connect()
+                    try:
+                        return await observer.request("hooks/list", {"cwds": [str(workspace)]})
+                    finally:
+                        await observer.close()
+
+                record_property(
+                    "native_first_registered_hooks", json.dumps(asyncio.run(list_hooks()))
+                )
+                if first_entrypoint == "terminal":
+                    _wait_for(
+                        lambda: codex_terminal_interactive(
+                            bridge_dir,
+                            _tmux(metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"),
+                        ),
+                        "interactive native composer",
+                    )
+                observations = []
+
+                def submit(entrypoint: str, prompt: str, target_session_id: str) -> None:
+                    if entrypoint == "terminal":
+                        _tmux(
+                            metadata["tmux_socket"],
+                            "send-keys",
+                            "-t",
+                            metadata["tmux_target"],
+                            "-l",
+                            prompt,
+                        )
+                        _wait_for_pane_text(metadata["tmux_socket"], prompt)
+                        _tmux(
+                            metadata["tmux_socket"],
+                            "send-keys",
+                            "-t",
+                            metadata["tmux_target"],
+                            "Enter",
+                        )
+                    else:
+                        send_user_text(client, session_id=target_session_id, text=prompt)
+
+                def accounted(expected):
+                    conversation = store.get_conversation(session_id)
+                    usage = conversation.session_usage if conversation is not None else None
+                    return usage if usage and usage.get("input_tokens") == expected else None
+
+                for turn in (1, 2):
+                    prompt = f"Reply with a greeting for {first_entrypoint} turn {turn}"
+                    entrypoint = first_entrypoint if turn == 1 else "web"
+                    submit(entrypoint, prompt, session_id)
+                    try:
+                        usage = _wait_for(
+                            lambda expected=turn: accounted(expected),
+                            f"native turn {turn} accounting",
+                        )
+                    except AssertionError:
+                        with contextlib.suppress(subprocess.SubprocessError, OSError):
+                            record_property(
+                                "native_first_failure_pane",
+                                _tmux(
+                                    metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"
+                                ),
+                            )
+                        raise
+                    record_property(f"native_first_usage_after_turn_{turn}", json.dumps(usage))
+                    assert usage["output_tokens"] == turn
+                    assert usage["total_cost_usd"] == pytest.approx(turn * 0.000018)
+                    record_property(
+                        f"native_first_pane_after_turn_{turn}",
+                        _tmux(metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"),
+                    )
+                    _wait_for(
+                        lambda: (s := read_bridge_state(bridge_dir)) and s.active_turn_id is None,
+                        f"native turn {turn} completion",
+                    )
+                    assert _app_server_pid(state.socket_path) == original_pid
+                    observations.append({"turn": turn, "entrypoint": entrypoint, "usage": usage})
+                    provider["openai"]["pricing"] = {
+                        "input_per_million": 70,
+                        "output_per_million": 110,
+                    }
+                    config_path.write_text(
+                        yaml.safe_dump({"providers": {"first-native": provider}})
+                    )
+                _poll_for_assistant_marker(
+                    client, session_id=session_id, marker="gateway says hello", timeout=60
+                )
+                _wait_for_pane_text(metadata["tmux_socket"], "gateway says hello")
+                context_id = current_context()
+                primary_requests = [
+                    item for item in request_details if item["native_thread_id"] == state.thread_id
+                ]
+                request_contexts = [item["context_id"] for item in primary_requests]
+                assert context_id is not None and request_contexts
+                assert set(request_contexts) == {context_id}, "publish before the model request"
+                assert len(primary_requests) == 2
+                assert all(item["model"] == "mock-model" for item in primary_requests)
+                assert set(gateway.auth_headers_seen) == {f"Bearer {FRESH_TOKEN}"}
+                assert store.launch_pricing is not None
+                record = store.launch_pricing.get(session_id, context_id)
+                assert record is not None
+                artifact = json.loads(
+                    LocalArtifactStore(str(stack.artifact_location)).get(record.artifact_key)
+                )
+                assert artifact["baseline"] == {
+                    "input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                }
+                assert artifact["identity"]["provider_name"] == "first-native"
+                assert artifact["identity"]["rates"]["input_per_million"] == 7
+                record_property("native_fresh_tui_ledger_verified", "true")
+                record_property("native_first_entrypoint", first_entrypoint)
+                record_property("native_first_request_contexts", json.dumps(request_contexts))
+                record_property("native_first_request_details", json.dumps(request_details))
+                record_property("native_first_primary_model", "mock-model")
+                record_property("native_fresh_tui_observations", json.dumps(observations))
+                if rotate_session:
+                    original_session_id = session_id
+                    original_context_id = context_id
+                    _wait_for(
+                        lambda: codex_terminal_interactive(
+                            bridge_dir,
+                            _tmux(metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"),
+                        ),
+                        "native composer before session reset",
+                    )
+                    assert rotation_command in {"/new", "/clear"}
+                    pending_witness = "Native pricing waiting for session admission: thread="
+                    if gate_admission:
+                        (admission_gate / "armed").touch()
+                    try:
+                        submit("terminal", rotation_command, original_session_id)
+                        if gate_admission:
+                            _wait_for(
+                                lambda: (admission_gate / "entered").exists(),
+                                "replacement creation to enter admission barrier",
+                            )
+                            assert current_context() == original_context_id
+                            submit(
+                                first_entrypoint,
+                                f"Reply with a greeting for {first_entrypoint} turn 3",
+                                original_session_id,
+                            )
+                            pending_thread_id = _wait_for(
+                                lambda: next(
+                                    (
+                                        line.split(pending_witness, 1)[1].split()[0]
+                                        for log in stack.root.rglob("*.log")
+                                        for line in log.read_text(errors="replace").splitlines()
+                                        if pending_witness in line
+                                    ),
+                                    None,
+                                ),
+                                "first model hook to wait for actual session admission",
+                            )
+                            assert pending_thread_id != state.thread_id
+                            assert read_bridge_state(bridge_dir).session_id == original_session_id
+                            requests_before_admission = [
+                                item
+                                for item in request_details
+                                if item["native_thread_id"] == pending_thread_id
+                            ]
+                            assert not requests_before_admission
+                            record_property(
+                                "native_rotation_pre_admission_request_details",
+                                json.dumps(request_details),
+                            )
+                            assert current_context() == original_context_id
+                    finally:
+                        if gate_admission:
+                            (admission_gate / "release").touch()
+                    rotated = _wait_for(
+                        lambda: (
+                            (current := read_bridge_state(bridge_dir))
+                            and current.session_id != original_session_id
+                            and current.thread_id != state.thread_id
+                            and current
+                        ),
+                        "replacement session and native thread",
+                    )
+                    session_id = rotated.session_id
+                    assert rotated.socket_path == state.socket_path
+                    if gate_admission:
+                        assert rotated.thread_id == pending_thread_id
+                        assert any(
+                            pending_witness + rotated.thread_id in log.read_text(errors="replace")
+                            for log in stack.root.rglob("*.log")
+                        )
+                        record_property("native_rotation_admission_gate_verified", "true")
+                        record_property(
+                            "native_rotation_pending_witness", pending_witness + rotated.thread_id
+                        )
+                        record_property(
+                            "native_rotation_requests_before_admission",
+                            len(requests_before_admission),
+                        )
+                    else:
+                        assert current_context() is None
+                        submit(
+                            first_entrypoint,
+                            f"Reply with a greeting for {first_entrypoint} turn 3",
+                            session_id,
+                        )
+                    usage = _wait_for(
+                        lambda: accounted(1), "replacement session first-turn pricing"
+                    )
+                    assert usage["output_tokens"] == 1
+                    assert usage["total_cost_usd"] == pytest.approx(0.000018)
+                    context_id = current_context()
+                    assert context_id is not None and context_id != original_context_id
+                    primary = [
+                        item
+                        for item in request_details
+                        if item["native_thread_id"] == rotated.thread_id
+                    ]
+                    assert len(primary) == 1 and primary[0]["model"] == "mock-model"
+                    assert primary[0]["context_id"] == context_id
+                    if gate_admission:
+                        assert primary[0]["observed_session_id"] == rotated.session_id
+                        assert primary[0]["observed_bridge_thread_id"] == rotated.thread_id
+                    original = store.get_conversation(original_session_id)
+                    assert original is not None and original.session_usage is not None
+                    assert original.session_usage["input_tokens"] == 2
+                    assert original.session_usage["output_tokens"] == 2
+                    assert original.session_usage["total_cost_usd"] == pytest.approx(0.000036)
+                    assert store.launch_pricing.get(session_id, original_context_id) is None
+                    assert store.launch_pricing.get(original_session_id, context_id) is None
+                    record = store.launch_pricing.get(session_id, context_id)
+                    assert record is not None
+                    artifact = json.loads(
+                        LocalArtifactStore(str(stack.artifact_location)).get(record.artifact_key)
+                    )
+                    assert artifact["baseline"] == {
+                        "input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    }
+                    assert artifact["identity"]["provider_name"] == "first-native"
+                    assert artifact["identity"]["rates"]["input_per_million"] == 7
+                    assert _app_server_pid(rotated.socket_path) == original_pid
+                    _wait_for_pane_text(metadata["tmux_socket"], "gateway says hello")
+                    witness = (
+                        "Native clear pricing witness: observed creation for thread="
+                        + rotated.thread_id
+                    )
+                    assert any(
+                        witness in log.read_text(errors="replace")
+                        for log in stack.root.rglob("*.log")
+                    )
+                    record_property("native_rotation_creation_witness", witness)
+                    record_property("native_rotation_command", rotation_command)
+                    record_property("native_rotation_first_entrypoint", first_entrypoint)
+                    record_property("native_rotation_session_id", session_id)
+                    record_property("native_rotation_original_session_id", original_session_id)
+                    record_property("native_rotation_thread_id", rotated.thread_id)
+                    record_property("native_rotation_context_id", context_id)
+                    record_property("native_rotation_usage", json.dumps(usage))
+                    record_property("native_rotation_request_details", json.dumps(request_details))
+                    record_property("native_rotation_tui_ledger_verified", "true")
+    except Exception:
+        if stack is not None:
+            record_property("native_first_stack_logs", stack.log_tail())
+            for log in stack.root.rglob("*.log"):
+                lines = log.read_text(errors="replace").splitlines()
+                selected = [
+                    line
+                    for line in lines
+                    if any(
+                        value in line.lower()
+                        for value in (
+                            "pricing",
+                            "hook",
+                            "terminal",
+                            "thread",
+                            "error",
+                            "forwarder",
+                        )
+                    )
+                ]
+                if selected:
+                    record_property(
+                        "native_first_hook_log_" + str(log.relative_to(stack.root)),
+                        "\n".join(selected[-160:]),
+                    )
+        record_property("native_first_request_contexts", json.dumps(request_contexts))
+        record_property("native_first_request_details", json.dumps(request_details))
+        raise
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        thread.join(timeout=5)
 
 
 def test_codex_terminal_recovery_preserves_inflight_turn(

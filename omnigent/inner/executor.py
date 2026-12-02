@@ -9,12 +9,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import hmac
 import json
 import threading
+import uuid
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
+from omnigent.launch_pricing import (
+    PricingTransport,
+    RuntimePricingNegotiation,
+    RuntimePricingReceipt,
+)
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 
 # ---------------------------------------------------------------------------
@@ -100,12 +107,14 @@ class ExecutorConfig:
         model response.
     :param extra: Arbitrary executor-specific kwargs merged into the
         underlying SDK call, e.g. ``{"stepwise_internal_turns": True}``.
+    :param runtime_connections: Worker-owned issuer retained across inner executor resets.
     """
 
     model: str | None = None
     temperature: float = 0.0
     max_tokens: int = 100000
     extra: ExecutorExtra = field(default_factory=dict)
+    runtime_connections: RuntimeConnectionIssuer | None = field(default=None, kw_only=True)
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +192,69 @@ class ExecutorRuntimeConnection:
     id: str
     harness: str
     session_key: str
+    issuer_id: str | None = field(default=None, kw_only=True)
+    sequence: int | None = field(default=None, kw_only=True)
+    pricing_transport: PricingTransport | None = field(default=None, kw_only=True, repr=False)
+
+
+class RuntimeConnectionIssuer:
+    """Order successful connections across executor replacements in one worker."""
+
+    def __init__(self) -> None:
+        self._id = uuid.uuid4().hex
+        self._sequence = 0
+        self._lock = threading.Lock()
+        self._pricing_challenge: str | None = None
+
+    def negotiate_pricing(self, challenge: str) -> str:
+        """A retry may recover an opt-in; a new parent cannot replace its challenge."""
+        RuntimePricingNegotiation(challenge=challenge)
+        with self._lock:
+            if self._pricing_challenge not in (None, challenge):
+                raise ValueError("runtime pricing already negotiated")
+            self._pricing_challenge = challenge
+            return self._id
+
+    def pricing_receipt(
+        self, connection: ExecutorRuntimeConnection | None, challenge: str | None
+    ) -> RuntimePricingReceipt | None:
+        with self._lock:
+            negotiated = self._pricing_challenge
+        if (
+            connection is None
+            or challenge is None
+            or negotiated is None
+            or not hmac.compare_digest(challenge.encode(), negotiated.encode())
+            or connection.issuer_id != self._id
+            or connection.pricing_transport is None
+            or connection.sequence is None
+            or not 0 < connection.sequence < 2**32
+        ):
+            return None
+        return RuntimePricingReceipt(
+            issuer_id=uuid.UUID(self._id),
+            connection_id=uuid.UUID(connection.id),
+            sequence=connection.sequence,
+            transport_digest=connection.pricing_transport.fingerprint(challenge),
+        )
+
+    def issue(
+        self,
+        *,
+        harness: str,
+        session_key: str,
+        pricing_transport: PricingTransport | None = None,
+    ) -> ExecutorRuntimeConnection:
+        with self._lock:
+            self._sequence += 1
+            return ExecutorRuntimeConnection(
+                id=uuid.uuid4().hex,
+                harness=harness,
+                session_key=session_key,
+                issuer_id=self._id,
+                sequence=self._sequence,
+                pricing_transport=pricing_transport,
+            )
 
 
 @dataclass(frozen=True)

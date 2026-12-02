@@ -24,6 +24,7 @@ from omnigent._platform import normalize_interactive_shells
 from omnigent._wrapper_labels import (
     ACP_SUBAGENT_ID_LABEL_KEY,
     ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE,
+    CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
     WRAPPER_LABEL_KEY,
 )
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
@@ -216,7 +217,7 @@ _EXTERNAL_CODEX_SUBAGENT_START_TYPE: str = "external_codex_subagent_start"
 _CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE = "codex-native-ui-subagent"
 
 
-_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY = "omnigent.codex_native.subagent_thread_id"
+_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY = CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
 
 
 _CODEX_NATIVE_SUBAGENT_PARENT_THREAD_ID_LABEL_KEY = "omnigent.codex_native.parent_thread_id"

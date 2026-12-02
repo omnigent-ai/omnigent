@@ -32,6 +32,7 @@ SPAWN_TREE_READ_CAP = 2000
 
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
+    from omnigent.stores.conversation_store.launch_pricing import ConversationLaunchPricingStore
 
 # Label set on a fork of a session that had a working directory, or a
 # runner-bound native session whose working-directory metadata was lost.
@@ -583,6 +584,8 @@ class ConversationStore(ABC):
     paginated listing, appending items, full-text search,
     updates, and deletion.
     """
+
+    launch_pricing: "ConversationLaunchPricingStore | None" = None
 
     def list_pending_inputs_page(
         self,

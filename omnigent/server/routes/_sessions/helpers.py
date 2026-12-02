@@ -285,6 +285,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     set_server_runner_router,
     user_session_stream,
 )
+from omnigent.server.runner_session_init import attach_launch_pricing_admission
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -12276,6 +12277,8 @@ async def _notify_runner_of_bundled_child(
                 exc_info=True,
             )
     try:
+        if conversation is not None:
+            await attach_launch_pricing_admission(body, conversation, conversation_store)
         await runner_client.post("/v1/sessions", json=body, timeout=10.0)
     except (httpx.HTTPError, ConnectionError):
         _logger.warning(

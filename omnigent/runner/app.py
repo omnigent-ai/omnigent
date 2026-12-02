@@ -24,7 +24,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 if TYPE_CHECKING:
     # Type-only import: the runner keeps codex deps out of its runtime import
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.harnesses.codex_native.pricing import NativeCodexPricingOwner
     from omnigent.inner.claude_model_access import ClaudeModelAccess
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.tool_dispatch import UnknownSessionWorkspace
@@ -246,6 +247,11 @@ from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
 _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="runner-bridge-notify")
+
+
+class _HarnessStreamOptions(TypedDict, total=False):
+    headers: dict[str, str]
+
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
 _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
@@ -1468,6 +1474,24 @@ def create_runner_app(
     import hmac
 
     app = FastAPI(title="omnigent-runner")
+
+    from omnigent.runner.launch_pricing import RunnerLaunchPricing
+
+    launch_pricing = RunnerLaunchPricing(server_client)
+    app.state.launch_pricing = launch_pricing
+
+    def _prepare_codex_pricing(session_id: str, owner: NativeCodexPricingOwner) -> None:
+        if process_manager is not None:
+            launch_pricing.prepare_native(
+                session_id,
+                owner,
+                reserve_sequence=process_manager.reserve_pricing_sequence,
+                agent_id=(
+                    snapshot.agent_id
+                    if (snapshot := _session_snapshot_cache.get(session_id))
+                    else None
+                ),
+            )
 
     from omnigent.runner.logging_context import RunnerLogContextMiddleware
 
@@ -2872,6 +2896,7 @@ def create_runner_app(
         if envelope.session_id != session_id or envelope.agent_id != agent_id:
             raise ValueError("session initialization envelope identity mismatch")
         validate_runner_inference_config(envelope.snapshot.inference_config)
+        launch_pricing.bind_admission(session_id, envelope.launch_pricing_admission_id)
 
         global _server_version, _server_accepts_inferred_status
         global _server_accepts_input_only_failures
@@ -2938,6 +2963,7 @@ def create_runner_app(
     ) -> _SessionInitContext:
         envelope = parse_runner_session_init_envelope(body)
         if envelope is None:
+            launch_pricing.bind_admission(session_id, None)
             if os.environ.get("OMNIGENT_INFERENCE_CONFIG"):
                 from omnigent.runner.session_init_protocol import validate_runner_inference_config
 
@@ -3441,11 +3467,12 @@ def create_runner_app(
             spawn_env = None
 
         try:
-            await process_manager.get_client(
+            initialized_client = await process_manager.get_client(
                 session_id,
                 harness_name,
                 env=spawn_env,
             )
+            await launch_pricing.context_for(session_id, initialized_client)
         except RuntimeError as exc:
             _logger.error(
                 "Runner session initialization failed",
@@ -3524,6 +3551,8 @@ def create_runner_app(
                 event_dispatcher=getattr(app.state, "runner_event_dispatcher", None),
                 ensure_comment_relay=_ensure_comment_relay_started,
                 rebind_bridge=_rebind_claude_bridge,
+                prepare_codex_pricing=_prepare_codex_pricing,
+                codex_pricing_admitted=launch_pricing.native_reporting_available,
             )
             _launch_pre: Callable[[bool], Awaitable[PreLaunchResult]] | None = None
             _launch_build: (
@@ -4374,6 +4403,7 @@ def create_runner_app(
         _session_snapshot_cache.pop(session_id, None)
         _session_snapshot_locks.pop(session_id, None)
         _session_init_envelopes.pop(session_id, None)
+        launch_pricing.forget_session(session_id)
         _session_reasoning_effort.pop(session_id, None)
         _session_spec_locks.pop(session_id, None)
         _session_fs_registries.pop(session_id, None)
@@ -6195,6 +6225,16 @@ def create_runner_app(
                     extra={"session_id": _captured_session_id},
                 )
 
+        async def _observe_initial_codex_pricing() -> None:
+            from omnigent.runner.native.orchestration import publish_codex_initial_pricing
+
+            await publish_codex_initial_pricing(session_id, bridge_dir)
+
+        async def _prepare_initial_codex_pricing() -> None:
+            from omnigent.runner.native.orchestration import publish_codex_initial_pricing
+
+            await publish_codex_initial_pricing(session_id, bridge_dir, prepare_only=True)
+
         try:
             if current is not None and current.bridge_dir == bridge_dir:
                 # Native policy hooks can cache the relay URL/token at startup.
@@ -6210,6 +6250,8 @@ def create_runner_app(
                         policy_client=server_client,
                         session_id=session_id,
                         file_change_observer=_observe_native_file_changes,
+                        initial_codex_pricing=_observe_initial_codex_pricing,
+                        prepare_codex_pricing=_prepare_initial_codex_pricing,
                     )
         except (OSError, RuntimeError):
             _logger.warning(
@@ -7156,6 +7198,11 @@ def create_runner_app(
                 },
             )
 
+        launch_pricing_context_id = await launch_pricing.context_for(conv_id, client)
+        runtime_pricing_headers = await launch_pricing.worker_headers_for(conv_id, client)
+        runtime_pricing_options: _HarnessStreamOptions = (
+            {"headers": runtime_pricing_headers} if runtime_pricing_headers else {}
+        )
         _turn_agent_id = dispatch.agent_id if dispatch else cast(str | None, body.get("agent_id"))
         _has_mcp_hint = dispatch.has_mcp_servers if dispatch else body.get("has_mcp_servers")
         _turn_spec: object | None = _unwrap_resolved_spec(selected_spec_entry)
@@ -7453,6 +7500,7 @@ def create_runner_app(
                     f"/v1/sessions/{conv_id}/events",
                     json=event_body,
                     timeout=None,
+                    **runtime_pricing_options,
                 ) as harness_resp:
                     if harness_resp.status_code != 200:
                         if not _owns_live_turn():
@@ -7534,6 +7582,13 @@ def create_runner_app(
                             else:
                                 event = None
 
+                            runtime_pricing_receipt = None
+                            if isinstance(event, dict) and "runtime_pricing" in event:
+                                runtime_pricing_receipt = event.pop("runtime_pricing")
+                                if data_index is not None:
+                                    frame_lines[data_index] = f"data: {_json.dumps(event)}"
+                                    raw_sse_bytes = ("\n".join(frame_lines) + "\n\n").encode()
+
                             if not _owns_live_turn():
                                 _report_held_refusal()
                                 # Preserve a refused input without settling the successor's turn.
@@ -7565,6 +7620,38 @@ def create_runner_app(
 
                             _defer_publish = False
                             if event is not None:
+                                response = event.get("response")
+                                event_pricing_context_id = launch_pricing_context_id
+                                if (
+                                    runtime_pricing_headers
+                                    and runtime_pricing_receipt is not None
+                                    and event.get("type")
+                                    in {
+                                        "response.completed",
+                                        "response.failed",
+                                        "response.cancelled",
+                                    }
+                                    and isinstance(response, dict)
+                                    and isinstance(response.get("usage"), dict)
+                                ):
+                                    event_pricing_context_id = (
+                                        await launch_pricing.context_for_receipt(
+                                            conv_id, client, runtime_pricing_receipt
+                                        )
+                                    )
+                                    if not _owns_live_turn():
+                                        continue
+                                if event_pricing_context_id and isinstance(response, dict):
+                                    usage = response.get("usage")
+                                    if isinstance(usage, dict):
+                                        usage["launch_pricing_context_id"] = (
+                                            event_pricing_context_id
+                                        )
+                                        if data_index is not None:
+                                            frame_lines[data_index] = f"data: {_json.dumps(event)}"
+                                            raw_sse_bytes = (
+                                                "\n".join(frame_lines) + "\n\n"
+                                            ).encode()
                                 has_native_acceptance = "native_acceptance" in event
                                 raw_native_acceptance = event.pop("native_acceptance", None)
                                 if has_native_acceptance and data_index is not None:
@@ -9294,6 +9381,8 @@ def create_runner_app(
         _opencode_terminal_ensure_locks=_opencode_terminal_ensure_locks,
         _pi_terminal_ensure_locks=_pi_terminal_ensure_locks,
         _publish_event=_publish_event,
+        prepare_codex_pricing=_prepare_codex_pricing,
+        codex_pricing_admitted=launch_pricing.native_reporting_available,
         _qwen_terminal_ensure_locks=_qwen_terminal_ensure_locks,
         _rebind_claude_bridge=_rebind_claude_bridge,
         _record_session_claude_launch_config=_record_session_claude_launch_config,
@@ -10428,6 +10517,7 @@ def _build_spawn_env_from_spec(
     except ImportError:
         return None
 
+    pricing_environment = env
     if env is not None:
         from omnigent.inner.agent_env import desktop_session_passthrough, strip_desktop_session_env
 
@@ -10508,7 +10598,11 @@ def _build_spawn_env_from_spec(
             env.get(_HARNESS_MODEL_ENV_KEY.get(harness, f"{prefix}_MODEL")),
             extra={"session_id": session_id},
         )
-    return env
+    if env is not None:
+        from omnigent.launch_pricing import preserve_launch_environment
+
+        return preserve_launch_environment(pricing_environment, env)
+    return None
 
 
 # ── Agent-start policy gate ────────────────────────────────────────────

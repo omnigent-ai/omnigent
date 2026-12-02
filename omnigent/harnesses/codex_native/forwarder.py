@@ -71,6 +71,14 @@ from omnigent.harnesses.codex_native.elicitation import (
 from omnigent.harnesses.codex_native.elicitation import (
     is_codex_request_id as _is_codex_request_id,
 )
+from omnigent.harnesses.codex_native.pricing import (
+    NativeCodexPricingOwner,
+    NativeCodexThreadPricing,
+    NativeCodexUsageBaseline,
+    NativeCodexUsageContext,
+    NativeCodexUsageEvent,
+    NativeCodexUsageFrame,
+)
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.native._native_forwarder_health import (
     note_post_success as note_native_post_success,
@@ -760,6 +768,7 @@ class _CodexForwarderState:
     posted_approval_preset: str | None = None
     parent_session_id: str | None = None
     codex_client: CodexAppServerClient | None = None
+    pricing_owner: NativeCodexPricingOwner | None = field(default=None, repr=False)
     subagents_by_thread: dict[str, str] = field(default_factory=dict)
     pending_child_threads: dict[str, str | None] = field(default_factory=dict)
     subscribed_child_threads: set[str] = field(default_factory=set)
@@ -2294,6 +2303,7 @@ class _SessionUsageCoalescer:
         session_id: str,
         model: str | None = None,
         baseline: _UsageTotals | None = None,
+        pricing_owner: NativeCodexPricingOwner | None = None,
     ) -> None:
         """
         Initialize the usage coalescer.
@@ -2308,6 +2318,7 @@ class _SessionUsageCoalescer:
         :param baseline: ``(input, cached input, output)`` token totals a forked
             child thread inherited, subtracted from its cumulative counts so the
             child posts only its own usage. ``None`` posts Codex's totals as-is.
+        :param pricing_owner: Original owned app-server's checked startup authority.
         :returns: None.
         """
         self._client = client
@@ -2316,8 +2327,31 @@ class _SessionUsageCoalescer:
         self._last_posted: dict[str, int] = {}
         self._model: str | None = model
         self._baseline = baseline
+        self._pricing_owner = (
+            pricing_owner if isinstance(pricing_owner, NativeCodexPricingOwner) else None
+        )
+        self.native_thread_pricing: NativeCodexThreadPricing | None = None
+        self._pending_frame: NativeCodexUsageFrame | None = None
+        self._pending_thread_id: str | None = None
+        self._pending_revision = 0
+        self._flush_lock = asyncio.Lock()
+        self._last_priced_raw: NativeCodexUsageBaseline | None = None
 
-    def record(self, params: _JsonObject, model: str | None = None) -> None:
+    def confirm_thread_pricing(self, thread_id: str, response: CodexMessage) -> None:
+        """Retain actual thread confirmation without activating cumulative accounting."""
+        self.native_thread_pricing = (
+            self._pricing_owner.confirm_thread(thread_id, response)
+            if self._pricing_owner is not None
+            else None
+        )
+
+    def record(
+        self,
+        params: _JsonObject,
+        model: str | None = None,
+        *,
+        pricing_frame: NativeCodexUsageFrame | None = None,
+    ) -> None:
         """
         Record the latest usage values from one Codex notification.
 
@@ -2335,6 +2369,20 @@ class _SessionUsageCoalescer:
         data = _session_usage_data_from_params(params)
         if data is None:
             return
+        self._pending_revision += 1
+        if data.keys() & _CUMULATIVE_TOKEN_KEYS:
+            self._pending_thread_id = _thread_id_from_params(params)
+            usage = params.get("tokenUsage")
+            raw = NativeCodexUsageBaseline.from_usage(
+                usage.get("total") if isinstance(usage, dict) else None
+            )
+            self._pending_frame = (
+                pricing_frame
+                if pricing_frame is not None
+                and pricing_frame.raw == raw
+                and pricing_frame.thread_id == self._pending_thread_id
+                else None
+            )
         if self._baseline is not None:
             for key, inherited in zip(_CUMULATIVE_TOKEN_KEYS, self._baseline, strict=True):
                 if key in data:
@@ -2348,13 +2396,28 @@ class _SessionUsageCoalescer:
         :returns: None after the pending usage update has been
             attempted.
         """
+        async with self._flush_lock:
+            await self._flush_pending()
+
+    async def _flush_pending(self) -> None:
         if not self._pending:
             return
+        revision = self._pending_revision
+        frame = self._pending_frame
         data = {
             key: value
             for key, value in self._pending.items()
             if self._last_posted.get(key) != value
         }
+        if (
+            not data
+            and frame is not None
+            and self._last_priced_raw is not None
+            and frame.raw != self._last_priced_raw
+        ):
+            data = {
+                key: value for key, value in self._pending.items() if key in _CUMULATIVE_TOKEN_KEYS
+            }
         if not data:
             self._pending.clear()
             return
@@ -2372,6 +2435,29 @@ class _SessionUsageCoalescer:
         # counts changed) — the server reprices cumulative tokens into
         # ``total_cost_usd`` per turn and needs the model each time.
         payload: _JsonObject = dict(data)
+        priced_frame = False
+        if (
+            self._pricing_owner is not None
+            and self._pending_thread_id is not None
+            and data.keys() & _CUMULATIVE_TOKEN_KEYS
+        ):
+            mode = self._pricing_owner.usage_context_for_frame(
+                self._session_id, self._pending_thread_id, frame
+            )
+            if isinstance(mode, NativeCodexUsageContext) and frame is not None:
+                priced_frame = True
+                payload["launch_pricing_context_id"] = mode.context_id
+                payload.update(
+                    {f"cumulative_{key}": value for key, value in frame.raw.as_report().items()}
+                )
+            elif mode is None:
+                for key in _CUMULATIVE_TOKEN_KEYS:
+                    payload.pop(key, None)
+                    data.pop(key, None)
+        if not payload:
+            if revision == self._pending_revision:
+                self._pending.clear()
+            return
         if self._model:
             payload["model"] = self._model
         response = await _post_session_event(
@@ -2383,7 +2469,10 @@ class _SessionUsageCoalescer:
         _log_failed_session_event_post("external_session_usage", response)
         if response is not None and response.status_code < 400:
             self._last_posted.update(data)
-            self._pending.clear()
+            if priced_frame and frame is not None:
+                self._last_priced_raw = frame.raw
+            if revision == self._pending_revision:
+                self._pending.clear()
 
     async def close(self) -> None:
         """
@@ -2888,6 +2977,7 @@ async def supervise_forwarder(
     auth: httpx.Auth | None = None,
     ap_transport: httpx.AsyncBaseTransport | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
+    pricing_owner: NativeCodexPricingOwner | None = None,
 ) -> None:
     """
     Mirror Codex app-server notifications into an Omnigent session.
@@ -2913,6 +3003,8 @@ async def supervise_forwarder(
     :param relaunch_terminal: Optional ``(session_id, thread_id)`` callback that
         reattaches the session's Codex TUI to a thread this forwarder started,
         awaited once the forwarder has subscribed to it.
+    :param pricing_owner: Checked authority of this exact owned app-server.
+        Missing authority preserves the existing usage event protocol.
     :returns: None. Runs until cancelled or the app-server connection
         closes.
     """
@@ -2922,7 +3014,11 @@ async def supervise_forwarder(
     # durable items per AP session so an older retry cannot land after a newer item.
     _conversation_item_locks.set({})
     if client is None:
-        client = client_for_transport(app_server_url, client_name="omnigent-codex-forwarder")
+        client = client_for_transport(
+            app_server_url,
+            client_name="omnigent-codex-forwarder",
+            **({"pricing_owner": pricing_owner} if pricing_owner is not None else {}),
+        )
         await client.connect()
     from omnigent.cli_auth import open_server_client
 
@@ -2945,12 +3041,15 @@ async def supervise_forwarder(
             session_id=session_id,
             thread_id=thread_id,
             delta_coalescer=_OutputTextDeltaCoalescer(ap_client, session_id),
-            usage_coalescer=_SessionUsageCoalescer(ap_client, session_id),
+            usage_coalescer=_SessionUsageCoalescer(
+                ap_client, session_id, pricing_owner=pricing_owner
+            ),
             elicitation_tracker=_CodexElicitationTaskTracker(),
         )
         forwarder_state = _CodexForwarderState(
             parent_session_id=session_id,
             codex_client=client,
+            pricing_owner=pricing_owner,
             child_usage_baseline_dir=bridge_dir,
         )
         side_chat.register_side_chat_forwarder(
@@ -3316,6 +3415,9 @@ async def _maybe_rotate_session_on_thread_started(
     # strands the real turn's output as stale. Ignore all ephemeral threads.
     if _thread_started_is_ephemeral(event):
         return False
+    pricing_owner = target.usage_coalescer._pricing_owner
+    if pricing_owner is not None:
+        pricing_owner.begin_rotation(new_thread_id)
     # Queued child handlers captured this target's tracker and coalescers;
     # deliver them before those are closed, as the serial loop used to.
     if forwarder_state is not None:
@@ -3332,11 +3434,16 @@ async def _maybe_rotate_session_on_thread_started(
         bridge_dir=bridge_dir,
         app_server_url=app_server_url,
         new_thread_id=new_thread_id,
+        pricing_owner=pricing_owner,
     )
+    if pricing_owner is not None:
+        pricing_owner.activate_rotated_session(new_session_id, new_thread_id)
     target.session_id = new_session_id
     target.thread_id = new_thread_id
     target.delta_coalescer = _OutputTextDeltaCoalescer(ap_client, new_session_id)
-    target.usage_coalescer = _SessionUsageCoalescer(ap_client, new_session_id)
+    target.usage_coalescer = _SessionUsageCoalescer(
+        ap_client, new_session_id, pricing_owner=pricing_owner
+    )
     target.elicitation_tracker = _CodexElicitationTaskTracker()
     await old_delta_coalescer.close()
     await old_usage_coalescer.close()
@@ -3364,6 +3471,7 @@ async def _create_thread_replacement_session(
     bridge_dir: Path,
     app_server_url: str,
     new_thread_id: str,
+    pricing_owner: NativeCodexPricingOwner | None = None,
 ) -> str:
     """
     Create and activate the Omnigent session for a new native Codex thread.
@@ -3378,6 +3486,7 @@ async def _create_thread_replacement_session(
         rotation (a unix path here would clobber the ws:// URL).
     :param new_thread_id: Newly started Codex thread id, e.g.
         ``"thread_new"``.
+    :param pricing_owner: Original process owner waiting for committed admission.
     :returns: New Omnigent session id, e.g. ``"conv_new"``.
     :raises httpx.HTTPStatusError: If Omnigent rejects the create, bind,
         external-session update, or terminal transfer calls.
@@ -3448,6 +3557,8 @@ async def _create_thread_replacement_session(
             cwd=state.cwd if state is not None else None,
         ),
     )
+    if pricing_owner is not None:
+        pricing_owner.activate_rotated_session(new_session_id, new_thread_id)
 
     clear_resp = await client.patch(
         f"/v1/sessions/{url_component(old_session_id)}",
@@ -3716,6 +3827,7 @@ async def _finish_subscription(
     :param replay_history: Whether Codex returned history for reconciliation.
     :returns: None.
     """
+    usage_coalescer.confirm_thread_pricing(thread_id, response)
     if forwarder_state is not None:
         forwarder_state.note_resume_response(response)
         # Source of truth for the cost policy is config.toml's model (what
@@ -4321,6 +4433,7 @@ async def _handle_event(
             route_session_id,
             model=event_state.model if event_state is not None else None,
             baseline=child_usage_baseline,
+            pricing_owner=usage_coalescer._pricing_owner,
         )
         if is_child
         else None
@@ -4337,6 +4450,7 @@ async def _handle_event(
         codex_client=codex_client,
         forwarder_state=event_state,
         on_status_edge=_child_turn_status_recorder(forwarder_state, params) if is_child else None,
+        pricing_frame=event.pricing_frame if isinstance(event, NativeCodexUsageEvent) else None,
     ):
         if child_coalescer is not None:
             await child_coalescer.flush()
@@ -5347,6 +5461,7 @@ async def _maybe_handle_turn_event(
     codex_client: CodexAppServerClient | None,
     forwarder_state: _CodexForwarderState | None,
     on_status_edge: Callable[[_CodexTurnStatusEdge], None] | None = None,
+    pricing_frame: NativeCodexUsageFrame | None = None,
 ) -> bool:
     """
     Handle turn/thread-level Codex events.
@@ -5508,7 +5623,7 @@ async def _maybe_handle_turn_event(
         )
         return True
     if method == "thread/tokenUsage/updated":
-        _handle_usage_update(usage_coalescer, params, forwarder_state)
+        _handle_usage_update(usage_coalescer, params, forwarder_state, pricing_frame=pricing_frame)
         # Flush immediately so the web UI cost badge updates live mid-turn.
         # Codex emits these only every few seconds; the coalescer dedups, so the
         # turn-boundary flush becomes a cheap no-op.
@@ -5938,6 +6053,8 @@ def _handle_usage_update(
     usage_coalescer: _SessionUsageCoalescer,
     params: _JsonObject,
     forwarder_state: _CodexForwarderState | None = None,
+    *,
+    pricing_frame: NativeCodexUsageFrame | None = None,
 ) -> None:
     """
     Record a Codex usage notification without blocking visible output.
@@ -5949,7 +6066,11 @@ def _handle_usage_update(
     :returns: None.
     """
     model = forwarder_state.model if forwarder_state is not None else None
-    usage_coalescer.record(params, model=model)
+    usage_coalescer.record(
+        params,
+        model=model,
+        **({"pricing_frame": pricing_frame} if pricing_frame is not None else {}),
+    )
 
 
 async def _handle_turn_plan_updated(
@@ -7958,6 +8079,7 @@ async def _ensure_child_session(
             parent_thread_id=parent_thread_id,
             child_thread_id=child_thread_id,
             item=item,
+            pricing_owner=forwarder_state.pricing_owner,
         )
         if child_session_id is None:
             return
@@ -8011,6 +8133,7 @@ async def _register_child_session(
     parent_thread_id: str | None,
     child_thread_id: str,
     item: _JsonObject,
+    pricing_owner: NativeCodexPricingOwner | None = None,
 ) -> str | None:
     """
     POST ``external_codex_subagent_start`` and return the child session id.
@@ -8020,6 +8143,7 @@ async def _register_child_session(
     :param parent_thread_id: Parent Codex thread id, or ``None``.
     :param child_thread_id: Codex child thread id, e.g. ``"thread_child"``.
     :param item: Codex child-spawn item.
+    :param pricing_owner: Original native producer, when independently admitted.
     :returns: Omnigent child session id, or ``None`` on failure.
     """
     data: _JsonObject = {"thread_id": child_thread_id}
@@ -8036,6 +8160,32 @@ async def _register_child_session(
         data["agent_nickname"] = nickname
     if isinstance(item.get("parent_item_id"), str):
         data["parent_item_id"] = item["parent_item_id"]
+    return await _post_child_registration(
+        client,
+        parent_session_id=parent_session_id,
+        child_thread_id=child_thread_id,
+        data=data,
+        pricing_owner=pricing_owner,
+    )
+
+
+async def _post_child_registration(
+    client: httpx.AsyncClient,
+    *,
+    parent_session_id: str,
+    child_thread_id: str,
+    data: _JsonObject,
+    pricing_owner: NativeCodexPricingOwner | None,
+) -> str | None:
+    """Negotiate a child fence only through the original admitted native producer."""
+    if (
+        isinstance(pricing_owner, NativeCodexPricingOwner)
+        and pricing_owner._live()
+        and pricing_owner._session_publisher_current(parent_session_id)
+    ):
+        from omnigent.runner.session_init_protocol import SESSION_INIT_PROTOCOL_VERSION
+
+        data["launch_pricing_protocol"] = SESSION_INIT_PROTOCOL_VERSION
     response = await _post_session_event(
         client,
         parent_session_id,
@@ -8045,7 +8195,12 @@ async def _register_child_session(
     if response is None or response.status_code >= 400:
         _log_failed_session_event_post(_EXTERNAL_CODEX_SUBAGENT_START_TYPE, response)
         return None
-    return _extract_child_session_id(response, child_thread_id)
+    child_session_id = _extract_child_session_id(response, child_thread_id)
+    if child_session_id is not None and isinstance(pricing_owner, NativeCodexPricingOwner):
+        pricing_owner.admit_child_session(
+            parent_session_id, child_session_id, child_thread_id, response.json()
+        )
+    return child_session_id
 
 
 def _extract_child_session_id(
@@ -8117,19 +8272,14 @@ async def _reattach_descendant_thread(
         codex_client, thread, expected_thread_id, forwarder_state
     ):
         return
-    response = await _post_session_event(
+    child_session_id = await _post_child_registration(
         client,
-        parent_session_id,
-        event_type=_EXTERNAL_CODEX_SUBAGENT_START_TYPE,
+        parent_session_id=parent_session_id,
+        child_thread_id=thread_id,
         data=_codex_child_name_data(thread_id, thread),
-    )
-    child_session_id = (
-        _extract_child_session_id(response, thread_id)
-        if response is not None and response.status_code < 400
-        else None
+        pricing_owner=forwarder_state.pricing_owner,
     )
     if child_session_id is None:
-        _log_failed_session_event_post(_EXTERNAL_CODEX_SUBAGENT_START_TYPE, response)
         # Its next event retries, rather than dropping the sub-agent for the connection.
         forwarder_state.lineage_checked_threads.discard(thread_id)
         return
@@ -8389,7 +8539,16 @@ async def _apply_child_resume(
         client,
         child_session_id,
         model=forwarder_state.child_model(child_thread_id),
+        pricing_owner=forwarder_state.pricing_owner,
     )
+    owner = forwarder_state.pricing_owner
+    if (
+        isinstance(owner, NativeCodexPricingOwner)
+        and owner._thread_sessions.get(child_thread_id) == child_session_id
+    ):
+        binding = owner.confirm_thread(child_thread_id, response)
+        if binding is not None:
+            await owner.publish_thread(binding)
     # A fresh tracker is used for child replay rather than the parent's,
     # because child items do not trigger elicitation requests on the parent.
     child_elicitation_tracker = _CodexElicitationTaskTracker()
@@ -11080,6 +11239,7 @@ async def wait_for_thread_started(
     client: CodexAppServerClient,
     *,
     timeout: float | None = CODEX_NATIVE_DIRECT_THREAD_START_TIMEOUT_SECONDS,
+    on_started: Callable[[_JsonObject], None] | None = None,
 ) -> str:
     """
     Wait for a freshly launched Codex TUI to create its app-server thread.
@@ -11099,6 +11259,7 @@ async def wait_for_thread_started(
         or ``None`` to wait without a deadline (used when startup failure
         was already recorded up front and the wait only serves a possible
         interactive sign-in).
+    :param on_started: Optional owner observation of the original creation event.
     :returns: The Codex thread id, e.g.
         ``"019e8720-98d7-7b23-ac0a-bfb0eb02e0c9"``.
     :raises TimeoutError: If no ``thread/started`` arrives within *timeout*.
@@ -11108,6 +11269,8 @@ async def wait_for_thread_started(
         async for event in client.iter_events():
             thread_id = _thread_id_from_started_event(event)
             if thread_id is not None:
+                if on_started is not None:
+                    on_started(event)
                 return thread_id
     raise RuntimeError("Codex app-server event stream ended before thread startup.")
 

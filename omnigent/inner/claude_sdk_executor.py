@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import logging
 import os
@@ -38,7 +39,6 @@ import shutil
 import sys
 import tempfile
 import time
-import uuid
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -52,7 +52,7 @@ from collections.abc import (
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from types import ModuleType
-from typing import Any, NamedTuple, Protocol, TypeAlias, cast
+from typing import Any, NamedTuple, Protocol, TypeAlias, TypedDict, cast
 from urllib.parse import urlsplit
 
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary, stable_user_id
@@ -69,6 +69,7 @@ from omnigent.inner.bundle_skills import (
     stage_contained_bundle_skills,
 )
 from omnigent.inner.hook_scripts import subagent_router
+from omnigent.launch_pricing import PricingTransport
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.llms.adapters._content import parse_data_uri as _parse_replay_data_uri
 from omnigent.models import model_catalog
@@ -112,6 +113,7 @@ from .executor import (
     LiveMcpServerUnknown,
     Message,
     ReasoningChunk,
+    RuntimeConnectionIssuer,
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
@@ -1087,6 +1089,11 @@ class _ManagedMcpRelay:
         shutil.rmtree(self._bridge_dir, ignore_errors=True)
         if self._socket_dir is not None:
             shutil.rmtree(self._socket_dir, ignore_errors=True)
+
+
+class _ConnectArguments(TypedDict, total=False):
+    static_api_key: str
+    runtime_connections: RuntimeConnectionIssuer
 
 
 @dataclass
@@ -2679,6 +2686,7 @@ class ClaudeSDKExecutor(Executor):
         self._ask_question_handler: AskQuestionHandler | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
         self._clients: dict[str, _ClaudeClientState] = {}
+        self._runtime_connections = RuntimeConnectionIssuer()
         self._pending_framework_context: dict[str, str] = {}
         # Session keys whose Claude harness process crashed and must not be reused.
         self._crashed_sessions: dict[str, str] = {}
@@ -2745,6 +2753,22 @@ class ClaudeSDKExecutor(Executor):
         if api_key_helper:
             self._extra_env[_CLAUDE_API_KEY_HELPER_ENV_KEY] = api_key_helper
         self._model_auth_helper = self._extra_env.get(_CLAUDE_API_KEY_HELPER_ENV_KEY)
+        self._pricing_endpoint = self._extra_env.get("ANTHROPIC_BASE_URL")
+        pricing_base_url, pricing_command = self._pricing_endpoint, self._model_auth_helper
+        if databricks_profile:
+            # Profile-only launches derive their endpoint and helper inside the worker.
+            pricing_base_url = base_url_override or ""
+            pricing_command = api_key_helper or self._gateway_auth_command or ""
+        self._pricing_transport = (
+            PricingTransport(
+                "claude-sdk",
+                pricing_base_url or "",
+                pricing_command or "",
+                databricks_profile=databricks_profile or None,
+            )
+            if gateway and (databricks_profile or (pricing_base_url and pricing_command))
+            else None
+        )
 
         effective_cwd = (
             _resolve_sandbox_cwd(self._os_env_spec.cwd, selected_cwd=self._cwd)
@@ -2883,6 +2907,40 @@ class ClaudeSDKExecutor(Executor):
         await self._gateway_shim.start()
         env["ANTHROPIC_BASE_URL"] = self._gateway_shim.base_url
 
+    def _connected_pricing_transport(self, options: SdkOptions) -> PricingTransport | None:
+        """Recognize only a broker whose applied authority matches the launch."""
+        candidate = self._pricing_transport
+        prepared = self._prepared_cli
+        if candidate is None or prepared is None or not prepared.sandboxed:
+            return None
+        access = prepared.model_access
+        if access is None or prepared._egress_handle is None:
+            return None
+        secret = _static_printf_secret(candidate.auth_command)
+        applied_secret, applied_profile = access._credential_resolver.pricing_source()
+        if secret is not None:
+            source_matches = applied_secret is not None and hmac.compare_digest(
+                secret.encode(), applied_secret.encode()
+            )
+        else:
+            source_matches = (
+                candidate.databricks_profile is not None
+                and applied_profile == candidate.databricks_profile
+                and access.auth_executable is not None
+            )
+        env = getattr(options, "env", None)
+        if (
+            not source_matches
+            or access.base_url != self._pricing_endpoint
+            or (candidate.base_url and access.base_url != candidate.base_url)
+            or not isinstance(env, dict)
+            or env.get("ANTHROPIC_BASE_URL") != access.base_url
+            or env.get("ANTHROPIC_AUTH_TOKEN") != access.placeholder
+            or access.oauth
+        ):
+            return None
+        return candidate
+
     async def _get_or_create_client(
         self,
         sdk: _ClaudeSDK,
@@ -2891,6 +2949,7 @@ class ClaudeSDKExecutor(Executor):
         options: SdkOptions,
         model: str | None,
         static_api_key: str | None = None,
+        runtime_connections: RuntimeConnectionIssuer | None = None,
     ) -> _ClaudeClient:
         state = await self._get_or_create_client_state(
             sdk,
@@ -2898,6 +2957,7 @@ class ClaudeSDKExecutor(Executor):
             options=options,
             model=model,
             static_api_key=static_api_key,
+            runtime_connections=runtime_connections,
         )
         return state.client
 
@@ -2909,6 +2969,7 @@ class ClaudeSDKExecutor(Executor):
         options: SdkOptions,
         model: str | None,
         static_api_key: str | None = None,
+        runtime_connections: RuntimeConnectionIssuer | None = None,
     ) -> _ClaudeClientState:
         state = self._clients.get(session_key)
         if state is None:
@@ -3003,8 +3064,10 @@ class ClaudeSDKExecutor(Executor):
                             _unset_env_var("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
                         )
                     await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT_SECONDS)
-                runtime_connection = ExecutorRuntimeConnection(
-                    id=uuid.uuid4().hex, harness="claude-sdk", session_key=session_key
+                runtime_connection = (runtime_connections or self._runtime_connections).issue(
+                    harness="claude-sdk",
+                    session_key=session_key,
+                    pricing_transport=self._connected_pricing_transport(options),
                 )
                 connected = True
             except TimeoutError as exc:
@@ -4504,13 +4567,18 @@ class ClaudeSDKExecutor(Executor):
             mcp_relay, cli_launcher = await self._prepare_managed_cli(
                 options, managed_relay_tools if managed_mcp else None
             )
+        connect_arguments: _ConnectArguments = {}
+        if static_api_key is not None:
+            connect_arguments["static_api_key"] = static_api_key
+        if cfg.runtime_connections is not None:
+            connect_arguments["runtime_connections"] = cfg.runtime_connections
         try:
             client_state = await self._get_or_create_client_state(
                 sdk,
                 session_key=session_key,
                 options=options,
                 model=model,
-                **({"static_api_key": static_api_key} if static_api_key is not None else {}),
+                **connect_arguments,
             )
         except BaseException:
             await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)

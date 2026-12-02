@@ -22,7 +22,8 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
-from fastapi import Response
+from fastapi import APIRouter, Request, Response
+from fastapi.responses import JSONResponse
 
 from omnigent.debug_logging import phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
@@ -41,6 +42,7 @@ from omnigent.inner.executor import (
     LiveMcpServerStatus,
     Message,
     ReasoningChunk,
+    RuntimeConnectionIssuer,
     SubAgentCompleted,
     SubAgentStarted,
     SubAgentToolCall,
@@ -51,6 +53,7 @@ from omnigent.inner.executor import (
     TurnComplete,
 )
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
+from omnigent.launch_pricing import RuntimePricingNegotiation, RuntimePricingReceipt
 from omnigent.native.input_diagnostics import (
     INPUT_FIELDS,
     input_attributes,
@@ -233,6 +236,7 @@ class ExecutorAdapter(HarnessApp):
         self._harness_label = harness_label
         # Lazily-constructed inner executor, reused across turns for the conversation lifetime.
         self._executor: Executor | None = None
+        self._runtime_connections = RuntimeConnectionIssuer()
         # Per-turn turn context. The stable tool/elicitation/policy bridges read this at call
         # time so MCP handlers that closure-captured the bridge on turn 1 dispatch into the
         # current turn's ctx, not turn 1's dead ctx.
@@ -268,6 +272,35 @@ class ExecutorAdapter(HarnessApp):
         self._observed_tool_calls: dict[str, tuple[str, str]] = {}
         self._pr_tool_calls: dict[str, tuple[str, dict[str, Any]]] = {}
 
+    def _build_v1_router(self) -> APIRouter:
+        router = super()._build_v1_router()
+        router.add_api_route(
+            "/sessions/{conversation_id}/runtime-pricing",
+            self._post_runtime_pricing,
+            methods=["POST"],
+            response_model=None,
+        )
+        return router
+
+    async def _post_runtime_pricing(
+        self, conversation_id: str, request: Request, body: RuntimePricingNegotiation
+    ) -> Response:
+        """Opt in on the authenticated worker channel without constructing an executor."""
+        denied = self._check_auth(request)
+        if denied is not None:
+            return denied
+        self._check_conversation_id(request, conversation_id)
+        try:
+            issuer = self._runtime_connections.negotiate_pricing(body.challenge)
+        except ValueError:
+            return JSONResponse({"detail": "runtime pricing already negotiated"}, status_code=409)
+        return JSONResponse({**body.model_dump(mode="json"), "issuer_id": issuer})
+
+    def _runtime_pricing_receipt(self, ctx: TurnContext) -> RuntimePricingReceipt | None:
+        return self._runtime_connections.pricing_receipt(
+            ctx.runtime_connection, ctx.runtime_pricing_challenge
+        )
+
     async def run_turn(self, request: CreateResponseRequest, ctx: TurnContext) -> None:
         """Drive the inner executor for one turn, translating its events to Omnigent SSE.
 
@@ -293,7 +326,11 @@ class ExecutorAdapter(HarnessApp):
         if request.max_output_tokens is not None:
             extra["max_tokens"] = int(request.max_output_tokens)
         # model_override is the per-request override; takes precedence over the spec default.
-        config = ExecutorConfig(model=request.model_override, extra=extra)
+        config = ExecutorConfig(
+            model=request.model_override,
+            extra=extra,
+            runtime_connections=self._runtime_connections,
+        )
         tools = _normalize_tool_schemas(request.tools or [])
         system_prompt = request.instructions or ""
         # Install stable bridges once on first use — the SDK closure-captures them from the first

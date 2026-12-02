@@ -1153,6 +1153,36 @@ Cross-harness journeys:
   older reporter keeps server pricing; its last display subtotal is not a complete
   cost baseline. Check the session cost before and after a resumed turn; provider
   pricing must be available to compare dollars. These tests do not prove live billing.
+- **Codex cost reporting, fresh native terminal:** with launch pricing explicitly
+  enabled on the server, a named static provider and plain Codex 0.166+ launch,
+  the original runner witnesses the TUI's fresh creation event through its owned
+  native connection, checking the provider, empty history and idle state. The
+  first model hook confirms the provider and publishes that controlled fresh
+  boundary before work begins. A discovered thread ID or hook payload alone
+  supplies no baseline. Other launches still need complete observed counters;
+  missing, incomplete or nonzero snapshots preserve legacy accounting, and
+  nonzero cold resumes retain their existing idle boundary. Configured wrappers
+  and terminal arguments retain ordinary startup while their admission is open.
+  `tests/e2e/test_codex_native_terminal_recovery_e2e.py::test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero`
+  covers a first message typed in the native terminal or sent from Chat, then a
+  follow-up after configured rates change. Reset variants continue through a
+  native `/new` or `/clear` and a first message in either entry point: the replacement has
+  its own session admission and context, while the same native process keeps
+  its original rates. Its fresh boundary requires the native notification for
+  the exact trusted startup/clear lifecycle handler, with its declaration unchanged;
+  a reset ID or HTTP hook payload alone cannot supply it. Resumes, forks,
+  missing witnesses and previously reported legacy usage cannot acquire that
+  boundary. The creation hook first establishes the owned native subscription,
+  so its start or completion notification arrives before the model-pricing
+  hook; subscription alone cannot choose counters or publish a context. The model
+  hook waits for the replacement's committed admission when Terminal input arrives
+  during creation; its owner and transport must still match afterward. The two
+  pending-admission variants hold only session creation and check that no model
+  work starts on the replacement thread until release; background title requests
+  keep their own thread identity. Cleanup of the old session does not delay admission.
+  The model endpoint is local and the ledger is real. Standalone CLI admission, child/fork
+  delegation, other transfer paths,
+  durable recovery, live providers and other platforms remain separate gates.
 - **`resume`, bare picker scoped to this host:**
   `tests/e2e/test_native_resume_picker_cross_host_e2e.py::test_bare_resume_picker_excludes_other_hosts_sessions`
 - **`approvals`, Pi extension dialogs:**

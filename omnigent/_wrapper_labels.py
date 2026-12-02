@@ -29,6 +29,7 @@ WRAPPER_LABEL_KEY = "omnigent.wrapper"
 
 # Identifies parent-owned children reported over ACP.
 ACP_SUBAGENT_ID_LABEL_KEY = "omnigent.acp.subagent_id"
+CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY = "omnigent.codex_native.subagent_thread_id"
 
 # Label key + value that put the Web UI in terminal-first mode (the inline
 # native-CLI terminal renders as the main view; the Web UI gates on
