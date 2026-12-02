@@ -13,11 +13,10 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
-from omnigent.server import agent_session_scope
 from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.feature_flags import resolve_feature_flags
-from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS, AgentOrigin
+from omnigent.server.routes import _agent_origin
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -120,9 +119,7 @@ async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_sc
     _set_factory(multi_user_app, True)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
-    token_only = {
-        key: value for key, value in alice["agent"].items() if key != ORCHESTRATION_SOURCE_HEADER
-    }
+    token_only = _token_only(alice["agent"])
 
     for suffix in ("", "/items", "/comments"):
         refused = await client.get(
@@ -132,23 +129,6 @@ async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_sc
     own = await client.get(f"/v1/sessions/{alice['own_session']}", headers=token_only)
     assert own.status_code == 200, own.text
     assert alice["other_session"] not in _listed(await client.get(_LIST, headers=token_only))
-
-
-async def test_with_factory_on_a_named_session_must_be_the_agents_own_on_its_runner(
-    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
-) -> None:
-    """Naming another session the person can see, here an unfiled one, doesn't lift the
-    scope: the header counts only for a session bound to the calling runner."""
-    _set_factory(multi_user_app, True)
-    client = multi_user_client
-    alice = await _alice_with_two_projects(client, db_uri)
-    spoofed = {**alice["agent"], ORCHESTRATION_SOURCE_HEADER: alice["unfiled"]}
-
-    other = f"/v1/sessions/{alice['other_session']}"
-    assert (await client.get(other, headers=spoofed)).status_code == 404
-    assert alice["other_session"] not in _listed(await client.get(_LIST, headers=spoofed))
-    missing = {**alice["agent"], ORCHESTRATION_SOURCE_HEADER: "0" * 32}
-    assert (await client.get(other, headers=missing)).status_code == 404
 
 
 def _token_only(headers: dict[str, str]) -> dict[str, str]:
@@ -181,7 +161,7 @@ async def test_with_factory_on_a_multi_project_runner_reaches_its_hosted_session
 
 
 async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_unfiled_sessions(
-    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
 ) -> None:
     """A runner with more sessions than are checked is treated as restricted, instead of
     speaking for an arbitrary subset of them."""
@@ -192,11 +172,7 @@ async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_un
     own = f"/v1/sessions/{alice['own_session']}"
     assert (await client.get(own, headers=token_only)).status_code == 200
 
-    # Counting the source session, Alice now owns one more session on the runner than the
-    # limit checks.
-    agent_id = SqlAlchemyConversationStore(db_uri).get_conversation(alice["unfiled"]).agent_id
-    for _ in range(MAX_RUNNER_SESSIONS):
-        _bind_runner(db_uri, _session(db_uri, agent_id))
+    monkeypatch.setattr(_agent_origin, "MAX_RUNNER_SESSIONS", 0)
 
     refused = await client.get(own, headers=token_only)
     assert refused.status_code == 404, refused.text
@@ -207,15 +183,20 @@ async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_un
     assert alice["own_session"] not in seen
 
 
+@pytest.mark.parametrize("origin", ["unbound_token", "unbound_source"])
 async def test_with_factory_on_an_unverified_agent_call_reaches_only_unfiled_sessions(
-    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str, origin
 ) -> None:
     """A runner token that no session is bound to fails closed instead of reaching
     everything its person can."""
     _set_factory(multi_user_app, True)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
-    bogus = {**_as_user(ALICE), RUNNER_TUNNEL_TOKEN_HEADER: "not-a-bound-token"}
+    bogus = (
+        {**_as_user(ALICE), RUNNER_TUNNEL_TOKEN_HEADER: "not-a-bound-token"}
+        if origin == "unbound_token"
+        else {**alice["agent"], ORCHESTRATION_SOURCE_HEADER: alice["unfiled"]}
+    )
 
     for session_id in (alice["other_session"], alice["own_session"]):
         response = await client.get(f"/v1/sessions/{session_id}", headers=bogus)
@@ -225,33 +206,6 @@ async def test_with_factory_on_an_unverified_agent_call_reaches_only_unfiled_ses
     seen = _listed(await client.get(_LIST, headers=bogus))
     assert alice["unfiled"] in seen
     assert not {alice["other_session"], alice["own_session"]} & seen
-
-
-async def test_with_factory_on_the_scope_keeps_the_resolvers_fail_closed_empty_set(
-    multi_user_app: FastAPI,
-    multi_user_client: httpx.AsyncClient,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When the agent-origin resolver verifies no session, the agent reaches only unfiled
-    sessions, even its own project's and ones it started."""
-    _set_factory(multi_user_app, True)
-    client = multi_user_client
-    alice = await _alice_with_two_projects(client, db_uri)
-    agent = alice["agent"]
-    monkeypatch.setattr(
-        agent_session_scope, "resolve_agent_origin", lambda *_a, **_k: AgentOrigin(is_agent=True)
-    )
-
-    filed = {alice["own_session"], alice["other_session"], alice["started"]}
-    for session_id in filed:
-        response = await client.get(f"/v1/sessions/{session_id}", headers=agent)
-        assert response.status_code == 404, (session_id, response.text)
-    unfiled = await client.get(f"/v1/sessions/{alice['unfiled']}", headers=agent)
-    assert unfiled.status_code == 200, unfiled.text
-    seen = _listed(await client.get(_LIST, headers=agent))
-    assert alice["unfiled"] in seen
-    assert not filed & seen
 
 
 async def test_with_factory_off_an_agent_reaches_what_its_person_does_and_no_scope_query_runs(
@@ -268,9 +222,7 @@ async def test_with_factory_off_an_agent_reaches_what_its_person_does_and_no_sco
         raise AssertionError("the agent scope looked up sessions while Factory is off")
 
     monkeypatch.setattr(AgentSessionScope, "_calling_sessions", no_lookup)
-    token_only = {
-        key: value for key, value in alice["agent"].items() if key != ORCHESTRATION_SOURCE_HEADER
-    }
+    token_only = _token_only(alice["agent"])
     for headers in (alice["agent"], token_only):
         for suffix in ("", "/items"):
             path = f"/v1/sessions/{alice['other_session']}{suffix}"

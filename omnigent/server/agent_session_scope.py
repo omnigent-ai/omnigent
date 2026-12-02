@@ -341,13 +341,16 @@ async def require_session_scope(
 async def scope_session_create(connection: HTTPConnection, body: Any) -> None:
     """Apply the creation rule to either JSON or multipart metadata."""
     if agent_scope_enabled(connection):
+        explicit_project = "project_id" in body.model_fields_set
         body.project_id = await asyncio.to_thread(
             connection.app.state.agent_session_scope.project_for_create,
             connection,
             body.parent_session_id or body.sibling_source_id,
             body.project_id,
-            "project_id" in body.model_fields_set,
+            explicit_project,
         )
+        if not explicit_project:
+            body.model_fields_set.discard("project_id")
 
 
 def _scope_connection(context: Any) -> HTTPConnection:
