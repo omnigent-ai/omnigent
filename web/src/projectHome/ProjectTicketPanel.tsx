@@ -1602,7 +1602,7 @@ function ActivityChange({ event }: { event: TicketEvent }) {
 }
 
 function TicketActivity({ projectId, ticket }: { projectId: string; ticket: ProjectTicket }) {
-  // Newest first: the latest page loads on open, and older pages load above it.
+  // Newest first where the server supports it: older pages load above the latest one.
   const query = useTicketActivity(projectId, ticket.id);
   const now = useNow();
   const viewerId = useViewerId();
@@ -1624,6 +1624,7 @@ function TicketActivity({ projectId, ticket }: { projectId: string; ticket: Proj
     fetchNextPage: query.fetchNextPage,
     // The decision box at the top is what the viewer came to answer; stay there.
     scrollToNew: askPosition === null && !decisionForViewer,
+    loadsOlder: query.loadsOlder,
   });
   const askTarget = useTicketAsk({
     askPosition,
@@ -1632,6 +1633,7 @@ function TicketActivity({ projectId, ticket }: { projectId: string; ticket: Proj
     isFetching: query.isFetching,
     fetchNextPage: query.fetchNextPage,
     containerRef: activityRef,
+    loadsOlder: query.loadsOlder,
   });
   const [showAgentNotes, setShowAgentNotes] = useState(false);
   if (!query.isPending && !query.error && !query.hasNextPage && events.length === 0) return null;
@@ -1671,7 +1673,7 @@ function TicketActivity({ projectId, ticket }: { projectId: string; ticket: Proj
       </div>
       <TicketError error={query.error} />
       {query.isPending && <Spinner aria-label="Loading activity" />}
-      {query.hasNextPage && (
+      {query.hasNextPage && query.loadsOlder && (
         <Button
           variant="ghost"
           size="sm"
@@ -1705,6 +1707,17 @@ function TicketActivity({ projectId, ticket }: { projectId: string; ticket: Proj
           );
         })}
       </ol>
+      {query.hasNextPage && !query.loadsOlder && (
+        // Older servers page forwards from the oldest activity.
+        <Button
+          variant="ghost"
+          size="sm"
+          loading={query.isFetchingNextPage}
+          onClick={() => void query.fetchNextPage()}
+        >
+          More activity
+        </Button>
+      )}
       {(query.hasNextPage || events.length > SUMMARY_MIN_EVENTS) && (
         <TicketHistorySummary projectId={projectId} ticketId={ticket.id} nowMs={now.getTime()} />
       )}

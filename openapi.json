@@ -11386,6 +11386,11 @@
             "title": "Project Ticket Agent Involvement",
             "type": "boolean"
           },
+          "project_ticket_events_before": {
+            "default": false,
+            "title": "Project Ticket Events Before",
+            "type": "boolean"
+          },
           "project_ticket_lifecycle": {
             "default": false,
             "title": "Project Ticket Lifecycle",

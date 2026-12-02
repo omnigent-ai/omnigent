@@ -152,25 +152,36 @@ export function useTicketEvents(projectId: string, ticketId: string, kind?: Tick
 }
 
 /**
- * A ticket's activity, newest page first: each further page loads older events. Events
- * come back in time order, and `complete` says the whole history is loaded.
+ * A ticket's activity in time order, with `complete` once the whole history is loaded.
+ * A server that can read backwards opens on the newest page and each further page loads
+ * older events (`loadsOlder`). Older servers page forwards from the oldest event instead.
  */
 export function useTicketActivity(projectId: string, ticketId: string) {
+  const info = useServerInfo();
+  const known = info !== "loading";
+  const loadsOlder = known && info.project_ticket_events_before === true;
   const query = useInfiniteQuery({
-    queryKey: ["project-tickets", projectId, ticketId, "activity"],
-    queryFn: ({ pageParam }) => listTicketEvents(projectId, ticketId, -1, undefined, pageParam),
-    initialPageParam: TICKET_LATEST_POSITION,
-    // The next page holds the events before this page's oldest one.
-    getNextPageParam: (page) =>
-      page.has_more && page.data.length > 0 ? page.data[0].position : undefined,
+    queryKey: ["project-tickets", projectId, ticketId, "activity", loadsOlder],
+    queryFn: ({ pageParam }) =>
+      loadsOlder
+        ? listTicketEvents(projectId, ticketId, -1, undefined, pageParam)
+        : listTicketEvents(projectId, ticketId, pageParam),
+    initialPageParam: loadsOlder ? TICKET_LATEST_POSITION : -1,
+    getNextPageParam: (page) => {
+      if (!page.has_more) return undefined;
+      if (!loadsOlder) return page.last_position;
+      // The next page holds the events before this page's oldest one.
+      return page.data.length > 0 ? page.data[0].position : undefined;
+    },
+    enabled: known,
     refetchInterval: 5000,
   });
   const pages = query.data?.pages;
-  const events = useMemo(
-    () => (pages ? [...pages].reverse().flatMap((page) => page.data) : []),
-    [pages],
-  );
-  return { ...query, events, complete: query.isSuccess && !query.hasNextPage };
+  const events = useMemo(() => {
+    if (!pages) return [];
+    return (loadsOlder ? [...pages].reverse() : pages).flatMap((page) => page.data);
+  }, [pages, loadsOlder]);
+  return { ...query, events, loadsOlder, complete: query.isSuccess && !query.hasNextPage };
 }
 
 export function useTicketSessions(projectId: string, ticketId: string) {

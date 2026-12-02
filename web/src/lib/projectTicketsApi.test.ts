@@ -266,6 +266,10 @@ it("knows when activity loaded newest first reaches back to a position", () => {
   // Once the whole history is loaded, any position is covered.
   expect(activityCovers(loaded, true, 3)).toBe(true);
   expect(activityCovers([], false, 0)).toBe(false);
+  // Loaded oldest first, the newest loaded event must reach the position.
+  expect(activityCovers(loaded, false, 41, false)).toBe(true);
+  expect(activityCovers(loaded, false, 42, false)).toBe(false);
+  expect(activityCovers(loaded, false, 3, false)).toBe(true);
 });
 
 it("turns a label editor's new list into adds and removes against the old one", () => {

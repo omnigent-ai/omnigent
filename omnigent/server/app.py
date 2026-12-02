@@ -307,6 +307,8 @@ class ServerInfoResponse(BaseModel):
     project_ticket_summary: bool = False
     # ``GET /v1/projects/{id}/tickets/search`` finds a board's tickets by keyword.
     project_ticket_search: bool = False
+    # ``GET …/tickets/{id}/events`` takes ``before``, so a ticket can open on its newest activity.
+    project_ticket_events_before: bool = False
     # Projects store an owner-written mandate loaded into every project session.
     project_mandate: bool = False
     # Projects store a description (charter) for people; the owner or Lead writes it.
@@ -4322,6 +4324,7 @@ def create_app(
                 "project_ticket_stages": ticket_store is not None,
                 "project_ticket_summary": ticket_store is not None,
                 "project_ticket_search": ticket_store is not None,
+                "project_ticket_events_before": ticket_store is not None,
                 "project_mandate": project_store is not None,
                 "project_description": project_store is not None,
                 "project_identity_proposals": project_store is not None,

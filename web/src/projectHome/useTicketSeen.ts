@@ -20,6 +20,7 @@ export function useTicketSeen({
   isFetching,
   fetchNextPage,
   scrollToNew = true,
+  loadsOlder = true,
 }: {
   projectId: string;
   ticket: ProjectTicket;
@@ -29,6 +30,8 @@ export function useTicketSeen({
   fetchNextPage: () => unknown;
   /** False when another target, like an Inbox question, owns the initial scroll. */
   scrollToNew?: boolean;
+  /** Whether the next page holds older events (newest first) or newer ones. */
+  loadsOlder?: boolean;
 }) {
   const client = useQueryClient();
   const [firstNewPosition] = useState(() => ticket.first_new_position ?? null);
@@ -38,9 +41,9 @@ export function useTicketSeen({
   // Agents' ticket reads omit seen state; only a viewer-aware server records it.
   const tracked = ticket.viewer_seen_position !== undefined;
 
-  // Activity loads newest first; load older pages until the first new item is in view.
+  // Load further pages until the first new item is loaded.
   const reached =
-    firstNewPosition !== null && activityCovers(events, !hasNextPage, firstNewPosition);
+    firstNewPosition !== null && activityCovers(events, !hasNextPage, firstNewPosition, loadsOlder);
   useEffect(() => {
     if (firstNewPosition !== null && !reached && hasNextPage && !isFetching) {
       void fetchNextPage();

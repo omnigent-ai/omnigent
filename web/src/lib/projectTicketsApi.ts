@@ -556,15 +556,21 @@ export function ticketOutputs(events: TicketEvent[]): TicketOutput[] {
 }
 
 /**
- * Whether activity loaded newest first reaches back to *position*: the whole history
- * is loaded, or the oldest loaded event is at or before it.
+ * Whether loaded activity reaches *position*: the whole history is loaded, or the loaded
+ * events extend to it. Loaded newest first (`loadsOlder`), the oldest event must be at or
+ * before it; loaded oldest first, the newest must be at or after it.
  */
 export function activityCovers(
   events: readonly TicketEvent[],
   complete: boolean,
   position: number,
+  loadsOlder = true,
 ): boolean {
-  return complete || (events.length > 0 && events[0].position <= position);
+  if (complete) return true;
+  if (events.length === 0) return false;
+  return loadsOlder
+    ? events[0].position <= position
+    : events[events.length - 1].position >= position;
 }
 
 /** The current response contact is the session that raised the unresolved label. */

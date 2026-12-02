@@ -22,13 +22,19 @@ import { buildMessageDeepLink } from "@/lib/messageDeepLink";
 import { ProjectTicketUpdates } from "./ProjectTicketUpdates";
 import { ticketSelectionIds } from "./projectHomeNavigation";
 
-const capabilities = vi.hoisted(() => ({ lifecycle: true, involvement: true, stages: true }));
+const capabilities = vi.hoisted(() => ({
+  lifecycle: true,
+  involvement: true,
+  stages: true,
+  eventsBefore: true,
+}));
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({
     project_tickets: true,
     project_ticket_lifecycle: capabilities.lifecycle,
     project_ticket_agent_involvement: capabilities.involvement,
     project_ticket_stages: capabilities.stages,
+    project_ticket_events_before: capabilities.eventsBefore,
   }),
 }));
 
@@ -125,6 +131,7 @@ beforeEach(() => {
   capabilities.lifecycle = true;
   capabilities.involvement = true;
   capabilities.stages = true;
+  capabilities.eventsBefore = true;
   vi.mocked(api.getTicketStages).mockResolvedValue(structuredClone(api.DEFAULT_TICKET_STAGES));
   vi.mocked(useIsMobileViewport).mockReturnValue(false);
   vi.mocked(fetchConversationById).mockImplementation(async (id) =>
@@ -1837,7 +1844,7 @@ describe("Project ticket board", () => {
       expect(within(activity).queryByRole("button", { name: "Show earlier" })).toBeNull();
       expect(within(activity).queryByRole("alert")).toBeNull();
       act(() =>
-        client.setQueryData(["project-tickets", "project", "ticket", "activity"], {
+        client.setQueryData(["project-tickets", "project", "ticket", "activity", true], {
           pages: [{ data: [], has_more: false, last_position: -1 }],
           pageParams: [api.TICKET_LATEST_POSITION],
         }),
@@ -1847,6 +1854,57 @@ describe("Project ticket board", () => {
       );
     },
   );
+
+  it("keeps paging forwards with More activity on a server that can't read backwards", async () => {
+    capabilities.eventsBefore = false;
+    ticket.labels = [];
+    const event: TicketEvent = {
+      id: "comment-0",
+      ticket_id: ticket.id,
+      position: 0,
+      kind: "comment",
+      user_id: "local",
+      session_id: null,
+      agent_id: null,
+      payload: { text: "First update" },
+      created_at: 1000,
+    };
+    // An older server ignores `before`, so a newest-first read would loop on the oldest page.
+    vi.mocked(api.listTicketEvents).mockImplementation(
+      async (_project, _ticket, after, kind, before) => {
+        expect(before).toBeUndefined();
+        if (kind) return { data: [], has_more: false, last_position: -1 };
+        return after === -1
+          ? { data: [event], has_more: true, last_position: 0 }
+          : {
+              data: [
+                { ...event, id: "comment-1", position: 1, payload: { text: "Second update" } },
+              ],
+              has_more: false,
+              last_position: 1,
+            };
+      },
+    );
+    renderBoard(
+      <ProjectTicketPanel
+        projectName="Shipping"
+        ticketId="ticket"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+    const activity = await screen.findByRole("region", { name: "Ticket activity" });
+    expect(await within(activity).findByText("First update")).toBeInTheDocument();
+    expect(within(activity).queryByRole("button", { name: "Show earlier" })).toBeNull();
+    const more = within(activity).getByRole("button", { name: "More activity" });
+    const list = within(activity).getByRole("list");
+    expect(list.compareDocumentPosition(more) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(more);
+    expect(await within(activity).findByText("Second update")).toBeInTheDocument();
+    expect(within(activity).getAllByText("First update")).toHaveLength(1);
+    expect(within(activity).queryByRole("button", { name: "More activity" })).toBeNull();
+    expect(api.listTicketEvents).toHaveBeenCalledWith("project", "ticket", 0);
+  });
 
   it("loads earlier activity until an Inbox link's older question is there, then highlights it", async () => {
     ticket.labels = [];

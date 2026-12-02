@@ -140,6 +140,8 @@ export interface ServerInfo {
   project_ticket_summary?: boolean;
   /** Keyword search over a board's tickets. */
   project_ticket_search?: boolean;
+  /** A ticket's activity can be read backwards from its newest page (`before`). */
+  project_ticket_events_before?: boolean;
   /** Projects store a mandate loaded into every project session. */
   project_mandate?: boolean;
   /** Projects store a description (charter) for people, written by the owner or Lead. */
@@ -722,6 +724,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           project_ticket_stages: data.project_ticket_stages === true,
           project_ticket_summary: data.project_ticket_summary === true,
           project_ticket_search: data.project_ticket_search === true,
+          project_ticket_events_before: data.project_ticket_events_before === true,
           project_mandate: data.project_mandate === true,
           project_description: data.project_description === true,
           project_identity_proposals: data.project_identity_proposals === true,

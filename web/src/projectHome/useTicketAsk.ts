@@ -5,7 +5,7 @@ import { activityCovers, type TicketEvent } from "@/lib/projectTicketsApi";
  * Scroll a ticket's activity to the question it was opened for (the Inbox's
  * `ask` link), loading older pages until it's there, and report its position so
  * the item can be highlighted. Returns `null` without a target or until it loads.
- * Activity loads newest first, so `hasNextPage` means older events remain.
+ * `loadsOlder` says whether the next page holds older events or newer ones.
  */
 export function useTicketAsk({
   askPosition,
@@ -14,6 +14,7 @@ export function useTicketAsk({
   isFetching,
   fetchNextPage,
   containerRef,
+  loadsOlder = true,
 }: {
   askPosition: number | null;
   events: TicketEvent[];
@@ -21,9 +22,11 @@ export function useTicketAsk({
   isFetching: boolean;
   fetchNextPage: () => unknown;
   containerRef: RefObject<HTMLElement | null>;
+  loadsOlder?: boolean;
 }): number | null {
   const scrolled = useRef(false);
-  const reached = askPosition !== null && activityCovers(events, !hasNextPage, askPosition);
+  const reached =
+    askPosition !== null && activityCovers(events, !hasNextPage, askPosition, loadsOlder);
   const target =
     askPosition === null || !reached
       ? null

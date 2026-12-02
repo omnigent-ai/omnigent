@@ -111,6 +111,7 @@ async def test_project_creation_has_one_normal_main_session(project_client, db_u
     assert info["project_ticket_agent_involvement"] is True
     assert info["project_ticket_stages"] is True
     assert info["project_ticket_summary"] is True
+    assert info["project_ticket_events_before"] is True
     assert info["durable_initial_input"] is False
 
     worker = (
