@@ -537,10 +537,16 @@ def test_run_isolated_kills_the_tree_on_non_timeout_error(
         assert time.monotonic() - started < 10
         assert child_pid_path.exists()
         child_pid = int(child_pid_path.read_text())
+        # Assert on the probe that ended the wait, not a fresh one. The killed
+        # grandchild is reaped asynchronously by init, and while the kernel frees
+        # it the pid briefly reads as EXIT_DEAD ('X'), which process_alive() does
+        # not treat as a zombie, so a second probe can flip zombie -> "alive".
         deadline = time.monotonic() + 5
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        alive = _proc.process_alive(child_pid)
+        while alive and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not _proc.process_alive(child_pid)
+            alive = _proc.process_alive(child_pid)
+        assert not alive
     finally:
         if child_pid is not None and _proc.process_alive(child_pid):
             with contextlib.suppress(psutil.Error):
