@@ -81,7 +81,8 @@ export async function listSessionFiles(sessionId: string): Promise<UploadedFile[
     for (const resource of page.data) {
       files.push(uploadedFileOf(resource, { filename: resource.id, bytes: 0 }));
     }
-    if (!page.has_more || page.last_id == null) break;
+    // A cursor that stops advancing would repeat the same request forever.
+    if (!page.has_more || page.last_id == null || page.last_id === after) break;
     after = page.last_id;
   }
   /* oxlint-enable no-await-in-loop */

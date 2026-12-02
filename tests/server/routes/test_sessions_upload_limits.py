@@ -675,7 +675,22 @@ def test_upload_quota_counts_only_filesystem_types(
     response = _upload(client, session_id, "bundle.zip")
     assert response.status_code == status, response.text
     if status == 413:
-        assert "file attachments" in response.text
+        # The web composer offers stored-attachment removal on this message's prefix.
+        assert response.json()["detail"].startswith("This session already holds ")
+
+
+def test_upload_refused_once_the_session_byte_quota_is_spent(
+    upload_client: tuple[TestClient, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spent byte allowance refuses the next upload with the session-quota message."""
+    monkeypatch.setattr(
+        "omnigent.server.server_config.filesystem_attachment_total_bytes_limit", lambda: 4
+    )
+    client, session_id = upload_client
+    assert _upload(client, session_id, "a.zip").status_code == 201
+    response = _upload(client, session_id, "b.zip")
+    assert response.status_code == 413, response.text
+    assert response.json()["detail"].startswith("This session's file attachments would exceed ")
 
 
 async def test_parallel_uploads_cannot_overspend_the_filesystem_quota(

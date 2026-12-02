@@ -2081,9 +2081,24 @@ const removedSessionFileIds = new Set<string>();
 
 /** Remove a file stored in a session, e.g. to make room under its attachment limit. */
 export async function removeSessionFile(sessionId: string, fileId: string): Promise<void> {
-  await deleteSessionFile(sessionId, fileId);
+  // Marked first so a send racing the DELETE uploads again instead of naming the file.
   removedSessionFileIds.add(fileId);
+  try {
+    await deleteSessionFile(sessionId, fileId);
+  } catch (err) {
+    removedSessionFileIds.delete(fileId);
+    throw err;
+  }
 }
+/** The server's 413 for a session whose stored attachments are at their file-count or byte quota. */
+function isSessionQuotaRefusal(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status === 413 &&
+    /^This session(?: already holds|'s file attachments would exceed)/.test(err.message)
+  );
+}
+
 /** The error a stopped upload's send reports; a parked one shows it in place of a server reason. */
 const UPLOAD_CANCELLED_MESSAGE = "Upload cancelled";
 
@@ -3655,9 +3670,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           uploadFailure: {
             fileId: failedFile === undefined ? undefined : pendingFileIdOf(failedFile),
             message: cancelled ? UPLOAD_CANCELLED_MESSAGE : message,
-            ...(!cancelled && err instanceof ApiError && err.status === 413
-              ? { overLimit: true }
-              : {}),
+            ...(!cancelled && isSessionQuotaRefusal(err) ? { overSessionQuota: true } : {}),
             stableId,
             retry: () => {
               if (settled) return;

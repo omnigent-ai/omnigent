@@ -1458,13 +1458,20 @@ describe("chatStore — send (file attachments)", () => {
     expect(uploads).toBe(1);
   });
 
-  it("uploads a File again once the user removed its stored copy from the session", async () => {
+  it.each([
+    ["while its removal is in flight", 200],
+    ["unless its removal failed", 403],
+  ])("uploads a File again once the user removes its stored copy, %s", async (_case, status) => {
     useChatStore.setState({
       conversationId: "conv_existing",
       abortController: new AbortController(),
     });
     const posted: unknown[] = [];
     let uploads = 0;
+    let finishDelete = () => {};
+    const deleteGate = new Promise<void>((resolve) => {
+      finishDelete = resolve;
+    });
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/v1/sessions/conv_existing/resources/files") && init?.method === "POST") {
@@ -1472,7 +1479,8 @@ describe("chatStore — send (file attachments)", () => {
         return mockResponse({ id: `file_${uploads}`, metadata: { filename: "report.zip" } });
       }
       if (url.endsWith("/resources/files/file_1") && init?.method === "DELETE") {
-        return mockResponse({ deleted: true });
+        if (status !== 200) return mockResponse({ detail: "Forbidden" }, { ok: false, status });
+        return deleteGate.then(() => mockResponse({ deleted: true }));
       }
       if (url.endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
         posted.push(JSON.parse(init.body as string).data.content[0]);
@@ -1482,13 +1490,17 @@ describe("chatStore — send (file attachments)", () => {
     const file = new File(["zip"], "report.zip", { type: "application/zip" });
 
     await useChatStore.getState().send("read this", "agent_xyz", [file]);
-    await removeSessionFile("conv_existing", "file_1");
+    const removal = removeSessionFile("conv_existing", "file_1");
+    if (status !== 200) await expect(removal).rejects.toMatchObject({ status });
     await useChatStore.getState().send("read this again", "agent_xyz", [file]);
+    finishDelete();
+    if (status === 200) await removal;
 
-    expect(uploads).toBe(2);
+    const resent = status === 200 ? "file_2" : "file_1";
+    expect(uploads).toBe(status === 200 ? 2 : 1);
     expect(posted).toEqual([
       { type: "input_file", file_id: "file_1", filename: "report.zip" },
-      { type: "input_file", file_id: "file_2", filename: "report.zip" },
+      { type: "input_file", file_id: resent, filename: "report.zip" },
     ]);
   });
 
@@ -1509,7 +1521,14 @@ describe("chatStore — send (file attachments)", () => {
         if (url.endsWith("/v1/sessions/conv_existing/resources/files") && init?.method === "POST") {
           uploads += 1;
           if (stored.size === 2) {
-            return mockResponse({ detail: "Attachment quota reached" }, { ok: false, status: 413 });
+            return mockResponse(
+              {
+                detail:
+                  "This session already holds 2 file attachments (limit 2). " +
+                  "Remove one before attaching another.",
+              },
+              { ok: false, status: 413 },
+            );
           }
           const id = `file_${uploads}`;
           stored.add(id);
@@ -1560,7 +1579,7 @@ describe("chatStore — send (file attachments)", () => {
         // The failed batch waits on its bubble until the user removes it.
         const parked = useChatStore.getState().failedUploads;
         expect(parked).toHaveLength(1);
-        expect(parked[0]!.uploadFailure!.overLimit).toBe(true);
+        expect(parked[0]!.uploadFailure!.overSessionQuota).toBe(true);
         parked[0]!.uploadFailure!.remove();
         expect(useChatStore.getState().failedSendDraft).toBeNull();
         expect(useChatStore.getState().failedUploads).toEqual([]);
@@ -1723,52 +1742,53 @@ describe("chatStore — send (file attachments)", () => {
     expect(onError).toHaveBeenCalledWith("Attachment quota reached");
   });
 
-  it("keeps a rejected upload's message on its bubble until the user removes it", async () => {
-    // A 415 on an unsupported attachment keeps the typed text on its bubble with the
-    // server's reason, not "415". Nothing is restored to the composer.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
-        return mockResponse(
-          {
-            detail:
-              "Unsupported attachment type 'application/zip'. Only images, " +
-              "PDF, and text/code files can be attached.",
-          },
-          { ok: false, status: 415 },
-        );
-      }
-      return defaultFetchHandler(input, init);
-    });
+  it.each([
+    [
+      415,
+      "Unsupported attachment type 'application/zip'. Only images, PDF, and text/code files can be attached.",
+    ],
+    [413, "Attachment exceeds the 10 MB limit for this file type."],
+  ])(
+    "keeps a %s upload's message on its bubble until the user removes it",
+    async (status, detail) => {
+      // A rejected attachment keeps the typed text on its bubble with the server's
+      // reason, not the status. Nothing is restored to the composer.
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+      });
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
+          return mockResponse({ detail }, { ok: false, status });
+        }
+        return defaultFetchHandler(input, init);
+      });
 
-    const zip = new File([new Uint8Array(4)], "photos.zip", { type: "application/zip" });
-    await useChatStore.getState().send("summarize these photos", "agent_xyz", [zip]);
+      const zip = new File([new Uint8Array(4)], "photos.zip", { type: "application/zip" });
+      await useChatStore.getState().send("summarize these photos", "agent_xyz", [zip]);
 
-    const state = useChatStore.getState();
-    // Never reached the server, so nothing is in the transcript's pending queue either.
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.failedSendDraft).toBeNull();
-    expect(state.blocks.some((b) => b.type === "error")).toBe(false);
-    expect(state.failedUploads).toHaveLength(1);
-    expect(state.failedUploads[0]!.uploadFailure!.message).toContain(
-      "Unsupported attachment type 'application/zip'",
-    );
-    expect(state.failedUploads[0]!.uploadFailure).not.toHaveProperty("overLimit");
-    expect(state.failedUploads[0]!.content[0]).toMatchObject({ type: "input_file" });
+      const state = useChatStore.getState();
+      // Never reached the server, so nothing is in the transcript's pending queue either.
+      expect(state.pendingUserMessages).toEqual([]);
+      expect(state.failedSendDraft).toBeNull();
+      expect(state.blocks.some((b) => b.type === "error")).toBe(false);
+      expect(state.failedUploads).toHaveLength(1);
+      expect(state.failedUploads[0]!.uploadFailure!.message).toBe(detail);
+      // Removing stored files cannot help a file the server refuses on its own.
+      expect(state.failedUploads[0]!.uploadFailure).not.toHaveProperty("overSessionQuota");
+      expect(state.failedUploads[0]!.content[0]).toMatchObject({ type: "input_file" });
 
-    expect(state.failedUploads[0]!.content).toContainEqual({
-      type: "input_text",
-      text: "summarize these photos",
-    });
+      expect(state.failedUploads[0]!.content).toContainEqual({
+        type: "input_text",
+        text: "summarize these photos",
+      });
 
-    state.failedUploads[0]!.uploadFailure!.remove();
-    expect(useChatStore.getState().failedUploads).toEqual([]);
-    expect(useChatStore.getState().failedSendDraft).toBeNull();
-  });
+      state.failedUploads[0]!.uploadFailure!.remove();
+      expect(useChatStore.getState().failedUploads).toEqual([]);
+      expect(useChatStore.getState().failedSendDraft).toBeNull();
+    },
+  );
 
   it("keeps quote provenance client-side and returns it with a failed send", async () => {
     const replyDraft: StoredReplyDraft = {

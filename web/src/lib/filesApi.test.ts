@@ -122,6 +122,15 @@ describe("listSessionFiles", () => {
     ]);
   });
 
+  it("stops when a page repeats the cursor it was asked to follow", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      Response.json({ data: [{ id: "file_1", name: "a.zip" }], has_more: true, last_id: "file_1" }),
+    );
+
+    await expect(listSessionFiles("session_1")).resolves.toHaveLength(2);
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
   it("preserves the server's listing error", async () => {
     vi.mocked(authenticatedFetch).mockResolvedValue(
       new Response(JSON.stringify({ detail: "file store not configured" }), { status: 501 }),

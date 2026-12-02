@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import re
 import zipfile
 from pathlib import Path
 
@@ -76,23 +75,14 @@ def test_full_attachment_quota_can_be_freed_from_the_session_ui(
     _send_files(page, archives[-1:], "One more archive.")
     expect(page.get_by_text(_QUOTA_ERROR)).to_be_visible(timeout=30_000)
 
-    # The error asks the user to remove a stored attachment; the UI must offer that,
-    # either directly or behind a control that opens the session's attachments.
-    attachments_control = page.get_by_role("button", name=re.compile(r"attachments", re.I))
-    if attachments_control.count():
-        attachments_control.first.click()
-    remove_stored = page.get_by_role(
-        "button", name=re.compile(r"(remove|delete)\b.*report-01\.zip", re.I)
-    )
-    expect(remove_stored.first).to_be_visible(timeout=15_000)
-    remove_stored.first.click()
-    confirm = page.get_by_role("button", name=re.compile(r"^(remove|delete)$", re.I))
-    if confirm.count():
-        confirm.first.click()
+    failed = page.get_by_test_id("failed-attachment")
+    failed.get_by_role("button", name="Manage attachments").click()
+    stored = failed.get_by_role("list", name="Stored attachments")
+    expect(stored.get_by_role("listitem")).to_have_count(_SESSION_FILE_LIMIT, timeout=15_000)
+    stored.get_by_role("button", name="Remove report-01.zip", exact=True).click()
+    expect(stored.get_by_text("report-01.zip", exact=True)).to_have_count(0, timeout=15_000)
 
-    failed_upload = page.get_by_role("button", name="Remove failed upload of report-21.zip")
-    if failed_upload.count():
-        failed_upload.click()
-    _send_files(page, archives[-1:], "One more archive.")
+    failed.get_by_role("button", name="Retry upload of report-21.zip").click()
     expect(page.locator(_USER).last.get_by_text("report-21.zip")).to_be_visible(timeout=30_000)
-    expect(page.get_by_text(_QUOTA_ERROR)).to_have_count(0, timeout=30_000)
+    expect(page.get_by_test_id("failed-attachment")).to_have_count(0, timeout=30_000)
+    expect(page.locator(_ASSISTANT, has_text=_REPLY)).to_have_count(2, timeout=120_000)

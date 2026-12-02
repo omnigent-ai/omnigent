@@ -145,7 +145,7 @@ export function FailedAttachment({
         </Button>
       </div>
       <span className="text-xs text-destructive">{failure.message}</span>
-      {failure.overLimit && sessionId != null && (
+      {failure.overSessionQuota && sessionId != null && (
         <>
           <Button
             variant="link"

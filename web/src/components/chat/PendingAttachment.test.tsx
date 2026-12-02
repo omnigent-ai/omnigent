@@ -126,7 +126,7 @@ describe("PendingAttachment", () => {
       {
         fileId,
         message: "This session already holds 20 file attachments (limit 20).",
-        overLimit: true,
+        overSessionQuota: true,
         stableId: "stable",
         retry: vi.fn(),
         remove: vi.fn(),
