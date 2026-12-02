@@ -5,12 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import ssl
-import sys
-import sysconfig
 import time
-import venv
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -47,6 +43,7 @@ from omnigent.inner.sandbox import (
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.terminals.registry import TerminalRegistry
+from tests._helpers.profile_auth import create_profile_auth_runtime
 
 
 def _request(access: ClaudeModelAccess, **overrides):
@@ -1778,48 +1775,9 @@ def auth_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     from omnigent.inner import claude_model_access as module_access
     from omnigent.inner.model_auth import _TrustedExecutable
 
-    runtime = tmp_path / "auth-venv"
-    venv.EnvBuilder(with_pip=False, symlinks=sys.platform != "linux").create(runtime)
-    interpreter = runtime / "bin/python"
-    if sys.platform == "linux":
-        interpreter.unlink()
-        interpreter.symlink_to(f"python{sys.version_info.major}.{sys.version_info.minor}")
-        # Keep the test base runtime private without copying the entire stdlib.
-        base = tmp_path / "auth-base"
-        base_bin = base / "bin"
-        base_bin.mkdir(parents=True)
-        base_python = base_bin / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        shutil.copy2(sys._base_executable, base_python)
-        base_python.chmod(0o500)
-        (base / "lib").mkdir()
-        (base / "lib" / base_python.name).symlink_to(
-            Path(sysconfig.get_path("stdlib")).resolve(strict=True), target_is_directory=True
-        )
-        config = runtime / "pyvenv.cfg"
-        config.write_text(
-            "\n".join(
-                f"home = {base_bin}"
-                if line.startswith("home = ")
-                else f"executable = {base_python}"
-                if line.startswith("executable = ")
-                else line
-                for line in config.read_text().splitlines()
-            )
-            + "\n"
-        )
-    packages = (
-        runtime
-        / "lib"
-        / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages"
+    interpreter, module, executable = create_profile_auth_runtime(
+        tmp_path, source="print('separate-runtime-token')\n"
     )
-    module = packages / "profile_auth_impl.py"
-    module.write_text("print('separate-runtime-token')\n")
-    bin_dir = tmp_path / "trusted-bin"
-    bin_dir.mkdir()
-    executable = bin_dir / "profile-auth"
-    executable.write_text(f"#!{interpreter}\nimport profile_auth_impl\n")
-    executable.chmod(0o500)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
