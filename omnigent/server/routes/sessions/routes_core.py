@@ -408,6 +408,8 @@ def _update_skips_approval(body: UpdateSessionRequest) -> bool:
         or body.approval_mode in APPROVAL_SKIPPING_PERMISSION_MODES
         or launch_args_skip_approval(body.terminal_launch_args or [])
         or (body.labels or {}).get(_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
+        or (body.labels or {}).get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        in APPROVAL_SKIPPING_PERMISSION_MODES
     )
 
 
@@ -443,6 +445,9 @@ async def _validate_factory_role_edit(
         harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
         if body.permission_mode is not None or body.approval_mode is not None:
             role_permission_args(harness, body.permission_mode or body.approval_mode)
+        labels = body.labels or {}
+        if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels:
+            role_permission_args("claude-native", labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY])
         if body.terminal_launch_args is not None:
             body.terminal_launch_args = role_permission_args(harness, None)
 
@@ -4228,6 +4233,7 @@ def register_core_routes(
             or body.permission_mode is not None
             or body.approval_mode is not None
             or _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY in (body.labels or {})
+            or _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in (body.labels or {})
         )
         set_share_workspace = "share_workspace_files" in body.model_fields_set
         # Mute is a per-viewer preference like a pin, so it needs only READ too.
