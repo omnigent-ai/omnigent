@@ -20,6 +20,7 @@
     "test:coverage": "vitest run --coverage",
     "build:overlay": "vite build --config vite.update-overlay.config.ts",
     "build:server-selector-v2": "vite build --config vite.server-selector-v2.config.ts",
+    "build:browser-react-desktop": "vite build --config vite.browser-react-desktop.config.ts",
     "dev:server-selector-v2": "vite --config vite.server-selector-v2.config.ts"
   },
   "dependencies": {
@@ -77,6 +78,7 @@
     "@xyflow/react": "^12.11.1",
     "ansi-to-react": "^6.2.6",
     "antd": "^6.6.6",
+    "bippy": "^0.7.3",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",

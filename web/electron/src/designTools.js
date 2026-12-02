@@ -5,8 +5,17 @@
 "use strict";
 
 const { randomUUID } = require("node:crypto");
+const fs = require("node:fs");
 const path = require("node:path");
 const { hitTestScript } = require("./designToolsPage.mjs");
+const {
+  REACT_REPLY_MAX,
+  asReactTarget,
+  elementRectScript,
+  reactDetails,
+  reactParent,
+} = require("./designToolsReact.mjs");
+const { freezeFrame: freezeFrameOf } = require("./freezeFrame");
 
 /** An empty preload, so an overlay never inherits the shell's bridges. */
 const NO_BRIDGE_PRELOAD = path.join(__dirname, "popup_preload.js");
@@ -24,6 +33,10 @@ const NO_ANSWER = "the page didn't answer";
 const OFF_SCREEN = "nothing to capture there";
 // Long enough for a busy page; a hung page mustn't stall the tool.
 const OP_TIMEOUT_MS = 5000;
+// How long one React lookup may take in all (the bridge maps sources, each within 2.5s).
+const REACT_TIMEOUT_MS = 8000;
+// The React bridge the app ships (web's build:browser-react-desktop), run in the page's world.
+const REACT_BRIDGE_FILE = path.join(__dirname, "../browser-react/omnigent-browser-react.js");
 // How often an open tool checks that its overlay is still at the page's zoom (nothing
 // reports a zoom set on the page itself).
 const ZOOM_CHECK_MS = 250;
@@ -182,11 +195,29 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
-/** Main's side of the design tools; tests inject `WebContentsView` and the timings. */
+let bridgeSource;
+/** The React bridge the app ships, read once; null in a build without it. */
+function shippedReactBridge() {
+  if (bridgeSource === undefined) {
+    try {
+      bridgeSource = fs.readFileSync(REACT_BRIDGE_FILE, "utf8");
+    } catch {
+      bridgeSource = null;
+    }
+  }
+  return bridgeSource;
+}
+
+/**
+ * Main's side of the design tools; tests inject `WebContentsView`, the timings, and
+ * `reactBridge`: the bridge's source, or null where the app has none (pages then say nothing).
+ */
 function createDesignTools({
   WebContentsView = null,
   opTimeoutMs = OP_TIMEOUT_MS,
   zoomCheckMs = ZOOM_CHECK_MS,
+  reactTimeoutMs = REACT_TIMEOUT_MS,
+  reactBridge = shippedReactBridge,
 } = {}) {
   /** @type {WeakMap<object, DesignToolsSession>} each page entry's open opening */
   const views = new WeakMap();
@@ -207,6 +238,22 @@ function createDesignTools({
       ),
       opTimeoutMs,
     );
+
+  /** Code in the page's own world (where React's data is), answering within opTimeoutMs. */
+  const inPage = (webContents, code) =>
+    withTimeout(Promise.resolve(webContents.executeJavaScript(code)), opTimeoutMs);
+
+  /** The two worlds a React lookup works across, in `webContents`. */
+  const reactWorlds = (webContents) => ({
+    tools: (code) => inWorld(webContents, code),
+    page: (code) => inPage(webContents, code),
+    load: async () => {
+      const source = reactBridge();
+      if (!source) return false;
+      await inPage(webContents, source);
+      return true;
+    },
+  });
 
   /** The page's own area in its view while DevTools are docked there (CSS pixels), else null. */
   async function pageArea(webContents) {
@@ -520,6 +567,28 @@ function createDesignTools({
     return true;
   }
 
+  // ── React ────────────────────────────────────────────────
+
+  /** A React lookup's answer, or "null" when it can't or takes too long, or past `max`. */
+  async function reactAnswer(lookup, max = Infinity) {
+    try {
+      const answer = await withTimeout(lookup, reactTimeoutMs);
+      return pageAnswer(typeof answer === "string" && answer.length > max ? "null" : answer);
+    } catch {
+      return pageAnswer("null");
+    }
+  }
+
+  /** What React says about element `args.target.key`; `args.brief` (hovering) asks for names. */
+  function react(entry, args) {
+    const target = asReactTarget(args.target);
+    if (!target) return invalid();
+    return reactAnswer(
+      reactDetails(target, reactWorlds(entry.view.webContents), { brief: args.brief === true }),
+      REACT_REPLY_MAX,
+    );
+  }
+
   /** Stop opening `id` (or whatever's open, without one). */
   function stop(entry, id) {
     return { ok: true, stopped: endSession(entry, typeof id === "string" ? id : undefined) };
@@ -579,6 +648,18 @@ function createDesignTools({
           canScroll: true,
         });
         return pageAnswer("");
+      }
+      case "react":
+        return react(entry, args);
+      case "reactParent": {
+        const target = asReactTarget({ key: args.key });
+        if (!target) return invalid();
+        return reactAnswer(reactParent(target.key, reactWorlds(webContents)));
+      }
+      case "elementRect": {
+        const target = asReactTarget({ key: args.key });
+        if (!target) return invalid();
+        return pageAnswer(await inWorld(webContents, elementRectScript(target.key)));
       }
       default:
         return { ok: false, error: "unknown design tools operation" };
@@ -669,10 +750,16 @@ function isBrowserViewFocused(entry) {
 }
 
 /**
- * The `omnigent:browser-design-tools` channel: `start`, `stop`, and the open tool's
- * requests, for a view in the sender's window. `gateRegistry` is browserIpc's trust gate.
+ * The `omnigent:browser-design-tools` channel: `start`, `stop`, the open tool's requests,
+ * and `freezeFrame` (a still of the page), for a view in the sender's window.
+ * `gateRegistry` is browserIpc's trust gate.
  */
-function registerDesignToolsIpc({ ipcMain, gateRegistry, tools: given }) {
+function registerDesignToolsIpc({
+  ipcMain,
+  gateRegistry,
+  tools: given,
+  freezeFrame = freezeFrameOf,
+}) {
   // Resolved on first use, so registering doesn't load Electron (its IPC tests stub it).
   const designTools = () => given ?? sharedDesignTools();
   ipcMain.handle("omnigent:browser-design-tools", async (event, args) => {
@@ -682,6 +769,8 @@ function registerDesignToolsIpc({ ipcMain, gateRegistry, tools: given }) {
     const entry = typeof viewId === "string" ? g.registry.get(viewId) : null;
     if (!entry) return { ok: false, error: "No browser view" };
     try {
+      // The Browser toolbar's More tools menu: a still of the page to show in its place.
+      if (args.op === "freezeFrame") return await freezeFrame(entry, event.sender);
       const tools = designTools();
       if (args.op === "start") {
         const app = {

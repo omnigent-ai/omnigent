@@ -67,6 +67,9 @@ import { previewHostOptions, withPreviewHostRetry } from "@/lib/previewHostOptio
 import { cn } from "@/lib/utils";
 // Say when the tab's page is open in another desktop window.
 import { OpenElsewhereHint } from "@/components/BrowserPane/agentTools/OpenElsewhereHint";
+import { BrowserToolbarOverflow } from "@/components/BrowserPane/toolbar/BrowserToolbarOverflow";
+import { BrowserToolbarTooltips } from "@/components/BrowserPane/toolbar/BrowserToolbarTooltips";
+import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import {
   DesktopDesignTools,
   useHasDesktopDesignTools,
@@ -900,6 +903,11 @@ export function BrowserPane({
         >
           <SquareDashedMousePointerIcon className="size-4" />
         </button>
+        {/* The row's last children: a More tools menu when it's narrow, and its tooltips. */}
+        <RenderErrorBoundary name="the browser toolbar's extras" fallback={null}>
+          <BrowserToolbarOverflow active={active} />
+          <BrowserToolbarTooltips />
+        </RenderErrorBoundary>
       </div>
       {navigationError && (
         <div role="alert" className="px-2 py-1 text-destructive text-xs">

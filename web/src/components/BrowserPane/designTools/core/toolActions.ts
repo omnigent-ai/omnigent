@@ -1,11 +1,12 @@
 // What each design tool does, apart from how it's shown: Annotate hit-tests and picks an
-// element, then sends a request; Draw sends a screenshot with its marks. The layers call
-// these with points in the page's viewport; page work goes through the tool's session.
-import { buildDesignModePrompt, type DesignModeElement } from "@/lib/designModePrompt";
-import { designPlatform } from "./designPlatform";
+// element (and, on a React dev build, the component around it), then sends a request; Draw
+// sends a screenshot with its marks. Page work goes through the tool's session.
+import type { DesignModeElement } from "@/lib/designModePrompt";
+import { designPlatform, type DesignPage, type ReactTarget } from "./designPlatform";
 import { queueDesignRequest } from "./designOutbox";
-import { buildDrawPrompt } from "./designPrompts";
+import { buildAnnotatePrompt, buildDrawPrompt } from "./designPrompts";
 import type { CssRect, Hit } from "./designToolsStore";
+import { asReactDetails, type ReactDetails } from "./reactDetails";
 import type { ToolSession } from "./toolSession";
 
 /** The notice once a tool has handed its request to the outbox. */
@@ -53,6 +54,43 @@ const NO_SCREENSHOT_LINE = "Screenshot: none attached (it couldn't be taken)";
 /** The longest Annotate waits for its element's screenshot before sending without it. */
 const ELEMENT_SHOT_MS = 5000;
 
+// ── React ────────────────────────────────────────────────
+
+/** The session's page, where it can be had; null (and nothing asked) otherwise. */
+async function pageOf(session: ToolSession): Promise<DesignPage | null> {
+  try {
+    const page = await designPlatform(session.tabId).page(session.tabId);
+    return typeof page === "string" ? null : page;
+  } catch {
+    return null;
+  }
+}
+
+/** The longest React reply read (a real one is a few KB, page details included). */
+export const REACT_REPLY_MAX = 64 * 1024;
+
+/**
+ * What the page's React says about `target`, asked of the page directly rather than through
+ * the session's queue (reading source maps takes a moment). Null without React, or where the
+ * platform can't ask.
+ */
+export async function askReact(
+  session: ToolSession,
+  target: ReactTarget,
+  options?: { brief: true },
+): Promise<ReactDetails | null> {
+  const page = await pageOf(session);
+  if (!page?.react) return null;
+  try {
+    const answer = options ? await page.react(target, options) : await page.react(target);
+    // The page writes the reply: one too large to be a real one isn't parsed at all.
+    if (answer.length > REACT_REPLY_MAX) return null;
+    return asReactDetails(JSON.parse(answer));
+  } catch {
+    return null;
+  }
+}
+
 // ── Annotate ─────────────────────────────────────────────
 
 /** The element at `(x, y)` in the page's viewport, or null. */
@@ -64,13 +102,69 @@ export async function hitAt(session: ToolSession, x: number, y: number): Promise
   }
 }
 
-/** Pick the element at `(x, y)`: what's under the click itself, as hover replies can lag. */
-export async function pickElement(session: ToolSession, x: number, y: number): Promise<void> {
+/** Annotate: the React component names round hovered element `key`, for the outline's tag. */
+export const hoveredComponents = (session: ToolSession, key: string) =>
+  askReact(session, { key }, { brief: true });
+
+/**
+ * Pick the element at `(x, y)`: what's under the click itself, as hover replies can lag.
+ * `hovered`, the outline shown, lends its React names to a pick of the same element until
+ * the pick's own lookup lands.
+ */
+export async function pickElement(
+  session: ToolSession,
+  x: number,
+  y: number,
+  hovered?: Hit | null,
+): Promise<void> {
   if (session.state().picked) return;
   const hit = await hitAt(session, x, y);
   // Another click's reply may have picked one meanwhile: keep it, with what's typed for it.
   if (!hit || session.state().picked) return;
-  session.edit({ picked: { ...hit, at: { x, y } } });
+  const seen = hit.key !== undefined && hovered?.key === hit.key ? hovered.react : undefined;
+  const picked: Hit = { ...hit, at: { x, y }, ...(seen ? { react: seen } : {}) };
+  session.edit({ picked });
+  if (hit.key === undefined) return;
+  const react = await askReact(session, { key: hit.key });
+  // Only for the pick it was asked about (stepping out may have replaced it).
+  if (react && session.state().picked === picked) session.edit({ picked: { ...picked, react } });
+}
+
+/** Annotate: whether React said there's a component around the pick to step out to. */
+export const canPickEnclosingComponent = (picked: Hit | null) => picked?.react?.enclosing === true;
+
+const steppingOut = new WeakSet<ToolSession>();
+
+/** The same picked element: its React details can arrive meanwhile, as a new object. */
+const samePick = (now: Hit | null, was: Hit) => now !== null && now.key === was.key;
+
+/** Annotate: a step out to the parent component is under way (Send waits for it). */
+export const isSteppingOut = (session: ToolSession) => steppingOut.has(session);
+
+/**
+ * Annotate: pick the React component around the picked element instead; false if there's
+ * none, or the page couldn't. One step at a time, each from where the last one landed.
+ */
+export async function pickEnclosingComponent(session: ToolSession): Promise<boolean> {
+  const current = session.state().picked;
+  if (!current?.key || !canPickEnclosingComponent(current) || steppingOut.has(session)) {
+    return false;
+  }
+  const page = await pageOf(session);
+  if (!page?.reactParent || !samePick(session.state().picked, current)) return false;
+  steppingOut.add(session);
+  try {
+    const reply: unknown = JSON.parse(await page.reactParent(current.key));
+    const hit = asHit(reply);
+    if (!hit || !samePick(session.state().picked, current)) return false;
+    const react = asReactDetails((reply as { react?: unknown }).react);
+    // No point of its own: under the click is what was picked first, not this.
+    return session.edit({ picked: react ? { ...hit, react } : hit });
+  } catch {
+    return false;
+  } finally {
+    steppingOut.delete(session);
+  }
 }
 
 const ELEMENT_FIELDS = ["tag", "id", "classes", "text", "testId", "ariaLabel", "role"] as const;
@@ -80,13 +174,30 @@ const ELEMENT_FIELDS = ["tag", "id", "classes", "text", "testId", "ariaLabel", "
  * point it was picked at, if that's still the one picked; else null.
  */
 async function pickedRectNow(session: ToolSession, picked: Hit): Promise<CssRect | null> {
-  if (!picked.at) return null;
+  // A component stepped out to has no point of its own: it's found by its key.
+  if (!picked.at) return picked.key ? elementRectNow(session, picked.key) : null;
   const now = await hitAt(session, picked.at.x, picked.at.y);
   if (!now) return null;
   const same =
     (now.key ?? "") === (picked.key ?? "") &&
     ELEMENT_FIELDS.every((field) => (now.element[field] ?? "") === (picked.element[field] ?? ""));
   return same ? now.rect : null;
+}
+
+/** Where element `key` is now, where the platform can say; null otherwise. */
+async function elementRectNow(session: ToolSession, key: string): Promise<CssRect | null> {
+  try {
+    const answer: unknown = JSON.parse(
+      await session.run((page) => page.elementRect?.(key) ?? Promise.resolve("null")),
+    );
+    if (!answer || typeof answer !== "object") return null;
+    const rect = answer as Partial<CssRect>;
+    return [rect.x, rect.y, rect.width, rect.height].every(isFiniteNumber)
+      ? (rect as CssRect)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -96,6 +207,7 @@ async function pickedRectNow(session: ToolSession, picked: Hit): Promise<CssRect
 export async function sendAnnotation(session: ToolSession): Promise<string | null> {
   const current = session.state();
   if (current.tool !== "annotate" || !current.picked || !current.request.trim()) return null;
+  if (steppingOut.has(session)) return null;
   const { picked, request } = current;
   // Frozen while it's taken, so what's sent is what was asked.
   if (!session.begin("preparing")) return null;
@@ -109,7 +221,7 @@ export async function sendAnnotation(session: ToolSession): Promise<string | nul
     // Sent without it (it failed, or took too long).
   }
   if (session.isEnded) return null;
-  const prompt = buildDesignModePrompt(picked.element, request);
+  const prompt = buildAnnotatePrompt(picked.element, picked.react, request);
   queueDesignRequest({
     tabId: session.tabId,
     label: `Annotate ${elementTag(picked.element)}`,
