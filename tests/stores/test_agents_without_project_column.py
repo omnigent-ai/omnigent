@@ -15,7 +15,6 @@ import os
 import re
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 import httpx
@@ -45,6 +44,7 @@ from omnigent.server.feature_flags import factory_enabled, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 
 # The head before ``agents.project_id`` was added.
@@ -96,17 +96,8 @@ def no_column_db_uri(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 @pytest.fixture
 def statements(no_column_db_uri: str) -> Iterator[list[str]]:
     """Every statement the test runs on the database without the column."""
-    engine = get_or_create_engine(no_column_db_uri)
-    seen: list[str] = []
-
-    def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
-        seen.append(statement)
-
-    sa.event.listen(engine, "before_cursor_execute", record)
-    try:
-        yield seen
-    finally:
-        sa.event.remove(engine, "before_cursor_execute", record)
+    with recorded_statements(no_column_db_uri) as captured:
+        yield captured
 
 
 @pytest.fixture

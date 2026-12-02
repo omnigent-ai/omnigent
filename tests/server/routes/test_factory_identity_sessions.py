@@ -12,11 +12,9 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
-import sqlalchemy as sa
 from fastapi import FastAPI, Request
 from sqlalchemy.exc import SQLAlchemyError
 
-from omnigent.db.utils import get_or_create_engine
 from omnigent.entities.conversation import MessageData
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
@@ -47,6 +45,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.session import bundle_files
+from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
 
 pytestmark = pytest.mark.asyncio
@@ -156,17 +155,6 @@ async def _project_with_identity(
     return project_id, identity.id
 
 
-def _capture(db_uri: str) -> tuple[list[str], Any]:
-    statements: list[str] = []
-
-    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
-        statements.append(statement)
-
-    engine = get_or_create_engine(db_uri)
-    sa.event.listen(engine, "before_cursor_execute", record)
-    return statements, lambda: sa.event.remove(engine, "before_cursor_execute", record)
-
-
 async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_binding(
     client_for: Any, db_uri: str
 ) -> None:
@@ -215,15 +203,12 @@ async def test_with_the_flag_off_the_identity_is_ignored_without_a_factory_query
 ) -> None:
     client = client_for("")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    statements, stop = _capture(db_uri)
-    try:
+    with recorded_statements(db_uri) as statements:
         response = await client.post(
             "/v1/sessions",
             json={"project_id": project_id, "project_identity_id": identity_id},
             headers=HEADERS,
         )
-    finally:
-        stop()
     assert response.status_code == 201, response.text
     session = response.json()
     # Exactly as before: the project's defaults apply, and nothing marks the session.
@@ -239,15 +224,12 @@ async def test_a_project_without_factory_refuses_an_identity_session_without_a_f
 ) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=False)
-    statements, stop = _capture(db_uri)
-    try:
+    with recorded_statements(db_uri) as statements:
         response = await client.post(
             "/v1/sessions",
             json={"project_id": project_id, "project_identity_id": identity_id},
             headers=HEADERS,
         )
-    finally:
-        stop()
     assert response.status_code == 400
     assert not [s for s in statements if "project_identities" in s]
     # An ordinary session in that project is unaffected.
@@ -1199,13 +1181,10 @@ async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
     )
     assert created.status_code == 201, created.text
     url = f"/v1/sessions/{created.json()['id']}"
-    statements, stop = _capture(db_uri)
-    try:
+    with recorded_statements(db_uri) as statements:
         responses = [
             await client.patch(url, json=edit, headers=HEADERS) for edit in APPROVAL_SKIPPING_EDITS
         ]
-    finally:
-        stop()
     # Whatever each edit answers, it isn't the role refusal, and no Factory table is read.
     assert all("Factory role" not in response.text for response in responses)
     assert not [s for s in statements if "project_identit" in s or "project_ticket" in s]

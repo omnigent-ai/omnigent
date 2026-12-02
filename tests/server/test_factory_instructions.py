@@ -41,7 +41,7 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests.factory.test_instructions import _statements
+from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
 from tests.server.test_session_instructions import _initializer, _recording_runner
 
@@ -124,7 +124,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
 
     async with app.router.lifespan_context(app):
         registered = list(session_instructions._providers)
-        with _statements(db_uri) as statements:
+        with recorded_statements(db_uri) as statements:
             body = await _init_body(conversation, monkeypatch)
     assert not session_instructions.has_session_instructions_providers()
 

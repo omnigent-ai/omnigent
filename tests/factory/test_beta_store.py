@@ -8,8 +8,6 @@ import re
 import subprocess
 import sys
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -39,6 +37,7 @@ from omnigent.factory.beta.store import (
     is_reserved_scope,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from tests._helpers.statements import recorded_statements
 from tests.db.test_migration_beta_factory_tables import _imported_modules
 from tests.factory.conftest import TEST_KEY, FakeClock
 
@@ -51,23 +50,6 @@ def _pages(fetch: Any) -> list[list[Any]]:
         if page.next_cursor is None:
             return pages
         cursor = page.next_cursor
-
-
-@contextmanager
-def _statements(engines: list[sa.Engine]) -> Iterator[list[str]]:
-    """Record the SQL each engine runs inside the ``with`` block."""
-    statements: list[str] = []
-
-    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        statements.append(statement)
-
-    for engine in engines:
-        sa.event.listen(engine, "before_cursor_execute", record)
-    try:
-        yield statements
-    finally:
-        for engine in engines:
-            sa.event.remove(engine, "before_cursor_execute", record)
 
 
 def test_documents_replace_by_key_and_list_in_key_order(
@@ -144,7 +126,7 @@ def test_a_missing_user_scope_read_runs_one_select_and_writes_nothing(
     # Warm the engine before counting application statements.
     with store._engine.connect():
         pass
-    with _statements([store._engine]) as statements:
+    with recorded_statements(engines=[store._engine]) as statements:
         scope = store.get_user_scope("new@example.com")
         docs = [] if scope is None else store.list_docs(scope, "user_note").items
     assert scope is None and docs == []
@@ -168,7 +150,7 @@ def test_scope_bytes_are_random_and_persist_in_the_users_preference(
     alice = store.ensure_user_scope("alice@example.com")
     assert alice == USER_SCOPE_PREFIX + b"abcdefgh".hex()
     assert store.get_user_scope("alice@example.com") == alice
-    with _statements([store._engine]) as statements:
+    with recorded_statements(engines=[store._engine]) as statements:
         assert store.ensure_user_scope("alice@example.com") == alice
     queries = [statement for statement in statements if not statement.startswith("PRAGMA")]
     assert len(queries) == 1 and queries[0].lstrip().startswith("SELECT")
@@ -368,7 +350,7 @@ def test_scope_reads_and_creation_are_gated_without_queries(
     store: SqlAlchemyBetaFactoryStore, closed: set[str]
 ) -> None:
     closed.add(USER_SCOPE_PREFIX + "0" * 16)
-    with _statements([store._engine]) as statements:
+    with recorded_statements(engines=[store._engine]) as statements:
         assert store.get_user_scope("alice@example.com") is None
         assert store.ensure_user_scope("alice@example.com") is None
         assert store.get_user_scope(None) is None
@@ -562,7 +544,7 @@ def test_a_closed_gate_drops_every_call_without_a_query(
     store.append_events(project, "usage", [{"v": 1}])
     user = store.ensure_user_scope("alice@example.com")
     closed.update({project, user})
-    with _statements([store._engine, get_or_create_engine(db_uri)]) as statements:
+    with recorded_statements(engines=[store._engine, get_or_create_engine(db_uri)]) as statements:
         assert store.put_doc(project, "note", "k2", {"v": 1}) is False
         assert store.put_doc(user, "user_note", "k", {"v": 1}) is False
         assert store.get_doc(project, "note", "k") is None
@@ -624,7 +606,7 @@ def test_every_scan_is_limited(
 ) -> None:
     day = day_of(clock.now)
     store.get_doc(project, "note", "warm-up")
-    with _statements([store._engine]) as statements:
+    with recorded_statements(engines=[store._engine]) as statements:
         store.list_docs(project, "note", prefix="a")
         store.read_events(project, "usage", first_day=day, last_day=day)
     selects = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
