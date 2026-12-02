@@ -1030,7 +1030,8 @@ async def test_runnerless_side_chat_preserves_source_workspace_requirement(
 
 
 @pytest.mark.asyncio
-async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("scope_project", [None, "e" * 32])
+async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch, scope_project) -> None:
     """POST /sessions/{id}/fork returns 201 and binds the fork to the
     source's own agent row (no copy within one user).
 
@@ -1061,7 +1062,18 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
             ),
         }
     )
-    client = TestClient(_build_app(conv_store, agent_store=agent_store))
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    app = _build_app(conv_store, agent_store=agent_store)
+    if scope_project:
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        app.state.agent_session_scope = SimpleNamespace(
+            project_for_create=Mock(return_value=scope_project)
+        )
+    client = TestClient(app)
     original_resolver = create_validation.resolve_project_session_create
     chokepoint_calls = 0
 
@@ -1073,7 +1085,9 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(create_validation, "resolve_project_session_create", _recording_resolver)
 
     resp = client.post(
-        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork", json={"title": "My Fork"}
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"title": "My Fork"},
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: "local-token"} if scope_project else {},
     )
 
     assert resp.status_code == 201, f"Expected 201 Created, got {resp.status_code}: {resp.text}"
@@ -1098,6 +1112,7 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert body["title"] == "My Fork"
     assert chokepoint_calls == 1
+    assert body["project_id"] is None
 
     assert len(agent_store.create_calls) == 0, "A fork must not create agent rows"
 

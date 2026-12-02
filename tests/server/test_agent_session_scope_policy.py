@@ -246,6 +246,8 @@ def test_factory_off_never_reads_storage(policy):
         ("/browser/action_request", "POST", {"action": "click"}, "change"),
         ("/workspace/service/ReadFile", "POST", {}, "read"),
         ("/workspace/service/UnknownMethod", "POST", {}, "change"),
+        ("/terminal", "WEBSOCKET", {"read_only": "true"}, "read"),
+        ("/terminal", "WEBSOCKET", {"read_only": "false"}, "change"),
     ],
 )
 async def test_route_classification(policy, path, method, body, expected, monkeypatch):
@@ -265,7 +267,11 @@ async def test_route_classification(policy, path, method, body, expected, monkey
     async def receive():
         return {"type": "http.request", "body": json.dumps(body).encode()}
 
-    request = Request(state, receive)
+    if method == "WEBSOCKET":
+        state.update(type="websocket", query_string=f"read_only={body['read_only']}".encode())
+        request = HTTPConnection(state)
+    else:
+        request = Request(state, receive)
     checked = Mock()
     monkeypatch.setattr(scope, "require", checked)
     await scope.dependency()(request)
@@ -335,3 +341,11 @@ def test_event_classification_uses_the_declared_report_set(policy, monkeypatch):
             else "change"
         )
         checked.assert_called_with(caller, sessions["source"].id, expected)
+
+    checked.reset_mock()
+    scope.require_events(
+        caller,
+        sessions["source"].id,
+        [SessionEventInput(type="external_session_status", data={})] * 100,
+    )
+    checked.assert_called_once_with(caller, sessions["source"].id, "own")

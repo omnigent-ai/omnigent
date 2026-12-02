@@ -1258,6 +1258,7 @@ def register_events_routes(
                                     in_flight=in_flight
                                     if event.type in _IN_FLIGHT_EVENT_TYPES
                                     else None,
+                                    scope_checked=True,
                                 )
                             )
                         continue
@@ -1273,6 +1274,7 @@ def register_events_routes(
                 session_id,
                 body,
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
+                scope_checked=True,
             )
 
     router.include_router(event_router)
@@ -1452,6 +1454,8 @@ def register_events_routes(
         session_id: str,
         body: SessionEventInput,
         in_flight: contextlib.ExitStack | None = None,
+        *,
+        scope_checked: bool = False,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1545,7 +1549,8 @@ def register_events_routes(
             control and internal transient events.
         :raises OmnigentError: 404 if no session exists.
         """
-        await require_session_events(request, session_id, [body])
+        if not scope_checked:
+            await require_session_events(request, session_id, [body])
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
         start_fire_stage("owner_authorization", session_id=session_id)

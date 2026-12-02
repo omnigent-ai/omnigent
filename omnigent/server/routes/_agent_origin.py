@@ -162,6 +162,9 @@ def _token_runner(connection: HTTPConnection) -> str | None:
     :raises ValueError: When the token is missing, empty or not authorized, except
         that a loopback caller may omit it or send one off the allow-list.
     """
+    authenticated_runner = connection.scope.get("agent_scope_runner_id")
+    if isinstance(authenticated_runner, str):
+        return authenticated_runner
     is_loopback = connection.client is not None and bind_host_is_loopback(connection.client.host)
     allowed_tokens = connection.app.state.runner_tunnel_tokens
     try:

@@ -248,6 +248,7 @@ class AgentSessionScope:
         """Authorize all event targets before any entry in a batch runs."""
         from omnigent.server.routes._sessions.common import _RUNNER_SESSION_EVENT_TYPES
 
+        checked: set[tuple[str, SessionOperation]] = set()
         for event in events:
             event_type = event.type
             operation: SessionOperation = (
@@ -256,12 +257,16 @@ class AgentSessionScope:
                 or event_type == "external_btw_dismiss"
                 else "change"
             )
-            self.require(connection, session_id, operation)
+            checks = [(session_id, operation)]
             # A superseded report only redirects readers; it never changes its target.
             if event_type == "external_session_superseded":
                 target = event.data.get("target_conversation_id")
                 if isinstance(target, str):
-                    self.require(connection, target, "read")
+                    checks.append((target, "read"))
+            for target, operation in checks:
+                if (target, operation) not in checked:
+                    self.require(connection, target, operation)
+                    checked.add((target, operation))
 
     def dependency(self) -> Callable[[HTTPConnection], Awaitable[None]]:
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
@@ -369,6 +374,7 @@ def _scope_connection(context: Any) -> HTTPConnection:
             "headers": context.headers.raw,
             "client": None,
             "agent_scope_owner": context.user_id,
+            "agent_scope_runner_id": getattr(context, "runner_id", None),
         }
     )
 

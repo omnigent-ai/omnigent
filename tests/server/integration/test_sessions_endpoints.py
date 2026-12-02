@@ -1898,6 +1898,8 @@ async def test_external_subagent_start_mints_child_session(
 async def test_session_event_batch_is_ordered_and_idempotent(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    app: FastAPI,
+    db_uri: str,
 ) -> None:
     """A retried child batch persists and publishes each source item once."""
     published: list[dict[str, Any]] = []
@@ -1951,6 +1953,21 @@ async def test_session_event_batch_is_ordered_and_idempotent(
             },
         },
     ]
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    client.headers.update(_bind_runner(db_uri, child_id))
+    denied = await client.post(
+        f"/v1/sessions/{child_id}/events",
+        json=[
+            *batch,
+            {"type": "external_session_superseded", "data": {"target_conversation_id": "e" * 32}},
+        ],
+    )
+    assert denied.status_code == 404, denied.text
+    assert (await client.get(f"/v1/sessions/{child_id}/items")).json()["data"] == []
 
     first = await client.post(f"/v1/sessions/{child_id}/events", json=batch)
     assert first.status_code == 202, first.text
