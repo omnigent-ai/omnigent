@@ -132,6 +132,7 @@ from omnigent.server._elicitation_registry import (
     _harness_pre_resolved_elicitations,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
@@ -10819,6 +10820,13 @@ async def _stream_live_events(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
                 validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
+                if event_type == "session.child_session.updated":
+                    try:
+                        await require_session_scope(request, event["child_session_id"], "read")
+                    except OmnigentError as error:
+                        if error.code == ErrorCode.NOT_FOUND:
+                            continue
+                        raise
                 yield _format_sse(event_type, validated.model_dump())
     except session_stream.SubscriberOverflowError:
         _logger.warning(

@@ -145,6 +145,7 @@ from omnigent.server.scheduled.schedule import (
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
     is_trigger_automation,
+    manual_session_id,
     strip_trigger_header,
     task_timezone,
     timer_origin,
@@ -711,7 +712,7 @@ def build_run_now(
     deps: FireDeps,
     *,
     launch_dispatch: LaunchDispatch | None = None,
-) -> Callable[[int, str], Awaitable[bool]]:
+) -> Callable[..., Awaitable[bool]]:
     """Build the manual "run now" trigger — an immediate fire of a task.
 
     Legacy timers only: reuses :func:`_run_fire_for_task` and its process-local
@@ -731,13 +732,16 @@ def build_run_now(
     """
     fire_dispatch = _build_fire_dispatch(deps, launch_dispatch)
 
-    async def run_now(workspace_id: int, scheduled_task_id: str) -> bool:
+    async def run_now(
+        workspace_id: int, scheduled_task_id: str, *, authorized_session_id: str | None = None
+    ) -> bool:
         result = await _trigger_fire(
             deps,
             workspace_id,
             scheduled_task_id,
             fire_dispatch,
             require_active=False,
+            authorized_session_id=authorized_session_id,
         )
         return result is _FireResult.STARTED
 
@@ -775,6 +779,7 @@ async def _trigger_fire(
     fire_dispatch: _FireDispatch,
     *,
     require_active: bool,
+    authorized_session_id: str | None = None,
 ) -> _FireResult:
     """Synchronously guard a fire, then dispatch the run in the background.
 
@@ -812,7 +817,14 @@ async def _trigger_fire(
     # caller returns immediately (the scheduler re-arms the timer now; the route
     # returns 202).
     fire_task = asyncio.create_task(
-        _run_fire(deps, workspace_id, scheduled_task_id, fire_dispatch, require_active),
+        _run_fire(
+            deps,
+            workspace_id,
+            scheduled_task_id,
+            fire_dispatch,
+            require_active,
+            authorized_session_id,
+        ),
         name=f"scheduled-fire-{scheduled_task_id}",
     )
     _PENDING_FIRES.add(fire_task)
@@ -827,6 +839,7 @@ async def _run_fire(
     scheduled_task_id: str,
     fire_dispatch: _FireDispatch,
     require_active: bool = True,
+    authorized_session_id: str | None = None,
 ) -> None:
     """Background body of a firing: create session, grant, launch, record run.
 
@@ -847,13 +860,23 @@ async def _run_fire(
             )
             return
 
+        if authorized_session_id is not None and (
+            task.session_id != authorized_session_id or task.session_mode != "continue"
+        ):
+            return
         recorder = _NewRunRecorder(deps, task, int(time.time()))
         try:
             with (
                 account_authority_scope(task.user_id, task.account_generation),
                 host_owner_scope(task.user_id, task.account_generation),
             ):
-                await _run_fire_for_task(deps, task, fire_dispatch, recorder)
+                await _run_fire_for_task(
+                    deps,
+                    task,
+                    fire_dispatch,
+                    recorder,
+                    authorized_session_id=authorized_session_id,
+                )
         except Exception:
             _logger.exception("scheduled fire: task %s failed", task.id)
         finally:
@@ -866,6 +889,8 @@ async def _run_fire_for_task(
     task: ScheduledTask,
     fire_dispatch: _FireDispatch,
     recorder: _FireRecorder,
+    *,
+    authorized_session_id: str | None = None,
 ) -> None:
     """Run a task, routed by ``execution_target``, recording progress on *recorder*.
 
@@ -901,7 +926,11 @@ async def _run_fire_for_task(
         )
         return
 
-    if task.continues_session and not is_one_time_rule(task.rrule):
+    if (
+        task.continues_session
+        and not is_one_time_rule(task.rrule)
+        and authorized_session_id is None
+    ):
         # A one-time task, such as a reminder, belongs to its session: with the
         # session gone it fails instead of running in a new one without its context.
         await recorder.check()
@@ -3637,7 +3666,13 @@ class ClaimedRunExecutor:
                     self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
                 )
                 return
-            await _run_fire_for_task(self._deps, task, self._fire_dispatch, recorder)
+            await _run_fire_for_task(
+                self._deps,
+                task,
+                self._fire_dispatch,
+                recorder,
+                authorized_session_id=manual_session_id(lease.run.trigger_key),
+            )
 
     async def _fail_revoked_fire(self, task: ScheduledTask, recorder: _FireRecorder) -> None:
         # A deleted owner's identity is revoked too; disable the task as the
