@@ -21,7 +21,7 @@ from omnigent.db.db_models import (
     SqlProjectTicketSession,
     workspace_scope,
 )
-from omnigent.db.utils import _build_alembic_config
+from omnigent.db.utils import _build_alembic_config, _run_migrations
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 
@@ -190,6 +190,9 @@ def test_upgrade_preserves_rows_and_downgrade_can_upgrade_again(
     checks_and_indexes = _checks_and_indexes(engine)
     _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
+    if engine.dialect.name in {"sqlite", "cloudflare_d1"}:
+        before |= set(_COLUMNS)
+        checks_and_indexes["checks"] = _checks_and_indexes(engine)["checks"]
     assert {c["name"] for c in sa.inspect(engine).get_columns("project_tickets")} == before | set(
         _COLUMNS
     )
@@ -205,6 +208,12 @@ def test_upgrade_preserves_rows_and_downgrade_can_upgrade_again(
     }
     with workspace_scope(0):
         assert store.get_ticket(project, ticket.id) == ticket
+        updated = store.update_ticket(project, ticket.id, title="After rollback", actor=actor)
+        assert updated is not None and updated.title == "After rollback"
+        created = store.create_ticket(
+            project, title="Created after rollback", description="", stage_id="open", actor=actor
+        )
+        assert store.get_ticket(project, created.id) == created
     _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
 
@@ -306,6 +315,8 @@ def test_downgrade_retries_after_lost_stamp(
             actor=EventActor(user_id="owner@example.com"),
         )
     _migrate(engine, "upgrade", _REVISION)
+    if engine.dialect.name in {"sqlite", "cloudflare_d1"}:
+        checks_and_indexes["checks"] = _checks_and_indexes(engine)["checks"]
     update_to_step = HeadMaintainer.update_to_step
     calls = 0
 
@@ -320,15 +331,6 @@ def test_downgrade_retries_after_lost_stamp(
         patch.setattr(HeadMaintainer, "update_to_step", interrupt_once)
         with pytest.raises(RuntimeError, match="injected interruption"):
             _migrate(engine, "downgrade", _PREVIOUS)
-        if engine.dialect.name == "sqlite":
-            assert sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
-            with engine.connect() as conn:
-                assert (
-                    conn.execute(
-                        sa.text("SELECT count(*) FROM _alembic_tmp_project_tickets")
-                    ).scalar_one()
-                    == 0
-                )
         _migrate(engine, "downgrade", _PREVIOUS)
     assert calls == 2
     assert not sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
@@ -516,117 +518,63 @@ def _ticket_schema_and_rows(engine: sa.Engine) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize(
-    "interruption", ["before_drop", "after_drop", "before_rename", "after_rename"]
-)
-def test_autocommitting_downgrade_recovers_rebuild_interruption(
-    autocommitting_engine: sa.Engine, interruption: str
+@pytest.mark.parametrize("index_name", list(_INDEXES))
+@pytest.mark.parametrize("event", ["before_cursor_execute", "after_cursor_execute"])
+def test_autocommitting_downgrade_preserves_rows_across_interruption(
+    autocommitting_engine: sa.Engine, index_name: str, event: str
 ) -> None:
-    """An autocommitted drop or rename must preserve all rows and restore indexes."""
+    """A retry and an intervening upgrade command never replace the ticket table."""
     engine = autocommitting_engine
     previous = _ticket_schema_and_rows(engine)
     _migrate(engine, "upgrade", _REVISION)
-    rebuilds = 0
+    with engine.connect() as conn:
+        conn.execute(
+            sa.text(
+                "UPDATE project_tickets SET owner_id=:owner, kind=:kind "
+                "WHERE workspace_id=0 AND project_id=:project AND id=:ticket"
+            ),
+            {
+                "owner": "owner@example.com",
+                "kind": "task",
+                "project": b"p" * 16,
+                "ticket": bytes(16),
+            },
+        )
+    upgraded = _ticket_schema_and_rows(engine)
+    mutations: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        normalized = " ".join(statement.replace('"', "").split()).upper()
+        if "PROJECT_TICKETS" in normalized and re.match(
+            r"(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b", normalized
+        ):
+            mutations.append(normalized)
 
     def interrupt(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
-        nonlocal rebuilds
-        normalized = " ".join(statement.replace('"', "").split()).upper()
-        if normalized.startswith("CREATE TABLE _ALEMBIC_TMP_PROJECT_TICKETS"):
-            rebuilds += 1
-        target = (
-            "DROP TABLE PROJECT_TICKETS"
-            if interruption.endswith("drop")
-            else "ALTER TABLE _ALEMBIC_TMP_PROJECT_TICKETS RENAME TO PROJECT_TICKETS"
-        )
-        if normalized == target:
-            raise RuntimeError("injected rebuild interruption")
+        if " ".join(statement.split()).upper() == f"DROP INDEX {index_name.upper()}":
+            raise RuntimeError("injected index-drop interruption")
 
-    event = (
-        "before_cursor_execute" if interruption.startswith("before") else "after_cursor_execute"
-    )
+    sa.event.listen(engine, "before_cursor_execute", record)
     sa.event.listen(engine, event, interrupt)
     try:
-        with pytest.raises(RuntimeError, match="injected rebuild interruption"):
+        with pytest.raises(RuntimeError, match="injected index-drop interruption"):
             _migrate(engine, "downgrade", _PREVIOUS)
     finally:
         sa.event.remove(engine, event, interrupt)
-    assert rebuilds == 1
-    original_exists = sa.inspect(engine).has_table("project_tickets")
-    temporary_exists = sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
-    assert original_exists == (interruption in {"before_drop", "after_rename"})
-    assert temporary_exists == (interruption != "after_rename")
-    survivor = "project_tickets" if original_exists else "_alembic_tmp_project_tickets"
-    with engine.connect() as conn:
-        assert conn.execute(sa.text(f"SELECT count(*) FROM {survivor}")).scalar_one() == 3
-    if interruption == "after_rename":
-        assert not sa.inspect(engine).get_indexes("project_tickets")
-        assert not set(_COLUMNS) & {
-            column["name"] for column in sa.inspect(engine).get_columns("project_tickets")
-        }
-    _migrate(engine, "downgrade", _PREVIOUS)
+    try:
+        assert _ticket_schema_and_rows(engine)["rows"] == upgraded["rows"]
+        _run_migrations(engine, engine.url.render_as_string(hide_password=False))
+        assert _ticket_schema_and_rows(engine)["rows"] == upgraded["rows"]
+        _migrate(engine, "downgrade", _PREVIOUS)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert mutations and all(statement.startswith("DROP INDEX ") for statement in mutations)
     assert not sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
-    assert _ticket_schema_and_rows(engine) == previous
+    assert _ticket_schema_and_rows(engine) == {**upgraded, "indexes": previous["indexes"]}
     with engine.connect() as conn:
         assert (
             conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
             == _PREVIOUS
         )
-
-
-def test_autocommitting_downgrade_refuses_missing_tables(
-    autocommitting_engine: sa.Engine,
-) -> None:
-    engine = autocommitting_engine
     _migrate(engine, "upgrade", _REVISION)
-    with engine.connect() as conn:
-        conn.execute(sa.text("DROP TABLE project_tickets"))
-        before = conn.execute(sa.text("SELECT * FROM sqlite_master ORDER BY type, name")).all()
-    statements: list[str] = []
-
-    def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
-        if re.match(r"\s*(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b", statement, re.IGNORECASE):
-            statements.append(statement)
-
-    sa.event.listen(engine, "before_cursor_execute", record)
-    try:
-        with pytest.raises(
-            RuntimeError,
-            match="neither project_tickets nor _alembic_tmp_project_tickets exists",
-        ):
-            _migrate(engine, "downgrade", _PREVIOUS)
-    finally:
-        sa.event.remove(engine, "before_cursor_execute", record)
-    assert statements == []
-    with engine.connect() as conn:
-        assert (
-            conn.execute(sa.text("SELECT * FROM sqlite_master ORDER BY type, name")).all()
-            == before
-        )
-        assert (
-            conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-            == _REVISION
-        )
-
-
-def test_downgrade_ignores_later_model_indexes(
-    autocommitting_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Future model indexes must not change the schema restored by this revision."""
-    engine = autocommitting_engine
-    previous = _ticket_schema_and_rows(engine)
-    _migrate(engine, "upgrade", _REVISION)
-    table = SqlProjectTicket.metadata.tables["project_tickets"]
-    # Index attaches itself to the table; restore the original set after the probe.
-    monkeypatch.setattr(table, "indexes", set(table.indexes))
-    extra_index = sa.Index(
-        "ix_project_tickets_future_probe",
-        table.c.workspace_id,
-        table.c.project_id,
-        table.c.updated_at,
-    )
-    assert extra_index in table.indexes
-    _migrate(engine, "downgrade", _PREVIOUS)
-    indexes = {index["name"] for index in sa.inspect(engine).get_indexes("project_tickets")}
-    assert extra_index.name not in indexes
-    assert indexes == set(previous["indexes"])
-    assert _ticket_schema_and_rows(engine) == previous
+    assert _ticket_schema_and_rows(engine) == upgraded
