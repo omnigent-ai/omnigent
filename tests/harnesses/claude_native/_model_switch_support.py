@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import textwrap
 from pathlib import Path
 
@@ -69,7 +70,9 @@ class _EditableComposer:
         cursor: int,
         visible_rows: int | None = None,
         pane_rows: int | None = None,
+        box_rows: int | None = None,
         unavailable_clear_captures: int = 0,
+        swallowed_enters: int = 0,
         wrap_columns: int | None = None,
     ) -> None:
         """
@@ -83,14 +86,19 @@ class _EditableComposer:
         :param pane_rows: When set, the pane has this many lines and keeps the
             bottom of the screen in view, as Claude Code 2.1.309 does: a draft
             too tall for it scrolls the opening rule and glyph row off the top.
+        :param box_rows: Wrap at 24 columns and cap the box height, as Claude
+            Code 2.1.332 does, with an "↑ N more" opening rule.
         :param unavailable_clear_captures: Captures that fail after clearing
             starts; readiness captures remain readable.
+        :param swallowed_enters: Leading Enters ignored by the input box.
         """
         self.text = draft
         self.cursor = cursor
         self._visible_rows = visible_rows
         self._pane_rows = pane_rows
+        self._box_rows = box_rows
         self._unavailable_clear_captures = unavailable_clear_captures
+        self._swallowed_enters = swallowed_enters
         self._clearing_started = False
         self.wrap_columns = wrap_columns
         self.submitted: list[str] = []
@@ -108,6 +116,21 @@ class _EditableComposer:
         monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
         # No Claude Code process runs behind this box for a repaint signal to reach.
         monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", lambda *_: 0)
+        run = subprocess.run
+
+        def run_with_emulated_window(command, *args, **kwargs):
+            if (
+                isinstance(command, (list, tuple))
+                and len(command) > 3
+                and command[0] == "tmux"
+                and command[1] == "-S"
+                and command[3] == "display-message"
+            ):
+                # An emulated input box has no external tmux window to resize.
+                return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+            return run(command, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", run_with_emulated_window)
 
     def _run_tmux(self, socket_path: str, *args: str) -> None:
         del socket_path
@@ -127,6 +150,8 @@ class _EditableComposer:
         elif args[0] == "send-keys" and args[-1] == "Space":
             self._clearing_started = True
             self._insert(" ")
+        elif args[0] == "send-keys" and args[-1] == "Enter" and self._swallowed_enters:
+            self._swallowed_enters -= 1
         elif args[0] == "send-keys" and args[-1] == "Enter":
             self.submitted.append(self.text)
             self.text, self.cursor = "", 0
@@ -139,6 +164,8 @@ class _EditableComposer:
             self._unavailable_clear_captures -= 1
             return ""
         lines = self.text.split("\n")
+        if self._box_rows is not None:
+            lines = [row for line in lines for row in textwrap.wrap(line, 24) or [""]]
         if self.wrap_columns is not None and not join_wrapped:
             lines = [
                 row
@@ -161,7 +188,11 @@ class _EditableComposer:
             # The rows take every line the pane has: no closing rule.
             clipped = "\n".join(rows[: self._visible_rows])
             return f"⏺ done\n{self._RULE}\n{clipped}\n"
-        screen = ["⏺ done", self._RULE, *rows, self._RULE, "  ? for shortcuts"]
+        opening = self._RULE
+        if self._box_rows is not None and len(rows) > self._box_rows:
+            hidden = len(rows) - self._box_rows
+            opening, rows = f"─── ↑ {hidden} more {'─' * 16}", rows[hidden:]
+        screen = ["⏺ done", opening, *rows, self._RULE, "  ? for shortcuts"]
         if self._pane_rows is not None:
             screen = screen[-self._pane_rows :]
         return "\n".join(screen[1:] if self._pane_rows is None else screen) + "\n"

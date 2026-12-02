@@ -41,7 +41,7 @@ from omnigent.server.identity_migration import build_domain_mapping, remap_ident
 from omnigent.server.passwords import hash_password
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests.gadgets.grant_store import GadgetGrantStore
+from tests.spaces.grant_store import SpaceGrantStore
 
 
 def _conversation(db_uri: str) -> str:
@@ -107,64 +107,62 @@ def test_remap_moves_user_grant_and_admin(db_uri: str) -> None:
     assert perm_store.get("alice", conv_id) is None
 
 
-def _gadget_service(db_uri: str, store, user: str):  # type: ignore[no-untyped-def]
-    """*user*'s gadget service, with the viewer the gadget routes would resolve."""
-    from omnigent.gadgets.access import PermissionStoreGadgetAccess
-    from omnigent.gadgets.service import GadgetService, GadgetViewer
+def _space_service(db_uri: str, store, user: str):  # type: ignore[no-untyped-def]
+    """*user*'s space service, with the viewer the space routes would resolve."""
+    from omnigent.spaces.access import PermissionStoreSpaceAccess
+    from omnigent.spaces.service import SpaceService, SpaceViewer
 
-    permissions = GadgetGrantStore(db_uri)
+    permissions = SpaceGrantStore(db_uri)
     registration = permissions.account_registrations([user]).get(user)
-    access = PermissionStoreGadgetAccess(store, permissions)
-    return GadgetService(store, access, GadgetViewer(user, registration))
+    access = PermissionStoreSpaceAccess(store, permissions)
+    return SpaceService(store, access, SpaceViewer(user, registration))
 
 
-def test_remap_refuses_a_user_with_gadgets_and_leaves_them_reachable(
-    db_uri: str, tmp_path
-) -> None:
-    """Gadgets live outside these tables, so a user holding them is refused, not stranded."""
-    from omnigent.stores.gadget_store.local import LocalGadgetStore
+def test_remap_refuses_a_user_with_spaces_and_leaves_them_reachable(db_uri: str, tmp_path) -> None:
+    """Spaces live outside these tables, so a user holding them is refused, not stranded."""
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
-    store = LocalGadgetStore(str(tmp_path / "gadgets"))
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
     accounts = SqlAlchemyAccountStore(db_uri)
-    permissions = GadgetGrantStore(db_uri)
+    permissions = SpaceGrantStore(db_uri)
     accounts.create_user_with_password("alice", hash_password("password123"))
     accounts.create_user_with_password("bob", hash_password("password123"))
     accounts.create_user_with_password("carol", hash_password("password123"))
-    board = _gadget_service(db_uri, store, "alice").create("Synthetic board")
-    _gadget_service(db_uri, store, "alice").pin(board["id"], {"pinned": True})
-    permissions.grant_for_gadget("bob", board["id"], 2)
+    board = _space_service(db_uri, store, "alice").create("Synthetic board")
+    _space_service(db_uri, store, "alice").pin(board["id"], {"pinned": True})
+    permissions.grant_for_space("bob", board["id"], 2)
 
     report = remap_identities(
         get_or_create_engine(db_uri),
         {"alice": "alice@example.com", "carol": "carol@example.com"},
         dry_run=False,
-        gadget_store=store,
+        space_store=store,
     )
 
-    assert report.refused_gadgets == ["alice -> alice@example.com"]
-    # Carol has no gadget data, so her remap goes ahead in the same run.
+    assert report.refused_spaces == ["alice -> alice@example.com"]
+    # Carol has no space data, so her remap goes ahead in the same run.
     assert account_store_ids(db_uri) >= {"alice", "carol@example.com"}
     assert accounts.get_user("carol") is None
-    # Alice keeps her gadget, her pin and her collaborator.
-    alice = _gadget_service(db_uri, store, "alice")
+    # Alice keeps her space, her pin and her collaborator.
+    alice = _space_service(db_uri, store, "alice")
     assert [item["id"] for item in alice.list_owned()["items"]] == [board["id"]]
     assert [item["id"] for item in alice.shelf()["pinned"]] == [board["id"]]
-    assert [item["id"] for item in _gadget_service(db_uri, store, "bob").shared()["items"]] == [
+    assert [item["id"] for item in _space_service(db_uri, store, "bob").shared()["items"]] == [
         board["id"]
     ]
 
 
 @pytest.mark.parametrize("left", ["pinned", "shown_beside_a_session"])
-def test_remap_goes_ahead_once_a_user_deleted_a_gadget_still_on_their_shelf(
+def test_remap_goes_ahead_once_a_user_deleted_a_space_still_on_their_shelf(
     db_uri: str, tmp_path, left: str
 ) -> None:
-    """Deleting the gadget is enough: the shelf keeping its ID strands nothing."""
-    from omnigent.stores.gadget_store.local import LocalGadgetStore
+    """Deleting the space is enough: the shelf keeping its ID strands nothing."""
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
-    store = LocalGadgetStore(str(tmp_path / "gadgets"))
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
     accounts = SqlAlchemyAccountStore(db_uri)
     accounts.create_user_with_password("alice", hash_password("password123"))
-    alice = _gadget_service(db_uri, store, "alice")
+    alice = _space_service(db_uri, store, "alice")
     board = alice.create("Synthetic board")
     if left == "pinned":
         alice.pin(board["id"], {"pinned": True})
@@ -176,23 +174,23 @@ def test_remap_goes_ahead_once_a_user_deleted_a_gadget_still_on_their_shelf(
         get_or_create_engine(db_uri),
         {"alice": "alice@example.com"},
         dry_run=False,
-        gadget_store=store,
+        space_store=store,
     )
 
-    assert report.refused_gadgets == []
+    assert report.refused_spaces == []
 
 
-def test_remap_goes_ahead_once_a_user_deleted_their_gadgets_and_cleared_the_shelf(
+def test_remap_goes_ahead_once_a_user_deleted_their_spaces_and_cleared_the_shelf(
     db_uri: str, tmp_path
 ) -> None:
     """Following the refusal's advice works: unpinned, hidden and deleted, nothing of the
     user's is left to strand, even though the shelf keeps its emptied documents."""
-    from omnigent.stores.gadget_store.local import LocalGadgetStore
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
-    store = LocalGadgetStore(str(tmp_path / "gadgets"))
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
     accounts = SqlAlchemyAccountStore(db_uri)
     accounts.create_user_with_password("alice", hash_password("password123"))
-    alice = _gadget_service(db_uri, store, "alice")
+    alice = _space_service(db_uri, store, "alice")
     board = alice.create("Synthetic board")
     alice.pin(board["id"], {"pinned": True})
 
@@ -201,9 +199,9 @@ def test_remap_goes_ahead_once_a_user_deleted_their_gadgets_and_cleared_the_shel
             get_or_create_engine(db_uri),
             {"alice": "alice@example.com"},
             dry_run=False,
-            gadget_store=store,
+            space_store=store,
         )
-        return report.refused_gadgets
+        return report.refused_spaces
 
     assert remap() == ["alice -> alice@example.com"]
     alice.pin(board["id"], {"pinned": False})
@@ -214,15 +212,15 @@ def test_remap_goes_ahead_once_a_user_deleted_their_gadgets_and_cleared_the_shel
 
 
 @pytest.mark.parametrize("sessions", [49, 50, 51])
-def test_remap_goes_ahead_after_gadgets_were_shown_and_hidden_beside_many_sessions(
+def test_remap_goes_ahead_after_spaces_were_shown_and_hidden_beside_many_sessions(
     db_uri: str, tmp_path, sessions: int
 ) -> None:
-    from omnigent.stores.gadget_store.local import LocalGadgetStore
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
-    store = LocalGadgetStore(str(tmp_path / "gadgets"))
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
     accounts = SqlAlchemyAccountStore(db_uri)
     accounts.create_user_with_password("alice", hash_password("password123"))
-    alice = _gadget_service(db_uri, store, "alice")
+    alice = _space_service(db_uri, store, "alice")
     board = alice.create("Synthetic board")
     for n in range(sessions):
         session_id = f"s{n:03d}" + "0" * 28
@@ -234,10 +232,10 @@ def test_remap_goes_ahead_after_gadgets_were_shown_and_hidden_beside_many_sessio
         get_or_create_engine(db_uri),
         {"alice": "alice@example.com"},
         dry_run=False,
-        gadget_store=store,
+        space_store=store,
     )
 
-    assert report.refused_gadgets == []
+    assert report.refused_spaces == []
     assert accounts.get_user("alice@example.com") is not None
 
 
@@ -533,14 +531,14 @@ def test_cli_commit_applies(db_uri: str) -> None:
     assert account_store.get_user("alice@example.com") is not None
 
 
-def test_cli_reports_a_user_refused_for_their_gadgets(db_uri: str, tmp_path) -> None:
-    """``--gadget-dir`` names the server's gadgets, and a refused user is reported."""
-    from omnigent.stores.gadget_store.local import LocalGadgetStore
+def test_cli_reports_a_user_refused_for_their_spaces(db_uri: str, tmp_path) -> None:
+    """``--space-dir`` names the server's spaces, and a refused user is reported."""
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
-    store = LocalGadgetStore(str(tmp_path / "gadgets"))
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
     account_store = SqlAlchemyAccountStore(db_uri)
     account_store.create_user_with_password("alice", hash_password("password123"))
-    _gadget_service(db_uri, store, "alice").create("Synthetic board")
+    _space_service(db_uri, store, "alice").create("Synthetic board")
 
     result = CliRunner().invoke(
         cli,
@@ -550,30 +548,28 @@ def test_cli_reports_a_user_refused_for_their_gadgets(db_uri: str, tmp_path) -> 
             db_uri,
             "--domain",
             "example.com",
-            "--gadget-dir",
-            str(tmp_path / "gadgets"),
+            "--space-dir",
+            str(tmp_path / "spaces"),
             "--commit",
         ],
     )
 
     assert result.exit_code == 0, result.output
-    assert "REFUSED (has gadgets" in result.output
+    assert "REFUSED (has spaces" in result.output
     assert account_store.get_user("alice") is not None
 
 
 @pytest.mark.parametrize("kind", ["missing", "file"])
-def test_cli_refuses_a_gadget_dir_that_is_not_a_directory(
-    db_uri: str, tmp_path, kind: str
-) -> None:
-    """A mistyped ``--gadget-dir`` fails before anything changes, instead of skipping the
-    gadget check and cutting a gadget owner off from their gadgets."""
-    from omnigent.stores.gadget_store.local import LocalGadgetStore
+def test_cli_refuses_a_space_dir_that_is_not_a_directory(db_uri: str, tmp_path, kind: str) -> None:
+    """A mistyped ``--space-dir`` fails before anything changes, instead of skipping the
+    space check and cutting a space owner off from their spaces."""
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
-    store = LocalGadgetStore(str(tmp_path / "gadgets"))
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
     account_store = SqlAlchemyAccountStore(db_uri)
     account_store.create_user_with_password("alice", hash_password("password123"))
-    gadget = _gadget_service(db_uri, store, "alice").create("Synthetic board")
-    wrong = tmp_path / "gadgetz"
+    space = _space_service(db_uri, store, "alice").create("Synthetic board")
+    wrong = tmp_path / "spacez"
     if kind == "file":
         wrong.write_text("not a directory")
 
@@ -585,33 +581,33 @@ def test_cli_refuses_a_gadget_dir_that_is_not_a_directory(
             db_uri,
             "--domain",
             "example.com",
-            "--gadget-dir",
+            "--space-dir",
             str(wrong),
             "--commit",
         ],
     )
 
     assert result.exit_code != 0
-    assert "--gadget-dir" in result.output
+    assert "--space-dir" in result.output
     assert account_store.get_user("alice") is not None
     assert account_store.get_user("alice@example.com") is None
-    assert _gadget_service(db_uri, store, "alice").get(gadget["id"])["id"] == gadget["id"]
+    assert _space_service(db_uri, store, "alice").get(space["id"])["id"] == space["id"]
     assert not wrong.is_dir()
 
 
-def test_cli_dry_run_writes_nothing_in_the_gadget_dir(db_uri: str, tmp_path) -> None:
-    """The gadget check only reads: a dry run leaves the directory byte for byte as it was,
+def test_cli_dry_run_writes_nothing_in_the_space_dir(db_uri: str, tmp_path) -> None:
+    """The space check only reads: a dry run leaves the directory byte for byte as it was,
     stale index entries included."""
-    from omnigent.stores.gadget_store.local import LocalGadgetStore
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
-    root = tmp_path / "gadgets"
-    store = LocalGadgetStore(str(root))
+    root = tmp_path / "spaces"
+    store = LocalSpaceStore(str(root))
     account_store = SqlAlchemyAccountStore(db_uri)
     account_store.create_user_with_password("bob", hash_password("password123"))
-    service = _gadget_service(db_uri, store, "bob")
-    # A marker whose gadget is gone: an ordinary owner page would repair it away.
+    service = _space_service(db_uri, store, "bob")
+    # A marker whose space is gone: an ordinary owner page would repair it away.
     gone = service.create("Synthetic gone")
-    shutil.rmtree(root / "gadgets" / gone["id"])
+    shutil.rmtree(root / "spaces" / gone["id"])
 
     def snapshot() -> dict[str, bytes]:
         return {
@@ -628,7 +624,7 @@ def test_cli_dry_run_writes_nothing_in_the_gadget_dir(db_uri: str, tmp_path) -> 
             db_uri,
             "--domain",
             "example.com",
-            "--gadget-dir",
+            "--space-dir",
             str(root),
         ],
     )
@@ -637,18 +633,18 @@ def test_cli_dry_run_writes_nothing_in_the_gadget_dir(db_uri: str, tmp_path) -> 
     assert snapshot() == before
 
 
-def test_cli_finds_the_gadgets_where_the_servers_config_keeps_them(db_uri: str, tmp_path) -> None:
-    """``--config`` checks the gadget location the server itself uses, so a gadget owner
-    on a server whose gadgets live outside the default directory is refused."""
-    from omnigent.stores.gadget_store.local import LocalGadgetStore
+def test_cli_finds_the_spaces_where_the_servers_config_keeps_them(db_uri: str, tmp_path) -> None:
+    """``--config`` checks the space location the server itself uses, so a space owner
+    on a server whose spaces live outside the default directory is refused."""
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
     config = tmp_path / "server" / "config.yaml"
     config.parent.mkdir()
-    config.write_text("gadget_location: custom-gadgets\n")
-    store = LocalGadgetStore(str(config.parent / "custom-gadgets"))
+    config.write_text("space_location: custom-spaces\n")
+    store = LocalSpaceStore(str(config.parent / "custom-spaces"))
     account_store = SqlAlchemyAccountStore(db_uri)
     account_store.create_user_with_password("alice", hash_password("password123"))
-    gadget = _gadget_service(db_uri, store, "alice").create("Synthetic board")
+    space = _space_service(db_uri, store, "alice").create("Synthetic board")
 
     result = CliRunner().invoke(
         cli,
@@ -665,29 +661,54 @@ def test_cli_finds_the_gadgets_where_the_servers_config_keeps_them(db_uri: str, 
     )
 
     assert result.exit_code == 0, result.output
-    assert "REFUSED (has gadgets" in result.output
+    assert "REFUSED (has spaces" in result.output
     assert account_store.get_user("alice") is not None
-    assert _gadget_service(db_uri, store, "alice").get(gadget["id"])["id"] == gadget["id"]
+    assert _space_service(db_uri, store, "alice").get(space["id"])["id"] == space["id"]
 
 
-@pytest.mark.parametrize("config_text", ["port: 8000\n", "gadget_location: missing\n"])
-def test_cli_stops_when_the_config_does_not_name_an_existing_gadget_directory(
+def test_a_retired_gadget_location_setting_warns_and_is_ignored(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A pre-rename ``gadget_location`` setting warns and changes nothing: spaces stay
+    where ``space_location`` (or the default) says, never at the old value."""
+    from omnigent.cli import _default_space_location, _load_config, _space_location
+
+    config = tmp_path / "config.yaml"
+    config.write_text("gadget_location: old-gadgets\n")
+    cfg = _load_config(str(config))
+
+    with caplog.at_level("WARNING", logger="omnigent.cli"):
+        default = _space_location(cfg, str(config))
+        moved = _space_location(
+            {"gadget_location": "old-gadgets", "space_location": "new-spaces"}, None
+        )
+
+    assert default == _default_space_location()
+    assert moved == "new-spaces"
+    assert (
+        "gadget_location has been retired; use space_location (the old value is ignored)"
+        in caplog.text
+    )
+
+
+@pytest.mark.parametrize("config_text", ["port: 8000\n", "space_location: missing\n"])
+def test_cli_stops_when_the_config_does_not_name_an_existing_space_directory(
     db_uri: str, tmp_path, monkeypatch: pytest.MonkeyPatch, config_text: str
 ) -> None:
-    """A config without gadget_location leaves the location to the server's data
+    """A config without space_location leaves the location to the server's data
     directory, which this process can't see, and a named one must exist: either way the
     command changes nothing rather than skip the check."""
-    from omnigent.stores.gadget_store.local import LocalGadgetStore
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
     # The server's data directory differs from the migration's.
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "migration-data"))
-    store = LocalGadgetStore(str(tmp_path / "server-data" / "gadgets"))
+    store = LocalSpaceStore(str(tmp_path / "server-data" / "spaces"))
     config = tmp_path / "server" / "config.yaml"
     config.parent.mkdir()
     config.write_text(config_text)
     account_store = SqlAlchemyAccountStore(db_uri)
     account_store.create_user_with_password("alice", hash_password("password123"))
-    gadget = _gadget_service(db_uri, store, "alice").create("Synthetic board")
+    space = _space_service(db_uri, store, "alice").create("Synthetic board")
 
     result = CliRunner().invoke(
         cli,
@@ -704,27 +725,27 @@ def test_cli_stops_when_the_config_does_not_name_an_existing_gadget_directory(
     )
 
     assert result.exit_code != 0
-    assert "gadget" in result.output
+    assert "space" in result.output
     assert account_store.get_user("alice") is not None
     assert account_store.get_user("alice@example.com") is None
-    assert _gadget_service(db_uri, store, "alice").get(gadget["id"])["id"] == gadget["id"]
+    assert _space_service(db_uri, store, "alice").get(space["id"])["id"] == space["id"]
 
 
 @pytest.mark.parametrize("has_default_dir", [False, True], ids=["no_default", "default"])
-def test_cli_without_a_gadget_option_works_as_before_gadgets(
+def test_cli_without_a_space_option_works_as_before_spaces(
     db_uri: str, tmp_path, monkeypatch: pytest.MonkeyPatch, has_default_dir: bool
 ) -> None:
-    """The command's form from before gadgets still runs: it checks this machine's default
-    gadget directory when there is one, and otherwise warns that gadgets went unchecked."""
-    from omnigent.stores.gadget_store.local import LocalGadgetStore
+    """The command's form from before spaces still runs: it checks this machine's default
+    space directory when there is one, and otherwise warns that spaces went unchecked."""
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     account_store = SqlAlchemyAccountStore(db_uri)
     account_store.create_user_with_password("alice", hash_password("password123"))
     account_store.create_user_with_password("bob", hash_password("password123"))
     if has_default_dir:
-        store = LocalGadgetStore(str(tmp_path / "data" / "gadgets"))
-        _gadget_service(db_uri, store, "alice").create("Synthetic board")
+        store = LocalSpaceStore(str(tmp_path / "data" / "spaces"))
+        _space_service(db_uri, store, "alice").create("Synthetic board")
 
     result = CliRunner().invoke(
         cli,
@@ -734,17 +755,17 @@ def test_cli_without_a_gadget_option_works_as_before_gadgets(
     assert result.exit_code == 0, result.output
     assert account_store.get_user("bob@example.com") is not None
     if has_default_dir:
-        # Alice owns a gadget there, so she is refused rather than cut off from it.
-        assert "REFUSED (has gadgets" in result.output
+        # Alice owns a space there, so she is refused rather than cut off from it.
+        assert "REFUSED (has spaces" in result.output
         assert account_store.get_user("alice") is not None
         assert "WARNING" not in result.output
     else:
-        assert "gadget owners were not checked" in result.output
+        assert "space owners were not checked" in result.output
         assert account_store.get_user("alice@example.com") is not None
 
 
-def test_cli_refuses_no_gadgets_with_a_gadget_location(db_uri: str, tmp_path) -> None:
-    """--no-gadgets can't be combined with a location: one of them would be ignored."""
+def test_cli_refuses_no_spaces_with_a_space_location(db_uri: str, tmp_path) -> None:
+    """--no-spaces can't be combined with a location: one of them would be ignored."""
     account_store = SqlAlchemyAccountStore(db_uri)
     account_store.create_user_with_password("alice", hash_password("password123"))
     result = CliRunner().invoke(
@@ -755,13 +776,13 @@ def test_cli_refuses_no_gadgets_with_a_gadget_location(db_uri: str, tmp_path) ->
             db_uri,
             "--domain",
             "example.com",
-            "--no-gadgets",
-            "--gadget-dir",
+            "--no-spaces",
+            "--space-dir",
             str(tmp_path),
         ],
     )
     assert result.exit_code != 0
-    assert "--no-gadgets" in result.output
+    assert "--no-spaces" in result.output
 
 
 def test_cli_requires_a_mapping(db_uri: str) -> None:
@@ -786,7 +807,7 @@ def test_cli_map_overrides_domain(db_uri: str) -> None:
             "example.com",
             "--map",
             "alice=alice@corp.com",
-            "--no-gadgets",
+            "--no-spaces",
             "--commit",
         ],
     )
@@ -803,35 +824,35 @@ def test_cli_rejects_malformed_map(db_uri: str, bad: str) -> None:
     assert result.exit_code != 0
 
 
-def test_remap_refuses_a_user_with_records_in_another_users_gadget(
+def test_remap_refuses_a_user_with_records_in_another_users_space(
     db_uri: str, tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """What they keep for other people's gadgets (viewer-collection records, drafts, gadget
+    """What they keep for other people's spaces (viewer-collection records, drafts, space
     sessions) is in their own files, under the old name; a marker their first such folder
-    wrote says so in one read, without listing every gadget they worked on."""
-    from omnigent.gadgets.service import _mark_gadget_folders
-    from omnigent.stores.gadget_store.local import LocalGadgetFiles, LocalGadgetStore
+    wrote says so in one read, without listing every space they worked on."""
+    from omnigent.spaces.service import _mark_space_folders
+    from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
 
-    store = LocalGadgetStore(str(tmp_path / "gadgets"))
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
     accounts = SqlAlchemyAccountStore(db_uri)
     accounts.create_user_with_password("alice", hash_password("password123"))
-    registration = _gadget_service(db_uri, store, "alice").viewer.registration
-    _mark_gadget_folders(store.user_files("alice", owner_registration=registration))
+    registration = _space_service(db_uri, store, "alice").viewer.registration
+    _mark_space_folders(store.user_files("alice", owner_registration=registration))
     listed: list[str] = []
-    real = LocalGadgetFiles.list_page
+    real = LocalSpaceFiles.list_page
 
     def list_page(self, path, **kwargs):  # type: ignore[no-untyped-def]
         listed.append(path)
         return real(self, path, **kwargs)
 
-    monkeypatch.setattr(LocalGadgetFiles, "list_page", list_page)
+    monkeypatch.setattr(LocalSpaceFiles, "list_page", list_page)
 
     report = remap_identities(
         get_or_create_engine(db_uri),
         {"alice": "alice@example.com"},
         dry_run=False,
-        gadget_store=store,
+        space_store=store,
     )
 
-    assert report.refused_gadgets == ["alice -> alice@example.com"]
-    assert not [path for path in listed if path.startswith("gadgets")]
+    assert report.refused_spaces == ["alice -> alice@example.com"]
+    assert not [path for path in listed if path.startswith("spaces")]
