@@ -222,6 +222,12 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     documents = store.purge_steps()[0]
     assert [documents(), documents(), documents()] == [2, 1, 0]
     pauses: list[float] = []
+    assert run_purge(store, holder="worker", sleep=pauses.append) == 0
+    # Shorter per-stream expiry is deferred until its supporting index is available.
+    closed.clear()
+    assert len(store.read_events(project, "usage", first_day=day, last_day=day).items) == 3
+    clock.now += (beta_store.UNKNOWN_STREAM_TTL_DAYS + 1) * 86_400
+    store.put_doc(project, "seen", "fresh", {"v": 1})
     assert run_purge(store, holder="worker", sleep=pauses.append) == 3
     assert pauses == [Pacing().pause_seconds]
     closed.clear()
