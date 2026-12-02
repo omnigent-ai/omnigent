@@ -16,6 +16,7 @@ import {
   ProjectProductApproversSection,
   ProjectSharingSection,
 } from "@/shell/ProjectSharing";
+import { ProjectTransferSection } from "@/shell/ProjectTransfer";
 import {
   canEditMandate,
   canEditStages,
@@ -442,6 +443,7 @@ export function ProjectRules({ projectName }: { projectName: string }) {
           <ApprovalRules projectId={projectId} />
           <RulesSection title="People" section="people" testId="project-rules-people">
             <ProjectSharingSection projectId={projectId} />
+            <ProjectTransferSection projectId={projectId} />
             <ProjectBoardReadersSection projectId={projectId} />
           </RulesSection>
           <AdvancedRules projectName={projectName} projectId={projectId} />

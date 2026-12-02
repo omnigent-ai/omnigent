@@ -47,6 +47,7 @@ import {
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import { AgentHarnessPicker } from "./NewChatDialog";
 import { ProjectProductApproversSection, ProjectSharingSection } from "./ProjectSharing";
+import { ProjectTransferSection } from "./ProjectTransfer";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
 /** Select sentinel for "no default" — Radix Select can't hold an empty value. */
@@ -757,6 +758,7 @@ export function ProjectSettingsDialog({
           </DialogFooter>
         </form>
         {projectId !== null && !defaultsOnly && <ProjectSharingSection projectId={projectId} />}
+        {projectId !== null && !defaultsOnly && <ProjectTransferSection projectId={projectId} />}
         {projectId !== null && !defaultsOnly && (
           <ProjectProductApproversSection projectId={projectId} />
         )}

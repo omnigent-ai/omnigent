@@ -84,6 +84,7 @@ import {
 import { useNow } from "@/hooks/useNow";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
 import { OutdatedHostBanner } from "@/projectHome/OutdatedHostBanner";
+import { ProjectTransferBanner } from "@/shell/ProjectTransfer";
 import { useProjectAgentSession } from "@/projectHome/useProjectAgentSession";
 
 const SESSION_PANEL_DEFAULT_WIDTH_VW = 40;
@@ -326,6 +327,11 @@ function ProjectHomeContent({
   const settledSearch = useSettledTicketSearch(ticketSearch ? searchQuery : "");
   const searching = settledSearch !== "";
   const rulesBadge = usePendingMandateProposals(tickets ? (projectId ?? null) : null);
+  // The member an ownership offer waits on sees it above every view but Rules, which holds it.
+  const transferBanner =
+    projectId && view !== "rules" ? (
+      <ProjectTransferBanner projectId={projectId} onReview={() => showTab("rules")} />
+    ) : null;
   // Phones keep these tools in the top bar.
   const viewTools = isMobile ? undefined : <ProjectViewTools projectName={projectName} />;
   // Phones hold the project's actions in a labelled row of their own, above the tabs.
@@ -366,6 +372,7 @@ function ProjectHomeContent({
             rulesBadge={rulesBadge}
             showHome
           />
+          {transferBanner}
           <ProjectHomePageView
             projectId={projectId}
             file={homeFile.file}
@@ -397,6 +404,7 @@ function ProjectHomeContent({
             rulesBadge={rulesBadge}
             showHome={hasHome}
           />
+          {transferBanner}
           <div
             className="min-h-0 flex-1 overflow-y-auto"
             style={{ paddingBottom: "calc(2rem + var(--omnigent-inset-bottom))" }}
@@ -469,6 +477,9 @@ function ProjectHomeContent({
         )}
         {tickets && !ticketFillsPage && (
           <OutdatedHostBanner sessionId={leadSessionId} name="the Lead" className="mx-4 mb-2" />
+        )}
+        {tickets && !ticketFillsPage && transferBanner && (
+          <div className="mx-4">{transferBanner}</div>
         )}
         <div className="flex min-h-0 flex-1">
           {tickets ? (

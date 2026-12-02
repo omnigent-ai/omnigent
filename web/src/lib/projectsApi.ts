@@ -181,6 +181,90 @@ export async function revokeProjectShare(projectId: string, userId: string): Pro
   if (!res.ok) throw await apiErrorFromResponse(res);
 }
 
+/** What becomes of an ownership offer. */
+export type ProjectTransferStatusValue =
+  "offered" | "accepted" | "declined" | "withdrawn" | "expired";
+
+/** What must change before the recipient can accept: their own host, or a new name. */
+export type ProjectTransferBlocker = "no_host" | "name_taken";
+
+/** An owner's offer to hand a project to one of its members. */
+export interface ProjectTransfer {
+  id: string;
+  project_id: string;
+  from_user_id: string;
+  to_user_id: string;
+  /** What the old owner becomes on acceptance. */
+  old_owner_role: "manager" | "leave";
+  keep_old_owner_approver: boolean;
+  status: ProjectTransferStatusValue;
+  created_at: number;
+  expires_at: number;
+  resolved_at?: number | null;
+  resolved_by?: string | null;
+  /** What the handover moved and paused, once accepted. */
+  summary?: Record<string, unknown>;
+}
+
+/** The open offer for the caller (its owner or its recipient), or `null`. */
+export interface ProjectTransferState {
+  project_id: string;
+  transfer: ProjectTransfer | null;
+  accept_blockers: ProjectTransferBlocker[];
+}
+
+function transferPath(projectId: string, suffix = ""): string {
+  return `/v1/projects/${encodeURIComponent(projectId)}/transfer${suffix}`;
+}
+
+async function transferState(res: Response): Promise<ProjectTransferState> {
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as ProjectTransferState;
+}
+
+/** The project's open ownership offer, visible only to its owner and its recipient. */
+export async function getProjectTransfer(projectId: string): Promise<ProjectTransferState> {
+  return transferState(await authenticatedFetch(transferPath(projectId)));
+}
+
+/** Offer the project to one of its members. The owner, in person, only. */
+export async function offerProjectTransfer(
+  projectId: string,
+  offer: {
+    user_id: string;
+    old_owner_role: "manager" | "leave";
+    keep_old_owner_approver: boolean;
+  },
+): Promise<ProjectTransferState> {
+  return transferState(
+    await authenticatedFetch(transferPath(projectId), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(offer),
+    }),
+  );
+}
+
+/**
+ * Withdraw an offer (its owner), or decline or accept it (its recipient). Accepting
+ * takes a new name when the recipient already has a project with this one's name.
+ */
+export async function resolveProjectTransfer(
+  projectId: string,
+  transferId: string,
+  action: "withdraw" | "decline" | "accept",
+  newName?: string,
+): Promise<ProjectTransferState> {
+  const path = transferPath(projectId, `/${encodeURIComponent(transferId)}/${action}`);
+  return transferState(
+    await authenticatedFetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(newName ? { new_name: newName } : {}),
+    }),
+  );
+}
+
 /** A proposed addition to a project's mandate; it applies only once the owner accepts it. */
 export interface MandateProposal {
   id: string;

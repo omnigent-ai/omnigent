@@ -148,6 +148,8 @@ export interface ServerInfo {
   project_description?: boolean;
   /** Agents propose role personas and Lead charters for the owner to approve on a card. */
   project_identity_proposals?: boolean;
+  /** Owners can hand a project to a member, who accepts the offer in the app. */
+  project_transfers?: boolean;
   /**
    * Short name of the backing sandbox provider (e.g. ``"modal"``,
    * ``"lakebox"``) used to label the new-session sandbox option per
@@ -728,6 +730,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           project_mandate: data.project_mandate === true,
           project_description: data.project_description === true,
           project_identity_proposals: data.project_identity_proposals === true,
+          project_transfers: data.project_transfers === true,
           sandbox_provider:
             typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
           sandbox_providers: Array.isArray(data.sandbox_providers)

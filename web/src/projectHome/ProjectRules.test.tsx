@@ -49,6 +49,9 @@ vi.mock("@/shell/ProjectSharing", () => ({
   ProjectProductApproversSection: () => <div data-testid="approvers-section" />,
   ProjectBoardReadersSection: () => <div data-testid="board-readers-section" />,
 }));
+vi.mock("@/shell/ProjectTransfer", () => ({
+  ProjectTransferSection: () => <div data-testid="transfer-section" />,
+}));
 vi.mock("@/shell/ProjectSettingsDialog", () => ({
   ProjectSettingsDialog: (props: { open: boolean; defaultsOnly?: boolean }) => {
     mocks.settings(props);
