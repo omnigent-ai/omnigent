@@ -102,8 +102,7 @@ def test_the_lead_is_one_reserved_row_that_inherits_every_default(
         project, lead.id, actor_user_id=OWNER, instructions="Ship the beta."
     )
     assert charter is not None and charter.instructions == "Ship the beta."
-    # The Lead runs as the owner: only the owner sets its charter, retires it or adds it
-    # back, and agents can't edit it.
+    # The Lead runs as the owner and remains the project's opt-in witness.
     for actor, by_agent in ((MANAGER, False), (OWNER, True)):
         _refused(
             ErrorCode.FORBIDDEN,
@@ -115,9 +114,9 @@ def test_the_lead_is_one_reserved_row_that_inherits_every_default(
             instructions="Take over.",
         )
     _refused(ErrorCode.FORBIDDEN, store.delete_identity, project, lead.id, actor_user_id=MANAGER)
-    assert store.delete_identity(project, lead.id, actor_user_id=OWNER) is True
+    _refused(ErrorCode.CONFLICT, store.delete_identity, project, lead.id, actor_user_id=OWNER)
     _refused(ErrorCode.FORBIDDEN, store.ensure_lead, project, actor_user_id=MANAGER)
-    assert store.ensure_lead(project, actor_user_id=OWNER).instructions == ""
+    assert store.ensure_lead(project, actor_user_id=OWNER).instructions == "Ship the beta."
     _refused(ErrorCode.NOT_FOUND, store.ensure_lead, uuid.uuid4().hex, actor_user_id=OWNER)
 
 
@@ -402,10 +401,12 @@ def test_listing_pages_by_creation_and_deletes_run_in_batches(
     db_uri: str,
 ) -> None:
     monkeypatch.setattr(identity_store, "DELETE_BATCH", 2)
+    monkeypatch.setattr(identity_store, "now_epoch", lambda: 1_800_000_000)
     made = [store.ensure_lead(project, actor_user_id=OWNER)] + [
         store.create_identity(project, actor_user_id=OWNER, name=f"Role {index}")
         for index in range(4)
     ]
+    assert {identity.created_at for identity in made} == {1_800_000_000}
     expected = sorted(made, key=lambda identity: (identity.created_at, identity.id))
     pages, cursor = [], None
     while True:
@@ -416,19 +417,61 @@ def test_listing_pages_by_creation_and_deletes_run_in_batches(
         cursor = page.next_cursor
     assert [identity_id for page in pages for identity_id in page] == [i.id for i in expected]
 
+    for timestamp in ("²", "1" * 30, str(2**63)):
+        _refused(
+            ErrorCode.INVALID_INPUT,
+            store.list_identities,
+            project,
+            after=f"{timestamp}:{made[0].id}",
+        )
+    assert store.list_identities(project, after=f"{2**63 - 1}:{made[0].id}").items == []
+
     worker = made[1]
     session_id = uuid.uuid4().hex
     assert store.set_active_session(project, worker.id, session_id) is True
     current = store.get_identity(project, worker.id)
     assert current is not None and current.active_session_id == session_id
     assert store.set_active_session(project, worker.id, None) is True
+    cleared = store.get_identity(project, worker.id)
+    assert cleared is not None and cleared.active_session_id is None
     assert store.set_active_session(project, uuid.uuid4().hex, session_id) is False
-    assert store.get_identity(project, "not-an-id") is None
+    for invalid_id in ("not-an-id", "ab" * 15 + "  ", " " * 32):
+        assert store.get_identity(project, invalid_id) is None
+        assert store.get_identity(invalid_id, worker.id) is None
+        assert store.list_identities(invalid_id).items == []
+        assert not store.set_active_session(project, worker.id, invalid_id)
+        assert not store.delete_identity(project, invalid_id, actor_user_id=OWNER)
+        _refused(
+            ErrorCode.INVALID_INPUT,
+            store.list_identities,
+            project,
+            after=f"{worker.created_at}:{invalid_id}",
+        )
 
     other = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(other, "Other", OWNER)
     store.ensure_lead(other, actor_user_id=OWNER)
-    assert store.delete_project_identities(project) == 5
+    batch_limits: list[int | None] = []
+    batch_sizes: list[int] = []
+
+    def record_batch(
+        conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool
+    ) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            assert context.compiled is not None
+            limit = context.compiled.statement._limit_clause
+            batch_limits.append(limit.value if limit is not None else None)
+        elif statement.lstrip().upper().startswith("DELETE"):
+            batch_sizes.append(cursor.rowcount)
+
+    sa.event.listen(store._engine, "after_cursor_execute", record_batch)
+    try:
+        assert store.delete_project_identities(project) == 5
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", record_batch)
+    assert store.get_identity(project, LEAD_IDENTITY_UUID) is None
+    assert batch_limits == [2, 2, 2]
+    assert batch_sizes == [2, 2, 1]
     assert store.list_identities(project).items == []
     assert len(store.list_identities(other).items) == 1
 

@@ -149,7 +149,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     async def delete_identity(
         request: Request, identity_id: IdentityId, caller: owner_in_person
     ) -> dict[str, Any]:
-        """Delete an identity, the Lead included; the owner only, in person."""
+        """Delete a non-Lead identity; the owner only, in person."""
         return await run(request, caller, identities.delete_identity, identity_id)
 
     @router.post(identity_path + "/retire")
@@ -165,7 +165,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     async def restore_identity(
         request: Request, identity_id: IdentityId, caller: owner_in_person
     ) -> dict[str, Any]:
-        """Restore a retired identity, or the deleted Lead; the owner only, in person."""
+        """Restore a retired identity; the owner only, in person."""
         return await run(request, caller, identities.restore_identity, identity_id)
 
     @router.put("/projects/{project_id}/factory/router")

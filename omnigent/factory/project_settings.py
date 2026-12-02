@@ -5,7 +5,8 @@ replace and ignores a client-supplied value, so only Factory's stores write it. 
 changes only the keys it names and keeps the rest, including keys this version
 doesn't know, so a newer server's settings survive an older one's write.
 
-A project is a Factory project only once its owner turns ``enabled`` on.
+A project is a Factory project only when ``enabled`` is true and its reserved
+Lead row exists.
 
 Known settings are checked before they're stored, and those naming identities
 (``router_identity``, ``retired_roles``) against the identities under the project
@@ -19,13 +20,20 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import cached_property
 from types import MappingProxyType
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
-from omnigent.db.db_models import SqlProject, SqlProjectTicket, current_workspace_id
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlProjectIdentity,
+    SqlProjectTicket,
+    current_workspace_id,
+)
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -40,6 +48,7 @@ from omnigent.factory.identity_store import (
     RETIRE_REASON_MAX_CHARS,
     RETIRED_SETTING,
     ROUTER_SETTING,
+    SqlAlchemyProjectIdentityStore,
     effective_router,
     identity_ids,
     insert_lead_if_missing,
@@ -101,9 +110,26 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
     return dict(settings) if isinstance(settings, dict) else {}
 
 
-def factory_turned_on(config: Mapping[str, Any]) -> bool:
-    """Whether the project with this *config* has turned Factory on."""
-    return factory_settings(config).get("enabled") is True
+@dataclass
+class FactorySettingsSnapshot:
+    """Settings for one project read, shared by callers for the life of a request."""
+
+    project_id: str
+    settings: dict[str, Any]
+    identities: SqlAlchemyProjectIdentityStore
+
+    @cached_property
+    def _lead_exists(self) -> bool:
+        return self.identities.get_identity(self.project_id, LEAD_IDENTITY_UUID) is not None
+
+
+def factory_turned_on(snapshot: FactorySettingsSnapshot) -> bool:
+    """Whether the owner enabled Factory, with one Lead lookup per settings snapshot.
+
+    Older servers accept arbitrary config keys, so the JSON alone cannot establish
+    owner opt-in. Disabled projects do not query identities.
+    """
+    return snapshot.settings.get("enabled") is True and snapshot._lead_exists
 
 
 def _invalid(message: str) -> OmnigentError:
@@ -266,10 +292,17 @@ class SqlAlchemyFactorySettingsStore:
     """
 
     def __init__(self, storage_location: str) -> None:
+        self._identities = SqlAlchemyProjectIdentityStore(storage_location)
         self._session = make_named_managed_session_maker(
             get_or_create_engine(storage_location),
             query_name_prefix="omnigent.factory.project_settings",
             immediate=True,
+        )
+
+    def snapshot(self, project: Project) -> FactorySettingsSnapshot:
+        """Capture a project's settings and memoize its opt-in check for this read."""
+        return FactorySettingsSnapshot(
+            project.id, factory_settings(project.config), self._identities
         )
 
     def update(
@@ -287,7 +320,8 @@ class SqlAlchemyFactorySettingsStore:
         their level in the project as the caller resolved it, to reach each key's level
         in :data:`NON_OWNER_SETTINGS`; both are checked against the locked row. Turning
         ``enabled`` on also creates the project's Lead when it has none, in the same
-        transaction.
+        transaction. The first enable discards settings accepted before owner opt-in;
+        other settings writes require an existing Lead.
 
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
@@ -320,7 +354,17 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, list(checked), actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
-            was_on = settings.get("enabled") is True
+            lead = session.get(
+                SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
+            )
+            if lead is None:
+                if enabled is not True:
+                    raise OmnigentError(
+                        "Turn Factory on for the project before changing its Factory settings.",
+                        code=ErrorCode.CONFLICT,
+                    )
+                # Discard keys an older server could have accepted before owner opt-in.
+                settings = {}
             for key, value in checked.items():
                 if value is None:
                     settings.pop(key, None)
@@ -337,7 +381,7 @@ class SqlAlchemyFactorySettingsStore:
             if encoded != row.config:
                 row.config = encoded
                 row.updated_at = now_epoch()
-            if enabled and not was_on:
+            if enabled:
                 insert_lead_if_missing(session, project_id)
             session.flush()
             return project_entity(row)
@@ -385,7 +429,7 @@ class SqlAlchemyFactorySettingsStore:
                 retired.pop(identity, None)
             elif identity not in retired:
                 if identity == LEAD_IDENTITY_UUID:
-                    raise _invalid("The Lead can't be retired; the owner can delete it instead")
+                    raise _invalid("The Lead can't be retired")
                 if effective_router(settings, identity_ids(session, project_id)) == identity:
                     raise OmnigentError(
                         "This identity receives the project's routed events; "

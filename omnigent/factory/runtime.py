@@ -226,8 +226,10 @@ class FactoryRuntime:
         return self._enabled_for(owner_id)
 
     def project_active(self, project: Project) -> bool:
-        """Whether *project* is a Factory project right now. Runs no query."""
-        return factory_turned_on(project.config) and self._enabled_for(project.user_id)
+        """Whether Factory is enabled for the owner and project, with a Lead witness."""
+        return self._enabled_for(project.user_id) and factory_turned_on(
+            self.settings.snapshot(project)
+        )
 
     def session_active(self, conversation: Conversation, owner_id: str | None) -> bool:
         """Whether *conversation* is a Factory session: Factory is on for its owner

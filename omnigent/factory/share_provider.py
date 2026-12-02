@@ -22,6 +22,7 @@ from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
     SqlConversationMetadata,
     SqlProject,
+    SqlProjectIdentity,
     SqlProjectShare,
     current_workspace_id,
 )
@@ -34,8 +35,8 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.identity_store import parse_id
-from omnigent.factory.project_settings import factory_turned_on
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, parse_id
+from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.ticket_store import DELETE_BATCH
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -68,7 +69,7 @@ def _granted(level: int | None, owner_id: str | None, user_id: str, config: Any)
     applies: READ, EDIT or MANAGE, not the owner, and the project has Factory on."""
     if level not in GRANTABLE_LEVELS or owner_id == user_id:
         return None
-    return level if factory_turned_on(decode_config(config)) else None
+    return level if factory_settings(decode_config(config)).get("enabled") is True else None
 
 
 def delete_project_shares_batch(session: Session, project_id: str) -> int:
@@ -112,9 +113,16 @@ class SqlProjectShareProvider:
     def level(self, project: Project, user_id: str | None) -> int | None:
         if project.user_id == user_id:
             return LEVEL_MANAGE
-        if user_id is None or not factory_turned_on(project.config):
+        if user_id is None or factory_settings(project.config).get("enabled") is not True:
             return None
         with self._session("select_project_share") as session:
+            if (
+                session.get(
+                    SqlProjectIdentity, (current_workspace_id(), project.id, LEAD_IDENTITY_UUID)
+                )
+                is None
+            ):
+                return None
             row = session.get(SqlProjectShare, (current_workspace_id(), project.id, user_id))
             return row.level if row is not None and row.level in GRANTABLE_LEVELS else None
 
@@ -134,6 +142,7 @@ class SqlProjectShareProvider:
                 SqlProjectShare.workspace_id == current_workspace_id(),
                 SqlProjectShare.user_id == user_id,
                 SqlProjectShare.project_id.in_(ids),
+                self._lead_exists(),
             )
         )
         with self._session("select_project_share_levels") as session:
@@ -174,6 +183,7 @@ class SqlProjectShareProvider:
                         select(SqlProject.id, SqlProject.user_id, SqlProject.config).where(
                             SqlProject.workspace_id == current_workspace_id(),
                             SqlProject.id.in_([project_id for project_id, _ in page]),
+                            self._lead_exists(),
                         )
                     )
                 }
@@ -302,14 +312,22 @@ class SqlProjectShareProvider:
                     SqlProjectShare.user_id == user_id,
                 ),
             )
-            .where(metadata.workspace_id == current_workspace_id(), metadata.id.in_(ids))
+            .where(
+                metadata.workspace_id == current_workspace_id(),
+                metadata.id.in_(ids),
+                self._lead_exists(),
+            )
         )
         with self._session("select_project_session_levels") as session:
             rows = session.execute(stmt).all()
         levels: dict[str, int] = {}
         for session_id, owner_id, config, stored in rows:
             if owner_id == user_id:
-                project_level = LEVEL_MANAGE if factory_turned_on(decode_config(config)) else None
+                project_level = (
+                    LEVEL_MANAGE
+                    if factory_settings(decode_config(config)).get("enabled") is True
+                    else None
+                )
             else:
                 project_level = _granted(stored, owner_id, user_id, config)
             if (level := session_level_via_project(project_level)) is not None:
@@ -331,6 +349,19 @@ class SqlProjectShareProvider:
                 < DELETE_BATCH
             ):
                 return
+
+    @staticmethod
+    def _lead_exists() -> Any:
+        """Correlated primary-key witness check within each bounded grant query."""
+        return (
+            select(SqlProjectIdentity.id)
+            .where(
+                SqlProjectIdentity.workspace_id == SqlProject.workspace_id,
+                SqlProjectIdentity.project_id == SqlProject.id,
+                SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+            )
+            .exists()
+        )
 
     @staticmethod
     def _project_of_share() -> Any:
@@ -361,7 +392,15 @@ class SqlProjectShareProvider:
             )
         share = session.get(SqlProjectShare, (current_workspace_id(), project_id, actor))
         config = decode_config(row.config)
-        if share is None or share.level != LEVEL_MANAGE or not factory_turned_on(config):
+        if (
+            share is None
+            or share.level != LEVEL_MANAGE
+            or factory_settings(config).get("enabled") is not True
+            or session.get(
+                SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
+            )
+            is None
+        ):
             raise OmnigentError(
                 "Only the project owner or a manager can share it", code=ErrorCode.FORBIDDEN
             )

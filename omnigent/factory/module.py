@@ -15,7 +15,6 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, FastAPI, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from omnigent.entities import Project
 from omnigent.factory.access import (
     FactoryAccess,
     FactoryCaller,
@@ -23,7 +22,7 @@ from omnigent.factory.access import (
     not_found,
     require_project,
 )
-from omnigent.factory.project_settings import factory_settings, factory_turned_on
+from omnigent.factory.project_settings import FactorySettingsSnapshot, factory_turned_on
 from omnigent.factory.stages import STAGES_MAX, Stage, project_stages
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes._auth_helpers import require_user
@@ -60,14 +59,14 @@ class StageEdit(BaseModel):
     moves: dict[str, str] = Field(default_factory=dict, max_length=STAGES_MAX)
 
 
-def settings_view(project: Project, caller: FactoryCaller) -> dict[str, Any]:
+def settings_view(snapshot: FactorySettingsSnapshot, caller: FactoryCaller) -> dict[str, Any]:
     """A project's Factory settings as *caller* sees them; only its owner sees the
     owner-only board readers."""
-    settings = factory_settings(project.config)
+    settings = snapshot.settings
     mandate = settings.get("mandate")
     view: dict[str, Any] = {
-        "project_id": project.id,
-        "enabled": factory_turned_on(project.config),
+        "project_id": snapshot.project_id,
+        "enabled": factory_turned_on(snapshot),
         "mandate": mandate if isinstance(mandate, str) else "",
         "stages": project_stages(settings).document(),
         "permission_level": caller.level,
@@ -111,9 +110,12 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
 
     @router.get("/projects/{project_id}/factory")
-    async def get_factory_settings(caller: reader) -> dict[str, Any]:
+    async def get_factory_settings(request: Request, caller: reader) -> dict[str, Any]:
         """The project's Factory settings."""
-        return settings_view(caller.project, caller)
+        factory = factory_for(request, caller.user_id)
+        return await asyncio.to_thread(
+            settings_view, factory.settings.snapshot(caller.project), caller
+        )
 
     @router.put("/projects/{project_id}/factory")
     async def set_factory(request: Request, body: FactoryOptIn, caller: owner) -> dict[str, Any]:
@@ -130,7 +132,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return settings_view(project, caller)
+        return await asyncio.to_thread(settings_view, factory.settings.snapshot(project), caller)
 
     @router.patch("/projects/{project_id}/factory/settings")
     async def update_factory_settings(
@@ -138,9 +140,11 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Change the mandate (Manager or owner) or board readers (owner), in person."""
         changes = body.model_dump(exclude_unset=True)
-        if not changes:
-            return settings_view(caller.project, caller)
         factory = factory_for(request, caller.user_id)
+        if not changes:
+            return await asyncio.to_thread(
+                settings_view, factory.settings.snapshot(caller.project), caller
+            )
         project = await asyncio.to_thread(
             factory.settings.update,
             caller.project.id,
@@ -150,7 +154,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return settings_view(project, caller)
+        return await asyncio.to_thread(settings_view, factory.settings.snapshot(project), caller)
 
     @router.put("/projects/{project_id}/factory/stages")
     async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:

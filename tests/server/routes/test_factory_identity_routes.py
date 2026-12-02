@@ -295,18 +295,10 @@ async def test_only_the_owner_in_person_edits_the_lead_router_and_reviewer(
         assert edited.status_code == 200, edited.text
 
     deleted_lead = await client.delete(_url(project_id, f"/{LEAD}"), headers=AS_ALICE)
-    assert deleted_lead.status_code == 200, deleted_lead.text
-    listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
-    fallback = listing["router_identity_id"]
-    assert fallback is not None and fallback != LEAD
-    for edit in ({"instructions": "Route the intake."}, {"name": "Fallback router"}):
-        for headers in (AS_BOB, agent):
-            refused = await client.patch(
-                _url(project_id, f"/{fallback}"), json=edit, headers=headers
-            )
-            assert refused.status_code == 403, refused.text
-        owned = await client.patch(_url(project_id, f"/{fallback}"), json=edit, headers=AS_ALICE)
-        assert owned.status_code == 200, owned.text
+    assert deleted_lead.status_code == 409, deleted_lead.text
+    listing = await client.get(_url(project_id), headers=AS_ALICE)
+    assert listing.status_code == 200, listing.text
+    assert listing.json()["router_identity_id"] == LEAD
 
     # Deleting takes the owner in person.
     for headers in (AS_BOB, agent):
@@ -346,15 +338,17 @@ async def test_retired_identities_start_no_sessions_and_the_router_has_a_default
     restored = await client.post(_url(project_id, f"/{pm}/restore"), headers=AS_ALICE)
     assert restored.status_code == 200 and restored.json()["retired"] is None
 
-    # Deleting the router returns routing to the Lead; without it, to the oldest identity.
+    # Deleting the router returns routing to the retained Lead.
     assert (await client.delete(_url(project_id, f"/{qa}"), headers=AS_ALICE)).status_code == 200
     listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
     assert listing["router_identity_id"] == LEAD
-    assert (await client.delete(_url(project_id, f"/{LEAD}"), headers=AS_ALICE)).status_code == 200
-    listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
-    assert listing["router_identity_id"] == pm and [e["id"] for e in listing["data"]] == [pm]
-    back = await client.post(_url(project_id, f"/{LEAD}/restore"), headers=AS_ALICE)
-    assert back.status_code == 200 and back.json()["is_lead"] and back.json()["router"]
+    refused = await client.delete(_url(project_id, f"/{LEAD}"), headers=AS_ALICE)
+    assert refused.status_code == 409, refused.text
+    listing = await client.get(_url(project_id), headers=AS_ALICE)
+    assert listing.status_code == 200, listing.text
+    assert listing.json()["router_identity_id"] == LEAD
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None and app.state.factory.project_active(project)
     default = await client.put(
         _router_url(project_id), json={"identity_id": None}, headers=AS_ALICE
     )

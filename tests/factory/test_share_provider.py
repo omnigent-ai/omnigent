@@ -10,6 +10,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import (
     SqlProject,
+    SqlProjectIdentity,
     SqlProjectShare,
     current_workspace_id,
     workspace_scope,
@@ -111,6 +112,29 @@ def test_grants_apply_only_while_the_project_has_factory_on(
     ]
     settings.update(project.id, actor_user_id=OWNER, changes={"enabled": True})
     assert provider.levels([project.id], EDITOR) == {project.id: LEVEL_EDIT}
+
+    # Legacy config alone grants nothing without the owner's durable opt-in witness.
+    provider.grant(project, MANAGER, LEVEL_MANAGE, actor=OWNER)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.create_conversation(title="work")
+    conversations.set_conversation_project(conversation.id, project.id)
+    with provider._engine.begin() as connection:
+        connection.execute(
+            sa.delete(SqlProjectIdentity).where(
+                SqlProjectIdentity.workspace_id == current_workspace_id(),
+                SqlProjectIdentity.project_id == project.id,
+                SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+            )
+        )
+    assert provider.level(project, OWNER) == LEVEL_MANAGE
+    assert provider.level(project, EDITOR) is None
+    assert provider.levels([project.id], EDITOR) == {}
+    assert provider.shared_with_me(EDITOR, after=None, limit=10).items == []
+    assert provider.session_levels(OWNER, [conversation.id]) == {}
+    assert provider.session_levels(EDITOR, [conversation.id]) == {}
+    _refused(ErrorCode.FORBIDDEN, provider.grant, project, VIEWER, LEVEL_READ, actor=MANAGER)
+    restored = settings.update(project.id, actor_user_id=OWNER, changes={"enabled": True})
+    assert restored is not None and provider.level(restored, EDITOR) == LEVEL_EDIT
 
 
 def test_only_the_owner_or_a_manager_can_share(

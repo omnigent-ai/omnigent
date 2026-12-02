@@ -179,7 +179,7 @@ def update_identity(
 def delete_identity(
     factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
 ) -> dict[str, Any]:
-    """Delete an identity, the Lead included (the owner, in person); its sessions stay
+    """Delete a non-Lead identity (the owner, in person); its sessions stay
     in the project."""
     _require_owner_in_person(caller, "delete an identity")
     key = identity_key(identity_id)
@@ -215,7 +215,7 @@ def retire_identity(
 def restore_identity(
     factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
 ) -> dict[str, Any]:
-    """Bring back a retired identity, or the Lead after it was deleted."""
+    """Bring back a retired identity."""
     _require_owner_in_person(caller, "restore an identity")
     project = caller.project
     if identity_key(identity_id) == LEAD_IDENTITY_UUID:
