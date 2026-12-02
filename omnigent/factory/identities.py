@@ -248,7 +248,7 @@ def restore_identity(
     _require_owner_in_person(caller, "restore an identity")
     project = caller.project
     if identity_key(identity_id) == LEAD_IDENTITY_UUID:
-        lead = factory.identities.ensure_lead(project.id, actor_user_id=caller.user_id)
+        lead = factory.identities.get_lead(project.id, actor_user_id=caller.user_id)
         return _view(factory, project, lead)
     identity = factory.identities.get_identity(project.id, identity_id)
     if identity is None:
