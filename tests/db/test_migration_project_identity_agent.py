@@ -90,6 +90,9 @@ def test_retry_after_failed_version_stamp(
     start, target = (_PREVIOUS, _REVISION) if upgrading else (_REVISION, _PREVIOUS)
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
     _migrate_on_one_connection(engine, start)
+    if not upgrading:
+        with engine.begin() as connection:
+            connection.execute(SqlProjectIdentity.__table__.update().values(agent_id="c" * 32))
 
     def fail_stamp(*args: object, **kwargs: object) -> None:
         raise RuntimeError("version stamp interrupted")
@@ -102,6 +105,11 @@ def test_retry_after_failed_version_stamp(
         inspector = sa.inspect(engine)
         assert "agent_id" in {column["name"] for column in inspector.get_columns(_TABLE)}
         assert f"_alembic_tmp_{_TABLE}" not in inspector.get_table_names()
+        with engine.connect() as connection:
+            assert (
+                connection.execute(sa.select(SqlProjectIdentity.__table__.c.agent_id)).scalar_one()
+                == "c" * 32
+            )
     assert _get_current_db_revision(engine) == start
     _migrate_on_one_connection(engine, target, downgrade=not upgrading)
     assert _get_current_db_revision(engine) == target
@@ -110,17 +118,14 @@ def test_retry_after_failed_version_stamp(
         == upgrading
     )
 
-    if not upgrading:
-        # Model a committed schema change whose version stamp was not saved.
-        with engine.begin() as connection:
-            connection.execute(
-                sa.text(
-                    "UPDATE alembic_version SET version_num = :start WHERE version_num = :target"
-                ),
-                {"start": start, "target": target},
-            )
-        _migrate_on_one_connection(engine, target, downgrade=True)
-        assert _get_current_db_revision(engine) == target
+    # Model a committed schema change whose version stamp was not saved.
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text("UPDATE alembic_version SET version_num = :start WHERE version_num = :target"),
+            {"start": start, "target": target},
+        )
+    _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+    assert _get_current_db_revision(engine) == target
     columns = SqlProjectIdentity.__table__.c
     with engine.connect() as connection:
         assert connection.execute(
