@@ -87,6 +87,18 @@ def timer_interval(rule: str) -> int:
     return int(match.group(1))
 
 
+# A timer's name says which client set it: the web composer's /loop saves
+# ``Loop: <prompt>``; an agent's sys_timer_set saves ``Timer: <note>``.
+LOOP_TIMER_NAME = "Loop"
+# The longest interval a /loop repeats at: seven days, as the composer offers.
+LOOP_MAX_INTERVAL_SECONDS = 7 * 24 * 60 * 60
+
+
+def timer_origin(name: str) -> str:
+    """``"loop"`` for a timer the composer's ``/loop`` set, else ``"agent"``."""
+    return "loop" if name.startswith(f"{LOOP_TIMER_NAME}: ") else "agent"
+
+
 def next_timer_time(task: ScheduledTask, after: int) -> int | None:
     """
     A timer's next firing strictly after *after*, skipping firings already missed.
@@ -119,6 +131,16 @@ def manual_trigger_key() -> str:
 
 
 _RETRY_TRIGGER_PREFIX = "retry:"
+
+
+def is_queued_trigger_key(trigger_key: str | None) -> bool:
+    """Whether a pending run keyed *trigger_key* is an occurrence queued behind its previous run.
+
+    Only a task whose ``overlap_mode`` is ``queue`` leaves a scheduled occurrence pending;
+    every other occurrence is claimed or skipped when it comes due.
+    """
+    return trigger_key is not None and trigger_key.startswith("schedule:")
+
 
 # Executor failures from before the prompt could reach the agent that a later attempt
 # can get past. Ones a retry would repeat, such as a rejected permission mode, are left out.

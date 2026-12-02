@@ -111,6 +111,8 @@ def check_session_access(
     permission_store: PermissionStore,
     conversation_store: ConversationStore,
     conversation: Conversation | None = None,
+    *,
+    label_keys: tuple[str, ...] | None = None,
 ) -> bool:
     """Check whether *user_id* may perform an action on a session.
 
@@ -142,7 +144,11 @@ def check_session_access(
     if user_id is not None and effective_admin(permission_store.is_admin(user_id)):
         return True
 
-    conv = conversation or conversation_store.get_conversation(conversation_id)
+    conv = conversation or (
+        conversation_store.get_conversation(conversation_id)
+        if label_keys is None
+        else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+    )
     if conv is None:
         return False
 
@@ -153,6 +159,7 @@ def check_session_access(
             required_level,
             permission_store,
             conversation_store,
+            label_keys=label_keys,
         )
 
     if permission_store.check_access(user_id, conversation_id, required_level):

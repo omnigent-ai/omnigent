@@ -5552,9 +5552,14 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     [true, 0],
     [false, undefined],
   ])("creates a trigger with no retries (server has retries=%s)", async (supported, sent) => {
-    renderTrigger("github", { scheduled_task_retries: supported });
+    renderTrigger("github", {
+      scheduled_task_retries: supported,
+      scheduled_task_overlap_modes: ["allow", "skip"],
+    });
     // A trigger has no Retries row, since it polls again within minutes.
     expect(screen.queryByTestId("task-retries-trigger")).toBeNull();
+    // Nor an overlap control: it has its own check of a busy polling session.
+    expect(screen.queryByTestId("task-overlap-trigger")).toBeNull();
     type("task-trigger-scope", "acme/app");
     type("task-trigger-instructions", "Fix it.");
     await submittedPrompt();
@@ -8682,20 +8687,6 @@ describe("CreateScheduledTaskDialog retries", () => {
     expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("maxRetries");
   });
 
-  it("offers no retries for a trigger, which polls again within minutes", () => {
-    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialTrigger="github" />, {
-      info: {
-        scheduled_task_retries: true,
-        scheduled_task_overlap_modes: ["allow", "skip"],
-        scheduled_task_session_modes: true,
-        scheduled_task_subhour: true,
-      },
-    });
-    expect(screen.queryByTestId("task-retries-trigger")).toBeNull();
-    // A trigger has its own check of a busy polling session.
-    expect(screen.queryByTestId("task-overlap-trigger")).toBeNull();
-  });
-
   it("saves the retry count picked on an edit", async () => {
     render(
       <CreateScheduledTaskDialog
@@ -8731,20 +8722,34 @@ describe("CreateScheduledTaskDialog overlap mode", () => {
     },
   );
 
-  it("saves the picked overlap mode", async () => {
+  it.each([
+    ["skip", "Skip it"],
+    ["queue", "Queue it"],
+  ] as const)("saves the picked overlap mode %s", async (mode, label) => {
     render(
       <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />,
-      { info: { scheduled_task_overlap_modes: ["allow", "skip"] } },
+      { info: { scheduled_task_overlap_modes: ["allow", "skip", "queue"] } },
     );
     closeTopLevelPopovers();
     const trigger = screen.getByTestId("task-overlap-trigger");
     expect(trigger).toHaveTextContent("Start it anyway");
     fireEvent.keyDown(trigger, { key: "Enter" });
-    fireEvent.click(screen.getByTestId("task-overlap-skip"));
-    expect(trigger).toHaveTextContent("Skip it");
+    fireEvent.click(screen.getByTestId(`task-overlap-${mode}`));
+    expect(trigger).toHaveTextContent(label);
 
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
-    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ overlapMode: "skip" });
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ overlapMode: mode });
+  });
+
+  it("offers queuing only on a server that accepts it", () => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />,
+      { info: { scheduled_task_overlap_modes: ["allow", "skip"] } },
+    );
+    closeTopLevelPopovers();
+    fireEvent.keyDown(screen.getByTestId("task-overlap-trigger"), { key: "Enter" });
+    expect(screen.getByTestId("task-overlap-skip")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-overlap-queue")).not.toBeInTheDocument();
   });
 });
