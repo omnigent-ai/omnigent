@@ -489,6 +489,53 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     assert _raw_rows(store, SqlBetaFactoryEvent, damaged) == []
     assert _raw_rows(store, SqlBetaFactoryEvent, healthy) == []
 
+    # Retained user documents precede their counters in the expiry index.
+    scopes = []
+    for index in range(4):
+        scope = store.ensure_user_scope(f"retained-{index}@example.com")
+        assert scope is not None
+        scopes.append(scope)
+        store.put_doc(scope, "user_note", "retained", {"v": 1})
+    clock.now += 86_400
+    for scope in scopes:
+        store.put_doc(scope, "user_note", "removed", {"v": 1})
+        assert store.delete_doc(scope, "user_note", "removed")
+    counter_expiry = day_of(clock.now) + 30
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(docs)
+            .where(
+                docs.workspace_id == 0,
+                docs.project_id.in_(scopes),
+                docs.kind == COUNTER_KIND_CODE,
+                docs.doc_key
+                == (b"total" if counter_key == b"total" else (903).to_bytes(2, "big")),
+            )
+            .values(payload=sa.literal(b"unreadable counter", type_=sa.LargeBinary))
+        )
+    before = [_raw_rows(store, docs, scope) for scope in scopes]
+    clock.now += 31 * 86_400
+    state: dict[str, Any] = {}
+    documents = store.purge_steps(state)[0]
+    counter_pages = 0
+    for _ in range(20):
+        previous = state.get("documents_after")
+        with recorded_statements(engines=[store._engine]) as statements:
+            count = documents()
+        if previous is not None and previous[0] == counter_expiry:
+            assert count == 0
+            selects = [sql for sql in statements if sql.startswith("SELECT")]
+            assert 1 <= len(selects) <= 1 + beta_store.DELETE_BATCH
+            assert all("LIMIT" in sql for sql in selects)
+            assert "EXISTS" not in selects[0]
+            if not state["documents_complete"]:
+                assert state["documents_after"] > previous
+                counter_pages += 1
+        if state["documents_complete"]:
+            break
+    assert state["documents_complete"] and counter_pages >= 3
+    assert [_raw_rows(store, docs, scope) for scope in scopes] == before
+
 
 def test_purge_runs_stop_at_their_budget_and_after_a_slow_batch(
     store: SqlAlchemyBetaFactoryStore,

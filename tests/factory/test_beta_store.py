@@ -311,11 +311,14 @@ def test_forgetting_a_scope_leaves_only_expiring_documents_and_counters(
     assert new is not None and new != old
     assert store.list_docs(new, "user_note").items == []
     clock.now += 31 * 86_400
-    # Small batches remove the documents before their counters.
+    # A later pass removes counters retained while their documents were still present.
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
     deleted = 0
-    while count := store.purge_steps()[0]():
-        deleted += count
+    for _ in range(2):
+        state: dict[str, Any] = {}
+        documents = store.purge_steps(state)[0]
+        while not state.get("documents_complete"):
+            deleted += documents()
     assert deleted == 3
     with get_or_create_engine(db_uri).connect() as connection:
         assert (
@@ -368,11 +371,13 @@ def test_a_rewrite_between_purge_batches_keeps_its_place_under_the_caps(
         store.put_doc(scope, "user_note", key, {"v": 1})
     clock.now += 31 * 86_400
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
-    assert store.purge_steps()[0]() == 1
+    state: dict[str, Any] = {}
+    documents = store.purge_steps(state)[0]
+    assert [documents(), documents(), documents()] == [0, 0, 1]
     assert store.get_doc(scope, "user_note", "a") is None
     assert store.get_doc(scope, "user_note", "b") is not None
     store.put_doc(scope, "user_note", "b", {"v": 2})
-    assert store.purge_steps()[0]() == 0
+    assert documents() == 0 and state["documents_complete"]
     for index in range(4):
         store.put_doc(scope, "user_note", f"k{index}", {"v": 1})
     with pytest.raises(BetaCapError):

@@ -41,7 +41,7 @@ from functools import partial
 from typing import Any, Generic, TypeVar
 
 import zstandard
-from sqlalchemy import LargeBinary, delete, or_, select, tuple_, type_coerce, update
+from sqlalchemy import LargeBinary, delete, select, tuple_, type_coerce, update
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
@@ -1189,24 +1189,9 @@ class SqlAlchemyBetaFactoryStore:
         """Delete a batch of expired documents and move their counters down with them."""
         docs, now = SqlBetaFactoryDoc, int(self._clock())
         key = (docs.workspace_id, docs.project_id, docs.kind, docs.doc_key)
-        remaining = docs.__table__.alias("remaining_documents")
-        has_documents = (
-            select(1)
-            .where(
-                remaining.c.workspace_id == docs.workspace_id,
-                remaining.c.project_id == docs.project_id,
-                remaining.c.kind != COUNTER_KIND_CODE,
-            )
-            .exists()
-        )
-        # Keep counters until their scope's documents are gone. A rewrite between
-        # purge batches must still find its document counted under the caps.
         batch = (
             select(docs.expires_day, *key)
-            .where(
-                docs.expires_day < day_of(now),
-                or_(docs.kind != COUNTER_KIND_CODE, ~has_documents),
-            )
+            .where(docs.expires_day < day_of(now))
             .order_by(docs.expires_day, *key)
             .limit(DELETE_BATCH)
             .with_for_update(skip_locked=True)
@@ -1244,6 +1229,22 @@ class SqlAlchemyBetaFactoryStore:
                 owners[(workspace, project)].append((workspace, project, kind, doc_key))
             deleted = 0
             for (workspace, project), owned in sorted(owners.items()):
+                if any(row[2] == COUNTER_KIND_CODE for row in owned):
+                    # Locked counters must outlive retained documents and concurrent rewrites.
+                    remaining = (
+                        select(docs.kind)
+                        .where(
+                            docs.workspace_id == workspace,
+                            docs.project_id == project,
+                            docs.kind > COUNTER_KIND_CODE,
+                        )
+                        .order_by(docs.kind, docs.doc_key)
+                        .limit(1)
+                    )
+                    if session.execute(remaining).first() is not None:
+                        owned = [row for row in owned if row[2] != COUNTER_KIND_CODE]
+                if not owned:
+                    continue
                 try:
                     with session.begin_nested():
                         session.execute(delete(docs).where(tuple_(*key).in_(owned)))
