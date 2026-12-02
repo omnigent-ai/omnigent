@@ -13,6 +13,7 @@ from omnigent.entities import Conversation
 from omnigent.server.scheduled import run_release
 from omnigent.server.scheduled.run_release import RunnerRelease
 from omnigent.stores.conversation_store import SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY
+from tests._helpers.polling import poll_until_async
 
 
 def _session(session_id: str = "conv_run", **changes: Any) -> Conversation:
@@ -145,7 +146,7 @@ async def test_a_new_run_on_the_session_holds_the_release(state: str) -> None:
     harness = _Harness(_session())
     getattr(harness.runs, state).add("conv_run")
     task = asyncio.create_task(harness.release.release_when_settled("conv_run", delay=0))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0.01)  # custom-lint: disable=sleep-then-assert -- proves it still waits
     assert not task.done() and harness.stopped == []
 
     getattr(harness.runs, state).discard("conv_run")
@@ -183,8 +184,7 @@ async def test_a_worker_thread_can_schedule_a_release(monkeypatch: pytest.Monkey
     run_release.configure(harness.release)
     try:
         await asyncio.to_thread(run_release.schedule_from_thread, "conv_run")
-        await asyncio.sleep(0.01)
-        assert run_release.pending("conv_run")
+        await poll_until_async(lambda: run_release.pending("conv_run"), timeout_s=5)
     finally:
         run_release.configure(None)
 
