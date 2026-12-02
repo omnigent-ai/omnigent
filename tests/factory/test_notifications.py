@@ -295,6 +295,10 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(board: _Board) 
     assert all(MENTIONED in turn.text for turn in board.sent.turns[:2])
     assert MENTIONED_AWAY in board.sent.turns[2].text
     assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER, NOTIFICATION_QUEUED]
+    for role, still_waiting in ((builder, True), (tester, False)):
+        reply = board.comment(project, ticket, "My part is done.", by=role.active_session_id)
+        assert reply["payload"]["audience"] == "human"
+        assert board.factory.tickets.awaiting_worker(project.id, ticket) is still_waiting
 
 
 @pytest.mark.asyncio
@@ -412,8 +416,17 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
     await board.worker.run_pass()
     assert board.sent.to() == [worker]
     assert board.states(project, ticket)[-1] == NOTIFICATION_AWAITING_WORKER
+    assert audience(other, "Unrelated work.") == "agents"
+    tickets.comment_on_ticket(
+        board.factory,
+        board.agent(project, worker),
+        ticket,
+        text="Internal note.",
+        audience="agents",
+    )
+    assert board.factory.tickets.awaiting_worker(project.id, ticket, session_id=worker)
     assert audience(worker, "The cache was cold.") == "human"
-    assert board.states(project, ticket)[-2] == NOTIFICATION_QUEUED
+    assert not board.factory.tickets.awaiting_worker(project.id, ticket)
     assert audience(worker) == "agents"
     # A worker writing on its own open ask talks to the human until the ask is answered.
     tickets.update_ticket(

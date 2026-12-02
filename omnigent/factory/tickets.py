@@ -62,6 +62,7 @@ from omnigent.factory.signoffs import (
 )
 from omnigent.factory.stages import Stage, Stages, project_stages
 from omnigent.factory.ticket_store import (
+    HANDOFF_PAYLOAD_KEY,
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
     Ticket,
@@ -268,7 +269,7 @@ def _require_complete(stage: Stage | None) -> None:
 def _answers_person(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> bool:
     """Whether an agent's comment answers a person's comment handed to a worker."""
     return caller.source_session_id is not None and factory.tickets.awaiting_worker(
-        caller.project.id, ticket_id
+        caller.project.id, ticket_id, session_id=caller.source_session_id
     )
 
 
@@ -354,7 +355,7 @@ def _event_labels(event: TicketEvent) -> list[Mapping[str, Any]]:
 
 def event_view(event: TicketEvent, roles: Roles) -> dict[str, Any]:
     """An activity entry as plain data; labels it records show roles by current name."""
-    payload = dict(event.payload)
+    payload = {key: value for key, value in event.payload.items() if key != HANDOFF_PAYLOAD_KEY}
     changes = payload.get("changes")
     if isinstance(changes, dict) and isinstance(changes.get("labels"), list):
         payload["changes"] = {**changes, "labels": shown_labels(changes["labels"], roles)}
@@ -759,10 +760,16 @@ def update_ticket(
     if written is None:
         raise _ticket_not_found()
     ticket, events = written
-    if answering:
-        factory.tickets.settle_awaiting(caller.project.id, ticket.id)
-    asked = next((event for event in events if event.kind == ASK_EVENT), None)
     commented = next((event for event in events if event.kind == "comment"), None)
+    if answering and commented is not None and commented.payload.get("audience") == "human":
+        assert caller.source_session_id is not None
+        factory.tickets.settle_awaiting(
+            caller.project.id,
+            ticket.id,
+            session_id=caller.source_session_id,
+            before=commented.position,
+        )
+    asked = next((event for event in events if event.kind == ASK_EVENT), None)
     _fan_out(
         factory,
         caller,
@@ -834,9 +841,15 @@ def comment_on_ticket(
     if written is None:
         raise _ticket_not_found()
     ticket, events = written
-    if answering:
-        factory.tickets.settle_awaiting(caller.project.id, ticket.id)
     [event] = [event for event in events if event.kind == "comment"]
+    if answering and event.payload.get("audience") == "human":
+        assert caller.source_session_id is not None
+        factory.tickets.settle_awaiting(
+            caller.project.id,
+            ticket.id,
+            session_id=caller.source_session_id,
+            before=event.position,
+        )
     _fan_out(factory, caller, ticket, outcome[0], cc=cc, cc_position=event.position)
     roles = _roles_for(factory, caller.project, [ticket.labels])
     return {"ticket": _with_ask(factory, caller, ticket), "comment": event_view(event, roles)}

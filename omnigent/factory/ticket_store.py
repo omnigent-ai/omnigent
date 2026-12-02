@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session
 
@@ -57,6 +57,7 @@ NOTIFICATION_AWAITING_WORKER = 4
 NOTIFICATION_ESCALATED = 5
 # A worker may answer during delivery; keep the handoff retryable until it settles.
 NOTIFICATION_HANDOFF_PENDING = 6
+HANDOFF_PAYLOAD_KEY = "notification_handoff"
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
 NOTIFICATION_STATES = frozenset(
@@ -713,31 +714,47 @@ class SqlAlchemyProjectTicketStore:
         with self._session("list_recent_ticket_events") as session:
             return [_event(row) for row in session.execute(stmt).scalars()]
 
-    def awaiting_worker(self, project_id: str, ticket_id: str) -> bool:
-        """Whether a person's comment on the ticket was handed to a worker that hasn't
-        answered it yet; one range scan of ``ix_project_ticket_events_notification``."""
+    def awaiting_worker(
+        self, project_id: str, ticket_id: str, *, session_id: str | None = None
+    ) -> bool:
+        """Whether a handed-off comment awaits this session (or any worker when omitted)."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return False
         with self._session("select_ticket_awaiting_worker") as session:
-            found = session.execute(
-                select(SqlProjectTicketEvent.id).where(*_awaiting_filter(key)).limit(1)
-            ).first()
-        return found is not None
+            return any(
+                session_id is None
+                or session_id in row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("pending", [])
+                for row in _awaiting_events(session, key)
+            )
 
-    def settle_awaiting(self, project_id: str, ticket_id: str) -> int:
-        """Mark the ticket's comments that wait on a worker as answered; returns how many."""
+    def settle_awaiting(
+        self, project_id: str, ticket_id: str, *, session_id: str, before: int
+    ) -> int:
+        """A responder's human-facing reply settles only its earlier handoffs."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return 0
 
         def write(session: Session) -> int:
-            result = session.execute(
-                update(SqlProjectTicketEvent)
-                .where(*_awaiting_filter(key))
-                .values(notification_state=NOTIFICATION_QUEUED)
-            )
-            return int(getattr(result, "rowcount", 0) or 0)
+            settled = 0
+            for row in _awaiting_events(session, key, before=before, lock=True):
+                recipients = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("pending", [])
+                if session_id not in recipients:
+                    continue
+                remaining = [recipient for recipient in recipients if recipient != session_id]
+                answered = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("answered", [])
+                row.payload = {
+                    **row.payload,
+                    HANDOFF_PAYLOAD_KEY: {
+                        "pending": remaining,
+                        "answered": [*answered, session_id],
+                    },
+                }
+                if not remaining:
+                    row.notification_state = NOTIFICATION_QUEUED
+                settled += 1
+            return settled
 
         return run_write_transaction(self._session_immediate, "settle_ticket_awaiting", write)
 
@@ -825,6 +842,7 @@ class SqlAlchemyProjectTicketStore:
         state: int,
         *,
         expected: int | tuple[int, ...] | None = None,
+        worker_session_ids: Sequence[str] | None = None,
     ) -> bool:
         """Move *event* to *state* from any *expected* state; return whether it moved.
 
@@ -849,6 +867,18 @@ class SqlAlchemyProjectTicketStore:
                 expected_states is not None and row.notification_state not in expected_states
             ):
                 return False
+            if worker_session_ids is not None:
+                if state != NOTIFICATION_HANDOFF_PENDING:
+                    raise TicketStoreError("worker sessions require a pending handoff")
+                answered = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("answered", [])
+                # Replies made during delivery survive a retry or a change of responder.
+                row.payload = {
+                    **row.payload,
+                    HANDOFF_PAYLOAD_KEY: {
+                        "pending": [item for item in worker_session_ids if item not in answered],
+                        "answered": answered,
+                    },
+                }
             row.notification_state = state
             return True
 
@@ -1119,6 +1149,30 @@ def _latest_event_query(key: tuple[int, str, str], kind: str) -> Any:
         .order_by(SqlProjectTicketEvent.position.desc(), SqlProjectTicketEvent.id.desc())
         .limit(1)
     )
+
+
+def _awaiting_events(
+    session: Session, key: tuple[int, str, str], *, before: int | None = None, lock: bool = False
+):
+    """Walk each delivery-state index range in bounded position pages."""
+    for state in (NOTIFICATION_AWAITING_WORKER, NOTIFICATION_HANDOFF_PENDING):
+        after = -1
+        while True:
+            stmt = select(SqlProjectTicketEvent).where(
+                *_awaiting_filter(key),
+                SqlProjectTicketEvent.notification_state == state,
+                SqlProjectTicketEvent.position > after,
+            )
+            if before is not None:
+                stmt = stmt.where(SqlProjectTicketEvent.position < before)
+            stmt = stmt.order_by(SqlProjectTicketEvent.position).limit(EVENT_PAGE_MAX)
+            if lock:
+                stmt = stmt.with_for_update()
+            rows = list(session.scalars(stmt))
+            yield from rows
+            if len(rows) < EVENT_PAGE_MAX:
+                break
+            after = rows[-1].position
 
 
 def _awaiting_filter(key: tuple[int, str, str]) -> tuple[Any, ...]:

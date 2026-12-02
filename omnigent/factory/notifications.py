@@ -303,12 +303,10 @@ class FactoryNotifications:
                 project.id,
             )
             return NOTIFICATION_SKIPPED
-        handoff_started = False
         tiers = iter(plan.tiers)
         while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
             if (
-                not handoff_started
-                and event.kind == "comment"
+                event.kind == "comment"
                 and event.actor.session_id is None
                 and any(delivery.worker for delivery in tier)
             ):
@@ -317,6 +315,9 @@ class FactoryNotifications:
                     event,
                     NOTIFICATION_HANDOFF_PENDING,
                     expected=(NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
+                    worker_session_ids=[
+                        delivery.session.id for delivery in tier if delivery.worker
+                    ],
                 )
                 if not handoff_started:
                     return None
