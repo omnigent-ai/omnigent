@@ -1463,6 +1463,18 @@ async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_pe
         assert refused.status_code == 400, refused.text
 
     conversations = SqlAlchemyConversationStore(db_uri)
+    for agent_id, harness, mode in safe_specs:
+        fork = await client.post(
+            f"/v1/sessions/{lead.json()['id']}/fork",
+            json={"agent_id": agent_id},
+            headers=HEADERS,
+        )
+        assert fork.status_code == 201, fork.text
+        saved = conversations.get_conversation(fork.json()["id"])
+        assert saved is not None
+        assert saved.agent_id == agent_id
+        assert saved.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][mode]
+        assert saved.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
     for harness, mode in (("claude-native", "default"), ("codex-native", "read-only")):
         expected_args = PERMISSION_LAUNCH_ARGS[harness][mode]
         conversations.update_conversation(

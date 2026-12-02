@@ -1029,8 +1029,10 @@ class SqlAlchemyBetaFactoryStore:
 
     def retry(self, item: QueueItem) -> None:
         """Make a failed item due again after a doubling backoff, or a dead letter once
-        it has used its attempts."""
+        it has used its attempts. Does nothing while its project's gate is closed."""
         spec = _queue(item.queue)
+        if not self._gate(item.project_id):
+            return
         if item.attempts >= spec.max_attempts:
             self._dead_letter(spec, item)
             return
@@ -1141,7 +1143,8 @@ class SqlAlchemyBetaFactoryStore:
         workspaces over a purge index, so
         its lease must sit in one fixed workspace, ``DEFAULT_WORKSPACE_ID`` (0), for
         every pod to contend for it; :func:`~omnigent.factory.beta.workers.run_purge`
-        takes it there. Not gated: retention runs while Factory is off.
+        takes it there. Retention requires the deployment-wide Factory gate but includes
+        individually disabled projects.
 
         ``state`` retains document scan progress, including skipped unreadable owners.
         """

@@ -215,7 +215,21 @@ def test_claims_drop_items_of_gated_off_projects(
     assert [item.id for item in store.claim("jobs")] == [kept]
     closed.clear()
     clock.now += 61
-    assert [item.project_id for item in store.claim("jobs")] == [project]
+    [claimed] = store.claim("jobs")
+    assert claimed.project_id == project
+    for attempt in (2, 3):
+        assert claimed.attempts == attempt
+        queued = _raw_rows(store, SqlBetaFactoryQueue, project)
+        closed.add(project)
+        with recorded_statements(engines=[store._engine]) as statements:
+            store.retry(claimed)
+        assert statements == []
+        assert _raw_rows(store, SqlBetaFactoryQueue, project) == queued
+        assert _raw_rows(store, SqlBetaFactoryDoc, project) == []
+        closed.clear()
+        if attempt == 2:
+            clock.now += 61
+            [claimed] = store.claim("jobs")
 
 
 def test_claim_skips_a_corrupt_frame_without_losing_healthy_work(

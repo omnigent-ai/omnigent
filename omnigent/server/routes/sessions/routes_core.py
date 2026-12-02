@@ -5594,6 +5594,7 @@ def register_core_routes(
         )
 
         approval_required = role_requires_approval(source.labels)
+        role_target_spec = None
         if approval_required:
             require_role_launch_flags(body.terminal_launch_args)
             require_role_labels(source.labels)
@@ -5604,7 +5605,7 @@ def register_core_routes(
             from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
             from omnigent.runtime import get_agent_cache
 
-            await asyncio.to_thread(
+            role_target_spec = await asyncio.to_thread(
                 require_cached_agent_keeps_approval,
                 agent_cache or get_agent_cache(),
                 base_agent,
@@ -5883,7 +5884,10 @@ def register_core_routes(
                 agent_cache=agent_cache,
             )
             if switching_agent:
-                override_launch_args = role_permission_args(harness, None)
+                assert role_target_spec is not None
+                override_launch_args = role_permission_args(
+                    harness, role_target_spec.executor.config.get("permission_mode")
+                )
             else:
                 override_launch_args = role_relaunch_args(
                     harness or "", source.labels, source.terminal_launch_args

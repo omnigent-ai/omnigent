@@ -1,9 +1,10 @@
 """Leased, paced background workers over the beta tables: the expiry purge and the
 deleted-project sweep.
 
-Neither is gated: retention keeps running while Factory is off. A run takes its
-lease in the default workspace (``DEFAULT_WORKSPACE_ID``, 0) whatever the caller's
-scope, so every pod contends for the same lease. It then works in bounded batches,
+Retention runs while the deployment-wide Factory gate is enabled, including for
+individually disabled projects. A run takes its lease in the default workspace
+(``DEFAULT_WORKSPACE_ID``, 0) whatever the caller's scope, so every pod contends for
+the same lease. It then works in bounded batches,
 pausing after each full one and renewing the lease, and stops when its time budget
 is spent, a batch runs slow, or the lease is lost.
 """
