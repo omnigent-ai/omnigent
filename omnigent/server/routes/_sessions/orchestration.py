@@ -14388,7 +14388,9 @@ async def _create_session_from_existing_agent(
                         background_titles_enabled=background_session_titles_enabled(
                             request.headers
                         ),
-                        agent_revision=mcp_selection_revision(agent.bundle_location, target.labels),
+                        agent_revision=mcp_selection_revision(
+                            agent.bundle_location, target.labels
+                        ),
                     )
                 )
                 if pending_background_title is not None:

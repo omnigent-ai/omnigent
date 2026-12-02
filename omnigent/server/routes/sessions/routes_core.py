@@ -2064,7 +2064,8 @@ def register_core_routes(
                 _terminal_first_create = (
                     conv is not None
                     and body.host_id is not None
-                    and conv.labels.get(_CLAUDE_NATIVE_UI_LABEL_KEY) == _CLAUDE_NATIVE_UI_LABEL_VALUE
+                    and conv.labels.get(_CLAUDE_NATIVE_UI_LABEL_KEY)
+                    == _CLAUDE_NATIVE_UI_LABEL_VALUE
                 )
                 if _terminal_first_create:
                     _publish_terminal_pending(resp.id, True)
