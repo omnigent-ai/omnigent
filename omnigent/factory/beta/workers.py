@@ -19,6 +19,7 @@ from typing import Any
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.factory.beta import store as beta_store
+from omnigent.factory.beta.cleanup import delete_project_batch
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -169,7 +170,8 @@ def run_sweep(
 ) -> int:
     """One leased pass deleting the beta rows of projects that no longer exist.
 
-    Each page of projects is checked against ``projects``. The cursor is saved in the
+    Each page of projects is checked against ``projects``, and each missing project's
+    rows go as a project delete removes them, cleaners first. The cursor is saved in the
     lease once a page's projects are cleared, so the next run resumes there; a
     finished walk starts over. A separate primary-key walk removes orphaned queue
     rows, including projects with no documents or events. Returns rows deleted.
@@ -210,7 +212,7 @@ def run_sweep(
                 break
             for workspace, project in missing:
                 with workspace_scope(workspace):
-                    while run.batch(partial(store.delete_project, project)):
+                    while run.batch(partial(delete_project_batch, store, project)):
                         pass
             if run.stopped:
                 break

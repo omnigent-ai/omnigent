@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
     SqlConversationMetadata,
+    SqlPreference,
     SqlProject,
     SqlProjectIdentity,
     SqlProjectShare,
@@ -41,6 +42,7 @@ from omnigent.factory.project_settings import (
     factory_settings,
     factory_turned_on,
 )
+from omnigent.factory.seen import seen_key
 from omnigent.factory.ticket_store import DELETE_BATCH
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -89,6 +91,13 @@ def delete_project_shares_batch(session: Session, project_id: str) -> int:
         )
     )
     if users:
+        session.execute(
+            delete(SqlPreference).where(
+                SqlPreference.workspace_id == current_workspace_id(),
+                SqlPreference.user_id.in_(users),
+                SqlPreference.key == seen_key(project_id),
+            )
+        )
         session.execute(
             delete(SqlProjectShare).where(
                 SqlProjectShare.workspace_id == current_workspace_id(),
@@ -288,6 +297,13 @@ class SqlProjectShareProvider:
                     SqlProjectShare.user_id == user_id,
                 )
             )
+            session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == user_id,
+                    SqlPreference.key == seen_key(row.id),
+                )
+            )
 
         run_write_transaction(self._session_immediate, "revoke_project_share", write)
 
@@ -341,32 +357,14 @@ class SqlProjectShareProvider:
         del project
 
     def on_project_deleted(self, project: Project) -> None:
-        """Delete the project's grants in batches of ``DELETE_BATCH``."""
+        """Delete the project's grants, with their read markers, in batches of ``DELETE_BATCH``."""
         while True:
-
-            def write(session: Session) -> int:
-                users = list(
-                    session.scalars(
-                        select(SqlProjectShare.user_id)
-                        .where(
-                            SqlProjectShare.workspace_id == current_workspace_id(),
-                            SqlProjectShare.project_id == project.id,
-                        )
-                        .limit(DELETE_BATCH)
-                    )
-                )
-                if users:
-                    session.execute(
-                        delete(SqlProjectShare).where(
-                            SqlProjectShare.workspace_id == current_workspace_id(),
-                            SqlProjectShare.project_id == project.id,
-                            SqlProjectShare.user_id.in_(users),
-                        )
-                    )
-                return len(users)
-
             if (
-                run_write_transaction(self._session_immediate, "delete_project_shares", write)
+                run_write_transaction(
+                    self._session_immediate,
+                    "delete_project_shares",
+                    lambda session: delete_project_shares_batch(session, project.id),
+                )
                 < DELETE_BATCH
             ):
                 return
