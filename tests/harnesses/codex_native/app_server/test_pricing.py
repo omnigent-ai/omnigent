@@ -1454,6 +1454,19 @@ async def test_cancelled_initial_probe_cleans_up_and_cannot_change_its_boundary(
         "new-process",
         "wrong-confirmation-provider",
         "no-admitter",
+        "delayed-birth",
+        "delayed-active",
+        "delayed-fork",
+        "delayed-missing-fork",
+        "delayed-history",
+        "delayed-missing-history",
+        "delayed-completed-hook",
+        "delayed-nonzero",
+        "delayed-legacy",
+        "delayed-changed-file",
+        "delayed-parent-lifetime",
+        "delayed-child-lifetime",
+        "delayed-cancelled",
     ],
 )
 async def test_child_creation_requires_native_birth_and_the_trusted_lifecycle(
@@ -1503,6 +1516,7 @@ async def test_child_creation_requires_native_birth_and_the_trusted_lifecycle(
     )
     assert (resumed_owner._child_start_hook is not None) is (fault != "untrusted-hook")
     child_id, thread_id, child_context = "child-session", "native-child", uuid4().hex
+    delayed = fault is not None and fault.startswith("delayed-")
     response_body = {
         "queued": False,
         "child_session_id": child_id,
@@ -1582,7 +1596,7 @@ async def test_child_creation_requires_native_birth_and_the_trusted_lifecycle(
 
     admission_task = None
     try:
-        if fault != "no-birth":
+        if fault != "no-birth" and not delayed:
             observed = await receive(birth)
             admission_task = asyncio.create_task(
                 forwarder._handle_event(
@@ -1625,7 +1639,7 @@ async def test_child_creation_requires_native_birth_and_the_trusted_lifecycle(
         event["params"]["run"]["id"] = event["params"]["run"]["id"].replace(
             "session-start:", "subagent-start:"
         )
-        if fault == "completed":
+        if fault in {"completed", "delayed-completed-hook"}:
             event["method"] = "hook/completed"
             event["params"]["run"]["status"] = "completed"
         elif fault == "wrong-event":
@@ -1641,7 +1655,7 @@ async def test_child_creation_requires_native_birth_and_the_trusted_lifecycle(
             event["params"]["run"]["status"] = "failed"
         elif fault == "hook-payload":
             event = {"hook_event_name": "SubagentStart", "session_id": thread_id}
-        await receive(event)
+        observed_start = await receive(event)
         witnessed = fault in {
             None,
             "completed",
@@ -1660,11 +1674,31 @@ async def test_child_creation_requires_native_birth_and_the_trusted_lifecycle(
 
         async def reply(raw):
             requested = json.loads(raw)["params"]["threadId"]
+            snapshot = {"id": requested}
+            if delayed and requested == thread_id:
+                snapshot = copy.deepcopy(thread)
+                if fault == "delayed-active":
+                    snapshot["status"] = {"type": "active", "activeFlags": []}
+                    snapshot["turns"] = [
+                        {
+                            "id": "first-turn",
+                            "status": "inProgress",
+                            "items": [{"type": "userMessage", "content": []}],
+                        }
+                    ]
+                elif fault == "delayed-fork":
+                    snapshot["forkedFromId"] = "owned"
+                elif fault == "delayed-missing-fork":
+                    snapshot.pop("forkedFromId")
+                elif fault == "delayed-history":
+                    snapshot["turns"] = [{"id": "earlier", "status": "completed"}]
+                elif fault == "delayed-missing-history":
+                    snapshot.pop("turns")
             await _send_resume_reply(
                 websocket,
                 raw,
                 {
-                    "thread": {"id": requested},
+                    "thread": snapshot,
                     "modelProvider": "foreign"
                     if fault == "wrong-confirmation-provider"
                     else "omnigent_provider",
@@ -1673,6 +1707,40 @@ async def test_child_creation_requires_native_birth_and_the_trusted_lifecycle(
             )
 
         websocket.send = reply
+        if delayed:
+            state.codex_client = client
+            await forwarder._handle_event(
+                posts,
+                session_id="session",
+                bridge_dir=owned_server.bridge_dir,
+                event=observed_start,
+                usage_coalescer=parent_usage,
+                elicitation_tracker=tracker,
+                expected_thread_id="owned",
+                forwarder_state=state,
+            )
+            assert state.session_for_child_thread(thread_id) == child_id
+            if fault == "delayed-nonzero":
+                await receive(_usage_event(thread_id, (1, 0, 1), (1, 0, 1)))
+            elif fault == "delayed-legacy":
+                assert resumed_owner.usage_context_for_frame(child_id, thread_id, None) == "legacy"
+            elif fault == "delayed-changed-file":
+                (owned_server.codex_home / "hooks.json").write_text("{}")
+            elif fault == "delayed-parent-lifetime":
+                pricing.forget_session("session")
+            elif fault == "delayed-child-lifetime":
+                pricing.forget_session(child_id)
+            elif fault == "delayed-cancelled":
+                websocket.send = AsyncMock(side_effect=asyncio.CancelledError)
+            if fault == "delayed-cancelled":
+                with pytest.raises(asyncio.CancelledError):
+                    await client.prepare_initial_pricing()
+                websocket.send = reply
+            else:
+                await client.prepare_initial_pricing()
+            assert (
+                resumed_owner._baselines.get(thread_id) == NativeCodexUsageBaseline(0, 0, 0)
+            ) is (fault in {"delayed-birth", "delayed-active"})
         server.post.return_value = httpx.Response(
             200,
             json={"context_id": child_context},
@@ -1688,7 +1756,13 @@ async def test_child_creation_requires_native_birth_and_the_trusted_lifecycle(
             release.set()
             await admission_task
         await publish
-        accepted = fault in {None, "completed", "pending-admission"}
+        accepted = fault in {
+            None,
+            "completed",
+            "pending-admission",
+            "delayed-birth",
+            "delayed-active",
+        }
         assert server.post.await_count == (2 if accepted else 1)
         if fault == "retired":
             assert not resumed_owner.is_current(parent_binding)

@@ -372,13 +372,33 @@ class NativeCodexFreshStartHook:
             or run.get("status") != status
         ):
             return None
+        return thread_id if self.is_current() else None
+
+    def is_current(self) -> bool:
+        """The registered declaration must still be the one the native client trusted."""
         try:
-            unchanged = hmac.compare_digest(
+            return hmac.compare_digest(
                 hashlib.sha256(self.path.read_bytes()).digest(), self.digest
             )
         except OSError:
-            return None
-        return thread_id if unchanged else None
+            return False
+
+
+def _initial_child_history(value: object) -> bool:
+    """A running startup hook may have recorded its first user input, never model work."""
+    if not isinstance(value, list):
+        return False
+    if not value:
+        return True
+    if len(value) != 1 or not isinstance(value[0], dict):
+        return False
+    turn = value[0]
+    items = turn.get("items")
+    return (
+        turn.get("status") == "inProgress"
+        and isinstance(items, list)
+        and all(isinstance(item, dict) and item.get("type") == "userMessage" for item in items)
+    )
 
 
 @dataclass
@@ -434,6 +454,9 @@ class NativeCodexPricingOwner:
         default=None, init=False, repr=False
     )
     _child_births: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
+    _starting_children: dict[str, NativeCodexFreshStartHook] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _child_parents: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     _child_admissions: dict[str, asyncio.Event] = field(
         default_factory=dict, init=False, repr=False
@@ -464,6 +487,7 @@ class NativeCodexPricingOwner:
         self._session_publishers.clear()
         self._prepare_session = None
         self._admit_child = None
+        self._starting_children.clear()
         for event in self._child_admissions.values():
             event.set()
         self._primary_thread_ready.set()
@@ -610,7 +634,7 @@ class NativeCodexPricingOwner:
 
     async def wait_for_child_session(self, thread_id: str) -> str | None:
         """A child model hook waits for its own server-admitted publisher."""
-        if thread_id not in self._child_births or not self._live():
+        if thread_id not in self._child_parents or not self._live():
             return None
         event = self._child_admissions.setdefault(thread_id, asyncio.Event())
         try:
@@ -848,6 +872,11 @@ class NativeCodexPricingOwner:
             if self._child_start_hook is not None
             else None
         )
+        if thread_id is not None and self._child_start_hook is not None:
+            if message.get("method") == "hook/started":
+                self._starting_children.setdefault(thread_id, self._child_start_hook)
+            else:
+                self._starting_children.pop(thread_id, None)
         if (
             thread_id is not None
             and self._child_births.get(thread_id) is True
@@ -860,6 +889,51 @@ class NativeCodexPricingOwner:
             _logger.debug(
                 "Native child pricing witness: observed fresh creation for thread=%s", thread_id
             )
+
+    def finish_child_preparation(
+        self, thread_id: str, response: Mapping[str, object] | None
+    ) -> None:
+        """Confirm native startup metadata while the owned creation hook still runs."""
+        from omnigent.harnesses.codex_native.forwarder import _codex_thread_spawn_parent
+
+        witness = self._starting_children.get(thread_id)
+        if witness is None or thread_id in self._baselines:
+            return
+        self._baselines[thread_id] = None
+        if (
+            not self._live()
+            or witness is not self._child_start_hook
+            or not witness.is_current()
+            or response is None
+            or not self._matches_thread(thread_id, response)
+            or thread_id in self._observed_nonzero_threads
+            or any(key[1] == thread_id for key in self._usage_modes)
+        ):
+            return
+        result = response.get("result")
+        thread = result.get("thread") if isinstance(result, dict) else None
+        if not isinstance(thread, dict):
+            return
+        parent_thread_id = _codex_thread_spawn_parent(thread)
+        parent_id = self._thread_sessions.get(parent_thread_id or "")
+        child_id = self._thread_sessions.get(thread_id)
+        status = thread.get("status")
+        if (
+            parent_id is None
+            or thread_id == parent_thread_id
+            or not self._session_publisher_current(parent_id)
+            or (child_id is not None and not self._session_publisher_current(child_id))
+            or self._child_parents.get(thread_id, parent_id) != parent_id
+            or "forkedFromId" not in thread
+            or thread["forkedFromId"] is not None
+            or not isinstance(status, dict)
+            or status.get("type") not in {"idle", "active"}
+            or not _initial_child_history(thread.get("turns"))
+        ):
+            return
+        self._child_parents[thread_id] = parent_id
+        self._baselines[thread_id] = NativeCodexUsageBaseline(0, 0, 0)
+        _logger.debug("Native child pricing witness: prepared startup for thread=%s", thread_id)
 
     def begin_resume_usage(self, thread_id: str) -> NativeCodexResumeUsageCapture | None:
         """Retain the first boundary across later subscriptions to the same producer."""

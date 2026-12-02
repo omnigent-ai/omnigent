@@ -1169,9 +1169,13 @@ Cross-harness journeys:
   Codex to spawn a fresh child on the same native process. Its first request
   must have a separate admitted session and context, retain the launch rates,
   and leave the parent's context unchanged. A trusted child-start notification
-  must agree with the original connection's non-fork, empty, idle creation
-  event before a zero boundary is accepted. Forks still need their own raw
-  counter boundary. This added child journey requires hosted acceptance;
+  must agree with the original connection's non-fork creation metadata before
+  a zero boundary is accepted. When that handler precedes the birth announcement,
+  it must still be running and unchanged while the same connection reads the
+  matching provider, admitted parent and explicit non-fork identity. Native
+  history must be empty or contain only the first active turn's user input;
+  earlier model work or usage cannot become a fresh boundary. Forks still need
+  their own raw counter boundary. This added child journey requires hosted acceptance;
   component checks alone do not establish it. Reset variants continue through a
   native `/new` or `/clear` and a first message in either entry point: the replacement has
   its own session admission and context, while the same native process keeps

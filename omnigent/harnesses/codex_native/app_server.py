@@ -1401,7 +1401,7 @@ class CodexAppServerClient:
             return
         try:
             async with asyncio.timeout(3.0), self._initial_pricing_lock:
-                for thread_id in tuple(owner._child_births):
+                for thread_id in tuple(owner._child_parents):
                     if owner._baselines.get(thread_id) is None:
                         continue
                     session_id = await owner.wait_for_child_session(thread_id)
@@ -1512,11 +1512,18 @@ class CodexAppServerClient:
                     await self.request(
                         "thread/resume", {"threadId": thread_id, "excludeTurns": False}
                     )
-                for child_thread_id in tuple(owner._child_births):
+                for child_thread_id in sorted(
+                    owner._child_parents.keys() | owner._starting_children.keys()
+                ):
                     if owner._live() and child_thread_id != thread_id:
-                        await self.request(
-                            "thread/resume", {"threadId": child_thread_id, "excludeTurns": False}
-                        )
+                        response = None
+                        try:
+                            response = await self.request(
+                                "thread/resume",
+                                {"threadId": child_thread_id, "excludeTurns": False},
+                            )
+                        finally:
+                            owner.finish_child_preparation(child_thread_id, response)
         except Exception:  # noqa: BLE001 - optional accounting cannot block a turn
             _logger.warning("Native pricing subscription unavailable; retaining legacy accounting")
 
