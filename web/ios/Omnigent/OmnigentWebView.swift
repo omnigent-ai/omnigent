@@ -407,6 +407,18 @@ struct OmnigentWebView: UIViewRepresentable {
             method: "openServerSetup",
           });
         },
+        clearWidgetSnapshot() {
+          window.webkit.messageHandlers.omnigentNative.postMessage({
+            method: "clearWidgetSnapshot",
+          });
+        },
+        setWidgetSnapshot(snapshotJson) {
+          if (typeof snapshotJson !== "string") return;
+          window.webkit.messageHandlers.omnigentNative.postMessage({
+            method: "setWidgetSnapshot",
+            snapshot: snapshotJson,
+          });
+        },
       });
       window.webkit.messageHandlers.omnigentNative.postMessage({
         method: "requestKeyboardViewport",
@@ -1305,6 +1317,7 @@ struct OmnigentWebView: UIViewRepresentable {
         guard let enabled = body["enabled"] as? Bool else { return }
         webView?.scrollView.isScrollEnabled = enabled
       case "signOut":
+        WidgetSnapshotStore.shared.clear()
         requestSignOut()
       case "signOutOfServer":
         // The same sign-out as the native menu, for workspaces and native-OIDC servers.
@@ -1313,6 +1326,7 @@ struct OmnigentWebView: UIViewRepresentable {
           return
         }
         parent.model.emitSignOutResult(true)
+        WidgetSnapshotStore.shared.clear()
         signOut()
       case "setColorScheme":
         guard let scheme = body["scheme"] as? String,
@@ -1345,6 +1359,13 @@ struct OmnigentWebView: UIViewRepresentable {
         parent.requestSwitchServer(urlString)
       case "openServerSetup":
         parent.openServerSetup()
+      case "setWidgetSnapshot":
+        // Stamped with the pinned origin, never one the page names, so a widget
+        // only ever links back to the server that produced its summary.
+        guard let snapshot = body["snapshot"] as? String, let pinnedOrigin else { return }
+        WidgetSnapshotStore.shared.accept(json: snapshot, origin: pinnedOrigin)
+      case "clearWidgetSnapshot":
+        WidgetSnapshotStore.shared.clear()
       case "setViewMode":
         markWorkspaceReady()
         let mode: WebViewMode = (body["mode"] as? String) == "terminal" ? .terminal : .chat

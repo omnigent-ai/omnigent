@@ -50,8 +50,14 @@ Apple finishes processing.
   number with no version churn in git. Don't bump it by hand.
 - **Marketing version** (`CFBundleShortVersionString`, currently `0.3.2`) is set
   manually. Bump `MARKETING_VERSION` for both the Debug and Release
-  configurations of the **Omnigent** target in Xcode (or via `fastlane
-increment_version_number`) when shipping a new user-facing version.
+  configurations of the **Omnigent** and **OmnigentWidgetsExtension** targets in
+  Xcode (or via `fastlane increment_version_number`) when shipping a new
+  user-facing version. App Store Connect rejects an extension whose version
+  differs from the app's.
+- **Widgets** ship as the `ai.omnigent.ios.widgets` app extension. It and the app
+  share the `group.ai.omnigent.ios` App Group; automatic signing with
+  `-allowProvisioningUpdates` registers both the first time a team member
+  archives.
 - **App icon** is the shared Icon Composer source at
   `platform-assets/AppIcon.icon`, which the iOS target includes directly for
   Liquid Glass app icon rendering.

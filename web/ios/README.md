@@ -17,7 +17,9 @@ Security defaults and require remote servers to use `https://`.
 
 The first version provides native setup chrome, recent servers, WKWebView
 loading, foreground local notifications, app badge updates, and notification
-tap routing back into the SPA. OIDC sign-in happens outside the web view (see
+tap routing back into the SPA. Home-screen and Lock Screen widgets show a
+summary the web app hands the app (see [Widgets](#widgets)). OIDC sign-in
+happens outside the web view (see
 [OIDC sign-in](#oidc-sign-in)), so providers such as Google that reject embedded
 user agents work. It does not implement APNs, background polling, or localhost
 proxy/CORS behavior.
@@ -180,6 +182,59 @@ can deliver a declaration. Decoding and validation are covered without any devic
 by `ManagedConfigurationTests`. Verifying that a real configuration is delivered,
 and that a bad value reports back to the admin console, requires a supervised
 device enrolled in an MDM that supports declarative app configuration.
+
+## Widgets
+
+The `OmnigentWidgetsExtension` target adds home-screen, Lock Screen, StandBy and
+Control Center widgets:
+
+| Widget               | Sizes                                    | Shows                                                       | Tap opens                         |
+| -------------------- | ---------------------------------------- | ----------------------------------------------------------- | --------------------------------- |
+| Needs You            | small, Lock Screen circular/rectangular/inline | How many sessions wait for an answer or approval      | That session, or the inbox        |
+| Agents at Work       | medium, large                            | Sessions by urgency, each with its current task and progress | The tapped session               |
+| Task Plan            | medium, large, Lock Screen rectangular   | One session's plan, step by step (pick it, or follow the most urgent) | That session            |
+| Next Automation      | small, medium, Lock Screen rectangular/inline | A countdown to the next scheduled run, failed last runs | That automation, or the list     |
+| Omnigent Shortcuts   | small, medium                            | New session, Inbox, Tasks and Automations, each with its count | The page                       |
+| New Session, Inbox   | Control Center, Lock Screen, Action Button | Controls                                                  | The page                          |
+
+The same pages are App Shortcuts for Siri and Spotlight ("Open my Omnigent inbox").
+
+**Where the data comes from.** Widgets run outside the web view and can't sign in,
+so the web app builds a small summary (`web/src/lib/widgetSnapshot.ts`) from the
+session list, automations and the journals of its four most urgent sessions, and
+sends it over the bridge (`omnigentNative.setWidgetSnapshot`). It sends after
+changes settle (5 s), at least every 5 minutes while open, and right away when the
+app leaves the foreground. The app stamps it with the page's pinned origin, caps
+its size and text, and writes it to the `group.ai.omnigent.ios` App Group
+(readable after first unlock); the widgets read only that file. Session, plan and
+automation names are marked privacy-sensitive, so the system can redact them on a
+locked device.
+
+The summary is as fresh as the last time the app was open: each widget says
+when it was updated, asks you to open the app after 6 hours, and moves its
+automation countdown on by itself when a run time passes. Signing out, from the
+web app or the native menu, and switching to another server clear it. Widgets
+can't approve prompts or run automations yet; both need the server to push to
+the device.
+
+**Widget links** use an `omnigent-widget://open/<page>` URL that the app does not
+register, so only its own widgets can produce one. It names a page and an id but
+never a server: the app opens the page on the server the summary came from, and
+only if that server is still the current one or a recent one. The public
+`omnigent://` deep links below are unchanged. Controls and App Shortcuts run
+`OpenOmnigentIntent` in the app's process instead of using a link.
+
+### Manual verification
+
+1. Run the `Omnigent` scheme on an iOS 26 simulator, connect to a server and open a
+   session or two; then add each widget from the home-screen gallery.
+2. Start a turn that asks for approval: within about 5 seconds of the prompt, Needs
+   You shows 1 and its title. Tap it: the session opens.
+3. A session with a plan (`sys_journal_write_plan`) shows its steps in Task Plan;
+   mark a step done and the widget updates after you return to the home screen.
+4. An automation with a next run shows its countdown in Next Automation.
+5. Add the **New Omnigent Session** control to Control Center and tap it.
+6. Sign out from settings: every widget returns to "Open Omnigent to connect".
 
 ## Deep links
 

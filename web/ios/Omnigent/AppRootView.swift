@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct AppRootView: View {
@@ -113,7 +114,17 @@ struct AppRootView: View {
         mode = .web(serverURL: url, path: nil)
       }
     }
-    .onOpenURL { url in handleDeepLink(url) }
+    .onOpenURL { url in
+      if let route = WidgetRoute(url: url) {
+        openWidgetRoute(route)
+      } else {
+        handleDeepLink(url)
+      }
+    }
+    // A control, Siri or a shortcut ran `OpenOmnigentIntent`.
+    .onReceive(WidgetRouteInbox.shared.$pending.compactMap { $0 }) { _ in
+      if let route = WidgetRouteInbox.shared.take() { openWidgetRoute(route) }
+    }
     // DEBUG-only test seam: a UI test can't reliably deliver a custom-scheme
     // URL to the app under test on this toolchain (`XCUIApplication.open` drops
     // custom schemes; a host-driven `simctl openurl` can't be invoked from the
@@ -235,6 +246,22 @@ extension AppRootView {
 
     consentDeepLink = deepLink
     showDeepLinkConsent = true
+  }
+
+  /// Open a widget's page on the server the widgets show, which the user already
+  /// connected to, so no consent is asked. A route without a snapshot (a control used
+  /// before the widgets have one) opens on the current server; with neither, the app
+  /// just comes forward. A server no longer known is not reconnected from a widget.
+  private func openWidgetRoute(_ route: WidgetRoute) {
+    let snapshotOrigin = WidgetSnapshotStore.shared.load()?.server.origin
+    guard let origin = snapshotOrigin ?? currentWebOrigin else { return }
+    if currentWebOrigin == origin {
+      router.requestOpenPath(route.spaPath)
+      return
+    }
+    if let known = settings.knownServerURL(forOrigin: origin) {
+      openServer(serverURL: known, path: route.spaPath)
+    }
   }
 
   /// Switch this window to a (clean) server URL and load an optional deep-link

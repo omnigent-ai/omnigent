@@ -203,6 +203,13 @@ interface NativeShellApi {
   /** Area above the docked iOS keyboard; floating keyboard controls do not shrink it. */
   getKeyboardViewport?: () => { width: number; height: number } | null;
   onKeyboardViewportChanged?: (callback: () => void) => () => void;
+  /**
+   * Hand the iOS shell the JSON summary its home-screen widgets show (see
+   * `lib/widgetSnapshot.ts`). Absent on shells without widgets.
+   */
+  setWidgetSnapshot?: (snapshotJson: string) => void;
+  /** Forget the widgets' summary, e.g. on sign-out. */
+  clearWidgetSnapshot?: () => void;
 }
 
 export type ThemeSource = "light" | "dark" | "system";
@@ -1301,6 +1308,34 @@ export function isMacElectronShell(): boolean {
  */
 export function applyMacElectronShellAttribute(): void {
   if (isMacElectronShell()) document.documentElement.dataset.electronMac = "true";
+}
+
+/** True when the shell shows home-screen widgets fed by {@link publishWidgetSnapshot}. */
+export function supportsWidgetSnapshot(): boolean {
+  return typeof nativeApi()?.setWidgetSnapshot === "function";
+}
+
+/**
+ * Send the widgets' summary to the shell. No-op outside a shell with widgets.
+ * Fire-and-forget: the shell validates and stores it.
+ */
+export function publishWidgetSnapshot(snapshotJson: string): void {
+  const native = nativeApi();
+  if (!native?.setWidgetSnapshot) return;
+  try {
+    native.setWidgetSnapshot(snapshotJson);
+  } catch (err) {
+    console.warn("[nativeBridge] native setWidgetSnapshot failed:", err);
+  }
+}
+
+/** Tell the shell to stop showing this account in its widgets. No-op elsewhere. */
+export function clearWidgetSnapshot(): void {
+  try {
+    nativeApi()?.clearWidgetSnapshot?.();
+  } catch (err) {
+    console.warn("[nativeBridge] native clearWidgetSnapshot failed:", err);
+  }
 }
 
 /** True when running inside the iOS WKWebView native shell. */

@@ -1,0 +1,228 @@
+import XCTest
+
+@testable import Omnigent
+
+final class WidgetSnapshotTests: XCTestCase {
+  private var directory: URL!
+  private var reloads = 0
+
+  override func setUpWithError() throws {
+    directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("WidgetSnapshotTests-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    reloads = 0
+  }
+
+  override func tearDownWithError() throws {
+    try? FileManager.default.removeItem(at: directory)
+  }
+
+  private func makeStore() -> WidgetSnapshotStore {
+    WidgetSnapshotStore(fileURL: directory.appendingPathComponent("snapshot.json")) {
+      [weak self] in self?.reloads += 1
+    }
+  }
+
+  /// The shape `web/src/lib/widgetSnapshot.ts` sends.
+  private func payload(
+    version: Int = 1, generatedAt: Int = 1_764_700_000, sessionId: String = "conv_1",
+    title: String = "Fix the build", extra: String = ""
+  ) -> String {
+    """
+    {"version":\(version),"generatedAt":\(generatedAt),
+     "counts":{"needsInput":1,"running":0,"unread":0,"failedAutomations":0},
+     "sessions":[{"id":"\(sessionId)","title":"\(title)","state":"needs_input",
+       "updatedAt":1764699000,"agentName":null,"blockedOn":"permission prompt",
+       "plan":{"name":"Plan","finished":1,"total":2,
+         "steps":[{"name":"One","state":"done"},{"name":"Two","state":"needs_input"}]}}\(extra)],
+     "automations":[{"id":"st_1","name":"Triage","nextRunAt":1764710000,"lastRunAt":null,
+       "lastRunStatus":"failed","lastRunSessionId":"conv_9","paused":false}],
+     "automationPages":true}
+    """
+  }
+
+  private let now = Date(timeIntervalSince1970: 1_764_700_100)
+
+  func testStoresThePageSummaryUnderThePinnedOrigin() {
+    let store = makeStore()
+    XCTAssertTrue(store.accept(json: payload(), origin: "https://omnigent.example.com", now: now))
+    let snapshot = store.load()
+    XCTAssertEqual(snapshot?.server.origin, "https://omnigent.example.com")
+    XCTAssertEqual(snapshot?.server.label, "omnigent.example.com")
+    XCTAssertEqual(snapshot?.content.sessions.first?.state, .needsInput)
+    XCTAssertEqual(snapshot?.content.sessions.first?.plan?.currentStep?.name, "Two")
+    XCTAssertEqual(snapshot?.content.automations.first?.lastRunStatus, "failed")
+    XCTAssertEqual(reloads, 1)
+  }
+
+  func testLabelsKeepANonDefaultPort() {
+    XCTAssertEqual(WidgetServer(origin: "http://localhost:6767").label, "localhost:6767")
+  }
+
+  func testRefusesUnknownVersionsOversizedAndUnreadablePayloads() {
+    let store = makeStore()
+    XCTAssertFalse(store.accept(json: payload(version: 2), origin: "https://a.example.com"))
+    XCTAssertFalse(store.accept(json: "not json", origin: "https://a.example.com"))
+    let huge = String(repeating: " ", count: WidgetSnapshotStore.maxPayloadBytes + 1)
+    XCTAssertFalse(store.accept(json: payload() + huge, origin: "https://a.example.com"))
+    XCTAssertNil(store.load())
+    XCTAssertEqual(reloads, 0)
+  }
+
+  func testUnknownStatesFallBackInsteadOfDroppingTheSummary() throws {
+    let json = payload()
+      .replacingOccurrences(
+        of: "\"state\":\"needs_input\",", with: "\"state\":\"thinking\",")
+      .replacingOccurrences(of: "\"state\":\"done\"", with: "\"state\":\"skipped\"")
+    let store = makeStore()
+    XCTAssertTrue(store.accept(json: json, origin: "https://a.example.com", now: now))
+    let session = try XCTUnwrap(store.load()?.content.sessions.first)
+    XCTAssertEqual(session.state, .idle)
+    XCTAssertEqual(session.plan?.steps.first?.state, .waiting)
+  }
+
+  func testDropsRowsWhoseIdsCannotBeLinkedAndClipsText() throws {
+    let long = String(repeating: "x", count: 500)
+    let extra = """
+      ,{"id":"../etc","title":"bad","state":"idle","updatedAt":1,"agentName":null,
+        "blockedOn":null,"plan":null}
+      """
+    let store = makeStore()
+    XCTAssertTrue(
+      store.accept(
+        json: payload(title: long, extra: extra), origin: "https://a.example.com", now: now))
+    let content = try XCTUnwrap(store.load()?.content)
+    XCTAssertEqual(content.sessions.map(\.id), ["conv_1"])
+    XCTAssertEqual(content.sessions[0].title.count, WidgetSnapshotStore.maxTextLength)
+  }
+
+  func testSanitizingCapsStepsAndClampsProgressAndTime() {
+    let steps = (0..<30).map { WidgetPlanStep(name: "s\($0)", state: .waiting) }
+    let content = WidgetSnapshotContent(
+      version: 1, generatedAt: now.addingTimeInterval(3600),
+      counts: WidgetCounts(needsInput: -1, running: 0, unread: 0, failedAutomations: 0),
+      sessions: [
+        WidgetSession(
+          id: "conv_1", title: "t", state: .running, updatedAt: now, agentName: nil,
+          blockedOn: nil, plan: WidgetPlan(name: nil, finished: 99, total: 3, steps: steps))
+      ],
+      automations: [], automationPages: false)
+    let clean = WidgetSnapshotStore.sanitized(content, now: now)
+    XCTAssertEqual(clean.generatedAt, now)
+    XCTAssertEqual(clean.counts.needsInput, 0)
+    let plan = clean.sessions[0].plan
+    XCTAssertEqual(plan?.steps.count, WidgetSnapshotStore.maxSteps)
+    XCTAssertEqual(plan?.total, WidgetSnapshotStore.maxSteps)
+    XCTAssertEqual(plan?.finished, WidgetSnapshotStore.maxSteps)
+  }
+
+  func testReloadsTimelinesOnlyWhenTheSummaryChangesOrAgesOut() {
+    let store = makeStore()
+    let origin = "https://a.example.com"
+    store.accept(json: payload(generatedAt: 1_764_700_000), origin: origin, now: now)
+    store.accept(json: payload(generatedAt: 1_764_700_060), origin: origin, now: now)
+    XCTAssertEqual(reloads, 1, "an unchanged summary a minute later doesn't reload")
+    store.accept(
+      json: payload(generatedAt: 1_764_700_060, title: "Renamed"), origin: "https://a.example.com",
+      now: now)
+    XCTAssertEqual(reloads, 2)
+    let later = 1_764_700_060 + Int(WidgetSnapshotStore.unchangedReloadInterval)
+    store.accept(
+      json: payload(generatedAt: later, title: "Renamed"), origin: "https://a.example.com",
+      now: Date(timeIntervalSince1970: TimeInterval(later)))
+    XCTAssertEqual(reloads, 3, "an unchanged summary reloads once it is old enough to matter")
+  }
+
+  func testClearsForAnotherServerButKeepsTheSameOne() {
+    let store = makeStore()
+    store.accept(json: payload(), origin: "https://a.example.com", now: now)
+    store.clear(unlessOrigin: "https://a.example.com")
+    XCTAssertNotNil(store.load())
+    store.clear(unlessOrigin: "https://b.example.com")
+    XCTAssertNil(store.load())
+    store.accept(json: payload(), origin: "https://a.example.com", now: now)
+    store.clear(unlessOrigin: nil)
+    XCTAssertNil(store.load())
+  }
+
+  @MainActor
+  func testSettingsDropTheWidgetsWhenTheSavedServerChanges() {
+    let store = makeStore()
+    let defaults = UserDefaults(suiteName: "WidgetSnapshotTests-\(UUID().uuidString)")!
+    let settings = SettingsStore(defaults: defaults, widgetSnapshots: store)
+    settings.serverURL = "https://a.example.com/ml/omnigents"
+    store.accept(json: payload(), origin: "https://a.example.com", now: now)
+    settings.serverURL = "https://a.example.com/ml/omnigents/"
+    XCTAssertNotNil(store.load(), "same origin keeps the widgets")
+    settings.serverURL = nil
+    XCTAssertNil(store.load(), "signing out drops them")
+  }
+
+  func testStaleAfterSixHours() throws {
+    let store = makeStore()
+    store.accept(json: payload(), origin: "https://a.example.com", now: now)
+    let snapshot = try XCTUnwrap(store.load())
+    XCTAssertFalse(snapshot.isStale(at: snapshot.content.generatedAt.addingTimeInterval(60)))
+    XCTAssertTrue(snapshot.isStale(at: snapshot.content.generatedAt.addingTimeInterval(7 * 3600)))
+  }
+
+  func testUpcomingAutomationsSkipPastAndPausedRuns() {
+    func automation(_ id: String, _ offset: TimeInterval?, paused: Bool = false)
+      -> WidgetAutomation
+    {
+      WidgetAutomation(
+        id: id, name: id, nextRunAt: offset.map { now.addingTimeInterval($0) }, lastRunAt: nil,
+        lastRunStatus: nil, lastRunSessionId: nil, paused: paused)
+    }
+    let content = WidgetSnapshotContent(
+      version: 1, generatedAt: now, counts: .zero, sessions: [],
+      automations: [
+        automation("later", 7200), automation("past", -60), automation("paused", 60, paused: true),
+        automation("soon", 600), automation("never", nil),
+      ],
+      automationPages: false)
+    XCTAssertEqual(content.upcomingAutomations(after: now).map(\.id), ["soon", "later"])
+  }
+
+  // MARK: - Widget links
+
+  func testWidgetRoutesRoundTripToSPAPaths() {
+    let cases: [(WidgetRoute, String)] = [
+      (.newSession, "/"), (.inbox, "/inbox"), (.automations, "/tasks"),
+      (.automation("st_1"), "/tasks/st_1"), (.session("e4f5a6b7c8d9"), "/c/e4f5a6b7c8d9"),
+    ]
+    for (route, path) in cases {
+      XCTAssertEqual(WidgetRoute(url: route.url), route)
+      XCTAssertEqual(route.spaPath, path)
+      XCTAssertEqual(route.url.scheme, "omnigent-widget")
+    }
+  }
+
+  func testWidgetRoutesRejectAnythingElse() {
+    for raw in [
+      "omnigent://open/inbox",
+      "omnigent-widget://elsewhere/inbox",
+      "omnigent-widget://open/settings",
+      "omnigent-widget://open/session/a%2Fb",
+      "omnigent-widget://open/session/..",
+      "omnigent-widget://open/session/id?view=terminal",
+      "omnigent-widget://open/session/id#x",
+      "omnigent-widget://open/session/id/extra",
+      "omnigent-widget://open/session",
+    ] {
+      XCTAssertNil(WidgetRoute(url: URL(string: raw)!), raw)
+    }
+  }
+
+  func testUnsafeIdsFallBackToTheirList() {
+    XCTAssertEqual(WidgetRoute.forSession("a b"), .inbox)
+    XCTAssertEqual(WidgetRoute.forAutomation("st_1", pagesAvailable: false), .automations)
+    XCTAssertEqual(WidgetRoute.forAutomation("st_1", pagesAvailable: true), .automation("st_1"))
+    XCTAssertFalse(WidgetRoute.isSafeIdentifier(String(repeating: "a", count: 129)))
+  }
+
+  func testPublicDeepLinksStillRejectWidgetPaths() {
+    XCTAssertNil(DeepLink.parse(URL(string: "omnigent://localhost:8000/inbox")!))
+    XCTAssertNil(DeepLink.parse(WidgetRoute.inbox.url))
+  }
+}

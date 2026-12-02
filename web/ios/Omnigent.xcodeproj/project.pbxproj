@@ -79,6 +79,23 @@
 		B20000000000000000000015 /* OidcCredentialsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000015 /* OidcCredentialsTests.swift */; };
 		B20000000000000000000016 /* OidcCredentialStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000016 /* OidcCredentialStoreTests.swift */; };
 		B20000000000000000000017 /* OidcWebSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000017 /* OidcWebSessionTests.swift */; };
+		B50000000000000000000001 /* WidgetSnapshot.swift in Sources (Omnigent) */ = {isa = PBXBuildFile; fileRef = A50000000000000000000001 /* WidgetSnapshot.swift */; };
+		B50000000000000000000011 /* WidgetSnapshot.swift in Sources (OmnigentWidgets) */ = {isa = PBXBuildFile; fileRef = A50000000000000000000001 /* WidgetSnapshot.swift */; };
+		B50000000000000000000002 /* OmnigentIntents.swift in Sources (Omnigent) */ = {isa = PBXBuildFile; fileRef = A50000000000000000000002 /* OmnigentIntents.swift */; };
+		B50000000000000000000012 /* OmnigentIntents.swift in Sources (OmnigentWidgets) */ = {isa = PBXBuildFile; fileRef = A50000000000000000000002 /* OmnigentIntents.swift */; };
+		B50000000000000000000003 /* OmnigentWidgetsBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000003 /* OmnigentWidgetsBundle.swift */; };
+		B50000000000000000000004 /* SnapshotTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000004 /* SnapshotTimeline.swift */; };
+		B50000000000000000000005 /* WidgetPreviewData.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000005 /* WidgetPreviewData.swift */; };
+		B50000000000000000000006 /* WidgetStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000006 /* WidgetStyle.swift */; };
+		B50000000000000000000007 /* NeedsYouWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000007 /* NeedsYouWidget.swift */; };
+		B50000000000000000000008 /* AgentsWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000008 /* AgentsWidget.swift */; };
+		B50000000000000000000009 /* AutomationsWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000009 /* AutomationsWidget.swift */; };
+		B5000000000000000000000A /* TaskPlanWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5000000000000000000000A /* TaskPlanWidget.swift */; };
+		B5000000000000000000000B /* QuickActionsWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5000000000000000000000B /* QuickActionsWidget.swift */; };
+		B5000000000000000000000C /* OmnigentControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5000000000000000000000C /* OmnigentControls.swift */; };
+		B5000000000000000000000F /* OmnigentWidgetsExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A5000000000000000000000F /* OmnigentWidgetsExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B1000000000000000000002B /* OmnigentShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002B /* OmnigentShortcuts.swift */; };
+		B20000000000000000000109 /* WidgetSnapshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000109 /* WidgetSnapshotTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -96,7 +113,28 @@
 			remoteGlobalIDString = A00000000000000000000006;
 			remoteInfo = Omnigent;
 		};
+		E00000000000000000000005 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000000000000000000005 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A0000000000000000000000D;
+			remoteInfo = OmnigentWidgetsExtension;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		C0000000000000000000000D /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				B5000000000000000000000F /* OmnigentWidgetsExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		A10000000000000000000001 /* OmnigentApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmnigentApp.swift; sourceTree = "<group>"; };
@@ -176,6 +214,23 @@
 		A20000000000000000000015 /* OidcCredentialsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OidcCredentialsTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000016 /* OidcCredentialStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OidcCredentialStoreTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000017 /* OidcWebSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OidcWebSessionTests.swift; sourceTree = "<group>"; };
+		A50000000000000000000001 /* WidgetSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSnapshot.swift; sourceTree = "<group>"; };
+		A50000000000000000000002 /* OmnigentIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmnigentIntents.swift; sourceTree = "<group>"; };
+		A50000000000000000000003 /* OmnigentWidgetsBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmnigentWidgetsBundle.swift; sourceTree = "<group>"; };
+		A50000000000000000000004 /* SnapshotTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnapshotTimeline.swift; sourceTree = "<group>"; };
+		A50000000000000000000005 /* WidgetPreviewData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetPreviewData.swift; sourceTree = "<group>"; };
+		A50000000000000000000006 /* WidgetStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetStyle.swift; sourceTree = "<group>"; };
+		A50000000000000000000007 /* NeedsYouWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeedsYouWidget.swift; sourceTree = "<group>"; };
+		A50000000000000000000008 /* AgentsWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsWidget.swift; sourceTree = "<group>"; };
+		A50000000000000000000009 /* AutomationsWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomationsWidget.swift; sourceTree = "<group>"; };
+		A5000000000000000000000A /* TaskPlanWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskPlanWidget.swift; sourceTree = "<group>"; };
+		A5000000000000000000000B /* QuickActionsWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickActionsWidget.swift; sourceTree = "<group>"; };
+		A5000000000000000000000C /* OmnigentControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmnigentControls.swift; sourceTree = "<group>"; };
+		A5000000000000000000000D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A5000000000000000000000E /* OmnigentWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = OmnigentWidgets.entitlements; sourceTree = "<group>"; };
+		A5000000000000000000000F /* OmnigentWidgetsExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = OmnigentWidgetsExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1000000000000000000002B /* OmnigentShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmnigentShortcuts.swift; sourceTree = "<group>"; };
+		A20000000000000000000109 /* WidgetSnapshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSnapshotTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -200,6 +255,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		C0000000000000000000000B /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -207,6 +269,8 @@
 			isa = PBXGroup;
 			children = (
 				A00000000000000000000003 /* Omnigent */,
+				A0000000000000000000000B /* Shared */,
+				A0000000000000000000000C /* OmnigentWidgets */,
 				A00000000000000000000004 /* OmnigentTests */,
 				A00000000000000000000009 /* OmnigentUITests */,
 				A00000000000000000000008 /* Platform Assets */,
@@ -220,6 +284,7 @@
 				A30000000000000000000001 /* Omnigent.app */,
 				A30000000000000000000002 /* OmnigentTests.xctest */,
 				A30000000000000000000003 /* OmnigentUITests.xctest */,
+				A5000000000000000000000F /* OmnigentWidgetsExtension.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -263,6 +328,7 @@
 				A10000000000000000000027 /* OidcCredentialStore.swift */,
 				A10000000000000000000028 /* OidcCredentials.swift */,
 				A10000000000000000000029 /* OidcWebSession.swift */,
+				A1000000000000000000002B /* OmnigentShortcuts.swift */,
 				A1000000000000000000001D /* Omnigent.entitlements */,
 				A1000000000000000000000D /* Assets.xcassets */,
 				A10000000000000000000013 /* PrivacyInfo.xcprivacy */,
@@ -303,6 +369,7 @@
 				A20000000000000000000015 /* OidcCredentialsTests.swift */,
 				A20000000000000000000016 /* OidcCredentialStoreTests.swift */,
 				A20000000000000000000017 /* OidcWebSessionTests.swift */,
+				A20000000000000000000109 /* WidgetSnapshotTests.swift */,
 			);
 			path = OmnigentTests;
 			sourceTree = "<group>";
@@ -326,6 +393,34 @@
 			name = "Platform Assets";
 			sourceTree = "<group>";
 		};
+		A0000000000000000000000B /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				A50000000000000000000001 /* WidgetSnapshot.swift */,
+				A50000000000000000000002 /* OmnigentIntents.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		A0000000000000000000000C /* OmnigentWidgets */ = {
+			isa = PBXGroup;
+			children = (
+				A50000000000000000000003 /* OmnigentWidgetsBundle.swift */,
+				A50000000000000000000004 /* SnapshotTimeline.swift */,
+				A50000000000000000000005 /* WidgetPreviewData.swift */,
+				A50000000000000000000006 /* WidgetStyle.swift */,
+				A50000000000000000000007 /* NeedsYouWidget.swift */,
+				A50000000000000000000008 /* AgentsWidget.swift */,
+				A50000000000000000000009 /* AutomationsWidget.swift */,
+				A5000000000000000000000A /* TaskPlanWidget.swift */,
+				A5000000000000000000000B /* QuickActionsWidget.swift */,
+				A5000000000000000000000C /* OmnigentControls.swift */,
+				A5000000000000000000000D /* Info.plist */,
+				A5000000000000000000000E /* OmnigentWidgets.entitlements */,
+			);
+			path = OmnigentWidgets;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -336,10 +431,12 @@
 				C00000000000000000000001 /* Sources */,
 				C00000000000000000000002 /* Frameworks */,
 				C00000000000000000000003 /* Resources */,
+				C0000000000000000000000D /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				E00000000000000000000006 /* PBXTargetDependency */,
 			);
 			name = Omnigent;
 			productName = Omnigent;
@@ -382,6 +479,23 @@
 			productReference = A30000000000000000000003 /* OmnigentUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		A0000000000000000000000D /* OmnigentWidgetsExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D50000000000000000000001 /* Build configuration list for PBXNativeTarget "OmnigentWidgetsExtension" */;
+			buildPhases = (
+				C0000000000000000000000A /* Sources */,
+				C0000000000000000000000B /* Frameworks */,
+				C0000000000000000000000C /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = OmnigentWidgetsExtension;
+			productName = OmnigentWidgetsExtension;
+			productReference = A5000000000000000000000F /* OmnigentWidgetsExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -403,6 +517,9 @@
 						CreatedOnToolsVersion = 16.0;
 						TestTargetID = A00000000000000000000006;
 					};
+					A0000000000000000000000D = {
+						CreatedOnToolsVersion = 16.0;
+					};
 				};
 			};
 			buildConfigurationList = D00000000000000000000001 /* Build configuration list for PBXProject "Omnigent" */;
@@ -421,6 +538,7 @@
 				A00000000000000000000006 /* Omnigent */,
 				A00000000000000000000007 /* OmnigentTests */,
 				A0000000000000000000000A /* OmnigentUITests */,
+				A0000000000000000000000D /* OmnigentWidgetsExtension */,
 			);
 		};
 /* End PBXProject section */
@@ -444,6 +562,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		C00000000000000000000009 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0000000000000000000000C /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -493,6 +618,9 @@
 				B10000000000000000000027 /* OidcCredentialStore.swift in Sources */,
 				B10000000000000000000028 /* OidcCredentials.swift in Sources */,
 				B10000000000000000000029 /* OidcWebSession.swift in Sources */,
+				B1000000000000000000002B /* OmnigentShortcuts.swift in Sources */,
+				B50000000000000000000001 /* WidgetSnapshot.swift in Sources (Omnigent) */,
+				B50000000000000000000002 /* OmnigentIntents.swift in Sources (Omnigent) */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -528,6 +656,7 @@
 				B20000000000000000000015 /* OidcCredentialsTests.swift in Sources */,
 				B20000000000000000000016 /* OidcCredentialStoreTests.swift in Sources */,
 				B20000000000000000000017 /* OidcWebSessionTests.swift in Sources */,
+				B20000000000000000000109 /* WidgetSnapshotTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -543,6 +672,25 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		C0000000000000000000000A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B50000000000000000000011 /* WidgetSnapshot.swift in Sources (OmnigentWidgets) */,
+				B50000000000000000000012 /* OmnigentIntents.swift in Sources (OmnigentWidgets) */,
+				B50000000000000000000003 /* OmnigentWidgetsBundle.swift in Sources */,
+				B50000000000000000000004 /* SnapshotTimeline.swift in Sources */,
+				B50000000000000000000005 /* WidgetPreviewData.swift in Sources */,
+				B50000000000000000000006 /* WidgetStyle.swift in Sources */,
+				B50000000000000000000007 /* NeedsYouWidget.swift in Sources */,
+				B50000000000000000000008 /* AgentsWidget.swift in Sources */,
+				B50000000000000000000009 /* AutomationsWidget.swift in Sources */,
+				B5000000000000000000000A /* TaskPlanWidget.swift in Sources */,
+				B5000000000000000000000B /* QuickActionsWidget.swift in Sources */,
+				B5000000000000000000000C /* OmnigentControls.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -555,6 +703,11 @@
 			isa = PBXTargetDependency;
 			target = A00000000000000000000006 /* Omnigent */;
 			targetProxy = E00000000000000000000003 /* PBXContainerItemProxy */;
+		};
+		E00000000000000000000006 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A0000000000000000000000D /* OmnigentWidgetsExtension */;
+			targetProxy = E00000000000000000000005 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -837,6 +990,66 @@
 			};
 			name = Release;
 		};
+		D50000000000000000000002 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = OmnigentWidgets/OmnigentWidgets.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 8RMX4WU6F8;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = OmnigentWidgets/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.3.2;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.omnigent.ios.widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		D50000000000000000000003 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = OmnigentWidgets/OmnigentWidgets.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 8RMX4WU6F8;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = OmnigentWidgets/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.3.2;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.omnigent.ios.widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -872,6 +1085,15 @@
 			buildConfigurations = (
 				D40000000000000000000002 /* Debug */,
 				D40000000000000000000003 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D50000000000000000000001 /* Build configuration list for PBXNativeTarget "OmnigentWidgetsExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D50000000000000000000002 /* Debug */,
+				D50000000000000000000003 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
