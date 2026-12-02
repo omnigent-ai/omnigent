@@ -44,14 +44,18 @@ _ensure-omnidev:
     #!/usr/bin/env bash
     set -euo pipefail
     untracked() { git ls-files --others --exclude-standard -- dev/omnidev; }
-    source_id=$({ git rev-parse HEAD:dev/omnidev \
+    if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        # Outside a git checkout there is nothing to compare, so keep an installed binary.
+        if command -v omnidev >/dev/null 2>&1; then exit 0; fi
+        source_id=unknown
+    elif ! source_id=$({ git rev-parse HEAD:dev/omnidev \
         && git diff --no-ext-diff --no-textconv --no-color --binary HEAD -- dev/omnidev \
-        && untracked && untracked | git hash-object --stdin-paths; } | git hash-object --stdin) || source_id=unknown
-    if command -v omnidev >/dev/null 2>&1; then
-        # Outside a git checkout there is nothing to compare, so keep whatever is installed.
-        if [ "$source_id" = unknown ]; then exit 0; fi
-        if [ "$(omnidev --source-id 2>/dev/null)" = "$source_id" ]; then exit 0; fi
+        && untracked && untracked | git hash-object --stdin-paths; } | git hash-object --stdin); then
+        echo "warning: could not fingerprint dev/omnidev, so omnidev is rebuilt on every run" >&2
+        source_id=""
     fi
+    if [ -n "$source_id" ] && command -v omnidev >/dev/null 2>&1 \
+        && [ "$(omnidev --source-id 2>/dev/null)" = "$source_id" ]; then exit 0; fi
     echo "omnidev is missing or was built from different source; reinstalling…"
     OMNIDEV_SOURCE_ID=$source_id just _install-omnidev
 
