@@ -1,7 +1,7 @@
 """Scope agents to a project.
 
 Revision ID: b6331f2646e7
-Revises: 130b0e8d0e13
+Revises: 84d572255c16
 Create Date: 2026-11-30 00:00:00.000000
 
 Adds a nullable ``agents.project_id``: the project a project-scoped agent belongs
@@ -27,7 +27,7 @@ it keep working, since they don't read the column. An older server started after
 refuses the revision it doesn't know.
 
 Rollback: stop the servers that have this revision, downgrade to
-``130b0e8d0e13`` with one of their builds, then start the older release. The
+``84d572255c16`` with one of their builds, then start the older release. The
 downgrade drops the index and the column; a project's agents stay as ordinary
 agents of their owner.
 """
@@ -42,7 +42,7 @@ from alembic import op
 from omnigent.db.db_models import Uuid16
 
 revision: str = "b6331f2646e7"
-down_revision: str | None = "130b0e8d0e13"
+down_revision: str | None = "84d572255c16"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

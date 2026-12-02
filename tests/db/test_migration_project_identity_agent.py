@@ -12,7 +12,7 @@ from omnigent.db.db_models import SqlProjectIdentity, Uuid16
 from omnigent.db.utils import _get_current_db_revision, get_or_create_engine
 from tests.db.test_migration_beta_events_purge_index import _migrate
 
-_PREVIOUS = "46dcd45ae38a"
+_PREVIOUS = "130b0e8d0e13"
 _REVISION = "84d572255c16"
 _TABLE = "project_identities"
 

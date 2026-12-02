@@ -23,7 +23,7 @@ from sqlalchemy.engine import Engine
 from omnigent.db.db_models import SqlAgent, Uuid16
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache, get_or_create_engine
 
-_PREVIOUS = "130b0e8d0e13"
+_PREVIOUS = "84d572255c16"
 _REVISION = "b6331f2646e7"
 _INDEX = "ix_agents_owner_project_created"
 _INDEX_COLUMNS = ["workspace_id", "kind", "created_by", "project_id", "created_at", "id"]
