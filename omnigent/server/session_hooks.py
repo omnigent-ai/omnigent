@@ -2,8 +2,8 @@
 
 A feature that reacts to these events registers :class:`SessionHooks`. Until one
 does, the ``notify_*`` call sites return at once and nothing else runs. Once one
-does, turn ends first capture a bounded transcript snapshot off the event loop,
-then each event goes onto a bounded queue that one worker thread drains, so a
+does, each event carries a transcript boundary onto a bounded queue that one
+worker thread drains, so a
 hook can never block or fail the session path: a full queue drops the event, and
 a hook's errors and slow calls are logged, never raised. Each event carries a copy
 of its submitter's context variables, such as the workspace and the acting
@@ -12,7 +12,6 @@ identity, and its hooks run inside that copy.
 
 from __future__ import annotations
 
-import asyncio
 import contextvars
 import logging
 import queue
@@ -51,7 +50,13 @@ class SessionHooks(Protocol):
         ...
 
     def capture_turn_end(
-        self, session_id: str, owner_id: str | None, store: ConversationStore
+        self,
+        session_id: str,
+        owner_id: str | None,
+        store: ConversationStore,
+        *,
+        before_position: int | None,
+        last_item_id: str | None,
     ) -> Conversation | None:
         """Capture the transcript boundary, after checking the owner's feature gate."""
         ...
@@ -123,31 +128,30 @@ def notify_turn_end(conversation: Conversation, owner_id: str | None, status: st
 
 
 async def notify_stored_turn_end(
-    session_id: str, status: str, store: ConversationStore, *, owner_id: str | None = None
+    session_id: str,
+    status: str,
+    store: ConversationStore,
+    *,
+    owner_id: str | None = None,
+    before_position: int | None = None,
+    last_item_id: str | None = None,
 ) -> None:
-    """Capture the transcript boundary before queueing callbacks; skip closed gates."""
-    for registered in tuple(_hooks):
-        try:
-            conversation = await asyncio.wait_for(
-                asyncio.to_thread(
-                    thread_handoff_context().run,
-                    registered.capture_turn_end,
-                    session_id,
-                    owner_id,
-                    store,
-                ),
-                timeout=1.0,
-            )
-        except Exception:
-            _logger.exception("Unable to capture turn-end boundary for session %s", session_id)
-            continue
+    """Queue optional reads with a boundary already observed by the core event path."""
+    if not _hooks:
+        return
+
+    def dispatch(hooks: SessionHooks) -> None:
+        conversation = hooks.capture_turn_end(
+            session_id,
+            owner_id,
+            store,
+            before_position=before_position,
+            last_item_id=last_item_id,
+        )
         if conversation is not None:
+            hooks.stored_turn_end(conversation, owner_id, status, store)
 
-            def dispatch(hooks: SessionHooks, target=registered, snapshot=conversation) -> None:
-                if hooks is target:
-                    hooks.stored_turn_end(snapshot, owner_id, status, store)
-
-            _submit(dispatch)
+    _submit(dispatch)
 
 
 def flush_session_hooks(timeout: float = 5.0) -> bool:

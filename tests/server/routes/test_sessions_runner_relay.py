@@ -542,7 +542,9 @@ async def test_relay_persists_acp_reported_model(db_uri: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_relay_text_flush_publishes_persisted_item(db_uri: str) -> None:
+async def test_relay_text_flush_publishes_persisted_item(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """
     The relay's text flush publishes the persisted message to live clients.
 
@@ -561,7 +563,14 @@ async def test_relay_text_flush_publishes_persisted_item(db_uri: str) -> None:
     """
     from omnigent.runtime import session_stream
     from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
 
+    boundaries = []
+
+    async def captured_end(*args, **kwargs):
+        boundaries.append((args, kwargs))
+
+    monkeypatch.setattr(orchestration, "notify_stored_turn_end", captured_end)
     sessions_module._runner_relay_tasks.clear()
     store = SqlAlchemyConversationStore(db_uri)
     # agent_id=None: the relay never reads the agent row, and a real id
@@ -626,6 +635,8 @@ async def test_relay_text_flush_publishes_persisted_item(db_uri: str) -> None:
             f"flush didn't persist; more means a segment double-persisted."
         )
         persisted = messages[0]
+        assert len(boundaries) == 1
+        assert boundaries[0][1]["last_item_id"] == persisted.id
 
         # Exactly one output_item.done was published, carrying the
         # store-assigned id and the full text. Zero means the flush is

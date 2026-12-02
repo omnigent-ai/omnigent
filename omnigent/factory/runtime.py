@@ -21,7 +21,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
 
@@ -427,15 +427,30 @@ class FactoryRuntime:
             )
 
     def capture_turn_end(
-        self, session_id: str, owner_id: str | None, store: ConversationStore
+        self,
+        session_id: str,
+        owner_id: str | None,
+        store: ConversationStore,
+        *,
+        before_position: int | None,
+        last_item_id: str | None,
     ) -> Conversation | None:
-        """Capture the current transcript boundary without entering a callback."""
+        """Read optional metadata while retaining the core event's transcript boundary."""
         if not self._turn_callbacks:
             return None
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             if not self._enabled_for(owner_id):
                 return None
-            return store.get_conversation(session_id)
+            if last_item_id is not None:
+                before_position = store.transcript_boundary_after_item(session_id, last_item_id)
+            if before_position is None:
+                return None
+            conversation = store.get_conversation(session_id)
+            return (
+                replace(conversation, next_position=before_position)
+                if conversation is not None
+                else None
+            )
 
     def stored_turn_end(
         self,

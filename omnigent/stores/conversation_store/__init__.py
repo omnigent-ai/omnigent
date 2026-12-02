@@ -970,6 +970,11 @@ class ConversationStore(ABC):
         """
         ...
 
+    def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
+        """The exclusive transcript position after an observed item, or None if absent."""
+        del conversation_id, item_id
+        return None
+
     @abstractmethod
     def list_items(
         self,

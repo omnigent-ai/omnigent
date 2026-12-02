@@ -324,9 +324,11 @@ async def test_stored_turn_end_flag_off_makes_zero_request_path_statements(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("boundary_kind", ["position", "item"])
 async def test_stored_turn_end_reads_on_worker_in_owner_account_scope(
-    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, boundary_kind: str
 ) -> None:
+    import asyncio
     import threading
 
     from sqlalchemy import event
@@ -338,7 +340,7 @@ async def test_stored_turn_end_reads_on_worker_in_owner_account_scope(
     # Give the session an actual owner grant through the existing session route.
     session_id = (await create_test_session(client))["id"]
     store.set_conversation_project(session_id, project)
-    store.append(
+    [first_user] = store.append(
         session_id,
         [
             NewConversationItem(
@@ -347,6 +349,13 @@ async def test_stored_turn_end_reads_on_worker_in_owner_account_scope(
                 data=MessageData(role="user", content=[{"type": "input_text", "text": "Hello"}]),
             )
         ],
+    )
+    snapshot = store.get_conversation(session_id)
+    assert snapshot is not None
+    boundary: dict[str, Any] = (
+        {"before_position": snapshot.next_position}
+        if boundary_kind == "position"
+        else {"last_item_id": first_user.id}
     )
     runtime = app.state.factory
     owner_scopes = []
@@ -357,6 +366,15 @@ async def test_stored_turn_end_reads_on_worker_in_owner_account_scope(
 
     monkeypatch.setattr(runtime, "_enabled_for", enabled)
     runtime.start_beta_hooks()
+    capture = runtime.capture_turn_end
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_capture(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5)
+        return capture(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "capture_turn_end", slow_capture)
     request_thread = threading.get_ident()
     reading_threads = []
 
@@ -368,14 +386,33 @@ async def test_stored_turn_end_reads_on_worker_in_owner_account_scope(
     try:
         with account_authority_scope(None, None):
             await session_hooks.notify_stored_turn_end(
-                session_id, "completed", store, owner_id=ALICE
+                session_id, "completed", store, owner_id=ALICE, **boundary
             )
+            assert await asyncio.to_thread(entered.wait, 5)
+            # Core delivery returned while optional capture is still blocked.
+            assert not release.is_set()
+            store.append(
+                session_id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="next",
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": "Next"}]
+                        ),
+                    )
+                ],
+            )
+            reading_threads.clear()
+            release.set()
             assert session_hooks.flush_session_hooks()
     finally:
+        release.set()
         event.remove(engine, "before_cursor_execute", record)
     assert reading_threads and request_thread not in reading_threads
     assert owner_scopes and all(owner == scope == ALICE for owner, scope in owner_scopes)
     with account_authority_scope(ALICE, None):
         scope = runtime.beta.get_user_scope(ALICE)
         assert scope is not None
-        assert runtime.beta.get_doc(scope, "attention", session_id) is not None
+        attention = runtime.beta.get_doc(scope, "attention", session_id)
+        assert attention is not None and attention.payload["message_id"] == first_user.id

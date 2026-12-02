@@ -3124,6 +3124,7 @@ def register_events_routes(
                     "completed" if status == "idle" else "failed",
                     conversation_store,
                     owner_id=user_id,
+                    before_position=conv.next_position,
                 )
                 _tel_emit(
                     _TelTurnEndEvent(
