@@ -167,10 +167,12 @@ def test_build_helper_env_desktop_session_policy(active: bool, explicit: bool) -
 
 @pytest.mark.parametrize("active", [False, True])
 def test_build_helper_env_resolves_env_template(active: bool) -> None:
-    """Both branches add resolved templates; active ones never reveal hidden names."""
+    """Both branches add resolved templates and drop the runner's hand-off variables."""
     parent = {
         "PATH": "/usr/bin",
         "OMNIGENT_RUNNER_WORKSPACE": "/repo",
+        "OMNIGENT_SESSION_WORKSPACE": "/wt/a",
+        "OMNIGENT_ENV_TEMPLATE": '{"OUTER": "outer"}',
         "AWS_SECRET_ACCESS_KEY": "secret",
     }
     policy = _active_policy() if active else _inactive_policy()
@@ -179,9 +181,12 @@ def test_build_helper_env_resolves_env_template(active: bool) -> None:
         "LEAK": "${AWS_SECRET_ACCESS_KEY}",
     }
 
-    env = build_helper_env(parent, policy, session_workspace="/wt/a")
+    env = build_helper_env(parent, policy, session_workspace="/wt/cwd")
 
     assert env["EDATA_OUTPUT_DIR"] == "/wt/a/data"
+    # A runner started from the agent's shell must not inherit this session's template.
+    for name in ("OMNIGENT_SESSION_WORKSPACE", "OMNIGENT_ENV_TEMPLATE", "OUTER"):
+        assert name not in env
     if active:
         assert "LEAK" not in env
         assert "secret" not in env.values()
@@ -674,6 +679,7 @@ def _helper_env(
     *,
     relaunch_when_stale: bool = False,
     env_passthrough: list[str] | None = None,
+    env_template: dict[str, str] | None = None,
 ) -> CallerProcessOSEnvironment:
     os_env = create_os_environment(
         OSEnvSpec(
@@ -684,6 +690,7 @@ def _helper_env(
                 read_paths=[str(_project_root())],
                 write_paths=["."],
                 env_passthrough=env_passthrough,
+                env_template=env_template,
             ),
         ),
         relaunch_when_stale=relaunch_when_stale,
@@ -752,6 +759,31 @@ def test_reused_helper_refreshes_effective_parent_environment(
         assert removed is not None and removed is not changed and changed.poll() is not None
         assert asyncio.run(os_env.shell(command))["stdout"] == "unset"
         assert os_env._helper._proc is removed
+    finally:
+        os_env.close()
+
+
+@pytest.mark.parametrize("backend", _HELPER_BACKENDS)
+def test_reused_helper_with_env_template_is_not_stale(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stale check resolves templates as the launch did, so the helper is reused."""
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+    monkeypatch.delenv("OMNIGENT_SESSION_WORKSPACE", raising=False)
+    os_env = _helper_env(
+        tmp_path,
+        backend,
+        relaunch_when_stale=True,
+        env_template={"EDATA_OUTPUT_DIR": "${OMNIGENT_SESSION_WORKSPACE}/data"},
+    )
+    command = 'printf "%s" "${EDATA_OUTPUT_DIR-unset}"'
+    try:
+        output = asyncio.run(os_env.shell(command))["stdout"]
+        assert Path(output) == Path(os_env._helper.cwd) / "data"
+        first = os_env._helper._proc
+        assert first is not None
+        assert asyncio.run(os_env.shell(command))["stdout"] == output
+        assert os_env._helper._proc is first
     finally:
         os_env.close()
 

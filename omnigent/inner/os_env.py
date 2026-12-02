@@ -30,7 +30,6 @@ from omnigent._platform import IS_WINDOWS, WINDOWS_ENV_PASSTHROUGH
 from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
     RUNNER_AUTH_SECRET_ENV_VARS,
-    RUNNER_WORKSPACE_ENV_VAR,
 )
 from omnigent.sandbox.copy_on_write import SHARED_ENVIRONMENT_VAR, CopyOnWriteEnvironment
 from omnigent.util.json_types import JsonValue
@@ -46,9 +45,9 @@ from .credential_proxy import (
 )
 from .datamodel import CredentialProxySpec, OSEnvSpec
 from .env_template import (
-    SESSION_WORKSPACE_TEMPLATE_VAR,
+    TEMPLATE_HANDOFF_ENV_VARS,
+    launch_template_context,
     overlay_env_template,
-    workspace_template_context,
 )
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .sandbox import (
@@ -234,7 +233,7 @@ def build_helper_env(
     Both branches always strip the runner-auth secret
     (:data:`~omnigent.runner.identity.RUNNER_AUTH_SECRET_ENV_VARS`): the
     helper runs the agent's tool payload, which must never see the tunnel
-    binding token.
+    binding token. They also strip the runner's env-template hand-off variables.
 
     :param parent_env: The parent process's environment (typically
         ``os.environ``). Read-only — the function does not mutate it.
@@ -259,11 +258,7 @@ def build_helper_env(
         sandbox.env_template,
         source_env=parent_env,
         is_allowed=is_allowed,
-        context=workspace_template_context(
-            # A harness child inherits the runner's session path, which its cwd may not be.
-            session_workspace=parent_env.get(SESSION_WORKSPACE_TEMPLATE_VAR) or session_workspace,
-            runner_workspace=parent_env.get(RUNNER_WORKSPACE_ENV_VAR),
-        ),
+        context=launch_template_context(parent_env, session_workspace=session_workspace),
         excluded_targets=DESKTOP_SESSION_ENV_VARS if sandbox.active else (),
     )
     return env
@@ -272,7 +267,7 @@ def build_helper_env(
 def helper_env_name_filter(sandbox: SandboxPolicy) -> Callable[[str], bool]:
     """Return the name test :func:`build_helper_env` applies to inherited variables."""
     # Runner-auth secrets never pass, even when named in ``env_passthrough``.
-    excluded = {SHARED_ENVIRONMENT_VAR} | RUNNER_AUTH_SECRET_ENV_VARS
+    excluded = {SHARED_ENVIRONMENT_VAR} | RUNNER_AUTH_SECRET_ENV_VARS | TEMPLATE_HANDOFF_ENV_VARS
     if not sandbox.active:
         return lambda name: name not in excluded
     excluded |= {HOST_SANDBOX_BACKEND_ENV} | DESKTOP_SESSION_ENV_VARS

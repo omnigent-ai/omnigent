@@ -1864,10 +1864,11 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
     # exact value the old code wrongly used as the cwd. Its os_env declares
     # sandbox: none, so the launched terminal must inherit that (not the
     # platform default) — see the sandbox-override regression note below.
+    env_template = {"EDATA_OUTPUT_DIR": "${OMNIGENT_SESSION_WORKSPACE}/data"}
     codex_os_env = OSEnvSpec(
         type="caller_process",
         cwd=".",
-        sandbox=OSEnvSandboxSpec(type="none"),
+        sandbox=OSEnvSandboxSpec(type="none", env_template=env_template),
     )
     agent_spec = ResolvedSpec(
         spec=AgentSpec(
@@ -1917,6 +1918,8 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
         "mean the session snapshot workspace was ignored."
     )
     assert build_calls[0]["cwd"] != bundle_dir.resolve()  # never the spec-bundle dir
+    # The app-server runs the session's commands, so it resolves the agent's template.
+    assert build_calls[0]["env_template"] == env_template
     assert build_calls[0]["developer_instructions"] == (
         f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     )

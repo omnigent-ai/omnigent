@@ -24,6 +24,10 @@ RUNNER_WORKSPACE_TEMPLATE_VAR = RUNNER_WORKSPACE_ENV_VAR
 # The unresolved template, exported to a harness child so each of its launch paths
 # resolves it with that path's own filter.
 ENV_TEMPLATE_ENV_VAR = "OMNIGENT_ENV_TEMPLATE"
+# Runner-to-harness hand-off only; a nested runner must not inherit the outer session's.
+TEMPLATE_HANDOFF_ENV_VARS: frozenset[str] = frozenset(
+    {ENV_TEMPLATE_ENV_VAR, SESSION_WORKSPACE_TEMPLATE_VAR}
+)
 
 _RESERVED_TARGET_PREFIXES: tuple[str, ...] = ("OMNIGENT_", "HARNESS_")
 _RESERVED_TARGET_NAMES: frozenset[str] = frozenset({"PATH", "HOME"}) | RUNNER_AUTH_SECRET_ENV_VARS
@@ -92,6 +96,23 @@ def workspace_template_context(
     if session:
         context[SESSION_WORKSPACE_TEMPLATE_VAR] = session
     return context
+
+
+def launch_template_context(
+    source: Mapping[str, str], *, session_workspace: str | Path | None
+) -> dict[str, str]:
+    """
+    Build the context for a launch whose environment the runner may have prepared.
+
+    :param source: The launching process's environment.
+    :param session_workspace: Fallback when *source* carries no session workspace.
+    :returns: See :func:`workspace_template_context`.
+    """
+    return workspace_template_context(
+        # A harness child inherits the runner's session path, which its cwd may not be.
+        session_workspace=source.get(SESSION_WORKSPACE_TEMPLATE_VAR) or session_workspace,
+        runner_workspace=source.get(RUNNER_WORKSPACE_ENV_VAR),
+    )
 
 
 def resolve_env_template(
