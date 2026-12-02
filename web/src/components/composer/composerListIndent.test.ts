@@ -4,7 +4,8 @@ import { composerListIndentEdit } from "./composerListIndent";
 /** Apply Tab (or Shift+Tab) with the caret at `|` and return the text with the caret marked. */
 function press(draft: string, outdent = false): string | null {
   const caret = draft.indexOf("|");
-  const value = draft.replace("|", "");
+  expect(caret).toBe(draft.lastIndexOf("|"));
+  const value = draft.slice(0, caret) + draft.slice(caret + 1);
   const edit = composerListIndentEdit(value, caret, caret, outdent);
   if (edit === null) return null;
   const next = value.slice(0, edit.start) + edit.text + value.slice(edit.end);
