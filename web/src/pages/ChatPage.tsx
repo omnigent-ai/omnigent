@@ -7,7 +7,7 @@ import {
   useEditSentMessage,
   type SentMessage,
 } from "@/components/chat/editSentMessage";
-import { useLoadedConversations } from "@/hooks/useSidebarData";
+import { useLoadedConversation, useLoadedConversationsSelector } from "@/hooks/useSidebarData";
 import { useConversationRedirect } from "@/hooks/useConversationRedirect";
 import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
 import { CANVAS_QUERY_PARAM, canvasLocation, isCanvasPathname } from "@/canvas/canvasNavigation";
@@ -27,6 +27,8 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -127,7 +129,11 @@ import {
 } from "@/store/sessionTasksActions";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { useTrueForAtMost } from "@/hooks/useTrueForAtMost";
-import { nativeCodingAgentForHarness, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
+import {
+  isNativeWrapper as isNativeWrapperLabel,
+  nativeCodingAgentForHarness,
+  WRAPPER_LABEL_KEY,
+} from "@/lib/nativeCodingAgents";
 import {
   isSideChatCommand,
   newPendingSideChatId,
@@ -231,10 +237,10 @@ import {
 import { useMessageDeepLinkChatView } from "@/hooks/useMessageDeepLink";
 import { useMarkConversationSeen } from "@/hooks/useUnseenConversations";
 import {
-  GADGET_FULL_SCREEN_PARAM,
-  gadgetCoversConversation,
-  useGadgetRailRequest,
-} from "@/lib/gadgetRailTabs";
+  SPACE_FULL_SCREEN_PARAM,
+  spaceCoversConversation,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useComposerAttachments } from "@/hooks/useComposerAttachments";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
@@ -260,6 +266,11 @@ import {
 import { HostBadge } from "@/components/HostBadge";
 import { MobileHeaderControlPortal, SessionControlPortal } from "@/shell/MobileHeaderControlsSlot";
 import {
+  closeSpaceComposerDock,
+  thenCloseSpaceComposerDock,
+  useSpaceComposerDockTarget,
+} from "@/lib/spaceComposerDock";
+import {
   type McpServerRow,
   BUILTIN_SLASH_COMMANDS,
   isSlashCommandText,
@@ -282,7 +293,8 @@ import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatal
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
-import { useComposerGitStatus } from "@/hooks/useComposerGitStatus";
+import { ComposerGitStatusSource } from "@/components/composer/ComposerGitStatusSource";
+import type { ComposerGitStatus } from "@/hooks/useComposerGitStatus";
 import { composerContextFromLabels } from "@/lib/composerContextAdapters";
 import { formatStatusModelLabel, formatModelEffortStatusLabel } from "@/lib/composerModelLabel";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -302,10 +314,10 @@ import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
 import { ReconnectSessionDialog } from "@/shell/ReconnectSessionDialog";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import {
-  type GadgetComposerQuote,
-  retryGadgetComposerQuotes,
-  useGadgetComposerQuotes,
-} from "@/lib/gadgetComposerQuotes";
+  type SpaceComposerQuote,
+  retrySpaceComposerQuotes,
+  useSpaceComposerQuotes,
+} from "@/lib/spaceComposerQuotes";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { modelPickerKindForConv, type NativeModelPickerKind } from "@/lib/composerCapabilities";
 
@@ -488,31 +500,24 @@ export function ChatPage() {
     error: agentsError,
     refetch: refetchAgents,
   } = useAgents({ enabled: !effectiveConvId });
-  const { data: conversationsData } = useLoadedConversations();
-  const conversations = useMemo(
-    () => conversationsData?.pages.flatMap((p) => p.data),
-    [conversationsData],
-  );
+  // Only this session's row: reading the whole list re-renders the chat on every
+  // other session's update.
+  const conversationsLoaded = useLoadedConversationsSelector((loaded) => loaded.rows !== undefined);
+  const sessionRow = useLoadedConversation(sessionConvId);
 
   // Clear the "unseen messages" sidebar dot for the conversation the
   // user is currently viewing. Re-fires when conversations refresh
-  // (every 4 s) so messages arriving while viewing are marked seen. A gadget
+  // (every 4 s) so messages arriving while viewing are marked seen. A space
   // filling the screen hides the conversation, so its new messages stay new.
-  // That holds from the start: a URL naming the gadget hides the conversation until the side
-  // panel shows the gadget or finds it can't (then the conversation shows and is read).
+  // That holds from the start: a URL naming the space hides the conversation until the side
+  // panel shows the space or finds it can't (then the conversation shows and is read).
   const pageServerInfo = useServerInfo();
-  const gadgetsMaybeOn =
-    pageServerInfo === "loading" || isFeatureEnabled(pageServerInfo, "gadgets");
-  const urlGadget = gadgetsMaybeOn
-    ? new URLSearchParams(search).get(GADGET_FULL_SCREEN_PARAM)
-    : null;
-  const gadgetCoversChat = useGadgetRailRequest((state) =>
-    gadgetCoversConversation(state, sessionConvId, urlGadget),
+  const spacesMaybeOn = pageServerInfo === "loading" || isFeatureEnabled(pageServerInfo, "spaces");
+  const urlSpace = spacesMaybeOn ? new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM) : null;
+  const spaceCoversChat = useSpaceRailRequest((state) =>
+    spaceCoversConversation(state, sessionConvId, urlSpace),
   );
-  useMarkConversationSeen(
-    gadgetCoversChat ? undefined : sessionConvId,
-    conversations?.find((c) => c.id === sessionConvId)?.updated_at,
-  );
+  useMarkConversationSeen(spaceCoversChat ? undefined : sessionConvId, sessionRow?.updated_at);
 
   // Sync the store's active conversation to the URL. Single source of
   // truth: URL is what's "current"; store mirrors it. The effect is
@@ -722,7 +727,7 @@ export function ChatPage() {
   const subAgentLabel = subAgentComposerLabel(activeSession);
 
   // Hoisted above the early-return guards so the title-update effect can read them.
-  const activeConv = sessionConvId ? conversations?.find((c) => c.id === sessionConvId) : null;
+  const activeConv = sessionConvId ? sessionRow : null;
 
   // Keep the parent's Stop action live while its turn waits on an elicitation.
   // Child activity and display suppression belong to `showsWorking` below.
@@ -942,14 +947,14 @@ export function ChatPage() {
     sessionLoading,
     activeConv,
     effectiveConvId,
-    conversationsData !== undefined,
+    conversationsLoaded,
   );
   const permissionPending = isPermissionLevelPending(
     activeSession,
     sessionLoading,
     activeConv,
     effectiveConvId,
-    conversationsData !== undefined,
+    conversationsLoaded,
   );
   const reconnectHostId = activeSession?.hostId ?? activeConv?.host_id ?? null;
   const reconnectHostOnline = useSessionHostOnline(effectiveConvId ?? undefined);
@@ -1755,7 +1760,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // session (embedded Omnigent REPL terminal) runs an in-process harness
   // with the full server-side slash_command path.
   const isTerminalFirst = terminalFirst?.isTerminalFirst === true;
-  const isNativeWrapper = terminalFirst?.isNativeWrapper === true;
+  // The workspace context can lag a warm switch; commands follow the displayed session.
+  const isNativeWrapper = isNativeWrapperLabel(wrapperLabel);
   const handleSendSlashCommand = useMemo(
     () =>
       onSendSlashCommand && !isNativeWrapper
@@ -1884,10 +1890,22 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   });
 
   const composerReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
-  // A gadget's Reply and Ask in side chat land here like the transcript's own; the
+  // A space filling the screen over this session can show this composer next to its Reply; the
+  // composer then renders there, so the draft, sending and its controls stay this one's.
+  const dockTarget = useSpaceComposerDockTarget(conversationId ?? null);
+  useEffect(() => {
+    if (dockTarget !== null && showTerminal) terminalFirst?.setView("chat");
+  }, [dockTarget, showTerminal, terminalFirst]);
+  // Sending from the popover, or sending a skill from it, closes it.
+  const sendFromDock = useMemo(() => thenCloseSpaceComposerDock(handleSend), [handleSend]);
+  const sendSlashCommandFromDock = useMemo(
+    () => handleSendSlashCommand && thenCloseSpaceComposerDock(handleSendSlashCommand),
+    [handleSendSlashCommand],
+  );
+  // A space's Reply and Ask in side chat land here like the transcript's own; the
   // terminal view switches to chat first.
-  useGadgetComposerQuotes(conversationId ?? null, (quote) =>
-    takeGadgetComposerQuote(quote, {
+  useSpaceComposerQuotes(conversationId ?? null, (quote) =>
+    takeSpaceComposerQuote(quote, {
       permissionPending: !!permissionPending,
       composerReadOnly,
       showTerminal,
@@ -1952,9 +1970,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             disabled={disabled}
             status={status}
             isWorking={isWorking}
-            onSend={handleSend}
+            onSend={dockTarget ? sendFromDock : handleSend}
             onNewSession={onNewSession}
-            onSendSlashCommand={handleSendSlashCommand}
+            onSendSlashCommand={dockTarget ? sendSlashCommandFromDock : handleSendSlashCommand}
             onStop={onStop}
             agents={agents}
             selectedAgentId={selectedAgentId}
@@ -1996,6 +2014,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             subAgentLabel={subAgentLabel}
             wrapperLabel={wrapperLabel}
             onViewportShrinkPinScroll={pinScrollOnComposerGrowth}
+            portalTarget={dockTarget}
+            controlsElsewhere={dockTarget !== null}
+            onEscape={dockTarget ? closeSpaceComposerDock : undefined}
           />
 
           {/* Reconnect-or-fork banner when unreachable, nothing otherwise.
@@ -2062,11 +2083,11 @@ export function ConversationLoadError({
 }
 
 /**
- * Adds a quote a gadget queued for this session's composer, as Reply and Ask in side chat do
+ * Adds a quote a space queued for this session's composer, as Reply and Ask in side chat do
  * for a transcript selection. False keeps it queued, to be tried on a later render.
  */
-export function takeGadgetComposerQuote(
-  quote: GadgetComposerQuote,
+export function takeSpaceComposerQuote(
+  quote: SpaceComposerQuote,
   page: {
     /** The session's permissions are still loading; a loaded session without any isn't. */
     permissionPending: boolean;
@@ -2105,6 +2126,18 @@ interface ComposerHandle {
 }
 
 interface ComposerProps {
+  /**
+   * Where the composer shows instead of in place: a full screen space's popover. It stays the
+   * same mounted composer, so its draft and state go with it.
+   */
+  portalTarget?: HTMLElement | null;
+  /**
+   * The composer renders over a full screen space, whose Open session menu offers the host,
+   * permission and harness controls; they show only there.
+   */
+  controlsElsewhere?: boolean;
+  /** Escape closes the composer's popover (it doesn't stop the turn there). */
+  onEscape?: () => void;
   onNewSession: () => void;
   status: "idle" | "streaming";
   /** Local stream OR cross-client `session.status: running`. */
@@ -2495,6 +2528,9 @@ function ComposerImpl(
     subAgentLabel = null,
     wrapperLabel = null,
     onViewportShrinkPinScroll,
+    portalTarget = null,
+    controlsElsewhere = false,
+    onEscape,
   }: ComposerProps,
   ref: ForwardedRef<ComposerHandle>,
 ) {
@@ -2828,12 +2864,12 @@ function ComposerImpl(
       : undefined;
   // Live workspace/branch/PR status for the workspace bar (lane-3 shared hook):
   // the branch comes from the host's `git worktree list`, never a PR head.
-  const composerGit = useComposerGitStatus({
+  const composerGitArgs = {
     sessionId: composerSessionId,
     hostId: composerSession?.hostId ?? null,
     workspace: composerWorkspace ?? null,
     creationBranch: composerSession?.gitBranch ?? composerBranch ?? null,
-  });
+  };
   const composerQueuedMessages = queuedMessages.filter(
     (message) => message.conversationId === conversationId,
   );
@@ -2842,18 +2878,19 @@ function ComposerImpl(
   const composerTokensUsed = useChatStore((s) => s.tokensUsed);
   const openGithubTab = useOpenGithubTab();
   const tabsSidebar = useTabsSidebar();
-  const lonePrUrl =
-    composerGit.prCount === 1 && composerGit.prs.length === 1 ? composerGit.prs[0]!.url : null;
   // The tabs sidebar shows a lone PR in its own tab; the classic panel shows it by itself
   // and keeps the section it was on, so it gets the plain open.
-  const openComposerGithubTab = useMemo(() => {
-    if (!openGithubTab) return null;
-    return (prUrl?: string) => {
+  const openComposerGithubTab = useCallback(
+    (composerGit: ComposerGitStatus, prUrl?: string) => {
+      if (!openGithubTab) return;
+      const lonePrUrl =
+        composerGit.prCount === 1 && composerGit.prs.length === 1 ? composerGit.prs[0]!.url : null;
       const url = prUrl ?? (tabsSidebar ? lonePrUrl : null);
       if (url) openGithubTab(url);
       else openGithubTab();
-    };
-  }, [openGithubTab, tabsSidebar, lonePrUrl]);
+    },
+    [openGithubTab, tabsSidebar],
+  );
   // Devin shares this control but not Claude's vocabulary: its rungs are
   // normal / accept-edits / smart / dangerous, cycled in the TUI.
   let permissionKind: PermissionChipKind = "codex";
@@ -2972,8 +3009,8 @@ function ComposerImpl(
   // header; a session with no host still reconnects from the banner below.
   const offlinePlaceholder =
     isMobile && composerSession?.hostId
-      ? "Session offline — reconnect from the host menu"
-      : "Session offline — reconnect below to continue";
+      ? "Session offline — draft now, reconnect from the host menu to send"
+      : "Session offline — draft now, reconnect below to send";
 
   // Ctrl+Shift+L focuses the composer input from anywhere in the session view.
   // No-op on mobile, where programmatic focus would pop the software keyboard.
@@ -2983,9 +3020,14 @@ function ComposerImpl(
 
   // Filled in once useMentionBrowser is set up below.
   const attachPastedFilesRef = useRef<
-    (files: File[], target: ComposerTextTarget, trayFiles: File[]) => File[]
-  >(() => []);
+    (
+      files: File[],
+      target: ComposerTextTarget,
+      trayFiles: File[],
+    ) => { placed: File[]; refused: File[] }
+  >(() => ({ placed: [], refused: [] }));
   const chipTokensRef = useRef<() => readonly string[]>(() => []);
+  const dechipFileRef = useRef<(file: File) => void>(() => {});
   // Attachments — same hook as the landing composer; the live composer's
   // own side effects (dirty tracking, desktop refocus) stay in the
   // callbacks so the hook never learns about sessions or focus.
@@ -2996,7 +3038,6 @@ function ComposerImpl(
     removeFile,
     replaceFiles,
     restoreFiles,
-    appendFiles,
     onPaste,
     clearError,
     clear: clearAttachments,
@@ -3008,8 +3049,10 @@ function ComposerImpl(
       // after attaching (the file picker / paperclip button steals it).
       if (!isMobileRef.current) textareaRef.current?.focus();
     },
-    onRemoved: () => {
+    onRemoved: (removed) => {
       dirtyRef.current = true;
+      // A file leaving the tray turns its chips back into plain text.
+      for (const file of removed) dechipFileRef.current(file);
     },
     onPasteChips:
       composerEngine === "codemirror"
@@ -3019,8 +3062,6 @@ function ComposerImpl(
   });
   const filesRef = useRef(files);
   filesRef.current = files;
-  // What a saved draft carries: the tray plus the live chips, which leave the composer as tray files.
-  const draftFilesRef = useRef<File[]>([]);
   // The restore effects below key off conversation state and reach the
   // attachment actions through a ref rather than widening their dependency
   // lists.
@@ -3055,7 +3096,7 @@ function ComposerImpl(
       if (!conversationId || !dirtyRef.current) return;
       setSessionDraft(conversationId, {
         text: valueRef.current,
-        files: draftFilesRef.current,
+        files: filesRef.current,
         replyDraft: replyDraftRef.current,
         mentions: taggedMentionsRef.current,
       });
@@ -3076,11 +3117,16 @@ function ComposerImpl(
     attachmentsRef.current.replaceFiles(rewindPrefill.files);
   }, [rewindPrefill, conversationId, settledConversationId, replaceText]);
 
-  // An Arca send waits in the queue for the host, so typing reopens; other gates stay.
-  const inputDisabled =
+  // Locked for typing or for sending. An unreachable session only blocks sending, so
+  // its draft stays editable; a host that reconnects on send takes both.
+  const composerLocked =
     ((disabled || (unreachable && !sendReconnectsArca)) && sendDisabledReason === null) ||
     isReadOnly ||
     composerLockedByBtw;
+  const inputDisabled =
+    (disabled && sendDisabledReason === null) || isReadOnly || composerLockedByBtw;
+  const sendBlockedOffline = composerLocked && !inputDisabled;
+  const offlineSendReason = "The session is offline. Reconnect it to send.";
   // A disabled textarea can't take focus, so the focus above is lost while the
   // session starts. Focus it once it enables, unless the user focused something else.
   const inputDisabledRef = useRef(inputDisabled);
@@ -3098,7 +3144,7 @@ function ComposerImpl(
     if (!conversationId || settledConversationId !== conversationId || !dirtyRef.current) return;
     setSessionDraft(conversationId, {
       text: fullText,
-      files: draftFilesRef.current,
+      files,
       replyDraft: storedReplyDraft,
       // Tagging always edits the text too, so fullText re-runs this effect.
       mentions: taggedMentionsRef.current,
@@ -3337,6 +3383,7 @@ function ComposerImpl(
     attachSession,
     attachPastedFiles,
     mentionedAttachments,
+    dechipFile,
     mentionTokens,
     tagFiles,
     ownedMentionTokens,
@@ -3358,7 +3405,6 @@ function ComposerImpl(
     },
     textareaRef,
     isMobile,
-    onDemoteChips: appendFiles,
     segments: [draft.text, ...draft.quotes.map((quote) => quote.before)],
   });
 
@@ -3378,16 +3424,7 @@ function ComposerImpl(
   const hasMentions = liveMentions.length > 0;
   attachPastedFilesRef.current = attachPastedFiles;
   chipTokensRef.current = ownedChipTokens;
-  // Pasted chips send their files with the tray's; a chip's file goes only while its token is in the draft.
-  // Chips are read from the same live scan as liveMentions, so an overlapping longer token counts once.
-  const liveTokens = new Set(liveMentions.map((liveMention) => liveMention.token));
-  const attachedFiles = [
-    ...files,
-    ...mentionedAttachments
-      .filter((attachment) => liveTokens.has(attachment.token))
-      .map((attachment) => attachment.file),
-  ];
-  draftFilesRef.current = attachedFiles;
+  dechipFileRef.current = dechipFile;
   const sendContext = { mentions: liveMentions, reviewComments: localReviewComments };
   // Review comments are appended at send, which can make a bare `!` a command.
   const outgoingClassifyText = useMemo(
@@ -3402,12 +3439,12 @@ function ComposerImpl(
     value,
     commandNames: slashCommandNames,
     // With context the text goes out as typed, so only exact-case commands run.
-    anyCaseCommandNames: carriesMessageContext(draft, attachedFiles, sendContext)
+    anyCaseCommandNames: carriesMessageContext(draft, files, sendContext)
       ? []
       : anyCaseBuiltinNames,
-    enabled: draft.quotes.length === 0 && attachedFiles.length === 0,
+    enabled: draft.quotes.length === 0 && files.length === 0,
     // Files go out as separate blocks, so the message is no longer a lone `!` text.
-    shellEnabled: attachedFiles.length === 0,
+    shellEnabled: files.length === 0,
     nativeShell,
     refusedNativeShell: permissionPending
       ? null
@@ -3419,10 +3456,7 @@ function ComposerImpl(
     sendContext: { ...sendContext, quotes: draft.quotes },
   });
   const hasDraft =
-    fullText.trim().length > 0 ||
-    attachedFiles.length > 0 ||
-    hasMentions ||
-    localReviewComments.length > 0;
+    fullText.trim().length > 0 || files.length > 0 || hasMentions || localReviewComments.length > 0;
   const showInterruptButton =
     isWorking &&
     (!hasDraft ||
@@ -3801,6 +3835,9 @@ function ComposerImpl(
     } else if (sendReconnectsArca) {
       completeMenuSelection(cmd);
       holdCommandForArca();
+    } else if (sendBlockedOffline) {
+      completeMenuSelection(cmd);
+      toast.error(offlineSendReason);
     } else {
       // Execute immediately — no argument needed.
       // /compact clears its draft only after the busy guard accepts it.
@@ -3949,7 +3986,7 @@ function ComposerImpl(
     mobile: isMobile,
     mobileEnterCompletes: false,
     escapeClearsOnlyWithContent: true,
-    allowOpen: inputFocused && draft.quotes.length === 0 && attachedFiles.length === 0,
+    allowOpen: inputFocused && draft.quotes.length === 0 && files.length === 0,
     onSelect: applyMenuSelection,
     onTabComplete: completeMenuSelection,
     clearText: () => setValue(""),
@@ -3965,6 +4002,8 @@ function ComposerImpl(
 
   // Mobile reserves the overlay height in the transcript's trailing padding.
   const composerFormRef = useRef<HTMLFormElement>(null);
+  // Whether an input method is composing in the composer, for its popover's Escape.
+  const formComposingRef = useRef(false);
   const measureComposerOverlayRef = useRef<(() => boolean) | null>(null);
   // Auto-grow the textarea from 1 row up to 10 rows, then let it scroll.
   // The onGrowth pin re-locks the transcript bottom in the same task as the
@@ -3997,7 +4036,8 @@ function ComposerImpl(
       measureComposerOverlayRef.current = null;
       surface.style.removeProperty("--session-composer-height");
     };
-  }, [isMobile]);
+    // Showing over a full screen space moves the form to a new node; measure that one.
+  }, [isMobile, portalTarget]);
   // The hook measures on every keystroke, but growth only changes at line
   // wraps: skip the spacer re-measure and transcript pin while the box rests
   // at an unchanged height.
@@ -4054,12 +4094,18 @@ function ComposerImpl(
   });
 
   const replyQuoteInsertedRef = useRef(false);
-  // A quote a gadget queued while this composer couldn't take one (its draft still
+  // A quote a space queued while this composer couldn't take one (its draft still
   // restoring, a Quick Answer open, the host unreachable) is tried again once it can.
   const canTakeQuoteNow = settledConversationId === conversationId && !inputDisabled;
   useEffect(() => {
-    if (canTakeQuoteNow) retryGadgetComposerQuotes();
+    if (canTakeQuoteNow) retrySpaceComposerQuotes();
   }, [canTakeQuoteNow]);
+  // Shown in a full screen space's popover (by Reply or its draft badge), it takes focus; not on
+  // phones, where that would raise the keyboard.
+  useEffect(() => {
+    if (portalTarget === null || isMobileRef.current) return;
+    textareaRef.current?.focus({ preventScroll: true });
+  }, [portalTarget]);
   useImperativeHandle(ref, () => ({
     focus() {
       if (isMobileRef.current || composerLockedByBtw) return;
@@ -4070,7 +4116,7 @@ function ComposerImpl(
       return settledConversationId === conversationId && !composerLockedByBtw;
     },
     appendReplyQuote(text) {
-      const blocked = disabled || isReadOnly || (unreachable && !sendReconnectsArca);
+      const blocked = disabled || isReadOnly;
       if (blocked || composerLockedByBtw || !text.trim()) return false;
       appendQuote(text);
       textareaRef.current = tailTextareaRef.current;
@@ -4154,15 +4200,17 @@ function ComposerImpl(
     const trimmed = fullText.trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
-      (!trimmed &&
-        attachedFiles.length === 0 &&
-        !hasMentions &&
-        localReviewComments.length === 0) ||
+      (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
       disabled ||
       sendDisabledReason !== null ||
       hasPendingElicitation
     )
       return;
+    // Offline drafting: Enter and Mod+Enter land here too, so nothing sends until reconnect.
+    if (sendBlockedOffline) {
+      toast.error(offlineSendReason);
+      return;
+    }
     if (highlight.refusal !== null) {
       setCommandError(highlight.refusal);
       return;
@@ -4176,7 +4224,7 @@ function ComposerImpl(
     const opensGenericSideChat =
       cmd === "/side" &&
       !usesNativeSideChatFork(sessionHarness) &&
-      !carriesMessageContext(draft, attachedFiles, sendContext) &&
+      !carriesMessageContext(draft, files, sendContext) &&
       (skill === null || skill.command === parts[0]);
     if (
       opensGenericSideChat &&
@@ -4223,7 +4271,7 @@ function ComposerImpl(
     let goalMessage: string | null = null;
     if (
       (skill !== null || isSlashCommandText(trimmed)) &&
-      !carriesMessageContext(draft, attachedFiles, sendContext)
+      !carriesMessageContext(draft, files, sendContext)
     ) {
       const arg = parts[1] ?? "";
       const sendSkill = (match: { command: string; args: string }) => {
@@ -4318,7 +4366,7 @@ function ComposerImpl(
     // (or starts a fresh one once the current drains). Escape still
     // interrupts.
     if (trimmed) appendEntry(fullText, storedReplyDraft);
-    const sendFiles = attachedFiles.length > 0 ? attachedFiles : undefined;
+    const sendFiles = files.length > 0 ? files : undefined;
     if (queue) {
       onSend(outgoing.text, sendFiles, outgoing.replyDraft, { queue });
     } else if (draft.quotes.length > 0) {
@@ -4329,7 +4377,6 @@ function ComposerImpl(
     if (draft.quotes.length === 0 && goalMessage) refreshGoalAfterActivity();
     dirtyRef.current = true;
     clearComposerAfterSend(resetNativeInputSession);
-    // Reset first: a chip the reset drops goes to the tray, which the clear then empties.
     resetMentions();
     clearAttachments();
     if (conversationId) clearLocalReviewContexts(conversationId);
@@ -4435,10 +4482,7 @@ function ComposerImpl(
 
   // An empty composer with no attachments or @-mentions; ↑ recalls from the queue here.
   const composerEmptyForRecall =
-    fullText === "" &&
-    attachedFiles.length === 0 &&
-    !hasMentions &&
-    localReviewComments.length === 0;
+    fullText === "" && files.length === 0 && !hasMentions && localReviewComments.length === 0;
   // The queued row ↑ recalls: the queue tail, only while the composer takes input and
   // is empty and quote-free.
   const arrowUpRecallQueueId =
@@ -4506,6 +4550,12 @@ function ComposerImpl(
     if (e.key === "Escape" && btwSidechat) {
       e.preventDefault();
       dismissBtwSidechat();
+      return;
+    }
+    // Over a full screen space, Esc closes the composer's popover; the draft stays.
+    if (e.key === "Escape" && onEscape) {
+      e.preventDefault();
+      onEscape();
       return;
     }
     // Esc cancels an in-flight turn. When idle it's a no-op — clearing on
@@ -4585,10 +4635,34 @@ function ComposerImpl(
     dictation.noteFocus();
   };
 
-  return (
+  const form = (
     <form
       ref={composerFormRef}
       onSubmit={handleSubmit}
+      // Over a full screen space, Escape from any of the composer's own controls closes its
+      // popover; the editor and the composer's menus take Escape first.
+      onCompositionStart={() => {
+        formComposingRef.current = true;
+      }}
+      onCompositionEnd={() => {
+        formComposingRef.current = false;
+      }}
+      onKeyDown={
+        onEscape
+          ? (event) => {
+              if (event.key !== "Escape" || event.defaultPrevented) return;
+              // An Escape that cancels IME composition stays with the input method.
+              if (isImeCompositionKeyEvent(event, formComposingRef.current)) return;
+              if (
+                !(event.target instanceof Node) ||
+                !composerFormRef.current?.contains(event.target)
+              )
+                return;
+              event.preventDefault();
+              onEscape();
+            }
+          : undefined
+      }
       className={cn(
         "chat-composer-form relative px-6 pb-[max(20px,env(safe-area-inset-bottom))]",
         isMobile && "z-20 px-4 pb-[max(16px,env(safe-area-inset-bottom))]",
@@ -4647,54 +4721,61 @@ function ComposerImpl(
             SubagentComposerTray). Truthy (not just non-null) so an empty
             label never peeks a nameless tray. */}
         {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
-        {!isMobile && (
-          <ComposerWorkspaceBar
-            data-testid="composer-workspace-controls"
-            className={cn(
-              hasQueuedComposerMessages &&
-                "rounded-t-none border-t-0 border-border/50 before:pointer-events-none before:absolute before:inset-x-4 before:top-0 before:h-px before:bg-border/50 before:content-['']",
-            )}
-          >
-            <ComposerWorkspaceStatus
-              workspacePath={composerWorkspace ?? null}
-              worktreePath={composerGit.worktreePath}
-              isWorktree={composerGit.isWorktree}
-              branch={composerGit.branch}
-              branchState={composerGit.branchState}
-              creationBranch={composerGit.creationBranch}
-              showWorktree={composerGit.isWorktree === true}
-            />
-            <ComposerPrLink
-              state={composerGit.githubState}
-              prCount={composerGit.prCount}
-              prNumber={composerGit.prNumber}
-              prNumberPrefix={composerGit.prNumberPrefix}
-              prs={composerGit.prs}
-              prStatus={composerGit.prStatus}
-              onOpen={openComposerGithubTab}
-              conversationId={composerSessionId ?? undefined}
-            />
-            <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
-              <div
-                data-testid="composer-task-indicators"
-                className="flex items-center gap-0 empty:hidden"
+        {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
+        <ComposerGitStatusSource {...composerGitArgs}>
+          {(composerGit) =>
+            !isMobile && (
+              <ComposerWorkspaceBar
+                data-testid="composer-workspace-controls"
+                className={cn(
+                  hasQueuedComposerMessages &&
+                    "rounded-t-none border-t-0 border-border/50 before:pointer-events-none before:absolute before:inset-x-4 before:top-0 before:h-px before:bg-border/50 before:content-['']",
+                )}
               >
-                <BackgroundTaskIndicator />
-                <SubagentTaskIndicator conversationId={conversationId} />
-                {goal && <GoalStatusPill goal={goal} onOpen={() => setGoalDialogOpen(true)} />}
-              </div>
-              <ComposerContextRing
-                contextWindow={composerContextWindow}
-                tokensUsed={composerTokensUsed}
-              />
-            </div>
-          </ComposerWorkspaceBar>
-        )}
+                <ComposerWorkspaceStatus
+                  workspacePath={composerWorkspace ?? null}
+                  worktreePath={composerGit.worktreePath}
+                  isWorktree={composerGit.isWorktree}
+                  branch={composerGit.branch}
+                  branchState={composerGit.branchState}
+                  creationBranch={composerGit.creationBranch}
+                  showWorktree={composerGit.isWorktree === true}
+                />
+                <ComposerPrLink
+                  state={composerGit.githubState}
+                  prCount={composerGit.prCount}
+                  prNumber={composerGit.prNumber}
+                  prNumberPrefix={composerGit.prNumberPrefix}
+                  prs={composerGit.prs}
+                  prStatus={composerGit.prStatus}
+                  onOpen={
+                    openGithubTab ? (prUrl) => openComposerGithubTab(composerGit, prUrl) : null
+                  }
+                  conversationId={composerSessionId ?? undefined}
+                />
+                <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
+                  <div
+                    data-testid="composer-task-indicators"
+                    className="flex items-center gap-0 empty:hidden"
+                  >
+                    <BackgroundTaskIndicator />
+                    <SubagentTaskIndicator conversationId={conversationId} />
+                    {goal && <GoalStatusPill goal={goal} onOpen={() => setGoalDialogOpen(true)} />}
+                  </div>
+                  <ComposerContextRing
+                    contextWindow={composerContextWindow}
+                    tokensUsed={composerTokensUsed}
+                  />
+                </div>
+              </ComposerWorkspaceBar>
+            )
+          }
+        </ComposerGitStatusSource>
       </div>
       <ChatComposer
         appearance={isMobile ? "glass" : "default"}
         hasContent={
-          attachedFiles.length > 0 ||
+          files.length > 0 ||
           hasMentions ||
           attachmentError !== null ||
           commandError !== null ||
@@ -4745,7 +4826,7 @@ function ComposerImpl(
               ? readOnlyReason
               : isReadOnly
                 ? "You have read-only access to this session"
-                : unreachable && !sendReconnectsArca && sendDisabledReason === null
+                : sendBlockedOffline && sendDisabledReason === null
                   ? offlinePlaceholder
                   : hasPendingElicitation
                     ? "Respond to the pending request above to continue"
@@ -4772,12 +4853,7 @@ function ComposerImpl(
                 quotes={draft.quotes}
                 activeTextId={activeTextId}
                 keyboard={{ submitWithModEnter, preventsKeyboardSubmit }}
-                disabled={
-                  disabled ||
-                  isReadOnly ||
-                  (unreachable && !sendReconnectsArca) ||
-                  composerLockedByBtw
-                }
+                disabled={disabled || isReadOnly || composerLockedByBtw}
                 onGrowth={onViewportShrinkPinScroll}
                 onRemove={(id) => {
                   removeQuote(id);
@@ -4969,7 +5045,11 @@ function ComposerImpl(
                 onOpen={savedWorkflows.refresh}
               />
               {!subAgentLabel && composerSessionId && (
-                <MobileHeaderControlPortal sessionId={composerSessionId} popoverSlot="host">
+                <MobileHeaderControlPortal
+                  sessionId={composerSessionId}
+                  popoverSlot="host"
+                  inPlace={!controlsElsewhere}
+                >
                   <HostBadge
                     sessionId={composerSessionId}
                     appearance={isMobile ? "header" : "composer"}
@@ -4988,6 +5068,7 @@ function ComposerImpl(
                 <SessionControlPortal
                   sessionId={composerSessionId}
                   slot="permission"
+                  inPlace={!controlsElsewhere}
                   offered={composerSessionId !== null}
                 >
                   <ComposerPermissionPicker
@@ -5018,6 +5099,7 @@ function ComposerImpl(
               <MobileHeaderControlPortal
                 sessionId={composerSessionId}
                 popoverSlot={composerSessionId === null ? undefined : "harness"}
+                inPlace={!controlsElsewhere}
               >
                 <div className="flex min-w-0 items-center rounded-lg">
                   <SessionHarnessPicker
@@ -5113,10 +5195,16 @@ function ComposerImpl(
                           : !hasDraft ||
                             disabled ||
                             isReadOnly ||
+                            sendBlockedOffline ||
                             sendDisabledReason !== null ||
                             hasPendingElicitation
                       }
-                      title={showInterruptButton ? undefined : (sendDisabledReason ?? undefined)}
+                      title={
+                        showInterruptButton
+                          ? undefined
+                          : (sendDisabledReason ??
+                            (sendBlockedOffline ? offlineSendReason : undefined))
+                      }
                       label={showInterruptButton ? "Interrupt" : "Send"}
                     />
                   </TooltipTrigger>
@@ -5188,6 +5276,7 @@ function ComposerImpl(
       <ComposerStatusLine />
     </form>
   );
+  return portalTarget ? createPortal(form, portalTarget) : form;
 }
 
 export const Composer = memo(forwardRef(ComposerImpl));

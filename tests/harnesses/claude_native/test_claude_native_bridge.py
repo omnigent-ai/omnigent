@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unicodedata
@@ -4844,6 +4845,21 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
     assert settings.get("autoCompactEnabled") is True
 
 
+# Omnigent tools Claude runs without its own prompt or auto-mode classifier: scheduled-task
+# changes get Omnigent's human review, and a workflow run's timer and journal calls happen
+# unattended.
+_OMNIGENT_ALLOW_RULES = (
+    "mcp__omnigent__sys_scheduled_task_create",
+    "mcp__omnigent__sys_scheduled_task_update",
+    "mcp__omnigent__sys_timer_set",
+    "mcp__omnigent__sys_timer_cancel",
+    "mcp__omnigent__sys_journal_read",
+    "mcp__omnigent__sys_journal_write_plan",
+    "mcp__omnigent__sys_journal_write_status",
+    "mcp__omnigent__sys_journal_write_note",
+)
+
+
 @pytest.mark.parametrize(
     ("launch_args", "default_mode"),
     [
@@ -4884,8 +4900,7 @@ def test_augment_claude_args_allows_reading_session_attachments(
     assert permissions.get("defaultMode") == default_mode
     assert permissions.get("allow") == [
         f"Read(/{attachment.parent.as_posix()}/**)",
-        "mcp__omnigent__sys_scheduled_task_create",
-        "mcp__omnigent__sys_scheduled_task_update",
+        *_OMNIGENT_ALLOW_RULES,
     ]
 
 
@@ -4911,10 +4926,7 @@ def test_augment_claude_args_omits_attachment_rule_for_pattern_cache_path(
 
     assert settings.get("permissions") == {
         **(expected_permissions or {}),
-        "allow": [
-            "mcp__omnigent__sys_scheduled_task_create",
-            "mcp__omnigent__sys_scheduled_task_update",
-        ],
+        "allow": list(_OMNIGENT_ALLOW_RULES),
     }
 
 
@@ -11354,6 +11366,69 @@ def test_a_draft_scrolled_past_its_first_line_is_seen_by_its_end() -> None:
 
 
 @pytest.mark.parametrize(
+    ("content", "pane"),
+    [
+        (
+            "q3 [System: sub-agent example-3 finished (completed) — 1 result waiting in inbox. "
+            "Call sys_read_inbox to collect.] Then summarise the result for the user in two "
+            "short paragraphs and list any follow-up work it mentions.",
+            "\n".join(
+                [
+                    "❯ q2 queued",
+                    "  follow-up number 2.",
+                    "  ctrl+x ctrl+s to send now",
+                    "",
+                    "✻ Imagining… (40s)",
+                    "",
+                    "─── ↑ 6 more " + "─" * 14,
+                    "  collect.] Then",
+                    "  summarise the result",
+                    "  for the user in two",
+                    "  short paragraphs and",
+                    "  list any follow-up work",
+                    "  it mentions.",
+                    "─" * 27,
+                    "",
+                    "  ⏸ manual mode on",
+                ]
+            ),
+        ),
+        (
+            "[System: sub-agent example finished (completed) — 1 result waiting in inbox. "
+            "Call sys_read_inbox to collect.]",
+            "\n".join(
+                [
+                    "✻ Worked for 34s",
+                    "  9:48 PM",
+                    "─── ↑ 2 more " + "─" * 14,
+                    "  [System: sub-agent example",
+                    "  finished (completed) — 1",
+                    "  result waiting in inbox.",
+                    "  Call sys_read_inbox to",
+                    "  collect.]",
+                    "─" * 27,
+                    "  ⏵⏵ auto mode on",
+                ]
+            ),
+        ),
+    ],
+    ids=["below-queued-messages", "sub-agent-wake-notice"],
+)
+def test_a_draft_overflowing_a_narrow_input_box_is_seen_by_its_end(
+    content: str, pane: str
+) -> None:
+    """A draft wrapped past a narrow box shows only its end, under a "↑ N more" rule."""
+    needle = claude_native_bridge._submit_needle(content)
+    tail_needle = claude_native_bridge._submit_tail_needle(content)
+
+    assert claude_native_bridge._draft_in_input_box(pane, needle, tail_needle=tail_needle) is True
+    assert (
+        claude_native_bridge._occupying_surface(pane)
+        == claude_native_bridge._SCROLLED_DRAFT_SURFACE
+    )
+
+
+@pytest.mark.parametrize(
     ("content", "expected"),
     [
         ("first line\nlast line of the draft", "last line of the draft"),
@@ -13175,7 +13250,9 @@ class _EditableComposer:
         cursor: int,
         visible_rows: int | None = None,
         pane_rows: int | None = None,
+        box_rows: int | None = None,
         unavailable_clear_captures: int = 0,
+        swallowed_enters: int = 0,
     ) -> None:
         """
         :param draft: Text the person left in the box.
@@ -13188,14 +13265,20 @@ class _EditableComposer:
         :param pane_rows: When set, the pane has this many lines and keeps the
             bottom of the screen in view, as Claude Code 2.1.309 does: a draft
             too tall for it scrolls the opening rule and glyph row off the top.
+        :param box_rows: When set, the box wraps the draft at 24 columns and
+            caps its height at this many rows, as Claude Code 2.1.332 does: a
+            taller draft keeps its end under a "↑ N more" opening rule.
         :param unavailable_clear_captures: Captures that fail after clearing
             starts; readiness captures remain readable.
+        :param swallowed_enters: Leading Enters ignored, leaving the draft in the box.
         """
         self.text = draft
         self.cursor = cursor
         self._visible_rows = visible_rows
         self._pane_rows = pane_rows
+        self._box_rows = box_rows
         self._unavailable_clear_captures = unavailable_clear_captures
+        self._swallowed_enters = swallowed_enters
         self._clearing_started = False
         self.submitted: list[str] = []
         self._paste_buffer = ""
@@ -13231,6 +13314,8 @@ class _EditableComposer:
         elif args[0] == "send-keys" and args[-1] == "Space":
             self._clearing_started = True
             self._insert(" ")
+        elif args[0] == "send-keys" and args[-1] == "Enter" and self._swallowed_enters:
+            self._swallowed_enters -= 1
         elif args[0] == "send-keys" and args[-1] == "Enter":
             self.submitted.append(self.text)
             self.text, self.cursor = "", 0
@@ -13240,13 +13325,20 @@ class _EditableComposer:
         if self._clearing_started and self._unavailable_clear_captures:
             self._unavailable_clear_captures -= 1
             return ""
-        first, *rest = self.text.split("\n")
+        lines = self.text.split("\n")
+        if self._box_rows is not None:
+            lines = [row for line in lines for row in textwrap.wrap(line, 24) or [""]]
+        first, *rest = lines
         rows = [f"❯ {first}", *(f"  {row}" for row in rest)]
         if self._visible_rows is not None and len(rows) >= self._visible_rows:
             # The rows take every line the pane has: no closing rule.
             clipped = "\n".join(rows[: self._visible_rows])
             return f"⏺ done\n{self._RULE}\n{clipped}\n"
-        screen = ["⏺ done", self._RULE, *rows, self._RULE, "  ? for shortcuts"]
+        opening = self._RULE
+        if self._box_rows is not None and len(rows) > self._box_rows:
+            hidden = len(rows) - self._box_rows
+            opening, rows = f"─── ↑ {hidden} more {'─' * 16}", rows[hidden:]
+        screen = ["⏺ done", opening, *rows, self._RULE, "  ? for shortcuts"]
         if self._pane_rows is not None:
             screen = screen[-self._pane_rows :]
         return "\n".join(screen[1:] if self._pane_rows is None else screen) + "\n"
@@ -13481,6 +13573,51 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
     inject(bridge_dir)
 
     assert [text.strip() for text in composer.submitted] == [expected]
+
+
+@pytest.mark.parametrize("swallowed_enters", [0, 1], ids=["accepted", "first-enter-swallowed"])
+@pytest.mark.parametrize("draft", ["", _TALL_DRAFT], ids=["empty-box", "leftover-draft"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[System: sub-agent example finished (completed) — 1 result waiting in inbox. "
+        "Call sys_read_inbox to collect.]",
+        "Summarise the result for the user in two short paragraphs.\nDo you want to merge it?",
+    ],
+    ids=["sub-agent-wake-notice", "dialog-wording"],
+)
+def test_a_message_overflowing_a_capped_input_box_is_delivered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    draft: str,
+    content: str,
+    swallowed_enters: int,
+) -> None:
+    """
+    A message taller than the capped input box is submitted once its end shows.
+
+    The box hides the ``❯`` row under a "↑ N more" rule, so the draft must be
+    read from the visible rows for the paste to be seen, verified and, after a
+    swallowed Enter, resubmitted.
+    """
+    bridge_dir = _picker_bridge_dir(tmp_path)
+    composer = _EditableComposer(
+        draft, cursor=len(draft), box_rows=3, swallowed_enters=swallowed_enters
+    )
+    composer.install(monkeypatch)
+    verified: list[bool] = []
+    verify = claude_native_bridge._verify_submit_accepted
+
+    def record_verification(*args: Any, **kwargs: Any) -> bool:
+        verified.append(verify(*args, **kwargs))
+        return verified[-1]
+
+    monkeypatch.setattr(claude_native_bridge, "_verify_submit_accepted", record_verification)
+
+    inject_user_message(bridge_dir, content=content)
+
+    assert [text.strip() for text in composer.submitted] == [content]
+    assert verified == [True]
 
 
 @pytest.mark.parametrize("slash", [False, True], ids=["web-message", "slash-command"])
@@ -14416,6 +14553,8 @@ _WRAPPED_BTW_PANE = "\n".join(
         (_INLINE_REVERSE_SEARCH_PANE, False),
         (_MODEL_PICKER_PANE, False),
         (_SHELL_MODE_PANE, False),
+        (_SHELL_MODE_PANE, True),
+        (_INLINE_REVERSE_SEARCH_PANE, True),
         (_REWIND_PANE, False),
         (_SETTINGS_PANEL_PANE, False),
         (_TASK_DETAILS_PANE, False),
@@ -14432,6 +14571,8 @@ _WRAPPED_BTW_PANE = "\n".join(
         "inline-reverse-search",
         "model-picker",
         "shell-mode",
+        "shell-mode-after-preflight",
+        "inline-search-after-preflight",
         "rewind",
         "settings-panel",
         "task-details-panel",
@@ -14758,12 +14899,17 @@ def test_wait_for_claude_prompt_ready_fails_fast_on_a_terminal_dialog(
     assert sends == []
 
 
+@pytest.mark.parametrize(
+    "pane",
+    [_TASK_DETAILS_PANE, _SHELL_MODE_PANE, _INLINE_REVERSE_SEARCH_PANE],
+    ids=["panel", "shell-mode", "history-search"],
+)
 @pytest.mark.parametrize("timeout_s", [0.0, 0.2, 5.0])
 def test_wait_for_claude_prompt_ready_preserves_a_panel_that_will_not_close(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout_s: float
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout_s: float, pane: str
 ) -> None:
     """An ignored Escape preserves the terminal and cannot renew readiness's budget."""
-    sends = _fake_tmux(monkeypatch, [_TASK_DETAILS_PANE])
+    sends = _fake_tmux(monkeypatch, [pane])
     clock = _VirtualClock()
     monkeypatch.setattr(claude_native_bridge, "time", clock)
     expected_error = (
@@ -14771,7 +14917,7 @@ def test_wait_for_claude_prompt_ready_preserves_a_panel_that_will_not_close(
         if timeout_s
         else claude_native_bridge.ClaudePromptTimeout
     )
-    with pytest.raises(expected_error):
+    with pytest.raises(expected_error) as refusal:
         claude_native_bridge._wait_for_claude_prompt_ready(
             "/tmp/example/tmux.sock",
             "claude:0.0",
@@ -14779,6 +14925,9 @@ def test_wait_for_claude_prompt_ready_preserves_a_panel_that_will_not_close(
             bridge_dir=tmp_path,
             extend_for_slow_boot=False,
         )
+    if timeout_s and pane != _TASK_DETAILS_PANE:
+        assert isinstance(refusal.value, claude_native_bridge.ClaudeInputBoxOccupied)
+        assert refusal.value.surface == _occupying_surface(pane)
     assert (
         clock.monotonic()
         <= min(timeout_s, claude_native_bridge._OCCUPIED_INPUT_DISMISS_TIMEOUT_S)

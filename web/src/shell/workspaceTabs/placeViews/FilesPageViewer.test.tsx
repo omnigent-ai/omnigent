@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { type ComponentProps, type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Comment } from "@/hooks/useComments";
 import type { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import {
   downloadWorkspaceFile,
@@ -13,6 +14,8 @@ import {
 } from "@/hooks/useFileContent";
 import type { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { readFileViewPreferences, writeStickyScroll } from "@/lib/fileViewPreferences";
 import type { FileViewer } from "@/shell/FileViewer";
 import { useFileFinderStore } from "@/store/fileFinder";
@@ -29,6 +32,12 @@ vi.mock("@/hooks/useFileContent", () => ({
   downloadWorkspaceFile: vi.fn(),
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+const sessionComments = vi.hoisted(() => ({ data: undefined as Comment[] | undefined }));
+vi.mock("@/hooks/useComments", () => ({
+  useComments: (_sessionId: string, path?: string) => ({
+    data: sessionComments.data?.filter((comment) => comment.path === path),
+  }),
+}));
 const comparison = vi.hoisted(() => ({
   diff: { base: "head" } as ReturnType<typeof useComparisonFileDiff>,
   useDiff: vi.fn(),
@@ -103,6 +112,7 @@ function renderViewer(
 beforeEach(() => {
   captured.editor = null;
   captured.viewer = null;
+  sessionComments.data = undefined;
   comparison.useDiff.mockClear();
   vi.mocked(useFileContent).mockReset();
 });
@@ -124,6 +134,35 @@ describe("showsInFileViewer", () => {
 });
 
 describe("FilesPageViewer", () => {
+  it.each(["charts/sales.vl.json", "charts/sales.vega-lite.json"])(
+    "routes %s to the chart-capable viewer only while charts are on",
+    (path) => {
+      const content = '{"mark":"bar","data":{"values":[]}}';
+      vi.mocked(useFileContent).mockReturnValue({
+        isFetching: false,
+        data: file(path, content),
+      } as FileResult);
+      const chartViewer = (enabled: boolean) => (
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, features: { vega_lite_charts: enabled } }}
+        >
+          <FilesPageViewer conversationId="conv_1" path={path} active onClose={() => {}} />
+        </CapabilitiesProvider>
+      );
+      const { rerender } = render(chartViewer(false), { wrapper: Providers });
+      expect(screen.getByTestId("editor")).toHaveTextContent(content);
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+
+      rerender(chartViewer(true));
+      expect(screen.getByTestId("file-viewer")).toHaveTextContent(path);
+      expect(screen.queryByTestId("editor")).toBeNull();
+
+      rerender(chartViewer(false));
+      expect(screen.getByTestId("editor")).toHaveTextContent(content);
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+    },
+  );
+
   it("gives the app's viewer the diff under the session's comparison, and leaves the text editor out of it", () => {
     const diff = { base: "comparison", changed: true, deleted: false, query: {} } as ReturnType<
       typeof useComparisonFileDiff
@@ -327,6 +366,76 @@ describe("FilesPageViewer", () => {
     });
     captured.viewer!.onClose();
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks a text file's open comments in the editor, and opens a mark's thread on a click", () => {
+    const comment = (id: string, extra: Partial<Comment>): Comment => ({
+      id,
+      conversation_id: "conv_1",
+      path: "src/app.ts",
+      start_index: 6,
+      end_index: 7,
+      body: "Rename",
+      status: "draft",
+      created_at: 1,
+      updated_at: 1,
+      anchor_content: "a",
+      created_by: null,
+      ...extra,
+    });
+    sessionComments.data = [
+      comment("open", {}),
+      comment("addressed", { status: "addressed" }),
+      comment("review", {
+        anchor_metadata: {
+          pr_url: "https://github.example.com/o/r/pull/1",
+          side: "RIGHT",
+          line: 1,
+          start_line: null,
+          head_sha: "abc",
+          base_sha: "def",
+        },
+      }),
+      comment("other", { path: "src/other.ts" }),
+    ];
+    const onOpenComment = vi.fn();
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") }, { onOpenComment });
+
+    const options = captured.editor!.commentOptions!;
+    expect(options.comments.map((each) => each.id)).toEqual(["open"]);
+    expect(options.canComment).toBe(false);
+    act(() =>
+      options.onSetActiveSelection({ start_index: 0, end_index: 5, anchor_content: "const" }),
+    );
+    expect(onOpenComment).not.toHaveBeenCalled();
+    // The editor reports a click on a mark as the comment's range, without its ID.
+    act(() => options.onSetActiveSelection({ start_index: 6, end_index: 7, anchor_content: "a" }));
+    expect(onOpenComment).toHaveBeenCalledWith("open");
+  });
+
+  it("drops the marks and ignores a click on one while the file has unsaved edits", () => {
+    sessionComments.data = [
+      {
+        id: "open",
+        conversation_id: "conv_1",
+        path: "src/app.ts",
+        start_index: 6,
+        end_index: 7,
+        body: "Rename",
+        status: "draft",
+        created_at: 1,
+        updated_at: 1,
+        anchor_content: "a",
+        created_by: null,
+      },
+    ];
+    const onOpenComment = vi.fn();
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") }, { onOpenComment });
+    act(() => captured.editor!.onDirtyChange!(true));
+    const options = captured.editor!.commentOptions!;
+    expect(options.comments).toEqual([]);
+    act(() => options.onSetActiveSelection({ start_index: 6, end_index: 7, anchor_content: "a" }));
+    expect(onOpenComment).not.toHaveBeenCalled();
   });
 
   it("shows a text file at a linked comment's thread in the app's viewer, afresh for each comment", () => {

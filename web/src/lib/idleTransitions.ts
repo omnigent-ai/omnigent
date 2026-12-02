@@ -11,7 +11,7 @@
 // unarchiving diffs against real prior state, not a phantom transition.
 
 import type { Conversation } from "@/hooks/useConversations";
-import { isConversationMuted } from "@/lib/sessionMute";
+import { isConversationMuted, showsUnreadFor } from "@/lib/sessionMute";
 
 // Statuses that mean "the agent stopped working and is waiting on the
 // user" — the moment worth surfacing. "running" is excluded (still
@@ -87,8 +87,9 @@ export function detectNewElicitations(
  * flags as needing attention, including sessions that finished while this
  * window wasn't open.
  *
- * Muted sessions never count. Otherwise a session counts as unread when it is
- * NOT actively viewed (the window is
+ * Muted sessions never count, and output held for background work (see
+ * `showsUnreadFor`) counts once that work ends. Otherwise a session counts
+ * as unread when it is NOT actively viewed (the window is
  * focused AND it's the open conversation — the one suppression rule; a
  * blurred window means even the open conversation counts) AND either:
  *
@@ -119,7 +120,8 @@ export function computeUnreadBadgeIds(
     if (conversation.archived || isConversationMuted(conversation)) continue;
     if (windowFocused && conversation.id === activeId) continue;
     const awaiting = (conversation.pending_elicitations_count ?? 0) > 0;
-    if (awaiting || isUnseen(conversation.id, conversation.updated_at, conversation.status)) {
+    const unseen = isUnseen(conversation.id, conversation.updated_at, conversation.status);
+    if (awaiting || showsUnreadFor(conversation, unseen)) {
       unread.add(conversation.id);
     }
   }

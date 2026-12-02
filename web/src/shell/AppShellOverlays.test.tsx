@@ -82,7 +82,6 @@ async function renderOverlays(
     toggleRightPanel: vi.fn(),
     goToSession: vi.fn(),
     gridRoute: false,
-    allConversations: undefined,
     serverConversationId: "c1",
     updateOverlayHeight: 0,
   };

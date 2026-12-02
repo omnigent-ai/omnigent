@@ -84,7 +84,7 @@ function dragHandle(corner: HTMLElement, x: number, y: number, pressed: HTMLElem
   };
   corner.hasPointerCapture = () => captured;
   fireEvent.pointerDown(pressed, { pointerId: 1 });
-  fireEvent.pointerMove(corner, { pointerId: 1, clientX: x, clientY: y });
+  fireEvent.pointerMove(corner, { pointerId: 1, buttons: 1, clientX: x, clientY: y });
 }
 
 afterEach(() => {
@@ -215,7 +215,7 @@ describe("a split's divider corner", () => {
     expect(pane("b")).toHaveStyle({ top: "50%" });
     expect(corner.isConnected).toBe(true);
     // The drag goes on with the same handle, though the dividers no longer cross there.
-    fireEvent.pointerMove(corner, { pointerId: 1, clientX: 650, clientY: 150 });
+    fireEvent.pointerMove(corner, { pointerId: 1, buttons: 1, clientX: 650, clientY: 150 });
     expect(pane("c")).toHaveStyle({ left: "65%" });
     fireEvent.pointerUp(corner, { pointerId: 1 });
 
@@ -247,7 +247,7 @@ describe("a split's divider corner", () => {
     dragHandle(corner, 600, 350);
     // The last move and the release in one batch: nothing renders between them.
     act(() => {
-      fireEvent.pointerMove(corner, { pointerId: 1, clientX: 700, clientY: 400 });
+      fireEvent.pointerMove(corner, { pointerId: 1, buttons: 1, clientX: 700, clientY: 400 });
       fireEvent.pointerUp(corner, { pointerId: 1 });
     });
     expect(onResize).toHaveBeenCalledExactlyOnceWith(settled);
@@ -322,7 +322,7 @@ describe("a split's divider corner", () => {
     const [divider] = screen.getAllByTestId("terminal-split-divider");
     dragHandle(divider, 950, 250);
     expect(pane("a")).toHaveStyle({ width: "90%" });
-    fireEvent.pointerMove(divider, { pointerId: 1, clientX: 880, clientY: 250 });
+    fireEvent.pointerMove(divider, { pointerId: 1, buttons: 1, clientX: 880, clientY: 250 });
     expect(pane("a")).toHaveStyle({ width: "88%" });
     fireEvent.pointerUp(divider, { pointerId: 1 });
     expect(onResize).toHaveBeenCalledWith([{ path: [], ratio: 0.88 }]);
@@ -348,7 +348,7 @@ describe("a split's divider corner", () => {
     };
     rerender(promoted);
     expect(paneDividerDrag.dragging()).toBe(false);
-    fireEvent.pointerMove(root, { pointerId: 1, clientX: 800, clientY: 250 });
+    fireEvent.pointerMove(root, { pointerId: 1, buttons: 1, clientX: 800, clientY: 250 });
     fireEvent.pointerUp(root, { pointerId: 1 });
     expect(pane("b")).toHaveStyle({ width: "50%" });
     expect(onResize).not.toHaveBeenCalled();

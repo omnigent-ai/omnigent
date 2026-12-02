@@ -233,7 +233,7 @@ def test_generic_provider_delivers_effort_through_native_tool_turn(
         )
         monkeypatch.setattr(
             "omnigent.models.model_catalog.fetch_databricks_model_service_entries",
-            lambda *_: [entry],
+            lambda *_, **__: [entry],
         )
         monkeypatch.setattr("omnigent.models.model_catalog.catalog_model_entries", lambda *_: [])
     monkeypatch.setattr(

@@ -284,10 +284,10 @@ _FRAMEWORK_SKILL_GROUPS = {
     "workflow": "journal",
     "save-workflow": "journal",
     "import-memory": "memory",
-    "gadget": "gadgets",
+    "space": "spaces",
 }
 # These also need the server's workflows feature; the others follow their tool group alone
-# (the runner turns ``gadgets`` off for a server without gadgets).
+# (the runner turns ``spaces`` off for a server without spaces).
 WORKFLOW_FRAMEWORK_SKILLS = frozenset({"workflow", "save-workflow"})
 
 

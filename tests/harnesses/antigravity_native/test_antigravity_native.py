@@ -10,8 +10,11 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -62,6 +65,65 @@ def _stub_agy_binary(monkeypatch: pytest.MonkeyPatch) -> None:
         "omnigent.harnesses.antigravity_native.launch.agy_binary_path", lambda: "agy"
     )
     monkeypatch.setattr(_mod, "agy_binary_path", lambda: "agy")
+
+
+def test_remote_reconnect_refreshes_headers_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reattach refreshes the shared header mapping without blocking its loop."""
+    caller_thread = threading.get_ident()
+    header_reads: list[int] = []
+    prepared = _mod.PreparedAntigravityTerminal(
+        session_id="conv_existing",
+        terminal_id="terminal_agy_main",
+        bridge_dir=tmp_path / "bridge",
+        tmux_socket=None,
+        tmux_target=None,
+        reattached=True,
+    )
+
+    def remote_headers(*, server_url: str, host_id: str) -> dict[str, str]:
+        assert server_url == "https://example.com" and host_id == "host_local"
+        if header_reads:
+            assert threading.get_ident() != caller_thread, "reconnect auth blocked the event loop"
+        header_reads.append(1)
+        return {
+            "Authorization": f"Bearer token-{len(header_reads)}",
+            **({"old-selector": "remove-me"} if len(header_reads) == 1 else {}),
+        }
+
+    async def prepare(**kwargs: Any) -> _mod.PreparedAntigravityTerminal:
+        assert kwargs["session_id"] == prepared.session_id
+        assert kwargs["host_id"] == "host_local"
+        return prepared
+
+    async def attach(**kwargs: Any) -> None:
+        headers = kwargs["headers"]
+        await kwargs["recover"]()
+        assert kwargs["headers"] is headers
+        assert headers == {"Authorization": "Bearer token-2"}
+        await kwargs["recover"]()
+        assert headers == {"Authorization": "Bearer token-3"}
+
+    monkeypatch.setattr("omnigent.chat._remote_headers", remote_headers)
+    monkeypatch.setattr("omnigent.cli._ensure_host_daemon", lambda _url: None)
+    monkeypatch.setattr(
+        "omnigent.host.identity.load_or_create_host_identity",
+        lambda: SimpleNamespace(host_id="host_local"),
+    )
+    monkeypatch.setattr(_mod, "_resolve_session_id_for_resume", lambda **_kwargs: "conv_existing")
+    monkeypatch.setattr(_mod, "_prepare_antigravity_terminal_via_daemon", prepare)
+    monkeypatch.setattr(_mod, "_attach_terminal", attach)
+    _mod._run_with_remote_server(
+        "https://example.com",
+        tmp_path / "agent.yaml",
+        session_id="conv_existing",
+        resume_picker=False,
+        antigravity_args=(),
+        command="agy",
+        model=None,
+    )
+    assert len(header_reads) == 3
 
 
 async def test_launch_terminal_body_uses_ensure_native_terminal_not_bridge_inject() -> None:
