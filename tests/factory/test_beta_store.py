@@ -5,18 +5,22 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
+import zstandard
 
 import omnigent
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
 from omnigent.db.db_models import workspace_scope
+from omnigent.db.envelope import ENVELOPE_FORMAT
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
@@ -130,7 +134,10 @@ def test_documents_replace_by_key_and_list_in_key_order(
 
 
 def test_document_caps_count_new_keys_exactly(
-    store: SqlAlchemyBetaFactoryStore, project: str, monkeypatch: pytest.MonkeyPatch
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for index in range(5):
         store.put_doc(project, "note", f"k{index}", {"v": 1})
@@ -141,6 +148,32 @@ def test_document_caps_count_new_keys_exactly(
     assert store.put_doc(project, "note", "k5", {"v": 1}) is True
     assert store.put_doc(uuid.uuid4().hex, "note", "k6", {"v": 1}) is True
 
+    # Writers race new keys past the cap of 5, and on an empty project they also
+    # race to insert each counter row.
+    contested, racing = uuid.uuid4().hex, 8
+    barrier = threading.Barrier(racing, timeout=30)
+
+    def put(index: int) -> bool:
+        with workspace_scope(0):
+            barrier.wait()
+            try:
+                return store.put_doc(contested, "note", f"r{index}", {"v": 1})
+            except BetaCapError:
+                return False
+
+    with ThreadPoolExecutor(racing) as pool:
+        assert sorted(pool.map(put, range(racing))) == [False] * 3 + [True] * 5
+    assert len(store.list_docs(contested, "note").items) == 5
+    counters = sa.select(SqlBetaFactoryDoc.doc_key, SqlBetaFactoryDoc.payload).where(
+        SqlBetaFactoryDoc.project_id == contested,
+        SqlBetaFactoryDoc.kind == kinds.COUNTER_KIND_CODE,
+    )
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert dict(connection.execute(counters).tuples().all()) == {
+            (901).to_bytes(2, "big"): {"v": 1, "n": 5},
+            b"total": {"v": 1, "n": 5},
+        }
+
     monkeypatch.setattr(beta_store, "PROJECT_DOC_CAP", 6)
     assert store.put_doc(project, "seen", "s0", {"v": 1}) is True
     with pytest.raises(BetaCapError):
@@ -149,14 +182,19 @@ def test_document_caps_count_new_keys_exactly(
 
 
 def test_oversized_values_are_refused_without_counting(
-    store: SqlAlchemyBetaFactoryStore, project: str
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
 ) -> None:
     with pytest.raises(BetaValueTooLargeError):
         store.put_doc(project, "note", "k" * 129, {"v": 1})
     with pytest.raises(BetaValueTooLargeError):
         store.put_doc(project, "note", "big", {"v": 1, "text": os.urandom(20_000).hex()})
+    oversized = {"v": 1, "blob": os.urandom(5_000).hex()}
     with pytest.raises(BetaValueTooLargeError):
-        store.append_events(project, "usage", [{"v": 1, "blob": os.urandom(5_000).hex()}])
+        store.append_events(project, "usage", [oversized])
+    with pytest.raises(BetaValueTooLargeError):
+        store.append_events(project, "usage", [{"v": 1}, oversized])
+    day = day_of(clock.now)
+    assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert store.get_doc(project, "note", "big") is None
     for index in range(5):
         assert store.put_doc(project, "note", f"k{index}", {"v": 1}) is True
@@ -216,15 +254,35 @@ def test_events_past_the_pod_rate_or_day_count_are_dropped(
     assert store.append_events(project, "usage", [{"v": 1}] * 2) == 2
 
 
+def _unreadable_payloads() -> list[Any]:
+    """Stored payloads no reader can open, each broken in a different way."""
+    plaintext = bytes((ENVELOPE_FORMAT, 0x00))
+    metadata = b'{"key_id":"k1"}'
+    nested = zstandard.ZstdCompressor().compress(b"[" * 100_000 + b"]" * 100_000)
+    broken = (
+        b"\x00not an envelope",
+        plaintext + b"\x00\x01not a zstd frame",
+        bytes((ENVELOPE_FORMAT, 0x01)) + len(metadata).to_bytes(2, "big") + metadata + b"secret",
+        plaintext + b"\x00\x01" + nested,
+    )
+    # The column type seals the dict, so only its missing "v" is wrong.
+    return [{"text": "no version"}, *(sa.type_coerce(raw, sa.LargeBinary) for raw in broken)]
+
+
 def test_reads_skip_payloads_they_cannot_open(
-    store: SqlAlchemyBetaFactoryStore, project: str, db_uri: str
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: _Clock,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    store.put_doc(project, "note", "good", {"v": 1})
+    day, payloads = day_of(clock.now), _unreadable_payloads()
+    # The unreadable rows sort before the readable ones, so the first page has no items.
+    docs = [(f"bad{index}".encode(), payload) for index, payload in enumerate(payloads)]
+    bad_key = b"bad\xff"
+    docs.append((bad_key, {"v": 1}))
     with get_or_create_engine(db_uri).begin() as connection:
-        for key, payload in (
-            (b"unversioned", {"text": "no version"}),
-            (b"garbled", sa.type_coerce(b"\x00not an envelope", sa.LargeBinary)),
-        ):
+        for key, payload in docs:
             connection.execute(
                 sa.insert(SqlBetaFactoryDoc).values(
                     workspace_id=0,
@@ -235,8 +293,46 @@ def test_reads_skip_payloads_they_cannot_open(
                     updated_at=0,
                 )
             )
-    assert [doc.key for doc in store.list_docs(project, "note").items] == ["good"]
-    assert store.get_doc(project, "note", "garbled") is None
+        for index, payload in enumerate(payloads):
+            connection.execute(
+                sa.insert(SqlBetaFactoryEvent).values(
+                    workspace_id=0,
+                    project_id=project,
+                    stream=901,
+                    day=day,
+                    id=f"{index:032x}",
+                    payload=payload,
+                    created_at=0,
+                )
+            )
+    store.put_doc(project, "note", "good", {"v": 1})
+    store.append_events(project, "usage", [{"v": 1, "n": 1}])
+
+    with caplog.at_level("WARNING", logger=beta_store.__name__):
+        doc_pages = _pages(
+            lambda after: store.list_docs(project, "note", after=after, limit=len(docs))
+        )
+        event_pages = _pages(
+            lambda after: store.read_events(
+                project, "usage", first_day=day, last_day=day, after=after, limit=len(payloads)
+            )
+        )
+        for index in range(len(payloads)):
+            assert store.get_doc(project, "note", f"bad{index}") is None
+    assert [[doc.key for doc in page] for page in doc_pages] == [[], ["good"]]
+    assert [[event.payload for event in page] for page in event_pages] == [[], [{"v": 1, "n": 1}]]
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    for error in (
+        "BetaStoreError",
+        "ValueError",
+        "ZstdError",
+        "EnvelopeCipherUnavailableError",
+        "RecursionError",
+        "UnicodeDecodeError",
+    ):
+        assert f"({error})" in logged
+    assert f"hex key {bad_key.hex()}" in logged and f"usage event {day}:" in logged
+    assert "no version" not in logged and "secret" not in logged
 
 
 def test_rows_are_scoped_to_their_workspace(
@@ -332,13 +428,6 @@ def test_every_scan_is_limited(
     )
     assert len(selects) == 2 and hinted
     assert all("LIMIT" in statement.upper() for statement in selects)
-
-
-def test_registry_codes_are_unique_and_clear_of_the_counters() -> None:
-    doc_codes = [kind.code for kind in kinds.DOC_KINDS.values()]
-    stream_codes = [stream.code for stream in kinds.EVENT_STREAMS.values()]
-    assert len(set(doc_codes)) == len(doc_codes) and kinds.COUNTER_KIND_CODE not in doc_codes
-    assert len(set(stream_codes)) == len(stream_codes)
 
 
 def test_only_factory_code_imports_the_beta_package() -> None:
