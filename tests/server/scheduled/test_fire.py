@@ -61,6 +61,7 @@ from omnigent.server.scheduled.fire import (
     build_busy_until,
     build_on_fire,
     build_run_now,
+    build_session_busy,
 )
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 from omnigent.server.scheduled.source_session import (
@@ -2751,15 +2752,22 @@ async def test_run_now_missing_row_is_noop(row) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_now_rechecks_deleted_state_before_session_creation() -> None:
-    store = SequencedScheduledTaskStore([_task(), _task(state="deleted")])
+@pytest.mark.parametrize("retargeted", [False, True])
+async def test_run_now_rechecks_deleted_state_before_session_creation(retargeted) -> None:
+    original = _task(session_mode="continue", session_id="session-original")
+    changed = (
+        _task(session_mode="continue", session_id="session-changed")
+        if retargeted
+        else _task(state="deleted", session_mode="continue", session_id="session-original")
+    )
+    store = SequencedScheduledTaskStore([original, changed])
     conversations = FakeConversationStore()
 
     async def launch(conv, task):
         pytest.fail("a deleted task must not launch a runner")
 
     run_now = build_run_now(_deps(store, conversation_store=conversations), launch_dispatch=launch)
-    assert await run_now(0, "task_1") is True
+    assert await run_now(0, "task_1", authorized_session_id="session-original") is True
     await _drain()
     assert conversations.created == []
     assert store.runs == []
@@ -3482,15 +3490,30 @@ async def test_continue_starts_a_new_session_when_the_old_one_was_deleted() -> N
 
 
 @pytest.mark.asyncio
-async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session() -> None:
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session(scoped) -> None:
     """A reminder belongs to its session: with the session gone, nothing runs elsewhere."""
     conv_store = _ExistingConversationStore()  # conv_prev is gone
     reminder = _continuing_task(
         rrule="FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=12;BYHOUR=23;BYMINUTE=0;BYSECOND=0;COUNT=1"
     )
+    if scoped:
+        reminder = _continuing_task()
     store = FakeScheduledTaskStore(rows={"task_1": reminder})
 
-    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+    if scoped:
+        launched = []
+
+        async def launch(conv, task):
+            launched.append(conv)
+
+        run_now = build_run_now(
+            _deps(store, conversation_store=conv_store), launch_dispatch=launch
+        )
+        assert await run_now(0, "task_1", authorized_session_id=reminder.session_id)
+        await _drain()
+    else:
+        launched = await _fire_once(_deps(store, conversation_store=conv_store))
 
     assert launched == []
     assert conv_store.created == []
@@ -3500,8 +3523,9 @@ async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session() 
         ("failed", "continued_session_missing")
     ]
     # It has no next run, so the hint for recurring tasks would mislead.
-    assert "next run" not in store.runs[0]["error"]
-    assert "set a new reminder" in store.runs[0]["error"]
+    if not scoped:
+        assert "next run" not in store.runs[0]["error"]
+        assert "set a new reminder" in store.runs[0]["error"]
 
 
 @pytest.mark.asyncio
@@ -5673,6 +5697,43 @@ async def test_a_busy_session_is_checked_again_later(
     assert await check(task, due) == (None if wait_seconds is None else due + wait_seconds)
 
 
+@pytest.mark.parametrize(
+    ("session_mode", "live_status", "pending", "busy"),
+    [
+        pytest.param("new", "running", None, False, id="new-session-each-run"),
+        pytest.param("continue", "running", None, True, id="turn-in-progress"),
+        pytest.param("continue", "idle", 1, True, id="waiting-on-approval"),
+        pytest.param("continue", "idle", 0, False, id="idle"),
+        pytest.param("continue", None, None, False, id="session-gone"),
+    ],
+)
+async def test_a_continued_session_is_busy_while_it_works_or_waits_on_its_owner(
+    session_mode, live_status, pending, busy
+) -> None:
+    now = 1_800_003_600
+    session_id = "sess_overlap_check"
+    activity = (
+        {}
+        if live_status is None
+        else {
+            session_id: SessionActivity(
+                now - 60,
+                live_status=live_status,
+                pending_elicitation_count=pending,
+                runner_id="runner_overlap_check",
+            )
+        }
+    )
+    conversation_store = Mock(get_session_activity=Mock(return_value=activity))
+    check = build_session_busy(_deps(Mock(), conversation_store=conversation_store))
+    task = _task(
+        session_mode=session_mode,
+        session_id=session_id if session_mode == "continue" else None,
+        next_run_at=now,
+    )
+    assert await check(task) is busy
+
+
 async def test_a_trigger_without_a_session_yet_polls_now() -> None:
     due = 1_800_003_600
     check = _busy_until_check("running", due - 60)
@@ -5760,3 +5821,24 @@ async def test_an_idle_session_is_polled_two_quiet_minutes_after_its_last_change
     check = _busy_until_check("idle", due - 5 * 60, updated_at=due - seconds_since_change)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
     assert await check(task, due) == (None if wait_seconds is None else due + wait_seconds)
+
+
+def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
+    """A /loop tick is the prompt itself, labelled for the transcript; an agent's stays hidden."""
+    loop = _task(
+        kind="timer", name="Loop: check CI", prompt="check CI", rrule="FREQ=SECONDLY;INTERVAL=300"
+    )
+    assert fire_mod._task_event(loop).data == {
+        "role": "user",
+        "origin": "loop",
+        "content": [{"type": "input_text", "text": "check CI"}],
+    }
+    wake = "[System: timer task_1 fired]\nnote: 'check CI'"
+    agent = _task(
+        kind="timer", name="Timer: check CI", prompt=wake, rrule="FREQ=SECONDLY;INTERVAL=300"
+    )
+    assert fire_mod._task_event(agent).data == {
+        "role": "user",
+        "is_meta": True,
+        "content": [{"type": "input_text", "text": wake}],
+    }

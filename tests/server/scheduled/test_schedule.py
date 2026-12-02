@@ -245,3 +245,54 @@ def test_a_rule_a_timer_never_saves_is_invalid(task, rule: str) -> None:
         timer_interval(rule)
     # The scheduler finds no firing for it instead of failing the poll.
     assert next_scheduled_time(replace(task, kind="timer", rrule=rule), _ANCHOR) is None
+
+
+def test_retries_of_an_occurrence_count_up_from_its_original_key() -> None:
+    from omnigent.server.scheduled.schedule import (
+        original_trigger_key,
+        retry_attempt,
+        retry_trigger_key,
+        trigger_kind,
+    )
+
+    first = retry_trigger_key("schedule:1700000000")
+    second = retry_trigger_key(first)
+    assert (first, second) == ("retry:1:schedule:1700000000", "retry:2:schedule:1700000000")
+    assert retry_trigger_key("manual:abc") == "retry:1:manual:abc"
+    assert [original_trigger_key(key) for key in ("manual:abc", first, second)] == [
+        "manual:abc",
+        "schedule:1700000000",
+        "schedule:1700000000",
+    ]
+    assert [trigger_kind(key) for key in ("schedule:1", "manual:abc", second, "other")] == [
+        "schedule",
+        "manual",
+        "retry",
+        None,
+    ]
+    assert [retry_attempt(key) for key in ("schedule:1", "manual:abc", None, first, second)] == [
+        0,
+        0,
+        0,
+        1,
+        2,
+    ]
+
+
+@pytest.mark.parametrize("session_id", [None, "a" * 32])
+def test_manual_requests_keep_their_authorized_session_through_retries(session_id) -> None:
+    from omnigent.server.scheduled.schedule import (
+        manual_session_id,
+        manual_trigger_key,
+        retry_trigger_key,
+        trigger_kind,
+    )
+
+    key = manual_trigger_key(session_id)
+    assert key != manual_trigger_key(session_id)
+    assert trigger_kind(key) == "manual"
+    for _ in range(3):
+        assert manual_session_id(key) == session_id
+        assert len(key) < 256
+        key = retry_trigger_key(key)
+    assert manual_session_id("schedule:100") is None
