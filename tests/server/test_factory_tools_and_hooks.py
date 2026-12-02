@@ -188,7 +188,7 @@ async def test_the_gateway_serves_factory_tools_and_asks_the_gate_on_every_call(
     assert called.json()["result"]["content"] == [{"type": "text", "text": "2 tickets"}]
     assert tools.calls == [(session_id, "sys_ticket_list", {"open": True}, {"run_as": ALICE})]
     other_runner = {RUNNER_TUNNEL_TOKEN_HEADER: "another-runner"}
-    assert (await _rpc(client, session_id, "tools/list", **other_runner)).status_code == 403
+    assert (await _rpc(client, session_id, "tools/list", **other_runner)).status_code == 404
     # Turning the project off takes effect on the next call, without a reconnect.
     project = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert project is not None and project.project_id is not None

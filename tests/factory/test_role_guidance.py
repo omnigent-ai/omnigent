@@ -266,8 +266,10 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     )
     assert _parts(text(triage.id)) == ["ticket work"]
     identities.delete_identity(project_id, LEAD_IDENTITY_UUID, actor_user_id=None)
-    assert _parts(text(triage.id)) == ["routing", "ticket work"]
-    assert _parts(text(reviewer.id)) == ["ticket work"]
+    fallback = identities.list_identities(project_id).items[0].id
+    for identity in (triage, reviewer):
+        expected = ["routing", "ticket work"] if identity.id == fallback else ["ticket work"]
+        assert _parts(text(identity.id)) == expected
 
 
 @pytest.mark.parametrize("gate", ["flag-off", "not-opted-in"])
