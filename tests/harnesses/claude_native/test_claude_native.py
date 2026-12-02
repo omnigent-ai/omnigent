@@ -3424,9 +3424,12 @@ async def test_ensure_local_claude_resume_transcript_returns_none_when_no_record
 
 
 @pytest.mark.asyncio
-async def test_fetch_resume_items_retries_smaller_pages_on_5xx() -> None:
+@pytest.mark.parametrize("status_code", [499, 500])
+async def test_fetch_resume_items_retries_smaller_pages_on_unavailable_history(
+    status_code: int,
+) -> None:
     """
-    A 5xx on a large item page retries at smaller page sizes.
+    A cancelled upstream call or 5xx retries the page at a smaller size.
 
     A deployed backend can fail reading one oversized page of a big
     conversation while serving the same rows fine at smaller page sizes.
@@ -3441,7 +3444,7 @@ async def test_fetch_resume_items_retries_smaller_pages_on_5xx() -> None:
         limit = int(request.url.params["limit"])
         requested_limits.append(limit)
         if limit > 400:
-            return httpx.Response(500, json={"error": {"code": "internal_error"}})
+            return httpx.Response(status_code, json={"error": {"code": "unavailable"}})
         after = request.url.params.get("after")
         start = int(after) + 1 if after is not None else 0
         page = [
@@ -3508,11 +3511,13 @@ async def test_fetch_resume_items_retries_smaller_pages_on_dropped_connection() 
 
 
 @pytest.mark.asyncio
-async def test_fetch_resume_items_retries_throttled_page(
+@pytest.mark.parametrize("status_code", [429, 499])
+async def test_fetch_resume_items_retries_only_the_failed_page(
     monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
 ) -> None:
     """
-    A 429 on an item page waits and retries that page at the same size.
+    A throttled or cancelled read retains its cursor until the page succeeds.
 
     After a mass runner reconnect the server throttles the history reads of
     every re-initializing session. Treating that as a contract error dropped
@@ -3526,9 +3531,9 @@ async def test_fetch_resume_items_retries_throttled_page(
         limit = int(request.url.params["limit"])
         after = request.url.params.get("after")
         requested.append((after, limit))
-        if after == "9" and requested.count((after, limit)) == 1:
+        if after == "9" and sum(cursor == "9" for cursor, _ in requested) == 1:
             return httpx.Response(
-                429,
+                status_code,
                 headers={"Retry-After": "2"},
                 json={"error_code": "RESOURCE_EXHAUSTED"},
             )
@@ -3551,23 +3556,30 @@ async def test_fetch_resume_items_retries_throttled_page(
         items = await claude_native._fetch_all_session_items_for_claude_resume(client, "conv_abc")
 
     assert [item["id"] for item in items] == [str(i) for i in range(total)]
-    # Only the throttled page is repeated, honoring Retry-After, and the page
-    # size is kept: throttling is not a sign the page was too large.
     limit = claude_native._CLAUDE_RESUME_ITEMS_PAGE_LIMIT
-    assert requested == [(None, limit), ("9", limit), ("9", limit), ("19", limit)]
-    assert sleeps == [2.0]
+    recovered_limit = limit if status_code == 429 else limit // 2
+    assert requested == [
+        (None, limit),
+        ("9", limit),
+        ("9", recovered_limit),
+        ("19", recovered_limit),
+    ]
+    assert sleeps == ([2.0] if status_code == 429 else [])
 
 
 @pytest.mark.asyncio
-async def test_fetch_resume_items_raises_on_4xx_without_retry() -> None:
-    """A 4xx is a contract error: raise immediately, no page-size retry."""
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404, 409, 422])
+async def test_fetch_resume_items_raises_on_permanent_rejection_without_retry(
+    status_code: int,
+) -> None:
+    """A permanent rejection raises immediately, without a page-size retry."""
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         del request
         calls += 1
-        return httpx.Response(404, json={"error": {"code": "not_found"}})
+        return httpx.Response(status_code, json={"error": {"code": "rejected"}})
 
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport, base_url="https://example.com") as client:
@@ -3578,17 +3590,18 @@ async def test_fetch_resume_items_raises_on_4xx_without_retry() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fetch_resume_items_raises_when_5xx_persists_at_floor() -> None:
-    """A backend that 500s even at the smallest page size still raises."""
+@pytest.mark.parametrize("status_code", [499, 500])
+async def test_fetch_resume_items_raises_when_unavailable_at_floor(status_code: int) -> None:
+    """Unavailable history at the smallest page size still raises."""
     requested_limits: list[int] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requested_limits.append(int(request.url.params["limit"]))
-        return httpx.Response(500, json={"error": {"code": "internal_error"}})
+        return httpx.Response(status_code, json={"error": {"code": "unavailable"}})
 
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport, base_url="https://example.com") as client:
-        with pytest.raises(click.ClickException):
+        with pytest.raises(claude_native._ResumeHistoryUnavailableError, match=str(status_code)):
             await claude_native._fetch_all_session_items_for_claude_resume(client, "conv_abc")
 
     # Degraded down to the floor, then gave up — bounded, no infinite loop.
@@ -3597,7 +3610,7 @@ async def test_fetch_resume_items_raises_when_5xx_persists_at_floor() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [500, 429])
+@pytest.mark.parametrize("status_code", [500, 429, 499])
 @pytest.mark.parametrize("resume_copy", [False, True])
 async def test_resume_transcript_falls_back_to_local_file_when_history_unfetchable(
     tmp_path: Path,
@@ -3716,9 +3729,11 @@ async def test_resume_transcript_ignores_binary_local_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 403, 404])
 async def test_resume_transcript_ignores_local_file_on_4xx(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
 ) -> None:
     """
     A 4xx contract error never falls back to a local transcript.
@@ -3737,7 +3752,7 @@ async def test_resume_transcript_ignores_local_file_on_4xx(
 
     def handler(request: httpx.Request) -> httpx.Response:
         del request
-        return httpx.Response(404, json={"error": {"code": "not_found"}})
+        return httpx.Response(status_code, json={"error": {"code": "rejected"}})
 
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport, base_url="https://example.com") as client:
@@ -3751,9 +3766,11 @@ async def test_resume_transcript_ignores_local_file_on_4xx(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [499, 500])
 async def test_resume_transcript_raises_when_history_unfetchable_and_no_local_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
 ) -> None:
     """No server history and no local transcript → the failure surfaces."""
     projects = tmp_path / "projects"
@@ -3761,11 +3778,11 @@ async def test_resume_transcript_raises_when_history_unfetchable_and_no_local_fi
 
     def handler(request: httpx.Request) -> httpx.Response:
         del request
-        return httpx.Response(500, json={"error": {"code": "internal_error"}})
+        return httpx.Response(status_code, json={"error": {"code": "unavailable"}})
 
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport, base_url="https://example.com") as client:
-        with pytest.raises(click.ClickException):
+        with pytest.raises(claude_native._ResumeHistoryUnavailableError, match=str(status_code)):
             await claude_native._ensure_local_claude_resume_transcript(
                 client,
                 session_id="conv_abc",
