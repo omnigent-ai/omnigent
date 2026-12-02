@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -180,19 +181,46 @@ async def test_a_gated_off_project_delete_runs_no_factory_query(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["on", "off"], ids=["turned-on", "turned-off"])
 async def test_deleting_a_factory_project_removes_its_data_first(
-    client_for: Any, db_uri: str, beta_doc_kind: str, namespace: str
+    client_for: Any,
+    db_uri: str,
+    beta_doc_kind: str,
+    namespace: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _, client = client_for("factory")
+    app, client = client_for("factory")
     project_id, other_id = await _create_project(client), await _create_project(client)
     for target in (project_id, other_id):
         _seed(db_uri, target, namespace=namespace)
-    assert all(_factory_rows(db_uri, project_id).values())
+    before = _factory_rows(db_uri, project_id)
+    assert all(before.values())
 
-    response = await client.delete(f"/v1/projects/{project_id}")
+    release = threading.Event()
+    called = False
+
+    def unavailable(*args, **kwargs):
+        nonlocal called
+        called = True
+        if namespace == "on":
+            release.wait(5)
+        raise RuntimeError("beta unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.state.factory.beta, "delete_project", unavailable)
+        try:
+            response = await asyncio.wait_for(
+                client.delete(f"/v1/projects/{project_id}"), timeout=1
+            )
+        finally:
+            release.set()
+    assert not called
 
     assert response.status_code == 200
     assert (await client.get(f"/v1/projects/{project_id}")).status_code == 404
-    # A project that was turned off still leaves nothing behind; other projects keep theirs.
+    # Core deletion commits independently; the leased sweep removes beta rows later.
+    remaining = _factory_rows(db_uri, project_id)
+    assert remaining.pop("beta_factory_docs") == before["beta_factory_docs"]
+    assert set(remaining.values()) == {0}
+    await asyncio.to_thread(app.state.factory._retention_run, "delete-test")
     assert set(_factory_rows(db_uri, project_id).values()) == {0}
     assert all(_factory_rows(db_uri, other_id).values())
 
@@ -272,11 +300,16 @@ async def test_beta_retention_starts_only_where_factory_is_on_deployment_wide(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("features", "started"), [("", False), ("factory", True)])
+@pytest.mark.parametrize(
+    ("features", "started"), [("", False), ("factory", True), ("pilot", True)]
+)
 async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
     runtime_init: None, db_uri: str, tmp_path: Path, features: str, started: bool
 ) -> None:
-    app = _app(db_uri, tmp_path, features)
+    app = _app(db_uri, tmp_path, "" if features == "pilot" else features)
+    if features == "pilot":
+        app.state.feature_flags = _PilotOnlyFlags()
+        app.state.factory_background_gate = lambda: True
     async with app.router.lifespan_context(app):
         task = app.state.factory_retention_task
         assert (task is not None) is started

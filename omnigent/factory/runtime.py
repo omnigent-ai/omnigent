@@ -940,9 +940,8 @@ class FactoryRuntime:
 
         It runs when Factory is on for the owner and the project has a Factory
         namespace, whether or not it's turned on, so a project that was turned off
-        leaves no rows behind. Each store is cleared in bounded batches; beta rows a
-        call doesn't reach are left to the deleted-project sweep. The beta gate closes
-        for the project first, and every kind's cleaner runs before its own rows go.
+        leaves no core rows behind. Beta rows are removed by the deleted-project
+        sweep, so beta latency and failures never enter this request.
 
         :returns: ``False`` when tickets remain after this call's batches, so the
             caller must keep the project row and try again; otherwise ``True``.
@@ -959,9 +958,6 @@ class FactoryRuntime:
         self.seen.delete_project(project.id, self._grantees(project))
         self._access_provider.on_project_deleted(project)
         self._remember(project.id, None)
-        from omnigent.factory.beta import cleanup
-
-        cleanup.delete_project(self.beta, project.id, max_batches=PROJECT_DELETE_MAX_BATCHES)
         return True
 
     def _grantees(self, project: Project) -> list[str]:
