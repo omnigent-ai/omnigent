@@ -1,13 +1,51 @@
-"""Shared helpers for bounded HTTP retry delays."""
+"""Bounded HTTP read retries and retry-delay helpers."""
 
 from __future__ import annotations
 
+import asyncio
 import math
 import random
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from typing import Any
 
 import httpx
+
+_TRANSIENT_READ_STATUSES = frozenset({408, 429, 499, 500, 502, 503, 504})
+_sleep = asyncio.sleep
+
+
+async def get_with_transient_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    delays_s: tuple[float, ...] = (0.5, 1.0, 2.0),
+    max_retry_after_s: float = 2.0,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Retry an idempotent GET within a bounded schedule, returning its final response.
+
+    Authentication and missing-resource responses stop immediately. Cancellation
+    propagates; exhausted transport failures retain their original exception.
+    ``Retry-After`` pauses use the same bounded policy as native launch requests.
+    """
+    for attempt in range(len(delays_s) + 1):
+        response: httpx.Response | None = None
+        try:
+            response = await client.get(url, **kwargs)
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+            if attempt == len(delays_s):
+                raise
+        else:
+            if response.status_code not in _TRANSIENT_READ_STATUSES or attempt == len(delays_s):
+                return response
+        delay = delays_s[attempt]
+        if response is not None:
+            delay = bounded_retry_after_seconds(
+                response, fallback=delay, max_delay=max_retry_after_s
+            )
+        await _sleep(delay)
+    raise AssertionError("unreachable GET retry state")
 
 
 def bounded_retry_after_seconds(
