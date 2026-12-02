@@ -68,6 +68,12 @@ export function bulkSessionCommands(facts: BulkSessionFacts): BulkSessionCommand
   const listedIf = (listed: boolean, availability: CommandAvailability) =>
     listed ? availability : HIDDEN;
   const noneOwned = facts.owned === 0 ? BULK_NONE_OWNED_REASON : null;
+  const pinBlocked = (): string | null => {
+    if (facts.pinSaving) return PIN_SAVING_REASON;
+    if (facts.pinnable === 0) return BULK_NONE_PINNABLE_REASON;
+    if (facts.atPinCapacity) return PIN_CAPACITY_REASON;
+    return null;
+  };
   return [
     {
       id: "mark-read",
@@ -87,15 +93,7 @@ export function bulkSessionCommands(facts: BulkSessionFacts): BulkSessionCommand
     {
       id: "pin",
       label: "Pin selected",
-      availability: unlessBusy(
-        facts.pinSaving
-          ? PIN_SAVING_REASON
-          : facts.pinnable === 0
-            ? BULK_NONE_PINNABLE_REASON
-            : facts.atPinCapacity
-              ? PIN_CAPACITY_REASON
-              : null,
-      ),
+      availability: unlessBusy(pinBlocked()),
       destructive: false,
     },
     {

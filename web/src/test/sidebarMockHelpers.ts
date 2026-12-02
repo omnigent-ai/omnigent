@@ -31,6 +31,7 @@ export function conversationHooksMock() {
       mutate: vi.fn(),
       mutateAsync: vi.fn(() => Promise.resolve({})),
     }),
+    usePinSessions: () => vi.fn(() => Promise.resolve()),
     useReorderPinnedConversations: () => ({ mutate: vi.fn() }),
     useSetConversationMuted: () => ({ mutate: setConversationMutedMock }),
     setConversationPinned: vi.fn(() => Promise.resolve({})),

@@ -668,7 +668,7 @@ drawer, then drag it. Ordering → Custom in the filter menu keeps the order sho
 
 **Bulk selection:** select several rows in the sidebar, then use the selection
 actions (mark as read or unread, pin, archive, unarchive, delete). Pin skips nested
-members and keeps the selected sessions' list order in Pinned. Deleting sessions
+members, keeps the selected sessions' list order in Pinned and stops at the pin limit. Deleting sessions
 automations run from names those automations and deletes them first.
 With `quick_pick_palette` on, ⌘K offers Select all sessions and Deselect all sessions while
 selecting, and the selection bar's actions greyed as its buttons are; archiving
@@ -1069,7 +1069,8 @@ plain `uv run pytest`, which starts a private server for the test.
 - **`pin`:**
   `tests/e2e_ui/sessions/test_sidebar_pin_unpin.py::test_unpin_moves_session_back_to_recent`
 - **`pin`, bulk selection:** coverage in
-  `web/src/shell/Sidebar.selectionPaletteCommands.test.tsx`, without a browser test.
+  `web/src/shell/Sidebar.selectionPaletteCommands.test.tsx` and
+  `web/src/hooks/useConversations.test.ts`, without a browser test.
   Select two sessions, choose Pin in the selection bar, and expect both under
   Pinned in their list order and selection mode to close.
 - **`pin-undo`, sidebar row:**

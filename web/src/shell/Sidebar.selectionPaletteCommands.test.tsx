@@ -20,7 +20,7 @@ vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 const writes = vi.hoisted(() => ({
   move: { mutate: vi.fn(), isPending: false, isError: false },
   archive: { mutate: vi.fn(), isPending: false, isError: false },
-  pin: vi.fn((_variables: { id: string; pinned: boolean }) => Promise.resolve({})),
+  pin: vi.fn((_ids: readonly string[]) => Promise.resolve()),
 }));
 vi.mock("@/hooks/useConversations", async () => {
   const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
@@ -28,7 +28,7 @@ vi.mock("@/hooks/useConversations", async () => {
     ...conversationHooksMock(),
     useBulkMoveToProject: () => writes.move,
     useBulkArchiveConversations: () => writes.archive,
-    useTogglePinnedConversation: () => ({ mutate: vi.fn(), mutateAsync: writes.pin }),
+    usePinSessions: () => writes.pin,
     useProjects: () => ({ data: [{ id: "p1", name: "Payments", icon: null }] }),
   };
 });
@@ -204,40 +204,33 @@ describe("Sidebar selection in ⌘K", () => {
     expect(screen.getByTestId("location").textContent).toBe("/c/conv_c");
   });
 
-  it("pins the selection from the bar's Pin one at a time, top-down so Pinned keeps the sidebar's order", async () => {
-    let finishFirstPin = () => {};
-    writes.pin.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finishFirstPin = () => resolve({});
-        }),
-    );
+  it.each([
+    ["the bar's Pin", () => fireEvent.click(screen.getByTestId("bulk-pin"))],
+    ["⌘K's Pin selected", () => act(() => command("Pin selected").run())],
+  ])("pins the selection in the sidebar's order from %s and closes selection", async (_, pin) => {
     renderSidebar({ features: QUICK_PICK });
     await screen.findByRole("link", { name: /Alpha/ });
     startSelecting();
-    fireEvent.click(screen.getByRole("link", { name: /Alpha/ }));
     fireEvent.click(screen.getByRole("link", { name: /Gamma/ }));
-    fireEvent.click(screen.getByTestId("bulk-pin"));
+    fireEvent.click(screen.getByRole("link", { name: /Alpha/ }));
+    pin();
 
     expect(screen.getByRole("button", { name: "Select sessions" })).toBeTruthy();
-    expect(writes.pin.mock.calls).toEqual([[{ id: "conv_a", pinned: true }]]);
-    await act(async () => finishFirstPin());
-    expect(writes.pin.mock.calls).toEqual([
-      [{ id: "conv_a", pinned: true }],
-      [{ id: "conv_c", pinned: true }],
-    ]);
+    expect(writes.pin.mock.calls).toEqual([[["conv_a", "conv_c"]]]);
   });
 
-  it("stops pinning the selection from Pin selected once a pin is refused", async () => {
-    writes.pin.mockRejectedValueOnce(new Error("You can pin up to 30 sessions."));
+  it("leaves a nested session out of Pin selected, as its row offers no Pin", async () => {
+    const family = { id: "family", representative_id: "conv_a", pinned: false };
+    const page = conversationPage([{ ...ROWS[0], family }, { ...ROWS[1], family }, ROWS[2]]);
+    vi.mocked(useConversations).mockImplementation(() => page);
     renderSidebar({ features: QUICK_PICK });
     await screen.findByRole("link", { name: /Alpha/ });
     startSelecting();
-    fireEvent.click(screen.getByRole("link", { name: /Alpha/ }));
-    fireEvent.click(screen.getByRole("link", { name: /Beta/ }));
-    await act(async () => command("Pin selected").run());
+    act(() => command("Select all sessions").run());
+    expect(selectedCount()).toBe("3 selected");
+    fireEvent.click(screen.getByTestId("bulk-pin"));
 
-    expect(writes.pin.mock.calls).toEqual([[{ id: "conv_a", pinned: true }]]);
+    expect(writes.pin.mock.calls).toEqual([[["conv_a", "conv_c"]]]);
   });
 
   it("names the selection in each action's ID, so an action picked before it changed does nothing", async () => {

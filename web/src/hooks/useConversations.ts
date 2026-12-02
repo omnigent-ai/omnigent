@@ -2084,6 +2084,28 @@ function patchPinnedCaches(
   });
 }
 
+// The pins the pin cap counts: the cached Pinned list plus pins kept only on this device.
+function countedPinIds(
+  queryClient: QueryClient,
+  includeShared: boolean,
+  viewerId: string | null,
+): Set<string> {
+  const cachedPins = queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY);
+  return new Set([
+    ...(cachedPins?.conversations
+      .filter(isPinOrderUnit)
+      .filter((row) => includeShared || sessionVisibility(row, viewerId) === "mine")
+      .map((row) => row.id) ?? []),
+    ...readPinnedConversationIds().filter((pinId) => {
+      const row = findCachedConversationRow(queryClient, pinId);
+      return includeShared || (row && sessionVisibility(row, viewerId) === "mine");
+    }),
+  ]);
+}
+
+const pinCapMessage = (pinCap: number) =>
+  `You can pin up to ${pinCap} sessions. Unpin a session first.`;
+
 /**
  * Pin / unpin a session via `PATCH /v1/sessions/{id}` (the `omnigent.pinned`
  * label). Overlays only the `labels` field onto cached rows and patches the
@@ -2169,20 +2191,9 @@ export function useTogglePinnedConversation() {
         showToast(message);
         throw new Error(message);
       }
-      const cachedPins =
-        queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY);
-      const pinIds = new Set([
-        ...(cachedPins?.conversations
-          .filter(isPinOrderUnit)
-          .filter((row) => includeShared || sessionVisibility(row, viewerId) === "mine")
-          .map((row) => row.id) ?? []),
-        ...readPinnedConversationIds().filter((pinId) => {
-          const row = findRow(pinId);
-          return includeShared || (row && sessionVisibility(row, viewerId) === "mine");
-        }),
-      ]);
+      const pinIds = countedPinIds(queryClient, includeShared, viewerId);
       if (pinned && !pinIds.has(id) && pinIds.size >= pinCap) {
-        const message = `You can pin up to ${pinCap} sessions. Unpin a session first.`;
+        const message = pinCapMessage(pinCap);
         showToast(message);
         throw new Error(message);
       }
@@ -2247,6 +2258,37 @@ export function useTogglePinnedConversation() {
       patch(updated.id, labels, pinned);
     },
   });
+}
+
+/**
+ * Pin sessions one at a time in the given order, stopping at the first refused or failed pin
+ * (which has toasted why). A family pin reaches the cached Pinned list only on a later refetch,
+ * so the free pin slots are counted once, before the first write.
+ */
+export function usePinSessions() {
+  const { pinCap, pinsIncludeShared, sharedAvailable } = useContext(SidebarConfigContext);
+  const includeShared = pinsIncludeShared && sharedAvailable;
+  const queryClient = useQueryClient();
+  const { mutateAsync: pin } = useTogglePinnedConversation();
+  return async (ids: readonly string[]) => {
+    const counted = countedPinIds(queryClient, includeShared, getCurrentUserId());
+    let slotsLeft = pinCap - counted.size;
+    for (const id of ids) {
+      if (!counted.has(id)) {
+        if (slotsLeft <= 0) {
+          showToast(pinCapMessage(pinCap));
+          return;
+        }
+        slotsLeft -= 1;
+      }
+      try {
+        // oxlint-disable-next-line no-await-in-loop -- pin writes can't overlap
+        await pin({ id, pinned: true });
+      } catch {
+        return;
+      }
+    }
+  };
 }
 
 /**

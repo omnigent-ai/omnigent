@@ -41,6 +41,7 @@ import {
   useRenameConversation,
   useStopAndDeleteConversation,
   useStopSession,
+  usePinSessions,
   useTogglePinnedConversation,
   useSetConversationMuted,
   useReorderPinnedConversations,
@@ -4676,6 +4677,77 @@ it.each([29, 30])("counts %s pin units without charging for family context", asy
   expect(
     queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)?.conversations,
   ).toEqual(count === 30 ? conversations : [...conversations, added]);
+});
+
+describe("usePinSessions", () => {
+  const pinClient = () => new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+  const renderPinSessions = (queryClient: QueryClient) =>
+    renderHook(usePinSessions, {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children),
+    });
+  const patchedIds = () => fetchMock.mock.calls.map(([url]) => String(url).split("/").at(-1));
+
+  it("pins one session at a time in order, stopping at the first failed pin", async () => {
+    const queryClient = pinClient();
+    const rows = ["a", "b", "c"].map((id) => conversation({ id }));
+    queryClient.setQueryData(["conversations", "", false], infinitePage(rows));
+    let finishFirst = () => {};
+    fetchMock
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishFirst = () => resolve(mockResponse(rows[0]));
+          }),
+      )
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 }));
+    const { result } = renderPinSessions(queryClient);
+    let pinning: Promise<void> | undefined;
+    act(() => {
+      pinning = result.current(["a", "b", "c"]);
+    });
+    await waitFor(() => expect(patchedIds()).toEqual(["a"]));
+    await act(async () => {
+      finishFirst();
+      await pinning;
+    });
+    expect(patchedIds()).toEqual(["a", "b"]);
+  });
+
+  it("stops at the pin cap while an earlier family pin isn't in the cached Pinned list", async () => {
+    const toasts: string[] = [];
+    const onToast = (e: Event) => {
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    };
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const queryClient = pinClient();
+    const pins = Array.from({ length: 29 }, (_, i) =>
+      conversation({ id: `pin-${i}`, labels: { [PINNED_LABEL_KEY]: "1" } }),
+    );
+    queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, {
+      conversations: pins,
+      filterHonored: true,
+    });
+    const family = (id: string, pinned: boolean) => ({
+      id: `family-${id}`,
+      representative_id: id,
+      pinned,
+    });
+    const representatives = ["fam-a", "fam-b"].map((id) =>
+      conversation({ id, family: family(id, false) }),
+    );
+    queryClient.setQueryData(["conversations", "", false], infinitePage(representatives));
+    fetchMock.mockImplementation((url: string) => {
+      const id = String(url).split("/").at(-1)!;
+      return Promise.resolve(mockResponse(conversation({ id, family: family(id, true) })));
+    });
+    const { result } = renderPinSessions(queryClient);
+    await act(() => result.current(["fam-a", "fam-b"]));
+
+    expect(patchedIds()).toEqual(["fam-a"]);
+    expect(toasts).toEqual(["You can pin up to 30 sessions. Unpin a session first."]);
+  });
 });
 
 describe("opaque pagination during optimistic removal", () => {

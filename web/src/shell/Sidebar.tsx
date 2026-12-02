@@ -210,6 +210,7 @@ import {
   useUpdateProjectConfig,
   PROJECT_LABEL_KEY,
   PINNED_CONVERSATIONS_KEY,
+  usePinSessions,
   useTogglePinnedConversation,
   useReorderPinnedConversations,
   useSetConversationMuted,
@@ -8405,7 +8406,7 @@ function BulkActionBar({
   const archivePrompt = useArchivePrompt();
   const bulkDelete = useBulkDeleteConversations();
   const bulkMove = useBulkMoveToProject();
-  const { mutateAsync: pinSession } = useTogglePinnedConversation();
+  const pinSessions = usePinSessions();
   const pinSaving = useIsMutating({ mutationKey: PIN_WRITE_MUTATION_KEY }) > 0;
   const atPinCap = useContext(PinCapacityContext);
   const { pinsIncludeShared, sharedAvailable } = useContext(SidebarConfigContext);
@@ -8552,19 +8553,11 @@ function BulkActionBar({
     onExit();
   }
 
-  async function handlePin() {
+  function handlePin() {
     if (pinnableSelected.length === 0) return;
     onExit();
-    // Each pin lands at the bottom of Pinned, so pinning top-down keeps the sidebar's order. A
-    // refused or failed pin has toasted why.
-    for (const c of pinnableSelected) {
-      try {
-        // oxlint-disable-next-line no-await-in-loop -- pin writes can't overlap
-        await pinSession({ id: c.id, pinned: true });
-      } catch {
-        return;
-      }
-    }
+    // Each pin lands at the bottom of Pinned, so pinning top-down keeps the sidebar's order.
+    void pinSessions(pinnableSelected.map((c) => c.id));
   }
 
   function handleArchive() {
@@ -8649,7 +8642,7 @@ function BulkActionBar({
     run: {
       "mark-read": handleMarkRead,
       "mark-unread": handleMarkUnread,
-      pin: () => void handlePin(),
+      pin: handlePin,
       archive: handleArchive,
       unarchive: handleUnarchive,
       delete: () => setConfirmDeleteOpen(true),
@@ -8728,7 +8721,7 @@ function BulkActionBar({
                   size="icon-xs"
                   className="shrink-0"
                   disabled={isBusy || pinSaving || atPinCap || pinnableSelected.length === 0}
-                  onClick={() => void handlePin()}
+                  onClick={handlePin}
                   aria-label="Pin selected"
                   data-testid="bulk-pin"
                 >
