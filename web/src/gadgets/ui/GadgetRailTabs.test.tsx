@@ -41,6 +41,9 @@ import { gadgetKey } from "./gadgetQueries";
 import { GADGETS_INFO, renderWithGadgets, gadgetFixture } from "./testUtils";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { resetGadgetDrafts } from "./gadgetDrafts";
+import { resetGadgetComposerDock, useGadgetComposerDock } from "@/lib/gadgetComposerDock";
+import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import { resetGadgetStarts } from "./useAdoptStartedGadgetSession";
 import type * as GadgetSessionModule from "@/gadgets/host/gadgetSession";
 import type * as GadgetApiModule from "@/gadgets/api/gadgetApi";
@@ -306,6 +309,40 @@ describe("gadget tabs in a session's side panel", () => {
 
     fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
     expect(drawer).toHaveAttribute("data-state", "closed");
+  });
+
+  it("reopens the session composer's sheet from a badge in the phone's gadget header", async () => {
+    renderWithGadgets(<Rail conversationId="conv_1" mobile />);
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestGadgetRailTab("conv_1", "gadget:1", { maximize: true }));
+    const drawer = await screen.findByTestId("gadget-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    act(() => useGadgetRailRequest.setState({ fullScreenGadgetId: "1" }));
+    const header = within(drawer).getByRole("banner");
+    expect(within(header).queryByRole("button", { name: /Draft|Couldn’t send/ })).toBeNull();
+
+    // Reply opened the sheet and the viewer folded it away, leaving a draft.
+    act(() => setSessionDraft("conv_1", { text: "Make it bars", files: [] }));
+    fireEvent.click(within(header).getByRole("button", { name: "Draft" }));
+    expect(useGadgetComposerDock.getState()).toMatchObject({
+      sessionId: "conv_1",
+      gadgetId: "1",
+      open: true,
+    });
+
+    // A send whose upload is parked shows there too, once the sheet is closed.
+    act(() => useGadgetComposerDock.setState({ open: false }));
+    act(() =>
+      conversationRegistry.acquire("conv_1").setState({
+        failedUploads: [{ tempId: "t1", content: [] }],
+      }),
+    );
+    expect(within(header).getByRole("button", { name: "Couldn’t send" })).toBeInTheDocument();
+    act(() => {
+      conversationRegistry.acquire("conv_1").setState({ failedUploads: [] });
+      clearSessionDrafts();
+      resetGadgetComposerDock();
+    });
   });
 
   it("offers viewers who can't edit the session no New gadget, but lets them close their own tabs", async () => {

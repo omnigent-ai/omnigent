@@ -455,7 +455,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   composer shown through a portal, so draft, sending, queueing and recovery are
   the session's; its host, permission and harness controls stay in the Open
   session menu. Escape, a click elsewhere or going back into the gadget closes
-  it, a `Draft · N quotes` badge on the Open session button reopens it, its exit
+  it, a `Draft · N quotes` badge on the Open session button (in the gadget's header on a phone) reopens it, its exit
   button leaves full screen with the same draft, and sending closes it. A parked
   attachment failure shows "Couldn't send a message · Leave full screen to
   retry" in it, and a "Couldn't send" badge on the Open session button while it

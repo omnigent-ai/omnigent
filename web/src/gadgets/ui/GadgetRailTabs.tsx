@@ -71,6 +71,7 @@ import {
   useGadget,
 } from "./gadgetQueries";
 import { leaveGadgetStart, noteGadgetStartFullScreen } from "./useAdoptStartedGadgetSession";
+import { GadgetDraftBadge } from "../host/GadgetComposerPopover";
 import { GadgetOpenSessionButton } from "./GadgetOpenSessionButton";
 
 export const GADGET_DRAFT_KEY = "gadget-draft";
@@ -116,6 +117,8 @@ export interface GadgetRailTabState {
   mobileOpen: boolean;
   /** On a phone: shows the session again. */
   closeMobile: () => void;
+  /** The session the panel belongs to; null for New session. */
+  sessionId?: string | null;
   render: (key: string, view: GadgetTabView) => ReactNode;
 }
 
@@ -669,6 +672,7 @@ export function useGadgetRailTabState(
     canClose: true,
     mobileOpen,
     closeMobile,
+    sessionId: isTempConvId(conversationId) ? null : conversationId,
     render: (key, view) => {
       if (key === GADGET_DRAFT_KEY)
         // Keyed by session: a draft's text and its unfinished build belong to one session.
@@ -768,11 +772,14 @@ function GadgetMobileBody({ state }: { state: GadgetRailTabState }) {
     <>
       {header?.title &&
         createPortal(
-          <div
-            ref={setSlot}
-            data-mobile-panel-title
-            className="flex min-w-0 max-w-[calc(100vw-5rem)] items-center gap-1"
-          />,
+          <div data-mobile-panel-title className="flex min-w-0 items-center gap-1">
+            <div
+              ref={setSlot}
+              className="flex min-w-0 max-w-[calc(100vw-5rem)] items-center gap-1"
+            />
+            {/* The session composer's draft, or a send that couldn't go, reopens its sheet. */}
+            {state.sessionId && <GadgetDraftBadge sessionId={state.sessionId} />}
+          </div>,
           header.title,
         )}
       {state.render(state.selected, { fullScreen: true, toolbar: slot })}

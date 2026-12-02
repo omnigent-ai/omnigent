@@ -13,9 +13,31 @@ import {
   useGadgetComposerDockTarget,
   useSessionDraftSummary,
 } from "./gadgetComposerDock";
+import type { Comment } from "@/hooks/useComments";
 import { clearSessionDrafts, setSessionDraft } from "./sessionDrafts";
 
 const AREA = { width: 1000, height: 800 };
+
+const reviewComment = {
+  id: "review",
+  conversation_id: "conv_review",
+  path: "src/app.ts",
+  body: "Rename this",
+  status: "draft",
+  start_index: 0,
+  end_index: 0,
+  created_at: 1,
+  updated_at: 1,
+  created_by: null,
+  anchor_content: null,
+  anchor_metadata: {
+    pr_url: "https://github.example.com/acme/app/pull/1",
+    side: "RIGHT",
+    line: 4,
+    head_sha: "a".repeat(40),
+    base_sha: "b".repeat(40),
+  },
+} as Comment;
 const SIZE = { width: 500, height: 200 };
 
 afterEach(() => {
@@ -121,6 +143,13 @@ describe("the composer dock", () => {
       }),
     );
     expect(summary.result.current).toEqual({ quotes: 2, any: true });
+
+    // A draft holding only review comments counts too.
+    const comments = renderHook(() => useSessionDraftSummary("conv_review"));
+    act(() =>
+      setSessionDraft("conv_review", { text: "", files: [], reviewComments: [reviewComment] }),
+    );
+    expect(comments.result.current).toEqual({ quotes: 0, any: true });
     expect(gadgetDraftLabel(2)).toBe("Draft · 2 quotes");
     expect(gadgetDraftLabel(1)).toBe("Draft · 1 quote");
     expect(gadgetDraftLabel(0)).toBe("Draft");

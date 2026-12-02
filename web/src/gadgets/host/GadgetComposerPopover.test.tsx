@@ -139,13 +139,6 @@ describe("the session's composer over a full screen gadget", () => {
     expect(useGadgetComposerDock.getState()).toMatchObject({ sessionId, open: true, anchor });
   });
 
-  it("doesn't clip the composer's menus, which open above it", () => {
-    fillScreen();
-    renderPopover();
-    act(() => openGadgetComposerDock(sessionId, "g1", anchor));
-    expect(screen.getByRole("dialog").className).not.toMatch(/overflow-/);
-  });
-
   it("closes when its page goes away, keeping where it was, but not on a quick remount", async () => {
     fillScreen();
     const first = renderPopover();

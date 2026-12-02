@@ -3,7 +3,7 @@
 // a portal, so there is still one composer with one draft.
 import { useSyncExternalStore } from "react";
 import { create } from "zustand";
-import { getSessionDraft, subscribeSessionDrafts } from "./sessionDrafts";
+import { getSessionDraft, subscribeSessionDrafts, useHasSessionDraft } from "./sessionDrafts";
 
 /** A selection's box, in the gadget frame's own coordinates. */
 export interface GadgetSelectionRect {
@@ -100,10 +100,7 @@ export function useSessionDraftSummary(sessionId: string): { quotes: number; any
     subscribeSessionDrafts,
     () => getSessionDraft(sessionId)?.replyDraft?.quotes.length ?? 0,
   );
-  const any = useSyncExternalStore(subscribeSessionDrafts, () => {
-    const draft = getSessionDraft(sessionId);
-    return Boolean(draft && (draft.text.trim() !== "" || draft.files.length > 0));
-  });
+  const any = useHasSessionDraft(sessionId);
   return { quotes, any };
 }
 
