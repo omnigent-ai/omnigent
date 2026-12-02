@@ -2081,14 +2081,10 @@ const removedSessionFileIds = new Set<string>();
 
 /** Remove a file stored in a session, e.g. to make room under its attachment limit. */
 export async function removeSessionFile(sessionId: string, fileId: string): Promise<void> {
-  // Marked first so a send racing the DELETE uploads again instead of naming the file.
+  // Marked before the DELETE and kept if it fails, since the server may already have dropped the
+  // file; at worst a later send uploads it again.
   removedSessionFileIds.add(fileId);
-  try {
-    await deleteSessionFile(sessionId, fileId);
-  } catch (err) {
-    removedSessionFileIds.delete(fileId);
-    throw err;
-  }
+  await deleteSessionFile(sessionId, fileId);
 }
 /** The server's 413 for a session whose stored attachments are at their file-count or byte quota. */
 function isSessionQuotaRefusal(err: unknown): boolean {

@@ -12889,7 +12889,9 @@ async def _handle_mcp_tools_list(
     return _mcp_ok_response(rpc_id, {"tools": tools})
 
 
-async def _read_upload_capped(file: UploadFile, limit_bytes: int) -> bytes:
+async def _read_upload_capped(
+    file: UploadFile, limit_bytes: int, *, overflow_detail: str | None = None
+) -> bytes:
     """
     Read an uploaded file into memory, aborting if it exceeds *limit_bytes*.
 
@@ -12899,6 +12901,8 @@ async def _read_upload_capped(file: UploadFile, limit_bytes: int) -> bytes:
 
     :param file: The multipart upload.
     :param limit_bytes: Maximum allowed size in bytes.
+    :param overflow_detail: The 413 message when the cap is not a per-file-type
+        limit, e.g. a session's remaining attachment budget.
     :returns: The full file content.
     :raises HTTPException: 413 when the upload exceeds *limit_bytes*.
     """
@@ -12912,7 +12916,8 @@ async def _read_upload_capped(file: UploadFile, limit_bytes: int) -> bytes:
         if total > limit_bytes:
             raise HTTPException(
                 status_code=413,
-                detail=(
+                detail=overflow_detail
+                or (
                     f"Attachment exceeds the {limit_bytes // (1024 * 1024)} MB "
                     "limit for this file type."
                 ),
@@ -13022,7 +13027,7 @@ def _enforce_filesystem_attachment_policy(
     session_id: str | None,
     file_store: FileStore,
     sizes: Sequence[int] | None = None,
-) -> int:
+) -> tuple[int, str | None]:
     """
     Apply deployment policy to files requiring filesystem tools entering a session.
 
@@ -13038,7 +13043,8 @@ def _enforce_filesystem_attachment_policy(
     :param sizes: The incoming files' byte sizes when already known (a copy),
         checked against the per-file and remaining-session limits. ``None``
         for an upload, whose size is enforced by the returned read cap.
-    :returns: The byte cap a single upload must stay within.
+    :returns: The byte cap a single upload must stay within, and the 413 message
+        for crossing it when the cap is the session's remaining budget.
     :raises HTTPException: 415 when an extension is denied by configuration,
         or 413 when the files would exceed a per-file or per-session quota.
     """
@@ -13098,15 +13104,13 @@ def _enforce_filesystem_attachment_policy(
             ),
         )
     remaining = max_total_bytes - used_bytes
+    session_bytes_detail = (
+        f"This session's file attachments would exceed the "
+        f"{max_total_bytes // (1024 * 1024)} MB limit "
+        f"({used_bytes // (1024 * 1024)} MB already used)."
+    )
     if remaining <= 0 or (sizes is not None and sum(sizes) > remaining):
-        raise HTTPException(
-            status_code=413,
-            detail=(
-                f"This session's file attachments would exceed the "
-                f"{max_total_bytes // (1024 * 1024)} MB limit "
-                f"({used_bytes // (1024 * 1024)} MB already used)."
-            ),
-        )
+        raise HTTPException(status_code=413, detail=session_bytes_detail)
     if sizes is not None and any(size > per_file for size in sizes):
         raise HTTPException(
             status_code=413,
@@ -13116,7 +13120,9 @@ def _enforce_filesystem_attachment_policy(
     # Cap an upload at whichever is smaller: the per-file limit, or the
     # session's remaining budget. Without the second term a single upload could
     # overshoot the session total by nearly a whole file.
-    return min(per_file, remaining)
+    if remaining < per_file:
+        return remaining, session_bytes_detail
+    return per_file, None
 
 
 def _model_options_from_wire(raw_models: Any) -> list[dict[str, Any]]:

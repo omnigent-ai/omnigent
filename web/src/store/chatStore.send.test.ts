@@ -1460,7 +1460,7 @@ describe("chatStore — send (file attachments)", () => {
 
   it.each([
     ["while its removal is in flight", 200],
-    ["unless its removal failed", 403],
+    ["even when its removal reports a failure", 404],
   ])("uploads a File again once the user removes its stored copy, %s", async (_case, status) => {
     useChatStore.setState({
       conversationId: "conv_existing",
@@ -1479,7 +1479,7 @@ describe("chatStore — send (file attachments)", () => {
         return mockResponse({ id: `file_${uploads}`, metadata: { filename: "report.zip" } });
       }
       if (url.endsWith("/resources/files/file_1") && init?.method === "DELETE") {
-        if (status !== 200) return mockResponse({ detail: "Forbidden" }, { ok: false, status });
+        if (status !== 200) return mockResponse({ detail: "Not found" }, { ok: false, status });
         return deleteGate.then(() => mockResponse({ deleted: true }));
       }
       if (url.endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
@@ -1496,11 +1496,10 @@ describe("chatStore — send (file attachments)", () => {
     finishDelete();
     if (status === 200) await removal;
 
-    const resent = status === 200 ? "file_2" : "file_1";
-    expect(uploads).toBe(status === 200 ? 2 : 1);
+    expect(uploads).toBe(2);
     expect(posted).toEqual([
       { type: "input_file", file_id: "file_1", filename: "report.zip" },
-      { type: "input_file", file_id: resent, filename: "report.zip" },
+      { type: "input_file", file_id: "file_2", filename: "report.zip" },
     ]);
   });
 

@@ -61,6 +61,7 @@ describe("SessionAttachments", () => {
     expect(within(list).getByText("report-01.zip")).toBeInTheDocument();
     expect(within(list).getByText(/^2 KB/)).toBeInTheDocument();
     expect(within(list).getByText("notes.txt")).toBeInTheDocument();
+    expect(screen.getByText(/messages that include it can no longer open it/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Remove report-01.zip" }));
 

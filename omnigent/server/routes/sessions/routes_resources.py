@@ -2328,8 +2328,9 @@ def register_resources_routes(
             else contextlib.nullcontext()
         )
         async with attachment_lock:
+            overflow_detail: str | None = None
             if filesystem_required:
-                read_limit = _enforce_filesystem_attachment_policy(
+                read_limit, overflow_detail = _enforce_filesystem_attachment_policy(
                     [file.filename],
                     session_id=session_id,
                     file_store=file_store,
@@ -2383,7 +2384,9 @@ def register_resources_routes(
             else:
                 # PDF/text/SVG and other non-compressed types use their smaller
                 # per-type caps and aren't decoded, so they read outside the gate.
-                content = await _read_upload_capped(file, read_limit)
+                content = await _read_upload_capped(
+                    file, read_limit, overflow_detail=overflow_detail
+                )
             source_metadata: dict[str, Any] | None = (
                 {"width": source_dims[0], "height": source_dims[1]} if source_dims else None
             )

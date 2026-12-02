@@ -147,16 +147,20 @@ describe("PendingAttachment", () => {
     expect(screen.getByRole("button", { name: "Retry upload of big.zip" })).toBeInTheDocument();
   });
 
-  it("offers no attachment management for other failures", () => {
+  it.each([
+    ["for other failures", false, "session_1"],
+    ["without a session to manage", true, undefined],
+  ])("offers no attachment management %s", (_case, overSessionQuota, sessionId) => {
     renderAttachment(
       {
         fileId,
         message: "Upload interrupted",
+        overSessionQuota,
         stableId: "stable",
         retry: vi.fn(),
         remove: vi.fn(),
       },
-      "session_1",
+      sessionId,
     );
 
     expect(screen.queryByRole("button", { name: "Manage attachments" })).toBeNull();
