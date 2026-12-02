@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
@@ -32,33 +33,6 @@ ROLE_SESSION_MODE_HINT = (
     "the most hands-off mode they can use is auto"
 )
 
-# Launch flags with which some native CLI sets its permissions or approvals, alone or as
-# ``--flag=value``. A Lead or role session may carry them only as a harness's own args
-# for a mode that keeps approvals, so no other spelling can choose a mode.
-_PERMISSION_FLAGS = frozenset(
-    {
-        "--permission-mode",
-        "--permission-prompt-tool",
-        "--settings",
-        "--setting-sources",
-        "--allowedTools",
-        "--allowed-tools",
-        "--ask-for-approval",
-        "--sandbox",
-        "--config",
-        "--profile",
-        "--full-auto",
-        "--yolo",
-        "--force",
-        "--approval-mode",
-        "--mode",
-        "--auto-review",
-    }
-)
-_PERMISSION_FLAG_PREFIXES = ("--dangerously-", "--allow-dangerously-")
-# Short flags that set permissions in some harness (Codex ``-a``, ``-c``, ``-s``, ``-p``;
-# ``-y`` and ``-f`` elsewhere), also with an attached value or bundled.
-_PERMISSION_SHORT_FLAGS = frozenset("acfpsy")
 # Each harness's own args for its modes that keep approvals, longest first.
 _KEEPING_MODE_ARGS: tuple[tuple[str, ...], ...] = tuple(
     sorted(
@@ -72,11 +46,21 @@ _KEEPING_MODE_ARGS: tuple[tuple[str, ...], ...] = tuple(
         reverse=True,
     )
 )
+# The only other args a Lead or role session may carry, each with a value.
+_ALLOWED_VALUE_FLAGS = frozenset({"--model", "--effort"})
+# The mode a Lead or role session starts in when nothing chose one: its harness's own
+# default, named explicitly so the host CLI's settings can't choose another. Other
+# harnesses have no launch flag that pins their default.
+_EXPLICIT_DEFAULT_MODE_ARGS: dict[str, tuple[str, ...]] = {
+    "claude-native": tuple(PERMISSION_LAUNCH_ARGS["claude-native"]["default"]),
+    "codex-native": tuple(PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]),
+}
 
 
-def _without_keeping_mode_args(args: list[str]) -> list[str]:
-    """*args* without the runs that are a harness's own args for a mode that keeps approvals."""
+def _split_keeping_mode_args(args: list[str]) -> tuple[list[str], bool]:
+    """*args* without a harness's own runs for modes that keep approvals, and whether any ran."""
     remaining: list[str] = []
+    found = False
     index = 0
     while index < len(args):
         run = next(
@@ -91,25 +75,52 @@ def _without_keeping_mode_args(args: list[str]) -> list[str]:
             remaining.append(args[index])
             index += 1
         else:
+            found = True
             index += len(run)
-    return remaining
+    return remaining, found
 
 
-def launch_args_permission_flag(launch_args: Sequence[str]) -> str | None:
-    """The first arg that sets permissions other than as a mode that keeps approvals.
+def disallowed_role_launch_arg(launch_args: Sequence[str]) -> str | None:
+    """The first arg a Lead or role session can't carry, or ``None``.
 
-    :param launch_args: A Lead or role session's CLI args, e.g.
-        ``["--permission-mode=bypassPermissions"]``.
-    :returns: The offending arg, e.g. ``"--permission-mode=bypassPermissions"``, or
-        ``None`` when the args choose no mode or only one that keeps approvals.
+    Only a harness's own args for a mode that keeps approvals, and ``--model`` or
+    ``--effort`` with a value, are allowed. Any other flag might choose a mode,
+    trust tools or load settings that approve on a person's behalf.
+
+    :param launch_args: The session's CLI args, e.g. ``["--trust-all-tools"]``.
+    :returns: The first arg that isn't allowed, e.g. ``"--trust-all-tools"``.
     """
-    for arg in _without_keeping_mode_args([str(arg) for arg in launch_args]):
-        name = arg.split("=", 1)[0]
-        if name in _PERMISSION_FLAGS or name.startswith(_PERMISSION_FLAG_PREFIXES):
+    remaining, _ = _split_keeping_mode_args([str(arg) for arg in launch_args])
+    index = 0
+    while index < len(remaining):
+        arg = remaining[index]
+        name, _, attached = arg.partition("=")
+        if name not in _ALLOWED_VALUE_FLAGS:
             return arg
-        if len(name) >= 2 and name[0] == "-" and name[1] in _PERMISSION_SHORT_FLAGS:
+        if attached:
+            index += 1
+            continue
+        if index + 1 >= len(remaining) or remaining[index + 1].startswith("-"):
             return arg
+        index += 2
     return None
+
+
+def with_explicit_default_mode(
+    harness: str | None, launch_args: list[str] | None
+) -> list[str] | None:
+    """*launch_args* with the harness's default mode named, when they choose no mode.
+
+    :param harness: The session's canonical harness, e.g. ``"claude-native"``.
+    :param launch_args: The args the session would start with, or ``None``.
+    :returns: The args to start with; unchanged when they already choose a mode or the
+        harness has no flag that pins its default.
+    """
+    default = _EXPLICIT_DEFAULT_MODE_ARGS.get(canonicalize_harness(harness) or "")
+    if default is None:
+        return launch_args
+    _, chooses_mode = _split_keeping_mode_args([str(arg) for arg in launch_args or []])
+    return list(launch_args or []) if chooses_mode else [*(launch_args or []), *default]
 
 
 def approval_skipping_choice(
@@ -122,14 +133,14 @@ def approval_skipping_choice(
 
     :param permission_mode: A native permission mode or Codex approval mode, e.g.
         ``"bypassPermissions"``.
-    :param terminal_launch_args: CLI args, which may carry a mode only as a harness's own
-        args for one that keeps approvals (see :func:`launch_args_permission_flag`).
+    :param terminal_launch_args: CLI args, limited to what
+        :func:`disallowed_role_launch_arg` allows.
     :param labels: Labels the session starts or is edited with; Codex's bypass rides one.
     :returns: The offending mode or arg, e.g. ``"bypassPermissions"``.
     """
     if permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         return permission_mode
-    flag = launch_args_permission_flag(terminal_launch_args or [])
+    flag = disallowed_role_launch_arg(terminal_launch_args or [])
     if flag is not None:
         return flag
     if (labels or {}).get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
@@ -145,8 +156,8 @@ def refuse_role_session_skip_mode(choice: str | None) -> None:
     """
     if choice is not None:
         raise OmnigentError(
-            f"{choice!r} isn't allowed. {ROLE_SESSION_MODE_HINT}. Choose the mode with "
-            "permission_mode rather than launch flags.",
+            f"{choice!r} isn't allowed. {ROLE_SESSION_MODE_HINT}. Their launch args may "
+            "only choose that mode, the model and the effort.",
             code=ErrorCode.INVALID_INPUT,
         )
 
@@ -194,7 +205,7 @@ def drop_stored_skip_modes(payload: dict[str, Any], *, project_id: str) -> None:
             payload.pop("permission_mode"),
         )
     args = payload.get("terminal_launch_args")
-    flag = launch_args_permission_flag(args) if isinstance(args, list) else None
+    flag = disallowed_role_launch_arg(args) if isinstance(args, list) else None
     if flag is not None:
         payload.pop("terminal_launch_args")
         _logger.warning(

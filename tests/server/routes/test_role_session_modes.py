@@ -21,6 +21,7 @@ from omnigent.server.role_session_modes import (
     is_role_session_create,
     refuse_role_session_start,
     refuse_stored_skip_modes,
+    with_explicit_default_mode,
 )
 from omnigent.server.schemas import SessionCreateMetadata
 from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
@@ -56,6 +57,18 @@ PERMISSION_SPELLINGS: list[list[str]] = [
     ["--force"],
     ["--approval-mode", "yolo"],
     ["--allowedTools", "Bash"],
+    # Flags of other CLIs, and ones that load tools, plugins or settings, are refused too:
+    # a role's launch args may only choose its mode, model and effort.
+    ["--trust-all-tools"],
+    ["--trust-tools=fs_write"],
+    ["--plugin-dir", "/tmp/plugins"],
+    ["--agents", '{"helper": {"permissionMode": "bypassPermissions"}}'],
+    ["--yes"],
+    ["--auto-approve"],
+    ["--allow-all-tools"],
+    ["--add-dir", "/tmp/other"],
+    ["--model"],
+    ["--model", "--yolo"],
     # A mode that keeps approvals, followed by one that doesn't.
     [*CLAUDE_ARGS["auto"], *CLAUDE_ARGS["bypassPermissions"]],
 ]
@@ -84,6 +97,30 @@ def test_role_launch_args_choose_no_mode_in_any_other_spelling(args: list[str]) 
 def test_each_harnesss_own_args_for_a_mode_that_keeps_approvals_pass(harness, mode) -> None:
     args = PERMISSION_LAUNCH_ARGS[harness][mode]
     assert approval_skipping_choice(terminal_launch_args=["--model", "m1", *args]) is None
+    assert approval_skipping_choice(terminal_launch_args=[*args, "--effort=high"]) is None
+
+
+@pytest.mark.parametrize(
+    ("harness", "launch_args", "expected"),
+    [
+        ("claude-native", None, CLAUDE_ARGS["default"]),
+        ("claude-native", [], CLAUDE_ARGS["default"]),
+        ("claude-native", ["--model", "m1"], ["--model", "m1", *CLAUDE_ARGS["default"]]),
+        ("claude-native", CLAUDE_ARGS["auto"], CLAUDE_ARGS["auto"]),
+        ("codex-native", None, PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]),
+        (
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+        ),
+        # No launch flag pins these harnesses' defaults.
+        ("cursor-native", None, None),
+        ("devin-native", [], []),
+        (None, None, None),
+    ],
+)
+def test_a_role_that_chose_no_mode_names_its_harness_default(harness, launch_args, expected):
+    assert with_explicit_default_mode(harness, launch_args) == expected
 
 
 async def test_a_lead_counts_even_when_the_caller_cant_read_its_project() -> None:
@@ -237,7 +274,7 @@ async def test_a_role_starts_without_a_skipping_mode_saved_before_the_rule(
     first = pm["active_session_id"]
     assert first is not None
     conversations = SqlAlchemyConversationStore(db_uri)
-    assert conversations.get_conversation(first).terminal_launch_args is None
+    assert conversations.get_conversation(first).terminal_launch_args == CLAUDE_ARGS["default"]
     # A restart, whoever asks for it, starts without the saved mode too.
     assert (await project_client.delete(f"/v1/sessions/{first}")).status_code == 200
     headers = (
@@ -249,7 +286,7 @@ async def test_a_role_starts_without_a_skipping_mode_saved_before_the_rule(
     assert reopened.status_code == 200, reopened.text
     restarted = conversations.get_conversation(reopened.json()["session_id"])
     assert restarted.id != first
-    assert restarted.terminal_launch_args is None
+    assert restarted.terminal_launch_args == CLAUDE_ARGS["default"]
     assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in restarted.labels
 
 

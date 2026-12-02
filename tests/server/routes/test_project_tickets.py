@@ -59,6 +59,10 @@ from tests.server.routes.test_projects_crud import project_agents as project_age
 from tests.server.routes.test_projects_crud import project_app as project_app
 from tests.server.routes.test_projects_crud import project_client as project_client
 
+# The modes a Lead starts in when nothing chose one, named explicitly.
+CLAUDE_DEFAULT_ARGS = PERMISSION_LAUNCH_ARGS["claude-native"]["default"]
+CODEX_DEFAULT_ARGS = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
+
 # Viewer seen state on reads after the viewer's own direct edits.
 NOTHING_NEW = {
     "viewer_seen_position": None,
@@ -93,8 +97,8 @@ async def test_project_creation_has_one_normal_main_session(project_client, db_u
     ]
     stored = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert stored.kind == "default"
-    # The Lead starts in its harness's default mode, never one that skips approvals.
-    assert stored.terminal_launch_args is None
+    # The Lead names its harness's default mode, so the host's settings can't skip approvals.
+    assert stored.terminal_launch_args == CLAUDE_DEFAULT_ARGS
     again = await project_client.post("/v1/projects", json={"name": "Shipping"}, headers=headers)
     assert again.json()["main_session_id"] == session_id
     assert (
@@ -213,18 +217,23 @@ async def test_unavailable_native_agents_requires_explicit_agent_and_is_retryabl
 @pytest.mark.parametrize(
     ("harness", "access", "expected_args", "bypass"),
     [
-        ("claude-native", {}, None, False),
-        ("codex-native", {}, None, False),
+        ("claude-native", {}, CLAUDE_DEFAULT_ARGS, False),
+        ("codex-native", {}, CODEX_DEFAULT_ARGS, False),
         (
             "claude-native",
             {"terminal_launch_args": PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]},
             PERMISSION_LAUNCH_ARGS["claude-native"]["auto"],
             False,
         ),
-        ("claude-native", {"terminal_launch_args": []}, [], False),
-        ("codex-native", {"terminal_launch_args": []}, [], False),
-        ("claude-native", {"terminal_launch_args": None}, None, False),
-        ("codex-native", {"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "0"}}, None, False),
+        ("claude-native", {"terminal_launch_args": []}, CLAUDE_DEFAULT_ARGS, False),
+        ("codex-native", {"terminal_launch_args": []}, CODEX_DEFAULT_ARGS, False),
+        ("claude-native", {"terminal_launch_args": None}, CLAUDE_DEFAULT_ARGS, False),
+        (
+            "codex-native",
+            {"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "0"}},
+            CODEX_DEFAULT_ARGS,
+            False,
+        ),
         (
             "claude-native",
             {"terminal_launch_args": ["--permission-mode", "plan"]},
@@ -708,8 +717,12 @@ async def test_orchestrator_session_choices_are_independent_and_do_not_change_ag
             stored.model_override,
             stored.reasoning_effort,
         ) == (agent.id, override, model, effort)
-        # The Lead starts in its harness's default mode, never one that skips approvals.
-        assert stored.terminal_launch_args is None
+        # The Lead names its harness's default mode, so the host's settings can't skip
+        # approvals; a harness with no flag for it starts with none.
+        assert stored.terminal_launch_args == {
+            "claude-native": CLAUDE_DEFAULT_ARGS,
+            "codex-native": CODEX_DEFAULT_ARGS,
+        }.get(harness)
         assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in stored.labels
         snapshot = (await project_client.get(f"/v1/sessions/{session_id}")).json()
         assert snapshot["harness"] == harness and snapshot["agent_name"] == agent_name

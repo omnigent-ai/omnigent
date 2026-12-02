@@ -183,9 +183,10 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.role_session_modes import (
+    disallowed_role_launch_arg,
     is_role_session_create,
-    launch_args_permission_flag,
     refuse_role_session_start,
+    with_explicit_default_mode,
 )
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -13624,7 +13625,7 @@ async def _create_session_from_existing_agent(
         # A Lead or role session also drops spec args that set permissions any other way.
         if validated_launch_args is not None and (
             ((created_by is not None or role_session) and _spec_default_skips_approval(own_spec))
-            or (role_session and launch_args_permission_flag(validated_launch_args) is not None)
+            or (role_session and disallowed_role_launch_arg(validated_launch_args) is not None)
         ):
             validated_launch_args = None
             spec_skip_withheld = True
@@ -13649,6 +13650,10 @@ async def _create_session_from_existing_agent(
         )
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
+    # A Lead or role session that chose no mode names its harness's default, so the
+    # host CLI's own settings can't start it in another.
+    if role_session and not body.sub_agent_name:
+        validated_launch_args = with_explicit_default_mode(selected_harness, validated_launch_args)
 
     if reasoning_effort is None:
         effort_spec: AgentSpec | None = sub_spec if sub_spec is not None else own_spec
@@ -14145,16 +14150,25 @@ def _create_session_from_bundle(
                 f"invalid terminal_launch_args in bundled spec: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
-        # A Lead never takes launch args from its spec that skip approvals or otherwise
-        # set its permissions.
+        # A Lead takes from its spec only the launch args a role session may carry.
         if (
             terminal_launch_args is not None
             and metadata.project_main_session
-            and launch_args_permission_flag(terminal_launch_args) is not None
+            and disallowed_role_launch_arg(terminal_launch_args) is not None
         ):
             terminal_launch_args = None
         if terminal_launch_args is not None:
             metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
+    # A Lead that chose no mode names its harness's default, so the host CLI's own
+    # settings can't start it in another.
+    if metadata.project_main_session and metadata.parent_session_id is None:
+        metadata = metadata.model_copy(
+            update={
+                "terminal_launch_args": with_explicit_default_mode(
+                    _spec_harness(spec), metadata.terminal_launch_args
+                )
+            }
+        )
 
     if agent_store is not None and metadata.parent_session_id is None:
         agent = uploaded_agent_for(
