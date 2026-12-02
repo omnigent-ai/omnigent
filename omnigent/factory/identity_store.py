@@ -249,9 +249,11 @@ class SqlAlchemyProjectIdentityStore:
             return None
         return (current_workspace_id(), project, identity)
 
-    def ensure_lead(self, project_id: str, *, actor_user_id: str | None) -> ProjectIdentity:
-        """The project's Lead, created first if it has none. The Lead runs as the
-        owner, so only the owner may add it back."""
+    def get_lead(self, project_id: str, *, actor_user_id: str | None) -> ProjectIdentity:
+        """Return the project's Lead. Only the owner may call this.
+
+        The owner's first enable creates the Lead; this method only returns it.
+        """
         parsed = parse_id(project_id)
         if parsed is None:
             raise _project_not_found()
@@ -259,10 +261,20 @@ class SqlAlchemyProjectIdentityStore:
 
         def write(session: Session) -> ProjectIdentity:
             require_active_account(session, actor_user_id)
-            _require_owner(_locked_project(session, project_id), actor_user_id, "add the Lead")
-            return _identity(insert_lead_if_missing(session, project_id))
+            _require_owner(
+                _locked_project(session, project_id), actor_user_id, "get the Lead this way"
+            )
+            lead = session.get(
+                SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
+            )
+            if lead is None:
+                raise OmnigentError(
+                    "Turn Factory on for the project first; that creates its Lead.",
+                    code=ErrorCode.CONFLICT,
+                )
+            return _identity(lead)
 
-        return run_write_transaction(self._session_immediate, "ensure_project_lead", write)
+        return run_write_transaction(self._session_immediate, "get_project_lead", write)
 
     def create_identity(
         self,
