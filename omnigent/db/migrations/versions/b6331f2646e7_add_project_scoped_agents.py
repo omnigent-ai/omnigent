@@ -95,6 +95,14 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Drop the owner/project index and ``agents.project_id``."""
-    op.drop_index(_INDEX, table_name=_TABLE)
-    with op.batch_alter_table(_TABLE) as batch:
-        batch.drop_column("project_id")
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite" and not getattr(
+        bind.connection.driver_connection, "in_transaction", False
+    ):
+        # Keep batch replacement and the version stamp in one physical transaction.
+        bind.exec_driver_sql("BEGIN")
+    if sa.inspect(bind).has_index(_TABLE, _INDEX):
+        op.drop_index(_INDEX, table_name=_TABLE)
+    if "project_id" in {column["name"] for column in sa.inspect(bind).get_columns(_TABLE)}:
+        with op.batch_alter_table(_TABLE) as batch:
+            batch.drop_column("project_id")
