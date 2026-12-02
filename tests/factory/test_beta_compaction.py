@@ -25,7 +25,7 @@ pytestmark = pytest.mark.usefixtures("_beta_registry")
 @pytest.fixture(autouse=True)
 def _compaction_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(kinds.DOC_KINDS, "totals", DocKind(code=903, cap=50))
-    # Streams on either side of "usage" (901), so the walk steps past both.
+    # Streams on either side of "usage" (901), whose events the walk must leave alone.
     for name, code in (("audit", 900), ("later", 902)):
         monkeypatch.setitem(kinds.EVENT_STREAMS, name, EventStream(code=code, ttl_days=30))
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
@@ -87,6 +87,27 @@ def test_closed_days_fold_into_documents_in_bounded_batches(
     assert statements == []
     with pytest.raises(BetaStoreError):
         store.compact_batch("usage", "totals", (day + 1, 0, project), _fold, _merge)
+
+
+def test_the_walk_reads_one_streams_groups_one_limited_query_each(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+) -> None:
+    """Only the stream's own closed groups, oldest first, each from a stream-filtered query."""
+    other = uuid.uuid4().hex
+    day = day_of(clock.now)
+    for owner in (project, other):
+        for stream in ("audit", "usage", "later"):
+            store.append_events(owner, stream, [{"v": 1, "n": 1}])
+    clock.now += 86_400
+    store.append_events(project, "usage", [{"v": 1, "n": 1}])
+
+    with _statements([store._engine]) as statements:
+        groups = list(store.compaction_groups("usage"))
+    assert groups == sorted((day, 0, owner) for owner in (project, other))
+    selects = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
+    # One query per group, then one that finds the walk's end.
+    assert len(selects) == len(groups) + 1
+    assert all("stream =" in query and "LIMIT" in query.upper() for query in selects)
 
 
 def test_an_interrupted_run_neither_loses_nor_double_counts(

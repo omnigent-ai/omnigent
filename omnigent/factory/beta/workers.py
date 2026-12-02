@@ -225,8 +225,6 @@ def run_compaction(
         for group in store.compaction_groups(stream):
             if run.out_of_time():
                 break
-            if group is None:
-                continue
             batch = partial(store.compact_batch, stream, kind, group, fold, merge)
             try:
                 while run.batch(batch) >= beta_store.DELETE_BATCH:

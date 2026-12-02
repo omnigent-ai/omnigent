@@ -939,36 +939,35 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Compaction ──────────────────────────────────────────────────────────
 
-    def compaction_groups(self, stream: str) -> Iterator[tuple[int, int, str] | None]:
+    def compaction_groups(self, stream: str) -> Iterator[tuple[int, int, str]]:
         """Each closed ``(day, workspace, project)`` with events in *stream*, oldest first.
 
-        Walks the purge index one (day, workspace, project, stream) group per query,
-        across workspaces, from the stream's oldest kept day to yesterday. Yields
-        ``None`` after skipping another stream's group, so a caller can stop between
-        queries. Not gated; :meth:`compact_batch` asks the gate.
+        Walks *stream*'s part of the stream-led purge index one group per query, across
+        workspaces, from the stream's oldest kept day to yesterday, so a caller can stop
+        between queries. Not gated; :meth:`compact_batch` asks the gate.
         """
         spec, today = _stream(stream), day_of(self._clock())
         events = SqlBetaFactoryEvent
-        columns = (events.day, events.workspace_id, events.project_id, events.stream)
-        cursor: tuple[Any, ...] | None = None
-        inclusive = False
+        columns = (events.day, events.workspace_id, events.project_id)
+        cursor: tuple[int, int, str] | None = None
         while True:
-            stmt = select(*columns).prefix_with(_HINT, dialect="mysql")
-            stmt = stmt.where(events.day >= today - spec.ttl_days, events.day < today)
-            if cursor is not None:
-                after = keyset_after(
-                    self._engine.dialect.name, columns, cursor, inclusive=inclusive
+            stmt = (
+                select(*columns)
+                .prefix_with(_HINT, dialect="mysql")
+                .where(
+                    events.stream == spec.code,
+                    events.day >= today - spec.ttl_days,
+                    events.day < today,
                 )
-                stmt = stmt.where(after)
+            )
+            if cursor is not None:
+                stmt = stmt.where(keyset_after(self._engine.dialect.name, columns, cursor))
             with self._session("find_compaction_group") as session:
                 row = session.execute(stmt.order_by(*columns).limit(1)).first()
             if row is None:
                 return
-            day, workspace, project, code = row
-            # Land on this project's group for the stream, or step past it.
-            inclusive = code < spec.code
-            cursor = (day, workspace, project, spec.code if inclusive else code)
-            yield (day, workspace, project) if code == spec.code else None
+            cursor = (row.day, row.workspace_id, row.project_id)
+            yield cursor
 
     def compact_batch(
         self, stream: str, kind: str, group: tuple[int, int, str], fold: Fold, merge: Merge
