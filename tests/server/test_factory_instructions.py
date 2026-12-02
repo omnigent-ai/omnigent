@@ -24,6 +24,7 @@ from omnigent.factory.instructions import (
     mandate_block,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.role_guidance import TICKET_WORK_INSTRUCTIONS
 from omnigent.runner import session_instructions as runner_instructions
 from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PAYLOAD_KEY,
@@ -141,6 +142,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
             UNTRUSTED_INPUT_NOTICE,
             mandate_block("Ship weekly."),
             identity_block("Reviewer", "Review every PR."),
+            TICKET_WORK_INSTRUCTIONS,
         )
     )
     assert text == {"no-factory": None, "flag-off": "", "factory": expected}[server]
