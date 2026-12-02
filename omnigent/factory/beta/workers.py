@@ -93,7 +93,12 @@ class _Run:
         if self.out_of_time():
             return 0
         started = self._monotonic()
-        result = work()
+        try:
+            result = work()
+        except beta_store.BetaUnreadableCounterError:
+            self.slow(started)
+            self.out_of_time()
+            raise
         count = result.scanned if isinstance(result, beta_store.PurgeBatch) else result
         self.deleted += result.deleted if isinstance(result, beta_store.PurgeBatch) else result
         if (
@@ -132,6 +137,8 @@ def run_purge(
                     count = run.batch(step)
                 except beta_store.BetaUnreadableCounterError:
                     # The document step excludes this owner before the next batch.
+                    if run.stopped:
+                        break
                     pending.append(step)
                     continue
                 if count >= beta_store.DELETE_BATCH:

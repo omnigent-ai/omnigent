@@ -595,6 +595,47 @@ def test_purge_runs_stop_at_their_budget_and_after_a_slow_batch(
     monkeypatch.setattr(store, "acquire_lease", acquire)
     assert run_purge(store, holder="worker", sleep=_no_sleep) == 2
 
+    store.put_doc(project, "seen", "corrupt-owner", {"v": 1})
+    store.append_events(project, "usage", [{"v": 1}])
+    clock.now += 31 * 86_400
+    docs = SqlBetaFactoryDoc
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(docs)
+            .where(
+                docs.project_id == project,
+                docs.kind == COUNTER_KIND_CODE,
+                docs.doc_key == b"total",
+            )
+            .values(payload=sa.type_coerce(b"damaged counter", sa.LargeBinary))
+        )
+    elapsed = [0.0]
+    later_batches = []
+    move_counter, purge_events = store._move_counter, store._purge_events
+
+    def slow_counter(*args: Any, **kwargs: Any) -> None:
+        elapsed[0] += 6
+        move_counter(*args, **kwargs)
+
+    def later_batch(*args: Any, **kwargs: Any) -> int:
+        later_batches.append(True)
+        return purge_events(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_move_counter", slow_counter)
+    monkeypatch.setattr(store, "_purge_events", later_batch)
+    assert (
+        run_purge(
+            store,
+            holder="worker",
+            pacing=Pacing(budget_seconds=100),
+            monotonic=lambda: elapsed[0],
+            sleep=_no_sleep,
+        )
+        == 0
+    )
+    assert later_batches == []
+    assert store.get_doc(project, "seen", "corrupt-owner") is not None
+
 
 def test_budget_limited_purges_share_time_between_documents_and_events(
     store: SqlAlchemyBetaFactoryStore,
