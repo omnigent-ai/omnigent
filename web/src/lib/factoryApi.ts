@@ -1,7 +1,8 @@
 // Typed client for Factory's board routes (`omnigent/factory/module.py`,
 // `ticket_routes.py`): a project's stages, tickets, their activity and linked
-// sessions. Every route answers 404 while Factory is off for the caller or the
-// project, so callers make none of these requests until `useFactoryProject` says so.
+// sessions, read markers and the Inbox. Every route answers 404 while Factory is
+// off for the caller or the project, so callers make none of these requests
+// until `useFactoryProject` (or, for the Inbox, the `factory` feature) says so.
 // The types name only the fields the UI reads.
 
 import { authenticatedFetch } from "./identity";
@@ -69,15 +70,37 @@ export interface TicketSession {
   involvement: string | null;
 }
 
+export interface TicketReadState {
+  ticket_id: string;
+  unread: boolean;
+}
+
 export interface StageCount {
   id: string;
   count: number;
   more: boolean;
 }
 
+/** One Inbox entry: an open ask routed to the caller, or a comment that cc'd them. */
+export interface TicketRequest {
+  project_id: string;
+  project_name: string;
+  ticket_id: string;
+  title: string;
+  reason: "ask" | "cc";
+  position: number;
+  raised_at: number;
+  raised_by: string | null;
+}
+
 export interface Page<T> {
   data: T[];
   next_cursor: string | null;
+}
+
+export interface TicketRequestPage extends Page<TicketRequest> {
+  /** Some board had more open asks than its row keeps. */
+  asks_more: boolean;
 }
 
 export interface TicketEdit {
@@ -92,6 +115,7 @@ export const factoryKeys = {
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
+  requests: ["factory-requests"] as const,
 };
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
@@ -154,6 +178,17 @@ export function listTickets(
   );
 }
 
+/** Which of the same page of a stage's tickets have activity the caller hasn't read. */
+export function getReadState(
+  projectId: string,
+  stageId: string,
+  after: string | null,
+): Promise<Page<TicketReadState>> {
+  return request(
+    projectPath(projectId, `/read-state${query({ stage_id: stageId, after, limit: PAGE })}`),
+  );
+}
+
 /** Tickets whose title or description holds every word of *q*, newest first. */
 export function searchTickets(
   projectId: string,
@@ -206,4 +241,18 @@ export function commentOnTicket(
   text: string,
 ): Promise<{ ticket: Ticket; comment: TicketEvent }> {
   return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text });
+}
+
+/** Record that the caller has read *ticketId* up to *position*. */
+export function markTicketSeen(
+  projectId: string,
+  ticketId: string,
+  position: number,
+): Promise<{ ticket_id: string; seen_position: number }> {
+  return send(ticketPath(projectId, ticketId, "/seen"), "POST", { position });
+}
+
+/** The caller's Inbox: open asks routed to them and unread cc's, newest first. */
+export function listTicketRequests(after: string | null): Promise<TicketRequestPage> {
+  return request(`/v1/factory/requests${query({ after })}`);
 }

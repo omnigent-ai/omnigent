@@ -25,6 +25,7 @@ import {
   createTicket,
   factoryKeys,
   getFactorySettings,
+  getReadState,
   getTicketSummary,
   listTickets,
   searchTickets,
@@ -39,6 +40,13 @@ import { useFactoryProject } from "./useFactoryProject";
 
 const SEARCH_DEBOUNCE_MS = 250;
 const NEEDS_HUMAN_LABEL = "needs-human";
+
+/** One loaded page of a lane: its tickets and which of them the caller hasn't read. */
+export interface LanePage {
+  tickets: Ticket[];
+  unread: string[];
+  next_cursor: string | null;
+}
 
 /** The ticket board for a Factory project; any other project keeps its sessions board. */
 export function FactoryProjectGate({
@@ -211,6 +219,7 @@ function FactoryTicketBoard({
             <LaneShell key={stage.id} stage={stage} countLabel={undefined}>
               <TicketCards
                 tickets={results.filter((ticket) => ticket.stage_id === stage.id)}
+                unread={[]}
                 selectedTicketId={selectedTicketId}
                 emptyLabel="No matching tickets"
               />
@@ -247,7 +256,18 @@ function TicketLane({
 }) {
   const lane = useInfiniteQuery({
     queryKey: [...factoryKeys.board(projectId), "lane", stage.id],
-    queryFn: ({ pageParam }) => listTickets(projectId, stage.id, pageParam),
+    queryFn: async ({ pageParam }): Promise<LanePage> => {
+      // Both read the same page of the stage, so each card gets its read marker.
+      const [tickets, reads] = await Promise.all([
+        listTickets(projectId, stage.id, pageParam),
+        getReadState(projectId, stage.id, pageParam),
+      ]);
+      return {
+        tickets: tickets.data,
+        unread: reads.data.filter((read) => read.unread).map((read) => read.ticket_id),
+        next_cursor: tickets.next_cursor,
+      };
+    },
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
   });
@@ -268,7 +288,8 @@ function TicketLane({
         </div>
       ) : (
         <TicketCards
-          tickets={pages.flatMap((page) => page.data)}
+          tickets={pages.flatMap((page) => page.tickets)}
+          unread={pages.flatMap((page) => page.unread)}
           selectedTicketId={selectedTicketId}
           emptyLabel="No tickets"
         />
@@ -316,10 +337,12 @@ function LaneShell({
 
 function TicketCards({
   tickets,
+  unread,
   selectedTicketId,
   emptyLabel,
 }: {
   tickets: Ticket[];
+  unread: string[];
   selectedTicketId: string | null;
   emptyLabel: string;
 }) {
@@ -330,14 +353,26 @@ function TicketCards({
     <ul className="flex flex-col gap-3">
       {tickets.map((ticket) => (
         <li key={ticket.id}>
-          <TicketCard ticket={ticket} selected={ticket.id === selectedTicketId} />
+          <TicketCard
+            ticket={ticket}
+            unread={unread.includes(ticket.id)}
+            selected={ticket.id === selectedTicketId}
+          />
         </li>
       ))}
     </ul>
   );
 }
 
-function TicketCard({ ticket, selected }: { ticket: Ticket; selected: boolean }) {
+function TicketCard({
+  ticket,
+  unread,
+  selected,
+}: {
+  ticket: Ticket;
+  unread: boolean;
+  selected: boolean;
+}) {
   const needsPerson = ticket.labels.some((label) => label.key === NEEDS_HUMAN_LABEL);
   return (
     <Link
@@ -349,7 +384,16 @@ function TicketCard({ ticket, selected }: { ticket: Ticket; selected: boolean })
         selected && "ring-2 ring-primary",
       )}
     >
-      <span className="break-words">{ticket.title}</span>
+      <span className="flex items-start gap-2">
+        <span className={cn("min-w-0 flex-1 break-words", unread && "font-semibold")}>
+          {ticket.title}
+        </span>
+        {unread && (
+          <span className="mt-1.5 size-2 shrink-0 rounded-full bg-primary">
+            <span className="sr-only">Unread</span>
+          </span>
+        )}
+      </span>
       {ticket.latest_update && (
         <span className="line-clamp-2 text-sm text-muted-foreground">{ticket.latest_update}</span>
       )}

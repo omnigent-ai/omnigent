@@ -1,8 +1,14 @@
 // A ticket's detail beside the board: its description, open ask, linked sessions
 // and activity. Editors edit, move and comment; everyone else reads.
 
-import { useState, type FormEvent } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+} from "@tanstack/react-query";
 import { XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,6 +21,7 @@ import {
   getTicket,
   listTicketEvents,
   listTicketSessions,
+  markTicketSeen,
   updateTicket,
   writeErrorMessage,
   type FactoryStage,
@@ -24,6 +31,7 @@ import {
 } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import type { LanePage } from "./FactoryTicketBoard";
 
 const CHANGED_FIELDS: Record<string, string> = {
   title: "title",
@@ -50,6 +58,7 @@ export function FactoryTicketPanel({
     queryKey: factoryKeys.ticket(projectId, ticketId),
     queryFn: () => getTicket(projectId, ticketId),
   });
+  useMarkSeen(projectId, ticketId, ticket.data?.last_position);
   const title = ticket.data?.title ?? "Ticket";
   return (
     <section
@@ -95,6 +104,31 @@ export function FactoryTicketPanel({
       </div>
     </section>
   );
+}
+
+/** Marks the ticket read up to its latest activity, and drops its unread dot on the board. */
+function useMarkSeen(projectId: string, ticketId: string, lastPosition: number | undefined) {
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    if (lastPosition === undefined) return;
+    markTicketSeen(projectId, ticketId, lastPosition)
+      .then(() => {
+        queryClient.setQueriesData<InfiniteData<LanePage>>(
+          { queryKey: [...factoryKeys.board(projectId), "lane"] },
+          (data) =>
+            data && {
+              ...data,
+              pages: data.pages.map((page) => ({
+                ...page,
+                unread: page.unread.filter((id) => id !== ticketId),
+              })),
+            },
+        );
+        void queryClient.invalidateQueries({ queryKey: factoryKeys.requests });
+      })
+      // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
+      .catch(() => undefined);
+  }, [projectId, ticketId, lastPosition, queryClient]);
 }
 
 /** A write to the ticket that refreshes it and the board, with its refusal kept for display. */

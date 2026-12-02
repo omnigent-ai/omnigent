@@ -137,6 +137,16 @@ function serve({
     if (path === `${project}/tickets` && method === "GET") {
       return [200, list(stage === "open" ? [ticket()] : [])];
     }
+    if (path === `${project}/read-state`) {
+      return [
+        200,
+        list(
+          stage === "open"
+            ? [{ ticket_id: TICKET_ID, last_position: 1, seen_position: null, unread: true }]
+            : [],
+        ),
+      ];
+    }
     if (path === `${project}/tickets` && method === "POST") {
       return [200, ticket({ id: NEW_TICKET_ID, ...(body as object), comment_count: 0 })];
     }
@@ -146,6 +156,7 @@ function serve({
       if (rest === "") return [200, ticket({ id })];
       if (rest === "/events") return [200, list(id === TICKET_ID ? events : [])];
       if (rest === "/sessions") return [200, list([])];
+      if (rest === "/seen") return [200, { ticket_id: id, seen_position: 1 }];
       if (rest === "/comments") {
         return [200, { ticket: ticket({ id }), comment: { ...events[1], position: 2 } }];
       }
@@ -197,6 +208,7 @@ function factoryRequests(recorded: Recorded[]): string[] {
 async function openTicketCard() {
   const lane = await screen.findByRole("region", { name: "Open" });
   const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+  expect(card).toHaveTextContent("Unread");
   fireEvent.click(card);
   return screen.findByTestId("factory-ticket-panel");
 }
@@ -240,7 +252,7 @@ describe("Factory project home gate", () => {
 });
 
 describe("Factory ticket board levels", () => {
-  it("shows a Viewer the board and the ticket read-only", async () => {
+  it("shows a Viewer the board and the ticket read-only, and marks what they read", async () => {
     const recorded = serve({ owned: false, level: 1 });
     renderHome(true);
     const panel = await openTicketCard();
@@ -250,7 +262,23 @@ describe("Factory ticket board levels", () => {
     expect(within(panel).queryByRole("textbox", { name: "Comment" })).toBeNull();
     expect(within(panel).queryByRole("combobox", { name: "Stage" })).toBeNull();
     expect(within(panel).queryByRole("button", { name: "Edit" })).toBeNull();
-    expect(recorded.filter((request) => request.method !== "GET")).toEqual([]);
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "POST",
+        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
+        body: { position: 1 },
+      }),
+    );
+    expect(recorded.filter((request) => request.method !== "GET").map((r) => r.path)).toEqual([
+      `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
+    ]);
+    // Reading it clears its card's unread dot.
+    const lane = screen.getByRole("region", { name: "Open" });
+    await waitFor(() =>
+      expect(
+        within(lane).getByRole("link", { name: /Fix the login redirect/ }),
+      ).not.toHaveTextContent("Unread"),
+    );
   });
 
   it("lets an Editor file a ticket and comment on it", async () => {
