@@ -213,6 +213,45 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                 assert app_server.codex_cli_version is not None
                 assert app_server.codex_cli_version >= (0, 166, 0)
                 owner = app_server.pricing_owner
+                if owner is None:
+                    client = CodexAppServerClient(
+                        app_server.socket_path, client_name="native-pricing-shape"
+                    )
+                    await client.connect()
+
+                    def shape(value):
+                        if isinstance(value, dict):
+                            return {key: shape(item) for key, item in value.items()}
+                        if isinstance(value, list):
+                            return [shape(item) for item in value]
+                        if value is None or type(value) in (bool, int, float):
+                            return value
+                        return f"<{type(value).__name__}>"
+
+                    reads = []
+                    for include_layers in (False, True):
+                        raw = await client.request(
+                            "config/read",
+                            {"includeLayers": include_layers, "cwd": str(workspace)},
+                        )
+                        effective = raw.get("result", {}).get("config", {})
+                        reads.append(
+                            {
+                                "include_layers": include_layers,
+                                "shape": shape(raw),
+                                "provider_matches": effective.get("model_provider")
+                                == launch.pricing_candidate.provider_id,
+                                "definition_matches": launch.pricing_candidate.matching_config(
+                                    effective
+                                )
+                                is not None,
+                            }
+                        )
+                    record_property("native_startup_config_shape", json.dumps(reads))
+                    record_property(
+                        "native_expected_config_shape",
+                        json.dumps(shape(tomllib.loads("\n".join(launch.config_overrides)))),
+                    )
                 assert owner is not None, "actual startup config did not match the selected source"
                 client = CodexAppServerClient(app_server.socket_path, client_name="native-pricing")
                 await client.connect()

@@ -184,7 +184,7 @@ jobs:
             uv run pytest $TEST_TARGET \
               -n "$WORKERS" --dist="$DIST" \
               --junitxml=artifacts/pytest-attempt-${{ matrix.attempt }}.xml \
-              -v --tb=long --showlocals --log-level=INFO -r a \
+              -v --tb=long --log-level=INFO -r a \
               $EXTRA_ARGS
 
       - name: Upload pytest artifacts
