@@ -265,6 +265,37 @@ def _require_complete(stage: Stage | None) -> None:
         )
 
 
+def _answers_person(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> bool:
+    """Whether an agent's comment answers a person's comment handed to a worker."""
+    return caller.source_session_id is not None and factory.tickets.awaiting_worker(
+        caller.project.id, ticket_id
+    )
+
+
+def _agent_default(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    requested: str | None,
+    *,
+    final: bool,
+    answering: bool,
+) -> str | None:
+    """``human`` for an agent's comment that names no audience, when it answers a
+    person's comment or comes from the project's router session; else ``None``."""
+    if requested is not None or final or caller.source_session_id is None:
+        return None
+    if answering:
+        return "human"
+    identity = factory.session_identity(caller.source_session_id, caller.project.id)
+    if identity is None:
+        return None
+    page = factory.identities.list_identities(caller.project.id, limit=IDENTITY_PAGE_MAX)
+    router = effective_router(
+        factory_settings(caller.project.config), [item.id for item in page.items]
+    )
+    return "human" if identity == router else None
+
+
 def _comment(
     caller: FactoryCaller, text: str, audience: str | None, final: bool
 ) -> dict[str, Any]:
@@ -521,14 +552,24 @@ def _fan_out(
         inbox.withdraw_ask(factory, ticket.project_id, ticket.id, previous)
 
 
-def _marked(comment: dict[str, Any] | None, settled: _Settled, audience: str | None) -> Any:
-    """*comment* as an ask or an answer records it."""
+def _marked(
+    comment: dict[str, Any] | None,
+    settled: _Settled,
+    audience: str | None,
+    caller: FactoryCaller,
+) -> Any:
+    """*comment* as an ask or an answer records it. An agent writing on the ask it
+    raised, which is still open, writes for the human unless it says otherwise."""
     if comment is None:
         return None
     if settled.raised is not None:
         return {**comment, "audience": audience or "human", "ask": True}
     if settled.cleared_by == "comment":
         return {**comment, "cleared_needs_human": True}
+    asked = settled.previous
+    own_ask = asked is not None and asked.raised_by_session_id == caller.source_session_id
+    if audience is None and caller.source_session_id is not None and own_ask:
+        return {**comment, "audience": "human"}
     return comment
 
 
@@ -634,8 +675,14 @@ def update_ticket(
     if removed & {label["key"] for label in added}:
         raise _invalid("A label key can't be both added and removed")
     related = _related(ticket_key, related_ids) if related_ids is not None else None
+    answering = comment is not None and _answers_person(factory, caller, ticket_key)
+    default = (
+        _agent_default(factory, caller, audience, final=final, answering=answering)
+        if comment is not None
+        else None
+    )
     posted = (
-        _comment(caller, _text(comment, "comment", COMMENT_MAX_CHARS), audience, final)
+        _comment(caller, _text(comment, "comment", COMMENT_MAX_CHARS), audience or default, final)
         if comment is not None
         else None
     )
@@ -665,7 +712,7 @@ def update_ticket(
             explicit=explicit,
         )
         outcome[:] = [settled]
-        comment_payload = _with_cc(_marked(posted, settled, audience), cc)
+        comment_payload = _with_cc(_marked(posted, settled, audience, caller), cc)
         labels = settled.labels if settled.labels != ticket.labels else None
         changes: dict[str, Any] = {
             name: value
@@ -708,11 +755,13 @@ def update_ticket(
             actor=caller.actor,
             edit=edit,
             lock_project=stage_id is not None or final,
-            latest_kind=ASK_EVENT if explicit else _answerable(caller),
+            latest_kind=ASK_EVENT if explicit else _answerable(caller, posted, audience),
         )
     if written is None:
         raise _ticket_not_found()
     ticket, events = written
+    if answering:
+        factory.tickets.settle_awaiting(caller.project.id, ticket.id)
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     commented = next((event for event in events if event.kind == "comment"), None)
     _fan_out(
@@ -742,7 +791,11 @@ def comment_on_ticket(
     :returns: The ticket and the comment.
     """
     require_level(caller, LEVEL_EDIT if final else LEVEL_COMMENT)
-    posted = _comment(caller, _text(text, "comment", COMMENT_MAX_CHARS), audience, final)
+    answering = _answers_person(factory, caller, ticket_id)
+    default = _agent_default(factory, caller, audience, final=final, answering=answering)
+    posted = _comment(
+        caller, _text(text, "comment", COMMENT_MAX_CHARS), audience or default, final
+    )
     cc = inbox.cc_recipients(factory, caller, posted["text"])
     outcome: list[_Settled] = []
 
@@ -760,7 +813,7 @@ def comment_on_ticket(
             explicit=False,
         )
         outcome[:] = [settled]
-        comment_payload = _with_cc(_marked(posted, settled, audience), cc)
+        comment_payload = _with_cc(_marked(posted, settled, audience, caller), cc)
         if settled.cleared_by is None:
             return TicketChange(latest_update=_summary(comment_payload), comment=comment_payload)
         return TicketChange(
@@ -778,20 +831,27 @@ def comment_on_ticket(
             actor=caller.actor,
             edit=edit,
             lock_project=final,
-            latest_kind=_answerable(caller),
+            latest_kind=_answerable(caller, posted, audience),
         )
     if written is None:
         raise _ticket_not_found()
     ticket, events = written
+    if answering:
+        factory.tickets.settle_awaiting(caller.project.id, ticket.id)
     [event] = [event for event in events if event.kind == "comment"]
     _fan_out(factory, caller, ticket, outcome[0], cc=cc, cc_position=event.position)
     roles = _roles_for(factory, caller.project, [ticket.labels])
     return {"ticket": _with_ask(factory, caller, ticket), "comment": event_view(event, roles)}
 
 
-def _answerable(caller: FactoryCaller) -> str | None:
-    """The event kind a write reads under the lock: a person's may answer an open ask."""
-    return ASK_EVENT if caller.source_session_id is None else None
+def _answerable(
+    caller: FactoryCaller, posted: dict[str, Any] | None, audience: str | None
+) -> str | None:
+    """The event kind a write reads under the lock: a person's may answer an open ask,
+    and an agent's comment that names no audience may follow up on its own."""
+    if caller.source_session_id is None or (posted is not None and audience is None):
+        return ASK_EVENT
+    return None
 
 
 def link_session(

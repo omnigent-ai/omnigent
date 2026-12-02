@@ -1,5 +1,5 @@
-"""Factory's outbox delivery: responders, @mentions, per-owner gates and scopes, the
-fence around delivered text, and one delivery per event."""
+"""Factory's outbox delivery: responders, @mentions, review hand-offs, per-owner gates
+and scopes, the default comment audience, and one delivery per event."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Project
 from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ProjectIdentity
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, REVIEWER_SETTING, ProjectIdentity
 from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.responder import (
     ASKER,
@@ -29,12 +29,14 @@ from omnigent.factory.responder import (
     responder_order,
 )
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.stages import REVIEW_STAGE_SETTING
 from omnigent.factory.ticket_store import (
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_DIGEST,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
+    EventActor,
 )
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -333,6 +335,109 @@ async def test_delivered_text_is_fenced_and_cant_close_its_block(board: _Board) 
     assert stored is not None
     long = comment_turn(stored, None, "x" * 4000, WORKER)
     assert "x" * 2900 in long and "x" * 3000 not in long and "…" in long
+
+
+@pytest.mark.asyncio
+async def test_comments_default_to_the_human_from_the_router_and_answering_workers(
+    board: _Board,
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    worker = board.session(project)
+    other = board.session(project)
+    plan = board.ticket(project)
+    ticket = board.ticket(project, worker)
+
+    def audience(by: str, text: str = "A note.", on: str = ticket) -> str:
+        return board.comment(project, on, text, by=by)["payload"]["audience"]
+
+    assert (audience(lead, on=plan), audience(other, on=plan)) == ("human", "agents")
+    explicit = tickets.comment_on_ticket(
+        board.factory, board.agent(project, lead), plan, text="Plan.", audience="agents"
+    )
+    assert explicit["comment"]["payload"]["audience"] == "agents"
+    # A worker answering a person's comment it was handed talks to that person, once.
+    board.comment(project, ticket, "Why is it slow?")
+    await board.worker.run_pass()
+    assert board.sent.to() == [worker]
+    assert board.states(project, ticket)[-1] == NOTIFICATION_AWAITING_WORKER
+    assert audience(worker, "The cache was cold.") == "human"
+    assert board.states(project, ticket)[-2] == NOTIFICATION_QUEUED
+    assert audience(worker) == "agents"
+    # A worker writing on its own open ask talks to the human until the ask is answered.
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, worker),
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Which region?"}],
+    )
+    assert (audience(worker), audience(other)) == ("human", "agents")
+    board.comment(project, ticket, "Europe.")
+    assert audience(worker) == "agents"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("review", ["review", "code_review"])
+async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
+    board: _Board, review: str
+) -> None:
+    project = board.project()
+    board.lead(project)
+    reviewer = board.role(project, "Reviewer")
+    worker = board.session(project)
+    factory = board.factory
+    factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    if review == "review":
+        project = factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={REVIEW_STAGE_SETTING: "review"}
+        )
+    else:
+        stages = [
+            {"id": "open", "name": "Open"},
+            {"id": "code_review", "name": "Code review"},
+            {"id": "done", "name": "Done"},
+        ]
+        factory.settings.update_stages(
+            project.id,
+            actor=EventActor(user_id=OWNER),
+            actor_level=LEVEL_OWNER,
+            document={"stages": stages},
+            moves={},
+        )
+        project = factory.project(project.id)
+    assert project is not None
+    reviewing = reviewer.active_session_id
+    assert reviewing is not None
+    ticket = board.ticket(project, worker, reviewing)
+    tickets.update_ticket(factory, board.agent(project, worker), ticket, stage_id=review)
+    board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
+    board.comment(project, ticket, "One blocking finding.", by=reviewing)
+    await board.worker.run_pass()
+    handoff, to_reviewer, to_worker = board.sent.turns
+    assert (handoff.session_id, handoff.automatic) == (reviewing, "ticket_update")
+    assert "yours to review" in handoff.text
+    assert to_reviewer.session_id == reviewing and to_reviewer.automatic is None
+    assert "Ready: commit abc1234." in to_reviewer.text
+    assert to_worker.session_id == worker and "One blocking finding." in to_worker.text
+
+
+@pytest.mark.asyncio
+async def test_without_a_review_setting_a_review_stage_isnt_handed_off(board: _Board) -> None:
+    project = board.project()
+    board.lead(project)
+    reviewer = board.role(project, "Reviewer")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    worker = board.session(project)
+    ticket = board.ticket(project, worker)
+    # The default stages have a review stage, but it isn't code_review.
+    tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_DIGEST]
 
 
 @pytest.mark.asyncio

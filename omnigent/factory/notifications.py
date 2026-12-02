@@ -5,6 +5,8 @@ events in pages across workspaces and settles each one:
 
 - A person's comment goes to the roles it ``@``-mentions, or else to one responder
   (:func:`~omnigent.factory.responder.responder_order`), with the project's router last.
+- A move into the project's review stage hands the ticket to its Reviewer. While the
+  ticket is there, an agent's comment passes between the Reviewer and the worker.
 - Anything else waits for the router's digest (``DIGEST``).
 
 Each project's events are read in their workspace and as the project's owner, and only
@@ -25,6 +27,7 @@ import contextlib
 import hashlib
 import logging
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -47,8 +50,11 @@ from omnigent.factory.responder import (
     MENTIONED,
     MENTIONED_AWAY,
     comment_turn,
+    relay_turn,
     responder_order,
+    review_turn,
 )
+from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.ticket_store import (
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_DIGEST,
@@ -73,6 +79,9 @@ PAGES_PER_PASS = 8
 RETRY_SECONDS = 30.0
 #: An event nobody could take for this long goes to the router's digest instead.
 PENDING_MAX_AGE_SECONDS = 24 * 3600
+#: Most comments relayed on one ticket in review per window, so two agents can't loop.
+RELAY_LIMIT = 30
+RELAY_WINDOW_SECONDS = 3600.0
 _RECENT_COMMENTS = 20
 
 
@@ -145,6 +154,7 @@ class FactoryNotifications:
         self._owner_scope = owner_scope
         self._clock = clock
         self._cursor: str | None = None
+        self._relays: dict[tuple[int, str, str], deque[float]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -272,12 +282,14 @@ class FactoryNotifications:
     # ── Planning, on a worker thread ────────────────────────────────────────
 
     def _plan(self, project: Project, event: TicketEvent) -> _Plan | int:
-        if event.kind != "comment" or event.actor.session_id is not None:
+        if event.kind not in ("comment", "updated"):
             return NOTIFICATION_DIGEST
         ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
         if ticket is None:
             return NOTIFICATION_SKIPPED
-        return self._person_comment(project, ticket, event)
+        if event.kind == "comment" and event.actor.session_id is None:
+            return self._person_comment(project, ticket, event)
+        return self._review(project, ticket, event)
 
     def _roles(self, project: Project) -> dict[str, ProjectIdentity]:
         retired = retired_identities(factory_settings(project.config))
@@ -312,6 +324,8 @@ class FactoryNotifications:
             away = [[delivery(router, MENTIONED_AWAY)]] if router is not None else []
             return _Plan([tier, *away])
         reviewer = self._role_session(project, roles.get(reviewer_identity(settings) or ""))
+        stage = review_stage(settings, project_stages(settings))
+        in_review = stage is not None and ticket.stage_id == stage.id
         comments = self._runtime.tickets.recent_events(
             project.id, ticket.id, "comment", before=event.position, limit=_RECENT_COMMENTS
         )
@@ -320,8 +334,8 @@ class FactoryNotifications:
         router_id = router.id if router is not None else None
         order = responder_order(
             asker=self._asker(project, ticket, event),
-            # The Reviewer's approval is rarely what a person answers.
-            latest=next((one for one in commenters if one != reviewer_id), None),
+            # Outside review, the Reviewer's approval is rarely what a person answers.
+            latest=next((one for one in commenters if in_review or one != reviewer_id), None),
             assignee=self._assignee_session(project, ticket, roles),
             workers=self._workers(project, ticket, commenters, {router_id, reviewer_id}),
             router=router_id,
@@ -368,3 +382,55 @@ class FactoryNotifications:
             recency.setdefault(session_id, index)
         ordered = sorted(linked, key=lambda link: recency.get(link.session_id, len(recency)))
         return [link.session_id for link in ordered]
+
+    def _review(self, project: Project, ticket: Ticket, event: TicketEvent) -> _Plan | int:
+        """Hand a ticket moving into review to the Reviewer, or pass an agent's comment
+        on it between the Reviewer and the worker."""
+        settings = factory_settings(project.config)
+        stage = review_stage(settings, project_stages(settings))
+        reviewer_id = reviewer_identity(settings)
+        if stage is None or reviewer_id is None:
+            return NOTIFICATION_DIGEST
+        changes = event.payload.get("changes")
+        moved_to = changes.get("stage_id") if isinstance(changes, dict) else None
+        moved_in = event.kind == "updated" and moved_to == stage.id
+        if not moved_in and (event.kind != "comment" or ticket.stage_id != stage.id):
+            return NOTIFICATION_DIGEST
+        reviewer = self._role_session(
+            project, self._runtime.identities.get_identity(project.id, reviewer_id)
+        )
+        author = event.actor.session_id
+        if reviewer is not None and author == reviewer.id and moved_in:
+            return NOTIFICATION_DIGEST
+        if moved_in:
+            deliveries = [_Delivery(reviewer, review_turn(ticket, stage.name))] if reviewer else []
+            return _Plan([deliveries], automatic="ticket_update")
+        assert author is not None
+        if not self._relay_allowed(event):
+            return NOTIFICATION_DIGEST
+        text = str(event.payload.get("text") or "")
+        if reviewer is None or author != reviewer.id:
+            turn = relay_turn(ticket, author, text, to_reviewer=True)
+            return _Plan([[_Delivery(reviewer, turn)]] if reviewer is not None else [])
+        comments = self._runtime.tickets.recent_events(
+            project.id, ticket.id, "comment", before=event.position, limit=_RECENT_COMMENTS
+        )
+        turn = relay_turn(ticket, author, text, to_reviewer=False)
+        tiers = []
+        for session_id in self._workers(project, ticket, _commenters(comments), {reviewer.id}):
+            session = self._runtime.project_session(project, session_id)
+            if session is not None:
+                tiers.append([_Delivery(session, turn)])
+        return _Plan(tiers)
+
+    def _relay_allowed(self, event: TicketEvent) -> bool:
+        now = self._clock()
+        relays = self._relays.setdefault(
+            (event.workspace_id, event.project_id, event.ticket_id), deque()
+        )
+        while relays and now - relays[0] >= RELAY_WINDOW_SECONDS:
+            relays.popleft()
+        if len(relays) >= RELAY_LIMIT:
+            return False
+        relays.append(now)
+        return True
