@@ -307,6 +307,8 @@ _SESSION_LABELS = {
     _WRAPPER_LABEL_KEY: _WRAPPER_LABEL_VALUE,
 }
 _CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+# The settings file ``ug claude`` passes to Claude Code as ``--settings``.
+_UCODE_CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "ucode-settings.json"
 # Test override for the managed-settings chain. ``None`` means "use the ambient
 # detector's chain" — the single canonical definition (``ambient`` owns both the
 # path list and the parser). Binding a *copy* here would create a second source
@@ -3908,6 +3910,111 @@ def _connect_broker_default_model() -> str:
     return model_catalog.resolve_catalog_model("databricks", family="claude").model_id
 
 
+# Model env a ug settings file owns outright: ug removes the keys it does not write.
+_CONNECT_BROKER_MODEL_ENV_KEYS = frozenset(
+    {
+        _ANTHROPIC_MODEL_ENV,
+        *_UCODE_CLAUDE_TIER_TO_ENV.values(),
+        _ANTHROPIC_CUSTOM_MODEL_OPTION_ENV,
+        _ANTHROPIC_CUSTOM_MODEL_OPTION_NAME_ENV,
+    }
+)
+
+
+@dataclass(frozen=True)
+class _UgClaudeModelPolicy:
+    """Routing and model policy from the Claude Code settings ug generated.
+
+    :param env: Allowlisted routing/model env, e.g.
+        ``{"ANTHROPIC_MODEL": "databricks-claude-sonnet-5-5"}``.
+    :param available_models: The enforced ``availableModels`` list, or ``None``
+        when no settings file enforces one.
+    """
+
+    env: dict[str, str]
+    available_models: tuple[str, ...] | None
+
+
+def _ug_claude_model_policy(workspace_host: str) -> _UgClaudeModelPolicy | None:
+    """Read ug's Claude Code settings for the connected workspace.
+
+    Managed settings outrank ``~/.claude/ucode-settings.json``, as in Claude
+    Code. A file is used only when its ``env.ANTHROPIC_BASE_URL`` is HTTPS on
+    *workspace_host*, because the broker bearer follows that URL.
+
+    :param workspace_host: The connected workspace URL, e.g.
+        ``"https://example.cloud.databricks.com"``.
+    :returns: The merged policy, or ``None`` when no file applies.
+    """
+    from omnigent.host.databricks_credential import https_url_on_workspace_host
+    from omnigent.onboarding.ambient import read_claude_managed_settings
+
+    env: dict[str, str] = {}
+    available_models = None
+    found = False
+    for paths in ((_UCODE_CLAUDE_SETTINGS_PATH,), _managed_settings_paths()):
+        settings = read_claude_managed_settings(paths)
+        raw_env = settings.get("env") if settings is not None else None
+        if settings is None or not isinstance(raw_env, dict):
+            continue
+        base_url = raw_env.get(_UCODE_CLAUDE_BASE_URL_ENV)
+        if not isinstance(base_url, str) or not https_url_on_workspace_host(
+            base_url, workspace_host
+        ):
+            continue
+        found = True
+        for key, value in raw_env.items():
+            if (
+                key in _CONNECT_BROKER_UCODE_ENV_ALLOWLIST
+                and isinstance(value, str)
+                and value.strip()
+            ):
+                env[str(key)] = value.strip()
+        listed = settings.get("availableModels")
+        if settings.get("enforceAvailableModels") is True and isinstance(listed, list):
+            available_models = tuple(model for model in listed if isinstance(model, str))
+    if not found:
+        return None
+    return _UgClaudeModelPolicy(env=env, available_models=available_models)
+
+
+def _approved_model_env(
+    env: dict[str, str], model: str, available_models: tuple[str, ...]
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Drop model pins outside an enforced allow-list and require an approved default.
+
+    Entries are model ids or family aliases, compared without a ``[1m]`` suffix.
+
+    :param env: Launch env holding the family and custom-option pins.
+    :param model: The launch default, e.g. ``"databricks-claude-sonnet-5-5"``.
+    :param available_models: The enforced list, e.g. ``("databricks-claude-sonnet-5-5",)``.
+    :returns: The filtered env and the approved launchable ids.
+    :raises click.ClickException: When *model* is not approved.
+    """
+    allowed = {entry.split("[", 1)[0] for entry in available_models}
+    pin_tiers: dict[str, str | None] = {
+        env_var: tier for tier, env_var in _UCODE_CLAUDE_TIER_TO_ENV.items()
+    }
+    pin_tiers[_ANTHROPIC_CUSTOM_MODEL_OPTION_ENV] = None
+    kept = {
+        key: value
+        for key, value in env.items()
+        if key not in pin_tiers or value.split("[", 1)[0] in allowed or pin_tiers[key] in allowed
+    }
+    if _ANTHROPIC_CUSTOM_MODEL_OPTION_ENV not in kept:
+        kept.pop(_ANTHROPIC_CUSTOM_MODEL_OPTION_NAME_ENV, None)
+    approved = allowed | {kept[key].split("[", 1)[0] for key in pin_tiers if key in kept}
+    if model.split("[", 1)[0] not in approved:
+        raise click.ClickException(
+            f"Claude Code's default model {model!r} is not in this workspace's approved "
+            f"models ({', '.join(available_models) or 'none'}). Ask a workspace admin to "
+            "set an approved default model."
+        )
+    return kept, tuple(
+        entry for entry in available_models if entry not in _UCODE_CLAUDE_TIER_TO_ENV
+    )
+
+
 def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
     """Gateway config for a managed host connected via the credential broker.
 
@@ -3999,6 +4106,20 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
                 "connected workspace host) — using the profile-derived gateway route.",
             )
 
+    # state.json lists discovered models Opus-first; the admin's default and
+    # approved list reach only the Claude Code settings ug generates.
+    routable_models: tuple[str, ...] = ()
+    policy = _ug_claude_model_policy(workspace_host)
+    if policy is not None:
+        env = {
+            key: value for key, value in env.items() if key not in _CONNECT_BROKER_MODEL_ENV_KEYS
+        }
+        env.update(policy.env)
+        adopted_ug_route = True
+        model = policy.env.get(_ANTHROPIC_MODEL_ENV) or model
+        if policy.available_models is not None:
+            env, routable_models = _approved_model_env(env, model, policy.available_models)
+
     if is_databricks_ai_gateway_url(env[_UCODE_CLAUDE_BASE_URL_ENV]):
         env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
             env.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV),
@@ -4006,7 +4127,9 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
             via_ug=adopted_ug_route,
         )
     env[_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV] = str(_BROKER_APIKEY_HELPER_TTL_MS)
-    return ClaudeNativeUcodeConfig(env=env, api_key_helper=api_key_helper, model=model)
+    return ClaudeNativeUcodeConfig(
+        env=env, api_key_helper=api_key_helper, model=model, routable_models=routable_models
+    )
 
 
 def resolve_native_claude_config(
