@@ -17,10 +17,10 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DEAD_LETTER_KIND_CODE
 from omnigent.factory.beta.store import (
-    USER_SCOPE,
     WORKSPACE_SCOPE,
     SqlAlchemyBetaFactoryStore,
     day_of,
+    user_scope,
 )
 from omnigent.factory.beta.workers import Pacing, run_purge, run_sweep
 from tests.factory.conftest import FakeClock
@@ -229,8 +229,8 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     for owner in (alive, *gone):
         store.put_doc(owner, "note", "k", {"v": 1})
         store.append_events(owner, "usage", [{"v": 1}])
-    store.put_doc(WORKSPACE_SCOPE, "note", "k", {"v": 1})
-    store.put_doc(USER_SCOPE, "note", "user-hash:k", {"v": 1})
+    store.put_doc(WORKSPACE_SCOPE, "ws_note", "k", {"v": 1})
+    store.put_doc(user_scope("alice@example.com"), "user_note", "k", {"v": 1})
     with workspace_scope(3):
         store.put_doc("5" * 32, "note", "k", {"v": 1})
 
@@ -256,6 +256,6 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     with workspace_scope(3):
         assert store.get_doc("5" * 32, "note", "k") is None
     assert store.get_doc(alive, "note", "k") is not None
-    assert store.get_doc(WORKSPACE_SCOPE, "note", "k") is not None
-    assert store.get_doc(USER_SCOPE, "note", "user-hash:k") is not None
+    assert store.get_doc(WORKSPACE_SCOPE, "ws_note", "k") is not None
+    assert store.get_doc(user_scope("alice@example.com"), "user_note", "k") is not None
     assert store.acquire_lease("sweep", "worker", 1) == {"cursor": None}

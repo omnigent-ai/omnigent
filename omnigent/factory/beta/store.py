@@ -3,9 +3,12 @@
 The beta contract ("Beta tables" in ``docs/DATABASE_BEST_PRACTICES.md``) applies:
 data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't open.
 
-- **Gate:** every call except :meth:`~SqlAlchemyBetaFactoryStore.delete_project`
-  asks the caller's gate first; when it's closed, reads return empty and writes are
+- **Gate:** every call except the project-delete and retention ones asks the
+  caller's gate first; when it's closed, reads return empty and writes are
   dropped, with no query.
+- **Scopes and keys:** a kind's documents live only in its declared scope (a
+  project, a user's own scope or the workspace's), and every key, written or read,
+  must match its kind's opaque key format.
 - **Pool:** the store has a small engine of its own, so beta load can't starve the
   core pool.
 - **Bounded queries:** every query names a primary-key prefix and has a limit.
@@ -24,7 +27,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -63,6 +68,7 @@ from omnigent.factory.beta.kinds import (
     REVISION,
     DocKind,
     EventStream,
+    Scope,
     WorkQueue,
     key_format,
 )
@@ -70,11 +76,12 @@ from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
-#: Reserved project ids: the workspace's own scope, and the per-user scope, whose
-#: document keys start with the user's hash. Caps count per scope, so under
-#: USER_SCOPE they cover every user; a feature needing per-user caps enforces them.
+#: The workspace's own scope id, for documents no project owns.
 WORKSPACE_SCOPE = "0" * 32
-USER_SCOPE = "0" * 31 + "1"
+#: Each user's scope id is these 8 bytes, then the first 8 of ``sha256(user_id)``.
+USER_SCOPE_PREFIX = "0" * 15 + "1"
+#: Reserved scope ids start with one of these; a uuid4 project id never does.
+RESERVED_SCOPE_PREFIXES = ("0" * 16, USER_SCOPE_PREFIX)
 #: Largest page a read returns.
 PAGE_MAX = 100
 #: Most events one append writes.
@@ -123,11 +130,27 @@ class BetaStoreError(ValueError):
 
 
 class BetaCapError(BetaStoreError):
-    """A new document would pass its kind's or its project's cap."""
+    """A new document would pass its kind's or its scope's cap.
+
+    :param limit: The limit's name: a kind's name, or ``"total"`` for the scope's.
+    :param cap: The limit.
+    """
+
+    def __init__(self, limit: str, cap: int) -> None:
+        what = "documents of all kinds" if limit == "total" else f"{limit} documents"
+        super().__init__(f"at most {cap:,} {what} in one project or scope")
+        self.limit, self.cap = limit, cap
 
 
 class BetaRateLimitError(BetaStoreError):
-    """This pod's write rate for the (project, kind) is spent."""
+    """This pod's write rate for the (scope, kind) is spent.
+
+    :param retry_after_seconds: Seconds until one more write fits.
+    """
+
+    def __init__(self, message: str, *, retry_after_seconds: int) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class BetaValueTooLargeError(BetaStoreError):
@@ -172,6 +195,25 @@ class QueueItem:
     payload: dict[str, Any]
     attempts: int
     created_at: int
+
+
+def user_scope(user_id: str | None) -> str:
+    """*user_id*'s own scope id (``None`` is a single-user server's one user)."""
+    return USER_SCOPE_PREFIX + hashlib.sha256((user_id or "").encode()).digest()[:8].hex()
+
+
+def is_reserved_scope(scope_id: str) -> bool:
+    """Whether *scope_id* (bare hex) is a reserved scope rather than a project's id."""
+    return scope_id.startswith(RESERVED_SCOPE_PREFIXES)
+
+
+def scope_of(scope_id: str) -> Scope | None:
+    """Which kind of scope *scope_id* (bare hex) is; ``None`` for an unassigned reserved id."""
+    if not is_reserved_scope(scope_id):
+        return Scope.PROJECT
+    if scope_id == WORKSPACE_SCOPE:
+        return Scope.WORKSPACE
+    return Scope.USER if scope_id.startswith(USER_SCOPE_PREFIX) else None
 
 
 def day_of(epoch_seconds: float) -> int:
@@ -220,10 +262,24 @@ def _project(value: str) -> str:
         raise BetaStoreError("not an id") from exc
 
 
-def _doc_kind(name: str) -> DocKind:
+def _doc_kind(name: str, scope_id: str) -> DocKind:
+    """The kind *name*, refused outside its declared scope."""
     if name not in DOC_KINDS:
         raise BetaStoreError(f"unknown document kind {name!r}")
-    return DOC_KINDS[name]
+    spec = DOC_KINDS[name]
+    if scope_of(scope_id) is not spec.scope:
+        raise BetaStoreError(f"{name} documents live only in a {spec.scope.value} scope")
+    return spec
+
+
+def _limit_name(code: int) -> str:
+    names = [name for name, kind in DOC_KINDS.items() if kind.code == code]
+    return names[0] if names else "dead_letter"
+
+
+def _retry_after(rate: float) -> int:
+    """Seconds until an empty bucket refilling at *rate* holds a token again."""
+    return max(1, math.ceil(1 / rate))
 
 
 def _stream(name: str) -> EventStream:
@@ -250,12 +306,20 @@ def _lease_pk(name: str) -> tuple[Any, ...]:
     )
 
 
-def _key(key: str) -> bytes:
+#: A key prefix may hold only characters some key format allows.
+_KEY_PREFIX = re.compile("[0-9A-Za-z_.:-]*")
+
+
+def _key(spec: DocKind, key: str) -> bytes:
+    """*key* as stored, refused unless it matches its kind's opaque key format."""
     raw = key.encode()
     if not raw:
         raise BetaStoreError("a document key can't be empty")
     if len(raw) > BETA_FACTORY_DOC_KEY_MAX_BYTES:
         raise BetaValueTooLargeError(f"a key is at most {BETA_FACTORY_DOC_KEY_MAX_BYTES} bytes")
+    if not spec.key.matches(key):
+        # The key isn't echoed: one that fails may hold text that must not be logged.
+        raise BetaStoreError(f"a key of this kind has the form {spec.key}")
     return raw
 
 
@@ -348,14 +412,19 @@ class SqlAlchemyBetaFactoryStore:
         :raises BetaCapError: When a new key would pass a cap. Don't retry it in a loop.
         :raises BetaValueTooLargeError: When the key or stored payload is too large.
         """
-        project, spec, raw_key = _project(project_id), _doc_kind(kind), _key(key)
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key = _key(spec, key)
         _require_version(payload)
         if not self._gate(project):
             return False
         workspace = current_workspace_id()
         bucket = ("doc", workspace, project, spec.code)
         if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
-            raise BetaRateLimitError(f"too many {kind} writes for this project")
+            raise BetaRateLimitError(
+                f"too many {kind} writes for this project or scope",
+                retry_after_seconds=_retry_after(spec.writes_per_second),
+            )
         now = int(self._clock())
 
         def write(session: Session) -> None:
@@ -370,7 +439,9 @@ class SqlAlchemyBetaFactoryStore:
 
     def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
         """The document, or ``None`` when missing, unreadable or gated off."""
-        project, spec, raw_key = _project(project_id), _doc_kind(kind), _key(key)
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key = _key(spec, key)
         if not self._gate(project):
             return None
         stmt = select(*_DOC_COLUMNS).where(
@@ -390,7 +461,10 @@ class SqlAlchemyBetaFactoryStore:
         limit: int = 50,
     ) -> Page[Doc]:
         """A kind's documents in key order, optionally only keys starting with *prefix*."""
-        project, spec, limit = _project(project_id), _doc_kind(kind), _limit(limit)
+        project, limit = _project(project_id), _limit(limit)
+        spec = _doc_kind(kind, project)
+        if not _KEY_PREFIX.fullmatch(prefix):
+            raise BetaStoreError("a key prefix holds only characters keys may hold")
         if not self._gate(project):
             return Page([])
         key = SqlBetaFactoryDoc.doc_key
@@ -423,7 +497,9 @@ class SqlAlchemyBetaFactoryStore:
 
         :returns: Whether it existed; ``False`` when gated off.
         """
-        project, spec, raw_key = _project(project_id), _doc_kind(kind), _key(key)
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key = _key(spec, key)
         if not self._gate(project):
             return False
         workspace = current_workspace_id()
@@ -549,8 +625,13 @@ class SqlAlchemyBetaFactoryStore:
 
         Not gated: it runs when the project is deleted. Events go first, then
         documents, with the counters last. Callers loop, pacing, until it returns 0.
+        Run the kinds' cleaners (``omnigent.factory.beta.cleanup``) first.
+
+        :raises BetaStoreError: For a reserved scope, which no project delete removes.
         """
         project, workspace = _project(project_id), current_workspace_id()
+        if is_reserved_scope(project):
+            raise BetaStoreError("a reserved scope isn't a project")
         tables: tuple[tuple[Any, tuple[Any, ...], tuple[Any, ...]], ...] = (
             (
                 SqlBetaFactoryEvent,
@@ -585,6 +666,53 @@ class SqlAlchemyBetaFactoryStore:
                 return deleted
         return 0
 
+    def delete_with_reverse_docs(
+        self, project_id: str, kind: str, *, reverse_kind: str, key_field: str
+    ) -> int:
+        """Delete up to :data:`DELETE_BATCH` of a project's *kind* documents, each with the
+        workspace-scope *reverse_kind* document its payload's *key_field* names.
+
+        Each batch is one transaction, so a reverse document never outlives the document
+        that points at it. A reverse document goes only while its payload's
+        ``project_id`` is this project's, so a claim another project has taken since
+        stays. Not gated: it runs when the project is deleted.
+
+        :returns: How many *kind* documents went; callers loop until it returns 0.
+        """
+        project, workspace = _project(project_id), current_workspace_id()
+        source, reverse = _doc_kind(kind, project), _doc_kind(reverse_kind, WORKSPACE_SCOPE)
+        docs, now = SqlBetaFactoryDoc, int(self._clock())
+        batch = (
+            select(*_DOC_COLUMNS)
+            .where(docs.workspace_id == workspace, docs.project_id == project)
+            .where(docs.kind == source.code)
+            .order_by(docs.doc_key)
+            .limit(DELETE_BATCH)
+            .with_for_update()
+        )
+        raw_payload = type_coerce(docs.payload, LargeBinary)
+
+        def write(session: Session) -> int:
+            rows = list(session.execute(batch))
+            for row in rows:
+                target = (_opened(row[1]) or {}).get(key_field)
+                if isinstance(target, str) and reverse.key.matches(target):
+                    pk = _doc_pk(workspace, WORKSPACE_SCOPE, reverse.code, target.encode())
+                    found = session.execute(select(raw_payload).where(*pk).with_for_update())
+                    claim = found.first()
+                    if (
+                        claim is not None
+                        and (_opened(claim[0]) or {}).get("project_id") == project
+                    ):
+                        session.execute(delete(docs).where(*pk))
+                        self._count(session, workspace, WORKSPACE_SCOPE, reverse, -1, now)
+                pk = _doc_pk(workspace, project, source.code, row.doc_key)
+                session.execute(delete(docs).where(*pk))
+                self._count(session, workspace, project, source, -1, now)
+            return len(rows)
+
+        return self._write("delete_docs_with_reverse", write)
+
     # ── Queue ───────────────────────────────────────────────────────────────
 
     def enqueue(
@@ -602,7 +730,10 @@ class SqlAlchemyBetaFactoryStore:
         workspace = current_workspace_id()
         bucket = ("queue", workspace, project, spec.code)
         if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
-            raise BetaRateLimitError(f"too many {queue} items for this project")
+            raise BetaRateLimitError(
+                f"too many {queue} items for this project",
+                retry_after_seconds=_retry_after(spec.writes_per_second),
+            )
         now, item_id = int(self._clock()), uuid.uuid4().hex
 
         def write(session: Session) -> None:
@@ -860,7 +991,7 @@ class SqlAlchemyBetaFactoryStore:
                 ids = [
                     project
                     for owner, project in page
-                    if owner == workspace and project not in (WORKSPACE_SCOPE, USER_SCOPE)
+                    if owner == workspace and not is_reserved_scope(project)
                 ]
                 existing = select(SqlProject.id).where(
                     SqlProject.workspace_id == workspace, SqlProject.id.in_(ids)
@@ -938,7 +1069,8 @@ class SqlAlchemyBetaFactoryStore:
         ).first()
         count = max(0, int(found.payload.get("n", 0)) if found is not None else 0) + delta
         if cap is not None and delta > 0 and count > cap:
-            raise BetaCapError(f"at most {cap} documents ({key.hex()} counter)")
+            limit = "total" if key == _TOTAL_KEY else _limit_name(int.from_bytes(key, "big"))
+            raise BetaCapError(limit, cap)
         values = {"payload": {"v": 1, "n": max(0, count)}, "updated_at": now}
         if found is not None:
             session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))

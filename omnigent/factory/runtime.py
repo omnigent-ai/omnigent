@@ -17,12 +17,15 @@ import logging
 import os
 import socket
 import threading
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
 
+from omnigent.db.account_authority import current_account_user
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.entities import Conversation, Project
@@ -65,11 +68,12 @@ from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
-    from fastapi import Request
+    from fastapi import FastAPI, Request
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.identity_store import ProjectIdentity
     from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.auth import AuthProvider
     from omnigent.stores import AgentStore
     from omnigent.stores.artifact_store import ArtifactStore
     from omnigent.stores.conversation_store import ConversationStore
@@ -88,6 +92,10 @@ SHARED_PROJECT_CALLS = 3
 #: the project as shared.
 SHARES_INPUT_MAX_PAGES = 10
 _SESSION_LEVELS = frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE})
+#: How long the beta gate trusts a project's opt-in and owner before reading them again.
+BETA_GATE_TTL_SECONDS = 5.0
+#: Most projects the beta gate remembers on a pod; the least recently used go first.
+BETA_GATE_CACHE_MAX = 10_000
 
 
 _EventT = TypeVar("_EventT")
@@ -203,6 +211,7 @@ class FactoryRuntime:
         without one, identity sessions can't start.
     :param agent_cache: Reads those agents' specs.
     :param artifact_store: Holds the bundles that forking copies.
+    :param monotonic: The clock the beta gate's cache ages by.
     """
 
     def __init__(
@@ -217,6 +226,7 @@ class FactoryRuntime:
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
         artifact_store: ArtifactStore | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._storage_location = storage_location
         self.agent_store = agent_store
@@ -234,6 +244,17 @@ class FactoryRuntime:
         self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
         self._ticket_listeners: list[Callable[[], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
+        self._monotonic = monotonic
+        # (workspace, project) -> (owner, turned on, read at); see ``beta_open``.
+        self._gate_cache: OrderedDict[tuple[int, str], tuple[str | None, bool, float]] = (
+            OrderedDict()
+        )
+        self._stop_beta_hooks: Callable[[], None] | None = None
+
+    @property
+    def access_provider(self) -> ProjectAccessProvider:
+        """The server's project access provider."""
+        return self._access_provider
 
     def enabled_for(self, owner_id: str | None) -> bool:
         """Whether the ``factory`` flag is on for *owner_id*. Runs no query."""
@@ -254,6 +275,46 @@ class FactoryRuntime:
             return False
         project = self.project(conversation.project_id)
         return project is not None and self.project_active(project)
+
+    # ── Beta gate ───────────────────────────────────────────────────────────
+
+    def beta_open(self, scope_id: str) -> bool:
+        """The beta store's gate: whether beta work may run now for *scope_id* (bare hex).
+
+        A project's gate is open while it's a Factory project (:meth:`project_active`).
+        Its opt-in and owner come from a primary-key read at most once every
+        :data:`BETA_GATE_TTL_SECONDS` per pod, while the flag is asked on every call, so
+        turning Factory off closes the gate at once. A reserved scope's gate is open
+        while Factory is on for the caller in scope.
+        """
+        from omnigent.factory.beta.store import is_reserved_scope
+
+        if is_reserved_scope(scope_id):
+            return self._enabled_for(current_account_user())
+        key = (current_workspace_id(), scope_id)
+        with self._lock:
+            entry = self._gate_cache.get(key)
+            if entry is not None:
+                self._gate_cache.move_to_end(key)
+        if entry is None or self._monotonic() - entry[2] >= BETA_GATE_TTL_SECONDS:
+            project = self.project(scope_id)
+            return project is not None and self.project_active(project)
+        owner_id, turned_on, _ = entry
+        return turned_on and self._enabled_for(owner_id)
+
+    def _remember(self, project_id: str, project: Project | None) -> None:
+        """Note for the beta gate what a read found; ``None`` closes it until the next read."""
+        parsed = parse_id(project_id)
+        if parsed is None:
+            return
+        owner_id = project.user_id if project is not None else None
+        turned_on = project is not None and factory_turned_on(project.config)
+        key = (current_workspace_id(), parsed)
+        with self._lock:
+            self._gate_cache[key] = (owner_id, turned_on, self._monotonic())
+            self._gate_cache.move_to_end(key)
+            if len(self._gate_cache) > BETA_GATE_CACHE_MAX:
+                self._gate_cache.popitem(last=False)
 
     # ── Tools ───────────────────────────────────────────────────────────────
 
@@ -295,9 +356,9 @@ class FactoryRuntime:
     ) -> Callable[[], None]:
         """Call *callback*, off the request path, for each priced turn in a Factory session.
 
-        Registers nothing unless *enabled*, Factory's deployment-wide flag, is on; it's
-        read without a user scope, as beta retention's is. Events can be dropped, and
-        turn ends can repeat, so callbacks must be idempotent.
+        Registers nothing unless *enabled*, the server's background gate, is open; it's
+        read without a user scope. Events can be dropped, and turn ends can repeat, so
+        callbacks must be idempotent.
         """
         return self._add_hook(self._cost_callbacks, callback, enabled)
 
@@ -306,10 +367,9 @@ class FactoryRuntime:
     ) -> Callable[[], None]:
         """Call *callback*, off the request path, when a turn in a Factory session ends.
 
-        Registers nothing unless *enabled*, Factory's deployment-wide flag, is on; it's
-        read without a user scope, as beta retention's is, since each turn end reads the
-        session and its owner before the gate. Turn ends can repeat, so callbacks must
-        be idempotent.
+        Registers nothing unless *enabled*, the server's background gate, is open; it's
+        read without a user scope, since each turn end reads the session and its owner
+        before the gate. Turn ends can repeat, so callbacks must be idempotent.
         """
         return self._add_hook(self._turn_callbacks, callback, enabled)
 
@@ -781,7 +841,9 @@ class FactoryRuntime:
         primary-key query.
         """
         reader = self._store("projects", lambda: _ProjectReader(self._storage_location))
-        return reader.get(project_id)
+        project = reader.get(project_id)
+        self._remember(project_id, project)
+        return project
 
     @property
     def settings(self) -> SqlAlchemyFactorySettingsStore:
@@ -806,14 +868,35 @@ class FactoryRuntime:
 
     @property
     def beta(self) -> SqlAlchemyBetaFactoryStore:
-        """The beta store, on its own small pool, opened on first use."""
+        """The beta store, on its own small pool, opened on first use, behind :meth:`beta_open`."""
 
         def build() -> SqlAlchemyBetaFactoryStore:
             from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 
-            return SqlAlchemyBetaFactoryStore(self._storage_location, gate=_beta_closed)
+            return SqlAlchemyBetaFactoryStore(self._storage_location, gate=self.beta_open)
 
         return self._store("beta", build)
+
+    def mount_beta(self, app: FastAPI, *, auth_provider: AuthProvider | None) -> None:
+        """Mount the beta features' routes and serve their tools. Runs no query.
+
+        Every route answers 404 while the gate is closed. The tools are served through
+        one provider, registered only when some feature has a tool.
+        """
+        from omnigent.factory.beta import routes, tools
+
+        routes.mount(app, auth_provider)
+        if tools.TOOLS:
+            self.register_tool_provider(tools.BetaToolProvider(self))
+
+    def start_beta_hooks(self, *, enabled: Callable[[], bool]) -> None:
+        """Join the beta features' session callbacks if *enabled*, the server's background
+        gate, is open. Starting again before :meth:`close` adds nothing; call it from the
+        server's startup, not concurrently."""
+        from omnigent.factory.beta import hooks
+
+        if self._stop_beta_hooks is None:
+            self._stop_beta_hooks = hooks.register(self, enabled=enabled)
 
     def delete_project_data(self, project: Project) -> bool:
         """Remove *project*'s Factory data before the project row is deleted.
@@ -821,7 +904,8 @@ class FactoryRuntime:
         It runs when Factory is on for the owner and the project has a Factory
         namespace, whether or not it's turned on, so a project that was turned off
         leaves no rows behind. Each store is cleared in bounded batches; beta rows a
-        call doesn't reach are left to the deleted-project sweep.
+        call doesn't reach are left to the deleted-project sweep. The beta gate closes
+        for the project first, and every kind's cleaner runs before its own rows go.
 
         :returns: ``False`` when tickets remain after this call's batches, so the
             caller must keep the project row and try again; otherwise ``True``.
@@ -837,9 +921,10 @@ class FactoryRuntime:
         self.identities.delete_project_identities(project.id)
         self.seen.delete_project(project.id, self._grantees(project))
         self._access_provider.on_project_deleted(project)
-        for _ in range(PROJECT_DELETE_MAX_BATCHES):
-            if not self.beta.delete_project(project.id):
-                break
+        self._remember(project.id, None)
+        from omnigent.factory.beta import cleanup
+
+        cleanup.delete_project(self.beta, project.id, max_batches=PROJECT_DELETE_MAX_BATCHES)
         return True
 
     def _grantees(self, project: Project) -> list[str]:
@@ -855,10 +940,8 @@ class FactoryRuntime:
         return users
 
     def start_beta_retention(self, *, enabled: Callable[[], bool]) -> asyncio.Task[None] | None:
-        """Start beta retention when Factory is on deployment-wide, else return ``None``.
-
-        *enabled* is read without a user scope, so a flag a deployment turns on only
-        for some users reads as off here.
+        """Start beta retention when *enabled*, the server's background gate, is open,
+        else return ``None``. It takes no arguments and needs no user or workspace scope.
         """
         if not enabled():
             return None
@@ -872,8 +955,8 @@ class FactoryRuntime:
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
-        Start it only where Factory is on deployment-wide; *enabled* is asked again
-        before each run, so turning the flag off stops the work at the next run.
+        Start it only while *enabled*, the server's background gate, is open; it's asked
+        again before each run, so closing the gate stops the work at the next run.
         Every process may run it: the workers' leases let one run at a time. When
         cancelled mid-run, it lets that bounded run finish and release its lease.
         """
@@ -900,6 +983,9 @@ class FactoryRuntime:
 
     def close(self) -> None:
         """Leave the server's session hooks and release the beta store's pool, if opened."""
+        stop_beta, self._stop_beta_hooks = self._stop_beta_hooks, None
+        if stop_beta is not None:
+            stop_beta()
         with self._lock:
             unregister, self._unregister_hooks = self._unregister_hooks, None
         if unregister is not None:
