@@ -88,10 +88,12 @@ export interface ProjectTicket {
   }[];
   agents_has_more?: boolean;
   /**
-   * Approval prompts parked on the ticket's linked sessions, as raw
+   * Approval prompts about this ticket parked on its linked sessions, as raw
    * `response.elicitation_request` events; for people, absent on older servers.
    */
   pending_approvals?: { session_id: string; event: Record<string, unknown> }[];
+  /** Linked sessions paused on an approval about other work; absent on older servers. */
+  paused_sessions?: string[];
   latest_update: string;
   /**
    * Newest comment by a person or for the human; stage moves and label edits don't

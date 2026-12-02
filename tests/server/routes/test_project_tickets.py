@@ -891,6 +891,7 @@ async def test_board_api_lifecycle_and_no_deletion(project_client):
         "agents_has_more": False,
         "has_running_agents": False,
         "pending_approvals": [],
+        "paused_sessions": [],
         "final_update": None,
         "needs_final_update": True,
         "product_approvers": [],
@@ -979,6 +980,7 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
         "agents_has_more": False,
         "has_running_agents": False,
         "pending_approvals": [],
+        "paused_sessions": [],
         "final_update": None,
         "needs_final_update": False,
         "product_approvers": [],
@@ -2226,6 +2228,7 @@ async def test_agent_files_someone_elses_work_under_their_name(multi_user_client
 
 
 async def test_a_linked_sessions_pending_approval_shows_on_its_ticket(multi_user_client, db_uri):
+    """A prompt shows in full on the ticket it names; other linked tickets list who is paused."""
     from omnigent.runtime import pending_elicitations
 
     client = multi_user_client
@@ -2235,42 +2238,72 @@ async def test_a_linked_sessions_pending_approval_shows_on_its_ticket(multi_user
     ).json()
     base = f"/v1/projects/{project['id']}/tickets"
     asking = (await client.post(base, json={"title": "Weekly task"}, headers=headers)).json()
+    other = (await client.post(base, json={"title": "Same worker"}, headers=headers)).json()
     quiet = (await client.post(base, json={"title": "Nothing to approve"}, headers=headers)).json()
-    worker = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project["id"])
-    SqlAlchemyPermissionStore(db_uri).grant(ALICE, worker.id, LEVEL_OWNER)
-    linked = await client.post(
-        f"{base}/{asking['id']}/sessions", json={"session_id": worker.id}, headers=headers
+    conversations = SqlAlchemyConversationStore(db_uri)
+    worker = conversations.create_conversation(project_id=project["id"])
+    reviewer = conversations.create_conversation(project_id=project["id"])
+    for session, tickets in ((worker, (asking, other)), (reviewer, (other,))):
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, session.id, LEVEL_OWNER)
+        for linked_ticket in tickets:
+            linked = await client.post(
+                f"{base}/{linked_ticket['id']}/sessions",
+                json={"session_id": session.id},
+                headers=headers,
+            )
+            assert linked.status_code == 200
+
+    def prompt(elicitation_id, preview, **extra):
+        return {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "method": "elicitation/create",
+            "params": {
+                "mode": "url",
+                "message": "Approve this tool call?",
+                "requestedSchema": {},
+                "phase": "tool_call",
+                "policy_name": "__ask_on_scheduled_task_change",
+                "content_preview": preview,
+                **extra,
+            },
+        }
+
+    # The worker's tool call names one ticket; the reviewer's names none.
+    about = prompt(
+        "elicit_about",
+        json.dumps({"name": "sys_ticket_update", "arguments": {"ticket_id": asking["id"]}}),
     )
-    assert linked.status_code == 200
-    event = {
-        "type": "response.elicitation_request",
-        "elicitation_id": "elicit_weekly",
-        "method": "elicitation/create",
-        "params": {
-            "mode": "url",
-            "message": "Agent wants to create scheduled task 'Weekly'. Approve?",
-            "requestedSchema": {},
-            "phase": "tool_call",
-            "policy_name": "__ask_on_scheduled_task_change",
-        },
-    }
-    pending_elicitations.record_publish(worker.id, event)
+    unrelated = prompt("elicit_unrelated", '{"name": "sys_scheduled_task_update"}')
+    background = prompt("elicit_background", "A question", is_blocking=False)
+    pending_elicitations.record_publish(worker.id, about)
+    pending_elicitations.record_publish(reviewer.id, unrelated)
+    pending_elicitations.record_publish(reviewer.id, background)
     try:
         rows = {row["id"]: row for row in (await client.get(base, headers=headers)).json()["data"]}
         assert rows[asking["id"]]["pending_approvals"] == [
-            {"session_id": worker.id, "event": event}
+            {"session_id": worker.id, "event": about}
         ]
+        assert rows[asking["id"]]["paused_sessions"] == []
+        # The other ticket both sessions work on lists each one once, with no prompt in full.
+        assert rows[other["id"]]["pending_approvals"] == []
+        assert sorted(rows[other["id"]]["paused_sessions"]) == sorted([worker.id, reviewer.id])
         assert rows[quiet["id"]]["pending_approvals"] == []
+        assert rows[quiet["id"]]["paused_sessions"] == []
         one = (await client.get(f"{base}/{asking['id']}", headers=headers)).json()
         assert [item["event"]["elicitation_id"] for item in one["pending_approvals"]] == [
-            "elicit_weekly"
+            "elicit_about"
         ]
-        # Answered, it leaves the ticket.
-        pending_elicitations.resolve(worker.id, "elicit_weekly")
+        # Answered, it leaves the ticket; a question the agent works past never pauses it.
+        pending_elicitations.resolve(worker.id, "elicit_about")
+        pending_elicitations.resolve(reviewer.id, "elicit_unrelated")
         rows = {row["id"]: row for row in (await client.get(base, headers=headers)).json()["data"]}
         assert rows[asking["id"]]["pending_approvals"] == []
+        assert rows[other["id"]]["paused_sessions"] == []
     finally:
-        pending_elicitations.resolve(worker.id, "elicit_weekly")
+        pending_elicitations.resolve(worker.id, "elicit_about")
+        pending_elicitations.resolve(reviewer.id, "elicit_unrelated")
+        pending_elicitations.resolve(reviewer.id, "elicit_background")
 
 
 async def test_a_member_sees_only_approvals_they_can_answer(multi_user_client, db_uri):
@@ -2295,30 +2328,33 @@ async def test_a_member_sees_only_approvals_they_can_answer(multi_user_client, d
             )
         ).status_code == 200
 
-    def prompt(elicitation_id):
+    def prompt(elicitation_id, message=f"Approve the update to ticket {ticket['id']}?"):
         return {
             "type": "response.elicitation_request",
             "elicitation_id": elicitation_id,
-            "params": {"mode": "url", "message": "Approve?", "requestedSchema": {}},
+            "params": {"mode": "url", "message": message, "requestedSchema": {}},
         }
 
     conversations.set_conversation_project(personal.id, None)
     pending_elicitations.record_publish(personal.id, prompt("elicit_personal"))
+    pending_elicitations.record_publish(personal.id, prompt("elicit_settings", "Change settings?"))
     pending_elicitations.record_publish(worker.id, prompt("elicit_worker"))
     try:
 
         async def shown(headers):
             row = (await client.get(f"{base}/{ticket['id']}", headers=headers)).json()
-            return sorted(item["event"]["elicitation_id"] for item in row["pending_approvals"])
+            ids = sorted(item["event"]["elicitation_id"] for item in row["pending_approvals"])
+            return ids, row["paused_sessions"]
 
-        assert await shown(alice) == ["elicit_personal", "elicit_worker"]
+        assert await shown(alice) == (["elicit_personal", "elicit_worker"], [personal.id])
         # Bob, a member, can answer in the project's session but has no grant on Alice's chat.
-        assert await shown(_as_user(BOB)) == ["elicit_worker"]
+        assert await shown(_as_user(BOB)) == (["elicit_worker"], [])
         # Reading a session isn't enough to answer its prompt, so read-only viewers see none.
         permissions.grant(BOB, personal.id, LEVEL_READ)
-        assert await shown(_as_user(BOB)) == ["elicit_worker"]
+        assert await shown(_as_user(BOB)) == (["elicit_worker"], [])
     finally:
         pending_elicitations.resolve(personal.id, "elicit_personal")
+        pending_elicitations.resolve(personal.id, "elicit_settings")
         pending_elicitations.resolve(worker.id, "elicit_worker")
 
 

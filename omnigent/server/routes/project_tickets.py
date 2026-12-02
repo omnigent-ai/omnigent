@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -313,6 +314,40 @@ def _pending_approvals(session_ids: list[str]) -> dict[str, list[dict[str, Any]]
         for session_id, count in counts.items()
         if count
     }
+
+
+def _prompt_text(event: dict[str, Any]) -> str:
+    """A parked prompt's message and tool call as one string, to look for ticket IDs in."""
+    return json.dumps(event.get("params"), default=str)
+
+
+def _is_blocking(event: dict[str, Any]) -> bool:
+    """False for a prompt the agent keeps working past, such as a Codex async question."""
+    params = event.get("params")
+    return not (isinstance(params, dict) and params.get("is_blocking") is False)
+
+
+def _ticket_prompts(
+    ticket_id: str,
+    session_ids: list[str],
+    prompts: dict[str, list[tuple[dict[str, Any], str]]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Split the linked sessions' prompts into ones about the ticket and paused sessions.
+
+    A prompt is about the ticket when its tool call or message names the ticket's
+    ID, as every ticket tool acting on it does. The rest, such as a role editing its
+    scheduled task, stay in that session's chat and the Inbox; the ticket only lists
+    the sessions they keep paused.
+    """
+    about: list[dict[str, Any]] = []
+    paused: list[str] = []
+    for session_id in dict.fromkeys(session_ids):
+        for event, text in prompts.get(session_id, ()):
+            if ticket_id in text:
+                about.append({"session_id": session_id, "event": event})
+            elif _is_blocking(event) and session_id not in paused:
+                paused.append(session_id)
+    return about[:TICKET_APPROVALS_MAX], paused
 
 
 # Intake tickets one project may file on another project's board per rolling hour.
@@ -887,17 +922,19 @@ def create_project_tickets_router(
             if who.session_id is None
             else {}
         )
+        prompts = {
+            sid: [(event, _prompt_text(event)) for event in events]
+            for sid, events in approvals.items()
+        }
         for ticket in tickets:
             ticket.update(unseen.get(ticket["id"], {}))
             linked = links[ticket["id"]]
             ticket["has_running_agents"] = _has_running_agents(
                 linked.session_ids, sessions, has_more=linked.has_more
             )
-            ticket["pending_approvals"] = [
-                {"session_id": sid, "event": event}
-                for sid in linked.session_ids
-                for event in approvals.get(sid, ())
-            ][:TICKET_APPROVALS_MAX]
+            ticket["pending_approvals"], ticket["paused_sessions"] = _ticket_prompts(
+                ticket["id"], linked.session_ids, prompts
+            )
             distinct = dict.fromkeys(
                 metadata[sid] for sid in linked.session_ids if sid in metadata
             )
