@@ -12,7 +12,11 @@ import pytest
 from omnigent.entities import Conversation
 from omnigent.server import session_retention
 from omnigent.server.session_retention import SessionRetention
-from omnigent.stores.conversation_store import LEAD_PREDECESSOR_LABEL_KEY, pinned_label_key
+from omnigent.stores.conversation_store import (
+    LEAD_PREDECESSOR_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    pinned_label_key,
+)
 
 NOW = 1_800_000_000.0
 OLD = int(NOW) - 2 * 24 * 3600
@@ -20,6 +24,8 @@ PROJECT = "proj_1"
 
 
 def _session(session_id: str, **changes: Any) -> Conversation:
+    """An idle, old session; run sessions carry the scheduler's label, as fires set it."""
+    run = session_id.startswith("run")
     conv = Conversation(
         id=session_id,
         created_at=OLD,
@@ -27,6 +33,7 @@ def _session(session_id: str, **changes: Any) -> Conversation:
         root_conversation_id=session_id,
         project_id=PROJECT,
         live_status="idle",
+        labels={SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run"} if run else {},
     )
     return replace(conv, **changes)
 
@@ -145,6 +152,17 @@ async def test_an_automation_keeps_its_newest_five_run_sessions() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_persons_chat_that_a_task_once_continued_is_never_archived() -> None:
+    """Run history also records a chat a task continued before it moved on."""
+    newest_first = [*(f"run_{n}" for n in range(6, 1, -1)), "chat_ann", "run_1"]
+    sweep = _Sweep([_session(s) for s in newest_first], {"task_1": newest_first})
+
+    await sweep.sweep({"task_1": _task(session_id="conv_elsewhere")})
+
+    assert sweep.archived == ["run_1"]
+
+
+@pytest.mark.asyncio
 async def test_runs_that_continue_one_session_leave_it_alone() -> None:
     """A task that continues one session would break if that session were archived."""
     sweep = _Sweep([_session("conv_task")], {"task_1": ["conv_task"] * 12})
@@ -158,7 +176,11 @@ async def test_runs_that_continue_one_session_leave_it_alone() -> None:
 @pytest.mark.parametrize(
     ("changes", "setup"),
     [
-        pytest.param({"labels": {pinned_label_key("owner@example.com"): "1"}}, None, id="pinned"),
+        pytest.param(
+            {"labels": {SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run", pinned_label_key("o"): "1"}},
+            None,
+            id="pinned",
+        ),
         pytest.param({"live_status": "running"}, None, id="mid-turn"),
         pytest.param({"live_status": "waiting"}, None, id="waiting-on-approval"),
         pytest.param({"pending_elicitation_count": 1}, None, id="question-pending"),

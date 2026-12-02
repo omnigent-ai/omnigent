@@ -89,12 +89,21 @@ class _Harness:
 
 @pytest.mark.asyncio
 async def test_a_finished_runs_runner_stops_once_it_stays_settled() -> None:
-    """A busy check resets the count, so the stop waits for two settled checks in a row."""
-    harness = _Harness(_session(), settled=[False, True, False, True, True])
+    """A run still finishing its turn is waited for; then two settled checks in a row stop it."""
+    harness = _Harness(_session(), settled=[False, False, True, True])
 
     assert await harness.release.release_when_settled("conv_run", delay=0)
     assert harness.stopped == ["conv_run"]
     assert harness.settled_answers == []
+
+
+@pytest.mark.asyncio
+async def test_a_session_someone_uses_after_the_run_keeps_its_runner() -> None:
+    """Busy again once the run settled means a person or agent is working in it."""
+    harness = _Harness(_session(), settled=[True, False, True, True])
+
+    assert not await harness.release.release_when_settled("conv_run", delay=0)
+    assert harness.stopped == []
 
 
 @pytest.mark.asyncio

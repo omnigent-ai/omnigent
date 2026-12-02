@@ -14,6 +14,7 @@ import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from omnigent.server.scheduled.run_release import created_by_scheduler
 from omnigent.stores.conversation_store import LEAD_PREDECESSOR_LABEL_KEY, PINNED_LABEL_KEY
 
 if TYPE_CHECKING:
@@ -159,28 +160,36 @@ class SessionRetention:
         if keep <= 0:
             return result
         protected = await self._protected(project, automations)
-        candidates: list[str] = []
+        # Session ID -> whether it must be one the scheduler created (a run, not a Lead).
+        candidates: dict[str, bool] = {}
         kept_runs: list[str] = []
         for task in automations.values():
             sessions = await asyncio.to_thread(run_sessions, self._scheduled_tasks, task.id)
             sessions = [session for session in sessions if session not in protected]
             kept_runs.extend(sessions[:keep])
-            candidates.extend(sessions[keep:])
+            candidates.update(dict.fromkeys(sessions[keep:], True))
         if project.main_session_id:
             leads = await asyncio.to_thread(
                 previous_leads, self._conversations, project.main_session_id
             )
-            candidates.extend(lead for lead in leads[keep:] if lead not in protected)
-        for session_id in dict.fromkeys(candidates):
+            for lead in leads[keep:]:
+                if lead not in protected:
+                    candidates.setdefault(lead, False)
+        for session_id, run_only in candidates.items():
             if len(result.archived) >= ARCHIVE_MAX:
                 break
             conv = await asyncio.to_thread(self._conversations.get_conversation, session_id)
             if not archivable(conv, project.id, now) or await self._run_open(session_id):
                 continue
+            assert conv is not None
+            # A run that continued someone's own chat records it too; only archive its own.
+            if run_only and not created_by_scheduler(conv):
+                continue
             await self._archive(session_id)
             result.archived.append(session_id)
         for session_id in kept_runs:
-            # A release lost to a server restart gets another chance here.
+            # A release lost to a server restart, or skipped because someone kept using
+            # the session, gets another chance once the session has been quiet a while.
             if await self._release(session_id, now):
                 result.released.append(session_id)
         if result.archived:
@@ -235,6 +244,7 @@ class SessionRetention:
 
 def for_app(app: Any) -> SessionRetention | None:
     """Build the sweep for a server app, or ``None`` when projects or automations are off."""
+    from omnigent.server.routes._sessions.helpers import _prune_session_read_state
     from omnigent.server.routes._sessions.orchestration import _spawn_archive_stop
     from omnigent.server.scheduled import run_release
 
@@ -247,6 +257,7 @@ def for_app(app: Any) -> SessionRetention | None:
 
     async def archive(session_id: str) -> None:
         await asyncio.to_thread(conversations.update_conversation, session_id, archived=True)
+        _prune_session_read_state(session_id)
         _spawn_archive_stop(
             session_id,
             conversations,
@@ -263,7 +274,7 @@ def for_app(app: Any) -> SessionRetention | None:
             run_release.release_seconds() <= 0
             or conv is None
             or not run_release.RunnerRelease.releasable(conv)
-            or conv.updated_at > now - run_release.release_seconds()
+            or conv.updated_at > now - RECENT_SECONDS
             or run_release.pending(session_id)
         ):
             return False

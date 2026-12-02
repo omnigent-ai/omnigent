@@ -3,8 +3,9 @@
 A run's session keeps its runner, harness and helper processes after its turn
 ends, until the runner's own idle timeout. Automations that fire often, and role
 automations that open a new side chat on every run, would otherwise pile those
-processes up on the host. Only sessions the scheduler created are released. A
-later message or the next run starts the runner again, as after a host restart.
+processes up on the host. Only sessions the scheduler created are released, and
+not one that someone starts using once the run has settled. A later message or
+the next run starts the runner again, as after a host restart.
 """
 
 from __future__ import annotations
@@ -140,8 +141,12 @@ class RunnerRelease:
             if not self.releasable(conv):
                 return False
             assert conv is not None
-            if await self._run_open(conversation_id) or not await self._settled(conv):
+            if await self._run_open(conversation_id):
                 settled_polls = 0
+            elif not await self._settled(conv):
+                if settled_polls:
+                    # Busy again after the run settled: someone is using the session.
+                    return False
             else:
                 settled_polls += 1
             if settled_polls >= SETTLED_POLLS:

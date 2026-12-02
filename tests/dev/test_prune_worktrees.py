@@ -66,6 +66,12 @@ def repo(tmp_path: Path) -> Path:
     _commit(worktrees / "unique", "unlanded-change")
     _git("worktree", "add", "-q", "-b", "dirty", str(worktrees / "dirty"), cwd=main)
     (worktrees / "dirty" / "notes.txt").write_text("unsaved\n")
+    # Ignored in every worktree: a cache a build recreates, and settings nothing recreates.
+    (main / ".git" / "info" / "exclude").write_text("__pycache__/\n.env\n")
+    _git("worktree", "add", "-q", "-b", "settings", str(worktrees / "settings"), cwd=main)
+    (worktrees / "settings" / ".env").write_text("LOCAL_SETTING=1\n")
+    (worktrees / "landed" / "__pycache__").mkdir()
+    (worktrees / "landed" / "__pycache__" / "module.cpython.pyc").write_bytes(b"")
     # A dependency link into the main checkout doesn't count as a local change.
     (worktrees / "landed" / "node_modules").symlink_to(main / "deps")
     # Some git wrappers leave a helper running in the worktree for a few seconds.
@@ -94,11 +100,13 @@ def test_a_dry_run_lists_landed_and_rebased_worktrees_as_finished(
     assert verdicts["rebased"] == "finished"
     assert verdicts["unique"] == "keep: 1 commits not upstream"
     assert verdicts["dirty"] == "keep: 1 local changes"
+    assert verdicts["settings"] == "keep: ignored files .env"
     assert {path.name for path in (repo.parent / "worktrees").iterdir()} == {
         "landed",
         "rebased",
         "unique",
         "dirty",
+        "settings",
     }
 
 
@@ -124,9 +132,9 @@ def test_apply_removes_finished_worktrees_and_keeps_their_branches(
     _run(repo, "--quiet-hours", "0", "--apply", capsys=capsys)
 
     remaining = {path.name for path in (repo.parent / "worktrees").iterdir()}
-    assert remaining == {"unique", "dirty"}
+    assert remaining == {"unique", "dirty", "settings"}
     branches = _git("branch", "--format=%(refname:short)", cwd=repo).split()
-    assert {"landed", "rebased", "unique", "dirty"} <= set(branches)
+    assert {"landed", "rebased", "unique", "dirty", "settings"} <= set(branches)
     # The dependency link was removed, not followed.
     assert (repo / "deps").is_dir()
 
@@ -146,4 +154,4 @@ def test_protected_and_outside_paths_are_never_listed(
         capsys=capsys,
     )
 
-    assert set(verdicts) == {"rebased", "unique", "dirty"}
+    assert set(verdicts) == {"rebased", "unique", "dirty", "settings"}

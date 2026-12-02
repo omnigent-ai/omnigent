@@ -7,6 +7,8 @@ A worktree is finished when all of these hold:
   branch, or each commit landed there under a new SHA (``git cherry`` lists
   none as missing);
 - it has no changes and no untracked files (``node_modules`` symlinks aside);
+- its ignored files are only ones a build or install recreates, since
+  removing a worktree deletes them too;
 - no running process has its working directory inside it;
 - neither its HEAD nor any of its files changed within the quiet window.
 
@@ -33,6 +35,10 @@ from pathlib import Path
 SCAFFOLD_LINKS = ("node_modules", "web/node_modules")
 # Directories the quiet-window file scan skips: dependencies and tool caches.
 SKIPPED_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache"}
+# Ignored files a build or install recreates; any other ignored file keeps the worktree.
+REBUILDABLE_NAMES = {*SKIPPED_DIRS, ".pytest_cache", ".pyrefly_cache"}
+REBUILDABLE_SUFFIXES = (".pyc", ".egg-info")
+REBUILDABLE_PATHS = {"omnigent/server/static/web-ui", "omnigent/_build_info.py"}
 
 
 @dataclass
@@ -148,6 +154,29 @@ def local_changes(path: Path) -> list[str]:
     return changes
 
 
+def ignored_files(path: Path) -> list[str]:
+    """Ignored files and folders that removing the worktree would lose for good."""
+    status = git(
+        "status", "--porcelain", "--ignored=matching", "--untracked-files=normal", cwd=path
+    )
+    if status.returncode != 0:
+        return [f"git status failed: {status.stderr.strip()}"]
+    kept = []
+    for line in status.stdout.splitlines():
+        if not line.startswith("!! "):
+            continue
+        name = line[3:].rstrip("/")
+        parts = name.split("/")
+        if (
+            name in REBUILDABLE_PATHS
+            or any(part in REBUILDABLE_NAMES for part in parts)
+            or name.endswith(REBUILDABLE_SUFFIXES)
+        ):
+            continue
+        kept.append(name)
+    return kept
+
+
 def inspect(
     repo: Path,
     entry: tuple[Path, str, str],
@@ -170,6 +199,10 @@ def inspect(
     changes = local_changes(path)
     if changes:
         worktree.reasons.append(f"{len(changes)} local changes")
+    ignored = ignored_files(path)
+    if ignored:
+        more = f" and {len(ignored) - 3} more" if len(ignored) > 3 else ""
+        worktree.reasons.append(f"ignored files {', '.join(ignored[:3])}{more}")
     if cwds is None:
         worktree.reasons.append("no /proc to check for processes using it")
     elif any(cwd == str(path) or cwd.startswith(f"{path}{os.sep}") for cwd in cwds):
