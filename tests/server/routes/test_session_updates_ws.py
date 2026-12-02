@@ -1210,3 +1210,84 @@ def test_projects_changed_event_forwards_to_client(
         sessions_routes.user_session_stream.publish(ALICE, {"type": "projects_changed"})
         frame = _recv_until(ws, {"projects_changed"})
         assert frame["type"] == "projects_changed"
+
+
+@pytest.mark.parametrize("caller", ["person", "named", "token_only", "unverified"])
+@pytest.mark.parametrize("factory_on", [False, True])
+def test_agent_scope_filters_snapshots_updates_and_discovery(
+    app: FastAPI,
+    stores,
+    db_uri: str,
+    fast_rescan: None,
+    caller: str,
+    factory_on: bool,
+) -> None:
+    from uuid import uuid4
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+    from omnigent.server.agent_session_scope import AgentSessionScope
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    conversations, _, permissions = stores
+    source = _seed_session(stores, owner=ALICE, title="source")
+    visible = _seed_session(stores, owner=ALICE, title="visible")
+    hidden = _seed_session(stores, owner=ALICE, title="hidden")
+    projects = SqlAlchemyProjectStore(db_uri)
+    own_project, other_project = uuid4().hex, uuid4().hex
+    projects.create(own_project, "Own", ALICE)
+    projects.create(other_project, "Other", ALICE)
+    conversations.set_conversation_project(source, own_project)
+    conversations.set_conversation_project(hidden, other_project)
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory" if factory_on else ""}
+    )
+    app.state.runner_tunnel_tokens = None
+    app.state.agent_session_scope = AgentSessionScope(
+        conversations,
+        permission_store=permissions,
+        auth_provider=UnifiedAuthProvider(source="header"),
+    )
+    headers = {"X-Forwarded-Email": ALICE}
+    binding = _bind_runner(db_uri, source)
+    if caller in {"named", "token_only"}:
+        headers.update(binding)
+    if caller == "named":
+        headers[ORCHESTRATION_SOURCE_HEADER] = source
+    if caller == "unverified":
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = "unbound-runner"
+    restricted = factory_on and caller != "person"
+    with TestClient(app).websocket_connect("/v1/sessions/updates", headers=headers) as ws:
+        ws.send_json({"type": "watch", "session_ids": [visible, hidden]})
+        snapshot = _recv_until(ws, {"snapshot"})
+        expected = {visible} if restricted else {visible, hidden}
+        assert {item["id"] for item in snapshot["items"]} == expected
+        conversations.update_conversation(hidden, title="hidden changed")
+        conversations.update_conversation(visible, title="visible changed")
+        for _ in range(50):
+            changed = _recv_until(ws, {"changed"})
+            changed_ids = {item["id"] for item in changed["items"]}
+            if restricted:
+                assert hidden not in changed_ids
+            if visible in changed_ids:
+                break
+        else:
+            raise AssertionError("the visible session's update did not arrive")
+        discovered = _seed_session(stores, owner=ALICE, title="hidden discovery")
+        conversations.set_conversation_project(discovered, other_project)
+        sessions_routes.user_session_stream.publish(
+            ALICE, {"type": "session_added", "session_id": discovered}
+        )
+        if restricted:
+            for _ in range(5):
+                frame = json.loads(ws.receive_text())
+                assert discovered not in {item["id"] for item in frame.get("items", [])}
+                assert hidden not in {item["id"] for item in frame.get("items", [])}
+        else:
+            for _ in range(50):
+                frame = _recv_until(ws, {"changed"})
+                if discovered in {item["id"] for item in frame["items"]}:
+                    break
+            else:
+                raise AssertionError("the accessible discovery did not arrive")

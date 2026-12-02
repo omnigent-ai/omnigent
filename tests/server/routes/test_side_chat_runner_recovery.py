@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from omnigent.db.utils import generate_agent_id
 from omnigent.entities import Conversation
@@ -220,7 +220,9 @@ async def test_native_side_chat_resume_revalidates_runner_after_parent_initializ
     monkeypatch.setattr(sessions, "_get_runner_client", client_for)
     monkeypatch.setattr(routes_events, "_recover_retry_session", initialize)
     kwargs = {
-        "request": SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace())),
+        "request": Request(
+            {"type": "http", "app": SimpleNamespace(state=SimpleNamespace()), "headers": []}
+        ),
         "conv": side,
         "conversation_store": store,
         "runner_router": SimpleNamespace(

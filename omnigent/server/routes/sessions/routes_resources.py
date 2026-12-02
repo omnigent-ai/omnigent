@@ -59,6 +59,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_in_agent_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -2065,6 +2066,7 @@ def register_resources_routes(
                 "'target_session_id' is required",
                 code=ErrorCode.INVALID_INPUT,
             )
+        await require_session_in_agent_scope(request, target_session_id, changes_session=True)
         await _validate_session(target_session_id, request, LEVEL_OWNER)
 
         user_id = _get_user_id(request, auth_provider)
@@ -2636,6 +2638,7 @@ def register_resources_routes(
             copy_total_bytes_limit,
         )
 
+        await require_session_in_agent_scope(request, body.source_session_id)
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
         if file_store is None or artifact_store is None:
             raise HTTPException(

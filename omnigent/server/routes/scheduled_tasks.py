@@ -39,6 +39,10 @@ from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runtime import pending_elicitations
+from omnigent.server.agent_session_scope import (
+    agent_project_for_create,
+    require_session_in_agent_scope,
+)
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
@@ -1446,6 +1450,8 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
+        if body.session_id is not None:
+            await require_session_in_agent_scope(request, body.session_id, changes_session=True)
         require_agent_origin(
             request,
             action=_AGENT_AUTOMATION_ACTION,
@@ -1454,6 +1460,17 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        if body.source_session_id is not None:
+            await require_session_in_agent_scope(request, body.source_session_id)
+        if body.session_id is None:
+            inherited_project = await agent_project_for_create(
+                request,
+                project_id=body.project_id,
+                explicit="project_id" in body.model_fields_set,
+                parent_session_id=None,
+            )
+            if inherited_project is not None and "project_id" not in body.model_fields_set:
+                body = body.model_copy(update={"project_id": inherited_project})
         _reject_proactive_agent(body.agent_id)
         workflow: Workflow | None = None
         if body.workflow_id is not None:
@@ -2115,6 +2132,14 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
+        if task.session_id is not None:
+            await require_session_in_agent_scope(request, task.session_id, changes_session=True)
+        if task.source_session_id is not None:
+            await require_session_in_agent_scope(request, task.source_session_id)
+        if task.session_id is None:
+            await agent_project_for_create(
+                request, project_id=task.project_id, explicit=True, parent_session_id=None
+            )
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
             scheduler = _scheduler(request)
             if scheduler is None:
@@ -2150,6 +2175,8 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Update mutable fields of a task and re-sync the scheduler."""
         owner = _owner(request)
+        if body.session_id is not None:
+            await require_session_in_agent_scope(request, body.session_id, changes_session=True)
         require_agent_origin(
             request,
             action=_AGENT_AUTOMATION_ACTION,
@@ -2161,6 +2188,19 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(stored)
+        if stored.session_id is not None:
+            await require_session_in_agent_scope(request, stored.session_id, changes_session=True)
+        if stored.source_session_id is not None:
+            await require_session_in_agent_scope(request, stored.source_session_id)
+        if stored.session_id is None:
+            await agent_project_for_create(
+                request,
+                project_id=body.project_id
+                if "project_id" in body.model_fields_set
+                else stored.project_id,
+                explicit=True,
+                parent_session_id=None,
+            )
         _reject_proactive_agent(body.agent_id)
         existing = without_legacy_sandbox_workspace(stored)
         legacy_workspace = existing.workspace != stored.workspace
@@ -2366,6 +2406,13 @@ def create_scheduled_tasks_router(
                 if name in fields
             },
         )
+        if continuing.session_id is None:
+            await agent_project_for_create(
+                request,
+                project_id=fields.get("project_id", existing.project_id),
+                explicit=True,
+                parent_session_id=None,
+            )
         if fields.get("session_id") is not None:
             picked = await _require_continuable(request, continuing)
             _require_mcp_services_fit_session(
@@ -2524,6 +2571,7 @@ def create_scheduled_tasks_router(
         :returns: The timer owner, ``None`` for the local user as on every task, and
             the session.
         """
+        await require_session_in_agent_scope(request, session_id, changes_session=True)
         user_id = require_user(request, auth_provider)
         access = await require_access_and_level(
             user_id, session_id, LEVEL_EDIT, permission_store, conversation_store

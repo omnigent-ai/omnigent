@@ -103,6 +103,10 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import (
+    require_session_events_in_agent_scope,
+    require_session_in_agent_scope,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -751,6 +755,10 @@ async def _resume_codex_side_chat(
     """Use a live side thread or restore it through its parent."""
     from omnigent.harnesses.claude_native.bridge import url_component
 
+    if conv.parent_conversation_id is not None:
+        await require_session_in_agent_scope(
+            request, conv.parent_conversation_id, changes_session=True
+        )
     if (
         conv.parent_conversation_id is not None
         and conv.runner_id is not None
@@ -773,6 +781,7 @@ async def _resume_codex_side_chat(
         user_id=user_id,
         permission_store=permission_store,
         raise_host_refusal=True,
+        request=request,
     )
     if runner_client is None:
         raise OmnigentError(
@@ -798,6 +807,7 @@ async def _resume_codex_side_chat(
         user_id=user_id,
         permission_store=permission_store,
         raise_host_refusal=True,
+        request=request,
     )
     if runner_client is None:
         raise OmnigentError(
@@ -856,6 +866,7 @@ async def _recover_retry_session(
     permission_store: PermissionStore | None,
 ) -> dict[str, bool | str]:
     """Recover runner/terminal readiness without creating transcript input."""
+    await require_session_in_agent_scope(request, session_id, changes_session=True)
     conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     if conv is None:
         raise _session_not_found()
@@ -885,6 +896,7 @@ async def _recover_retry_session(
                 user_id=user_id,
                 permission_store=permission_store,
                 raise_host_refusal=True,
+                request=request,
             )
         if runner_client is None:
             raise OmnigentError(
@@ -1220,6 +1232,10 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
+        events = body if isinstance(body, list) else [body]
+        await require_session_events_in_agent_scope(
+            request, session_id, tuple(event.type for event in events)
+        )
         with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
                 if not body:
@@ -1530,6 +1546,8 @@ def register_events_routes(
             control and internal transient events.
         :raises OmnigentError: 404 if no session exists.
         """
+        if isinstance(request, Request):
+            await require_session_events_in_agent_scope(request, session_id, (body.type,))
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
         start_fire_stage("owner_authorization", session_id=session_id)
@@ -2283,6 +2301,10 @@ def register_events_routes(
                         code=ErrorCode.INVALID_INPUT,
                     )
                 target_session_id = conv.parent_conversation_id
+                if isinstance(request, Request):
+                    await require_session_in_agent_scope(
+                        request, target_session_id, changes_session=True
+                    )
                 interrupt_payload.update(
                     codex_side_thread_id=child_thread_id,
                     codex_side_turn_id=response_id.removeprefix("codex_"),
@@ -3529,6 +3551,7 @@ def register_events_routes(
                     user_id=user_id,
                     permission_store=permission_store,
                     raise_host_refusal=True,
+                    request=request if isinstance(request, Request) else None,
                 )
             except OmnigentError as exc:
                 if exc.code not in (

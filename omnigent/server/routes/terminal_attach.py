@@ -89,6 +89,7 @@ from omnigent.server._runner_ws_tunnel import (
     RunnerUnavailableWSError,
     WrongReplicaWSError,
 )
+from omnigent.server.agent_session_scope import require_session_in_agent_scope
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_access
 from omnigent.stores import ConversationStore
@@ -165,6 +166,13 @@ def create_terminal_attach_router(
             wait_for_terminal_entry_by_resource_id,
         )
 
+        if not read_only:
+            try:
+                await require_session_in_agent_scope(websocket, session_id, changes_session=True)
+            except OmnigentError as exc:
+                raise WebSocketException(
+                    code=status.WS_1008_POLICY_VIOLATION, reason=exc.message
+                ) from exc
         user_id = await _authorize_terminal_attach(
             websocket,
             session_id=session_id,

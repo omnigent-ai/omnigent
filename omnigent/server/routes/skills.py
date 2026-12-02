@@ -18,6 +18,7 @@ from omnigent.host.frames import (
 )
 from omnigent.memory_availability import without_memory_tools
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.agent_session_scope import require_session_in_agent_scope
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -85,6 +86,7 @@ def create_skills_router(
                     status_code=422,
                     detail="Provide session_id alone, or host_id, harness, and path",
                 )
+            await require_session_in_agent_scope(request, session_id)
             access = await require_access_and_level(
                 user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
             )

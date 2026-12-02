@@ -95,6 +95,11 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import (
+    agent_project_for_create,
+    agent_scope_enabled,
+    require_session_in_agent_scope,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -1654,6 +1659,17 @@ def register_core_routes(
             # message survives in each entry's `msg`.
             raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
 
+        for related_id in (body.parent_session_id, body.sibling_source_id):
+            if related_id is not None:
+                await require_session_in_agent_scope(request, related_id, changes_session=True)
+
+        inherited_agent_project = await agent_project_for_create(
+            request,
+            project_id=body.project_id,
+            explicit="project_id" in body.model_fields_set,
+            parent_session_id=body.parent_session_id,
+        )
+
         reject_proactive_agent_id(body.agent_id)
         explicit_host = request.url.path.endswith("/sessions/orchestrated/host")
         if explicit_host and (
@@ -1763,6 +1779,15 @@ def register_core_routes(
             body.sibling_source_id = source.root_conversation_id
             agent_sibling = True
         if body.sibling_source_id is not None:
+            if inherited_agent_project is not None:
+                sibling = await asyncio.to_thread(
+                    conversation_store.get_conversation, body.sibling_source_id
+                )
+                if sibling is not None and sibling.project_id != inherited_agent_project:
+                    raise OmnigentError(
+                        "Agents must create independent sessions in their source project",
+                        code=ErrorCode.FORBIDDEN,
+                    )
             from omnigent.server.session_families import authorize_sibling_source
 
             sibling_source = await asyncio.to_thread(
@@ -1814,6 +1839,7 @@ def register_core_routes(
             source=source,
             orchestration_source=orchestration_source,
             launching_task=launching_task,
+            inherited_agent_project=inherited_agent_project,
         )
         if body.parent_session_id is not None:
             # A runner reconciles and retries its own timed-out child create, so
@@ -1831,6 +1857,7 @@ def register_core_routes(
         source: Conversation | None,
         orchestration_source: str | None,
         launching_task: ScheduledTask | None,
+        inherited_agent_project: str | None,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*."""
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
@@ -1849,7 +1876,8 @@ def register_core_routes(
             background_title_coordinator=background_title_coordinator,
             project_store=project_store,
             created_by_session_id=source.id if source is not None else None,
-            created_by_project_id=source.project_id if source is not None else None,
+            created_by_project_id=(source.project_id if source is not None else None)
+            or inherited_agent_project,
             created_by_scheduled_task_id=(
                 source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) if source is not None else None
             ),
@@ -2090,7 +2118,32 @@ def register_core_routes(
         if not isinstance(bundle, StarletteUploadFile):
             raise HTTPException(status_code=422, detail=[_multipart_missing_detail("bundle")])
         parsed_metadata = _parse_session_create_metadata(metadata)
+        for related_id in (parsed_metadata.parent_session_id, parsed_metadata.sibling_source_id):
+            if related_id is not None:
+                await require_session_in_agent_scope(request, related_id, changes_session=True)
+        inherited_agent_project = await agent_project_for_create(
+            request,
+            project_id=parsed_metadata.project_id,
+            explicit="project_id" in parsed_metadata.model_fields_set,
+            parent_session_id=parsed_metadata.parent_session_id,
+        )
+        if (
+            inherited_agent_project is not None
+            and "project_id" not in parsed_metadata.model_fields_set
+        ):
+            parsed_metadata = parsed_metadata.model_copy(
+                update={"project_id": inherited_agent_project}
+            )
         if parsed_metadata.sibling_source_id is not None:
+            if inherited_agent_project is not None:
+                sibling = await asyncio.to_thread(
+                    conversation_store.get_conversation, parsed_metadata.sibling_source_id
+                )
+                if sibling is not None and sibling.project_id != inherited_agent_project:
+                    raise OmnigentError(
+                        "Agents must create independent sessions in their source project",
+                        code=ErrorCode.FORBIDDEN,
+                    )
             from omnigent.server.session_families import authorize_sibling_source
 
             sibling_source = await asyncio.to_thread(
@@ -2501,12 +2554,22 @@ def register_core_routes(
         :returns: Project summaries in custom order, or alphabetical order by default.
         """
         user_id = _require_user(request, auth_provider)
+        source = (
+            await asyncio.to_thread(request.app.state.agent_session_scope.source, request)
+            if agent_scope_enabled(request)
+            else None
+        )
+        allowed_projects = (
+            {project for _, project in source.sessions} if source is not None else None
+        )
 
         def _list_union() -> list[SessionProjectSummary]:
             # First-class first so its id wins when a name exists in both.
             by_name: dict[str, SessionProjectSummary] = {}
             if project_store is not None:
                 for proj in project_store.list(user_id=user_id):
+                    if allowed_projects is not None and proj.id not in allowed_projects:
+                        continue
                     icon = proj.config.get("icon")
                     by_name[proj.name] = SessionProjectSummary(
                         id=proj.id,
@@ -2515,8 +2578,10 @@ def register_core_routes(
                         muted=proj.config.get("muted") is True,
                     )
             # Legacy path: label-derived projects (id=None unless already first-class).
-            for name in sorted(conversation_store.list_projects(owned_by=user_id)):
-                by_name.setdefault(name, SessionProjectSummary(id=None, name=name))
+            # Only unrestricted callers read the aggregate of labels across sessions.
+            if source is None:
+                for name in sorted(conversation_store.list_projects(owned_by=user_id)):
+                    by_name.setdefault(name, SessionProjectSummary(id=None, name=name))
             from omnigent.stores.project_store import apply_project_order
 
             order = project_store.get_order(user_id=user_id) if project_store is not None else None
@@ -2856,6 +2921,9 @@ def register_core_routes(
         # with 401 instead (user_id stays None only when auth is
         # disabled entirely — no auth_provider).
         user_id = _require_user(request, auth_provider)
+        for cursor in (after, before):
+            if cursor is not None:
+                await require_session_in_agent_scope(request, cursor)
         normalized_query = search_query if search_query else None
         # Map the visibility filter to store-level ACL params.
         # "mine": only sessions the caller owns — no accessible_by needed
@@ -3867,7 +3935,15 @@ def register_core_routes(
         # A higher tier implies the lower ones, so a single check at the
         # resolved (strictest requested) level gates them all with no redundant
         # second permission-store read.
+        if "runner_id" in body.model_fields_set and agent_scope_enabled(request):
+            raise OmnigentError(
+                "Only people may change a session's runner", code=ErrorCode.FORBIDDEN
+            )
         set_project = "project_id" in body.model_fields_set
+        if set_project and agent_scope_enabled(request):
+            raise OmnigentError(
+                "Only people may change a session's project", code=ErrorCode.FORBIDDEN
+            )
         set_nest = "nest_source_id" in body.model_fields_set
         if set_nest and body.model_fields_set != {"nest_source_id"}:
             raise OmnigentError(
@@ -4597,6 +4673,10 @@ def register_core_routes(
                 Feature.SIBLING_SESSIONS
             ):
                 raise OmnigentError("Nested agents are disabled", code=ErrorCode.FORBIDDEN)
+            if body.nest_source_id is not None:
+                await require_session_in_agent_scope(
+                    request, body.nest_source_id, changes_session=True
+                )
             for participant_id in dict.fromkeys([session_id, body.nest_source_id]):
                 if participant_id is None:
                     continue

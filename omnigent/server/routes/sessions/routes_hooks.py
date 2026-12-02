@@ -51,6 +51,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_in_agent_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -824,6 +825,7 @@ def register_hooks_routes(
                 conversation_store,
                 access.conversation,
             )
+        await require_session_in_agent_scope(request, session_id, own_session=True)
         try:
             payload = await request.json()
         except json.JSONDecodeError as exc:

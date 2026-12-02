@@ -22,6 +22,11 @@ from omnigent.entities import CompactionData, NewConversationItem, parse_item_da
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+from omnigent.server.agent_session_scope import (
+    agent_project_for_create,
+    agent_scope_enabled,
+    require_session_in_agent_scope,
+)
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access, require_user
@@ -516,6 +521,7 @@ def create_imports_router(
             body.external_session_id,
         )
         if existing is not None:
+            await require_session_in_agent_scope(request, existing.id, changes_session=True)
             await require_access(
                 user_id,
                 existing.id,
@@ -530,6 +536,27 @@ def create_imports_router(
                     f"This {body.source} session already exists as {existing.id}",
                     code=ErrorCode.CONFLICT,
                 )
+
+        if existing is not None and agent_scope_enabled(request):
+            # A replacement is a change to the existing target, not an independent
+            # create. Preserve its project so replacement cannot refile it.
+            project = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_session, existing.id
+            )
+            if "project_id" in body.model_fields_set and body.project_id != project:
+                raise OmnigentError(
+                    "Only people may change a session's project", code=ErrorCode.FORBIDDEN
+                )
+            body = body.model_copy(update={"project_id": project})
+        else:
+            inherited_project = await agent_project_for_create(
+                request,
+                project_id=body.project_id,
+                explicit="project_id" in body.model_fields_set,
+                parent_session_id=None,
+            )
+            if inherited_project is not None and "project_id" not in body.model_fields_set:
+                body = body.model_copy(update={"project_id": inherited_project})
 
         session_id, _title = await _persist_import(
             source=body.source,

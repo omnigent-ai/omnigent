@@ -6568,6 +6568,7 @@ async def _recover_side_chat_runner_via_source(
     user_id: str | None,
     permission_store: PermissionStore | None,
     raise_host_refusal: bool = False,
+    request: Request | None = None,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
     Rebind a side chat whose shared runner is gone to its source's live runner.
@@ -6584,10 +6585,16 @@ async def _recover_side_chat_runner_via_source(
     source_id = _side_chat_source_id(side_chat)
     if source_id is None:
         return None, side_chat
+    from omnigent.server.agent_session_scope import require_session_in_agent_scope
+
+    if request is not None:
+        await require_session_in_agent_scope(request, source_id, changes_session=True)
     native_side_chat = _is_codex_native_subagent(side_chat)
     source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
     if source is None:
         return None, side_chat
+    if request is not None and source.runner_id != side_chat.runner_id:
+        await require_session_in_agent_scope(request, side_chat.id, changes_session=True)
     if not await _may_edit_side_chat_source(
         source_id,
         conversation_store=conversation_store,
