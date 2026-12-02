@@ -45,22 +45,22 @@ _ensure-omnidev:
     set -euo pipefail
     untracked() { git ls-files --others --exclude-standard -- dev/omnidev; }
     reported_id() { omnidev --source-id 2>/dev/null | sed -n "s/^omnidev-source-id //p"; }
-    if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        # Outside a git checkout there is nothing to compare, so keep an installed binary.
+    if [ ! -e .git ]; then
+        # Not a git checkout (e.g. a source archive): nothing to compare, so keep an installed binary.
         if command -v omnidev >/dev/null 2>&1; then exit 0; fi
         source_id=unknown
     elif ! source_id=$({ git rev-parse HEAD:dev/omnidev \
         && git diff --no-ext-diff --no-textconv --no-color --binary HEAD -- dev/omnidev \
         && untracked && untracked | git hash-object --stdin-paths; } | git hash-object --stdin); then
         echo "warning: could not fingerprint dev/omnidev, so omnidev is rebuilt on every run" >&2
-        source_id=""
+        # One-off ID: never matches an installed binary, yet still lets the check below verify this build.
+        source_id="unfingerprinted-$$-$(date +%s)"
     fi
-    if [ -n "$source_id" ] && command -v omnidev >/dev/null 2>&1 \
-        && [ "$(reported_id)" = "$source_id" ]; then exit 0; fi
+    if command -v omnidev >/dev/null 2>&1 && [ "$(reported_id)" = "$source_id" ]; then exit 0; fi
     echo "omnidev is missing or was built from other source (an older version or another checkout); reinstalling…"
     OMNIDEV_SOURCE_ID=$source_id just _install-omnidev
     hash -r  # the check above may have cached the path of an older omnidev
-    if [ -n "$source_id" ] && [ "$(reported_id)" != "$source_id" ]; then
+    if [ "$(reported_id)" != "$source_id" ]; then
         if binary=$(command -v omnidev); then
             echo "error: $binary still isn't this checkout's build after reinstalling (another omnidev" \
                 "earlier on PATH, or the new build fails to start); check with: omnidev --source-id" >&2
