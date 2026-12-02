@@ -16,7 +16,6 @@ pagination. ``ix_agents_kind_owner_created`` stays, since servers from before th
 revision still read it. On PostgreSQL the index builds ``CONCURRENTLY``, so writes
 to ``agents`` continue during the build.
 
-This is the one change to an existing table in the project ticket board schema.
 The column is nullable with no default, so the upgrade backfills nothing. The model
 maps the column as deferred, and ordinary agent queries never name it; only Factory
 code reads or writes it. So while Factory is off, a server with this build keeps
