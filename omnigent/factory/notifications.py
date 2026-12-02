@@ -48,7 +48,7 @@ from omnigent.factory.identity_store import (
     reviewer_identity,
 )
 from omnigent.factory.mentions import mentioned_roles
-from omnigent.factory.project_settings import factory_settings, factory_turned_on
+from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.responder import (
     MENTIONED,
     MENTIONED_AWAY,
@@ -258,13 +258,13 @@ class FactoryNotifications:
     ) -> bool:
         with workspace_scope(workspace_id):
             project = await asyncio.to_thread(self._runtime.project, project_id)
-            if project is None or not factory_turned_on(project.config):
+            if project is None:
                 await self._settle_all(events, NOTIFICATION_SKIPPED)
                 return False
             # The scope may read the owner's account, so it's built off the event loop.
             owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
             with owner_scope:
-                if not await asyncio.to_thread(self._runtime.enabled_for, project.user_id):
+                if not await asyncio.to_thread(self._runtime.project_active, project):
                     await self._settle_all(events, NOTIFICATION_SKIPPED)
                     return False
                 again = False

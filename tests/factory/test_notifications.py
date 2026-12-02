@@ -12,9 +12,10 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from sqlalchemy import delete
 
 from omnigent.db.account_authority import current_account_user
-from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id, workspace_scope
 from omnigent.entities import Project
 from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
@@ -337,9 +338,10 @@ async def test_off_and_deleted_projects_are_skipped_so_they_cant_fill_the_page(
     turned_off = board.project("0" * 31 + "1")
     deleted = board.project("0" * 31 + "2")
     flag_off = board.project("0" * 31 + "3", owner="off@example.com")
+    unverified = board.project("0" * 31 + "4")
     active = board.project("f" * 32)
     lead = board.lead(active)
-    for project in (turned_off, deleted, flag_off):
+    for project in (turned_off, deleted, flag_off, unverified):
         board.lead(project)
         ticket = board.ticket(project)
         for index in range(12):
@@ -347,9 +349,17 @@ async def test_off_and_deleted_projects_are_skipped_so_they_cant_fill_the_page(
     board.factory.settings.update(turned_off.id, actor_user_id=OWNER, changes={"enabled": False})
     assert SqlAlchemyProjectStore(board.db_uri).delete(deleted.id, user_id=OWNER)
     board.flag_off.add("off@example.com")
+    with board.factory.identities._engine.begin() as connection:
+        connection.execute(
+            delete(SqlProjectIdentity).where(
+                SqlProjectIdentity.workspace_id == current_workspace_id(),
+                SqlProjectIdentity.project_id == unverified.id,
+                SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+            )
+        )
     ticket = board.ticket(active)
     board.comment(active, ticket, "Is it done?")
-    # 39 events wait ahead of the active project's, more than one 32-row page.
+    # Inactive projects fill more than one 32-row page ahead of the active project.
     passes = 0
     while not board.sent.turns and passes < 5:
         await board.worker.run_pass()
@@ -357,8 +367,20 @@ async def test_off_and_deleted_projects_are_skipped_so_they_cant_fill_the_page(
     assert board.sent.to() == [lead] and passes == 2
     page = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING])
     assert page.items == []
-    skipped = board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
-    assert {event.project_id for event in skipped} == {turned_off.id, deleted.id, flag_off.id}
+    skipped_page = board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED])
+    assert skipped_page.next_cursor is not None
+    skipped = (
+        skipped_page.items
+        + board.factory.tickets.pending_notifications(
+            [NOTIFICATION_SKIPPED], after=skipped_page.next_cursor
+        ).items
+    )
+    assert {event.project_id for event in skipped} == {
+        turned_off.id,
+        deleted.id,
+        flag_off.id,
+        unverified.id,
+    }
     # The off owner's flag was read for that owner and in their scope.
     assert ("off@example.com", 0, "off@example.com") in board.flag_reads
 

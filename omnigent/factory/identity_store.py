@@ -15,6 +15,7 @@ Callers check the levels below the owner before calling it.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -548,7 +549,11 @@ class SqlAlchemyProjectIdentityStore:
         if after is not None:
             created_at, _, last_id = after.partition(":")
             cursor_id = parse_id(last_id)
-            if not created_at.isdigit() or cursor_id is None:
+            if (
+                re.fullmatch(r"[0-9]{1,19}", created_at) is None
+                or int(created_at) > 2**63 - 1
+                or cursor_id is None
+            ):
                 raise _invalid("malformed cursor")
             stmt = stmt.where(
                 keyset_after(
@@ -699,7 +704,7 @@ class SqlAlchemyProjectIdentityStore:
         actor_user_id: str | None,
         by_agent: bool = False,
     ) -> bool:
-        """Delete one identity, the Lead included, and the settings that name it.
+        """Delete a non-Lead identity and the settings that name it.
         Only the owner may, in person: never an agent (*by_agent*), even for one an
         agent created.
 
@@ -720,6 +725,11 @@ class SqlAlchemyProjectIdentityStore:
             row = session.get(SqlProjectIdentity, key)
             if row is None:
                 return False
+            if row.id == LEAD_IDENTITY_UUID:
+                raise OmnigentError(
+                    "The Lead can only be removed when its project is deleted",
+                    code=ErrorCode.CONFLICT,
+                )
             session.delete(row)
             _forget_identity(project, row.id)
             return True
