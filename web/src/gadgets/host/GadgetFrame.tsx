@@ -38,8 +38,6 @@ import {
   gadgetSessionUrl,
 } from "./gadgetPages";
 import { createPreviewRpc } from "./previewRpc";
-import { GadgetReplyDock, ReportCanEditSession } from "./GadgetReplyDock";
-import { addGadgetReplyQuote, gadgetReplyDockTarget } from "./gadgetReplyDock";
 import {
   CreateGadgetAutomationDialog,
   type GadgetAutomationDraft,
@@ -367,34 +365,19 @@ export function GadgetFrame({
       window.removeEventListener("resize", clear);
     };
   }, [selection]);
-  // Whether the viewer can write in the session this frame sits beside, for Reply's dock.
-  const railSessionEditableRef = useRef(false);
-  const noteRailSessionEditable = useCallback((canEdit: boolean) => {
-    railSessionEditableRef.current = canEdit;
-  }, []);
   const quoteSelection = useCallback(
     (kind: "reply" | "side_chat") => {
       if (selection === null) {
         return;
       }
       const current = latestRef.current.app;
-      const quote = gadgetSelectionQuote(current, selection);
-      // A gadget filling the screen keeps it: Reply adds the quote to its dock instead.
-      const dock =
-        kind === "reply"
-          ? gadgetReplyDockTarget(
-              current,
-              latestRef.current.sessionId,
-              railSessionEditableRef.current,
-            )
-          : null;
-      if (dock !== null) {
-        addGadgetReplyQuote(current.id, dock, quote);
-        return;
-      }
-      void quoteInGadgetSession(current, kind, quote, goTo, latestRef.current.sessionId).catch(
-        () => undefined,
-      );
+      void quoteInGadgetSession(
+        current,
+        kind,
+        gadgetSelectionQuote(current, selection),
+        goTo,
+        latestRef.current.sessionId,
+      ).catch(() => undefined);
     },
     [goTo, selection],
   );
@@ -602,10 +585,6 @@ export function GadgetFrame({
   const title = `Gadget: ${app.name}`;
   return (
     <div className="relative flex min-h-[480px] flex-1 flex-col">
-      {sessionId !== undefined && !preview && (
-        <ReportCanEditSession sessionId={sessionId} onChange={noteRailSessionEditable} />
-      )}
-      {!preview && <GadgetReplyDock app={app} railSessionId={sessionId} />}
       {popupPosition && (
         <SelectionPopupActions
           position={popupPosition}

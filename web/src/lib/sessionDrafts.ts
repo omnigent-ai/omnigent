@@ -19,9 +19,6 @@ const listeners = new Set<() => void>();
 const retiredDraftIds = new Set<string>();
 // How many times this tab has written each id's draft, emptied ones included.
 const draftRevisions = new Map<string, number>();
-// How many of those writes came from a composer away from the session's page (a grid cell, a
-// full-screen gadget's reply dock), which the session's own composer takes in.
-const sharedRevisions = new Map<string, number>();
 
 function noteDraftWrite(conversationId: string): void {
   draftRevisions.set(conversationId, (draftRevisions.get(conversationId) ?? 0) + 1);
@@ -114,14 +111,9 @@ export function getSessionDraft(conversationId: string): SessionDraft | undefine
   return sessionDrafts.get(conversationId);
 }
 
-export function setSessionDraft(
-  conversationId: string,
-  draft: SessionDraft,
-  { shared = false }: { shared?: boolean } = {},
-): void {
+export function setSessionDraft(conversationId: string, draft: SessionDraft): void {
   if (retiredDraftIds.has(conversationId)) return;
   noteDraftWrite(conversationId);
-  if (shared) sharedRevisions.set(conversationId, (sharedRevisions.get(conversationId) ?? 0) + 1);
   const reviewComments = draft.reviewComments ?? sessionDrafts.get(conversationId)?.reviewComments;
   if (draft.text === "" && draft.files.length === 0 && !reviewComments?.length) {
     sessionDrafts.delete(conversationId);
@@ -132,22 +124,14 @@ export function setSessionDraft(
   notifyListeners();
 }
 
-/**
- * Replace a session draft's tags, keeping its text, attachments and review comments. Only
- * composers away from the session's page (grid cells, a gadget's reply dock) tag this way, so the
- * write is shared and the session's own composer takes in the tags with the text.
- */
+/** Replace a session draft's tags, keeping its text, attachments and review comments. */
 export function setSessionMentions(
   conversationId: string,
   mentions: TaggedMentions | undefined,
 ): void {
   const tagged = mentions && (mentions.files.length > 0 || mentions.sessions.length > 0);
   const draft = sessionDrafts.get(conversationId) ?? { text: "", files: [] };
-  setSessionDraft(
-    conversationId,
-    { ...draft, mentions: tagged ? mentions : undefined },
-    { shared: true },
-  );
+  setSessionDraft(conversationId, { ...draft, mentions: tagged ? mentions : undefined });
 }
 
 /** Remove a draft and ignore any late cleanup write for the retired id. */
@@ -202,14 +186,6 @@ export function promoteSessionDraft(
  */
 export function sessionDraftWasWritten(conversationId: string): boolean {
   return draftRevisions.has(conversationId);
-}
-
-/**
- * How many times a composer away from the session's page has written *conversationId*'s draft
- * (`setSessionDraft` with `shared`); a change means the session's composer should take it in.
- */
-export function sharedSessionDraftRevision(conversationId: string): number {
-  return sharedRevisions.get(conversationId) ?? 0;
 }
 
 /**

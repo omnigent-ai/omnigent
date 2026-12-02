@@ -26,16 +26,12 @@ function saveComposerToSessionDraft(
     text,
     ...quotes.map((quote) => quote.before),
   ]);
-  setSessionDraft(
-    sessionId,
-    {
-      text: serializeReplyDraft({ quotes, text }),
-      files: composer?.files ?? [],
-      replyDraft: snapshotReplyDraft({ quotes, text }),
-      ...(mentions ? { mentions } : {}),
-    },
-    { shared: true },
-  );
+  setSessionDraft(sessionId, {
+    text: serializeReplyDraft({ quotes, text }),
+    files: composer?.files ?? [],
+    replyDraft: snapshotReplyDraft({ quotes, text }),
+    ...(mentions ? { mentions } : {}),
+  });
 }
 
 function setComposerEntry(key: string, composer: SideChatComposerDraft | undefined): void {
@@ -89,16 +85,14 @@ function sameComposerContent(
 }
 
 /**
- * Keeps a composer away from the session's page (a grid cell, or a full-screen gadget's reply
- * dock under `key`) and its session's draft one draft, the same one the session's own composer
- * keeps. It edits its own composer entry: it starts from the session draft, writes edits back,
- * and re-reads the draft when another writer changes it.
+ * Keeps a grid cell's composer and its session's draft one draft, the same one the
+ * full-screen composer keeps. The cell edits its own composer entry: it starts from
+ * the session draft, writes edits back, and re-reads the draft when another writer
+ * changes it.
  */
-export function useSharedSessionDraft(
-  sessionId: string,
-  key: string = gridCellComposerKey(sessionId),
-): void {
+export function useSharedSessionDraft(sessionId: string): void {
   useLayoutEffect(() => {
+    const key = gridCellComposerKey(sessionId);
     let written: SideChatComposerDraft | undefined;
     const reseed = () => {
       const draft = getSessionDraft(sessionId);
@@ -120,5 +114,5 @@ export function useSharedSessionDraft(
       unsubscribeComposer();
       setComposerEntry(key, undefined);
     };
-  }, [sessionId, key]);
+  }, [sessionId]);
 }

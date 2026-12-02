@@ -12,7 +12,6 @@ import {
 } from "react";
 import { MessagesSquareIcon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
-import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { orderedTranscriptItemIds } from "@/lib/blocks";
 import { getCurrentAuthorId } from "@/lib/identity";
@@ -128,7 +127,6 @@ import {
   restoreReplyDraft,
   serializeReplyDraft,
   snapshotReplyDraft,
-  type ReplyQuote,
 } from "@/lib/replyDraft";
 import {
   buildOutgoingMessage,
@@ -283,27 +281,6 @@ interface GridComposerSlots {
   trailing?: ReactNode;
   /** Steps the cell's permission mode; returns whether it took the key. */
   cyclePermissionMode?: () => boolean;
-}
-
-interface ComposerKeyboardPolicy {
-  submitWithModEnter: boolean;
-  preventsKeyboardSubmit: boolean;
-}
-
-const SIDE_CHAT_KEYBOARD: ComposerKeyboardPolicy = {
-  submitWithModEnter: false,
-  preventsKeyboardSubmit: false,
-};
-
-/** Whether a composer's message went out now or waits in the session's queue for its turn. */
-export type ComposerDelivery = "sent" | "queued";
-
-/** A composer's draft as it was sent: its text, quote cards, attachments and tags. */
-export interface ComposerSubmission {
-  text: string;
-  quotes: ReplyQuote[];
-  files: File[];
-  mentions?: TaggedMentions;
 }
 
 const NO_TAGGED_MENTIONS: TaggedMentions = { files: [], sessions: [] };
@@ -930,9 +907,6 @@ function SideChatComposer({
   onStart,
   onSend,
   gridComposer,
-  composerKey: composerKeyOverride,
-  placeholder,
-  keyboard = SIDE_CHAT_KEYBOARD,
 }: {
   fullSession: boolean;
   childId: string;
@@ -947,17 +921,9 @@ function SideChatComposer({
   pending: boolean;
   starting: boolean;
   onStart?: (text: string) => Promise<void>;
-  /**
-   * Called when a live tab sends (`"sent"`) or queues (`"queued"`) a follow-up, with what the
-   * composer held; a local command (a skill) carries none.
-   */
-  onSend: (delivery: ComposerDelivery, submitted?: ComposerSubmission) => void;
+  /** Called when a live tab sends or queues a follow-up. */
+  onSend: () => void;
   gridComposer?: GridComposerSlots;
-  /** The composer entry it edits, for one outside a side chat or grid cell. */
-  composerKey?: string;
-  placeholder?: string;
-  /** How Return and Mod+Return send; side chats and grid cells always send on Return. */
-  keyboard?: ComposerKeyboardPolicy;
 }) {
   const send = useChatStore((s) => s.send);
   const sendSlashCommand = useChatStore((s) => s.sendSlashCommand);
@@ -970,8 +936,7 @@ function SideChatComposer({
   // component state: this pane mounts in the desktop rail or the mobile
   // drawer's portal, so crossing the `md` breakpoint (a phone rotating) moves
   // it between subtrees and unmounts it, and so does switching rail tabs.
-  const composerKey =
-    composerKeyOverride ?? (gridComposer !== undefined ? gridCellComposerKey(childId) : childId);
+  const composerKey = gridComposer !== undefined ? gridCellComposerKey(childId) : childId;
   const composer = useChatStore((s) => s.sideChatComposers[composerKey]);
   const { text, files } = composer ?? EMPTY_SIDE_CHAT_COMPOSER;
   // A grid cell's tags and review comments come from its session's shared draft.
@@ -1020,24 +985,16 @@ function SideChatComposer({
     if (!failed) return;
     const { accepted, errors } = validateAttachments(failed.files, attachmentPolicy);
     errors.forEach((message) => toast.error(message));
-    // A grid cell restores its tags as tokens and its quote cards as cards, as its
-    // edit-and-resend does.
-    const recalled = gridCell ? recallGridQueuedDraft(failed) : null;
-    updateComposer(composerKey, () => ({
-      ...(recalled ? recalled.draft : { text: failed.text }),
-      files: accepted,
-    }));
+    // A grid cell restores its tags as tokens, as its edit-and-resend does.
+    const recalled = gridCell ? recallGridDraft(failed.text) : null;
+    updateComposer(composerKey, () => ({ text: recalled?.text ?? failed.text, files: accepted }));
     if (recalled) setSessionMentions(childId, recalled.mentions);
     // Track the displayed draft for delivery; filtered files require a fresh send ID.
     const entry = conversationRegistry.peek(childId)!;
     const restored = entry.getState().restoredSendDraft;
     if (restored)
       entry.setState({
-        restoredSendDraft: {
-          ...restored,
-          files: accepted,
-          replyDraft: recalled?.draft.quotes.length ? restored.replyDraft : undefined,
-        },
+        restoredSendDraft: { ...restored, files: accepted, replyDraft: undefined },
         pendingRetryStableId: errors.length > 0 ? null : entry.getState().pendingRetryStableId,
       });
   }, [
@@ -1443,7 +1400,7 @@ function SideChatComposer({
       : null;
     const runSkill = (match: { command: string; args: string }) => {
       clearComposer(composerKey);
-      onSend("sent");
+      onSend();
       void sendSlashCommand(match.command.slice(1), match.args, agentId, {
         pinnedConversationId: childId,
       }).finally(refreshLabels);
@@ -1470,13 +1427,6 @@ function SideChatComposer({
       ? buildOutgoingMessage({ quotes, text }, trimmed, sendContext)
       : { text: serializeReplyDraft({ quotes, text: trimmed }), replyDraft: undefined };
     const message = composed.text;
-    // What was in the composer, for a caller that can give it back if the send fails.
-    const submitted: ComposerSubmission = {
-      text,
-      quotes,
-      files,
-      ...(gridCell && sessionMentions ? { mentions: sessionMentions } : {}),
-    };
     const child = conversationRegistry.peek(childId)?.getState();
     if (
       queues &&
@@ -1494,7 +1444,7 @@ function SideChatComposer({
     ) {
       clearComposer(composerKey);
       if (gridCell) clearLocalReviewContexts(childId);
-      onSend("queued", submitted);
+      onSend();
       enqueueMessage(
         message,
         outgoing,
@@ -1508,7 +1458,7 @@ function SideChatComposer({
     if (isCompactControl(harness, message, outgoing) && rejectBusyCompact(childId)) return;
     clearComposer(composerKey);
     if (gridCell) clearLocalReviewContexts(childId);
-    onSend("sent", submitted);
+    onSend();
     void send(message, agentId, outgoing, {
       pinnedConversationId: childId,
       ...(composed.replyDraft ? { replyDraft: composed.replyDraft } : {}),
@@ -1631,7 +1581,7 @@ function SideChatComposer({
         onActiveInputChange={rebindActiveInput}
         hasContent={!pending && files.length > 0}
         data-side-chat="true"
-        keyboard={keyboard}
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
         className={highlight.cardClassName}
         input={{
           ref: bindTailTextarea,
@@ -1659,8 +1609,7 @@ function SideChatComposer({
             setInputFocused(false);
             dismissMention();
           },
-          placeholder:
-            placeholder ?? (fullSession ? "Reply to this session..." : "Ask a side question..."),
+          placeholder: fullSession ? "Reply to this session..." : "Ask a side question...",
           rows: gridComposer ? 1 : undefined,
           heightMode: quotes.length ? "unbounded" : "compact",
           disabled: !ready,
@@ -1701,7 +1650,7 @@ function SideChatComposer({
               <ReplyDraftBlocks
                 quotes={quotes}
                 activeTextId={activeTextId}
-                keyboard={keyboard}
+                keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
                 disabled={!ready}
                 inputFor={(replyQuote) => ({
                   onChange: (event) => editText(replyQuote.id, event.currentTarget.value),
@@ -1812,60 +1761,3 @@ function SideChatComposer({
     </>
   );
 }
-
-/**
- * A session's composer away from its page, such as the reply dock of a gadget filling the
- * screen: a grid cell's composer without the cell's host, permission and harness pickers. It
- * edits the entry `composerKey`, which `useSharedSessionDraft` keeps one with the session's draft,
- * and sends what the session's own composer would.
- */
-export function SessionDraftComposer({
-  sessionId,
-  composerKey,
-  placeholder,
-  onSend,
-}: {
-  sessionId: string;
-  composerKey: string;
-  placeholder?: string;
-  onSend: (delivery: ComposerDelivery, submitted?: ComposerSubmission) => void;
-}) {
-  useEffect(() => {
-    void ensureConversationStreamed(sessionId);
-  }, [sessionId]);
-  const { session } = useSession(sessionId);
-  const state = useConversationEntryState(sessionId);
-  // Sends the way the session's own composer does: the viewer's Mod+Return preference, and on
-  // phones Return makes a new line.
-  const [submitWithModEnter] = useState(() => readSubmitWithModEnter());
-  const preventsKeyboardSubmit = useIsMobileViewport();
-  const keyboard = useMemo(
-    () => ({ submitWithModEnter, preventsKeyboardSubmit }),
-    [submitWithModEnter, preventsKeyboardSubmit],
-  );
-  const busy = computeIsTurnActive(state.sessionStatus, state.status === "streaming");
-  const interruptReady =
-    !usesNativeSideChatFork(state.sessionHarness) || state.activeResponse?.state === "streaming";
-  return (
-    <SideChatComposer
-      fullSession
-      childId={sessionId}
-      harness={state.sessionHarness}
-      session={session}
-      settingsSession={session}
-      agentId={state.boundAgentId}
-      responseId={state.activeResponse?.responseId}
-      interruptReady={interruptReady}
-      busy={busy}
-      pending={false}
-      starting={false}
-      onSend={onSend}
-      gridComposer={NO_GRID_SLOTS}
-      composerKey={composerKey}
-      placeholder={placeholder}
-      keyboard={keyboard}
-    />
-  );
-}
-
-const NO_GRID_SLOTS: GridComposerSlots = {};

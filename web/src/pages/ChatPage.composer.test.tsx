@@ -68,7 +68,6 @@ import {
   getSessionDraft,
   hasSessionDraft,
   setSessionDraft,
-  setSessionMentions,
 } from "@/lib/sessionDrafts";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -623,76 +622,6 @@ describe("Composer session drafts", () => {
     } finally {
       rename.remove();
     }
-  });
-
-  it("takes in the draft a composer away from the page edits, such as a gadget's reply dock", async () => {
-    render(<Composer {...composerProps()} />);
-    fireEvent.change(textarea(), { target: { value: "typed here first" } });
-    await waitFor(() => expect(getSessionDraft("conv_draft")?.text).toBe("typed here first"));
-
-    act(() =>
-      setSessionDraft("conv_draft", { text: "edited in the dock", files: [] }, { shared: true }),
-    );
-    await waitFor(() => expect(textarea()).toHaveValue("edited in the dock"));
-
-    // A quote card and an attachment come in as a card and a chip.
-    const notes = new File(["n"], "notes.txt", { type: "text/plain" });
-    const replyDraft = {
-      version: 1 as const,
-      quotes: [{ before: "", text: "Signups climbed" }],
-      text: "Make it bars",
-    };
-    act(() =>
-      setSessionDraft(
-        "conv_draft",
-        { text: serializeReplyDraft(replyDraft), replyDraft, files: [notes] },
-        { shared: true },
-      ),
-    );
-    await waitFor(() =>
-      expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Signups climbed"),
-    );
-    expect(textarea()).toHaveValue("Make it bars");
-    expect(screen.getByText("notes.txt")).toBeTruthy();
-
-    // The dock sends it: the draft empties here too.
-    act(() => setSessionDraft("conv_draft", { text: "", files: [] }, { shared: true }));
-    await waitFor(() => expect(textarea()).toHaveValue(""));
-    expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
-    expect(screen.queryByText("notes.txt")).toBeNull();
-    // The composer didn't edit it since, so switching away leaves the draft empty.
-    act(() => useChatStore.setState({ conversationId: "conv_other" }));
-    expect(getSessionDraft("conv_draft")).toBeUndefined();
-  });
-
-  it("takes in a tag picked in the dock after its token, so sending keeps the target", async () => {
-    useChatStore.setState({ sessionHarness: "codex-native" });
-    const props = composerProps();
-    render(<Composer {...props} />);
-
-    // The dock's picker writes the token first, then the tag's target.
-    act(() =>
-      setSessionDraft("conv_draft", { text: "Compare @src/app.ts", files: [] }, { shared: true }),
-    );
-    act(() =>
-      setSessionMentions("conv_draft", {
-        files: [{ path: "src/app.ts", isDir: false, token: "@src/app.ts" }],
-        sessions: [],
-      }),
-    );
-    await waitFor(() => expect(textarea()).toHaveValue("Compare @src/app.ts"));
-
-    fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(vi.mocked(props.onSend).mock.calls[0]?.[0]).toContain("[Attached file: src/app.ts]");
-  });
-
-  it("leaves its own text for other writers of the draft", async () => {
-    render(<Composer {...composerProps()} />);
-    fireEvent.change(textarea(), { target: { value: "mine" } });
-    await waitFor(() => expect(getSessionDraft("conv_draft")?.text).toBe("mine"));
-
-    act(() => setSessionDraft("conv_draft", { text: "someone else", files: [] }));
-    expect(textarea()).toHaveValue("mine");
   });
 
   it("restores attached files when switching back to a conversation", async () => {

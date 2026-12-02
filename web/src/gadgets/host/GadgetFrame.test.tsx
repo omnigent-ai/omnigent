@@ -1,4 +1,4 @@
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,21 +16,6 @@ import type { ServerInfo } from "@/lib/capabilities";
 import { GADGETS_INFO } from "../ui/testUtils";
 import { resetGadgetRailRequests, useGadgetRailRequest } from "@/lib/gadgetRailTabs";
 import { forgetGadgetSessionStarts, setGadgetSessionStarting } from "./gadgetSession";
-import { closeGadgetReplyDock, useGadgetReplyDock } from "./gadgetReplyDock";
-import { useGadgetComposerQuotes, type GadgetComposerQuote } from "@/lib/gadgetComposerQuotes";
-
-// The dock and its access check are their own components (GadgetReplyDock.test.tsx); here the
-// session behind the gadget is writable and the dock draws nothing.
-vi.mock("./GadgetReplyDock", async () => {
-  const { useEffect } = await import("react");
-  return {
-    GadgetReplyDock: () => null,
-    ReportCanEditSession: ({ onChange }: { onChange: (canWrite: boolean) => void }) => {
-      useEffect(() => onChange(true), [onChange]);
-      return null;
-    },
-  };
-});
 
 // The New automation form needs the server's agents and hosts; here it only shows its draft.
 vi.mock("../ui/CreateGadgetAutomationDialog", () => ({
@@ -641,85 +626,5 @@ describe("GadgetFrame", () => {
     // The old document's hello can't take over the new mount.
     greet(frame().contentWindow, { type: GADGET_HELLO_MESSAGE_TYPE, ...first });
     expect(posted).not.toHaveBeenCalled();
-  });
-
-  describe("Reply on a selection", () => {
-    afterEach(() => closeGadgetReplyDock());
-
-    function selectInFrame(sessionId: string) {
-      const view = render(
-        <MemoryRouter>
-          <GadgetFrame
-            app={APP}
-            content={CONTENT}
-            onRevisionChanged={() => {}}
-            sessionId={sessionId}
-          />
-        </MemoryRouter>,
-      );
-      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
-      const frameWindow = frame.contentWindow as Window;
-      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
-      greet(frameWindow, { type: GADGET_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
-      const port = FakeMessageChannel.created.at(-1)!.port1;
-      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
-      act(() => frame.focus());
-      act(() =>
-        onMessage(
-          new MessageEvent("message", {
-            data: {
-              v: 1,
-              kind: "request",
-              id: "s1",
-              method: "ui.v1.selection",
-              params: {
-                selection: {
-                  text: "Signups climbed",
-                  rect: { x: 10, y: 10, width: 40, height: 12 },
-                  occurrence: 1,
-                },
-              },
-              deadlineMs: 5_000,
-            },
-          }),
-        ),
-      );
-      return view;
-    }
-
-    it("opens the dock over the session while the gadget fills the screen", () => {
-      useGadgetRailRequest.setState({ fullScreenGadgetId: APP.id });
-      selectInFrame("conv_story");
-
-      fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
-
-      expect(useGadgetReplyDock.getState()).toMatchObject({
-        gadgetId: APP.id,
-        target: { sessionId: "conv_story" },
-        expanded: true,
-        queued: [expect.stringContaining("Signups climbed")],
-      });
-      expect(useGadgetRailRequest.getState().exitFullScreen).toBeNull();
-    });
-
-    it("quotes in the session's composer, leaving full screen as before, when docked", () => {
-      selectInFrame("conv_story");
-
-      fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
-
-      expect(useGadgetReplyDock.getState().gadgetId).toBeNull();
-      expect(useGadgetRailRequest.getState().exitFullScreen).toEqual({
-        conversationId: "conv_story",
-      });
-      // The quote waits for that session's composer.
-      const apply = vi.fn((_quote: GadgetComposerQuote) => true);
-      renderHook(() => useGadgetComposerQuotes("conv_story", apply));
-      expect(apply).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          kind: "reply",
-          text: expect.stringContaining("Signups climbed"),
-        }),
-      );
-    });
   });
 });

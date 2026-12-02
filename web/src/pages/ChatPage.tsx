@@ -161,13 +161,7 @@ import {
 import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
-import {
-  getSessionDraft,
-  promoteSessionDraft,
-  setSessionDraft,
-  sharedSessionDraftRevision,
-  subscribeSessionDrafts,
-} from "@/lib/sessionDrafts";
+import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
 import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
 import {
   appendReplyDraft,
@@ -3122,23 +3116,6 @@ function ComposerImpl(
       mentions: taggedMentionsRef.current,
     });
   }, [conversationId, settledConversationId, fullText, files, storedReplyDraft]);
-
-  // A composer away from this page edits the same draft, such as the reply dock of a gadget
-  // filling the screen over this session; take its edits, so leaving full screen shows them.
-  useEffect(() => {
-    if (!conversationId || settledConversationId !== conversationId) return;
-    let seen = sharedSessionDraftRevision(conversationId);
-    return subscribeSessionDrafts(() => {
-      const revision = sharedSessionDraftRevision(conversationId);
-      if (revision === seen) return;
-      seen = revision;
-      const shared = getSessionDraft(conversationId);
-      replaceText(shared?.text ?? "", shared?.replyDraft);
-      restoreTaggedMentionsRef.current(shared?.mentions);
-      attachmentsRef.current.restoreFiles(shared?.files ?? []);
-      dirtyRef.current = false;
-    });
-  }, [conversationId, settledConversationId, replaceText]);
 
   const terminalPending = useChatStore((s) => s.terminalPending);
   const hostOnline = useSessionHostOnline(composerSessionId ?? undefined);

@@ -6,7 +6,6 @@ import {
   clearSessionDrafts,
   getSessionDraft,
   setSessionDraft,
-  sharedSessionDraftRevision,
   type SessionDraft,
 } from "@/lib/sessionDrafts";
 import { gridCellComposerKey, useChatStore, type SideChatComposerDraft } from "@/store/chatStore";
@@ -64,24 +63,6 @@ afterEach(() => {
 });
 
 describe("a grid cell's shared draft", () => {
-  it("edits the entry it is given and marks its writes shared, so the session composer takes them in", () => {
-    const dockKey = "gadget-dock:conv_cell";
-    renderHook(() => useSharedSessionDraft(sessionId, dockKey));
-    const before = sharedSessionDraftRevision(sessionId);
-
-    act(() =>
-      useChatStore
-        .getState()
-        .updateSideChatComposer(dockKey, (current) => ({ ...current, text: "Docked" })),
-    );
-    expect(getSessionDraft(sessionId)?.text).toBe("Docked");
-    expect(cellComposer()).toBeUndefined();
-    expect(sharedSessionDraftRevision(sessionId)).toBe(before + 1);
-    // The session's own writes aren't marked.
-    setSessionDraft(sessionId, { text: "From the page", files: [] });
-    expect(sharedSessionDraftRevision(sessionId)).toBe(before + 1);
-  });
-
   it("starts the cell from the session draft's text, quote cards and attachments", () => {
     const file = new File(["notes"], "notes.txt", { type: "text/plain" });
     const replyDraft: StoredReplyDraft = {
