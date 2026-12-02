@@ -79,8 +79,10 @@ it("pages by listed rows, keeping unlisted rows with the listed row before them"
   // Rows 2-4 and 7-8 are unlisted, as a collapsed family's nested members are.
   const isListed = (row: number) => ![2, 3, 4, 7, 8].includes(row);
   const familyRows = rows.slice(0, 9);
-  const { result } = renderHook(() =>
-    useSidebarDisplayPagination(familyRows, "project", 2, false, fetch, -1, isListed),
+  const { result, rerender } = renderHook(
+    ({ listed }) =>
+      useSidebarDisplayPagination(familyRows, "project", 2, false, fetch, -1, listed),
+    { initialProps: { listed: isListed } },
   );
   expect(result.current.rows).toEqual([0, 1, 2, 3, 4]);
   expect(result.current.hasMore).toBe(true);
@@ -88,6 +90,11 @@ it("pages by listed rows, keeping unlisted rows with the listed row before them"
   // The last listed row brings its unlisted rows, so nothing is left behind Show more.
   expect(result.current.rows).toEqual(familyRows);
   expect(result.current.hasMore).toBe(false);
+  // Expanding and re-collapsing the family keeps both pages already shown.
+  rerender({ listed: () => true });
+  expect(result.current.rows).toEqual([0, 1, 2, 3]);
+  rerender({ listed: isListed });
+  expect(result.current.rows).toEqual(familyRows);
 
   // An unlisted reveal row grows the window to list the row it follows.
   const revealed = renderHook(() =>
