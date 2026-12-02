@@ -69,7 +69,9 @@ class AgentSessionScope:
         if not normalized:
             return None
         if normalized not in cache:
-            cache[normalized] = self._conversations.get_conversation(normalized)
+            cache[normalized] = self._conversations.get_conversation(
+                normalized, label_keys=(CREATED_BY_SESSION_LABEL_KEY,)
+            )
         return cache[normalized]
 
     def _lineage(self, conversation: Any, cache: dict[str, Any]) -> list[Any] | None:

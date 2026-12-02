@@ -16,7 +16,12 @@ from omnigent.server.agent_session_scope import _MAX_LINEAGE, AgentSessionScope
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
 from omnigent.stores import ConversationStore
-from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
 
 @pytest.fixture
@@ -52,12 +57,21 @@ def policy():
     for index in range(MAX_RUNNER_SESSIONS + 1):
         session(f"overflow_{index}", "P", "overflow")
     store = Mock(spec=ConversationStore)
-    store.get_conversation.side_effect = lambda value: next(
-        (s for s in sessions.values() if s.id == value), None
-    )
-    store.list_conversations_by_runner_id.side_effect = lambda runner, limit: [
-        s for s in sessions.values() if s.runner_id == runner
-    ][:limit]
+
+    def get(value, *, label_keys):
+        assert label_keys in (
+            (CREATED_BY_SESSION_LABEL_KEY,),
+            (),
+            (CLOSED_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
+        )
+        return next((row for row in sessions.values() if row.id == value), None)
+
+    def listed(runner, *, limit, label_keys):
+        assert label_keys == ()
+        return [row for row in sessions.values() if row.runner_id == runner][:limit]
+
+    store.get_conversation.side_effect = get
+    store.list_conversations_by_runner_id.side_effect = listed
     scope = AgentSessionScope(store, permission_store=None, auth_provider=None)
     app = SimpleNamespace(
         state=SimpleNamespace(

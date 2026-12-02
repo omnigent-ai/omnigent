@@ -102,7 +102,9 @@ def resolve_agent_origin(
         if owner is None or permission_store is None:
             return None
         try:
-            return require_owned_session(session_id, owner, conversation_store, permission_store)
+            return require_owned_session(
+                session_id, owner, conversation_store, permission_store, label_keys=()
+            )
         except OmnigentError:
             return None
 
@@ -115,7 +117,7 @@ def resolve_agent_origin(
             # An allow-listed token authorizes any runner, so it names none of them.
             return AgentOrigin(is_agent=True)
         bound = conversation_store.list_conversations_by_runner_id(
-            runner_id, limit=MAX_RUNNER_SESSIONS + 1
+            runner_id, limit=MAX_RUNNER_SESSIONS + 1, label_keys=()
         )
         if len(bound) > MAX_RUNNER_SESSIONS:
             return AgentOrigin(is_agent=True, overflow=True)
@@ -131,7 +133,7 @@ def resolve_agent_origin(
         return AgentOrigin(is_agent=True, missing="a source session")
     # One local user owns every session with auth off; the runner binding is still checked.
     source = (
-        conversation_store.get_conversation(normalize_uuid(source_id) or source_id)
+        conversation_store.get_conversation(normalize_uuid(source_id) or source_id, label_keys=())
         if auth_off
         else owned(source_id)
     )
@@ -215,7 +217,12 @@ def runner_hosts_session(
         return False
     try:
         require_owned_session(
-            target.id, owner, conversation_store, permission_store, allow_inactive=True
+            target.id,
+            owner,
+            conversation_store,
+            permission_store,
+            allow_inactive=True,
+            label_keys=(),
         )
     except OmnigentError:
         return False
