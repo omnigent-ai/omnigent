@@ -182,8 +182,8 @@ class FactoryRuntime:
     """Factory's gates and stores for one server.
 
     :param storage_location: The database URI the Factory tables live in.
-    :param enabled_for: Whether the ``factory`` flag is on for an owner; call it as
-        that user (in their request, or in their identity scope for background work).
+    :param enabled_for: Resolve the ``factory`` flag for the supplied owner, independently
+        of the current request identity.
     :param access_provider: The server's project access provider.
     :param conversation_store: Reads a session for its turn-end hooks.
     :param session_owner: The user a session's gates are checked for.

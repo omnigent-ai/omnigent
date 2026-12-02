@@ -369,7 +369,8 @@ async def test_shared_project_pages_are_bounded_and_refuse_a_bad_cursor(
     assert page["data"] == [] and page["next_cursor"] is not None
     assert [name for name, _ in provider.calls].count("shared_with_me") == 3
     listing = (await client.get("/v1/projects", headers=AS_BOB)).json()
-    assert listing["data"] == [] and "shared_next_cursor" in listing
+    assert listing["data"] == [] and listing["shared_projects"] == []
+    assert "shared_next_cursor" in listing
     bad = await client.get(
         "/v1/factory/shared-projects", params={"after": "not-a-cursor"}, headers=AS_BOB
     )

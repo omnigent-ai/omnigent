@@ -2933,14 +2933,11 @@ def create_app(
             return False
         return all(proactive_agent_settings_store.read(user_id))
 
-    def factory_enabled_for(_owner_id: str | None) -> bool:
-        """Whether Factory is on for the user *_owner_id*.
-
-        Embedded deployments may turn flags on per user, so call this as that user:
-        in their request, or in their identity scope for background work.
-        *_owner_id* is unused here.
-        """
-        return factory_enabled(app.state.feature_flags)
+    def factory_enabled_for(owner_id: str | None) -> bool:
+        """Resolve the owner's Factory flag without inheriting the caller's identity."""
+        return deployment_gate_enabled(
+            lambda: app.state.feature_flags.enabled_for(Feature.FACTORY, owner_id), "factory"
+        )
 
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
