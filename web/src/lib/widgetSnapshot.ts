@@ -155,12 +155,22 @@ export function widgetPlan(
 ): WidgetPlan | null {
   const { plan, progress } = sessionTaskList(entries, [], sessionWorking, awaitingUser);
   if (progress.length === 0) return null;
+  // A long plan keeps the steps around its first unfinished one, so the widget can
+  // still name what's happening now.
+  const firstOpen = progress.findIndex((item) => item.state !== "done" && item.state !== "failed");
+  const start = Math.max(
+    0,
+    Math.min(
+      (firstOpen === -1 ? progress.length : firstOpen) - 1,
+      progress.length - WIDGET_STEP_LIMIT,
+    ),
+  );
   return {
     name: planName(plan) ? clip(planName(plan) as string) : null,
     finished: progress.filter((item) => item.state === "done" || item.state === "failed").length,
     total: progress.length,
     steps: progress
-      .slice(0, WIDGET_STEP_LIMIT)
+      .slice(start, start + WIDGET_STEP_LIMIT)
       .map((item) => ({ name: clip(item.step.name || item.step.id), state: item.state })),
   };
 }

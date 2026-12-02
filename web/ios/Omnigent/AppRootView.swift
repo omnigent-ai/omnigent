@@ -122,8 +122,9 @@ struct AppRootView: View {
       }
     }
     // A control, Siri or a shortcut ran `OpenOmnigentIntent`.
-    .onReceive(WidgetRouteInbox.shared.$pending.compactMap { $0 }) { _ in
-      if let route = WidgetRouteInbox.shared.take() { openWidgetRoute(route) }
+    .onReceive(WidgetRouteInbox.shared.routes) { route in
+      openWidgetRoute(route)
+      WidgetRouteInbox.shared.consume(route)
     }
     // DEBUG-only test seam: a UI test can't reliably deliver a custom-scheme
     // URL to the app under test on this toolchain (`XCUIApplication.open` drops

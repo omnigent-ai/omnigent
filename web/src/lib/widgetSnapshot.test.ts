@@ -102,6 +102,25 @@ describe("widgetPlan", () => {
     expect(widgetPlan(entries, false, true)?.steps[1].state).toBe("needs_input");
   });
 
+  it("keeps the steps around the current one in a long plan", () => {
+    const steps = Array.from({ length: 20 }, (_, index) => ({
+      id: `s${index}`,
+      name: `Step ${index}`,
+      depends_on: [],
+    }));
+    const entries = [
+      entry("plan", { name: "Long", steps }),
+      ...steps.slice(0, 13).map((step) => entry("status", { status: "done" }, step.id)),
+      entry("status", { status: "started" }, "s13"),
+    ];
+    const summary = widgetPlan(entries, true, false);
+    expect(summary?.finished).toBe(13);
+    expect(summary?.total).toBe(20);
+    expect(summary?.steps).toHaveLength(12);
+    expect(summary?.steps[0].name).toBe("Step 8");
+    expect(summary?.steps.find((step) => step.state === "running")?.name).toBe("Step 13");
+  });
+
   it("is null for a session without tasks", () => {
     expect(widgetPlan([entry("note", { text: "hi" })], false, false)).toBeNull();
   });

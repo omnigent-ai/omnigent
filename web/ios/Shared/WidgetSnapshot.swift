@@ -388,14 +388,24 @@ enum WidgetRoute: Equatable, Hashable {
 }
 
 /// Hands a route from an App Intent (a Control Center control, Siri or Shortcuts) to the
-/// app's root view. Intents that open the app run in the app's process.
+/// app's root view. Intents that open the app run in the app's process. `pending` keeps
+/// a route set before the view subscribes (a cold launch); `@Published` replays it.
 @MainActor
 final class WidgetRouteInbox: ObservableObject {
   static let shared = WidgetRouteInbox()
   @Published var pending: WidgetRoute?
 
-  func take() -> WidgetRoute? {
-    defer { pending = nil }
-    return pending
+  /// Every route as it is set. Use the emitted value: `@Published` emits before it
+  /// stores, so reading `pending` from the subscriber sees the previous route.
+  var routes: AnyPublisher<WidgetRoute, Never> {
+    $pending.compactMap { $0 }.eraseToAnyPublisher()
+  }
+
+  /// Mark `route` handled once the assignment that emitted it has finished, unless a
+  /// newer route replaced it meanwhile.
+  func consume(_ route: WidgetRoute) {
+    Task { @MainActor in
+      if self.pending == route { self.pending = nil }
+    }
   }
 }

@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 @testable import Omnigent
@@ -229,6 +230,34 @@ final class WidgetSnapshotTests: XCTestCase {
     XCTAssertEqual(WidgetRoute.forAutomation("st_1", pagesAvailable: false), .automations)
     XCTAssertEqual(WidgetRoute.forAutomation("st_1", pagesAvailable: true), .automation("st_1"))
     XCTAssertFalse(WidgetRoute.isSafeIdentifier(String(repeating: "a", count: 129)))
+  }
+
+  @MainActor
+  func testIntentRoutesReachAMountedSubscriberInOrder() async {
+    let inbox = WidgetRouteInbox()
+    var received: [WidgetRoute] = []
+    // The root view's handler: open the emitted route, then mark it handled.
+    let subscription = inbox.routes.sink { route in
+      received.append(route)
+      inbox.consume(route)
+    }
+    inbox.pending = .inbox
+    inbox.pending = .automations
+    await Task.yield()
+    await Task.yield()
+    XCTAssertEqual(received, [.inbox, .automations])
+    XCTAssertNil(inbox.pending, "a handled route is not replayed to the next subscriber")
+    subscription.cancel()
+  }
+
+  @MainActor
+  func testRouteSetBeforeTheViewSubscribesIsReplayed() {
+    let inbox = WidgetRouteInbox()
+    inbox.pending = .newSession
+    var received: [WidgetRoute] = []
+    let subscription = inbox.routes.sink { received.append($0) }
+    XCTAssertEqual(received, [.newSession])
+    subscription.cancel()
   }
 
   func testPublicDeepLinksStillRejectWidgetPaths() {
