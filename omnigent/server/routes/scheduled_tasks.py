@@ -1281,7 +1281,12 @@ def create_scheduled_tasks_router(
         assert source.agent_id is not None
         source_agent = await asyncio.to_thread(agent_store.get, source.agent_id)
         role_options = await role_source_launch_options(
-            source, source_agent, None, agent_cache, harness_override=source.harness_override
+            source,
+            source_agent,
+            None,
+            agent_cache,
+            harness_override=source.harness_override,
+            preserve_source_permissions=True,
         )
         try:
             copy = await asyncio.to_thread(

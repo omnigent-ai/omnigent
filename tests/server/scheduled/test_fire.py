@@ -4855,6 +4855,7 @@ def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() 
         (True, "bypassPermissions", "claude-native", None, True),
         (True, "default", "claude-native", "bypassPermissions", True),
         (True, None, "cursor-native", None, True),
+        (True, "ask", "cursor-native", None, False),
         (True, "read-only", "codex-native", None, False),
     ],
 )
