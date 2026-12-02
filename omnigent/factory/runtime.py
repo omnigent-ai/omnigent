@@ -371,7 +371,11 @@ class FactoryRuntime:
         Every route answers 404 while the gate is closed. The tools are served through
         one provider, registered only when some feature has a tool.
         """
-        from omnigent.factory.beta import routes, tools
+        from omnigent.factory.beta import (
+            routes,
+            slack_link,  # noqa: F401 - importing a feature adds its routes to routes.ROUTES
+            tools,
+        )
 
         routes.mount(app, auth_provider)
         if tools.TOOLS:

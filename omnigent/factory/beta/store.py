@@ -157,6 +157,17 @@ class BetaValueTooLargeError(BetaStoreError):
     """A key or payload exceeds its column's stored-size limit."""
 
 
+class BetaClaimTakenError(BetaStoreError):
+    """Another document that still exists holds the claim a write asked for.
+
+    :param kind: The claim's kind.
+    """
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(f"another document holds this {kind}")
+        self.kind = kind
+
+
 @dataclass(frozen=True)
 class Page(Generic[_ItemT]):
     """One keyset page; pass ``next_cursor`` back as ``after``, ``None`` on the last."""
@@ -183,6 +194,16 @@ class Event:
     id: str
     payload: dict[str, Any]
     created_at: int
+
+
+@dataclass(frozen=True)
+class Claimed:
+    """What :meth:`SqlAlchemyBetaFactoryStore.put_with_reverse_doc` did with its claim.
+
+    :param took_over: It replaced the claim of a holder that was gone.
+    """
+
+    took_over: bool
 
 
 @dataclass(frozen=True)
@@ -255,6 +276,16 @@ class _PodLimits:
             items.popitem(last=False)
 
 
+@dataclass(frozen=True)
+class _Reverse:
+    """A project kind, the workspace-scope kind its documents claim, and the owner's
+    payload field that holds each claim's key."""
+
+    source: DocKind
+    reverse: DocKind
+    key_field: str
+
+
 def _project(value: str) -> str:
     try:
         return uuid_to_bytes(value).hex()
@@ -270,6 +301,14 @@ def _doc_kind(name: str, scope_id: str) -> DocKind:
     if scope_of(scope_id) is not spec.scope:
         raise BetaStoreError(f"{name} documents live only in a {spec.scope.value} scope")
     return spec
+
+
+def _reverse_kinds(kind: str, project: str, reverse_kind: str) -> _Reverse:
+    """*kind* under *project*, with the workspace-scope *reverse_kind* it owns."""
+    source, reverse = _doc_kind(kind, project), _doc_kind(reverse_kind, WORKSPACE_SCOPE)
+    if reverse.owned_by is None or reverse.owned_by.kind != kind:
+        raise BetaStoreError(f"{reverse_kind} documents aren't owned by {kind} documents")
+    return _Reverse(source, reverse, reverse.owned_by.key_field)
 
 
 def _limit_name(code: int) -> str:
@@ -343,6 +382,12 @@ def _opened(stored: bytes) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) and type(payload.get("v")) is int else None
 
 
+#: The payload field of a claim that names the document holding it, next to its ``project_id``.
+CLAIM_OWNER_KEY = "owner_key"
+#: A claim's ``project_id``: a project's id in bare hex.
+_PROJECT_ID = key_format(ID)
+
+
 def _doc_pk(workspace: int, project: str, code: int, key: bytes) -> tuple[Any, ...]:
     return (
         SqlBetaFactoryDoc.workspace_id == workspace,
@@ -352,9 +397,10 @@ def _doc_pk(workspace: int, project: str, code: int, key: bytes) -> tuple[Any, .
     )
 
 
+_RAW_DOC_PAYLOAD = type_coerce(SqlBetaFactoryDoc.payload, LargeBinary)
 _DOC_COLUMNS = (
     SqlBetaFactoryDoc.doc_key,
-    type_coerce(SqlBetaFactoryDoc.payload, LargeBinary),
+    _RAW_DOC_PAYLOAD,
     SqlBetaFactoryDoc.updated_at,
     SqlBetaFactoryDoc.expires_day,
 )
@@ -365,6 +411,17 @@ _EVENT_COLUMNS = (
     type_coerce(SqlBetaFactoryEvent.payload, LargeBinary),
     SqlBetaFactoryEvent.created_at,
 )
+
+
+def _holder(claim: dict[str, Any]) -> tuple[Any, Any]:
+    """The project and the document key a claim's payload names."""
+    return claim.get("project_id"), claim.get(CLAIM_OWNER_KEY)
+
+
+def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | None:
+    """Lock a document's row; its payload (``{}`` when unreadable), or ``None`` when missing."""
+    row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk).with_for_update()).first()
+    return None if row is None else _opened(row[0]) or {}
 
 
 class SqlAlchemyBetaFactoryStore:
@@ -419,12 +476,7 @@ class SqlAlchemyBetaFactoryStore:
         if not self._gate(project):
             return False
         workspace = current_workspace_id()
-        bucket = ("doc", workspace, project, spec.code)
-        if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
-            raise BetaRateLimitError(
-                f"too many {kind} writes for this project or scope",
-                retry_after_seconds=_retry_after(spec.writes_per_second),
-            )
+        self._take_write(workspace, project, kind, spec)
         now = int(self._clock())
 
         def write(session: Session) -> None:
@@ -515,6 +567,96 @@ class SqlAlchemyBetaFactoryStore:
             return True
 
         return self._write("delete_doc", write)
+
+    # ── Documents with a workspace-scope claim ──────────────────────────────
+
+    def put_with_reverse_doc(
+        self, project_id: str, kind: str, key: str, payload: dict[str, Any], *, reverse_kind: str
+    ) -> Claimed | None:
+        """Write a project's *kind* document and the workspace-scope *reverse_kind* claim
+        its payload names, in one transaction: both are written, or neither is.
+
+        The claim's key is the payload's field that ``DocKind.owned_by`` names. The claim's
+        payload names this project in bare hex (``project_id``) and this document
+        (:data:`CLAIM_OWNER_KEY`); the project-delete cleaner matches the first. A claim
+        held for another document is taken over only once that holder is gone: its
+        project no longer exists, or its document no longer names the claim. When this
+        document named a different claim before, that claim is released. The project's
+        gate and write rate cover both writes, since the claim belongs to the document.
+
+        :returns: Whether the claim was taken over; ``None`` when gated off.
+        :raises BetaClaimTakenError: When a holder that isn't gone has the claim.
+        :raises BetaRateLimitError: When this pod's rate for (project, kind) is spent.
+        :raises BetaCapError: When the document or its claim would pass a cap.
+        :raises BetaValueTooLargeError: When a key or stored payload is too large.
+        """
+        project = _project(project_id)
+        pair = _reverse_kinds(kind, project, reverse_kind)
+        raw_key = _key(pair.source, key)
+        _require_version(payload)
+        target = payload.get(pair.key_field)
+        if not isinstance(target, str):
+            raise BetaStoreError(f"a {kind} payload names its {reverse_kind} in {pair.key_field}")
+        raw_target = _key(pair.reverse, target)
+        if not self._gate(project):
+            return None
+        workspace = current_workspace_id()
+        self._take_write(workspace, project, kind, pair.source)
+        now = int(self._clock())
+        claim = {"v": 1, "project_id": project, CLAIM_OWNER_KEY: key}
+        source_pk = _doc_pk(workspace, project, pair.source.code, raw_key)
+        claim_pk = _doc_pk(workspace, WORKSPACE_SCOPE, pair.reverse.code, raw_target)
+
+        def write(session: Session) -> Claimed:
+            # Rows lock in the project-delete cleaner's order: the document, then its claim.
+            current = _locked_payload(session, source_pk)
+            held = _locked_payload(session, claim_pk)
+            took_over = False
+            if held is not None and _holder(held) != (project, key):
+                if self._holds(session, workspace, pair, held, target):
+                    raise BetaClaimTakenError(reverse_kind)
+                took_over = True
+            self._upsert(
+                session, workspace, WORKSPACE_SCOPE, pair.reverse, raw_target, now, lambda _: claim
+            )
+            self._upsert(session, workspace, project, pair.source, raw_key, now, lambda _: payload)
+            previous = (current or {}).get(pair.key_field)
+            if previous != target:
+                self._release(session, workspace, project, pair, previous, now)
+            return Claimed(took_over)
+
+        try:
+            return self._write("put_doc_with_claim", write)
+        except BetaCapError as exc:
+            _logger.warning("Refused a beta document over its cap: %s", exc)
+            raise
+
+    def delete_with_reverse_doc(
+        self, project_id: str, kind: str, key: str, *, reverse_kind: str
+    ) -> dict[str, Any] | None:
+        """Delete a project's *kind* document and, in the same transaction, the
+        workspace-scope *reverse_kind* claim its payload names, while that claim still
+        names this project.
+
+        :returns: The deleted document's payload (``{}`` when it couldn't be read), or
+            ``None`` when there was none or the gate is closed.
+        """
+        project = _project(project_id)
+        pair = _reverse_kinds(kind, project, reverse_kind)
+        raw_key = _key(pair.source, key)
+        if not self._gate(project):
+            return None
+        workspace, now = current_workspace_id(), int(self._clock())
+
+        def write(session: Session) -> dict[str, Any] | None:
+            current = _locked_payload(
+                session, _doc_pk(workspace, project, pair.source.code, raw_key)
+            )
+            if current is not None:
+                self._delete_with_claim(session, workspace, project, pair, raw_key, current, now)
+            return current
+
+        return self._write("delete_doc_with_claim", write)
 
     # ── Events ──────────────────────────────────────────────────────────────
 
@@ -680,35 +822,26 @@ class SqlAlchemyBetaFactoryStore:
         :returns: How many *kind* documents went; callers loop until it returns 0.
         """
         project, workspace = _project(project_id), current_workspace_id()
-        source, reverse = _doc_kind(kind, project), _doc_kind(reverse_kind, WORKSPACE_SCOPE)
+        pair = _Reverse(
+            _doc_kind(kind, project), _doc_kind(reverse_kind, WORKSPACE_SCOPE), key_field
+        )
         docs, now = SqlBetaFactoryDoc, int(self._clock())
         batch = (
             select(*_DOC_COLUMNS)
             .where(docs.workspace_id == workspace, docs.project_id == project)
-            .where(docs.kind == source.code)
+            .where(docs.kind == pair.source.code)
             .order_by(docs.doc_key)
             .limit(DELETE_BATCH)
             .with_for_update()
         )
-        raw_payload = type_coerce(docs.payload, LargeBinary)
 
         def write(session: Session) -> int:
             rows = list(session.execute(batch))
             for row in rows:
-                target = (_opened(row[1]) or {}).get(key_field)
-                if isinstance(target, str) and reverse.key.matches(target):
-                    pk = _doc_pk(workspace, WORKSPACE_SCOPE, reverse.code, target.encode())
-                    found = session.execute(select(raw_payload).where(*pk).with_for_update())
-                    claim = found.first()
-                    if (
-                        claim is not None
-                        and (_opened(claim[0]) or {}).get("project_id") == project
-                    ):
-                        session.execute(delete(docs).where(*pk))
-                        self._count(session, workspace, WORKSPACE_SCOPE, reverse, -1, now)
-                pk = _doc_pk(workspace, project, source.code, row.doc_key)
-                session.execute(delete(docs).where(*pk))
-                self._count(session, workspace, project, source, -1, now)
+                payload = _opened(row[1]) or {}
+                self._delete_with_claim(
+                    session, workspace, project, pair, row.doc_key, payload, now
+                )
             return len(rows)
 
         return self._write("delete_docs_with_reverse", write)
@@ -1003,6 +1136,72 @@ class SqlAlchemyBetaFactoryStore:
         return missing, [table_index, *(cursor or ())]
 
     # ── Internals ───────────────────────────────────────────────────────────
+
+    def _take_write(self, workspace: int, scope_id: str, kind: str, spec: DocKind) -> None:
+        """Spend one of this pod's write tokens for (scope, kind).
+
+        :raises BetaRateLimitError: When none is left.
+        """
+        bucket = ("doc", workspace, scope_id, spec.code)
+        if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
+            raise BetaRateLimitError(
+                f"too many {kind} writes for this project or scope",
+                retry_after_seconds=_retry_after(spec.writes_per_second),
+            )
+
+    @staticmethod
+    def _holds(
+        session: Session, workspace: int, pair: _Reverse, claim: dict[str, Any], target: str
+    ) -> bool:
+        """Whether *claim*'s holder isn't gone: its project still exists, and its document
+        still names the claim's key, *target*."""
+        project, key = _holder(claim)
+        if not (
+            isinstance(project, str)
+            and _PROJECT_ID.matches(project)
+            and isinstance(key, str)
+            and pair.source.key.matches(key)
+        ):
+            return False
+        exists = select(SqlProject.id).where(
+            SqlProject.workspace_id == workspace, SqlProject.id == project
+        )
+        if session.execute(exists).first() is None:
+            return False
+        document = select(_RAW_DOC_PAYLOAD).where(
+            *_doc_pk(workspace, project, pair.source.code, key.encode())
+        )
+        row = session.execute(document).first()
+        return row is not None and (_opened(row[0]) or {}).get(pair.key_field) == target
+
+    def _release(
+        self, session: Session, workspace: int, project: str, pair: _Reverse, target: Any, now: int
+    ) -> None:
+        """Delete the claim *target* while it names *project*, freeing its place under the caps."""
+        if not isinstance(target, str) or not pair.reverse.key.matches(target):
+            return
+        pk = _doc_pk(workspace, WORKSPACE_SCOPE, pair.reverse.code, target.encode())
+        claim = _locked_payload(session, pk)
+        if claim is not None and claim.get("project_id") == project:
+            session.execute(delete(SqlBetaFactoryDoc).where(*pk))
+            self._count(session, workspace, WORKSPACE_SCOPE, pair.reverse, -1, now)
+
+    def _delete_with_claim(
+        self,
+        session: Session,
+        workspace: int,
+        project: str,
+        pair: _Reverse,
+        key: bytes,
+        payload: dict[str, Any],
+        now: int,
+    ) -> None:
+        """Delete one of *project*'s documents, with the claim its *payload* names."""
+        self._release(session, workspace, project, pair, payload.get(pair.key_field), now)
+        session.execute(
+            delete(SqlBetaFactoryDoc).where(*_doc_pk(workspace, project, pair.source.code, key))
+        )
+        self._count(session, workspace, project, pair.source, -1, now)
 
     def _doc(self, project: str, kind: str, row: Any) -> Doc | None:
         payload = _opened(row[1])

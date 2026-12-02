@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 
 import omnigent
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory.beta import hooks, kinds, routes, tools, workers
+from omnigent.factory.beta import hooks, kinds, routes, slack_link, tools, workers
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import BetaCapError, user_scope
@@ -208,12 +208,16 @@ def test_beta_routes_stay_out_of_the_public_api_reference(
 ) -> None:
     app = beta_app(db_uri, tmp_path, "factory")
     try:
-        mounted = [route for route in app.routes if isinstance(route, routes.BetaRoute)]
-        assert {route.path for route in mounted} == {
+        mounted = {route.path for route in app.routes if isinstance(route, routes.BetaRoute)}
+        assert mounted == {
             "/v1/projects/{project_id}/beta-sample",
             "/v1/projects/{project_id}/beta-sample/{key}",
+            "/v1/projects/{project_id}/slack/links",
+            "/v1/projects/{project_id}/slack/links/{binding_id}",
+            "/v1/projects/{project_id}/slack/audit",
         }
-        assert not any("beta-sample" in path for path in app.openapi()["paths"])
+        assert slack_link.add_routes in routes.ROUTES
+        assert not mounted & set(app.openapi()["paths"])
     finally:
         app.state.factory.close()
 
