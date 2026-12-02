@@ -884,6 +884,47 @@ def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> No
             value=oversized,
             operation_id="z" * 128,
         )
+    for index in range(30):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="suggestions",
+            id=f"s{index}",
+            value={"status": "open"},
+            operation_id=f"open-{index}",
+        )
+    picked = rpc(
+        service,
+        app,
+        "create",
+        collection="suggestions",
+        id="picked",
+        value={"status": "picked"},
+        operation_id="picked",
+    )
+    with pytest.raises(ConstraintViolation):
+        rpc(
+            service,
+            app,
+            "replace",
+            collection="suggestions",
+            id="picked",
+            value={"status": "open"},
+            if_version=picked["version"],
+            operation_id="as-open",
+        )
+    restored = rpc(
+        service,
+        app,
+        "replace",
+        collection="suggestions",
+        id="picked",
+        value={"status": "saved"},
+        if_version=picked["version"],
+        operation_id="as-saved",
+    )
+    assert restored["value"]["status"] == "saved"
 
 
 def test_rule_state_is_bounded_by_its_bytes_not_a_record_count(

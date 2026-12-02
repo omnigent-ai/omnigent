@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   HILL_CLIMBER_CLIMBS_COLLECTION,
+  HILL_CLIMBER_CLIMB_SCHEMA,
   HILL_CLIMBER_HTML,
   HILL_CLIMBER_REVISION,
   HILL_CLIMBER_TASK_SCHEMA,
@@ -290,6 +291,9 @@ describe("hill climber template", () => {
     await load();
 
     await waitFor(() => expect(document.body.textContent).toContain("What should get better?"));
+    expect(document.body.textContent).toContain(
+      "People with access to this space can see the suggestions and the session details they cite.",
+    );
     expect(document.querySelectorAll("form")).toHaveLength(0);
     expect(writes).toHaveLength(0);
     button("Scan recent sessions")?.click();
@@ -1052,29 +1056,6 @@ describe("hill climber template", () => {
     await waitFor(() => expect(document.body.textContent).toContain("saved copy was shortened"));
   });
 
-  it.each(["needs_input", "blocked"])(
-    "locks every input option after an uncertain %s answer",
-    async (status) => {
-      const { load, ready } = startClimber({
-        request: () =>
-          Promise.reject(
-            Object.assign(new Error("offline"), { code: "UNAVAILABLE", operationId: "answer-op" }),
-          ),
-      });
-      await waitFor(() => expect(ready()).toBe(true));
-      await load({
-        climbs: { c1: CLIMBING },
-        tasks: { t1: { ...WAITING_TASK, status, options: ["First", "Second"] } },
-      });
-      await waitFor(() => expect(button("First")).toBeDefined());
-      button("First")?.click();
-      await waitFor(() => expect(button("Retry")).toBeDefined());
-      expect(button("Second")?.disabled).toBe(true);
-      expect(button("Send answer")?.disabled).toBe(true);
-      expect((document.querySelector("#resp-t1") as HTMLTextAreaElement).disabled).toBe(true);
-    },
-  );
-
   it("does not resend an answer after the task finishes", async () => {
     let attempt = 0;
     const { load, listeners, requests, ready } = startClimber({
@@ -1310,6 +1291,7 @@ describe("hill climber template", () => {
       button("Try another path")?.click();
       await waitFor(() => expect(button("Retry")).toBeDefined());
       expect(button("Skip")?.disabled).toBe(true);
+      expect(button("Send answer")?.disabled).toBe(true);
       expect((document.querySelector("#resp-t1") as HTMLTextAreaElement).disabled).toBe(true);
       button("Retry")?.click();
       await waitFor(() => expect(writes).toHaveLength(1));
@@ -1629,10 +1611,11 @@ describe("hill climber template", () => {
       nextCursor: null,
     } as never);
     await waitFor(() =>
-      expect(document.body.textContent).toContain("This request belongs to a different target."),
+      expect(document.body.textContent).toContain(
+        "An earlier request belonged to a different target or plan",
+      ),
     );
-    expect(button("Retry")?.disabled).toBe(true);
-    button("Retry")?.click();
+    expect(button("Retry")).toBeUndefined();
     expect(requests).toHaveLength(1);
   });
 
@@ -1667,6 +1650,83 @@ describe("hill climber template", () => {
     expect(button("Retry")?.disabled).toBe(true);
     button("Retry")?.click();
     expect(requests.map((r) => r.action)).toEqual(["revise_plan", "start_climb"]);
+  });
+
+  it("removes a refused revision retry when its target is discarded and replaced", async () => {
+    const { load, listeners, requests, finishActions, ready } = startClimber({
+      request: (action) =>
+        action === "revise_plan"
+          ? Promise.reject(gateRefusal())
+          : Promise.resolve({ actionId: "a2" }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(document.querySelector("#fb-plan")).not.toBeNull());
+    typeInto("#fb-plan", "Feedback for target A");
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    const staleRetry = button("Retry");
+    button("Pick a different target")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Discard")?.click();
+    await waitFor(() => expect(document.querySelector("#own-title")).not.toBeNull());
+    typeInto("#own-title", "Target B");
+    button("Climb this target")?.click();
+    await waitFor(() =>
+      expect(requests.map((request) => request.action)).toEqual(["revise_plan", "evaluate_climb"]),
+    );
+    finishActions();
+    listeners.climbs?.({
+      status: "live",
+      items: [{ id: "x", version: "v9", value: { ...PLANNED, title: "Target B" } }],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Target B"));
+    await waitFor(() => expect(button("Go: start climbing")).toBeDefined());
+    expect(button("Retry")).toBeUndefined();
+    staleRetry?.click();
+    expect(requests.map((request) => request.action)).toEqual(["revise_plan", "evaluate_climb"]);
+  });
+
+  it("invalidates a refused retry when the displayed plan revision changes", async () => {
+    const { load, listeners, requests, ready } = startClimber({ refuseRequests: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(document.querySelector("#fb-plan")).not.toBeNull());
+    typeInto("#fb-plan", "Feedback for revision 1");
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    const staleRetry = button("Retry");
+    listeners.climbs?.({
+      status: "live",
+      items: [
+        { id: "c1", version: "v2", value: { ...PLANNED, plan: { ...PLANNED.plan, revision: 2 } } },
+      ],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Plan · revision 2"));
+    expect(button("Retry")).toBeUndefined();
+    staleRetry?.click();
+    expect(requests).toHaveLength(1);
+  });
+
+  it("does not send feedback from a stale plan control", async () => {
+    const { load, listeners, requests, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(document.querySelector("#fb-plan")).not.toBeNull());
+    typeInto("#fb-plan", "Feedback for revision 1");
+    const staleControl = button("Revise plan with feedback");
+    listeners.climbs?.({
+      status: "live",
+      items: [
+        { id: "c1", version: "v2", value: { ...PLANNED, plan: { ...PLANNED.plan, revision: 2 } } },
+      ],
+      nextCursor: null,
+    } as never);
+    staleControl?.click();
+    expect(requests).toHaveLength(0);
+    await waitFor(() => expect(document.body.textContent).toContain("The target or plan changed"));
   });
 
   it("does not retry an uncertain request without an operation key", async () => {
@@ -2007,11 +2067,23 @@ describe("hill climber template", () => {
   it("puts a discarded target's suggestion back on the list", async () => {
     const { load, writes, deletions, deleteOptions, collection, failing, ready } = startClimber({
       loseDeleteReceipt: true,
+      replaceHook: (name, id, value, replace, options) =>
+        name === "suggestions" && id === "g1" && (value as { status?: string }).status === "open"
+          ? Promise.reject(
+              Object.assign(new Error("open capacity exceeded"), { code: "CONSTRAINT_VIOLATION" }),
+            )
+          : replace(id, value, options),
     });
     await waitFor(() => expect(ready()).toBe(true));
+    const openSuggestions = Object.fromEntries(
+      Array.from({ length: 30 }, (_, index) => [
+        `open${index}`,
+        { ...SUGGESTION, title: `Open ${index}` },
+      ]),
+    );
     await load({
       climbs: { c1: PLANNED },
-      suggestions: { g1: { ...SUGGESTION, status: "picked" } },
+      suggestions: { g1: { ...SUGGESTION, status: "picked" }, ...openSuggestions },
     });
 
     await waitFor(() => expect(button("Pick a different target")).toBeDefined());
@@ -2033,8 +2105,86 @@ describe("hill climber template", () => {
     expect(writes[0]).toMatchObject({
       collection: "suggestions",
       id: "g1",
-      value: { status: "open" },
+      value: { status: "saved" },
     });
+    await waitFor(() =>
+      expect(document.querySelector('[data-omnigent-ref="suggestions/g1"]')?.textContent).toContain(
+        "Saved",
+      ),
+    );
+    const restored = (await collection("suggestions").get("g1"))?.value;
+    const reloaded = startClimber();
+    await waitFor(() => expect(reloaded.ready()).toBe(true));
+    await reloaded.load({ suggestions: { g1: restored, ...openSuggestions } });
+    await waitFor(() =>
+      expect(document.querySelector('[data-omnigent-ref="suggestions/g1"]')?.textContent).toContain(
+        "Saved",
+      ),
+    );
+  });
+
+  it("offers a stranded picked suggestion again after reload at open capacity", async () => {
+    const openSuggestions = Object.fromEntries(
+      Array.from({ length: 30 }, (_, index) => [
+        `open${index}`,
+        { ...SUGGESTION, title: `Open ${index}` },
+      ]),
+    );
+    const { load, writes, ready } = startClimber({
+      replaceHook: (name, id, value, replace, options) =>
+        name === "suggestions" && id === "g1" && (value as { status?: string }).status === "open"
+          ? Promise.reject(
+              Object.assign(new Error("open capacity exceeded"), { code: "CONSTRAINT_VIOLATION" }),
+            )
+          : replace(id, value, options),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ suggestions: { g1: { ...SUGGESTION, status: "picked" }, ...openSuggestions } });
+    await waitFor(() => expect(button("Offer again")).toBeDefined());
+    button("Offer again")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      collection: "suggestions",
+      id: "g1",
+      value: { status: "saved" },
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-omnigent-ref="suggestions/g1"]')?.textContent).toContain(
+        "Saved",
+      ),
+    );
+  });
+
+  it("retains a not-feasible verdict when discarding the target", async () => {
+    const { load, writes, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: { ...PLANNED, stage: "not_feasible" } },
+      suggestions: { g1: { ...SUGGESTION, status: "picked" } },
+    });
+    await waitFor(() => expect(button("Pick a different target")).toBeDefined());
+    button("Pick a different target")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Discard")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      collection: "suggestions",
+      id: "g1",
+      value: { status: "not_feasible" },
+    });
+  });
+
+  it("does not offer an orphan suggestion when a fresh read finds a target", async () => {
+    const { load, writes, pages, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ suggestions: { g1: { ...SUGGESTION, status: "picked" } } });
+    await waitFor(() => expect(button("Offer again")).toBeDefined());
+    pages.climbs = {
+      "": { items: [{ id: "c2", version: "v1", value: PLANNED }], nextCursor: null },
+    };
+    button("Offer again")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("A target already exists"));
+    expect(writes).toHaveLength(0);
   });
 
   it("does not restore picked suggestions when another target exists", async () => {
@@ -2174,6 +2324,20 @@ describe("hill climber revision", () => {
     expect(HILL_CLIMBER_REVISION.guide).toMatch(/Set `asked_at` to a new ISO 8601 UTC timestamp/);
     expect(HILL_CLIMBER_REVISION.guide).toMatch(/removing `response` to ask again/);
     expect(action).toMatch(/blocked task/);
+    expect(action).toMatch(/owner_session_id/);
+    expect(action).toMatch(/response\.answer_id[^.]*params\.answer_id/);
+    expect(action).toMatch(/remove[^.]*response[^.]*if_version/);
+    expect(action).toMatch(/re-read on conflict and leave other responses alone/);
+    expect(action).toMatch(/not this session's child[^.]*same ID-only cleanup/);
+    expect(action).toMatch(/only the person who started the climb/i);
+    const control =
+      HILL_CLIMBER_REVISION.actions?.find((item) => item.name === "control_climb")?.description ??
+      "";
+    expect(control).toMatch(/owner_session_id/);
+    expect(control).toMatch(/must not start[^.]*loop/i);
+    expect(control).toMatch(/not this session's child[^.]*do not change state or cancel timers/);
+    expect(HILL_CLIMBER_REVISION.guide).toMatch(/not server-enforced/i);
+    expect(HILL_CLIMBER_REVISION.guide).toMatch(/records their answer briefly/i);
     expect(HILL_CLIMBER_REVISION.guide).toMatch(/`blocked`[^\n]*Waiting on you/);
     expect(HILL_CLIMBER_REVISION.guide).toMatch(/`blocked`[^\n]*`options`/);
     expect(HILL_CLIMBER_REVISION.guide).toMatch(
@@ -2195,6 +2359,11 @@ describe("hill climber revision", () => {
     expect(actionText("start_climb")).toMatch(
       /in this session and not the loop session, set the hourly stall check/,
     );
+    expect(actionText("start_climb")).toMatch(/owner_session_id/);
+    expect(HILL_CLIMBER_CLIMB_SCHEMA.properties.owner_session_id).toEqual({
+      type: "string",
+      maxLength: 100,
+    });
     expect(actionText("control_climb")).toMatch(/Pause and stop cancel the stall check's timer/);
     expect(actionText("control_climb")).toMatch(/resume sets it again/);
   });

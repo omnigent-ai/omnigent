@@ -427,8 +427,9 @@ the header menu), and each place is a separate entry point.
   sessions or entered directly, evaluates feasibility and proposes a plan. The
   person can revise the plan or approve it with **Go**, then follow the climb,
   hypotheses and metric series and answer approvals, questions, or blocked tasks
-  in **Waiting on you**. A separate **Conversation** card shows the latest three
-  notes or all notes. **See an example climb** shows a read-only example;
+  in **Waiting on you**. Task-list badges and **Review and approve**, **Answer**,
+  and **Unblock** take the person to the matching controls. A separate
+  **Conversation** card shows the latest three notes or all notes. **See an example climb** shows a read-only example;
   **Suggest more** and the hypothesis **Add** box propose further ideas. **Pause**
   stops after the current step; **Resume** continues, **Stop** wraps up with the
   best result, and **Climb further** continues a finished climb. With spaces on,
@@ -1715,6 +1716,7 @@ outside the checkout to retain recordings.
 The component tests in `web/src/shell/HeaderConversationMenu.test.tsx` and
 `web/src/components/KeyboardShortcutsDialog.test.tsx` cover Cmd/Ctrl+Alt+A and
 its discoverability.
+
 - **`spaces`:** no browser test drives it. `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
   sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
@@ -1731,7 +1733,8 @@ its discoverability.
   starts the climb with **Go**, and responds to approvals, questions or blocked
   tasks with a suggested option or free text. Before starting, **Pick a different
   target** → **Discard** removes the target and its plan; a not-climbable target
-  can take more context via **Re-evaluate**. **See an example climb** opens sample
+  can take more context via **Re-evaluate**. When a previously picked suggestion
+  is left without a target, **Offer again** makes it available. **See an example climb** opens sample
   data; **Suggest more** requests hypotheses and the **Add** box adds the person's
   idea. **Pause**, **Resume**, **Stop**, and **Climb further** request state changes,
   including continuing a finished climb. Its template tests cover these actions.
