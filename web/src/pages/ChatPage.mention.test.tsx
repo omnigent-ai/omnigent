@@ -1192,6 +1192,38 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     expect(tokens()).toEqual(["@readme.md", "@readme.md"]);
   });
 
+  it("cuts a selected CodeMirror clipboard chip and restores it on paste", async () => {
+    useChatStore.setState({ conversationId: "conv_clipboard_cut" });
+    const onSend = vi.fn();
+    renderWithTooltips(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <Composer {...composerProps({ onSend })} />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
+    );
+    const editor = screen.getByLabelText("Message the agent");
+    const target = composerTargetOf(editor)!;
+    act(() => insertComposerText(target, "Review @"));
+    fireEvent.click(screen.getByTitle("Attach readme.md"));
+    act(() => {
+      target.focus();
+      target.setSelectionRange("Review ".length, "Review @readme.md".length);
+    });
+    const data = clipboard();
+    fireEvent.cut(editor, { clipboardData: data });
+    expect(data.getData("text/plain")).toBe("@readme.md");
+    expect(data.getData("text/html")).toContain("[Attached: readme.md]");
+    expect(target.value).toBe("Review  ");
+    expect(tokens()).toEqual([]);
+    act(() => target.setSelectionRange("Review ".length, "Review ".length));
+    fireEvent.paste(editor, { clipboardData: data });
+    expect(tokens()).toEqual(["@readme.md"]);
+    fireEvent.submit(editor.closest("form")!);
+    expect(onSend).toHaveBeenCalledWith("Review [Attached: readme.md]", undefined);
+  });
+
   it("copies just the transcript chip label with its metadata", async () => {
     useChatStore.setState({ conversationId: "conv_clipboard_chip" });
     renderWithTooltips(
@@ -1715,17 +1747,19 @@ describe("Composer pasted chips", () => {
     act(() => insertComposerText(composerTargetOf(composerInput())!, text, offset, offset));
   const editorView = () => EditorView.findFromDOM(composerInput())!;
   /** A paste as the clipboard carries it: text and/or file entries. */
-  function pasteOf({ text, files = [] }: { text?: string; files?: File[] }) {
+  function pasteOf({ text, html, files = [] }: { text?: string; html?: string; files?: File[] }) {
     const items = [
       ...(text === undefined
         ? []
         : [{ kind: "string", type: "text/plain", getAsFile: () => null }]),
+      ...(html === undefined ? [] : [{ kind: "string", type: "text/html", getAsFile: () => null }]),
       ...files.map((file) => ({ kind: "file", type: file.type, getAsFile: () => file })),
     ];
     return {
       clipboardData: {
         items,
-        getData: (format: string) => (format === "text/plain" ? (text ?? "") : ""),
+        getData: (format: string) =>
+          format === "text/plain" ? (text ?? "") : format === "text/html" ? (html ?? "") : "",
       },
     };
   }
@@ -1855,10 +1889,16 @@ describe("Composer pasted chips", () => {
     expect(sentFiles(onSend)![0]).toBe(shot);
   });
 
-  it("attaches a large text paste as a .txt tile and chip", async () => {
+  it.each([
+    ["line count", "line\n".repeat(49) + "line "],
+    ["character count", "x".repeat(3990) + " "],
+  ])("attaches a large text paste by %s even with mention HTML", async (_threshold, prefix) => {
     const onSend = await renderCodeMirrorComposer();
-    const log = "line\n".repeat(49) + "line";
-    paste({ text: log });
+    const log = prefix + "@Planning";
+    const html =
+      prefix.replace(/\n/g, "<br>") +
+      '<span data-omnigent-token="@Planning" data-omnigent-mention="[Session: &quot;Planning&quot; id=s_one subagent=no]">@Planning</span>';
+    paste({ text: log, html });
     expect(valueOf()).toBe("@pasted-text.txt ");
     expect(tokens()).toEqual(["@pasted-text.txt"]);
     expect(screen.getByRole("button", { name: "Remove pasted-text.txt" })).toBeInTheDocument();
@@ -1868,6 +1908,7 @@ describe("Composer pasted chips", () => {
     expect(text!.name).toBe("pasted-text.txt");
     expect(text!.type).toBe("text/plain");
     expect(text!.size).toBe(log.length);
+    expect(await text!.text()).toBe(log);
   });
 
   it("keeps a small text paste inline", async () => {

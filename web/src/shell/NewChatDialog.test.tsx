@@ -14265,6 +14265,31 @@ describe("New Chat composer engine", () => {
     );
   });
 
+  it("attaches a large paste with mention HTML in New Chat", async () => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    renderLanding({
+      features: {
+        harness_install: false,
+        codex_plan_at_launch: true,
+        chat_composer_codemirror: true,
+      },
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-composer-engine="codemirror"]')).not.toBeNull(),
+    );
+    const editor = screen.getByTestId("new-chat-landing-input");
+    const prefix = "x".repeat(3990) + " ";
+    const data: Record<string, string> = {
+      "text/plain": `${prefix}@Planning`,
+      "text/html": `${prefix}<span data-omnigent-token="@Planning" data-omnigent-mention="[Session: &quot;Planning&quot; id=s_one subagent=no]">@Planning</span>`,
+    };
+    fireEvent.paste(editor, {
+      clipboardData: { items: [], getData: (mimeType: string) => data[mimeType] ?? "" },
+    });
+    expect(composerTargetOf(editor)?.value).toBe("@pasted-text.txt ");
+    expect(screen.getByRole("button", { name: "Remove pasted-text.txt" })).toBeInTheDocument();
+  });
+
   it("keeps the textarea-only mirror class off the editor once a session is tagged", async () => {
     resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
     mockAgents([

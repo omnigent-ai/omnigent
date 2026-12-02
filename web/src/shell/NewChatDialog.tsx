@@ -7741,7 +7741,10 @@ function NewChatLandingContent({
                 value: message,
                 ...highlight.input,
                 mentionTokens,
-                clipboardMentions,
+                clipboardMentions: {
+                  ...clipboardMentions,
+                  largePastesAsFiles: composerEngine === "codemirror",
+                },
                 onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
                 onChange: (e) => {
                   noteMentionTextChange(e);

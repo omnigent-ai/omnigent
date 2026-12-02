@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { largePasteAsFile, uniqueAttachmentName } from "./pastedAttachments";
+import { isLargePastedText, largePasteAsFile, uniqueAttachmentName } from "./pastedAttachments";
 
 /** A name predicate over `@`-prefixed tokens, as the composer's allocation builds it. */
 function takenFrom(takenTokens: readonly string[]) {
@@ -9,6 +9,17 @@ function takenFrom(takenTokens: readonly string[]) {
 function clipboard(text: string) {
   return { getData: (type: string) => (type === "text/plain" ? text : "") };
 }
+
+describe("isLargePastedText", () => {
+  it.each([
+    ["short characters", "x".repeat(3999), false],
+    ["character limit", "x".repeat(4000), true],
+    ["short lines with trailing newline", "line\r\n".repeat(39), false],
+    ["line limit", "line\r\n".repeat(39) + "line", true],
+  ])("matches the file threshold for %s", (_label, text, expected) => {
+    expect(isLargePastedText(text)).toBe(expected);
+  });
+});
 
 describe("largePasteAsFile", () => {
   it("keeps a paste just under both thresholds inline", () => {

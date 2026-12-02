@@ -134,6 +134,72 @@ describe("CodeMirrorComposerInput", () => {
     expect(paste).not.toHaveBeenCalled();
   });
 
+  it("cuts a selected mention with rich clipboard data as an undoable edit", () => {
+    const clipboard = new Map<string, string>();
+    const { content, target } = mount({
+      value: "Ask @readme.md now",
+      mentionTokens: ["@readme.md"],
+      clipboardMentions: {
+        mentions: { files: [{ path: "readme.md", isDir: false }], sessions: [] },
+        paste: vi.fn(),
+      },
+    });
+    const editor = EditorView.findFromDOM(content)!;
+    act(() => {
+      target().focus();
+      target().setSelectionRange(4, 14);
+    });
+    fireEvent.cut(content, {
+      clipboardData: {
+        setData: (mimeType: string, value: string) => clipboard.set(mimeType, value),
+      },
+    });
+    expect(clipboard.get("text/plain")).toBe("@readme.md");
+    expect(clipboard.get("text/html")).toContain("[Attached: readme.md]");
+    expect(target().value).toBe("Ask  now");
+    act(() => void undo(editor));
+    expect(target().value).toBe("Ask @readme.md now");
+  });
+
+  it("leaves a plain-text cut to CodeMirror", () => {
+    const setData = vi.fn();
+    const { content, target } = mount({
+      value: "plain text",
+      clipboardMentions: {
+        mentions: { files: [{ path: "readme.md", isDir: false }], sessions: [] },
+        paste: vi.fn(),
+      },
+    });
+    act(() => {
+      target().focus();
+      target().setSelectionRange(0, 5);
+    });
+    fireEvent.cut(content, { clipboardData: { setData, clearData: vi.fn() } });
+    expect(target().value).toBe(" text");
+    expect(setData).toHaveBeenCalledWith("text/plain", "plain");
+    expect(setData).not.toHaveBeenCalledWith("text/html", expect.anything());
+  });
+
+  it("does not remove a mention when a read-only editor receives cut", () => {
+    const setData = vi.fn();
+    const { content, target } = mount({
+      value: "@readme.md",
+      readOnly: true,
+      mentionTokens: ["@readme.md"],
+      clipboardMentions: {
+        mentions: { files: [{ path: "readme.md", isDir: false }], sessions: [] },
+        paste: vi.fn(),
+      },
+    });
+    act(() => {
+      target().focus();
+      target().setSelectionRange(0, 10);
+    });
+    fireEvent.cut(content, { clipboardData: { setData, clearData: vi.fn() } });
+    expect(target().value).toBe("@readme.md");
+    expect(setData).not.toHaveBeenCalledWith("text/html", expect.anything());
+  });
+
   it("reports focus and blur", () => {
     const onFocus = vi.fn();
     const onBlur = vi.fn();

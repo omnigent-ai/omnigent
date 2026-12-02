@@ -6,19 +6,22 @@
 /** A plain-text paste with at least this many lines or characters becomes a file. */
 export const PASTE_ATTACHMENT_THRESHOLD = { lines: 40, characters: 4000 } as const;
 
+/** Whether pasted text reaches the attachment threshold, after normalizing line endings. */
+export function isLargePastedText(text: string): boolean {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  return (
+    normalized.length >= PASTE_ATTACHMENT_THRESHOLD.characters ||
+    normalized.replace(/\n$/, "").split("\n").length >= PASTE_ATTACHMENT_THRESHOLD.lines
+  );
+}
+
 /** The `.txt` attachment a large plain-text paste becomes, or `null` when it stays inline. */
 export function largePasteAsFile(
   data: Pick<DataTransfer, "getData">,
   trayNames: readonly string[] = [],
 ): File | null {
   const text = data.getData("text/plain").replace(/\r\n?/g, "\n");
-  const lines = text.replace(/\n$/, "").split("\n").length;
-  if (
-    text.length < PASTE_ATTACHMENT_THRESHOLD.characters &&
-    lines < PASTE_ATTACHMENT_THRESHOLD.lines
-  ) {
-    return null;
-  }
+  if (!isLargePastedText(text)) return null;
   const name = uniqueAttachmentName("pasted-text.txt", (candidate) =>
     trayNames.includes(candidate),
   );

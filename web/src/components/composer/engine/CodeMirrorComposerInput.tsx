@@ -49,6 +49,7 @@ import {
 import { cn } from "@/lib/utils";
 import { clipboardFiles } from "@/lib/attachments";
 import { copyMentionSelection, readMentionClipboard } from "@/lib/composerMentionClipboard";
+import { isLargePastedText } from "@/lib/pastedAttachments";
 
 import type {
   ComposerEditorSurface,
@@ -766,6 +767,30 @@ function CodeMirrorComposer({
     if (!host) return;
     const event = (): ComposerInputEvent => ({ currentTarget: surfaceRef.current! });
     const initial = latest.current;
+    const copyOrCut = (clipboardEvent: ClipboardEvent, editor: EditorView): boolean => {
+      const clipboard = clipboardEvent.clipboardData;
+      const mentions = latest.current.clipboardMentions?.mentions;
+      const { from, to } = editor.state.selection.main;
+      const selection = editor.contentDOM.ownerDocument.getSelection();
+      if (
+        !clipboard ||
+        !mentions ||
+        from === to ||
+        (clipboardEvent.type === "cut" && editor.state.readOnly) ||
+        !selection?.anchorNode ||
+        !selection.focusNode ||
+        !editor.contentDOM.contains(selection.anchorNode) ||
+        !editor.contentDOM.contains(selection.focusNode)
+      )
+        return false;
+      if (!copyMentionSelection(clipboard, editor.state.doc.toString(), from, to, mentions))
+        return false;
+      if (clipboardEvent.type === "cut") {
+        editor.dispatch({ changes: { from, to }, userEvent: "delete.cut" });
+      }
+      clipboardEvent.preventDefault();
+      return true;
+    };
     const view = new EditorView({
       parent: host,
       state: EditorState.create({
@@ -798,28 +823,8 @@ function CodeMirrorComposer({
                 latest.current.onKeyDown?.(composerEvent);
                 return keyEvent.defaultPrevented;
               },
-              copy(copyEvent, editor) {
-                const clipboard = copyEvent.clipboardData;
-                const mentions = latest.current.clipboardMentions?.mentions;
-                const { from, to } = editor.state.selection.main;
-                const selection = editor.contentDOM.ownerDocument.getSelection();
-                if (
-                  !clipboard ||
-                  !mentions ||
-                  from === to ||
-                  !selection?.anchorNode ||
-                  !selection.focusNode ||
-                  !editor.contentDOM.contains(selection.anchorNode) ||
-                  !editor.contentDOM.contains(selection.focusNode)
-                )
-                  return false;
-                if (
-                  !copyMentionSelection(clipboard, editor.state.doc.toString(), from, to, mentions)
-                )
-                  return false;
-                copyEvent.preventDefault();
-                return true;
-              },
+              copy: copyOrCut,
+              cut: copyOrCut,
               paste(pasteEvent, editor) {
                 if (!pasteEvent.clipboardData) return false;
                 const clipboard = pasteEvent.clipboardData;
@@ -829,10 +834,11 @@ function CodeMirrorComposer({
                   !editor.state.readOnly &&
                   clipboardFiles(clipboard).length === 0
                 ) {
-                  const draft = readMentionClipboard(
-                    clipboard.getData("text/plain"),
-                    clipboard.getData("text/html"),
-                  );
+                  const text = clipboard.getData("text/plain");
+                  const draft =
+                    mentionClipboard.largePastesAsFiles && isLargePastedText(text)
+                      ? null
+                      : readMentionClipboard(text, clipboard.getData("text/html"));
                   if (draft && mentionClipboard.paste(surfaceRef.current!, draft)) {
                     pasteEvent.preventDefault();
                     return true;

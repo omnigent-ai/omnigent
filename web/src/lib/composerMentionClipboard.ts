@@ -15,10 +15,23 @@ import {
 
 const MENTION_ATTRIBUTE = "data-omnigent-mention";
 const TOKEN_ATTRIBUTE = "data-omnigent-token";
+const BLOCK_TAG =
+  /^(?:ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|BR|CAPTION|CENTER|DD|DETAILS|DIALOG|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HGROUP|HR|LI|MAIN|MENU|NAV|OL|P|PRE|SECTION|SUMMARY|TABLE|TBODY|TD|TFOOT|TH|THEAD|TR|UL)$/;
+
+function isInlineClipboardSibling(node: Node | null): boolean {
+  return (
+    !!node &&
+    (node.nodeType === Node.TEXT_NODE ||
+      (node.nodeType === Node.ELEMENT_NODE && !BLOCK_TAG.test(node.nodeName)))
+  );
+}
 
 /** A selection wholly inside a pill otherwise copies without its surrounding element. */
 export function copySelectedTranscriptChip(
-  event: Pick<ClipboardEvent, "clipboardData" | "defaultPrevented" | "preventDefault">,
+  event: Pick<
+    ClipboardEvent,
+    "clipboardData" | "currentTarget" | "defaultPrevented" | "preventDefault"
+  >,
 ): void {
   const selection = document.getSelection();
   if (event.defaultPrevented || !event.clipboardData || !selection || selection.rangeCount !== 1)
@@ -28,7 +41,9 @@ export function copySelectedTranscriptChip(
   const chip = element?.closest(`[${MENTION_ATTRIBUTE}][${TOKEN_ATTRIBUTE}]`);
   const token = chip?.getAttribute(TOKEN_ATTRIBUTE);
   if (
-    !chip?.closest('[data-testid="user-message-content"]') ||
+    !(event.currentTarget instanceof Node) ||
+    !chip ||
+    !event.currentTarget.contains(chip) ||
     !token ||
     selection.toString() !== token
   )
@@ -124,7 +139,9 @@ export function readMentionClipboard(
       if (sessionMentionMarker(session[0]!) !== marker) continue;
       token = sessionMentionToken(session[0]!, []);
     } else {
-      const path = mentionItemPath(files[0]!);
+      const item = files[0]!;
+      if (item.path.startsWith("~") || item.path.split(/[\\/]/).includes("..")) continue;
+      const path = mentionItemPath(item);
       if (
         marker !== mentionMarkerFor(null, path) &&
         marker !== mentionMarkerFor("codex-native", path)
@@ -142,14 +159,12 @@ export function readMentionClipboard(
     const dropBefore =
       start > cursor &&
       plain[start - 1] === "\n" &&
-      previous &&
-      previous.nodeName !== "BR" &&
-      !(previous.textContent ?? "").endsWith("\n");
+      isInlineClipboardSibling(previous) &&
+      !(previous?.textContent ?? "").endsWith("\n");
     const dropAfter =
       plain[end + 1] === "\n" &&
-      next &&
-      next.nodeName !== "BR" &&
-      !(next.textContent ?? "").startsWith("\n");
+      isInlineClipboardSibling(next) &&
+      !(next?.textContent ?? "").startsWith("\n");
     text += plain.slice(cursor, dropBefore ? start - 1 : start) + merged.text;
     cursor = end + 1 + (dropAfter ? 1 : 0);
     mentions = merged.mentions;

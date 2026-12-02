@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { copyMentionSelection, readMentionClipboard } from "./composerMentionClipboard";
+import { describe, expect, it, vi } from "vitest";
+import {
+  copyMentionSelection,
+  copySelectedTranscriptChip,
+  readMentionClipboard,
+} from "./composerMentionClipboard";
 import {
   SESSION_MENTION_HINT,
   composerInlineMentions,
@@ -70,11 +74,11 @@ describe("mention clipboard", () => {
   it("derives pasted labels from markers, not forged visible text", () => {
     const file = readMentionClipboard(
       "Read @readme.md",
-      `Read ${chip("@readme.md", "[Attached: ../../private/notes.txt]")}`,
+      `Read ${chip("@readme.md", "[Attached: docs/notes.txt]")}`,
     );
-    expect(file?.text).toBe("Read @../../private/notes.txt");
+    expect(file?.text).toBe("Read @docs/notes.txt");
     expect(file?.mentions.files).toEqual([
-      { path: "../../private/notes.txt", isDir: false, token: "@../../private/notes.txt" },
+      { path: "docs/notes.txt", isDir: false, token: "@docs/notes.txt" },
     ]);
 
     const session = readMentionClipboard(
@@ -91,6 +95,25 @@ describe("mention clipboard", () => {
         chip("@Planning (s_first)", sessionMentionMarker(first)),
       )?.text,
     ).toBe("@Planning");
+  });
+
+  it.each([
+    "../../private/notes.txt",
+    "src/../notes.txt",
+    "src/..:3-4",
+    "src\\\\..\\\\notes.txt",
+    "~/notes.txt",
+    "~user/notes.txt",
+  ])("rejects an unsafe clipboard file path %s", (path) => {
+    const html = chip("@readme.md", `[Attached: ${path}]`);
+    expect(readMentionClipboard("@readme.md", html)).toBeNull();
+    const mixed = readMentionClipboard(
+      "@readme.md @Planning",
+      `${html} ${chip("@Planning", sessionMentionMarker(first))}`,
+    );
+    expect(mixed?.text).toBe("@readme.md @Planning");
+    expect(mixed?.mentions.files).toEqual([]);
+    expect(mixed?.mentions.sessions).toEqual([{ ...first, token: "@Planning" }]);
   });
 
   it("removes Chromium's pill line breaks but keeps actual line and paragraph breaks", () => {
@@ -120,6 +143,19 @@ describe("mention clipboard", () => {
     );
   });
 
+  it("preserves line breaks next to block siblings while trimming inline siblings", () => {
+    const session = chip("@Planning", sessionMentionMarker(first));
+    expect(readMentionClipboard("Intro\n@Planning", `<p>Intro</p>${session}`)?.text).toBe(
+      "Intro\n@Planning",
+    );
+    expect(readMentionClipboard("@Planning\nNext", `${session}<div>Next</div>`)?.text).toBe(
+      "@Planning\nNext",
+    );
+    expect(
+      readMentionClipboard("Ask \n@Planning\n now", `<b>Ask </b>${session}<i> now</i>`)?.text,
+    ).toBe("Ask @Planning now");
+  });
+
   it("recovers file paths, folders and line ranges", () => {
     const html = `${chip("@src/", "[Attached: src/]")} ${chip("@a.ts:2-4", "[Attached file: a.ts:2-4]")}`;
     expect(readMentionClipboard("@src/ @a.ts:2-4", html)?.mentions.files).toEqual([
@@ -139,6 +175,39 @@ describe("mention clipboard", () => {
     expect(
       readMentionClipboard("@Planning", chip("@Planning", `extra ${sessionMentionMarker(first)}`)),
     ).toBeNull();
+  });
+
+  it("does not copy a partially selected pill or a pill outside the event container", () => {
+    const container = document.createElement("div");
+    container.innerHTML = chip("@Planning", sessionMentionMarker(first));
+    document.body.append(container);
+    const label = container.firstElementChild!.firstChild!;
+    const selection = document.getSelection()!;
+    const range = document.createRange();
+    const setData = vi.fn();
+    const preventDefault = vi.fn();
+    const event = {
+      clipboardData: { setData } as unknown as DataTransfer,
+      currentTarget: container,
+      defaultPrevented: false,
+      preventDefault,
+    };
+    try {
+      range.setStart(label, 0);
+      range.setEnd(label, 4);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      copySelectedTranscriptChip(event);
+      range.selectNodeContents(label);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      copySelectedTranscriptChip({ ...event, currentTarget: document.createElement("div") });
+      expect(setData).not.toHaveBeenCalled();
+      expect(preventDefault).not.toHaveBeenCalled();
+    } finally {
+      selection.removeAllRanges();
+      container.remove();
+    }
   });
 
   it("writes only fully selected tokens while keeping plain text readable", () => {

@@ -1661,8 +1661,6 @@ function SideChatComposer({
                   onFocus: (event) => focusText(replyQuote.id, event.currentTarget),
                   onKeyDown: handleKeyDown,
                   onPaste,
-                  clipboardMentions:
-                    gridCell && quotes.length === 0 ? clipboardMentions : undefined,
                 })}
                 onRemove={(id) => {
                   if (id === "seed") clearSideChatDraft(childId);

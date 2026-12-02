@@ -176,6 +176,8 @@ export interface ComposerInputProps {
   /** Tagged draft data used only by the CodeMirror clipboard. */
   clipboardMentions?: {
     mentions: TaggedMentions;
+    /** The paste handler turns large text into a file rather than inserting it. */
+    largePastesAsFiles?: boolean;
     paste: (
       target: ComposerTextTarget,
       draft: { text: string; mentions: TaggedMentions },
