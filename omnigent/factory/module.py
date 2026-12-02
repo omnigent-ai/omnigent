@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, FastAPI, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from omnigent.entities import Project
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
     FactoryAccess,
     FactoryCaller,
@@ -24,14 +25,26 @@ from omnigent.factory.access import (
     require_project,
 )
 from omnigent.factory.project_settings import factory_settings, factory_turned_on
+from omnigent.factory.share_provider import SHARE_PAGE_MAX
 from omnigent.factory.stages import STAGES_MAX, Stage, project_stages, review_stage
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.projects import shared_project_response
+from omnigent.server.session_sharing import is_reserved_grantee
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
 #: Default page of ``GET /v1/factory/shared-projects``.
 SHARED_PROJECTS_PAGE = 100
+SHARE_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT, "manager": LEVEL_MANAGE}
+SHARE_LEVEL_NAMES = {level: name for name, level in SHARE_LEVELS.items()}
+
+
+class FactoryShareGrant(BaseModel):
+    """The named access level to grant to a person."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    level: str
 
 
 class FactoryOptIn(BaseModel):
@@ -113,6 +126,9 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         FactoryCaller, Depends(gate(access, owner_only=True, human_only=True, active=False))
     ]
     editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
+    manager = Annotated[
+        FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE, human_only=True))
+    ]
 
     @router.get("/projects/{project_id}/factory")
     async def get_factory_settings(caller: reader) -> dict[str, Any]:
@@ -173,6 +189,78 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             raise not_found()
         return stages.document()
 
+    @router.put("/projects/{project_id}/factory/shares/{user_id}")
+    async def grant_share(
+        request: Request, user_id: str, body: FactoryShareGrant, caller: manager
+    ) -> dict[str, Any]:
+        """Grant Viewer, Editor or Manager access.
+
+        Only the owner or a Manager can do this, in person.
+        """
+        level = SHARE_LEVELS.get(body.level)
+        if level is None:
+            raise OmnigentError("Unknown project share level", code=ErrorCode.INVALID_INPUT)
+        grantee = canonical_grantee_id(access.auth_provider, user_id)
+        if is_reserved_grantee(grantee):
+            raise OmnigentError("Name a person to share with", code=ErrorCode.INVALID_INPUT)
+        factory = factory_for(request, caller.user_id)
+        if caller.user_id is None:
+            raise OmnigentError("Sharing needs a signed-in user", code=ErrorCode.FORBIDDEN)
+        await asyncio.to_thread(
+            factory.grant_project, caller.project, grantee, level, actor=caller.user_id
+        )
+        return {
+            "user_id": grantee,
+            "level": body.level,
+            "factory_enabled": await asyncio.to_thread(factory.enabled_for, grantee),
+        }
+
+    @router.get("/projects/{project_id}/factory/shares")
+    async def list_shares(
+        request: Request,
+        caller: manager,
+        after: str | None = Query(default=None, max_length=128),
+        limit: int = Query(default=SHARE_PAGE_MAX, ge=1, le=SHARE_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """Return one page of the project's stored shares.
+
+        The owner's access comes from owning the project, so it isn't listed.
+        """
+        factory = factory_for(request, caller.user_id)
+
+        def listing() -> dict[str, Any]:
+            page = factory.project_grants(caller.project, after=after, limit=limit)
+            return {
+                "object": "list",
+                "data": [
+                    {
+                        "user_id": grant.user_id,
+                        "level": SHARE_LEVEL_NAMES[grant.level],
+                        "granted_by": grant.granted_by,
+                        "factory_enabled": factory.enabled_for(grant.user_id),
+                    }
+                    for grant in page.items
+                    if grant.user_id != caller.project.user_id and grant.level in SHARE_LEVEL_NAMES
+                ],
+                "next_cursor": page.next_cursor,
+            }
+
+        return await asyncio.to_thread(listing)
+
+    @router.delete("/projects/{project_id}/factory/shares/{user_id}", status_code=204)
+    async def revoke_share(request: Request, user_id: str, caller: manager) -> None:
+        """Revoke a share. Only the owner or a Manager can do this, in person."""
+        factory = factory_for(request, caller.user_id)
+        if caller.user_id is None:
+            raise OmnigentError("Sharing needs a signed-in user", code=ErrorCode.FORBIDDEN)
+        await asyncio.to_thread(
+            factory.revoke_project,
+            caller.project,
+            canonical_grantee_id(access.auth_provider, user_id),
+            actor=caller.user_id,
+        )
+
+    @router.get("/factory/shared-with-me")
     @router.get("/factory/shared-projects")
     async def list_shared_projects(
         request: Request,

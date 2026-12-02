@@ -559,7 +559,7 @@ async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
     assert [turn.user_id for turn in board.sent.turns] == [EDITOR]
     assert turn_level(board.factory, project, TurnActor(EDITOR)) == LEVEL_READ
     replied = await call("ticket_comment", EDITOR, ticket_id=ticket, text="Done.")
-    assert replied["isError"] and "Commenter" in replied["result"]["output"]
+    assert replied["isError"] and "Editor" in replied["result"]["output"]
     assert not (await call("ticket_get", EDITOR, ticket_id=ticket))["isError"]
     # A cap lowers the level a turn acts at, and never raises it.
     assert turn_level(board.factory, project, TurnActor(OWNER, level_cap=LEVEL_EDIT)) == LEVEL_EDIT
