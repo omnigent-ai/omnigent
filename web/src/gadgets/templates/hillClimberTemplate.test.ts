@@ -1232,6 +1232,25 @@ describe("hill climber revision", () => {
     expect(actionText("control_climb")).toMatch(/resume sets it again/);
   });
 
+  it("has the loop ship each kept change through review and rollout and measure it before calling it done", () => {
+    const guide = HILL_CLIMBER_REVISION.guide ?? "";
+    const shipping = guide.slice(
+      guide.indexOf("## Shipping a win"),
+      guide.indexOf("## Working in parallel"),
+    );
+    expect(shipping).toMatch(/not finished when its pull request opens, or when it merges/);
+    expect(shipping).toMatch(/address review comments/);
+    expect(shipping).toMatch(/Follow it through the release/);
+    expect(shipping).toMatch(/Measure where the metric lives/);
+    expect(shipping).toMatch(/Only then set the ship task `done`/);
+    expect(shipping).toMatch(/Never mark it `done` or `skipped` just to end a turn/);
+    expect(guide).toMatch(/finish shipping and measuring the kept changes first/);
+    const startClimb =
+      HILL_CLIMBER_REVISION.actions?.find((action) => action.name === "start_climb")?.description ??
+      "";
+    expect(startClimb).toMatch(/done only once it is reviewed, merged, rolled out and measured/);
+  });
+
   it("keeps one climb per gadget", () => {
     expect(HILL_CLIMBER_REVISION.constraints).toContainEqual(
       expect.objectContaining({

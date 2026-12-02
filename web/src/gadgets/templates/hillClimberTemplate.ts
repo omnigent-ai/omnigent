@@ -157,7 +157,7 @@ export const HILL_CLIMBER_TASK_SCHEMA = {
     hypothesis_id: text(100),
     title: id(300),
     detail: text(4000),
-    kind: oneOf("measure", "experiment", "code_change", "deploy", "analysis", "other"),
+    kind: oneOf("measure", "experiment", "code_change", "ship", "deploy", "analysis", "other"),
     status: oneOf(
       "todo",
       "running",
@@ -1588,7 +1588,7 @@ export const HILL_CLIMBER_GUIDE = [
   "3. Noise: is run-to-run variance small enough to see the expected gains?",
   "4. Cost of one iteration.",
   "",
-  "Write `feasibility`: verdict (`feasible`, `caveats` or `not_feasible`), clear_metric (yes, partial or no) with a note, environment with a note, `checks` as pass, warn or fail with notes, and `reasons`. Use `not_feasible` when there is no clear metric or no way to measure a change within a reasonable loop; then fill `unblockers` with what would make it climbable and set stage `not_feasible`. Otherwise write `plan`: summary (one sentence), markdown (approach, measurement and baseline protocol, environment, which steps need the person's approval, stopping rule), `loop` (the steps of one iteration), `budget`, `risks`, and revision (1, or the previous one + 1). Delete the existing `proposed` hypotheses the agent wrote and create 3 to 6 new ones (status `proposed`, source `agent`, ordered by expected impact); keep the person's own (source `user`). Then set stage `planned`.",
+  "Write `feasibility`: verdict (`feasible`, `caveats` or `not_feasible`), clear_metric (yes, partial or no) with a note, environment with a note, `checks` as pass, warn or fail with notes, and `reasons`. Use `not_feasible` when there is no clear metric or no way to measure a change within a reasonable loop; then fill `unblockers` with what would make it climbable and set stage `not_feasible`. Otherwise write `plan`: summary (one sentence), markdown (approach, measurement and baseline protocol, environment, how a kept change reaches production (review, merge, deploy or release, rollout) and how its effect is measured there, which steps need the person's approval, stopping rule), `loop` (the steps of one iteration), `budget`, `risks`, and revision (1, or the previous one + 1). Delete the existing `proposed` hypotheses the agent wrote and create 3 to 6 new ones (status `proposed`, source `agent`, ordered by expected impact); keep the person's own (source `user`). Then set stage `planned`.",
   "",
   'On the first evaluation, while the gadget is still named "Hill climber", rename it to "Hill climb: <target>" with `sys_gadget_rename` (the target part under 60 characters), so the person can tell their climbs apart; keep any other name.',
   "",
@@ -1597,7 +1597,7 @@ export const HILL_CLIMBER_GUIDE = [
   "- `climbs`: at most one record (rule `one_climb`); this is the climb. `metric`, `feasibility` and `plan` as above; `feedback` (the conversation: kinds feedback, go and context from the person, agent from you; keep at most 50 and drop oldest entries or shorten the newest as needed to fit the entire serialized UTF-8 record within 32,768 bytes), `evidence` (sessions that motivated it), `status_note` (a one-line live status shown next to the controls), `stall_timer_id` (the stall check's timer; see Checking for stalls).",
   "- `suggestions`: candidate targets from `scan_sessions` (title, description, evidence, draft metric). The page sets `status`: `open`, `picked` (became the climb), `dismissed`, or `not_feasible` (picked, evaluated as not climbable, then discarded). Always set status explicitly. At most 30 may be open and at most 100 suggestions total are retained; before scanning, delete the oldest dismissed suggestions as needed to make room, retaining the rest for deduplication.",
   "- `hypotheses`: ideas to try. Status proposed, queued, testing, then won, lost, inconclusive or dropped. `delta` is the change in the primary metric's units caused by the change (negative is good when lower is better). Source `user` means the person added it on the page: try those early unless clearly worse, and say why if you drop one.",
-  "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Link one to its hypothesis with `hypothesis_id` where it applies, and set `session_id` to the session doing the work so the person can open it.",
+  "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Link one to its hypothesis with `hypothesis_id` where it applies, and set `session_id` to the session doing the work so the person can open it. A task of kind `ship` carries one kept change from its pull request to a measured rollout (see Shipping a win).",
   "- `series`: metric time series: exactly one with `role` `primary` (the climbed metric) and optional `guardrail` ones (metrics that must not regress). `points` are the runs in order: `{at, value, label, hypothesis_id, env, note}`, where `label` says what was tried and `env` where it ran (local, staging, prod). The page draws the primary series as a best-so-far line and guardrails as plain lines.",
   "",
   "In `hypotheses`, `tasks` and `series`, `climb_id` is always the ID of the one `climbs` record.",
@@ -1610,10 +1610,23 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "1. Create the primary `series` if it is missing (metric name, unit, direction, baseline, target) and any guardrails the plan names.",
   "2. Measure the baseline first (a task of kind `measure`), repeating as the plan says, and append the points.",
-  "3. Repeat: pick the top hypothesis, or several independent ones (see Working in parallel); set each `queued`, then `testing`, create its tasks, make the change on a branch, measure, append a point labeled with what was tried and its `hypothesis_id`, then mark the hypothesis won, lost or inconclusive with `result` and `delta`. Keep wins and build on them; revert losses. Treat gains within the noise as inconclusive.",
+  "3. Repeat: pick the top hypothesis, or several independent ones (see Working in parallel); set each `queued`, then `testing`, create its tasks, make the change on a branch, measure, append a point labeled with what was tried and its `hypothesis_id`, then mark the hypothesis won, lost or inconclusive with `result` and `delta`. Keep wins and build on them, and ship them (see Shipping a win); revert losses. Treat gains within the noise as inconclusive.",
   "4. Before any step that needs approval (see `start_climb`), create a `needs_approval` task and wait. Meanwhile keep working on hypotheses that don't depend on it; mark dependent tasks `blocked`.",
   "5. Keep `status_note`, task statuses and `updated_at` current, so the page shows what is happening now.",
-  "6. Stop at the plan's stopping rule or budget, or when the target is reached: set stage `done` with a `status_note` that gives the best result against the baseline and the winning changes.",
+  "6. At the plan's stopping rule or budget, or when the target is reached, finish shipping and measuring the kept changes first. Then set stage `done` with a `status_note` that gives the best result against the baseline, measured where the metric lives, and the winning changes.",
+  "",
+  "## Shipping a win",
+  "",
+  "A kept change is not finished when its pull request opens, or when it merges. Drive each one to production and measure it there, with one task of kind `ship` per change:",
+  "",
+  "1. Ask to push and open the pull request (a `needs_approval` task), then open it, and put its link and current state in the ship task's `detail`.",
+  "2. Watch its checks and reviews. Fix failures, address review comments, push, and ask for another review, until it is approved. Ask the person with a `needs_input` task when a review raises a question that is theirs to decide, or a reviewer needs a nudge from them.",
+  "3. Ask to merge, unless the plan says the person merges, then merge or get it merged.",
+  "4. Follow it through the release: build, deploy, rollout stages, flags or ramps. Ask before each step that needs approval.",
+  "5. Measure where the metric lives, over the window the plan names (logs, dashboards, queries): append points with `env` `staging` or `prod`, check the guardrails, and update the hypothesis's `result` and `delta` from this measurement. A local result is only an estimate until then. If a guardrail regresses, ask the person before rolling back, unless the plan already allows it.",
+  "6. Only then set the ship task `done`.",
+  "",
+  "While a ship task waits on checks, reviewers or a rollout, keep it `running`, or `blocked` when it waits on someone outside the climb, with `detail` saying what it waits for and since when. Never mark it `done` or `skipped` just to end a turn. The hourly stall check wakes this work up; each time it fires, check every waiting pull request and rollout and move it on. Keep the climb `climbing` until its kept changes are shipped and measured, or the person stops it.",
   "",
   "## Working in parallel",
   "",
@@ -1631,7 +1644,7 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "- When the climb starts or resumes, cancel the timer in `stall_timer_id` if there is one (sys_timer_cancel), then call sys_timer_set with `seconds` 3600, `repeat` true and a note naming this Hill climber's stall check, and save the returned `timer_id` in `stall_timer_id`. Keep one timer per climb.",
   "- If the result says `durable` is false, or sys_timer_set is not available, the check lasts only while this session's runner is up, or not at all: say so in `status_note`.",
-  "- When the timer fires, read the records and compare them with what is actually happening: tasks `running` or hypotheses `testing` with no update for over an hour, the loop session that ended or went idle without recording a result (sys_session_get_info, sys_session_get_history), and this gadget's actions still queued or running. Ask the loop with sys_session_send to inspect its workers and record their missing results; if it ended, inspect accessible worker history or start a new loop to reconcile it. Record results that were left unrecorded, nudge the loop session with sys_session_send, start a new loop session if it ended, or create a `needs_input` task when you cannot recover. If everything is progressing, change nothing and stay quiet.",
+  "- When the timer fires, read the records and compare them with what is actually happening: tasks `running` or hypotheses `testing` with no update for over an hour, ship tasks whose pull request or rollout moved on (or stopped moving) since their last update, the loop session that ended or went idle without recording a result (sys_session_get_info, sys_session_get_history), and this gadget's actions still queued or running. Ask the loop with sys_session_send to inspect its workers and record their missing results; if it ended, inspect accessible worker history or start a new loop to reconcile it. Record results that were left unrecorded, nudge the loop session with sys_session_send, start a new loop session if it ended, or create a `needs_input` task when you cannot recover. If everything is progressing, change nothing and stay quiet.",
   "- When the climb is paused, stopped or done, including when a firing finds it so, cancel the timer and clear `stall_timer_id`.",
   "",
   "## Conventions",
@@ -1786,7 +1799,9 @@ export const HILL_CLIMBER_REVISION: CreateGadgetRevisionRequest = {
         '"Running the climb" section describes the loop. The person approved the plan, not every step: ' +
         "anything the plan lists as needing approval, and anything that deploys, touches shared, staging or " +
         "production environments, pushes or merges code, or spends significant compute, must first become a " +
-        "task with status `needs_approval` and wait for respond_to_task. Run independent hypotheses in " +
+        "task with status `needs_approval` and wait for respond_to_task. A kept change is done only once it " +
+        "is reviewed, merged, rolled out and measured where the metric lives, as the guide's \"Shipping a " +
+        'win" section says; the loop drives it there and asks the person when it needs them. Run independent hypotheses in ' +
         "parallel through subagents or child sessions whenever you can, as the guide's \"Working in " +
         'parallel" section says. Summary: what the loop does first.',
       params: {
@@ -1824,8 +1839,8 @@ export const HILL_CLIMBER_REVISION: CreateGadgetRevisionRequest = {
         "stage `paused`. `resume`: set stage `climbing` and continue the loop (start a new loop session if " +
         "the old one ended); for a `done` climb this means climbing further with the remaining or new " +
         "hypotheses. `stop`: stop the loop, mark open tasks `skipped`, set stage `done`, and write " +
-        "`status_note` with the final result (the best result against the baseline, and the winning " +
-        "changes). Pause and stop cancel the stall check's timer (sys_timer_cancel) and clear " +
+        "`status_note` with the final result (the best result against the baseline, the winning " +
+        "changes, and any pull request or rollout still in flight). Pause and stop cancel the stall check's timer (sys_timer_cancel) and clear " +
         '`stall_timer_id`; resume sets it again, as the guide\'s "Checking for stalls" section says. ' +
         "Summary: the new state.",
       params: {
