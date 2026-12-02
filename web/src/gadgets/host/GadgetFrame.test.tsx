@@ -15,6 +15,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { GADGETS_INFO } from "../ui/testUtils";
 import { resetGadgetRailRequests, useGadgetRailRequest } from "@/lib/gadgetRailTabs";
+import { gadgetWatchCache, type GadgetWatchCacheContext } from "./gadgetWatchCache";
 import { forgetGadgetSessionStarts, setGadgetSessionStarting } from "./gadgetSession";
 
 // The New automation form needs the server's agents and hosts; here it only shows its draft.
@@ -259,6 +260,67 @@ describe("GadgetFrame", () => {
     const init = (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0];
     expect(init.context.viewer).toEqual({ id: "u_opaque", displayName: "Ada" });
     expect(JSON.stringify(init)).not.toContain("viewer@example.com");
+  });
+
+  describe("watch cache hand-off", () => {
+    const frameContext: GadgetWatchCacheContext = {
+      origin: window.location.origin,
+      viewerId: "42",
+      appId: "app-1",
+      revisionId: "rev-1",
+      capabilities: ["data.read"],
+      permissions: { writeData: true, writeOwnData: true, publish: false },
+      sessionId: "session-1",
+    };
+    const page = {
+      method: "data.v1.list" as const,
+      params: { collection: "cards", limit: 100 },
+      result: { items: [{ id: "c1" }], nextCursor: null },
+    };
+
+    function initFor(props: { preview?: boolean; sessionId?: string }) {
+      const view = render(
+        <MemoryRouter>
+          <GadgetFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} {...props} />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: GADGET_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      const channel = FakeMessageChannel.created.at(-1) as FakeMessageChannel;
+      return (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0].context;
+    }
+
+    beforeEach(() => gadgetWatchCache.clear());
+    afterEach(() => gadgetWatchCache.clear());
+
+    function keep(context = frameContext) {
+      gadgetWatchCache.store(context, page, gadgetWatchCache.begin(context));
+    }
+
+    it("adds the reads kept for the frame's own context and leaves the field out otherwise", () => {
+      expect(initFor({ sessionId: "session-1" })).not.toHaveProperty("cachedReads");
+      keep();
+      expect(initFor({ sessionId: "session-1" }).cachedReads).toEqual([
+        { ...page, readAt: expect.any(String) },
+      ]);
+    });
+
+    it("takes the viewer, app, revision, access and session from the frame", () => {
+      keep({ ...frameContext, sessionId: "session-2" });
+      keep({ ...frameContext, viewerId: "7" });
+      keep({ ...frameContext, capabilities: ["data.read", "data.write"] });
+      expect(initFor({ sessionId: "session-1" })).not.toHaveProperty("cachedReads");
+      expect(initFor({})).not.toHaveProperty("cachedReads");
+      keep({ ...frameContext, sessionId: null });
+      expect(initFor({}).cachedReads).toHaveLength(1);
+    });
+
+    it("never hands reads to a template preview", () => {
+      keep();
+      expect(initFor({ preview: true, sessionId: "session-1" })).not.toHaveProperty("cachedReads");
+    });
   });
 
   describe("actions", () => {

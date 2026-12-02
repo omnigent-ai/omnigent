@@ -410,8 +410,12 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       var read = reads[i];
       if (read && read.method === 'data.v1.list' && read.params && read.params.collection === name &&
           read.params.limit === limit && read.params.cursor === undefined &&
-          read.result && Array.isArray(read.result.items)) {
-        return { items: read.result.items, nextCursor: typeof read.result.nextCursor === 'string' ? read.result.nextCursor : null };
+          read.result && Array.isArray(read.result.items) && read.result.items.length > 0) {
+        return {
+          items: read.result.items,
+          nextCursor: typeof read.result.nextCursor === 'string' ? read.result.nextCursor : null,
+          readAt: typeof read.readAt === 'string' ? read.readAt : null,
+        };
       }
     }
     return null;
@@ -489,11 +493,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var timer = null;
         var controller = null;
         var snapshot = { status: 'loading', items: [], nextCursor: null, updatedAt: null, error: null };
-        // A page an earlier frame of this app read with the same arguments shows at once, marked
-        // cached and still loading, until this watch's own first read replaces or discards it.
+        // A page an earlier frame of this app read with the same arguments shows at once, live
+        // and marked cached, until this watch's own first read replaces or discards it.
         var remembered = cachedWatchPage(name, limit);
         if (remembered !== null) {
-          snapshot = { status: 'loading', items: remembered.items, nextCursor: remembered.nextCursor, updatedAt: null, error: null, cached: true };
+          snapshot = { status: 'live', items: remembered.items, nextCursor: remembered.nextCursor, updatedAt: remembered.readAt, error: null, cached: true };
         }
         function emit() {
           var frozen = Object.freeze(Object.assign({}, snapshot));
@@ -581,7 +585,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   var COLLECTION_WATCH_USAGE = 'Call collection.watch(function (snapshot) { ... }, { intervalMs: 2000 }); it returns { dispose }. ' +
     'Each snapshot is { status, items, nextCursor, updatedAt, error }: status is loading, live, reconnecting or stale, ' +
-    'and a snapshot with cached: true shows the page last read before, while status is still loading and the new read is on its way, ' +
+    'and a first snapshot with cached: true is the page read on an earlier load, shown while the new read is on its way (never create records because something is missing from it), ' +
     'and items holds the first page of records as { id, version, value, createdAt, updatedAt, createdBy, updatedBy }.';
   var ACTION_WATCH_USAGE = 'Call client.agent.watch(function (snapshot) { ... }, { actionIds: [receipt.actionId] }), ' +
     'or receipt.watch(function (snapshot) { ... }) on what agent.request resolves with; it returns { refresh, dispose }. ' +

@@ -671,6 +671,7 @@ describe("omnigent SDK runtime", () => {
             method: "data.v1.list",
             params: { collection: "cards", limit: 100 },
             result: { items: [{ id: "c1" }], nextCursor: "n1" },
+            readAt: "2026-01-02T03:04:05.000Z",
           },
         ],
       };
@@ -679,7 +680,7 @@ describe("omnigent SDK runtime", () => {
         ({ client, hostPort } = await connected(runtime, cachedContext));
       });
 
-      it("shows it as a cached, still loading snapshot, then replaces it with the fresh read", async () => {
+      it("shows it as a cached live snapshot, then replaces it with the fresh read", async () => {
         client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
         respond(hostPort, {
           id: lastRequestId(hostPort),
@@ -689,10 +690,10 @@ describe("omnigent SDK runtime", () => {
         await vi.advanceTimersByTimeAsync(0);
 
         expect(snapshots[0]).toEqual({
-          status: "loading",
+          status: "live",
           items: [{ id: "c1" }],
           nextCursor: "n1",
-          updatedAt: null,
+          updatedAt: "2026-01-02T03:04:05.000Z",
           error: null,
           cached: true,
         });
@@ -712,6 +713,25 @@ describe("omnigent SDK runtime", () => {
 
         expect(snapshots[1]).toMatchObject({ status: "stale", items: [], nextCursor: null });
         expect(snapshots[1]).not.toHaveProperty("cached");
+      });
+
+      it("ignores a cached page with no items, starting loading as without a cache", async () => {
+        const runtime = loadRuntime();
+        ({ client, hostPort } = await connected(runtime, {
+          ...cachedContext,
+          cachedReads: [
+            {
+              method: "data.v1.list",
+              params: { collection: "cards", limit: 100 },
+              result: { items: [], nextCursor: null },
+              readAt: "2026-01-02T03:04:05.000Z",
+            },
+          ],
+        }));
+        client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+        expect(snapshots).toEqual([
+          { status: "loading", items: [], nextCursor: null, updatedAt: null, error: null },
+        ]);
       });
 
       it("matches only the same collection and limit", () => {

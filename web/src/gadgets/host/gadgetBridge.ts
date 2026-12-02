@@ -793,7 +793,19 @@ export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBrid
       const sdkResult = toSdkResult(message.method, result);
       if (keeping && keptRead) {
         const page = sdkResult as GadgetCachedRead["result"];
-        keeping.cache.store(keeping.context, { ...keptRead, result: page }, token);
+        // Keep it only when the frame will receive it: an oversized page is refused below.
+        const size = serializedByteLength({
+          v: GADGET_PROTOCOL_VERSION,
+          kind: "response",
+          id: message.id,
+          ok: true,
+          result: sdkResult,
+        });
+        if (size !== undefined && size <= GADGET_LIMITS.maxMessageBytes) {
+          keeping.cache.store(keeping.context, { ...keptRead, result: page }, token);
+        } else {
+          keeping.cache.drop(keeping.context, keptRead);
+        }
       }
       respond({
         v: GADGET_PROTOCOL_VERSION,

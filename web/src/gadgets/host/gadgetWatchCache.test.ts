@@ -14,13 +14,20 @@ const CONTEXT: GadgetWatchCacheContext = {
   sessionId: "session-1",
 };
 
-const read = (collection = "cards", limit = 100, items: unknown[] = []): GadgetCachedRead => ({
+const read = (
+  collection = "cards",
+  limit = 100,
+  items: unknown[] = [{ id: "c1" }],
+): Omit<GadgetCachedRead, "readAt"> => ({
   method: "data.v1.list",
   params: { collection, limit },
   result: { items, nextCursor: null },
 });
 
-function stored(cache: ReturnType<typeof createGadgetWatchCache>, entry: GadgetCachedRead) {
+function stored(
+  cache: ReturnType<typeof createGadgetWatchCache>,
+  entry: Omit<GadgetCachedRead, "readAt">,
+) {
   cache.store(CONTEXT, entry, cache.begin(CONTEXT));
 }
 
@@ -29,7 +36,7 @@ describe("gadget watch cache", () => {
     const cache = createGadgetWatchCache();
     stored(cache, read());
 
-    expect(cache.readsFor(CONTEXT)).toEqual([read()]);
+    expect(cache.readsFor(CONTEXT)).toEqual([{ ...read(), readAt: expect.any(String) }]);
     const others: Partial<GadgetWatchCacheContext>[] = [
       { sessionId: "session-2" },
       { sessionId: null },
@@ -53,6 +60,21 @@ describe("gadget watch cache", () => {
     stored(cache, read("cards", 100, [4]));
 
     expect(cache.readsFor(CONTEXT).map((entry) => entry.result.items)).toEqual([[2], [3], [4]]);
+  });
+
+  it("stamps each read with when it was stored", () => {
+    const cache = createGadgetWatchCache({}, () => Date.parse("2026-01-02T03:04:05.000Z"));
+    stored(cache, read());
+    expect(cache.readsFor(CONTEXT)[0].readAt).toBe("2026-01-02T03:04:05.000Z");
+  });
+
+  it("never keeps an empty page, and a fresh empty page replaces an earlier one", () => {
+    const cache = createGadgetWatchCache();
+    stored(cache, read("cards", 100, []));
+    expect(cache.readsFor(CONTEXT)).toEqual([]);
+    stored(cache, read("cards", 100, [{ id: "c1" }]));
+    stored(cache, read("cards", 100, []));
+    expect(cache.readsFor(CONTEXT)).toEqual([]);
   });
 
   it("drops reads older than the lifetime", () => {

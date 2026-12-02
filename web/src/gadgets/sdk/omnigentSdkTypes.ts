@@ -78,9 +78,9 @@ export interface OmnigentWatchSnapshot<T extends JsonValue = JsonValue> {
   updatedAt: string | null;
   error: OmnigentError | null;
   /**
-   * Present and true when `items` is the page an earlier load of this app read, shown before
-   * this watch's first read finishes. `status` is still `loading` then and `updatedAt` is null;
-   * treat it as a preview, not as the current data.
+   * True on a first snapshot built from the page an earlier load of this app read: `status` is
+   * `live` and `updatedAt` is when that page was read. A fresh read is already running and
+   * replaces it. Do not create or change records because something is missing from it.
    */
   cached?: boolean;
 }

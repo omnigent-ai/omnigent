@@ -847,7 +847,37 @@ describe("startGadgetBridge", () => {
 
       port.fromFrame(watchList("r3"));
       await waitFor(() => expect(port.responseFor("r3")).toMatchObject({ ok: true }));
-      expect(cache.readsFor(cacheContext)).toEqual([keptPage]);
+      expect(cache.readsFor(cacheContext)).toEqual([{ ...keptPage, readAt: expect.any(String) }]);
+    });
+
+    it("does not keep a page the frame is refused for its size, and forgets the older one", async () => {
+      const cache = createGadgetWatchCache();
+      cache.store(cacheContext, keptPage as never, cache.begin(cacheContext));
+      const huge = {
+        ...serverDocument,
+        value: { text: "x".repeat(GADGET_LIMITS.maxMessageBytes) },
+      };
+      const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [huge], next_cursor: null });
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(watchList("r1"));
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "RESOURCE_EXHAUSTED" },
+        }),
+      );
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+    });
+
+    it("does not keep an empty page", async () => {
+      const cache = createGadgetWatchCache();
+      const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(watchList("r1"));
+      await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
     });
 
     it("drops the kept page when the fresh read fails", async () => {

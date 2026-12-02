@@ -69,7 +69,12 @@ export interface GadgetWatchCache {
   readsFor: (context: GadgetWatchCacheContext) => GadgetCachedRead[];
   /** Starts a read: pass the token to `store`, which drops it if the gadget changed meanwhile. */
   begin: (context: GadgetWatchCacheContext) => string;
-  store: (context: GadgetWatchCacheContext, read: GadgetCachedRead, token: string) => void;
+  /** Keeps a read, stamped with the time it was stored; a page with no items is not kept. */
+  store: (
+    context: GadgetWatchCacheContext,
+    read: Omit<GadgetCachedRead, "readAt">,
+    token: string,
+  ) => void;
   /** Forgets one read, for example after its fresh read failed. */
   drop: (
     context: GadgetWatchCacheContext,
@@ -149,14 +154,17 @@ export function createGadgetWatchCache(
     store(context, read, token) {
       const gadgetKey = gadgetKeyOf(context);
       if (`${epoch}:${generations.get(gadgetKey) ?? 0}` !== token) return;
-      const bytes = serializedByteLength(read);
-      if (bytes === undefined || bytes > maxBytes) return;
       const key = fullKey(context, read.method, read.params);
       remove(key);
+      // An empty page is never served: gadget code may create defaults when it sees one.
+      if (read.result.items.length === 0) return;
+      const stamped: GadgetCachedRead = { ...read, readAt: new Date(now()).toISOString() };
+      const bytes = serializedByteLength(stamped);
+      if (bytes === undefined || bytes > maxBytes) return;
       entries.set(key, {
         gadgetKey,
         contextKey: contextKeyOf(context),
-        read,
+        read: stamped,
         bytes,
         storedAt: now(),
       });

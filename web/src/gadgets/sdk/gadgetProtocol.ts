@@ -213,6 +213,8 @@ export interface GadgetCachedRead {
   method: "data.v1.list";
   params: { collection: string; limit?: number };
   result: { items: unknown[]; nextCursor: string | null };
+  /** When the host read it (ISO 8601). */
+  readAt: string;
 }
 
 export interface GadgetInitMessage {
