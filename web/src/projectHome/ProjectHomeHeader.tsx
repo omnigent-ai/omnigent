@@ -32,6 +32,7 @@ import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
 import { SessionMenuHeader } from "@/shell/SessionMenuHeader";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { projectHomePath } from "./projectHomeNavigation";
+import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 
 interface ProjectComposerState {
   open: boolean;
@@ -91,9 +92,10 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
 /** The header's right-hand actions; phones add the project actions as the session page's icon buttons. */
 export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
+  const factoryFeature = useFactoryFeature();
   return (
     <>
-      <ProjectBoardSearch />
+      {factoryFeature ? <FactoryBoardSearch projectName={projectName} /> : <ProjectBoardSearch />}
       <ProjectNewSessionButton projectName={projectName} />
       {isMobile && <ProjectHomeActions projectName={projectName} />}
     </>
@@ -206,8 +208,14 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
   );
 }
 
+/** A Factory project's board search finds its tickets. */
+function FactoryBoardSearch({ projectName }: { projectName: string }) {
+  const ticketBoard = useFactoryProject(projectName).projectId !== null;
+  return <ProjectBoardSearch label={ticketBoard ? "Search tickets" : "Filter sessions"} />;
+}
+
 /** Filters the board to matching cards. Desktop only; the phone header has no room. */
-export function ProjectBoardSearch() {
+export function ProjectBoardSearch({ label = "Filter sessions" }: { label?: string }) {
   const isMobile = useIsMobileViewport();
   const query = useProjectBoardSearchStore((state) => state.query);
   const setQuery = useProjectBoardSearchStore((state) => state.setQuery);
@@ -224,8 +232,8 @@ export function ProjectBoardSearch() {
         type="search"
         value={query}
         onChange={(event) => setQuery(event.target.value)}
-        placeholder="Filter sessions…"
-        aria-label="Filter sessions"
+        placeholder={`${label}…`}
+        aria-label={label}
         data-testid="project-board-search"
         className="pr-8 pl-8 [&::-webkit-search-cancel-button]:appearance-none"
       />
