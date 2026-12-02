@@ -561,6 +561,8 @@ const PAGE_SCRIPT = `
   const sigs = {};
   const fresh = new Map(); // "coll/id" -> { doc | null, until }
   const busy = new Set();
+  // A request with an unknown outcome must be resolved using its original operation ID.
+  const unresolved = new Map();
   const errs = new Map();
   const drafts = {};
   const keys = {};
@@ -667,16 +669,25 @@ const PAGE_SCRIPT = `
     return null;
   }
 
-  async function act(key, name, params, idem, onAccepted) {
-    if (ui.demo || ui.preview || busy.has(key) || (busy.has("reset") && ["eval", "rev", "go"].includes(key))) return null;
+  async function act(key, name, params, idem, onAccepted, retrying) {
+    const preStart = ["eval", "rev", "go"].includes(key);
+    if (ui.demo || ui.preview || busy.has(key) || (preStart && busy.has("reset"))) return null;
+    if (preStart && unresolved.size && !(retrying && unresolved.has(key))) return null;
     busy.add(key); errs.delete(key); scheduleRender();
     let receipt;
     try {
       receipt = await client.agent.request(name, params, idem ? { idempotencyKey: idem } : undefined);
       actions.set(receipt.actionId, { id: receipt.actionId, status: "pending", action: name, params, summary: null, sessionIds: [] });
       track(receipt.actionId);
+      unresolved.delete(key);
     } catch (error) {
-      errs.set(key, { gate: isGate(error), message: isGate(error) ? msg(error) : "Could not send the request: " + msg(error), retry: () => act(key, name, params, error.operationId || idem, onAccepted) });
+      // These failures reject before accepting this request; transport and unknown failures may not.
+      const definite = error && ["PERMISSION_DENIED", "UNAUTHENTICATED", "INVALID_ARGUMENT", "UNSUPPORTED", "REVISION_CHANGED", "CONSTRAINT_VIOLATION", "CONFLICT", "NOT_FOUND"].includes(error.code);
+      const uncertain = preStart && (unresolved.has(key) || !definite);
+      const operationId = unresolved.has(key) ? unresolved.get(key) : (error && error.operationId) || idem;
+      if (uncertain) unresolved.set(key, operationId || null);
+      const message = uncertain ? "The request may have been accepted. " + (operationId ? "Retry to check its outcome before discarding the target." : "Its outcome cannot be verified here; check action progress before leaving.") : isGate(error) ? msg(error) : "Could not send the request: " + msg(error);
+      errs.set(key, { gate: isGate(error), message, retry: !uncertain || operationId ? () => act(key, name, params, operationId, onAccepted, true) : null });
       return null;
     } finally { busy.delete(key); scheduleRender(); }
     if (onAccepted) await onAccepted();
@@ -791,7 +802,7 @@ const PAGE_SCRIPT = `
     const s = openAction("start_climb"); if (s) return [s, "Setting up the climb…"];
     return null;
   }
-  const planWaiting = (c) => !!c && c.value.stage === "planned" && !workingAction() && !busy.has("go") && !busy.has("rev");
+  const planWaiting = (c) => !!c && c.value.stage === "planned" && !workingAction() && !busy.has("go") && !busy.has("rev") && unresolved.size === 0;
   function stats(c) {
     const s = primaryOf(c);
     const metric = (c && c.value.metric) || {};
@@ -1091,7 +1102,7 @@ const PAGE_SCRIPT = `
     }, "Sent to the agent, but saving the note failed: ");
   }
   function discardBlocked() {
-    return busy.has("reset") || busy.has("eval") || busy.has("rev") || busy.has("go") || !!workingAction();
+    return busy.has("reset") || busy.has("eval") || busy.has("rev") || busy.has("go") || unresolved.size > 0 || !!workingAction();
   }
   function changeTargetControl(c) {
     if (ui.confirm === "reset") return confirmInline("Discard this target" + (c.value.plan ? " and its plan" : "") + "?", "Discard", () => resetTarget(c), discardBlocked());
@@ -1120,6 +1131,7 @@ const PAGE_SCRIPT = `
     if (working) out.push(h("div", { class: "card" }, actionStatus(working[0], { open: working[1] })));
     else if (v.stage === "evaluating") out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is evaluating this target…"));
     else if (last && last.status !== "done") out.push(h("div", { class: "card" }, actionStatus(last)));
+    out.push(errLine("eval"), errLine("rev"), errLine("go"));
 
     if (v.stage === "new" && !working) {
       const ctxId = "ctx-eval";
@@ -1129,15 +1141,15 @@ const PAGE_SCRIPT = `
         h("p", { class: "sub small-text" }, "The agent checks for a clear metric with a direction, then where a change can be measured: locally, in a dev or staging environment, or only in prod. Then it drafts a plan, or explains why it can't."),
         field(ctxId, { multiline: true, rows: 2, placeholder: "Anything it should know? Dashboards, commands, constraints (optional)", "data-omnigent-requires": "action" }),
         h("div", { class: "row" },
-          h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset"), onclick: go }, busy.has("eval") ? "Requesting…" : "Evaluate feasibility"),
+          h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: go }, busy.has("eval") ? "Requesting…" : "Evaluate feasibility"),
           changeTargetControl(c)),
-        errLine("eval"), errLine("reset")));
+        errLine("reset")));
     }
     out.push(evidenceCard(v));
 
     if (v.stage === "planned") {
       const fbId = "fb-plan";
-      const busyAny = !!working || busy.has("fb") || busy.has("rev") || busy.has("go") || busy.has("reset");
+      const busyAny = !!working || busy.has("fb") || busy.has("rev") || busy.has("go") || busy.has("reset") || unresolved.size > 0;
       const revise = async () => {
         const text = (drafts[fbId] || "").trim();
         if (!text) { errs.set("rev", { message: "Write some feedback first, or press Go." }); scheduleRender(); return; }
@@ -1148,7 +1160,7 @@ const PAGE_SCRIPT = `
         await act("go", "start_climb", text ? { note: text } : {}, undefined, () => addFeedback(c, text || "Go", "go", fbId));
       };
       out.push(h("div", { class: "card" + (working ? "" : " attn-soft attn-target") },
-        h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : "")), working ? null : badge("Waiting for your go", "warn")),
+        h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : "")), working || unresolved.size ? null : badge("Waiting for your go", "warn")),
         planBody(v),
         h("h4", {}, "Your call"),
         field(fbId, { multiline: true, rows: 3, placeholder: "Feedback on the plan: change the target value, budget, environment, hypotheses… (or leave empty and press Go)", "data-omnigent-requires": "action" }),
@@ -1156,7 +1168,7 @@ const PAGE_SCRIPT = `
           h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busyAny, onclick: go }, busy.has("go") ? "Starting…" : "Go: start climbing"),
           h("button", { type: "button", "data-omnigent-requires": "action", disabled: busyAny, onclick: revise }, busy.has("rev") ? "Sending…" : "Revise plan with feedback"),
           changeTargetControl(c)),
-        errLine("fb"), errLine("rev"), errLine("go"), errLine("reset")));
+        errLine("fb"), errLine("reset")));
     }
     out.push(conversationCard(c, false));
     out.push(h("div", { class: "grid2" }, feasibilityCard(v), metricCard(v)));
@@ -1171,9 +1183,9 @@ const PAGE_SCRIPT = `
         h("p", { class: "sub small-text" }, "Add what the agent missed, such as a staging setup, a benchmark command or a dashboard, and it evaluates again. Or pick a different target for this Hill climber."),
         field(ctxId, { multiline: true, rows: 2, placeholder: "e.g. There's a staging environment for this service; use the load-test script in tools/bench", "data-omnigent-requires": "action" }),
         h("div", { class: "row" },
-          h("button", { type: "button", "data-omnigent-requires": "action", disabled: !!working || busy.has("eval") || busy.has("reset"), onclick: reeval }, "Re-evaluate"),
+          h("button", { type: "button", "data-omnigent-requires": "action", disabled: !!working || busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: reeval }, "Re-evaluate"),
           changeTargetControl(c)),
-        errLine("eval"), errLine("fb"), errLine("reset")));
+        errLine("fb"), errLine("reset")));
     }
     return out;
   }
@@ -1190,13 +1202,13 @@ const PAGE_SCRIPT = `
     if (v.stage === "climbing") buttons.push(h("button", { type: "button", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("pause") }, "Pause"));
     if (v.stage === "paused") buttons.push(h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("resume") }, "Resume"));
     if (v.stage !== "done") buttons.push(ui.confirm === "stop"
-      ? confirmInline("Stop the climb and wrap up?", "Stop", () => control("stop"))
+      ? confirmInline("Stop the climb and wrap up?", "Stop", () => control("stop"), ctlBusy)
       : h("button", { type: "button", class: "danger", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => { ui.confirm = "stop"; scheduleRender(); } }, "Stop"));
     if (v.stage === "done") buttons.push(h("button", { type: "button", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("resume") }, "Climb further"));
     out.push(h("div", { class: "row", style: "margin-bottom:12px" }, buttons,
       ctl || start ? actionStatus(ctl || start, { open: ctl ? "Updating the climb…" : "Setting up the climb…" }) : null,
       v.status_note ? h("span", { class: "sub small-text" }, v.status_note) : null));
-    out.push(errLine("ctl"), errLine("fb"));
+    out.push(errLine("ctl"), errLine("fb"), errLine("eval"), errLine("rev"), errLine("go"));
     if (v.stage === "done") out.push(h("div", { class: "notice" }, "This climb is finished. “Climb further” continues it with new hypotheses; for a different target, create another Hill climber from the template."));
 
     const needs = waitingTasks(c);

@@ -78,7 +78,6 @@ function startClimber({
   preview = false,
   refuseRequests = false,
   fastWalks = false,
-  guardTicks = false,
   request,
   htmlOverride,
 }: {
@@ -87,7 +86,6 @@ function startClimber({
   refuseRequests?: boolean;
   /** Shorten page-walk pacing so a test can exercise a subsequent poll. */
   fastWalks?: boolean;
-  guardTicks?: boolean;
   htmlOverride?: string;
   request?: (
     action: string,
@@ -145,18 +143,12 @@ function startClimber({
     },
   };
   const sourceHtml = htmlOverride ?? HILL_CLIMBER_HTML;
-  let html = fastWalks
+  const html = fastWalks
     ? sourceHtml.replace(
         "walkEveryMs: 12000, walkDelayMs: index * 300",
         "walkEveryMs: 1, walkDelayMs: 0",
       )
     : sourceHtml;
-  // Guard the old unbounded loop in the regression so a failing test cannot freeze Vitest.
-  if (guardTicks)
-    html = html.replace(
-      "for (let t = Math.ceil(lo / step) * step; t <= hi + step * 1e-9; t += step) out.push(+t.toFixed(10));",
-      'for (let t = Math.ceil(lo / step) * step; t <= hi + step * 1e-9; t += step) { if (out.length > 100) { document.documentElement.dataset.tickStalled = "true"; break; } out.push(+t.toFixed(10)); }',
-    );
   bootTemplatePage(html, client);
 
   /** Stores the records so the page can read them back, then sends its first snapshots. */
@@ -669,8 +661,7 @@ describe("hill climber template", () => {
   });
 
   it("renders near-equal and constant series without freezing", async () => {
-    delete document.documentElement.dataset.tickStalled;
-    const { load, ready } = startClimber({ guardTicks: true });
+    const { load, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       climbs: { c1: { ...CLIMBING, metric: { name: "Metric", direction: "lower" } } },
@@ -697,7 +688,6 @@ describe("hill climber template", () => {
       },
     });
     await waitFor(() => expect(document.querySelectorAll("[data-chart] svg")).toHaveLength(3));
-    expect(document.documentElement.dataset.tickStalled).toBeUndefined();
     for (const chart of document.querySelectorAll("[data-chart] svg")) {
       expect(chart.innerHTML).not.toMatch(/NaN|Infinity/);
     }
@@ -723,6 +713,189 @@ describe("hill climber template", () => {
     accept?.({ actionId: "a1" });
   });
 
+  it("keeps discard blocked after an uncertain Go request until the same operation resolves", async () => {
+    const options: ({ idempotencyKey?: string } | undefined)[] = [];
+    const queued: string[] = [];
+    const { load, deletions, requests, finishActions, ready } = startClimber({
+      request: (_action, option) => {
+        options.push(option);
+        if (options.length === 1) {
+          queued.push("a3");
+          return Promise.reject(
+            Object.assign(new Error("request timed out"), {
+              code: "DEADLINE_EXCEEDED",
+              operationId: "op1",
+            }),
+          );
+        }
+        if (options.length === 2) return Promise.reject(gateRefusal());
+        return Promise.resolve({ actionId: "a3" });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(button("Pick a different target")).toBeDefined());
+    button("Pick a different target")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Go: start climbing")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(button("Discard")?.disabled).toBe(true);
+    button("Discard")?.click();
+    expect(deletions).toEqual([]);
+    button("Retry")?.click();
+    await waitFor(() => expect(requests).toHaveLength(2));
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(button("Discard")?.disabled).toBe(true);
+    button("Retry")?.click();
+    await waitFor(() => expect(requests).toHaveLength(3));
+    expect(options).toEqual([undefined, { idempotencyKey: "op1" }, { idempotencyKey: "op1" }]);
+    expect(queued).toEqual(["a3"]);
+    await waitFor(() => expect(button("Discard")?.disabled).toBe(true));
+    finishActions();
+    await waitFor(() => expect(button("Discard")?.disabled).toBe(false));
+  });
+
+  it("keeps an uncertain request retry visible after the climb changes stage", async () => {
+    let attempt = 0;
+    const { load, listeners, requests, ready } = startClimber({
+      request: () => {
+        attempt += 1;
+        return attempt === 1
+          ? Promise.reject(
+              Object.assign(new Error("offline"), { code: "UNAVAILABLE", operationId: "op1" }),
+            )
+          : Promise.resolve({ actionId: "a1" });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(button("Go: start climbing")).toBeDefined());
+    button("Go: start climbing")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    listeners.climbs?.({
+      status: "live",
+      items: [{ id: "c1", version: "v2", value: { ...PLANNED, stage: "evaluating" } }],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("The agent is evaluating"));
+    expect(button("Retry")).toBeDefined();
+    button("Retry")?.click();
+    await waitFor(() => expect(requests).toHaveLength(2));
+  });
+
+  it("does not retry an uncertain request without an operation key", async () => {
+    const { load, requests, ready } = startClimber({
+      request: () => Promise.reject(new Error("unknown delivery")),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(button("Go: start climbing")).toBeDefined());
+    button("Go: start climbing")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Its outcome cannot be verified here"),
+    );
+    expect(button("Retry")).toBeUndefined();
+    expect(button("Pick a different target")?.disabled).toBe(true);
+    expect(requests).toHaveLength(1);
+  });
+
+  it.each([
+    { stage: "new", label: "Evaluate feasibility", selector: "#ctx-eval" },
+    { stage: "not_feasible", label: "Re-evaluate", selector: "#ctx-reeval" },
+    { stage: "planned", label: "Revise plan with feedback", selector: "#fb-plan" },
+  ])("interlocks discard after an uncertain $label request", async ({ stage, label, selector }) => {
+    const { load, ready } = startClimber({
+      request: () =>
+        Promise.reject(
+          Object.assign(new Error("offline"), { code: "UNAVAILABLE", operationId: "op1" }),
+        ),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: { ...PLANNED, stage } } });
+    await waitFor(() => expect(document.querySelector(selector)).not.toBeNull());
+    typeInto(selector, "A note");
+    button(label)?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(button("Pick a different target")?.disabled).toBe(true);
+  });
+
+  it("unblocks discard after a definite server rejection", async () => {
+    const { load, ready } = startClimber({
+      request: () =>
+        Promise.reject(
+          Object.assign(new Error("invalid"), { code: "INVALID_ARGUMENT", operationId: "op1" }),
+        ),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(button("Go: start climbing")).toBeDefined());
+    button("Go: start climbing")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("Could not send the request"));
+    expect(button("Pick a different target")?.disabled).toBe(false);
+  });
+
+  it("unblocks discard after a definite Go gesture refusal", async () => {
+    const { load, deletions, ready } = startClimber({ refuseRequests: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(button("Pick a different target")).toBeDefined());
+    button("Pick a different target")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Go: start climbing")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("That needs a fresh click"));
+    expect(button("Discard")?.disabled).toBe(false);
+    button("Discard")?.click();
+    await waitFor(() => expect(deletions).toHaveLength(1));
+  });
+
+  it("disables an open Stop confirmation while Pause is awaiting its receipt", async () => {
+    let accept: ((value: { actionId: string }) => void) | undefined;
+    const { load, requests, finishActions, ready } = startClimber({
+      request: () =>
+        new Promise((resolve) => {
+          accept = resolve;
+        }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING } });
+    await waitFor(() => expect(button("Stop")).toBeDefined());
+    button("Stop")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("Stop the climb and wrap up?"));
+    button("Pause")?.click();
+    await waitFor(() => expect(button("Stop")?.disabled).toBe(true));
+    button("Stop")?.click();
+    expect(requests).toHaveLength(1);
+    expect(document.body.textContent).toContain("Stop the climb and wrap up?");
+    accept?.({ actionId: "a1" });
+    await waitFor(() => expect(button("Stop")?.disabled).toBe(true));
+    finishActions();
+    await waitFor(() => expect(button("Stop")?.disabled).toBe(false));
+    button("Stop")?.click();
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1]).toMatchObject({ action: "control_climb", params: { command: "stop" } });
+    accept?.({ actionId: "a2" });
+  });
+
+  it.each([
+    { stage: "climbing", label: "Pause", command: "pause" },
+    { stage: "paused", label: "Resume", command: "resume" },
+    { stage: "climbing", label: "Stop", command: "stop" },
+    { stage: "done", label: "Climb further", command: "resume" },
+  ])("sends the $label control command", async ({ stage, label, command }) => {
+    const { load, requests, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: { ...CLIMBING, stage } } });
+    await waitFor(() => expect(button(label)).toBeDefined());
+    button(label)?.click();
+    if (label === "Stop") {
+      await waitFor(() =>
+        expect(document.body.textContent).toContain("Stop the climb and wrap up?"),
+      );
+      button("Stop")?.click();
+    }
+    expect(requests).toEqual([{ action: "control_climb", params: { command }, writesBefore: 0 }]);
+  });
+
   it("refuses to discard a freshly started climb", async () => {
     const { load, deletions, collection, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
@@ -736,38 +909,15 @@ describe("hill climber template", () => {
     expect(deletions).toEqual([]);
   });
 
-  it("saves feedback and clears the draft after a failed request succeeds on Retry", async () => {
-    const options: ({ idempotencyKey?: string } | undefined)[] = [];
-    const { load, writes, requests, ready } = startClimber({
-      request: (_action, option) => {
-        options.push(option);
-        return options.length === 1
-          ? Promise.reject(Object.assign(new Error("temporary"), { operationId: "op1" }))
-          : Promise.resolve({ actionId: "a1" });
-      },
-    });
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({ climbs: { c1: PLANNED } });
-    await waitFor(() => expect(document.querySelector("#fb-plan")).not.toBeNull());
-    typeInto("#fb-plan", "Measure five times");
-    button("Revise plan with feedback")?.click();
-    await waitFor(() => expect(button("Retry")).toBeDefined());
-    expect(writes).toHaveLength(0);
-    button("Retry")?.click();
-    await waitFor(() => expect(writes).toHaveLength(1));
-    expect(options).toEqual([undefined, { idempotencyKey: "op1" }]);
-    expect(requests).toHaveLength(2);
-    expect(writes[0]).toMatchObject({
-      collection: "climbs",
-      id: "c1",
-      value: { feedback: [{ text: "Measure five times", kind: "feedback" }] },
-    });
-    await waitFor(() =>
-      expect((document.querySelector("#fb-plan") as HTMLTextAreaElement).value).toBe(""),
-    );
-  });
-
   it.each([
+    {
+      label: "Revise",
+      climb: PLANNED,
+      selector: "#fb-plan",
+      buttonLabel: "Revise plan with feedback",
+      collection: "climbs",
+      kind: "feedback",
+    },
     {
       label: "Go",
       climb: PLANNED,
@@ -793,11 +943,11 @@ describe("hill climber template", () => {
       kind: "approve",
     },
   ])("retains the $label continuation after request Retry", async (scenario) => {
-    let attempt = 0;
+    const options: ({ idempotencyKey?: string } | undefined)[] = [];
     const { load, writes, requests, ready } = startClimber({
-      request: () => {
-        attempt += 1;
-        return attempt === 1
+      request: (_action, option) => {
+        options.push(option);
+        return options.length === 1
           ? Promise.reject(Object.assign(new Error("temporary"), { operationId: "op1" }))
           : Promise.resolve({ actionId: "a1" });
       },
@@ -814,6 +964,7 @@ describe("hill climber template", () => {
     button("Retry")?.click();
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(requests).toHaveLength(2);
+    expect(options).toEqual([undefined, { idempotencyKey: "op1" }]);
     if (scenario.collection === "tasks") {
       expect(writes[0]).toMatchObject({
         collection: "tasks",

@@ -1727,8 +1727,10 @@ its discoverability.
   work** (before a story exists) and **Refresh data**; `web/src/gadgets/templates/*.test.ts`
   drive them. Hill climber's preview shows an example with controls off; **Use
   template** creates a gadget where a person picks a target, reviews the plan,
-  starts the climb with **Go**, and responds to approvals or questions. **Pause**,
-  **Resume**, **Stop**, and **Climb further** request the corresponding state
+  starts the climb with **Go**, and responds to approvals or questions. Before
+  starting, **Pick a different target** → **Discard** removes the target and
+  its plan; a not-climbable target can take more context via **Re-evaluate**.
+  **Pause**, **Resume**, **Stop**, and **Climb further** request the corresponding state
   changes, including continuing a finished climb. Its template tests cover these
   actions. Once a story is built, Data story drops its
   "How this works" guide. Neither Data story nor Where was I has a way back to an
