@@ -95,13 +95,6 @@ _INDEXES = {
     },
     "beta_factory_events": {
         "ix_beta_factory_events_purge": ["day", "workspace_id", "project_id", "stream", "id"],
-        "ix_beta_factory_events_purge_by_stream": [
-            "stream",
-            "day",
-            "workspace_id",
-            "project_id",
-            "id",
-        ],
     },
     "beta_factory_queue": {
         "ix_beta_factory_queue_due": ["workspace_id", "queue", "due_at", "id"],

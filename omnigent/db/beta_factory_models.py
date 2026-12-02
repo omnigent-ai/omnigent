@@ -120,22 +120,13 @@ class SqlBetaFactoryEvent(OmnigentBase):
             uuids=("project_id", "id"),
             integers=("workspace_id", "stream", "day", "created_at"),
         ),
-        # Kept while the new index is observed; a later revision drops it.
+        # The purge job's bounded batches of old days, across projects.
         Index(
             "ix_beta_factory_events_purge",
             "day",
             "workspace_id",
             "project_id",
             "stream",
-            "id",
-        ),
-        # The purge job's bounded batches of one stream's old days, across projects.
-        Index(
-            "ix_beta_factory_events_purge_by_stream",
-            "stream",
-            "day",
-            "workspace_id",
-            "project_id",
             "id",
         ),
     )

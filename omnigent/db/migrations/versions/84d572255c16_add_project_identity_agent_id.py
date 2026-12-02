@@ -1,7 +1,7 @@
 """Add a nullable agent reference to project identities.
 
 Revision ID: 84d572255c16
-Revises: 46dcd45ae38a
+Revises: 130b0e8d0e13
 
 Additive, with no default, backfill, index or foreign key. Deploy the schema
 before enabling readers of the new column. Downgrade discards agent references.
@@ -17,7 +17,7 @@ from alembic import op
 from sqlalchemy.dialects import mysql
 
 revision: str = "84d572255c16"
-down_revision: str | None = "46dcd45ae38a"
+down_revision: str | None = "130b0e8d0e13"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
