@@ -59,10 +59,11 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workflows": False,
         "session_overview": False,
         "project_kanban": True,
+        "vega_lite_charts": False,
         "project_repository_creation": True,
         "quick_pick_palette": False,
         "workspace_sidebar_v2": False,
-        "gadgets": False,
+        "spaces": False,
         "session_orchestration": True,
         "sibling_sessions": True,
         "codex_plan_at_launch": True,
@@ -173,7 +174,15 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     )
 
 
-@pytest.mark.parametrize("override", ["custom_agents_settings_ui", "-custom_agents_settings_ui"])
+@pytest.mark.parametrize(
+    "override",
+    [
+        "custom_agents_settings_ui",
+        "-custom_agents_settings_ui",
+        "gadgets",
+        "-gadgets",
+    ],
+)
 def test_retired_feature_is_ignored_with_warning(
     override: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -182,6 +191,13 @@ def test_retired_feature_is_ignored_with_warning(
 
     assert flags == resolve_feature_flags({FEATURES_ENV_VAR: "usage_page"})
     assert f"{override} has been retired" in caplog.text
+
+
+def test_retired_gadgets_flag_never_touches_spaces() -> None:
+    """The retired name's ``-gadgets`` kill switch doesn't disable ``spaces``."""
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "spaces,-gadgets"})
+
+    assert flags.enabled(Feature.SPACES)
 
 
 def test_removed_harness_install_variable_fails_with_migration_hint() -> None:

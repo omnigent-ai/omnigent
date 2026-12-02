@@ -1063,6 +1063,67 @@ describe("a shell's tab", () => {
     expect(shownTerminals()).toHaveLength(MOUNTED_SHELL_TAB_LIMIT);
   });
 
+  it.each([
+    {
+      name: "floats its body while a shown split's panes are cards",
+      floating: true,
+      contained: false,
+      cards: true,
+    },
+    {
+      name: "keeps its body's card without floating panes",
+      floating: false,
+      contained: false,
+      cards: false,
+    },
+    {
+      // A grid's sidebar keeps flush panes even with floating panes on.
+      name: "keeps its body's card in a contained grid with floating panes",
+      floating: true,
+      contained: true,
+      cards: false,
+    },
+  ])("$name", async ({ floating, contained, cards }) => {
+    panesGate.shown = true;
+    floatingPanes.on = floating;
+    const { select } = await openShells("s-split-cards", ["term_a", "term_b", "term_c"], {
+      permissionLevel: LEVEL_OWNER,
+      contained,
+    });
+    select("term_c");
+    const host = screen
+      .getAllByTestId("terminal-view-stub")[0]
+      .closest<HTMLElement>("[data-workspace-terminal-host]")!;
+    const body = host.closest<HTMLElement>("[data-workspace-panel-content]")!;
+    // A lone shell stays flush in the body's card.
+    expect(body).not.toHaveAttribute("data-panes-float");
+    expect(host).toHaveClass("bg-card");
+
+    act(() =>
+      updateTerminalGroups("s-split-cards", () => [
+        {
+          id: "g_ab",
+          split: {
+            layout: {
+              axis: "columns",
+              ratio: 0.5,
+              children: ["terminal:term_a", "terminal:term_b"],
+            },
+            focusedKey: "terminal:term_a",
+          },
+        },
+      ]),
+    );
+    select("term_a");
+    await waitFor(() => expect(body.hasAttribute("data-panes-float")).toBe(cards));
+    expect(host.classList.contains("bg-card")).toBe(!cards);
+
+    // Another tab shows: the body is a card again, though the split stays mounted behind it.
+    act(() => void openWorkspaceNewTab("s-split-cards"));
+    await waitFor(() => expect(body).not.toHaveAttribute("data-panes-float"));
+    expect(host).toHaveClass("bg-card");
+  });
+
   it("keeps only the selected split's shells attached while the sidebar is closed", async () => {
     panesGate.shown = true;
     const { view, panels, select } = await openShells(

@@ -8,7 +8,9 @@ together in Comments.
 ## Sub-features
 
 - `request-selection`: A single PR opens its details directly; multiple PRs open
-  a list with navigation back from details.
+  a list with navigation back from details. The list header's
+  **Filter pull requests by status** menu narrows it to Open, Draft, Merged or
+  Closed with per-status counts; the choice survives opening a PR and returning.
 - `commit-history`: Comments interleave commit and force-push entries by time,
   with short commit links and exact timestamps on hover. Missing history is
   marked incomplete; the Comments badge counts only comments.
@@ -68,7 +70,7 @@ together in Comments.
 
 - `rail`: Open a session, expand Workspace, choose Pull Requests, then open Changes.
 - `composer-desktop`: Click the desktop composer's PR link, then open Changes.
-- `tabs-sidebar`: With `workspace_sidebar_v2` on and the `gadgets` feature off, in a desktop app or desktop
+- `tabs-sidebar`: With `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop
   browser (not a touch client), open a session and choose **New tab → Pull
   Requests** in the workspace sidebar; in a window narrower than 1181px, choose
   Pull Requests from the session-actions menu, which opens the Workspace drawer.

@@ -780,3 +780,125 @@ def test_the_mac_top_row_is_the_title_bar_beside_the_window_buttons(
             and strip["y"] < box["y"] + box["height"]
         )
         assert not overlaps, (box, strip)
+
+
+# The Workspace sidebar's body, each shown shell pane's card, and the chat's card, in CSS pixels.
+_SIDEBAR_SPLIT_JS = """() => {
+  const workspace = document.querySelector('aside[aria-label="Workspace"]');
+  const body = workspace.querySelector("[data-workspace-panel-content]");
+  const style = getComputedStyle(body);
+  const edges = (node) => {
+    const box = node.getBoundingClientRect();
+    return { left: box.left, top: box.top, right: box.right, bottom: box.bottom };
+  };
+  const cards = [...workspace.querySelectorAll("[data-terminal-pane]:not([data-pane-hidden])")]
+    .map((pane) => [pane, ...pane.querySelectorAll("*")].find((node) => {
+      const card = getComputedStyle(node);
+      return (
+        parseFloat(card.borderLeftWidth) > 0 &&
+        parseFloat(card.borderTopLeftRadius) > 0 &&
+        node.getBoundingClientRect().width > 100
+      );
+    }))
+    .filter(Boolean)
+    .map(edges);
+  const chat = document.querySelector('[data-main-view="chat"] > main[data-session-id]');
+  return {
+    floats: body.hasAttribute("data-panes-float"),
+    bodyBorder: style.borderTopWidth,
+    bodyBackground: style.backgroundColor,
+    bodyImage: style.backgroundImage,
+    body: edges(body),
+    window: { right: window.innerWidth, bottom: window.innerHeight },
+    cards,
+    chat: edges(chat),
+  };
+}"""
+
+
+def _sidebar_shell(page: Page) -> Locator:
+    """A shell opened from the Workspace sidebar's "+", once it shows; its shown panes."""
+    open_right_rail(page)
+    workspace = page.get_by_role("complementary", name="Workspace")
+    workspace.get_by_role("button", name="New tab", exact=True).click()
+    expect(workspace.get_by_role("combobox", name="Open an app in this tab")).to_be_focused(
+        timeout=10_000
+    )
+    workspace.get_by_role("option", name=re.compile(r"^Terminal")).click()
+    panes = workspace.locator("[data-terminal-pane]:not([data-pane-hidden])")
+    expect(panes).to_have_count(1, timeout=30_000)
+    expect(panes.first.get_by_test_id("terminal-view")).to_have_attribute(
+        "data-state", "connected", timeout=30_000
+    )
+    return panes
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_a_sidebar_shell_split_floats_as_pane_cards_on_the_backdrop(
+    page: Page, terminal_session: tuple[str, str], scheme: str
+) -> None:
+    """⌘D in the Workspace sidebar's shell → its two panes are rounded cards, and the sidebar's
+    body drops its own card, so the gap between them is the backdrop beside the chat's card."""
+    base_url, session_id = terminal_session
+    page.add_init_script(MAC_SHELL_INIT_SCRIPT)
+    _open(
+        page,
+        base_url,
+        session_id,
+        scheme=scheme,
+        floating=True,
+        viewport={"width": 1500, "height": 900},
+        extra_features={"splittable_terminal_view_ui": True},
+    )
+    panes = _sidebar_shell(page)
+    # A lone shell stays flush in the sidebar's card.
+    lone = page.evaluate(_SIDEBAR_SPLIT_JS)
+    assert not lone["floats"], lone
+    assert lone["bodyBorder"] == "1px", lone
+    assert lone["cards"] == [], lone
+
+    keyboard = panes.first.locator("textarea.xterm-helper-textarea")
+    keyboard.focus()
+    # ⌘D splits once the pane has the keyboard and its shells have loaded; Split Right shows then.
+    expect(keyboard).to_be_focused()
+    workspace = page.get_by_role("complementary", name="Workspace")
+    expect(workspace.get_by_test_id("pane-strip-split-right").first).to_be_attached(timeout=60_000)
+    page.keyboard.press("Meta+d")
+    expect(panes).to_have_count(2, timeout=30_000)
+    for pane in panes.all():
+        expect(pane.get_by_test_id("terminal-view")).to_have_attribute(
+            "data-state", "connected", timeout=30_000
+        )
+    expect(page.locator("[data-workspace-panel-content][data-panes-float]")).to_have_count(1)
+    _settle(page)
+    image = _capture(page, f"sidebar-split-{scheme}")
+    split = page.evaluate(_SIDEBAR_SPLIT_JS)
+    assert split["floats"], split
+    assert split["bodyBorder"] == "0px", split
+    assert split["bodyBackground"] == "rgba(0, 0, 0, 0)", split
+    assert split["bodyImage"] == "none", split
+    first, second = sorted(split["cards"], key=lambda card: (card["left"], card["top"]))
+    chat = split["chat"]
+    # The cards line up with the chat's card, and sit as far from it as from each other.
+    for card in (first, second):
+        assert (card["top"], card["bottom"]) == (chat["top"], chat["bottom"]), split
+    assert abs((first["left"] - chat["right"]) - (second["left"] - first["right"])) <= 0.5, split
+    # The gap between the cards paints as the backdrop beside the chat's card.
+    middle = round((first["top"] + first["bottom"]) / 2)
+    between = image.getpixel((round((first["right"] + second["left"]) / 2), middle))
+    beside = image.getpixel((round((chat["right"] + first["left"]) / 2), middle))
+    step = max(abs(a - b) for a, b in zip(between, beside, strict=True))
+    assert step <= _MAX_STEP, (between, beside)
+
+    # Full screen, the cards span the box the chat's card has under it, beside the left sidebar.
+    workspace.get_by_role("button", name="Full screen").click()
+    expect(workspace).to_have_attribute("data-maximized", "true")
+    _settle(page)
+    _capture(page, f"sidebar-split-full-screen-{scheme}")
+    full = page.evaluate(_SIDEBAR_SPLIT_JS)
+    assert full["floats"], full
+    first, second = sorted(full["cards"], key=lambda card: (card["left"], card["top"]))
+    chat = full["chat"]
+    assert (first["left"], second["right"]) == (chat["left"], chat["right"]), full
+    for card in (first, second):
+        assert (card["top"], card["bottom"]) == (chat["top"], chat["bottom"]), full

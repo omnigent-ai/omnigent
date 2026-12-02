@@ -122,6 +122,96 @@ def write_gh_shim(
     )
 
 
+# Answers only the exact argv listed in ``answers.json``. Refuses ``refused.json``'s calls as a
+# signed-out gh would, but only when the process that ran gh has the recorded ``pid``.
+# Logs and fails anything else.
+ALLOWLISTED_GH = """import json, os, sys
+from pathlib import Path
+
+root = Path(__file__).parent
+args = sys.argv[1:]
+for allowed, out in json.loads((root / "answers.json").read_text()):
+    if args == allowed:
+        if out:
+            print(out)
+        sys.exit(0)
+refused = json.loads((root / "refused.json").read_text())
+listed = args in refused["exact"] or any(args[: len(p)] == p for p in refused["prefixes"])
+# The wrapper execs this script, so its parent is the process that ran gh.
+if listed and refused["pid"] is not None and os.getppid() == refused["pid"]:
+    with (root / "refused-gh.log").open("a") as log:
+        print(json.dumps({"args": args, "cwd": os.getcwd(), "ppid": os.getppid()}), file=log)
+    print("You are not logged into any GitHub hosts.", file=sys.stderr)
+    sys.exit(1)
+with (root / "unexpected-gh.log").open("a") as log:
+    print(json.dumps(args), file=log)
+print("gh stub: unexpected command " + json.dumps(args), file=sys.stderr)
+sys.exit(1)
+"""
+
+
+def write_allowlisted_gh(
+    binary: Path,
+    answers: list[tuple[list[str], str]],
+    *,
+    refused: list[list[str]] | None = None,
+    refused_prefixes: list[list[str]] | None = None,
+) -> Path:
+    """Install a ``gh`` into ``binary`` that prints each listed argv's output and fails the rest.
+
+    A ``refused`` argv, or one starting with a ``refused_prefixes`` entry, fails as a signed-out
+    gh does and is recorded for :func:`refused_gh_calls`, but only once
+    :func:`refuse_gh_calls_from` has named the process allowed to make it, and only when that
+    process ran gh itself. A runner runs gh directly, so its own calls have the runner as their
+    parent, while an agent's call comes from the shell running its command: a different process,
+    whatever the command or its environment says. Any other call is recorded for
+    :func:`unexpected_gh_calls`, so a test can fail on it even when the command that made it
+    ignores gh's exit status.
+    """
+    binary.mkdir(parents=True, exist_ok=True)
+    (binary / "answers.json").write_text(json.dumps([[list(args), out] for args, out in answers]))
+    refusals = {
+        "exact": [list(args) for args in refused or []],
+        "prefixes": [list(prefix) for prefix in refused_prefixes or []],
+        "pid": None,
+    }
+    (binary / "refused.json").write_text(json.dumps(refusals))
+    impl = binary / "gh_allowlist.py"
+    impl.write_text(ALLOWLISTED_GH)
+    gh = binary / "gh"
+    gh.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(impl)]) + ' "$@"\n')
+    gh.chmod(0o755)
+    return gh
+
+
+def refuse_gh_calls_from(binary: Path, pid: int) -> None:
+    """Let the allow-listed ``gh`` in ``binary`` refuse its listed calls when ``pid`` runs it."""
+    config = binary / "refused.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "pid": pid}))
+
+
+def clear_gh_logs(binary: Path) -> None:
+    """Forget the calls the allow-listed ``gh`` in ``binary`` has recorded so far."""
+    for name in ("unexpected-gh.log", "refused-gh.log"):
+        (binary / name).unlink(missing_ok=True)
+
+
+def _logged(log: Path) -> list[Any]:
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text().splitlines() if line]
+
+
+def unexpected_gh_calls(binary: Path) -> list[list[str]]:
+    """Each argv the allow-listed ``gh`` in ``binary`` didn't expect, oldest first."""
+    return _logged(binary / "unexpected-gh.log")
+
+
+def refused_gh_calls(binary: Path) -> list[dict[str, Any]]:
+    """The calls the allow-listed ``gh`` in ``binary`` refused: ``args``, ``cwd`` and ``ppid``."""
+    return _logged(binary / "refused-gh.log")
+
+
 def make_checkout(workspace: Path, *, branch: str, remote: str) -> None:
     """A one-commit checkout on ``branch`` whose ``origin`` remote is ``remote``."""
     for args in (

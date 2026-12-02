@@ -20,7 +20,8 @@ _logger = logging.getLogger(__name__)
 FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
 # Features made unconditional; leftover names or ``-name`` kill switches are ignored.
-_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui"})
+# ``gadgets`` was renamed to ``spaces``; the old name never enables anything.
+_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "gadgets"})
 
 
 class Feature(StrEnum):
@@ -46,13 +47,18 @@ class Feature(StrEnum):
     AUTOMATIONS = "automations"
     AUTOMATIONS_V2 = "automations_v2"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
+    AUTOMATION_RETRIES = "automation_retries"
+    AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
+    AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     SESSION_TIMERS = "session_timers"
+    SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
     SESSION_OVERVIEW = "session_overview"
     PROJECT_KANBAN = "project_kanban"
+    VEGA_LITE_CHARTS = "vega_lite_charts"
     PROJECT_REPOSITORY_CREATION = "project_repository_creation"
     WORKSPACE_DIRECT_ACCESS = "workspace_direct_access"
     WORKSPACE_API_SERVER_ACCESS = "workspace_api_server_access"
@@ -65,7 +71,7 @@ class Feature(StrEnum):
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
     FLOATING_PANES = "floating_panes"
-    GADGETS = "gadgets"
+    SPACES = "spaces"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
@@ -168,6 +174,53 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.24.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_RETRIES,
+        description=(
+            "Save max_retries above 0 on automations, so a run whose startup failed before "
+            "its prompt was sent starts again, and give a new automation that leaves it "
+            "out a default above 0, unless it is a trigger or a reminder. Enable it only "
+            "once every database scheduler sharing the database runs a release with "
+            "retries; an older one starts a waiting retry even once the next occurrence "
+            "is due. Turning it off stops new retry settings, not saved ones"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_OVERLAP_MODE,
+        description=(
+            "Save an overlap_mode other than allow on automations, so a scheduled run is "
+            "skipped while the previous one is still going. Enable it only once every "
+            "database scheduler sharing the database runs a release with overlap modes; "
+            "an older one starts every occurrence. Turning it off stops new settings, not "
+            "saved ones"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_OVERLAP_QUEUE,
+        description=(
+            "Save the queue overlap_mode on automations, so a scheduled run waits for the "
+            "previous one and then starts. Needs automation_overlap_mode. Enable it only "
+            "once every database scheduler sharing the database runs a release with "
+            "queuing; an older one starts a queued run at once. Turning it off stops new "
+            "settings, not saved ones"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_LOOPS,
+        description="Create repeating composer prompts after all schedulers support loop timers",
+        owner="server",
+        review_by_release="0.26.0",
         frontend_visible=False,
     ),
     FeatureDefinition(
@@ -305,6 +358,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=True,
     ),
     FeatureDefinition(
+        feature=Feature.VEGA_LITE_CHARTS,
+        description="Draw Vega-Lite specs from agents as interactive charts in chat and files",
+        owner="web",
+        review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
         feature=Feature.PROJECT_REPOSITORY_CREATION,
         description="New project repository linking: clone on a host or save for sandboxes",
         owner="web",
@@ -354,8 +413,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
-        feature=Feature.GADGETS,
-        description="Gadgets: agent-built web apps beside sessions, their routes and agent tools",
+        feature=Feature.SPACES,
+        description="Spaces: agent-built web apps beside sessions, their routes and agent tools",
         owner="server",
         review_by_release="0.27.0",
     ),
