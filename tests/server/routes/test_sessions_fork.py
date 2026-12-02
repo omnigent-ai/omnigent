@@ -1035,7 +1035,7 @@ async def test_runnerless_side_chat_preserves_source_workspace_requirement(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("project_state", ["none", "missing", "owned"])
+@pytest.mark.parametrize("project_state", ["none", "missing", "owned", "missing-human"])
 async def test_fork_session_happy_path(
     monkeypatch: pytest.MonkeyPatch, project_state: str, db_uri: str
 ) -> None:
@@ -1074,7 +1074,9 @@ async def test_fork_session_happy_path(
 
     from omnigent.server.feature_flags import resolve_feature_flags
 
-    scope_project = "e" * 32 if project_state != "none" else None
+    scope_project = "e" * 32 if project_state in {"missing", "owned"} else None
+    if project_state == "missing-human":
+        conv.project_id = "e" * 32
     projects = SqlAlchemyProjectStore(db_uri) if project_state == "owned" else None
     if projects is not None:
         projects.create("e" * 32, "Owned project", None)
@@ -1100,6 +1102,12 @@ async def test_fork_session_happy_path(
         json={"title": "My Fork"},
         headers={RUNNER_TUNNEL_TOKEN_HEADER: "local-token"} if scope_project else {},
     )
+
+    if project_state == "missing":
+        assert resp.status_code == 404, resp.text
+        assert not conv_store.fork_calls
+        app.state.agent_session_scope.project_for_create.assert_called_once()
+        return
 
     assert resp.status_code == 201, f"Expected 201 Created, got {resp.status_code}: {resp.text}"
     body = resp.json()

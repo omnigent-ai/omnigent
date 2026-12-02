@@ -290,3 +290,25 @@ async def test_a_persons_requests_never_reach_the_scope(
     assert alice["other_session"] in _listed(await client.get(_LIST, headers=_as_user(ALICE)))
     response = await client.get(f"/v1/sessions/{alice['other_session']}", headers=_as_user(ALICE))
     assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("method,suffix", [("PATCH", ""), ("POST", "/browser/action_request")])
+@pytest.mark.parametrize("body", [b"", b"not json"])
+async def test_invalid_request_bodies_keep_the_validation_response(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    method: str,
+    suffix: str,
+    body: bytes,
+) -> None:
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    response = await client.request(
+        method,
+        f"/v1/sessions/{alice['own_session']}{suffix}",
+        content=body,
+        headers={**alice["agent"], "Content-Type": "text/plain"},
+    )
+    assert response.status_code == 422, response.text

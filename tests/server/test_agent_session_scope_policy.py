@@ -321,28 +321,24 @@ async def test_filing_and_rebinding_are_refused_after_read_scope(
     assert error.value.http_status == status
 
 
-def test_event_classification_uses_the_declared_report_set(policy, monkeypatch):
-    from omnigent.server.routes._sessions.common import _RUNNER_SESSION_EVENT_TYPES
+def test_event_classification_uses_explicit_contract_examples(policy, monkeypatch):
     from omnigent.server.schemas import SessionEventInput
 
     scope, sessions, _, connection, _ = policy
     checked = Mock()
     monkeypatch.setattr(scope, "require", checked)
     caller = connection("named")
-    for event_type in [
-        *_RUNNER_SESSION_EVENT_TYPES,
-        "external_btw_dismiss",
-        "message",
-        "session_message",
-        "unrecognized_event",
+    for event_type, expected in [
+        ("external_session_status", "own"),
+        ("external_permission_mode_change", "own"),
+        ("external_conversation_item", "own"),
+        ("external_btw_dismiss", "own"),
+        ("message", "change"),
+        ("session_message", "change"),
+        ("unrecognized_event", "change"),
     ]:
         scope.require_events(
             caller, sessions["source"].id, [SessionEventInput(type=event_type, data={})]
-        )
-        expected = (
-            "own"
-            if event_type in _RUNNER_SESSION_EVENT_TYPES or event_type == "external_btw_dismiss"
-            else "change"
         )
         checked.assert_called_with(caller, sessions["source"].id, expected)
 
@@ -373,3 +369,22 @@ def test_bound_runner_can_report_after_archival_only_for_its_owner(policy, owned
     else:
         with pytest.raises(OmnigentError):
             scope.require(connection("mixed"), target.id, "own")
+
+
+@pytest.mark.parametrize("source_kind", ["filed", "inherited", "missing", "cycle"])
+def test_side_chat_ancestry_preserves_project_scope(policy, source_kind):
+    scope, sessions, _, _, session = policy
+    source = sessions["source"]
+    if source_kind == "inherited":
+        source = session("child", parent=source.id)
+    side_chat = session("side_chat")
+    side_chat.side_chat_parent_id = {
+        "missing": "f" * 32,
+        "cycle": side_chat.id,
+    }.get(source_kind, source.id)
+    lineage = scope._lineage(side_chat, {})
+    if source_kind in {"missing", "cycle"}:
+        assert lineage is None
+    else:
+        assert lineage is not None
+        assert next(row.project_id for row in lineage if row.project_id) == "P"
