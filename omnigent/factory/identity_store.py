@@ -346,6 +346,29 @@ def insert_lead_if_missing(session: Session, project_id: str) -> SqlProjectIdent
     return row
 
 
+def delete_project_identities_batch(session: Session, project_id: str) -> int:
+    """Remove at most one bounded batch in the caller's transaction."""
+    ids = list(
+        session.scalars(
+            select(SqlProjectIdentity.id)
+            .where(
+                SqlProjectIdentity.workspace_id == current_workspace_id(),
+                SqlProjectIdentity.project_id == project_id,
+            )
+            .limit(DELETE_BATCH)
+        )
+    )
+    if ids:
+        session.execute(
+            delete(SqlProjectIdentity).where(
+                SqlProjectIdentity.workspace_id == current_workspace_id(),
+                SqlProjectIdentity.project_id == project_id,
+                SqlProjectIdentity.id.in_(ids),
+            )
+        )
+    return len(ids)
+
+
 class SqlAlchemyProjectIdentityStore:
     """Project identities on the shared Omnigent database.
 
@@ -662,25 +685,7 @@ class SqlAlchemyProjectIdentityStore:
         while True:
 
             def write(session: Session) -> int:
-                ids = list(
-                    session.scalars(
-                        select(SqlProjectIdentity.id)
-                        .where(
-                            SqlProjectIdentity.workspace_id == current_workspace_id(),
-                            SqlProjectIdentity.project_id == project_id,
-                        )
-                        .limit(DELETE_BATCH)
-                    )
-                )
-                if ids:
-                    session.execute(
-                        delete(SqlProjectIdentity).where(
-                            SqlProjectIdentity.workspace_id == current_workspace_id(),
-                            SqlProjectIdentity.project_id == project_id,
-                            SqlProjectIdentity.id.in_(ids),
-                        )
-                    )
-                return len(ids)
+                return delete_project_identities_batch(session, project_id)
 
             batch = run_write_transaction(
                 self._session_immediate, "delete_project_identities", write

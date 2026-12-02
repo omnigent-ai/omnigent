@@ -19,6 +19,7 @@ from fastapi import FastAPI
 
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta.kinds import DocKind
@@ -200,7 +201,18 @@ async def test_deleting_a_factory_project_removes_its_data_first(
             release.wait(5)
         raise RuntimeError("beta unavailable")
 
+    cleanup = app.state.factory.delete_project_data
+
+    def create_after_cleanup(project: Project) -> bool:
+        complete = cleanup(project)
+        assert complete
+        app.state.factory.identities.create_identity(
+            project.id, actor_user_id=project.user_id, name="Concurrent identity"
+        )
+        return complete
+
     with monkeypatch.context() as patch:
+        patch.setattr(app.state.factory, "delete_project_data", create_after_cleanup)
         patch.setattr(app.state.factory.beta, "delete_project", unavailable)
         try:
             tickets = app.state.factory.tickets
@@ -214,6 +226,11 @@ async def test_deleting_a_factory_project_removes_its_data_first(
         finally:
             release.set()
     assert not called
+    with pytest.raises(OmnigentError) as missing:
+        app.state.factory.identities.create_identity(
+            project_id, actor_user_id=None, name="After deletion"
+        )
+    assert missing.value.code == ErrorCode.NOT_FOUND
 
     assert response.status_code == 200
     assert (await client.get(f"/v1/projects/{project_id}")).status_code == 404
