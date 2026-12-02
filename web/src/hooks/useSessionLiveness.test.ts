@@ -1,4 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   STARTING_GRACE_S,
@@ -234,6 +235,28 @@ describe("useSessionLiveness — derivation truth table", () => {
         expect(result.current).toEqual({ kind: "starting" });
         // Nothing changes but the clock: the hook has to re-render itself.
         act(() => void vi.advanceTimersByTime((STARTING_GRACE_S + 1) * 1000));
+        expect(result.current).toEqual({ kind: "local_stranded" });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("still ends when the window lapses between the render and its effect", () => {
+      vi.useFakeTimers();
+      try {
+        runnerMock.mockReturnValue(false);
+        hostMock.mockReturnValue(null);
+        const row = conv({ host_id: null, created_at: freshCreatedAt() });
+        const { result } = renderHook(() => {
+          const liveness = useSessionLiveness(SID, row);
+          // A layout effect runs after the render and before the hook's own effect.
+          useLayoutEffect(() => {
+            vi.setSystemTime(Date.now() + (STARTING_GRACE_S + 1) * 1000);
+          }, []);
+          return liveness;
+        });
+        expect(result.current).toEqual({ kind: "starting" });
+        act(() => void vi.runOnlyPendingTimers());
         expect(result.current).toEqual({ kind: "local_stranded" });
       } finally {
         vi.useRealTimers();

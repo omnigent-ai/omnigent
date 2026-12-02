@@ -241,14 +241,19 @@ function livenessEqual(a: SessionLiveness, b: SessionLiveness): boolean {
  */
 function useRenderWhenGraceEnds(createdGraceEndsAt: number, launchGraceEndsAt: number): void {
   const [lapsed, markLapsed] = useReducer((count: number) => count + 1, 0);
+  // Chosen during render, so a grace this render still honors always gets its
+  // timer, even when the window lapses before the effect below runs.
+  const now = Date.now();
+  const pendingEndsAt = Math.min(
+    createdGraceEndsAt > now ? createdGraceEndsAt : Infinity,
+    launchGraceEndsAt > now ? launchGraceEndsAt : Infinity,
+  );
   useEffect(() => {
-    const now = Date.now();
-    const upcoming = [createdGraceEndsAt, launchGraceEndsAt].filter((endsAt) => endsAt > now);
-    if (upcoming.length === 0) return;
-    const timer = setTimeout(markLapsed, Math.min(...upcoming) - now);
+    if (pendingEndsAt === Infinity) return;
+    const timer = setTimeout(markLapsed, Math.max(0, pendingEndsAt - Date.now()));
     return () => clearTimeout(timer);
-    // `lapsed` re-arms the timer for a later grace once an earlier one has ended.
-  }, [createdGraceEndsAt, launchGraceEndsAt, lapsed]);
+    // `lapsed` re-arms the timer when it fired a moment early.
+  }, [pendingEndsAt, lapsed]);
 }
 
 function useSessionLivenessRaw(
