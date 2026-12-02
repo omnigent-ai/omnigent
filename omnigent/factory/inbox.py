@@ -30,7 +30,7 @@ from opentelemetry import metrics as otel_metrics
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.asks import ASK_MEMBERS_MAX, ASK_RESPONDERS_MAX, needs_human
+from omnigent.factory.asks import ASK_EVENT, ASK_MEMBERS_MAX, ASK_RESPONDERS_MAX, needs_human
 from omnigent.factory.assignees import project_roles
 from omnigent.factory.mentions import mentioned_people, outside_code
 from omnigent.factory.runtime import FactoryRuntime
@@ -173,13 +173,21 @@ def fan_out_ask(
     """
     entry = {"ticket_id": ticket.id, "position": position, "raised_at": ticket.updated_at}
     routed = list(dict.fromkeys(responders))
+
+    def add_current(state: SeenState, _now: int) -> None:
+        # Read under the preference lock so an older callback cannot restore a
+        # responder removed by a newer committed ask, even after tombstone eviction.
+        latest = factory.tickets.latest_event(ticket.project_id, ticket.id, ASK_EVENT)
+        if latest is not None and latest.position == position:
+            state.add("asks", entry)
+
     failed = _update_each(
         factory,
         ticket.project_id,
         ticket.id,
         routed,
         "ask",
-        lambda state, _now: state.add("asks", entry),
+        add_current,
     )
     others = [user for user in dict.fromkeys(replaced) if user not in routed]
     return failed + withdraw_ask(
@@ -205,7 +213,7 @@ def withdraw_ask(
         ticket_id,
         responders,
         "withdraw",
-        lambda state, _now: state.remove_ask(ticket_id, through_position),
+        lambda state, now: state.remove_ask(ticket_id, through_position, now),
     )
 
 

@@ -90,6 +90,14 @@ def test_markers_cc_and_asks_keep_their_bounds() -> None:
     state.add("asks", _entry(ASKS_MAX, NOW + 500))
     assert [entry["raised_at"] for entry in state.asks].count(NOW + 500) == 1
     assert len(state.asks) == ASKS_MAX
+    # Withdrawals retain bounded generations without consuming live-ask capacity.
+    for index in range(ASKS_MAX + 5):
+        state.remove_ask(_ticket(index + 1000), index, NOW + index)
+    state.fit(NOW + 100)
+    assert len(state.asks) == ASKS_MAX
+    assert len(state.withdrawn_asks) == ASKS_MAX
+    assert _ticket(1000) not in state.withdrawn_asks
+    assert SeenState.parse(state.serialized()) == state
 
 
 def test_the_value_fits_its_size_dropping_markers_then_cc(

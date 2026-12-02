@@ -106,6 +106,7 @@ async def test_an_ask_waits_on_its_responders_until_someone_answers(
     _ok(await client.patch(f"{url}/{ticket}", json=ask, headers=agent))
     # Routed to the requester; the owner may answer but isn't asked.
     assert await _inbox(client, AS_BOB) == [("ask", ticket)]
+
     assert await _inbox(client, AS_ALICE) == []
     # Bob's answer clears it from every responder's Inbox.
     _ok(await client.post(f"{url}/{ticket}/comments", json={"text": "Postgres"}, headers=AS_BOB))
@@ -162,6 +163,34 @@ async def test_an_ask_waits_on_its_responders_until_someone_answers(
         )
     )
     assert await _inbox(client, AS_BOB) == [("ask", ticket)]
+
+    # A responder edit dismisses the Inbox entry without removing needs-human.
+    # Its withdrawal must also prevent the original delayed raise from returning.
+    pending.clear()
+    with monkeypatch.context() as delayed:
+        delayed.setattr(inbox, "_update_each", delay)
+        _ok(await client.patch(f"{url}/{ticket}", json=first, headers=agent))
+    edited = _ok(await client.patch(f"{url}/{ticket}", json={"title": "Settled"}, headers=AS_BOB))
+    assert edited["ask"] is not None
+    assert await _inbox(client, AS_BOB) == []
+    for args, kwargs in pending:
+        assert update_each(*args, **kwargs) == 0
+    assert await _inbox(client, AS_BOB) == []
+
+    # An older routed responder cannot reappear after a newer ask reroutes it.
+    pending.clear()
+    with monkeypatch.context() as delayed:
+        delayed.setattr(inbox, "_update_each", delay)
+        _ok(await client.patch(f"{url}/{ticket}", json=ask, headers=agent))
+    _ok(await client.patch(f"{url}/{ticket}", json=to_alice, headers=agent))
+    # The authoritative generation also protects responders after marker eviction.
+    SqlAlchemyFactorySeenStore(db_uri).update(
+        BOB, project_id, lambda state, _now: state.withdrawn_asks.clear()
+    )
+    for args, kwargs in pending:
+        assert update_each(*args, **kwargs) == 0
+    assert await _inbox(client, AS_BOB) == []
+    assert await _inbox(client, AS_ALICE) == [("ask", ticket)]
 
 
 async def test_a_failed_inbox_update_doesnt_fail_the_write(

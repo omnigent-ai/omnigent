@@ -11,10 +11,14 @@ value, version 1, holds:
   :data:`CC_MAX_AGE_SECONDS` old.
 - ``asks``: open asks routed to the person, one per ticket, the newest
   :data:`ASKS_MAX`; ``asks_more`` says some were dropped.
+- ``withdrawn_asks``: the latest :data:`ASKS_MAX` withdrawn generations, separate
+  from live asks, so delayed fan-out cannot restore a recently settled ask.
 
 The serialized value stays within :data:`SEEN_VALUE_MAX_BYTES`, dropping the oldest
 markers first, then the oldest cc entries. Every write locks the row and rewrites
 it, since marking read and the fan-outs can reach the same row at once.
+Withdrawal retention is bounded: once evicted, a marker no longer blocks replay
+of a settled ask that is still the ticket's latest ask generation.
 """
 
 from __future__ import annotations
@@ -75,6 +79,16 @@ def _entries(value: object, fields: Sequence[str]) -> list[dict[str, Any]]:
     return list(entries.values())
 
 
+def _markers(value: object) -> dict[str, tuple[int, int]]:
+    return {
+        ticket: (int(marker[0]), int(marker[1]))
+        for ticket, marker in (value.items() if isinstance(value, dict) else [])
+        if isinstance(marker, list)
+        and len(marker) == 2
+        and all(type(part) is int for part in marker)
+    }
+
+
 @dataclass
 class SeenState:
     """One person's read markers, cc entries and asks on one board."""
@@ -84,6 +98,7 @@ class SeenState:
     cc: list[dict[str, Any]] = field(default_factory=list)
     asks: list[dict[str, Any]] = field(default_factory=list)
     asks_more: bool = False
+    withdrawn_asks: dict[str, tuple[int, int]] = field(default_factory=dict)
 
     @classmethod
     def parse(cls, raw: str | None) -> SeenState:
@@ -94,25 +109,18 @@ class SeenState:
             value = {}
         if not isinstance(value, dict) or value.get("v") != SEEN_VERSION:
             return cls()
-        seen = value.get("seen")
-        markers = {
-            ticket: (int(marker[0]), int(marker[1]))
-            for ticket, marker in (seen.items() if isinstance(seen, dict) else [])
-            if isinstance(marker, list)
-            and len(marker) == 2
-            and all(type(part) is int for part in marker)
-        }
         floor = value.get("floor")
         return cls(
-            seen=markers,
+            seen=_markers(value.get("seen")),
             floor=floor if type(floor) is int else 0,
             cc=_entries(value.get("cc"), ("ticket_id", "position", "raised_at", "raised_by")),
             asks=_entries(value.get("asks"), ("ticket_id", "position", "raised_at")),
             asks_more=value.get("asks_more") is True,
+            withdrawn_asks=_markers(value.get("withdrawn_asks")),
         )
 
     def document(self) -> dict[str, Any]:
-        return {
+        document: dict[str, Any] = {
             "v": SEEN_VERSION,
             "seen": {ticket: list(marker) for ticket, marker in self.seen.items()},
             "floor": self.floor,
@@ -120,6 +128,11 @@ class SeenState:
             "asks": self.asks,
             "asks_more": self.asks_more,
         }
+        if self.withdrawn_asks:
+            document["withdrawn_asks"] = {
+                ticket: list(marker) for ticket, marker in self.withdrawn_asks.items()
+            }
+        return document
 
     def serialized(self) -> str:
         return json.dumps(self.document(), separators=(",", ":"))
@@ -152,6 +165,10 @@ class SeenState:
         entries = getattr(self, kind)
         if kind == "cc" and self.read_past(entry["ticket_id"], entry["position"]):
             return
+        if kind == "asks":
+            withdrawn = self.withdrawn_asks.get(entry["ticket_id"])
+            if withdrawn is not None and withdrawn[0] >= entry["position"]:
+                return
         if any(
             item["ticket_id"] == entry["ticket_id"] and item["position"] > entry["position"]
             for item in entries
@@ -160,7 +177,10 @@ class SeenState:
         kept = [item for item in entries if item["ticket_id"] != entry["ticket_id"]]
         setattr(self, kind, [*kept, entry])
 
-    def remove_ask(self, ticket_id: str, through_position: int) -> None:
+    def remove_ask(self, ticket_id: str, through_position: int, now: int) -> None:
+        previous = self.withdrawn_asks.get(ticket_id, (-1, 0))[0]
+        if through_position >= previous:
+            self.withdrawn_asks[ticket_id] = (through_position, now)
         self.asks = [
             entry
             for entry in self.asks
@@ -177,6 +197,9 @@ class SeenState:
         if len(asks) > ASKS_MAX:
             self.asks_more = True
         self.asks = asks[-ASKS_MAX:]
+        self.withdrawn_asks = dict(
+            sorted(self.withdrawn_asks.items(), key=lambda item: item[1][1])[-ASKS_MAX:]
+        )
         newest_first = sorted(self.seen.items(), key=lambda item: item[1][1], reverse=True)
         self._drop_markers(newest_first[SEEN_MARKERS_MAX:])
         while len(self.serialized().encode()) > SEEN_VALUE_MAX_BYTES:
@@ -185,6 +208,8 @@ class SeenState:
                 self._drop_markers([oldest])
             elif self.cc:
                 self.cc = self.cc[1:]
+            elif self.withdrawn_asks:
+                self.withdrawn_asks.pop(next(iter(self.withdrawn_asks)))
             else:
                 break
 
