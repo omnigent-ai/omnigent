@@ -1171,7 +1171,7 @@ const PAGE_SCRIPT = `
         if ((drafts["own-desc"] || "").trim() === (value.description || "")) drafts["own-desc"] = "";
       }
       // Request right away: the host accepts an action only shortly after the click.
-      if (canAct() && !(await act("eval", "evaluate_climb", {}, undefined, undefined, false, undefined, preStartBinding("eval", doc)))) {
+      if (canAct() && !(await act("eval", "evaluate_climb", { climb_id: doc.id }, undefined, undefined, false, undefined, preStartBinding("eval", doc)))) {
         const e = errs.get("eval");
         if (e && e.gate) errs.set("eval", { message: "Click “Evaluate feasibility” to start." });
       }
@@ -1406,7 +1406,7 @@ const PAGE_SCRIPT = `
 
     if (v.stage === "new" && !working) {
       const ctxId = "ctx-eval";
-      const go = () => act("eval", "evaluate_climb", (drafts[ctxId] || "").trim() ? { context: drafts[ctxId].trim() } : {}, undefined, undefined, false, undefined, preStartBinding("eval", c));
+      const go = () => act("eval", "evaluate_climb", (drafts[ctxId] || "").trim() ? { climb_id: c.id, context: drafts[ctxId].trim() } : { climb_id: c.id }, undefined, undefined, false, undefined, preStartBinding("eval", c));
       out.push(h("div", { class: "card stack attn-soft" },
         h("h3", {}, "Next: check whether this can be climbed"),
         h("p", { class: "sub small-text" }, "The agent checks for a clear metric with a direction, then where a change can be measured: locally, in a dev or staging environment, or only in prod. Then it drafts a plan, or explains why it can't."),
@@ -1424,7 +1424,9 @@ const PAGE_SCRIPT = `
       const revise = async () => {
         const text = (drafts[fbId] || "").trim();
         if (!text) { errs.set("rev", { message: "Write some feedback first, or press Go." }); scheduleRender(); return; }
-        await act("rev", "revise_plan", { feedback: text }, undefined, () => addFeedback(c, text, "feedback", fbId), false, undefined, preStartBinding("rev", c));
+        const params = { feedback: text, climb_id: c.id };
+        if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision;
+        await act("rev", "revise_plan", params, undefined, () => addFeedback(c, text, "feedback", fbId), false, undefined, preStartBinding("rev", c));
       };
       const go = async () => {
         const text = (drafts[fbId] || "").trim();
@@ -1450,7 +1452,7 @@ const PAGE_SCRIPT = `
       const ctxId = "ctx-reeval";
       const reeval = async () => {
         const text = (drafts[ctxId] || "").trim();
-        await act("eval", "evaluate_climb", text ? { context: text } : {}, undefined, () => text ? addFeedback(c, text, "context", ctxId) : null, false, undefined, preStartBinding("eval", c));
+        await act("eval", "evaluate_climb", text ? { climb_id: c.id, context: text } : { climb_id: c.id }, undefined, () => text ? addFeedback(c, text, "context", ctxId) : null, false, undefined, preStartBinding("eval", c));
       };
       out.push(h("div", { class: "card stack", style: "margin-top:14px" },
         h("h3", {}, "Think it can be done?"),
@@ -2086,9 +2088,14 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
       name: "evaluate_climb",
       description:
         "Decide whether this Hill climber's target (its one `climbs` record) can be hill climbed, then " +
-        'draft a plan or explain why not, as the guide\'s "Evaluating the target" section says. If there is ' +
-        'no `climbs` record, report `failed` with the summary "No target picked yet." Set stage ' +
-        "`evaluating` first. Investigate read-only: do not change code, deploy, or run experiments against " +
+        'draft a plan or explain why not, as the guide\'s "Evaluating the target" section says. If ' +
+        "params.climb_id is present and does not match the current climb, leave it unchanged, append agent " +
+        "feedback that the target changed since this context was written, and report `done` asking the person " +
+        "to review the current target and send the context again. If no climb exists, report `failed` with " +
+        'the summary "No target picked yet." If climb_id is absent, behave as before. Set stage ' +
+        "`evaluating` first using sys_space_records with `if_version` (SDK `ifVersion`); use conditional " +
+        "writes for the results too, re-read and re-check climb_id after conflicts before applying changes. " +
+        "Investigate read-only: do not change code, deploy, or run experiments against " +
         "shared environments. Write `metric` and `feasibility`; then either set stage `not_feasible` with " +
         "`reasons` and `unblockers`, or write `plan`, replace the agent's `proposed` hypotheses with 3 to 6 " +
         "new ones and set stage `planned`. params.context is extra information from the person: take it " +
@@ -2098,13 +2105,19 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
       params: {
         type: "object",
         additionalProperties: false,
-        properties: { context: text(4000), request_id: id(100) },
+        properties: { context: text(4000), request_id: id(100), climb_id: id(100) },
       },
     },
     {
       name: "revise_plan",
       description:
         "The person gave params.feedback on the plan (the page also appends it to the climb's `feedback`). " +
+        "If params.climb_id or params.plan_revision is given and does not match the current climb or plan, " +
+        "leave the plan unchanged, append agent `feedback` that the plan changed since this feedback was " +
+        "written, and report `done` asking the person to review the current plan and send the feedback again. " +
+        "Check each supplied binding; if both are missing, behave as before. Apply the revision via " +
+        "sys_space_records using `if_version` (SDK `ifVersion`); on conflict re-read and re-check the binding " +
+        "before retrying. " +
         "Revise `plan` (increment its revision), and `metric`, `feasibility` and the proposed `hypotheses` " +
         "as needed. Keep stage `planned`, or set `not_feasible` with reasons if the feedback shows it cannot " +
         "be done. Append a `feedback` entry of kind `agent` that says briefly what changed. Do not start " +
@@ -2113,7 +2126,12 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         type: "object",
         additionalProperties: false,
         required: ["feedback"],
-        properties: { feedback: text(4000), request_id: id(100) },
+        properties: {
+          feedback: text(4000),
+          request_id: id(100),
+          climb_id: id(100),
+          plan_revision: { type: "number", minimum: 1 },
+        },
       },
     },
     {

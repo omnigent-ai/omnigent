@@ -353,7 +353,11 @@ describe("hill climber template", () => {
     });
     // Requested right after the create, before the suggestion is marked picked.
     expect(requests).toEqual([
-      { action: "evaluate_climb", params: { request_id: expect.any(String) }, writesBefore: 1 },
+      {
+        action: "evaluate_climb",
+        params: { climb_id: writes[0].id, request_id: expect.any(String) },
+        writesBefore: 1,
+      },
     ]);
     expect(writes[1]).toMatchObject({
       collection: "suggestions",
@@ -611,8 +615,18 @@ describe("hill climber template", () => {
     });
 
     expect(requests.map((request) => request.params)).toEqual([
-      { feedback: "Use 5 runs, not 3", request_id: expect.any(String) },
-      { feedback: "Use 5 runs, not 3", request_id: expect.any(String) },
+      {
+        feedback: "Use 5 runs, not 3",
+        climb_id: "c1",
+        plan_revision: 1,
+        request_id: expect.any(String),
+      },
+      {
+        feedback: "Use 5 runs, not 3",
+        climb_id: "c1",
+        plan_revision: 1,
+        request_id: expect.any(String),
+      },
     ]);
     expect((requests[0].params as { request_id: string }).request_id).not.toBe(
       (requests[1].params as { request_id: string }).request_id,
@@ -2027,7 +2041,11 @@ describe("hill climber template", () => {
     typeInto("#fb-plan", "Legacy feedback");
     button("Revise plan with feedback")?.click();
     await waitFor(() => expect(button("Retry")).toBeDefined());
-    expect(requests[0].params).toEqual({ feedback: "Legacy feedback" });
+    expect(requests[0].params).toEqual({
+      feedback: "Legacy feedback",
+      climb_id: "c1",
+      plan_revision: 1,
+    });
     listeners.climbs?.({
       status: "live",
       items: [
@@ -2090,9 +2108,13 @@ describe("hill climber template", () => {
     resolveRetry?.({ actionId: "a2" });
     await waitFor(() => expect(document.body.textContent).toContain("Revising the plan"));
     expect(requests).toHaveLength(2);
-    expect((requests[1].params as { request_id: string }).request_id).toBe(
-      (requests[0].params as { request_id: string }).request_id,
-    );
+    expect(requests[0].params).toMatchObject({
+      feedback: "Old feedback",
+      climb_id: "c1",
+      plan_revision: 1,
+      request_id: expect.any(String),
+    });
+    expect(requests[1].params).toEqual(requests[0].params);
     expect(writes).toHaveLength(0);
   });
 
@@ -2210,6 +2232,43 @@ describe("hill climber template", () => {
     staleControl?.click();
     expect(requests).toHaveLength(0);
     await waitFor(() => expect(document.body.textContent).toContain("The target or plan changed"));
+    await waitFor(() => expect(document.body.textContent).toContain("Plan · revision 2"));
+    typeInto("#fb-plan", "Feedback for revision 2");
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].params).toMatchObject({
+      feedback: "Feedback for revision 2",
+      climb_id: "c1",
+      plan_revision: 2,
+    });
+  });
+
+  it("binds feedback to the displayed plan when another tab finishes a revision first", async () => {
+    const { load, requests, actionWatches, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(document.querySelector("#fb-plan")).not.toBeNull());
+    const watch = actionWatches.find((entry) => !entry.options.actionIds && !entry.disposed)!;
+    watch.listener({
+      status: "live",
+      items: [{ id: "other-tab", action: "revise_plan", status: "running", params: {} }],
+    });
+    await waitFor(() => expect(button("Revise plan with feedback")?.disabled).toBe(true));
+    watch.listener({
+      status: "live",
+      items: [{ id: "other-tab", action: "revise_plan", status: "done", params: {} }],
+    });
+    await waitFor(() => expect(button("Revise plan with feedback")?.disabled).toBe(false));
+    expect(document.body.textContent).toContain("Plan · revision 1");
+    typeInto("#fb-plan", "Feedback for the plan I saw");
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].params).toMatchObject({
+      feedback: "Feedback for the plan I saw",
+      climb_id: "c1",
+      plan_revision: 1,
+      request_id: expect.any(String),
+    });
   });
 
   it("does not retry an uncertain request without an operation key", async () => {
@@ -2233,7 +2292,7 @@ describe("hill climber template", () => {
     { stage: "not_feasible", label: "Re-evaluate", selector: "#ctx-reeval" },
     { stage: "planned", label: "Revise plan with feedback", selector: "#fb-plan" },
   ])("interlocks discard after an uncertain $label request", async ({ stage, label, selector }) => {
-    const { load, ready } = startClimber({
+    const { load, requests, ready } = startClimber({
       request: () =>
         Promise.reject(
           Object.assign(new Error("offline"), { code: "UNAVAILABLE", operationId: "op1" }),
@@ -2245,7 +2304,14 @@ describe("hill climber template", () => {
     typeInto(selector, "A note");
     button(label)?.click();
     await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(requests[0].params).toMatchObject({
+      climb_id: "c1",
+      ...(stage === "planned" ? { feedback: "A note", plan_revision: 1 } : { context: "A note" }),
+    });
     expect(button("Pick a different target")?.disabled).toBe(true);
+    button("Retry")?.click();
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1].params).toEqual(requests[0].params);
   });
 
   it("unblocks discard after a definite server rejection", async () => {
@@ -2451,7 +2517,7 @@ describe("hill climber template", () => {
           expect(requests).toEqual([
             {
               action: "evaluate_climb",
-              params: { request_id: expect.any(String) },
+              params: { climb_id: writes[0].id, request_id: expect.any(String) },
               writesBefore: 1,
             },
           ]),
@@ -2802,6 +2868,26 @@ describe("hill climber revision", () => {
     );
     expect(action?.description).toMatch(/plan changed[^.]*review/i);
     expect(action?.description).toMatch(/ifVersion/);
+  });
+
+  it("binds plan feedback and evaluation context to the viewed target", () => {
+    const revise = HILL_CLIMBER_REVISION.actions?.find((item) => item.name === "revise_plan");
+    const evaluate = HILL_CLIMBER_REVISION.actions?.find((item) => item.name === "evaluate_climb");
+    const reviseProperties = revise?.params?.properties as Record<string, unknown>;
+    const evaluateProperties = evaluate?.params?.properties as Record<string, unknown>;
+    const climbId = { type: "string", minLength: 1, maxLength: 100 };
+    expect(reviseProperties.climb_id).toEqual(climbId);
+    expect(reviseProperties.plan_revision).toEqual({ type: "number", minimum: 1 });
+    expect(revise?.params?.required ?? []).not.toContain("climb_id");
+    expect(revise?.params?.required ?? []).not.toContain("plan_revision");
+    expect(revise?.description).toMatch(/climb_id or params\.plan_revision[^.]*does not match/);
+    expect(revise?.description).toMatch(/leave the plan unchanged[^.]*feedback[^.]*plan changed/);
+    expect(revise?.description).toMatch(/report `done`[^.]*review the current plan[^.]*again/);
+    expect(revise?.description).toMatch(/if_version[^.]*conflict re-read and re-check the binding/);
+    expect(evaluateProperties.climb_id).toEqual(climbId);
+    expect(evaluate?.params?.required ?? []).not.toContain("climb_id");
+    expect(evaluate?.description).toMatch(/climb_id[^.]*does not match[^.]*leave it unchanged/);
+    expect(evaluate?.description).toMatch(/conflicts before applying changes/);
   });
 
   it("routes task answers through the loop and has the loop relay to its worker", () => {
