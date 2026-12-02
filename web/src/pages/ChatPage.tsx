@@ -237,10 +237,10 @@ import {
 import { useMessageDeepLinkChatView } from "@/hooks/useMessageDeepLink";
 import { useMarkConversationSeen } from "@/hooks/useUnseenConversations";
 import {
-  GADGET_FULL_SCREEN_PARAM,
-  gadgetCoversConversation,
-  useGadgetRailRequest,
-} from "@/lib/gadgetRailTabs";
+  SPACE_FULL_SCREEN_PARAM,
+  spaceCoversConversation,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useComposerAttachments } from "@/hooks/useComposerAttachments";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
@@ -266,10 +266,10 @@ import {
 import { HostBadge } from "@/components/HostBadge";
 import { MobileHeaderControlPortal, SessionControlPortal } from "@/shell/MobileHeaderControlsSlot";
 import {
-  closeGadgetComposerDock,
-  thenCloseGadgetComposerDock,
-  useGadgetComposerDockTarget,
-} from "@/lib/gadgetComposerDock";
+  closeSpaceComposerDock,
+  thenCloseSpaceComposerDock,
+  useSpaceComposerDockTarget,
+} from "@/lib/spaceComposerDock";
 import {
   type McpServerRow,
   BUILTIN_SLASH_COMMANDS,
@@ -314,10 +314,10 @@ import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
 import { ReconnectSessionDialog } from "@/shell/ReconnectSessionDialog";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import {
-  type GadgetComposerQuote,
-  retryGadgetComposerQuotes,
-  useGadgetComposerQuotes,
-} from "@/lib/gadgetComposerQuotes";
+  type SpaceComposerQuote,
+  retrySpaceComposerQuotes,
+  useSpaceComposerQuotes,
+} from "@/lib/spaceComposerQuotes";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { modelPickerKindForConv, type NativeModelPickerKind } from "@/lib/composerCapabilities";
 
@@ -507,20 +507,17 @@ export function ChatPage() {
 
   // Clear the "unseen messages" sidebar dot for the conversation the
   // user is currently viewing. Re-fires when conversations refresh
-  // (every 4 s) so messages arriving while viewing are marked seen. A gadget
+  // (every 4 s) so messages arriving while viewing are marked seen. A space
   // filling the screen hides the conversation, so its new messages stay new.
-  // That holds from the start: a URL naming the gadget hides the conversation until the side
-  // panel shows the gadget or finds it can't (then the conversation shows and is read).
+  // That holds from the start: a URL naming the space hides the conversation until the side
+  // panel shows the space or finds it can't (then the conversation shows and is read).
   const pageServerInfo = useServerInfo();
-  const gadgetsMaybeOn =
-    pageServerInfo === "loading" || isFeatureEnabled(pageServerInfo, "gadgets");
-  const urlGadget = gadgetsMaybeOn
-    ? new URLSearchParams(search).get(GADGET_FULL_SCREEN_PARAM)
-    : null;
-  const gadgetCoversChat = useGadgetRailRequest((state) =>
-    gadgetCoversConversation(state, sessionConvId, urlGadget),
+  const spacesMaybeOn = pageServerInfo === "loading" || isFeatureEnabled(pageServerInfo, "spaces");
+  const urlSpace = spacesMaybeOn ? new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM) : null;
+  const spaceCoversChat = useSpaceRailRequest((state) =>
+    spaceCoversConversation(state, sessionConvId, urlSpace),
   );
-  useMarkConversationSeen(gadgetCoversChat ? undefined : sessionConvId, sessionRow?.updated_at);
+  useMarkConversationSeen(spaceCoversChat ? undefined : sessionConvId, sessionRow?.updated_at);
 
   // Sync the store's active conversation to the URL. Single source of
   // truth: URL is what's "current"; store mirrors it. The effect is
@@ -1893,22 +1890,22 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   });
 
   const composerReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
-  // A gadget filling the screen over this session can show this composer next to its Reply; the
+  // A space filling the screen over this session can show this composer next to its Reply; the
   // composer then renders there, so the draft, sending and its controls stay this one's.
-  const dockTarget = useGadgetComposerDockTarget(conversationId ?? null);
+  const dockTarget = useSpaceComposerDockTarget(conversationId ?? null);
   useEffect(() => {
     if (dockTarget !== null && showTerminal) terminalFirst?.setView("chat");
   }, [dockTarget, showTerminal, terminalFirst]);
   // Sending from the popover, or sending a skill from it, closes it.
-  const sendFromDock = useMemo(() => thenCloseGadgetComposerDock(handleSend), [handleSend]);
+  const sendFromDock = useMemo(() => thenCloseSpaceComposerDock(handleSend), [handleSend]);
   const sendSlashCommandFromDock = useMemo(
-    () => handleSendSlashCommand && thenCloseGadgetComposerDock(handleSendSlashCommand),
+    () => handleSendSlashCommand && thenCloseSpaceComposerDock(handleSendSlashCommand),
     [handleSendSlashCommand],
   );
-  // A gadget's Reply and Ask in side chat land here like the transcript's own; the
+  // A space's Reply and Ask in side chat land here like the transcript's own; the
   // terminal view switches to chat first.
-  useGadgetComposerQuotes(conversationId ?? null, (quote) =>
-    takeGadgetComposerQuote(quote, {
+  useSpaceComposerQuotes(conversationId ?? null, (quote) =>
+    takeSpaceComposerQuote(quote, {
       permissionPending: !!permissionPending,
       composerReadOnly,
       showTerminal,
@@ -2019,7 +2016,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             onViewportShrinkPinScroll={pinScrollOnComposerGrowth}
             portalTarget={dockTarget}
             controlsElsewhere={dockTarget !== null}
-            onEscape={dockTarget ? closeGadgetComposerDock : undefined}
+            onEscape={dockTarget ? closeSpaceComposerDock : undefined}
           />
 
           {/* Reconnect-or-fork banner when unreachable, nothing otherwise.
@@ -2086,11 +2083,11 @@ export function ConversationLoadError({
 }
 
 /**
- * Adds a quote a gadget queued for this session's composer, as Reply and Ask in side chat do
+ * Adds a quote a space queued for this session's composer, as Reply and Ask in side chat do
  * for a transcript selection. False keeps it queued, to be tried on a later render.
  */
-export function takeGadgetComposerQuote(
-  quote: GadgetComposerQuote,
+export function takeSpaceComposerQuote(
+  quote: SpaceComposerQuote,
   page: {
     /** The session's permissions are still loading; a loaded session without any isn't. */
     permissionPending: boolean;
@@ -2130,12 +2127,12 @@ interface ComposerHandle {
 
 interface ComposerProps {
   /**
-   * Where the composer shows instead of in place: a full screen gadget's popover. It stays the
+   * Where the composer shows instead of in place: a full screen space's popover. It stays the
    * same mounted composer, so its draft and state go with it.
    */
   portalTarget?: HTMLElement | null;
   /**
-   * The composer renders over a full screen gadget, whose Open session menu offers the host,
+   * The composer renders over a full screen space, whose Open session menu offers the host,
    * permission and harness controls; they show only there.
    */
   controlsElsewhere?: boolean;
@@ -4039,7 +4036,7 @@ function ComposerImpl(
       measureComposerOverlayRef.current = null;
       surface.style.removeProperty("--session-composer-height");
     };
-    // Showing over a full screen gadget moves the form to a new node; measure that one.
+    // Showing over a full screen space moves the form to a new node; measure that one.
   }, [isMobile, portalTarget]);
   // The hook measures on every keystroke, but growth only changes at line
   // wraps: skip the spacer re-measure and transcript pin while the box rests
@@ -4097,13 +4094,13 @@ function ComposerImpl(
   });
 
   const replyQuoteInsertedRef = useRef(false);
-  // A quote a gadget queued while this composer couldn't take one (its draft still
+  // A quote a space queued while this composer couldn't take one (its draft still
   // restoring, a Quick Answer open, the host unreachable) is tried again once it can.
   const canTakeQuoteNow = settledConversationId === conversationId && !inputDisabled;
   useEffect(() => {
-    if (canTakeQuoteNow) retryGadgetComposerQuotes();
+    if (canTakeQuoteNow) retrySpaceComposerQuotes();
   }, [canTakeQuoteNow]);
-  // Shown in a full screen gadget's popover (by Reply or its draft badge), it takes focus; not on
+  // Shown in a full screen space's popover (by Reply or its draft badge), it takes focus; not on
   // phones, where that would raise the keyboard.
   useEffect(() => {
     if (portalTarget === null || isMobileRef.current) return;
@@ -4555,7 +4552,7 @@ function ComposerImpl(
       dismissBtwSidechat();
       return;
     }
-    // Over a full screen gadget, Esc closes the composer's popover; the draft stays.
+    // Over a full screen space, Esc closes the composer's popover; the draft stays.
     if (e.key === "Escape" && onEscape) {
       e.preventDefault();
       onEscape();
@@ -4642,7 +4639,7 @@ function ComposerImpl(
     <form
       ref={composerFormRef}
       onSubmit={handleSubmit}
-      // Over a full screen gadget, Escape from any of the composer's own controls closes its
+      // Over a full screen space, Escape from any of the composer's own controls closes its
       // popover; the editor and the composer's menus take Escape first.
       onCompositionStart={() => {
         formComposingRef.current = true;

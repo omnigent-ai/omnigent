@@ -107,7 +107,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "project_repository_creation": True,
         "quick_pick_palette": False,
         "workspace_sidebar_v2": False,
-        "gadgets": False,
+        "spaces": False,
         # Off: it follows workspace_sidebar_v2 while no deployment names it.
         "floating_panes": False,
         "session_orchestration": True,
@@ -122,14 +122,14 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "factory": False,
     }
     assert data["sibling_sessions"] is True
-    # Gadgets are off: the top-level capabilities the web reads say so too.
-    assert data["gadgets"] is False
-    assert data["gadget_sharing"] is False
-    assert data["gadget_copy"] is False
-    assert data["gadget_templates"] is False
-    assert data["gadget_shared_listing"] is True
-    assert data["gadget_template_links"] is False
-    assert data["gadget_shared_list"] is False
+    # Spaces are off: the top-level capabilities the web reads say so too.
+    assert data["spaces"] is False
+    assert data["space_sharing"] is False
+    assert data["space_copy"] is False
+    assert data["space_templates"] is False
+    assert data["space_shared_listing"] is True
+    assert data["space_template_links"] is False
+    assert data["space_shared_list"] is False
     # Compatibility field for frontend builds predating the nested map.
     assert data["harness_install_enabled"] is False
     # installable_harnesses is the allowlist the SPA offers setup for; blank

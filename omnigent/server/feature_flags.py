@@ -20,7 +20,8 @@ _logger = logging.getLogger(__name__)
 FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
 # Features made unconditional; leftover names or ``-name`` kill switches are ignored.
-_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui"})
+# ``gadgets`` was renamed to ``spaces``; the old name never enables anything.
+_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "gadgets"})
 
 
 class Feature(StrEnum):
@@ -66,7 +67,7 @@ class Feature(StrEnum):
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
     FLOATING_PANES = "floating_panes"
-    GADGETS = "gadgets"
+    SPACES = "spaces"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
@@ -361,8 +362,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
-        feature=Feature.GADGETS,
-        description="Gadgets: agent-built web apps beside sessions, their routes and agent tools",
+        feature=Feature.SPACES,
+        description="Spaces: agent-built web apps beside sessions, their routes and agent tools",
         owner="server",
         review_by_release="0.27.0",
     ),

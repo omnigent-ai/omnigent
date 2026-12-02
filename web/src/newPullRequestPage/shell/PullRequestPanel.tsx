@@ -4176,9 +4176,10 @@ export function PullRequestPanelDetails({
     account: headerAccountFor({
       conversationId,
       sessionFree,
-      prUrl: pr.url,
+      prUrl: requestedPrUrl,
       repository,
       info: data,
+      standIn: info.isPlaceholderData,
     }),
     selectedPrUrl: data.selected_pr_url ?? null,
     titleEditable: canEdit && editCapabilities.details,

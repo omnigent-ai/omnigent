@@ -97,7 +97,7 @@ function useSessionControlSlot(
 
 /**
  * Renders a composer control where it is offered: the session's `popoverSlot` while the full
- * screen gadget's popover is open, the mobile header on mobile, else in place.
+ * screen space's popover is open, the mobile header on mobile, else in place.
  */
 export function MobileHeaderControlPortal({
   sessionId,
