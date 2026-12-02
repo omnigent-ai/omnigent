@@ -346,8 +346,11 @@ def marks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 async def _turn_end(session_id: str, db_uri: str) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.get_conversation(session_id)
+    assert conversation is not None
     await session_hooks.notify_stored_turn_end(
-        session_id, "completed", SqlAlchemyConversationStore(db_uri)
+        session_id, "completed", conversations, before_position=conversation.next_position
     )
     assert session_hooks.flush_session_hooks()
 
@@ -412,9 +415,7 @@ async def test_a_refused_hook_write_is_logged_counted_and_dropped(
     app.state.factory.start_beta_hooks()
     caplog.set_level(logging.WARNING)
     for _ in range(2):
-        await session_hooks.notify_stored_turn_end(
-            session_id, "completed", SqlAlchemyConversationStore(db_uri)
-        )
+        await _turn_end(session_id, db_uri)
     assert session_hooks.flush_session_hooks()
     assert dict(hooks.REFUSED) == {"BetaCapError": 2}
     assert sum("refused and dropped" in record.getMessage() for record in caplog.records) == 2
@@ -484,7 +485,7 @@ async def test_gated_off_no_beta_route_tool_or_hook_queries_or_acts(
         assert conversation is not None
         session_hooks.notify_cost_delta(conversation, None, 0.25)
         await session_hooks.notify_stored_turn_end(
-            session_id, "completed", SqlAlchemyConversationStore(db_uri)
+            session_id, "completed", conversations, before_position=conversation.next_position
         )
         assert session_hooks.flush_session_hooks()
     assert not any("beta_factory_" in statement for statement in statements)
