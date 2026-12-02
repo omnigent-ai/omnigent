@@ -104,6 +104,7 @@ from omnigent.server._elicitation_registry import (
     _PreResolvedHarnessElicitation,
 )
 from omnigent.server.agent_session_scope import (
+    agent_scope_enabled,
     require_session_events,
     require_session_scope,
     visible_sessions,
@@ -4556,6 +4557,10 @@ def register_events_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        if agent_scope_enabled(request):
+            await asyncio.to_thread(
+                request.app.state.agent_session_scope.require_subtree, request, session_id
+            )
         # Capture relay IDs before subtree deletion removes parent links.
         descendant_ids = await _best_effort_stop(session_id, conversation_store, runner_router)
         # Runner-side resource cleanup is best-effort: if the bound

@@ -211,9 +211,22 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled
         assert set(costs) == expected_ids
         assert costs[parent.id] == total
 
+    from unittest.mock import AsyncMock
+
     from omnigent.runtime import session_stream
     from omnigent.server.routes.sessions import routes_events
     from tests.server.integration.test_sessions_permissions import _end_stream_via_close
+
+    with monkeypatch.context() as deletion:
+        stop = AsyncMock()
+        deletion.setattr(routes_events, "_best_effort_stop", stop)
+        refused = await client.delete(f"/v1/sessions/{parent.id}", headers=agent)
+        assert refused.status_code == 404, refused.text
+        stop.assert_not_called()
+        assert all(
+            conversations.get_conversation(child) is not None for child in children.values()
+        )
+        assert conversations.get_conversation(parent.id) is not None
 
     # The snapshot filters before preview reads; live deltas use the same policy.
     monkeypatch.setattr(
