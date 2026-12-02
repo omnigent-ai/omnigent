@@ -6166,6 +6166,61 @@ async def test_retained_automation_target_is_checked_before_and_during_update(
         assert (await auth_client.get(url, headers=_headers())).json() == before
 
 
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("operation", ["create", "clone", "update", "run", "retarget"])
+async def test_scoped_agents_cannot_schedule_new_session_automations(
+    auth_app, auth_client, db_uri, operation, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    project_id = await _make_project(auth_client, "Agent project")
+    other_project = await _make_project(auth_client, "Other project")
+    headers = _agent_headers(db_uri)
+    source = headers[ORCHESTRATION_SOURCE_HEADER]
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(source, project_id)
+    target = _owned_session(db_uri, project_id=project_id)
+    task_id = await _create_task(
+        auth_client,
+        **({"session_mode": "continue", "session_id": target} if operation == "retarget" else {}),
+    )
+    url = f"/v1/scheduled-tasks/{task_id}"
+    before = (await auth_client.get(url, headers=_headers())).json()
+    trigger = AsyncMock()
+    monkeypatch.setattr(auth_app.state.scheduled_task_scheduler, "run_now", trigger)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    if operation == "create":
+        response = await auth_client.post(
+            "/v1/scheduled-tasks", json=_create_body(project_id=other_project), headers=headers
+        )
+    elif operation in {"clone", "run"}:
+        response = await auth_client.post(f"{url}/{operation}", headers=headers)
+    else:
+        response = await auth_client.patch(
+            url,
+            json={"project_id": None} if operation == "update" else {"session_mode": "new"},
+            headers=headers,
+        )
+    assert response.status_code == 403, response.text
+    assert "continue a session" in response.text
+    trigger.assert_not_called()
+    assert (await auth_client.get(url, headers=_headers())).json() == before
+    tasks = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()[
+        "scheduled_tasks"
+    ]
+    assert [task["id"] for task in tasks] == [task_id]
+
+    # A scoped caller can still create an automation bound to its project's session.
+    continued = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(session_mode="continue", session_id=target),
+        headers=headers,
+    )
+    assert continued.status_code == 200, continued.text
+    assert continued.json()["session_id"] == target
+
+
 @_SHARING
 @pytest.mark.parametrize(
     "field",
