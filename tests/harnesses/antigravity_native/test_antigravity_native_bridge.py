@@ -2150,8 +2150,30 @@ def test_seed_isolated_agy_home_leaves_malformed_settings_untouched(
     assert iso_settings.read_text(encoding="utf-8") == raw_content
 
 
+@pytest.mark.parametrize(
+    "real_state",
+    [
+        pytest.param(
+            {
+                "consumerOnboardingComplete": True,
+                "enterpriseOnboardingComplete": True,
+                "onboardingComplete": True,
+                "previousAuthMethod": "gcp",
+            },
+            id="enterprise",
+        ),
+        pytest.param(
+            {
+                "consumerOnboardingComplete": True,
+                "enterpriseOnboardingComplete": False,
+                "onboardingComplete": True,
+            },
+            id="consumer",
+        ),
+    ],
+)
 def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_state: dict[str, object]
 ) -> None:
     """The user's real onboarding marker is copied over the synthetic default.
 
@@ -2163,12 +2185,6 @@ def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
     fake_home = tmp_path / "real-home"
     real_marker = fake_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
     real_marker.parent.mkdir(parents=True)
-    real_state = {
-        "consumerOnboardingComplete": True,
-        "enterpriseOnboardingComplete": True,
-        "onboardingComplete": True,
-        "previousAuthMethod": "gcp",
-    }
     real_marker.write_text(json.dumps(real_state), encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
 
@@ -2178,6 +2194,57 @@ def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
 
     iso_marker = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "cache" / "onboarding.json"
     assert json.loads(iso_marker.read_text(encoding="utf-8")) == real_state
+
+
+@pytest.mark.parametrize(
+    ("real_content", "preserved"),
+    [
+        pytest.param(
+            json.dumps(
+                {
+                    "consumerOnboardingComplete": False,
+                    "enterpriseOnboardingComplete": False,
+                    "onboardingComplete": False,
+                    "previousAuthMethod": "api_key",
+                }
+            ),
+            {"previousAuthMethod": "api_key"},
+            id="all-flags-false",
+        ),
+        pytest.param("{}", {}, id="empty-object"),
+        pytest.param("[]", {}, id="non-object"),
+        pytest.param("{not json", {}, id="corrupt"),
+    ],
+)
+def test_seed_isolated_agy_home_completes_unfinished_real_onboarding_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    real_content: str,
+    preserved: dict[str, object],
+) -> None:
+    """A real marker without a completed flow cannot reopen the first-run wizard.
+
+    agy writes an all-false marker when it runs authenticated before onboarding
+    finishes; copied verbatim, every session stopped at the color-scheme picker.
+    """
+    fake_home = tmp_path / "real-home"
+    real_marker = fake_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+    real_marker.parent.mkdir(parents=True)
+    real_marker.write_text(real_content, encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_marker = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "cache" / "onboarding.json"
+    assert json.loads(iso_marker.read_text(encoding="utf-8")) == {
+        **preserved,
+        "consumerOnboardingComplete": True,
+        "enterpriseOnboardingComplete": True,
+        "onboardingComplete": True,
+    }
+    assert real_marker.read_text(encoding="utf-8") == real_content
 
 
 def test_seed_isolated_agy_home_tolerates_absent_real_settings_json(
