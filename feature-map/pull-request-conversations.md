@@ -65,7 +65,12 @@ together in Comments.
   provider, or else to the one linked repo whose PR numbers it falls near (half
   the lowest to twice the highest), and stay text when two repos could be meant.
   All of them stay text in tool output, code, existing links and after an
-  escaped `#`. Full PR URLs link as before.
+  escaped `#`. Full PR URLs link as before. For the session's owner, a reference to a PR the
+  session doesn't link (`owner/repo#12`, a `PR 1234` guessed by number range, or a full PR URL)
+  is followed by a **Link <repo>#<n> to this session** icon button, shown on hover, focus or
+  touch, that links it and confirms with a toast; it is greyed with the reason while the
+  session's host is away, and absent for editors, viewers, archived sessions, side chats and
+  sub-agents.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -185,6 +190,10 @@ checkout, send `See #4242 and acme/lib#7` and have the agent repeat it; both lin
 to github.com when the session links #4242. A number the session doesn't link
 stays text. With #4242 linked, have the agent write "PR 4243": it links to pull
 4243 in #4242's repo by number range. Repeat in a side chat and through /btw.
+As the owner, hover `acme/lib#7`: the link icon after it reads "Link acme/lib#7 to this
+session"; click it, see the toast, and the PR appears in the Pull Requests list. A viewer of
+the shared session sees no icon. Component coverage is in
+`web/src/components/blocks/ChatMarkdown.prLinkAction.test.tsx`.
 
 ## Gotchas
 

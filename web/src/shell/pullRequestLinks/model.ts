@@ -8,6 +8,8 @@ import {
   isDeviceReadProvider,
 } from "@/lib/codeHosts";
 import { SESSION_PULL_REQUEST_LIMIT_REASON } from "@/lib/sessionPullRequestMembership";
+import type { Session } from "@/lib/types";
+import type { PullRequestLinkOutcome, PullRequestLinkState } from "@/store/pullRequestAttach";
 import {
   AVAILABLE,
   type CommandAvailability,
@@ -59,4 +61,51 @@ export function linkToSessionAvailability(facts: LinkToSessionFacts): CommandAva
     return unavailableBecause(facts.hostUnavailableReason);
   }
   return AVAILABLE;
+}
+
+/**
+ * Whether chat offers to link the PRs it mentions to this session. Not to an archived one, and
+ * not from a sub-agent's or side chat's transcript, where the session to link to is unclear.
+ */
+export function chatOffersPullRequestLinks(
+  session: Pick<Session, "archived" | "parentSessionId" | "kind" | "sideChatParentId">,
+): boolean {
+  return (
+    !session.archived &&
+    session.parentSessionId == null &&
+    session.kind !== "sub_agent" &&
+    session.sideChatParentId == null
+  );
+}
+
+/**
+ * Whether a PR mentioned in chat shows its link button: once the session's list says it isn't
+ * linked, and while its own link runs, since the link shows the PR as linked at once.
+ */
+export function chatShowsLinkButton(facts: {
+  membershipKnown: boolean;
+  linked: boolean;
+  state: PullRequestLinkState;
+}): boolean {
+  if (facts.state.status === "pending") return true;
+  if (!facts.membershipKnown || facts.linked) return false;
+  // The server refused this user; trying again can't help.
+  return !(facts.state.status === "failed" && facts.state.refused);
+}
+
+/** What a toast says once a link from chat ends; nothing when a newer change took over. */
+export function chatLinkOutcomeMessage(
+  outcome: PullRequestLinkOutcome | null,
+  label: string,
+): string | null {
+  switch (outcome?.status) {
+    case "linked":
+      return `Linked ${label} to this session`;
+    case "failed":
+      return `Couldn’t link ${label}: ${outcome.message}`;
+    case "busy":
+      return LINK_PENDING_REASON;
+    default:
+      return null;
+  }
 }

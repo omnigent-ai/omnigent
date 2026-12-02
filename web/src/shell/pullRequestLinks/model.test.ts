@@ -4,6 +4,8 @@ import { AVAILABLE, HIDDEN, unavailableBecause } from "@/store/paletteCommands";
 
 import {
   ALREADY_LINKED_REASON,
+  chatLinkOutcomeMessage,
+  chatShowsLinkButton,
   type LinkToSessionFacts,
   linkToSessionAvailability,
   chatPullRequestTarget,
@@ -74,5 +76,56 @@ describe("linkToSessionAvailability", () => {
     ],
   ])("when the session %s", (_label, facts, expected) => {
     expect(linkToSessionAvailability({ ...ready, ...facts })).toEqual(expected);
+  });
+});
+
+describe("chatShowsLinkButton", () => {
+  const idle = { status: "idle" } as const;
+  it.each([
+    ["an unlinked PR", { membershipKnown: true, linked: false, state: idle }, true],
+    [
+      "before the session's list answers",
+      { membershipKnown: false, linked: false, state: idle },
+      false,
+    ],
+    ["a linked PR", { membershipKnown: true, linked: true, state: idle }, false],
+    // The link shows the PR as linked at once; the button stays to show it running.
+    [
+      "its own link, running",
+      { membershipKnown: true, linked: true, state: { status: "pending" } },
+      true,
+    ],
+    [
+      "a failed link, to try again",
+      { membershipKnown: true, linked: false, state: { status: "failed", message: "No." } },
+      true,
+    ],
+    [
+      "a link the server refused this user",
+      {
+        membershipKnown: true,
+        linked: false,
+        state: { status: "failed", message: "No.", refused: true },
+      },
+      false,
+    ],
+  ] as const)("for %s", (_label, facts, shown) => {
+    expect(chatShowsLinkButton(facts)).toBe(shown);
+  });
+});
+
+describe("chatLinkOutcomeMessage", () => {
+  it.each([
+    [
+      { status: "linked", url: "https://github.com/acme/app/pull/12" },
+      "Linked acme/app#12 to this session",
+    ],
+    [{ status: "failed", message: "Not found." }, "Couldn’t link acme/app#12: Not found."],
+    [{ status: "busy" }, LINK_PENDING_REASON],
+    // A newer change to the PR took over and speaks for itself.
+    [{ status: "overtaken" }, null],
+    [null, null],
+  ] as const)("for %j", (outcome, message) => {
+    expect(chatLinkOutcomeMessage(outcome, "acme/app#12")).toBe(message);
   });
 });

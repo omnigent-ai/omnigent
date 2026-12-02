@@ -70,6 +70,8 @@ import {
 import { resolveChatFilePath, useWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
 import { usePullRequestInfoSnapshot } from "@/hooks/usePullRequests";
 import { showToast } from "@/components/ui/toast";
+import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { LinkablePullRequestReference } from "./ChatPullRequestLinkAction";
 
 // Streamdown hands each component override the source hast node alongside the
 // element's own props. Overrides here spread their props onto a DOM element, so
@@ -368,6 +370,7 @@ function WorkspaceFileLink({
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
   const { root, home } = useWorkspacePaths();
+  const offersPullRequestLinks = useContext(OffersPullRequestLinksContext);
 
   if (!path) {
     const pullRequestRef = parsePullRequestRefHref(href);
@@ -400,6 +403,9 @@ function WorkspaceFileLink({
     // popup fallback so a click still works where new tabs can't open.
     const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
     const pullRequest = githubPullRequest(rebased);
+    const linkablePullRequest = offersPullRequestLinks
+      ? (parseCodeHostPullRequestUrl(href)?.url ?? null)
+      : null;
     const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
     const link = (
       <a
@@ -424,6 +430,13 @@ function WorkspaceFileLink({
         )}
       </a>
     );
+    if (linkablePullRequest) {
+      return (
+        <LinkablePullRequestReference url={linkablePullRequest}>
+          {link}
+        </LinkablePullRequestReference>
+      );
+    }
     if (!video) return link;
     return (
       <>
@@ -537,6 +550,9 @@ function WorkspaceFileLink({
   );
 }
 
+/** Whether this text offers to link the PRs it mentions: where it links `#1234` too. */
+const OffersPullRequestLinksContext = createContext(false);
+
 /** The element after a message's text that holds its video players. */
 const MessageVideoRowContext = createContext<HTMLElement | null>(null);
 
@@ -561,21 +577,23 @@ function PullRequestRefLink({
   const url = data ? pullRequestRefUrl(pullRequestRef, data) : null;
   if (!url) return <span className={className}>{children}</span>;
   return (
-    <a
-      {...props}
-      href={url}
-      target="_blank"
-      rel="noopener noreferrer"
-      className={cn(STREAMDOWN_LINK_CLASS, className)}
-      title={title ?? url}
-      data-streamdown="link"
-      onClick={(event) => {
-        props.onClick?.(event);
-        followLinkWithPopupFallback(event, url, fileViewerConversationId);
-      }}
-    >
-      <PullRequestLinkLabel>{children}</PullRequestLinkLabel>
-    </a>
+    <LinkablePullRequestReference url={url}>
+      <a
+        {...props}
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={cn(STREAMDOWN_LINK_CLASS, className)}
+        title={title ?? url}
+        data-streamdown="link"
+        onClick={(event) => {
+          props.onClick?.(event);
+          followLinkWithPopupFallback(event, url, fileViewerConversationId);
+        }}
+      >
+        <PullRequestLinkLabel>{children}</PullRequestLinkLabel>
+      </a>
+    </LinkablePullRequestReference>
   );
 }
 
@@ -977,19 +995,21 @@ export function FilePathAwareMessageResponse({
 
   return (
     <MessageVideoRowContext.Provider value={videoRow}>
-      <MessageResponse
-        // Streamdown's memo ignores plugin changes, so a command published after
-        // the first render needs a fresh tree.
-        key={leadingCommand}
-        {...props}
-        components={components}
-        remarkPlugins={remarkPlugins}
-        markFileLinks
-        // The shown text can trail the latest by one interval after the stream ends.
-        isStreaming={isStreaming || throttledText !== normalizedText}
-      >
-        {isString ? throttledText : children}
-      </MessageResponse>
+      <OffersPullRequestLinksContext.Provider value={linkPullRequestRefs}>
+        <MessageResponse
+          // Streamdown's memo ignores plugin changes, so a command published after
+          // the first render needs a fresh tree.
+          key={leadingCommand}
+          {...props}
+          components={components}
+          remarkPlugins={remarkPlugins}
+          markFileLinks
+          // The shown text can trail the latest by one interval after the stream ends.
+          isStreaming={isStreaming || throttledText !== normalizedText}
+        >
+          {isString ? throttledText : children}
+        </MessageResponse>
+      </OffersPullRequestLinksContext.Provider>
       {/* Several videos scroll sideways instead of stacking. */}
       <div
         ref={setVideoRow}

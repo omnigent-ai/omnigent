@@ -22,6 +22,7 @@ import {
 import { HIDDEN, type CommandAvailability } from "@/store/paletteCommands";
 import {
   linkPullRequestAttempt,
+  type PullRequestLinkOutcome,
   type PullRequestLinkState,
   pullRequestLinkState,
   usePullRequestAttachStore,
@@ -60,11 +61,13 @@ function useCachedSessionInfo(sessionId: string): PullRequestInfo | undefined {
 
 /** Linking any of a session's PRs: one PR's answer at a time, for a list that offers it per row. */
 export interface SessionPullRequestLinker {
+  /** Whether either list has answered, so `linkedOf` saying no means not linked. */
+  membershipKnown: boolean;
   linkedOf: (url: string) => boolean;
   availabilityOf: (url: string) => CommandAvailability;
   stateOf: (url: string) => PullRequestLinkState;
-  /** Link it now, with no picker; does nothing while it can't run. */
-  link: (url: string) => void;
+  /** Link it now, with no picker; resolves with null, doing nothing, while it can't run. */
+  link: (url: string) => Promise<PullRequestLinkOutcome | null>;
 }
 
 /**
@@ -120,16 +123,17 @@ export function useSessionPullRequestLinker(
   const availableRef = useRef(availabilityOf);
   availableRef.current = availabilityOf;
   const link = useCallback(
-    (url: string) => {
-      if (!availableRef.current(url).available) return;
+    async (url: string) => {
+      if (!availableRef.current(url).available) return null;
       // The attempt lives in the store, so its state outlasts this view.
-      void linkPullRequestAttempt(sessionId, url, (target) => latestAttach.current(target));
+      return linkPullRequestAttempt(sessionId, url, (target) => latestAttach.current(target));
     },
     [sessionId],
   );
+  const membershipKnown = storedRead.data !== undefined || live !== undefined;
   return useMemo(
-    () => ({ linkedOf, availabilityOf, stateOf, link }),
-    [linkedOf, availabilityOf, stateOf, link],
+    () => ({ membershipKnown, linkedOf, availabilityOf, stateOf, link }),
+    [membershipKnown, linkedOf, availabilityOf, stateOf, link],
   );
 }
 
@@ -142,7 +146,7 @@ export function useLinkToSession(sessionId: string, url: string | null): LinkToS
     [linker, url],
   );
   const link = useCallback(() => {
-    if (url !== null) linker.link(url);
+    if (url !== null) void linker.link(url);
   }, [linker, url]);
   return { linked, availability, state, link };
 }

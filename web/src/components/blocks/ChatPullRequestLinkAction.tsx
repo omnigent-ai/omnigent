@@ -1,0 +1,130 @@
+// A small button after a PR mentioned in chat that the session doesn't link yet, which links
+// it. Only the session's owner sees it: the server lets no one else change its PRs.
+
+import { useQueryClient } from "@tanstack/react-query";
+import { AlertCircleIcon, LinkIcon, Loader2Icon } from "lucide-react";
+import type React from "react";
+import { useContext } from "react";
+
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { showToast } from "@/components/ui/toast";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCanChangePullRequests } from "@/hooks/usePermissions";
+import { pullRequestInfoQueryKey } from "@/hooks/usePullRequests";
+import { useSession } from "@/hooks/useSession";
+import { isTempConvId } from "@/lib/tempConversationId";
+import { cn } from "@/lib/utils";
+import { pullRequestShortLabel } from "@/shell/attachPullRequestItems";
+import { useFileViewerConversationId } from "@/shell/FileViewerContext";
+import {
+  chatLinkOutcomeMessage,
+  chatOffersPullRequestLinks,
+  chatShowsLinkButton,
+} from "@/shell/pullRequestLinks/model";
+import { useSessionPullRequestLinker } from "@/shell/pullRequestLinks/useLinkToSession";
+
+/** A PR link in chat, followed by its link button where the session doesn't link it. */
+export function LinkablePullRequestReference({
+  url,
+  children,
+}: {
+  url: string;
+  children: React.ReactNode;
+}) {
+  // A side chat's PRs could belong to it or to its parent, so it offers none.
+  const scoped = useContext(ConversationScopeContext);
+  const sessionId = useFileViewerConversationId();
+  const offered = scoped === null && !!sessionId && !isTempConvId(sessionId);
+  // The wrapper stays put whether or not the button shows, so the link never remounts.
+  return (
+    <span className="group/prref">
+      {children}
+      {offered && <SessionLinkGate sessionId={sessionId} url={url} />}
+    </span>
+  );
+}
+
+function SessionLinkGate({ sessionId, url }: { sessionId: string; url: string }) {
+  const { session } = useSession(sessionId);
+  if (!session || !chatOffersPullRequestLinks(session)) return null;
+  return <OwnerLinkGate sessionId={sessionId} url={url} />;
+}
+
+function OwnerLinkGate({ sessionId, url }: { sessionId: string; url: string }) {
+  return useCanChangePullRequests(sessionId) ? (
+    <ChatPullRequestLinkButton sessionId={sessionId} url={url} />
+  ) : null;
+}
+
+function ChatPullRequestLinkButton({ sessionId, url }: { sessionId: string; url: string }) {
+  const queryClient = useQueryClient();
+  const linker = useSessionPullRequestLinker(sessionId);
+  const state = linker.stateOf(url);
+  if (
+    !chatShowsLinkButton({
+      membershipKnown: linker.membershipKnown,
+      linked: linker.linkedOf(url),
+      state,
+    })
+  ) {
+    return null;
+  }
+  const label = pullRequestShortLabel(url, "#");
+  const action = `Link ${label} to this session`;
+  const availability = linker.availabilityOf(url);
+  const pending = state.status === "pending";
+  const failed = state.status === "failed";
+  const runnable = !pending && availability.available;
+  const tooltip =
+    state.status === "failed"
+      ? `Couldn’t link: ${state.message}`
+      : pending
+        ? `Linking ${label} to this session…`
+        : availability.available
+          ? action
+          : availability.reason;
+  const Icon = pending ? Loader2Icon : failed ? AlertCircleIcon : LinkIcon;
+  const linkAndReport = async () => {
+    const outcome = await linker.link(url);
+    // Chat resolves bare `#N` from its own copy of the session's PRs, which the link doesn't refresh.
+    if (outcome?.status === "linked") {
+      void queryClient.invalidateQueries({
+        queryKey: pullRequestInfoQueryKey(sessionId),
+        exact: true,
+      });
+    }
+    const message = chatLinkOutcomeMessage(outcome, label);
+    if (message) showToast(message);
+  };
+  return (
+    // Tests and stories render chat without the app root's provider.
+    <TooltipProvider>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            aria-label={action}
+            aria-disabled={!runnable || undefined}
+            aria-busy={pending || undefined}
+            data-link-phase={pending ? "linking" : failed ? "failed" : "idle"}
+            onClick={runnable ? () => void linkAndReport() : undefined}
+            className={cn(
+              // Space is kept for it, so the text doesn't move when it appears on hover; no text
+              // of its own, so selecting or copying the PR's number never takes it along.
+              "ml-[0.15em] inline-flex size-[1.1em] select-none items-center justify-center rounded-sm align-[-0.2em] text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+              // Hidden buttons don't take a click; touch screens never hover, so they always show it.
+              "pointer-events-none opacity-0 group-hover/prref:pointer-events-auto group-hover/prref:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100",
+              (pending || failed) && "pointer-events-auto opacity-100",
+              runnable ? "cursor-pointer hover:bg-muted hover:text-foreground" : "cursor-default",
+              !runnable && !pending && !failed && "text-muted-foreground/50",
+              failed && "text-destructive",
+            )}
+          >
+            <Icon aria-hidden className={cn("size-[0.85em]", pending && "animate-spin")} />
+          </button>
+        </TooltipTrigger>
+        <TooltipContent>{tooltip}</TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
