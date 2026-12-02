@@ -156,6 +156,9 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:
         """Replace the project's stages, moving removed stages' tickets (Editor or more)."""
         factory = factory_for(request, caller.user_id)
+        await asyncio.to_thread(
+            factory.require_coordination, caller.source_session_id, "Editing stages"
+        )
         stages = await asyncio.to_thread(
             factory.settings.update_stages,
             caller.project.id,

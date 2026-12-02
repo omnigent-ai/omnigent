@@ -9,6 +9,7 @@ import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch as mock_patch
 
 import httpx
 import pytest
@@ -206,9 +207,14 @@ async def test_deleting_a_factory_project_removes_its_data_first(
     with monkeypatch.context() as patch:
         patch.setattr(app.state.factory.beta, "delete_project", unavailable)
         try:
-            response = await asyncio.wait_for(
-                client.delete(f"/v1/projects/{project_id}"), timeout=1
-            )
+            tickets = app.state.factory.tickets
+            with mock_patch.object(
+                tickets, "delete_project_tickets", wraps=tickets.delete_project_tickets
+            ) as delete:
+                response = await asyncio.wait_for(
+                    client.delete(f"/v1/projects/{project_id}"), timeout=1
+                )
+                assert delete.call_count == 1
         finally:
             release.set()
     assert not called

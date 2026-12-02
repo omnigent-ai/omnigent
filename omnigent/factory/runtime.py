@@ -713,7 +713,7 @@ class FactoryRuntime:
         if FACTORY_CONFIG_KEY not in project.config or not self._enabled_for(project.user_id):
             return True
         for _ in range(PROJECT_DELETE_MAX_BATCHES):
-            if not self.tickets.delete_project_tickets(project.id):
+            if not self.tickets.delete_project_tickets(project.id).has_more:
                 break
         else:
             if self.tickets.list_tickets(project.id, limit=1).items:
