@@ -391,6 +391,9 @@ async def scope_session_create(connection: HTTPConnection, body: Any) -> None:
             explicit_project,
         )
         if not explicit_project:
+            # Execution children follow their parent's filing when it changes.
+            if body.parent_session_id:
+                body.project_id = None
             body.model_fields_set.discard("project_id")
 
 
