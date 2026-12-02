@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from collections.abc import Iterator
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import SqlProjectShare, current_workspace_id, workspace_scope
+from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store
 from omnigent.factory.identity_store import (
@@ -20,8 +21,6 @@ from omnigent.factory.identity_store import (
     SESSION_OVERRIDE_KEYS,
     SqlAlchemyProjectIdentityStore,
 )
-from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.stores.project_store.access import LEVEL_MANAGE
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 OWNER = "owner@example.com"
@@ -51,28 +50,6 @@ def store(db_uri: str) -> SqlAlchemyProjectIdentityStore:
 def project(db_uri: str) -> str:
     project_id = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project_id, "Board", OWNER)
-    return project_id
-
-
-@pytest.fixture
-def managed_project(db_uri: str, store: SqlAlchemyProjectIdentityStore) -> str:
-    """A Factory project where MANAGER holds a stored MANAGE share, as sharing stores it."""
-    project_id = uuid.uuid4().hex
-    SqlAlchemyProjectStore(db_uri).create(project_id, "Managed", OWNER)
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project_id, actor_user_id=OWNER, changes={"enabled": True}
-    )
-    with store._engine.begin() as connection:
-        connection.execute(
-            sa.insert(SqlProjectShare).values(
-                workspace_id=current_workspace_id(),
-                project_id=project_id,
-                user_id=MANAGER,
-                level=LEVEL_MANAGE,
-                created_at=0,
-                created_by=OWNER,
-            )
-        )
     return project_id
 
 
@@ -246,9 +223,8 @@ def test_only_model_effort_cost_and_routing_are_open_to_managers() -> None:
 
 @pytest.mark.parametrize(("key", "value"), sorted(PLACEMENT_AND_TOOL_OVERRIDES.items()))
 def test_a_manager_cant_set_placement_or_tool_overrides(
-    store: SqlAlchemyProjectIdentityStore, managed_project: str, key: str, value: Any
+    store: SqlAlchemyProjectIdentityStore, project: str, key: str, value: Any
 ) -> None:
-    project = managed_project
     _refused(
         ErrorCode.FORBIDDEN,
         store.create_identity,
@@ -287,9 +263,8 @@ def test_a_manager_cant_set_placement_or_tool_overrides(
 
 
 def test_a_manager_still_sets_model_effort_cost_and_routing(
-    store: SqlAlchemyProjectIdentityStore, managed_project: str
+    store: SqlAlchemyProjectIdentityStore, project: str
 ) -> None:
-    project = managed_project
     tuned = store.create_identity(
         project, actor_user_id=MANAGER, name="Tuned", session_overrides=MANAGER_OVERRIDES
     )
@@ -379,6 +354,15 @@ def test_listing_pages_by_creation_and_deletes_run_in_batches(
         cursor = page.next_cursor
     assert [identity_id for page in pages for identity_id in page] == [i.id for i in expected]
 
+    for timestamp in ("²", "1" * 30, str(2**63)):
+        _refused(
+            ErrorCode.INVALID_INPUT,
+            store.list_identities,
+            project,
+            after=f"{timestamp}:{made[0].id}",
+        )
+    assert store.list_identities(project, after=f"{2**63 - 1}:{made[0].id}").items == []
+
     worker = made[1]
     session_id = uuid.uuid4().hex
     assert store.set_active_session(project, worker.id, session_id) is True
@@ -391,7 +375,26 @@ def test_listing_pages_by_creation_and_deletes_run_in_batches(
     other = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(other, "Other", OWNER)
     store.ensure_lead(other, actor_user_id=OWNER)
-    assert store.delete_project_identities(project) == 5
+    batch_limits: list[int | None] = []
+    batch_sizes: list[int] = []
+
+    def record_batch(
+        conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool
+    ) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            assert context.compiled is not None
+            limit = context.compiled.statement._limit_clause
+            batch_limits.append(limit.value if limit is not None else None)
+        elif statement.lstrip().upper().startswith("DELETE"):
+            batch_sizes.append(cursor.rowcount)
+
+    sa.event.listen(store._engine, "after_cursor_execute", record_batch)
+    try:
+        assert store.delete_project_identities(project) == 5
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", record_batch)
+    assert batch_limits == [2, 2, 2]
+    assert batch_sizes == [2, 2, 1]
     assert store.list_identities(project).items == []
     assert len(store.list_identities(other).items) == 1
 
@@ -422,15 +425,28 @@ def test_every_read_names_a_key_or_carries_a_limit(
     try:
         identity = store.create_identity(project, actor_user_id=OWNER, name="Bounded")
         store.update_identity(project, identity.id, actor_user_id=OWNER, name="Still bounded")
+        store.get_identity(project, identity.id)
         store.list_identities(project)
     finally:
         sa.event.remove(store._engine, "before_cursor_execute", record)
-    unbounded = [
-        statement
-        for statement in statements
-        if "LIMIT" not in statement.upper() and "WHERE" not in statement.upper()
-    ]
-    assert statements and not unbounded
+    for statement in statements:
+        if "LIMIT" in statement.upper():
+            continue
+        # A project predicate alone still scans all of its identities. An unlimited
+        # read must name every column of the table's primary key with equality.
+        table = re.search(r"\bFROM (\w+)\b", statement, re.IGNORECASE)
+        assert table is not None, statement
+        table_name = table.group(1)
+        keys = (
+            ("workspace_id", "project_id", "id")
+            if table_name == "project_identities"
+            else ("workspace_id", "id")
+        )
+        where = statement.upper().split("WHERE", 1)[-1]
+        assert all(
+            re.search(rf"\b{table_name}\.{key}\s*=\s*", where, re.IGNORECASE) for key in keys
+        ), statement
+    assert statements
 
 
 @pytest.fixture(autouse=True)

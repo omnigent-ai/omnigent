@@ -14,6 +14,7 @@ the locked project row. Callers check who may act before calling it.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -371,7 +372,11 @@ class SqlAlchemyProjectIdentityStore:
         if after is not None:
             created_at, _, last_id = after.partition(":")
             cursor_id = parse_id(last_id)
-            if not created_at.isdigit() or cursor_id is None:
+            if (
+                re.fullmatch(r"[0-9]{1,19}", created_at) is None
+                or int(created_at) > 2**63 - 1
+                or cursor_id is None
+            ):
                 raise _invalid("malformed cursor")
             stmt = stmt.where(
                 keyset_after(

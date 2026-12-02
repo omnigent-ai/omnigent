@@ -5,18 +5,21 @@ replace and ignores a client-supplied value, so only this module writes it. A wr
 changes only the keys it names and keeps the rest, including keys this version
 doesn't know, so a newer server's settings survive an older one's write.
 
-A project is a Factory project only once its owner turns ``enabled`` on.
+A project is a Factory project only when ``enabled`` is true and its reserved
+Lead row exists. Callers share one settings snapshot for each project read.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
-from omnigent.db.db_models import SqlProject, current_workspace_id
+from omnigent.db.db_models import SqlProject, SqlProjectIdentity, current_workspace_id
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -25,7 +28,12 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.identity_store import insert_lead_if_missing, parse_id
+from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    SqlAlchemyProjectIdentityStore,
+    insert_lead_if_missing,
+    parse_id,
+)
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.sqlalchemy_store import (
     decode_config,
@@ -46,9 +54,26 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
     return dict(settings) if isinstance(settings, dict) else {}
 
 
-def factory_turned_on(config: Mapping[str, Any]) -> bool:
-    """Whether the project with this *config* has turned Factory on."""
-    return factory_settings(config).get("enabled") is True
+@dataclass
+class FactorySettingsSnapshot:
+    """Settings for one project read, shared by callers for the life of a request."""
+
+    project_id: str
+    settings: dict[str, Any]
+    identities: SqlAlchemyProjectIdentityStore
+
+    @cached_property
+    def _lead_exists(self) -> bool:
+        return self.identities.get_identity(self.project_id, LEAD_IDENTITY_UUID) is not None
+
+
+def factory_turned_on(snapshot: FactorySettingsSnapshot) -> bool:
+    """Whether the owner enabled Factory, with one Lead lookup per settings snapshot.
+
+    Older servers accept arbitrary config keys, so the JSON alone cannot establish
+    owner opt-in. Disabled projects do not query identities.
+    """
+    return snapshot.settings.get("enabled") is True and snapshot._lead_exists
 
 
 class SqlAlchemyFactorySettingsStore:
@@ -58,10 +83,17 @@ class SqlAlchemyFactorySettingsStore:
     """
 
     def __init__(self, storage_location: str) -> None:
+        self._identities = SqlAlchemyProjectIdentityStore(storage_location)
         self._session = make_named_managed_session_maker(
             get_or_create_engine(storage_location),
             query_name_prefix="omnigent.factory.project_settings",
             immediate=True,
+        )
+
+    def snapshot(self, project: Project) -> FactorySettingsSnapshot:
+        """Capture a project's settings and memoize its opt-in check for this read."""
+        return FactorySettingsSnapshot(
+            project.id, factory_settings(project.config), self._identities
         )
 
     def update(
@@ -73,7 +105,8 @@ class SqlAlchemyFactorySettingsStore:
         checked against the locked row's ``user_id``, never a level, so a Manager can't;
         callers check the actor's access to the rest.
         Turning ``enabled`` on also creates the project's Lead when it has none, in the
-        same transaction.
+        same transaction. Without a Lead, this first enable replaces the namespace
+        with the supplied keys, discarding settings accepted by an older server.
 
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for an owner-only setting changed by anyone
@@ -102,7 +135,16 @@ class SqlAlchemyFactorySettingsStore:
                 )
             config = decode_config(row.config)
             settings = factory_settings(config)
-            was_on = settings.get("enabled") is True
+            if (
+                enabled is True
+                and session.get(
+                    SqlProjectIdentity,
+                    (current_workspace_id(), project_id, LEAD_IDENTITY_UUID),
+                )
+                is None
+            ):
+                # Discard keys an older server could have accepted before owner opt-in.
+                settings = {}
             for key, value in changes.items():
                 if value is None:
                     settings.pop(key, None)
@@ -113,7 +155,7 @@ class SqlAlchemyFactorySettingsStore:
             if encoded != row.config:
                 row.config = encoded
                 row.updated_at = now_epoch()
-            if enabled and not was_on:
+            if enabled:
                 insert_lead_if_missing(session, project_id)
             session.flush()
             return project_entity(row)
