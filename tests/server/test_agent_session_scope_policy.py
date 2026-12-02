@@ -272,20 +272,35 @@ async def test_route_classification(policy, path, method, body, expected, monkey
     checked.assert_called_once_with(request, sessions["source"].id, expected)
 
 
-@pytest.mark.parametrize("actor", ["named", "mixed", "named_unfiled", "unfiled", "unknown"])
-@pytest.mark.parametrize("field", ["project_id", "nest_source_id"])
-async def test_filing_is_refused_for_every_agent(policy, actor, field):
+@pytest.mark.parametrize(
+    "actor,target,status",
+    [
+        ("named", "source", 403),
+        ("mixed", "source", 403),
+        ("named_unfiled", "source", 403),
+        ("unfiled", "source", 403),
+        ("unknown", "source", 404),
+        ("named", "foreign", 404),
+        ("named", "unfiled", 403),
+        ("named", "missing", 404),
+    ],
+)
+@pytest.mark.parametrize("field", ["project_id", "nest_source_id", "runner_id"])
+async def test_filing_and_rebinding_are_refused_after_read_scope(
+    policy, actor, target, status, field
+):
     import json
 
     from starlette.requests import Request
 
     scope, sessions, _, connection, _ = policy
+    target_id = sessions[target].id if target != "missing" else "e" * 32
     state = dict(connection(actor).scope)
     state.update(
         method="PATCH",
-        path=f"/v1/sessions/{sessions['source'].id}",
+        path=f"/v1/sessions/{target_id}",
         query_string=b"",
-        path_params={"session_id": sessions["source"].id},
+        path_params={"session_id": target_id},
     )
 
     async def receive():
@@ -293,7 +308,7 @@ async def test_filing_is_refused_for_every_agent(policy, actor, field):
 
     with pytest.raises(OmnigentError) as error:
         await scope.dependency()(Request(state, receive))
-    assert error.value.http_status == 403
+    assert error.value.http_status == status
 
 
 def test_event_classification_uses_the_declared_report_set(policy, monkeypatch):

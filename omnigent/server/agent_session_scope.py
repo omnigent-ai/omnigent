@@ -170,7 +170,7 @@ class AgentSessionScope:
         cache: dict[str, Any] = {}
         target = self._get(session_id, cache)
         if target is None:
-            return  # The route's existing validation handles missing targets.
+            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if self._own_target(connection, target, cache):
             return
         source = self.source(connection, cache)
@@ -280,9 +280,14 @@ class AgentSessionScope:
                 and path.rstrip("/").endswith(session_id)
             ):
                 body = await connection.json()
-                if isinstance(body, dict) and {"project_id", "nest_source_id"}.intersection(body):
+                if isinstance(body, dict) and {
+                    "project_id",
+                    "nest_source_id",
+                    "runner_id",
+                }.intersection(body):
+                    await asyncio.to_thread(self.require, connection, session_id, "read")
                     raise OmnigentError(
-                        "Agents cannot move sessions between projects", code=ErrorCode.FORBIDDEN
+                        "Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN
                     )
             if method == "POST" and path.endswith("/events"):
                 return  # Parsed events are authorized together by the handler.
