@@ -2967,10 +2967,9 @@ def _clone_claude_transcript(
         encoding matches what Claude computes.
     :param side_chat_boundary: The hidden boundary a side chat's clone
         must carry after its copied history. When it cannot be placed —
-        no chained record to hang it on, or no inherited user or
-        assistant message worth fencing off — the clone is not written
-        and ``None`` is returned, so the caller's item-history rebuild
-        path takes over and inherited history is never resumed unfenced.
+        no chained record to hang it on — the clone is not written and
+        ``None`` is returned, so the caller's item-history rebuild path
+        takes over and inherited history is never resumed unfenced.
     :returns: Path to the written clone transcript, or ``None`` when the
         target id is unsafe, the source transcript can't be found on
         this host, or the side-chat boundary can't be placed (caller
@@ -3100,7 +3099,9 @@ class _SideChatCloneBoundaryScan:
             item=self._item,
             index=0,
         )
-        self._chain: dict[str, _JsonObject] = {}
+        # Chained uuid -> its parentUuid; the ancestry walk needs nothing else,
+        # so large tool-result payloads stream straight to the clone file.
+        self._parent_links: dict[str, str | None] = {}
         self._leaf_candidates: set[str] = set()
         self._last_candidate: str | None = None
         self._last_candidate_row: int = -1
@@ -3130,9 +3131,13 @@ class _SideChatCloneBoundaryScan:
         uuid = record.get("uuid")
         if not isinstance(uuid, str) or not uuid or record.get("isSidechain"):
             return
+        if uuid == self._boundary_uuid:
+            # Never let this clone's own boundary count as inherited history.
+            return
         if record.get("type") not in _CLAUDE_CHAINED_RECORD_TYPES:
             return
-        self._chain[uuid] = record
+        parent = record.get("parentUuid")
+        self._parent_links[uuid] = parent if isinstance(parent, str) and parent else None
         if record.get("type") in _CLAUDE_LEAF_RECORD_TYPES and not _is_claude_fork_briefing(
             record
         ):
@@ -3154,21 +3159,16 @@ class _SideChatCloneBoundaryScan:
             self._checkpoint_explicit = False
             self._checkpoint_row = -1
 
-    def _ancestry(self, leaf_uuid: str | None) -> list[_JsonObject]:
-        """The leaf record and its parentUuid ancestors, root or cycle last."""
-        ancestry: list[_JsonObject] = []
+    def _reaches(self, leaf_uuid: str, ancestor_uuid: str) -> bool:
+        """Whether *leaf_uuid*'s parentUuid chain passes through *ancestor_uuid*."""
         seen: set[str] = set()
-        current = leaf_uuid
-        while current is not None and current in self._chain and current not in seen:
+        current: str | None = leaf_uuid
+        while current is not None and current in self._parent_links and current not in seen:
+            if current == ancestor_uuid:
+                return True
             seen.add(current)
-            record = self._chain[current]
-            ancestry.append(record)
-            parent = record.get("parentUuid")
-            current = parent if isinstance(parent, str) and parent else None
-        return ancestry
-
-    def _descends_from(self, leaf_uuid: str, ancestor_uuid: str) -> bool:
-        return any(record.get("uuid") == ancestor_uuid for record in self._ancestry(leaf_uuid))
+            current = self._parent_links[current]
+        return False
 
     def resolve_leaf(self) -> str | None:
         """The record Claude resumes from once the boundary chains onto it."""
@@ -3182,7 +3182,7 @@ class _SideChatCloneBoundaryScan:
                 # (no live row follows to reset that), so Claude resumes the
                 # checkpoint's record and drops whatever sits past it.
                 return checkpoint
-            if self._last_candidate is not None and self._descends_from(
+            if self._last_candidate is not None and self._reaches(
                 self._last_candidate, checkpoint
             ):
                 return self._last_candidate
@@ -3193,25 +3193,20 @@ class _SideChatCloneBoundaryScan:
         """
         Write the boundary record after the copied history.
 
+        Any chained record reaches the model — hidden (``isMeta``) messages
+        included, which is how this boundary itself travels — so a leaf to
+        chain onto is all the copied history needs to be worth fencing.
+
         :param handle: Open clone temp file, positioned after the last record.
         :param cwd: Resolved clone cwd recorded in the record.
         :raises _SideChatCloneBoundaryDeclined: When no chained record exists
-            to hang the boundary on, or the inherited history carries no
-            user or assistant message worth fencing off.
+            to hang the boundary on.
         :raises click.ClickException: When the boundary text produces no record.
         """
         leaf = self.resolve_leaf()
         if leaf is None:
             raise _SideChatCloneBoundaryDeclined(
                 "the cloned history has no chained record to attach the boundary to"
-            )
-        if not any(
-            record.get("type") in ("user", "assistant") and record.get("isMeta") is not True
-            for record in self._ancestry(leaf)
-        ):
-            # Attachments, progress rows and meta notes have nothing to fence.
-            raise _SideChatCloneBoundaryDeclined(
-                "the cloned history carries no user or assistant message to fence off"
             )
         record = _side_chat_reference_boundary_record(
             self._item,
@@ -6534,8 +6529,9 @@ def _claude_transcript_records_from_session_items(
     :param reference_boundary: Text for a hidden user record placed after the
         items a side chat copied from its parent; ``None`` adds no record.
         The record is inserted only when the copied items actually produced
-        conversation worth fencing — a non-meta user or assistant record in
-        the chain that will be resumed, compaction included.
+        something that reaches the model — any user or assistant record,
+        hidden ones included, in the chain that will be resumed, compaction
+        included.
     :returns: Claude JSONL record dictionaries.
     """
     records: list[_JsonObject] = []
@@ -6671,11 +6667,9 @@ def _claude_transcript_records_from_session_items(
         if record is None:
             continue
         records.append(record)
-        if (
-            index < copied_count
-            and record.get("type") in ("user", "assistant")
-            and (item.get("is_meta") is not True)
-        ):
+        if index < copied_count and record.get("type") in ("user", "assistant"):
+            # Any record that reaches the model counts — hidden messages
+            # included, since they carry instructions as much as visible ones.
             copied_conversation = True
         message = record.get("message")
         if item.get("type") == "function_call" and isinstance(message, dict):

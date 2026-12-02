@@ -8588,16 +8588,14 @@ def test_clone_boundary_pins_explicit_end_of_file_checkpoint(
     tmp_path: Path,
 ) -> None:
     """
-    An explicit checkpoint that ends the file pins the resume leaf.
+    An explicit checkpoint selecting u1, with nothing after it, pins the leaf.
 
     Claude Code's checkpoint agreement only resets on a live record, so a
     ``last-prompt`` row with ``explicit: true`` and no record after it still
     selects its leaf on resume — everything later in the file, including
-    records on the chain past that point, is discarded. Verified against
-    real Claude Code 2.1.325: resuming ``u1, a2, u3,
-    last-prompt{leafUuid: u1, explicit: true}`` chains the new turn onto
-    ``u1``, dropping ``a2`` and ``u3``. The boundary must chain onto ``u1``
-    with them, or the side chat restores the discarded turns.
+    records on the chain past that point, is discarded. The boundary must
+    chain onto ``u1`` with them, or the side chat restores the discarded
+    turns.
     """
     cloned, _ = _clone_side_chat_source_with_boundary(
         monkeypatch,
@@ -8606,8 +8604,6 @@ def test_clone_boundary_pins_explicit_end_of_file_checkpoint(
             json.dumps(_chain_row("user", "u1", None, 1)),
             json.dumps(_chain_row("assistant", "a2", "u1", 2)),
             json.dumps(_chain_row("user", "u3", "a2", 3)),
-            # Polly's scenario: an explicit checkpoint selecting u1, and
-            # nothing after it.
             json.dumps(
                 {
                     "type": "last-prompt",
@@ -8805,6 +8801,52 @@ def test_parse_claude_timestamp_compares_instants() -> None:
             ],
             id="no-chained-record",
         ),
+    ],
+)
+def test_clone_declines_side_chat_boundary_without_chained_records(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source_rows: list[dict[str, Any]],
+) -> None:
+    """
+    A parent with no chained record is not cloned for a side chat.
+
+    Nothing on the file's chain means nothing resumes and nothing reaches
+    the model, so the clone is declined and no transcript is published —
+    the caller's rebuild path takes over.
+    """
+    cloned, clone_workspace = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[json.dumps(row) for row in source_rows],
+    )
+
+    assert cloned is None
+    target_dir = claude_native._claude_project_dir_for_cwd(clone_workspace)
+    assert not (target_dir / "22222222-2222-2222-2222-222222222222.jsonl").exists()
+    assert not list(target_dir.glob("*.tmp"))
+
+
+@pytest.mark.parametrize(
+    "source_rows",
+    [
+        pytest.param(
+            [
+                {
+                    "type": "user",
+                    "uuid": "m1",
+                    "parentUuid": None,
+                    "cwd": "/src",
+                    "isMeta": True,
+                    "message": {
+                        "role": "user",
+                        "content": "Use the parent's skill to run the checks.",
+                    },
+                    "timestamp": "2026-11-30T10:00:01.000Z",
+                },
+            ],
+            id="hidden-instruction-only",
+        ),
         pytest.param(
             [
                 {
@@ -8823,46 +8865,43 @@ def test_parse_claude_timestamp_compares_instants() -> None:
                     "timestamp": "2026-11-30T10:00:02.000Z",
                 },
             ],
-            id="no-user-or-assistant-message",
-        ),
-        pytest.param(
-            [
-                {
-                    "type": "user",
-                    "uuid": "m1",
-                    "parentUuid": None,
-                    "cwd": "/src",
-                    "isMeta": True,
-                    "message": {"role": "user", "content": "quiet note"},
-                    "timestamp": "2026-11-30T10:00:01.000Z",
-                },
-            ],
-            id="meta-only-user-record",
+            id="attachment-and-progress-only",
         ),
     ],
 )
-def test_clone_declines_side_chat_boundary_without_conversation(
+def test_clone_fences_history_with_no_visible_conversation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     source_rows: list[dict[str, Any]],
 ) -> None:
     """
-    A parent with nothing to fence off is not cloned for a side chat.
+    Copied history with no visible conversation still gets fenced.
 
-    With no chained record, or no non-meta user or assistant message on the
-    live chain, the boundary has nothing to mark, so the clone is declined
-    and no transcript is published — the caller's rebuild path takes over.
+    Hidden (``isMeta``) messages reach the model — a parent whose only copied
+    message is a hidden skill instruction is fenced, not skipped. Attachment
+    rows ride the chain as rendered system context, so they are fenced too;
+    the trailing ``progress`` row never becomes the leaf.
     """
-    cloned, clone_workspace = _clone_side_chat_source_with_boundary(
+    cloned, _ = _clone_side_chat_source_with_boundary(
         monkeypatch,
         tmp_path,
         source_lines=[json.dumps(row) for row in source_rows],
     )
 
-    assert cloned is None
-    target_dir = claude_native._claude_project_dir_for_cwd(clone_workspace)
-    assert not (target_dir / "22222222-2222-2222-2222-222222222222.jsonl").exists()
-    assert not list(target_dir.glob("*.tmp"))
+    assert cloned is not None
+    boundary = _boundary_record_of(cloned)
+    assert boundary["parentUuid"] == ("m1" if source_rows[0]["type"] == "user" else "a1")
+    # The boundary sits after the inherited content, separating it from
+    # anything the side chat sends next.
+    texts = [
+        (record["message"]["content"], record.get("isMeta") is True)
+        for record in map(json.loads, cloned.read_text(encoding="utf-8").splitlines())
+        if "message" in record
+    ]
+    expected = [(SIDE_REFERENCE_ONLY_INSTRUCTIONS, True)]
+    if source_rows[0]["type"] == "user":
+        expected = [("Use the parent's skill to run the checks.", True), *expected]
+    assert texts == expected
 
 
 def test_clone_boundary_write_failure_publishes_nothing(
@@ -11158,22 +11197,24 @@ def test_transcript_records_mark_where_side_chat_history_ends(
                 "type": "message",
                 "role": "user",
                 "is_meta": True,
-                "content": [{"type": "input_text", "text": "quiet note"}],
+                "content": [
+                    {"type": "input_text", "text": "Use the parent's skill to run the checks."}
+                ],
             },
-            id="meta-message",
+            id="hidden-instruction",
         ),
     ],
 )
-def test_transcript_records_skip_boundary_without_fenceable_copied_conversation(
+def test_transcript_records_fence_copied_history_that_reaches_the_model(
     copied_item: dict[str, Any],
 ) -> None:
     """
-    Copied items that produce no fenceable record get no boundary.
+    Copied history is fenced whenever it produced a record that reaches the model.
 
-    An empty message converts to no record at all, and a meta message is a
-    hidden note rather than conversation, so neither leaves anything for the
-    boundary to mark. The outcome matches the nothing-copied case: the side
-    chat's own turns, unfenced.
+    An empty message converts to no record at all, so nothing was inherited
+    and no boundary is inserted — the outcome matches the nothing-copied
+    case. A hidden instruction still reaches the model, so the boundary
+    separates it from the side chat's own greeting.
     """
     session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
     items: list[dict[str, Any]] = [
@@ -11195,12 +11236,15 @@ def test_transcript_records_skip_boundary_without_fenceable_copied_conversation(
         reference_boundary="Inherited history is reference only.",
     )
 
-    assert all(record.get("isMeta") is not True for record in records)
-    expected = (
-        [("quiet note", False), ("Hi", False)]
-        if copied_item.get("is_meta") is True
-        else [("Hi", False)]
-    )
+    if copied_item.get("is_meta") is True:
+        expected = [
+            ("Use the parent's skill to run the checks.", False),
+            ("Inherited history is reference only.", True),
+            ("Hi", False),
+        ]
+    else:
+        expected = [("Hi", False)]
+        assert all(record.get("isMeta") is not True for record in records)
     assert [
         (record["message"]["content"], record.get("isMeta") is True) for record in records
     ] == expected

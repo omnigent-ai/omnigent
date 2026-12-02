@@ -4255,18 +4255,11 @@ async def test_auto_create_claude_side_chat_never_resumes_unfenced_history(
     source_path = tmp_path / "projects" / "old-workspace" / f"{source_uuid}.jsonl"
     source_path.parent.mkdir(parents=True)
     if clone_outcome in ("declined", "empty-history"):
-        # An attachment-only parent: chained rows, but no conversation to fence.
+        # Bookkeeping-only rows: no chained record, so the clone is declined.
         source_path.write_text(
-            json.dumps(
-                {
-                    "type": "attachment",
-                    "uuid": "source-attachment",
-                    "parentUuid": None,
-                    "cwd": "/missing-workspace",
-                    "sessionId": source_uuid,
-                    "attachment": {"type": "queued_command", "prompt": "queue nothing"},
-                }
-            )
+            json.dumps({"type": "summary", "leafUuid": "abc"})
+            + "\n"
+            + json.dumps({"type": "api-request", "request": {}})
             + "\n",
             encoding="utf-8",
         )
@@ -4380,21 +4373,23 @@ async def test_auto_create_claude_side_chat_never_resumes_unfenced_history(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "history_kind", ["empty-message", "meta-message"], ids=["empty-message", "meta-message"]
+    "history_kind",
+    ["empty-message", "hidden-instruction"],
+    ids=["empty-message", "hidden-instruction"],
 )
-async def test_auto_create_claude_side_chat_skips_boundary_without_copied_conversation(
+async def test_auto_create_claude_side_chat_boundary_follows_copied_history_that_reaches_the_model(
     history_kind: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Copied history with nothing to fence gets no boundary and the plain outcome.
+    The rebuild's boundary follows copied history that reaches the model.
 
-    The clone is declined (an attachment-only parent), and the rebuild finds
-    no fenceable conversation in the copied items: an empty copied message
-    produces no record at all, so nothing is resumable and the session
-    launches fresh; a meta-only copied message is a hidden note, so its
-    transcript resumes without a boundary rather than carrying one.
+    The clone is declined (a bookkeeping-only parent), so the rebuild decides.
+    An empty copied message produces no record at all: nothing is resumable
+    and the session launches fresh. A hidden instruction still reaches the
+    model, so the rebuilt transcript carries the boundary between it and the
+    side chat's own greeting.
     """
     from unittest.mock import AsyncMock
 
@@ -4424,33 +4419,38 @@ async def test_auto_create_claude_side_chat_skips_boundary_without_copied_conver
         "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", forwarder
     )
 
-    # An attachment-only parent declines the clone, so the rebuild decides.
+    # A bookkeeping-only parent declines the clone, so the rebuild decides.
     source_path = tmp_path / "projects" / "old-workspace" / f"{source_uuid}.jsonl"
     source_path.parent.mkdir(parents=True)
     source_path.write_text(
-        json.dumps(
-            {
-                "type": "attachment",
-                "uuid": "source-attachment",
-                "parentUuid": None,
-                "cwd": "/missing-workspace",
-                "sessionId": source_uuid,
-                "attachment": {"type": "queued_command", "prompt": "queue nothing"},
-            }
-        )
+        json.dumps({"type": "summary", "leafUuid": "abc"})
+        + "\n"
+        + json.dumps({"type": "api-request", "request": {}})
         + "\n",
         encoding="utf-8",
     )
-    copied_text = "" if history_kind == "empty-message" else "quiet note"
+    copied_text = (
+        "" if history_kind == "empty-message" else "Use the parent's skill to run the checks."
+    )
     copied_item: dict[str, Any] = {
         "id": session_id[:12] + "0" * 20,
         "type": "message",
         "role": "user",
         "content": [{"type": "input_text", "text": copied_text}],
     }
-    if history_kind == "meta-message":
+    if history_kind == "hidden-instruction":
         copied_item["is_meta"] = True
-    history_items: list[dict[str, Any]] = [copied_item]
+        history_items = [
+            copied_item,
+            {
+                "id": "fb499e6b60525e56af49eff99a44dedf",
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Hi"}],
+            },
+        ]
+    else:
+        history_items = [copied_item]
     patched_ids: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -4500,7 +4500,8 @@ async def test_auto_create_claude_side_chat_skips_boundary_without_copied_conver
         assert patched_ids == []
         return
 
-    # The meta note rebuilds to a plain record with no boundary above it.
+    # The hidden instruction is fenced: the boundary separates it from the
+    # side chat's own greeting.
     assert "--resume" in spec.args
     resume_id = spec.args[spec.args.index("--resume") + 1]
     assert patched_ids == [resume_id]
@@ -4510,7 +4511,11 @@ async def test_auto_create_claude_side_chat_skips_boundary_without_copied_conver
         for record in map(json.loads, transcript.read_text(encoding="utf-8").splitlines())
         if "message" in record
     ]
-    assert texts == [("quiet note", False)]
+    assert texts == [
+        ("Use the parent's skill to run the checks.", False),
+        (SIDE_REFERENCE_ONLY_INSTRUCTIONS, True),
+        ("Hi", False),
+    ]
 
 
 @pytest.mark.asyncio
