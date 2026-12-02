@@ -563,6 +563,43 @@ async def test_create_failure_rolls_back_omnigent_created_worktree(
     assert [store.get_conversation(session_id) for session_id in stored] == [None] * len(stored)
 
 
+async def test_create_rollback_survives_a_file_cleanup_failure(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing file-metadata cleanup still lets the undo delete the session and worktree."""
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="wt-file-cleanup-agent")
+    stored: list[str] = []
+
+    async def _failing_snapshot(_store: Any, session_id: str, *_: Any, **__: Any) -> Any:
+        stored.append(session_id)
+        raise RuntimeError("simulated snapshot failure")
+
+    def _failing_file_cleanup(self: Any, session_id: str) -> Any:
+        raise RuntimeError("simulated file cleanup failure")
+
+    monkeypatch.setattr(orchestration, "_get_session_snapshot", _failing_snapshot)
+    monkeypatch.setattr(SqlAlchemyFileStore, "delete_all_for_session", _failing_file_cleanup)
+
+    # The create's own error reaches the caller, not the cleanup's.
+    with pytest.raises(RuntimeError, match="simulated snapshot failure"):
+        await _create_git_session(client, agent["id"], {"branch_name": "feature/files"})
+
+    [session_id] = stored
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(session_id) is None
+    assert len(cap.remove) == 1, cap.remove
+    assert cap.remove[0].branch == "feature/files"
+
+
 async def test_failed_create_clears_its_terminal_pending_flag(
     register_worktree_host: RegisterHost,
     client: httpx.AsyncClient,

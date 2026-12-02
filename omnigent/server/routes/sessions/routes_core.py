@@ -69,6 +69,7 @@ from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_sid
 from omnigent.harnesses.codex_native.timeouts import (
     SETTINGS_FORWARD_TIMEOUT_SECONDS as _CODEX_SETTINGS_FORWARD_TIMEOUT_S,
 )
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
@@ -699,6 +700,8 @@ class _UnreturnedCreate:
     remove_worktree: Callable[[], Awaitable[None]] | None = None
     # Whether the create set the session's terminal spin-up flag.
     terminal_pending: bool = False
+    # Waits for the session's started first-input writes, when a startup store is set.
+    settle_inputs: Callable[[str], Awaitable[None]] | None = None
 
     def persisted(
         self,
@@ -867,7 +870,15 @@ def register_core_routes(
     async def _delete_unreturned_session(session_id: str) -> None:
         """Delete a session whose creating request failed, with its unshared files."""
         if file_store is not None:
-            blob_keys = await asyncio.to_thread(file_store.delete_all_for_session, session_id)
+            try:
+                blob_keys = await asyncio.to_thread(file_store.delete_all_for_session, session_id)
+            except Exception:  # the session itself must still go
+                _logger.warning(
+                    "Failed to delete the files of unreturned session %s",
+                    session_id,
+                    exc_info=True,
+                )
+                blob_keys = []
             if artifact_store is not None:
                 for blob_key in blob_keys:
                     with contextlib.suppress(Exception):
@@ -875,37 +886,48 @@ def register_core_routes(
         await conversation_store.delete_conversation(session_id)
 
     async def _undo_unreturned_create(unreturned: _UnreturnedCreate) -> None:
-        """Release, delete and clean up after a session whose create failed."""
+        """Undo what a failed create made: its runner session, session and worktree.
+
+        Each step runs even if an earlier one fails, so one bad store call doesn't
+        leave the rest behind.
+        """
         session_id = unreturned.session_id
-        assert session_id is not None
-        # Writes the stopped create left running land before the undo.
-        await asyncio.gather(*_move_writes.get(session_id, ()), return_exceptions=True)
-        if unreturned.terminal_pending:
-            # Otherwise the flag stays set for a session that no longer exists.
-            _publish_terminal_pending(session_id, False)
-        if unreturned.runner_routing is not None:
-            await _release_unreturned_runner_session(session_id, unreturned.runner_routing)
-        try:
-            await _delete_unreturned_session(session_id)
-        finally:
-            if unreturned.remove_worktree is not None:
-                await unreturned.remove_worktree()
+        steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+        if session_id is not None:
+            # Writes the stopped create left running land before the undo.
+            await asyncio.gather(*_move_writes.get(session_id, ()), return_exceptions=True)
+            if unreturned.settle_inputs is not None:
+                await unreturned.settle_inputs(session_id)
+            if unreturned.terminal_pending:
+                # Otherwise the flag stays set for a session that no longer exists.
+                _publish_terminal_pending(session_id, False)
+            if unreturned.runner_routing is not None:
+                routing = unreturned.runner_routing
+                steps.append(
+                    (
+                        "release its runner session",
+                        lambda: _release_unreturned_runner_session(session_id, routing),
+                    )
+                )
+            steps.append(("delete it", lambda: _delete_unreturned_session(session_id)))
+        if unreturned.remove_worktree is not None:
+            steps.append(("remove its worktree", unreturned.remove_worktree))
+        for description, step in steps:
+            try:
+                await step()
+            except Exception:  # each undo step is best effort
+                _logger.warning(
+                    "Failed to %s while undoing the create of session %s",
+                    description,
+                    session_id,
+                    exc_info=True,
+                )
 
     async def _finish_undo(unreturned: _UnreturnedCreate) -> None:
         """Undo a failed create to its end, even if its request is cancelled meanwhile."""
-        if unreturned.session_id is None:
+        if unreturned.session_id is None and unreturned.remove_worktree is None:
             return
-        undo = asyncio.create_task(_undo_unreturned_create(unreturned))
-        while not undo.done():
-            # Unlike awaiting the task, wait() neither cancels it nor raises its error.
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait({undo})
-        if not undo.cancelled() and undo.exception() is not None:
-            _logger.warning(
-                "Failed to undo the create of session %s",
-                unreturned.session_id,
-                exc_info=undo.exception(),
-            )
+        await await_cleanup_task(asyncio.create_task(_undo_unreturned_create(unreturned)))
 
     @contextlib.asynccontextmanager
     async def _create_undone_on_failure(
@@ -1910,6 +1932,8 @@ def register_core_routes(
         async with _create_undone_on_failure(
             undo_cancelled=body.parent_session_id is not None
         ) as unreturned:
+            startup = getattr(request.app.state, "startup_inputs", None)
+            unreturned.settle_inputs = startup.settle if startup is not None else None
             resp, conv, resolved_body = await _create_session_from_existing_agent(
                 conversation_store,
                 agent_store,
@@ -2428,9 +2452,16 @@ def register_core_routes(
                         reason="create-rollback",
                     )
 
-            try:
-                with creation_stage("create_persistence_ms"):
-                    result = await asyncio.to_thread(
+            # A create that stops before it is seeded leaves nothing it made behind;
+            # only a child create stops with its request.
+            async with _create_undone_on_failure(
+                undo_cancelled=parsed_metadata.parent_session_id is not None
+            ) as unreturned:
+                unreturned.remove_worktree = remove_created_worktree
+                startup = getattr(request.app.state, "startup_inputs", None)
+                unreturned.settle_inputs = startup.settle if startup is not None else None
+                insert = asyncio.ensure_future(
+                    asyncio.to_thread(
                         _create_session_from_bundle,
                         conversation_store,
                         artifact_store,
@@ -2445,24 +2476,28 @@ def register_core_routes(
                         agent_store=agent_store,
                         parent=parent_conv,
                     )
-            except Exception:
-                await remove_created_worktree()
-                raise
-            # From the stored row on, a create that stops before it is seeded leaves
-            # no session; only a child create stops with its request.
-            async with _create_undone_on_failure(
-                undo_cancelled=parsed_metadata.parent_session_id is not None
-            ) as unreturned:
-                unreturned.persisted(
-                    result.session_id,
-                    # A bundled child runs on the runner it inherits from its parent.
-                    (
-                        dataclasses.replace(parent_conv, id=result.session_id)
-                        if inherited_runner_id is not None and parent_conv is not None
-                        else None
-                    ),
-                    remove_created_worktree,
                 )
+                try:
+                    with creation_stage("create_persistence_ms"):
+                        result = await asyncio.shield(insert)
+                finally:
+                    if not insert.done():
+                        # A cancelled await leaves the insert's thread running; the undo
+                        # needs the session it stores.
+                        with contextlib.suppress(Exception):
+                            await await_cleanup_task(insert)
+                    if not insert.cancelled() and insert.exception() is None:
+                        stored = insert.result()
+                        unreturned.persisted(
+                            stored.session_id,
+                            # A bundled child runs on the runner it inherits from its parent.
+                            (
+                                dataclasses.replace(parent_conv, id=stored.session_id)
+                                if inherited_runner_id is not None and parent_conv is not None
+                                else None
+                            ),
+                            remove_created_worktree,
+                        )
                 if parsed_metadata.sibling_source_id is not None:
                     from omnigent.server.session_families import complete_sibling_creation
 

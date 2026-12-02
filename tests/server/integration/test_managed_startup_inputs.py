@@ -469,6 +469,67 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
         assert "failed after its request was cancelled" not in caplog.text
 
 
+async def test_cancelled_bundled_child_insert_is_undone(
+    startup_env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bundled child insert that commits after its request is cancelled is undone."""
+    import threading
+
+    env = startup_env
+    observer = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(env.client)
+    parent = await env.client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    observer.set_runner_id(parent_id, "parent-runner")
+    runner_requests: list[tuple[str, str]] = []
+
+    def answer_runner(runner_request: httpx.Request) -> httpx.Response:
+        runner_requests.append((runner_request.method, runner_request.url.path))
+        return httpx.Response(202, json={"queued": True})
+
+    runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(answer_runner), base_url="http://runner"
+    )
+
+    async def get_runner_client(*_: Any, **__: Any) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
+    inserted: list[str] = []
+    stored, delivered = threading.Event(), threading.Event()
+    create_from_bundle = routes_core._create_session_from_bundle
+
+    def held_insert(*args: Any, **kwargs: Any) -> Any:
+        result = create_from_bundle(*args, **kwargs)
+        inserted.append(result.session_id)
+        stored.set()
+        # The row is committed; its result reaches the request only after the cancel.
+        assert delivered.wait(5)
+        return result
+
+    monkeypatch.setattr(routes_core, "_create_session_from_bundle", held_insert)
+    request = asyncio.create_task(
+        env.client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps({"parent_session_id": parent_id})},
+            files={"bundle": ("agent.tar.gz", build_agent_bundle("bundled"), "application/gzip")},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(stored.wait, 5)
+        request.cancel()
+        delivered.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        delivered.set()
+        await runner.aclose()
+    [child_id] = inserted
+    assert observer.get_conversation(child_id) is None
+    assert ("DELETE", f"/v1/sessions/{child_id}") in runner_requests
+
+
 async def test_cancelled_bundled_validation_leaves_no_session(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:

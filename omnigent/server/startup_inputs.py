@@ -189,6 +189,28 @@ class ManagedStartupInputs:
         ] = {}
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
         self._receipt_watches: set[asyncio.Task[None]] = set()
+        # First-input writes per session until they land, for an undo to wait on.
+        self._writes: dict[tuple[int, str], set[asyncio.Future[Any]]] = {}
+
+    async def _tracked_write(self, session_id: str, call: Callable[..., Any], *args: Any) -> Any:
+        """Run a store write in a thread that outlives a cancelled save, tracked for settle."""
+        key = (current_workspace_id(), session_id)
+        write = asyncio.ensure_future(asyncio.to_thread(call, *args))
+        writes = self._writes.setdefault(key, set())
+        writes.add(write)
+
+        def forget(done: asyncio.Future[Any]) -> None:
+            writes.discard(done)
+            if not writes and self._writes.get(key) is writes:
+                self._writes.pop(key, None)
+
+        write.add_done_callback(forget)
+        return await asyncio.shield(write)
+
+    async def settle(self, session_id: str) -> None:
+        """Wait for the session's started first-input writes, whatever their outcome."""
+        writes = self._writes.get((current_workspace_id(), session_id), set())
+        await asyncio.gather(*writes, return_exceptions=True)
 
     async def enqueue(
         self,
@@ -236,14 +258,16 @@ class ManagedStartupInputs:
                 )
             }
         )
-        saved = await asyncio.to_thread(self.conversations.append, session_id, [item])
+        saved = await self._tracked_write(
+            session_id, self.conversations.append, session_id, [item]
+        )
         if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
             raise OmnigentError(
                 "This input id already belongs to a different message", code=ErrorCode.CONFLICT
             )
         if first:
-            await asyncio.to_thread(
-                self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
+            await self._tracked_write(
+                session_id, self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
             )
         else:
             conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
