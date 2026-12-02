@@ -9,7 +9,11 @@ from typing import Any
 import pytest
 
 from omnigent.tools.base import ToolContext
-from omnigent.tools.builtins.upload_file import UploadFileTool
+from omnigent.tools.builtins.upload_file import (
+    _OPEN_BENEATH_SUPPORTED,
+    UploadFileTool,
+    safe_open,
+)
 
 
 @pytest.fixture()
@@ -197,3 +201,40 @@ def test_upload_file_rejects_non_string_path(tool_ctx: ToolContext, path: object
     result = tool.invoke(json.dumps({"path": path}), tool_ctx)
     assert "Error" in result
     assert "non-empty string" in result
+
+
+def test_safe_open_reads_nested_regular_file(workspace: Path) -> None:
+    """The opened handle retains the file's bytes."""
+    with safe_open(workspace / "output" / "deep.txt", workspace) as handle:
+        assert handle.read() == b"deep file content"
+    assert handle.closed
+
+
+def test_safe_open_rejects_directory(workspace: Path) -> None:
+    """Only regular files can be uploaded."""
+    with pytest.raises((OSError, ValueError)):
+        safe_open(workspace / "output", workspace)
+
+
+@pytest.mark.skipif(not _OPEN_BENEATH_SUPPORTED, reason="descriptor-relative opens unavailable")
+@pytest.mark.parametrize("entry", ["file", "directory"])
+def test_safe_open_refuses_unresolved_links(workspace: Path, entry: str) -> None:
+    """Every component below the workspace must be opened without following links."""
+    link = workspace / "link"
+    target = workspace / ("results.csv" if entry == "file" else "output")
+    link.symlink_to(target, target_is_directory=entry == "directory")
+    path = link if entry == "file" else link / "deep.txt"
+    with pytest.raises(OSError):
+        safe_open(path, workspace)
+
+
+def test_upload_file_reports_open_failure(
+    tool_ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unavailable file becomes a tool error before store access."""
+
+    def unavailable(*args: object) -> None:
+        raise OSError("file unavailable")
+
+    monkeypatch.setattr("omnigent.tools.builtins.upload_file.safe_open", unavailable)
+    assert UploadFileTool().invoke('{"path": "chart.png"}', tool_ctx) == "Error: file unavailable"

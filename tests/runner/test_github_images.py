@@ -8,7 +8,6 @@ import logging
 import ssl
 import sys
 import threading
-import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -450,13 +449,21 @@ def test_a_server_sending_past_the_deadline_is_cut_off(fake: FakeGitHub) -> None
     assert now[0] <= github_images.FETCH_DEADLINE_SECONDS + 10.0
 
 
-def _slow(header_seconds: float, *, status: int = 200, body_seconds: float = 0.0) -> Any:
+def _slow(
+    header_seconds: float,
+    *,
+    status: int = 200,
+    body_seconds: float = 0.0,
+    bodies_sent: list[bytes] | None = None,
+) -> Any:
     """An answer whose headers, then its one body part, each take real time to arrive."""
     headers = {"location": SIGNED} if status == 302 else {"content-type": "image/png"}
 
     async def answer(_request: httpx.Request) -> httpx.Response:
         async def body() -> AsyncIterator[bytes]:
             await asyncio.sleep(body_seconds)
+            if bodies_sent is not None:
+                bodies_sent.append(PNG)
             yield PNG
 
         await asyncio.sleep(header_seconds)
@@ -477,15 +484,18 @@ async def test_a_read_from_the_hosts_worker_thread_runs_its_own_event_loop(
 def test_the_whole_fetch_ends_at_its_deadline_though_no_wait_passes_its_cap(
     fake: FakeGitHub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each wait is under its hop's cap, but together they would run 0.8 s past the deadline."""
-    monkeypatch.setattr(github_images, "FETCH_DEADLINE_SECONDS", 2.0)
-    # The redirect takes 1 s of the 2; the image's headers and its body take 0.9 s each.
-    transport = Transport(_slow(1.0, status=302), _slow(0.9, body_seconds=0.9))
-    started = time.monotonic()
+    """Each wait is under its hop's cap, but together they would run 0.08 s past the deadline."""
+    monkeypatch.setattr(github_images, "FETCH_DEADLINE_SECONDS", 0.2)
+    # The redirect takes 0.1 s of the 0.2; the image's headers and its body take 0.09 s each.
+    bodies_sent: list[bytes] = []
+    transport = Transport(
+        _slow(0.1, status=302), _slow(0.09, body_seconds=0.09, bodies_sent=bodies_sent)
+    )
 
     assert _refusal(lambda: _read(ASSET, transport)) == "fetch_failed"
 
-    assert time.monotonic() - started < 2.4
+    # Cut off mid-body: the image's one part never arrived.
+    assert bodies_sent == []
 
 
 @pytest.mark.parametrize(

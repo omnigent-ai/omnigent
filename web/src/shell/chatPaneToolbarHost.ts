@@ -43,32 +43,51 @@ export const useChatPaneBodyHost = (conversationId: string | null | undefined) =
 
 // The switch's spot can be claimed by two strips at once, as the view changes: the chat's own
 // strip mounting while the Terminal view's lets go. Each releases only its own claim, and the
-// latest claim still held is the host.
-const viewToggleClaims = new Map<string, HTMLElement[]>();
+// latest claim still held is the host. A fallback claim, such as the floating chat card's own
+// row, holds the switch only while no other claim does, whichever mounted last.
+interface ViewToggleClaim {
+  element: HTMLElement;
+  fallback: boolean;
+}
+
+const viewToggleClaims = new Map<string, ViewToggleClaim[]>();
 
 function updateViewToggleHost(conversationId: string): void {
   const claims = viewToggleClaims.get(conversationId) ?? [];
-  setHost("viewToggle", conversationId, claims.at(-1) ?? null);
+  const host = claims.findLast((claim) => !claim.fallback) ?? claims.at(-1);
+  setHost("viewToggle", conversationId, host?.element ?? null);
 }
 
 /** Claim `element` as `conversationId`'s spot for the Chat/Terminal switch. */
-export function claimChatPaneViewToggleHost(conversationId: string, element: HTMLElement): void {
-  const claims = (viewToggleClaims.get(conversationId) ?? []).filter((held) => held !== element);
-  viewToggleClaims.set(conversationId, [...claims, element]);
+export function claimChatPaneViewToggleHost(
+  conversationId: string,
+  element: HTMLElement,
+  { fallback = false }: { fallback?: boolean } = {},
+): void {
+  const claims = (viewToggleClaims.get(conversationId) ?? []).filter(
+    (held) => held.element !== element,
+  );
+  viewToggleClaims.set(conversationId, [...claims, { element, fallback }]);
   updateViewToggleHost(conversationId);
 }
 
 /** Release `element`'s claim; an earlier claim still held becomes the host again. */
 export function releaseChatPaneViewToggleHost(conversationId: string, element: HTMLElement): void {
-  const claims = (viewToggleClaims.get(conversationId) ?? []).filter((held) => held !== element);
+  const claims = (viewToggleClaims.get(conversationId) ?? []).filter(
+    (held) => held.element !== element,
+  );
   if (claims.length > 0) viewToggleClaims.set(conversationId, claims);
   else viewToggleClaims.delete(conversationId);
   updateViewToggleHost(conversationId);
 }
 
-/** A ref callback that claims the element it's given and releases that one when it goes. */
+/**
+ * A ref callback that claims the element it's given and releases that one when it goes. With
+ * `fallback`, its claim never outranks another strip's.
+ */
 export function useChatPaneViewToggleHostRef(
   conversationId: string,
+  { fallback = false }: { fallback?: boolean } = {},
 ): (element: HTMLElement | null) => void {
   const claimed = useRef<{ conversationId: string; element: HTMLElement } | null>(null);
   return useCallback(
@@ -79,10 +98,10 @@ export function useChatPaneViewToggleHostRef(
       }
       if (element) {
         claimed.current = { conversationId, element };
-        claimChatPaneViewToggleHost(conversationId, element);
+        claimChatPaneViewToggleHost(conversationId, element, { fallback });
       }
     },
-    [conversationId],
+    [conversationId, fallback],
   );
 }
 

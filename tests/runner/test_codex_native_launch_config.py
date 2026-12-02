@@ -470,13 +470,15 @@ async def test_persistent_transient_failure_raises_after_attempt_cap(
 
 
 @pytest.mark.asyncio
-async def test_retryable_status_recovers_on_retry(retry_sleeps: list[float]) -> None:
-    """A retryable upstream status (503) is retried, and a follow-up 200 succeeds."""
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+async def test_retryable_status_recovers_on_retry(retry_sleeps: list[float], status: int) -> None:
+    """A transient snapshot rejection recovers before any terminal is launched."""
     snapshot = {"workspace": "/tmp/repo"}
-    client = _SequenceClient([_Resp(503, None), _Resp(200, snapshot)])
+    client = _SequenceClient([_Resp(status, None), _Resp(200, snapshot)])
     cfg = await _codex_native_launch_config(session_id="conv_1", server_client=client)
     assert cfg.workspace.name == "repo"
-    assert client.calls == 2, "A 503 should be retried, not surfaced immediately."
+    assert client.calls == 2
+    assert retry_sleeps == [0.5]
 
 
 @pytest.mark.asyncio
@@ -510,11 +512,12 @@ async def test_non_transient_transport_error_fails_without_retry(
     [
         pytest.param([httpx.ReadTimeout("slow")] * 3, id="persistent-read-timeout"),
         pytest.param([_Resp(503, None)] * 3, id="persistent-503"),
-        pytest.param([_Resp(500, None)], id="internal-500"),
+        pytest.param([_Resp(500, None)] * 3, id="persistent-500"),
     ],
 )
 async def test_server_side_launch_config_failure_is_server_blocking(
     actions: list[Any],
+    retry_sleeps: list[float],
 ) -> None:
     """A server that never serves the launch config is a blocking platform fault.
 
@@ -538,6 +541,8 @@ async def test_server_side_launch_config_failure_is_server_blocking(
     assert attrs["error_category"] == "server"
     assert attrs["error_impact"] == "blocking"
     assert attrs["error_phase"] == "harness_setup"
+    assert client.calls == 3
+    assert retry_sleeps == [0.5, 1.0]
 
 
 @pytest.mark.asyncio
@@ -550,6 +555,7 @@ async def test_client_side_launch_config_failure_stays_unattributed() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 500])
 @pytest.mark.parametrize(
     "reader",
     [
@@ -560,11 +566,11 @@ async def test_client_side_launch_config_failure_stays_unattributed() -> None:
     ],
 )
 async def test_rate_limit_honors_retry_after(
-    retry_sleeps: list[float], reader: Callable[..., Awaitable[Any]]
+    retry_sleeps: list[float], reader: Callable[..., Awaitable[Any]], status: int
 ) -> None:
     client = _SequenceClient(
         [
-            _Resp(429, None, headers={"Retry-After": "3"}),
+            _Resp(status, None, headers={"Retry-After": "3"}),
             _Resp(200, {"workspace": "/tmp/repo"}),
         ]
     )
