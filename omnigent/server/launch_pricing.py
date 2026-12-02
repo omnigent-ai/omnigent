@@ -41,6 +41,7 @@ class LaunchReport(BaseModel):
     sequence: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
     identity: LaunchPricingIdentity
     baseline: dict[str, int | float] = Field(default_factory=dict)
+    historical: bool = Field(default=False, strict=True)
 
 
 class LaunchWritePending(RuntimeError):
@@ -77,6 +78,7 @@ class LaunchPricingService:
             sequence=report.sequence,
             identity_digest=hashlib.sha256(identity_payload).digest(),
             baseline=report.baseline,
+            historical=report.historical,
         )
         if owns_write:
             artifact = {

@@ -175,6 +175,7 @@ class ConversationLaunchPricingStore:
         sequence: int,
         identity_digest: bytes,
         baseline: dict[str, int | float],
+        historical: bool = False,
     ) -> tuple[LaunchContextRecord, bool]:
         """Persist ownership before allowing exactly one external artifact write."""
         if type(sequence) is not int or not 0 < sequence < 2**63:
@@ -221,7 +222,9 @@ class ConversationLaunchPricingStore:
                 return LaunchContextRecord.from_row(existing), False
             if admission.id != admission_id or admission.runner_id != runner_id:
                 raise StaleLaunchReport("launch setup was superseded")
-            if sequence <= admission.sequence:
+            if historical and sequence >= admission.sequence:
+                raise StaleLaunchReport("historical invocation must precede the current launch")
+            if not historical and sequence <= admission.sequence:
                 raise StaleLaunchReport("a newer invocation was already reported")
             row = SqlLaunchPricingContext(
                 workspace_id=current_workspace_id(),
@@ -238,8 +241,9 @@ class ConversationLaunchPricingStore:
                 cleanup_at=now_epoch() + 300,
             )
             session.add(row)
-            admission.sequence = sequence
-            admission.current_context_id = row.id
+            if not historical:
+                admission.sequence = sequence
+                admission.current_context_id = row.id
             return LaunchContextRecord.from_row(row), True
 
         return run_write_transaction(self._write, "launch_pricing_reserve_artifact", write)

@@ -55,6 +55,7 @@ def _report(
     input_rate: float = 10.0,
     admission_id: str | None = None,
     baseline: dict[str, int | float] | None = None,
+    historical: bool = False,
 ) -> LaunchReport:
     return LaunchReport(
         admission_id=UUID(admission_id or session.admission_id),
@@ -70,6 +71,7 @@ def _report(
             ),
         ),
         baseline=baseline or {},
+        historical=historical,
     )
 
 
@@ -83,8 +85,10 @@ def _current_reference(session: PricingSession, session_id: str | None = None) -
         )
 
 
+@pytest.mark.parametrize("historical", [False, True])
 def test_lost_acknowledgement_cannot_reactivate_a_retired_launch(
     pricing_session: PricingSession,
+    historical: bool,
 ) -> None:
     session = pricing_session
     first_report = _report(session)
@@ -99,19 +103,77 @@ def test_lost_acknowledgement_cannot_reactivate_a_retired_launch(
     assert new_admission != session.admission_id
     assert session.service.publish(session.session_id, "runner-pricing", first_report) == first
     assert _current_reference(session) == second
+    unseen_report = _report(session, sequence=1 if historical else 3, historical=historical)
     with pytest.raises(StaleLaunchReport, match="superseded"):
-        session.service.publish(session.session_id, "runner-pricing", _report(session, sequence=3))
+        session.service.publish(
+            session.session_id,
+            "runner-pricing",
+            unseen_report,
+        )
+    if historical:
+        newest = session.service.publish(
+            session.session_id,
+            "runner-pricing",
+            _report(session, sequence=4, admission_id=new_admission),
+        )
+        reauthorized = unseen_report.model_copy(update={"admission_id": UUID(new_admission)})
+        late = session.service.publish(session.session_id, "runner-pricing", reauthorized)
+        assert late not in {first, second, newest}
+        assert _current_reference(session) == newest
 
 
+@pytest.mark.parametrize("historical", [False, True])
 def test_out_of_order_launch_report_cannot_replace_newer_identity(
     pricing_session: PricingSession,
+    historical: bool,
 ) -> None:
     session = pricing_session
     latest = session.service.publish(
-        session.session_id, "runner-pricing", _report(session, sequence=2)
+        session.session_id, "runner-pricing", _report(session, sequence=2, input_rate=20)
     )
-    with pytest.raises(StaleLaunchReport, match="newer invocation"):
-        session.service.publish(session.session_id, "runner-pricing", _report(session))
+    report = _report(session, historical=historical)
+    if historical:
+        late = session.service.publish(session.session_id, "runner-pricing", report)
+        assert late != latest
+        assert session.service.publish(session.session_id, "runner-pricing", report) == late
+        for context, response in [(late, "late-response"), (latest, "current-response")]:
+            result = session.service.account_usage(
+                session.session_id,
+                context,
+                LaunchUsage(
+                    mode="delta",
+                    report_id=response,
+                    counts={"input_tokens": 1_000_000},
+                ),
+            )
+        assert result is not None
+        assert result.usage["input_tokens"] == 2_000_000
+        assert result.usage["total_cost_usd"] == 30
+        for sequence in (2, 3):
+            with pytest.raises(StaleLaunchReport, match="must precede"):
+                session.service.publish(
+                    session.session_id,
+                    "runner-pricing",
+                    _report(session, sequence=sequence, historical=True),
+                )
+        with pytest.raises(StaleLaunchReport, match="newer invocation"):
+            session.service.publish(
+                session.session_id,
+                "runner-pricing",
+                _report(session, sequence=2),
+            )
+        with pytest.raises(StaleLaunchReport, match="runner binding"):
+            session.service.publish(
+                session.session_id, "another-runner", _report(session, historical=True)
+            )
+        session.service.store.close_session(session.session_id)
+        with pytest.raises(StaleLaunchReport, match="closed"):
+            session.service.publish(
+                session.session_id, "runner-pricing", _report(session, historical=True)
+            )
+    else:
+        with pytest.raises(StaleLaunchReport, match="newer invocation"):
+            session.service.publish(session.session_id, "runner-pricing", report)
     assert _current_reference(session) == latest
 
 
