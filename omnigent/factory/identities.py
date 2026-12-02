@@ -33,7 +33,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, level_satisfies
+from omnigent.server.auth import LEVEL_MANAGE
 
 
 def _identity_not_found() -> OmnigentError:
@@ -41,11 +41,18 @@ def _identity_not_found() -> OmnigentError:
 
 
 def _require_level(caller: FactoryCaller, level: int, action: str) -> None:
-    if not level_satisfies(caller.level, level):
+    if caller.level < level:
         raise OmnigentError(
             f"{action} needs {LEVEL_NAMES[level]} access to the project",
             code=ErrorCode.FORBIDDEN,
         )
+
+
+def _require_owner(caller: FactoryCaller, action: str) -> None:
+    """Refuse anyone but the project's owner, by ``projects.user_id``: a Manager holds
+    MANAGE too, so no level passes this."""
+    if not caller.is_owner:
+        raise OmnigentError(f"Only the project owner can {action}", code=ErrorCode.FORBIDDEN)
 
 
 def _require_owner_in_person(caller: FactoryCaller, action: str) -> None:
@@ -172,7 +179,7 @@ def delete_identity(
     factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
 ) -> dict[str, Any]:
     """Delete an identity, the Lead included (owner); its sessions stay in the project."""
-    _require_level(caller, LEVEL_OWNER, "Deleting an identity")
+    _require_owner(caller, "delete an identity")
     key = identity_key(identity_id)
     if key is None or not factory.identities.delete_identity(
         caller.project.id,
