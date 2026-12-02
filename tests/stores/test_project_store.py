@@ -276,7 +276,7 @@ def test_update_rejects_oversized_config(store: SqlAlchemyProjectStore) -> None:
 def test_decode_coerces_non_object_blob_to_empty(store: SqlAlchemyProjectStore) -> None:
     """A stored non-object blob (manual edit / future writer) reads back as {}.
 
-    The encode path only ever writes JSON objects, but ``_decode_config`` must
+    The encode path only ever writes JSON objects, but ``decode_config`` must
     stay defensive so callers can always treat config as a mapping.
     """
     from sqlalchemy import text as sa_text

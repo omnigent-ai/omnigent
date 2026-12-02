@@ -41,6 +41,7 @@ from omnigent.util.tmux_compat import tmux_unavailable_reason
 
 if TYPE_CHECKING:
     from omnigent.terminals.program_status import ProgramStatusReader
+    from omnigent.terminals.shell_inspection import ShellInspection
 
 from . import _proc
 from ._subprocess_lifecycle import await_cleanup_task
@@ -381,6 +382,17 @@ def _is_transient_tmux_process_start_error(exc: OSError) -> bool:
     return exc.errno in _TRANSIENT_TMUX_PROCESS_START_ERRNOS
 
 
+async def _communicate_or_kill(proc: asyncio.subprocess.Process) -> tuple[bytes, bytes]:
+    """A tmux command's output; if its caller gives up, e.g. at a deadline, it's killed."""
+    try:
+        return await proc.communicate()
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+
+
 def _tmux_process_start_error(cmd: list[str], exc: OSError) -> RuntimeError:
     """Classify a tmux launch failure without masking permanent errors."""
     detail = f"tmux command could not start: {' '.join(cmd)}: {exc}"
@@ -489,6 +501,9 @@ _IDLE_WATCHER_JOIN_TIMEOUT_S = 1.0
 # (1024 chars ≤ 4KB packed). tmux writes each invocation's bytes to the
 # pane in submission order, so the program sees one contiguous stream.
 _SEND_KEYS_LITERAL_CHARS_PER_CALL = 1024
+# The same cap covers the whole launch invocation, setup options included, so a
+# shell-quoted pane command above this size runs from a private script instead.
+_TMUX_INLINE_COMMAND_BYTES = 8192
 
 # Idle poll backoff: after _IDLE_POLL_BACKOFF_AFTER_SECONDS of quiet the watcher
 # grows its poll interval toward a ceiling (any pane change, wake, or kill switch
@@ -1250,6 +1265,7 @@ class TerminalInstance:
     _tcp_egress_broker: TcpEgressBroker | None = field(default=None, repr=False)
     _tcp_egress_tmpdir: Path | None = field(default=None, repr=False)
     _exec_launcher_path: Path | None = field(default=None, init=False, repr=False)
+    _launch_command_tmpdir: Path | None = field(default=None, init=False, repr=False)
     _launch_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _resource_cleanup_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _clipboard_bridge: TerminalClipboardBridge | None = field(default=None, init=False, repr=False)
@@ -1824,10 +1840,13 @@ class TerminalInstance:
         return launcher_path
 
     def _release_exec_launcher(self) -> None:
+        """Remove this launch's startup files: the exec launcher and any launch script."""
         launcher_path = self._exec_launcher_path
         if launcher_path is not None:
             launcher_path.unlink(missing_ok=True)
             self._exec_launcher_path = None
+        cleanup_private_tmpdir(self._launch_command_tmpdir)
+        self._launch_command_tmpdir = None
 
     def _bootstrap_optional_brokers(
         self, sandbox: SandboxPolicy, env: dict[str, str]
@@ -1910,11 +1929,9 @@ class TerminalInstance:
             cli_path = shutil.which(self.command) or self.command
             if sandbox_for_launcher.copy_on_write_namespace:
                 host_cwd = "/"
-                launcher_path = await self._create_exec_launcher(
-                    cli_path, sandbox_for_launcher, cwd=effective_cwd
-                )
-            else:
-                launcher_path = await self._create_exec_launcher(cli_path, sandbox_for_launcher)
+            launcher_path = await self._create_exec_launcher(
+                cli_path, sandbox_for_launcher, cwd=effective_cwd
+            )
             inner_cmd = [launcher_path, *self.args]
         else:
             inner_cmd = [self.command, *self.args]
@@ -1933,6 +1950,18 @@ class TerminalInstance:
                 *inner_cmd,
             ]
         inner_str = shlex.join(inner_cmd)
+        # Encoded as subprocess arguments are, so undecodable filename bytes
+        # (surrogate escapes) survive both the size check and the script.
+        if len(os.fsencode(inner_str)) > _TMUX_INLINE_COMMAND_BYTES:
+            # Not under private_dir, which sandboxed pane processes can write, so
+            # nothing in the sandbox can alter the script before tmux runs it.
+            self._launch_command_tmpdir = create_private_tmpdir()
+            descriptor, script_path = tempfile.mkstemp(
+                prefix="launch-", suffix=".sh", dir=self._launch_command_tmpdir
+            )
+            with os.fdopen(descriptor, "wb") as script:
+                script.write(os.fsencode(f"exec {inner_str}\n"))
+            inner_str = shlex.join(["/bin/sh", script_path])
         if self.tmux_start_on_attach:
             inner_str = f"tmux wait-for {_TMUX_START_ON_ATTACH_CHANNEL}; exec {inner_str}"
 
@@ -2926,6 +2955,22 @@ class TerminalInstance:
         except ValueError:
             return None
 
+    async def inspect_shell(self) -> ShellInspection:
+        """Whether this terminal's shell is idle, busy with a named job, or unknown.
+
+        Reads only this instance's own pane through its own tmux socket; see
+        :func:`omnigent.terminals.shell_inspection.read_pane_shell`.
+
+        :returns: The inspection, never a pid or another process's row.
+        """
+        from omnigent.terminals.shell_inspection import read_pane_shell, sandbox_launchers
+
+        policy = self.sandbox_policy
+        backend = policy.backend_type if policy is not None and policy.active else None
+        return await read_pane_shell(
+            self._tmux_base_cmd(), self.tmux_target, self.command, sandbox_launchers(backend)
+        )
+
     def _fire_watch_callback(self, callback: Callable[[], None], kind: str) -> bool:
         """
         Invoke a watcher edge callback, swallow + log on failure.
@@ -3014,7 +3059,7 @@ class TerminalInstance:
             return False
 
         try:
-            stdout, stderr = await proc.communicate()
+            stdout, stderr = await _communicate_or_kill(proc)
             if proc.returncode != 0:
                 detail = stderr.decode(errors="replace").strip() or "<no stderr>"
                 if not _tmux_reports_target_gone(detail):
@@ -3120,7 +3165,7 @@ class TerminalInstance:
             )
         except OSError as exc:
             raise _tmux_process_start_error(cmd, exc) from exc
-        _, stderr = await proc.communicate()
+        _, stderr = await _communicate_or_kill(proc)
         if proc.returncode != 0:
             raise _tmux_command_failed_error(cmd, proc.returncode, stderr)
 
@@ -3135,7 +3180,7 @@ class TerminalInstance:
             )
         except OSError as exc:
             raise _tmux_process_start_error(cmd, exc) from exc
-        stdout, stderr = await proc.communicate()
+        stdout, stderr = await _communicate_or_kill(proc)
         if proc.returncode != 0:
             raise _tmux_command_failed_error(cmd, proc.returncode, stderr)
         return stdout.decode()
