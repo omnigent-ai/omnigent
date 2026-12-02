@@ -149,6 +149,12 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                     "path": self.path,
                     "generate": payload.get("generate"),
                     "model": payload.get("model"),
+                    "prompt_cache_key": payload.get("prompt_cache_key"),
+                    "native_session_id": self.headers.get("session_id"),
+                    "native_conversation_id": self.headers.get("conversation_id"),
+                    "originator": self.headers.get("originator"),
+                    "client_metadata_keys": sorted(payload.get("client_metadata") or {}),
+                    "response_format": (payload.get("text") or {}).get("format"),
                     "keys": sorted(payload),
                     "has_turn_prompt": (
                         f"Reply with a greeting for {first_entrypoint} turn" in body.decode()
