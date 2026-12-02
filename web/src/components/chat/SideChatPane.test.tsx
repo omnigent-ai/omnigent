@@ -3781,6 +3781,41 @@ describe("side-chat composer engine", () => {
     clearSessionDrafts();
   });
 
+  it("keeps clipboard mentions plain in both grid inputs when a quote is present", async () => {
+    clearSessionDrafts();
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+    const replyDraft: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Intro ", text: "Quoted" }],
+      text: "",
+    };
+    setSessionDraft(childId, { text: serializeReplyDraft(replyDraft), files: [], replyDraft });
+    const bridge = renderHook(() => useSharedSessionDraft(childId));
+    renderPane(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { chat_composer_codemirror: true } }}
+      >
+        <SideChatPane childId={childId} fullSession gridComposer={{}} />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("side-chat-input")).toHaveClass("cm-content"));
+    const data: Record<string, string> = {
+      "text/plain": "@Planning",
+      "text/html":
+        '<span data-omnigent-token="@Planning" data-omnigent-mention="[Session: &quot;Planning&quot; id=s_one subagent=no]">@Planning</span>',
+    };
+    const clipboardData = { items: [], getData: (mimeType: string) => data[mimeType] ?? "" };
+    fireEvent.paste(screen.getByLabelText("Reply text before quote 1"), { clipboardData });
+    fireEvent.paste(screen.getByTestId("side-chat-input"), { clipboardData });
+    expect(getSessionDraft(childId)?.mentions).toBeUndefined();
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toContain("@Planning");
+    expect(send.mock.calls[0][0]).not.toContain("[Session:");
+    bridge.unmount();
+    clearSessionDrafts();
+  });
+
   it("writes in CodeMirror and sends a typed question when the flag is on", async () => {
     renderPane(withFlag(true));
     await waitFor(() =>

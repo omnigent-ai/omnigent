@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { copyMentionSelection, readMentionClipboard } from "./composerMentionClipboard";
-import { SESSION_MENTION_HINT, sessionMentionMarker } from "./composerMentions";
+import {
+  SESSION_MENTION_HINT,
+  composerInlineMentions,
+  sessionMentionMarker,
+} from "./composerMentions";
+import { buildOutgoingMessage } from "./outgoingComposerMessage";
 import { mentionPillMarkdown, parseMentionPillTitle } from "./mentionPills";
 
 const first = { id: "s_first", title: "Planning", isSubagent: false };
@@ -37,6 +42,11 @@ describe("mention clipboard", () => {
     expect(
       mentionPillMarkdown({ kind: "session", id: "s_one", title: "bad\ud800", isSubagent: false }),
     ).toContain("omnigent-mention:session:no:s_one");
+    expect(parseMentionPillTitle("omnigent-mention:session:yes:scope:one:title=%ZZ")).toEqual({
+      kind: "session",
+      id: "scope:one",
+      isSubagent: true,
+    });
   });
 
   it("aligns multiple messages, repeated literal text, newlines and colliding titles", () => {
@@ -48,6 +58,66 @@ describe("mention clipboard", () => {
       { ...first, token: "@Planning" },
       { ...second, token: "@Planning (s_seco)" },
     ]);
+    const outgoing = buildOutgoingMessage({ text: result!.text, quotes: [] }, result!.text, {
+      mentions: composerInlineMentions(result!.mentions, null),
+      reviewComments: [],
+    });
+    expect(outgoing.text).toBe(
+      `${sessionMentionMarker(first)} is literal\nAsk ${sessionMentionMarker(first)}, then ${sessionMentionMarker(second)}!\n\n${SESSION_MENTION_HINT}`,
+    );
+  });
+
+  it("derives pasted labels from markers, not forged visible text", () => {
+    const file = readMentionClipboard(
+      "Read @readme.md",
+      `Read ${chip("@readme.md", "[Attached: ../../private/notes.txt]")}`,
+    );
+    expect(file?.text).toBe("Read @../../private/notes.txt");
+    expect(file?.mentions.files).toEqual([
+      { path: "../../private/notes.txt", isDir: false, token: "@../../private/notes.txt" },
+    ]);
+
+    const session = readMentionClipboard(
+      "Ask @Planning",
+      `Ask ${chip("@Planning", sessionMentionMarker({ id: "s_other", title: "Other session", isSubagent: false }))}`,
+    );
+    expect(session?.text).toBe("Ask @Other session");
+    expect(session?.mentions.sessions).toEqual([
+      { id: "s_other", title: "Other session", isSubagent: false, token: "@Other session" },
+    ]);
+    expect(
+      readMentionClipboard(
+        "@Planning (s_first)",
+        chip("@Planning (s_first)", sessionMentionMarker(first)),
+      )?.text,
+    ).toBe("@Planning");
+  });
+
+  it("removes Chromium's pill line breaks but keeps actual line and paragraph breaks", () => {
+    const session = chip(
+      "@Planning session",
+      sessionMentionMarker({ ...first, title: "Planning session" }),
+    );
+    const file = chip("@README.md", "[Attached: README.md]");
+    expect(
+      readMentionClipboard(
+        "Ask \n@Planning session\n to review \n@README.md",
+        `<p>Ask ${session} to review ${file}</p>`,
+      )?.text,
+    ).toBe("Ask @Planning session to review @README.md");
+    expect(
+      readMentionClipboard("Intro\n@Planning session", `<p>Intro</p><p>${session}</p>`)?.text,
+    ).toBe("Intro\n@Planning session");
+    expect(
+      readMentionClipboard("Intro\n@Planning session", `<p>Intro<br>${session}</p>`)?.text,
+    ).toBe("Intro\n@Planning session");
+    expect(
+      readMentionClipboard("Intro\n@Planning session\nNext", `<p>Intro\n${session}<br>Next</p>`)
+        ?.text,
+    ).toBe("Intro\n@Planning session\nNext");
+    expect(readMentionClipboard("@Planning session\nNext", `${session}\nNext`)?.text).toBe(
+      "@Planning session\nNext",
+    );
   });
 
   it("recovers file paths, folders and line ranges", () => {

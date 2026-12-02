@@ -1,6 +1,7 @@
 import {
   SESSION_MENTION_HINT,
   composerInlineMentions,
+  fileMentionToken,
   findMentionTokens,
   mentionItemPath,
   mentionMarkerFor,
@@ -8,6 +9,7 @@ import {
   recallFileMentions,
   recallSessionMentions,
   sessionMentionMarker,
+  sessionMentionToken,
   type TaggedMentions,
 } from "@/lib/composerMentions";
 
@@ -15,7 +17,9 @@ const MENTION_ATTRIBUTE = "data-omnigent-mention";
 const TOKEN_ATTRIBUTE = "data-omnigent-token";
 
 /** A selection wholly inside a pill otherwise copies without its surrounding element. */
-export function copySelectedTranscriptChip(event: ClipboardEvent): void {
+export function copySelectedTranscriptChip(
+  event: Pick<ClipboardEvent, "clipboardData" | "defaultPrevented" | "preventDefault">,
+): void {
   const selection = document.getSelection();
   if (event.defaultPrevented || !event.clipboardData || !selection || selection.rangeCount !== 1)
     return;
@@ -67,13 +71,14 @@ export function copyMentionSelection(
 
 /** Recover only complete chips whose HTML and plain text agree. */
 export function readMentionClipboard(
-  plain: string,
+  clipboardText: string,
   html: string,
 ): {
   text: string;
   mentions: TaggedMentions;
 } | null {
-  if (!plain || !html.includes(MENTION_ATTRIBUTE)) return null;
+  if (!clipboardText || !html.includes(MENTION_ATTRIBUTE)) return null;
+  const plain = clipboardText.replace(/\r\n?/g, "\n");
   const template = document.createElement("template");
   template.innerHTML = html;
   const chips = template.content.querySelectorAll(`[${MENTION_ATTRIBUTE}][${TOKEN_ATTRIBUTE}]`);
@@ -93,30 +98,31 @@ export function readMentionClipboard(
   let cursor = 0;
   let mentions: TaggedMentions | undefined;
   for (const chip of chips) {
-    const token = chip.getAttribute(TOKEN_ATTRIBUTE)!;
+    const selectedText = chip.getAttribute(TOKEN_ATTRIBUTE)!;
     const marker = chip.getAttribute(MENTION_ATTRIBUTE)!;
-    if (!token.startsWith("@") || chip.textContent !== token) continue;
+    if (!selectedText.startsWith("@") || chip.textContent !== selectedText) continue;
     const before = document.createRange();
     before.selectNodeContents(template.content);
     before.setEndBefore(chip);
     const startIndex = before.toString().replace(/\s/g, "").length;
-    const length = token.replace(/\s/g, "").length;
+    const length = selectedText.replace(/\s/g, "").length;
     const start = positions[startIndex];
     const end = positions[startIndex + length - 1];
     if (
       start === undefined ||
       end === undefined ||
       start < cursor ||
-      plain.slice(start, end + 1) !== token
+      plain.slice(start, end + 1) !== selectedText
     )
       continue;
 
     const session = recallSessionMentions(`${marker}\n\n${SESSION_MENTION_HINT}`).sessions;
     const files = session.length ? [] : recallFileMentions(marker).files;
     if (session.length + files.length !== 1) continue;
+    let token: string;
     if (session.length) {
       if (sessionMentionMarker(session[0]!) !== marker) continue;
-      session[0]!.token = token;
+      token = sessionMentionToken(session[0]!, []);
     } else {
       const path = mentionItemPath(files[0]!);
       if (
@@ -124,14 +130,28 @@ export function readMentionClipboard(
         marker !== mentionMarkerFor("codex-native", path)
       )
         continue;
-      files[0]!.token = token;
+      token = fileMentionToken(files[0]!);
     }
     const merged = mergeTaggedDrafts(mentions, {
       text: token,
       mentions: { files, sessions: session },
     });
-    text += plain.slice(cursor, start) + merged.text;
-    cursor = end + 1;
+    // Chromium adds line breaks around inline-flex pills even within one text line.
+    const previous = chip.previousSibling;
+    const next = chip.nextSibling;
+    const dropBefore =
+      start > cursor &&
+      plain[start - 1] === "\n" &&
+      previous &&
+      previous.nodeName !== "BR" &&
+      !(previous.textContent ?? "").endsWith("\n");
+    const dropAfter =
+      plain[end + 1] === "\n" &&
+      next &&
+      next.nodeName !== "BR" &&
+      !(next.textContent ?? "").startsWith("\n");
+    text += plain.slice(cursor, dropBefore ? start - 1 : start) + merged.text;
+    cursor = end + 1 + (dropAfter ? 1 : 0);
     mentions = merged.mentions;
   }
   return mentions ? { text: text + plain.slice(cursor), mentions } : null;

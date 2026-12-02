@@ -1221,11 +1221,14 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     range.selectNodeContents(label);
     const selection = document.getSelection()!;
     selection.removeAllRanges();
-    selection.addRange(range);
     const data = clipboard();
-    fireEvent.copy(document.body, { clipboardData: data });
-    selection.removeAllRanges();
-    expect(data.getData("text/plain")).toBe("@Planning session");
+    try {
+      selection.addRange(range);
+      fireEvent.copy(label, { clipboardData: data });
+      expect(data.getData("text/plain")).toBe("@Planning session");
+    } finally {
+      selection.removeAllRanges();
+    }
     fireEvent.paste(screen.getByLabelText("Message the agent"), { clipboardData: data });
     expect(tokens()).toEqual(["@Planning session"]);
   });
@@ -1249,6 +1252,32 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     });
     expect(composerTargetOf(editor)!.value).toBe("@Planning plain");
     expect(tokens()).toEqual([]);
+  });
+
+  it("pastes clipboard mentions as plain text while a reply quote is present", async () => {
+    useChatStore.setState({ conversationId: "conv_clipboard_quote" });
+    const onSend = vi.fn();
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    renderWithTooltips(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <Composer {...composerProps({ onSend })} ref={ref} />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
+    );
+    act(() => ref.current?.appendReplyQuote("Quoted text"));
+    const editor = screen.getByLabelText("Message the agent");
+    const html =
+      '<span data-omnigent-token="@Planning" data-omnigent-mention="[Session: &quot;Planning&quot; id=s_one subagent=no]">@Planning</span>';
+    fireEvent.paste(editor, {
+      clipboardData: clipboard({ "text/plain": "@Planning", "text/html": html }),
+    });
+    expect(tokens()).toEqual([]);
+    fireEvent.submit(editor.closest("form")!);
+    expect(onSend).toHaveBeenCalledOnce();
+    expect(onSend.mock.calls[0][0]).toContain("@Planning");
+    expect(onSend.mock.calls[0][0]).not.toContain("[Session:");
   });
 
   it("leaves rich clipboard data as plain text when the CodeMirror flag is off", () => {

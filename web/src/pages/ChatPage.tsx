@@ -4835,7 +4835,7 @@ function ComposerImpl(
           // Same rules as the textarea mirror: quoted replies get no pills, and files stop the command tint.
           commandToken: highlight.input.commandToken,
           mentionTokens: draft.quotes.length === 0 ? mentionTokens : [],
-          clipboardMentions,
+          clipboardMentions: draft.quotes.length === 0 ? clipboardMentions : undefined,
           onChange: (e) => handleTextChange(null, e),
           onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
           onFocus: (e) => {
@@ -4902,7 +4902,7 @@ function ComposerImpl(
                   onBlur: dismissMention,
                   onKeyDown: handleKeyDown,
                   onPaste,
-                  clipboardMentions,
+                  clipboardMentions: draft.quotes.length === 0 ? clipboardMentions : undefined,
                   "data-has-draft": hasDraft ? "true" : undefined,
                 })}
               />

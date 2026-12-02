@@ -290,6 +290,42 @@ describe("UserBubble inline mentions", () => {
     );
     expect(screen.queryByText(/Tagged sessions/)).not.toBeInTheDocument();
   });
+
+  it("copies a selected pill with its metadata without any composer mounted", () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <BubbleView
+          bubble={{
+            kind: "user",
+            itemId: "user_copy",
+            content: [
+              {
+                type: "input_text",
+                text: `[Session: "Planning" id=s_one subagent=no]\n\n${SESSION_MENTION_HINT}`,
+              },
+            ],
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    const label = screen.getByTestId("mention-pill").querySelector("span")!;
+    const range = document.createRange();
+    range.selectNodeContents(label);
+    const selection = document.getSelection()!;
+    const setData = vi.fn();
+    try {
+      selection.removeAllRanges();
+      selection.addRange(range);
+      fireEvent.copy(label, { clipboardData: { setData } });
+      expect(setData).toHaveBeenCalledWith("text/plain", "@Planning");
+      expect(setData).toHaveBeenCalledWith(
+        "text/html",
+        expect.stringContaining("data-omnigent-mention="),
+      );
+    } finally {
+      selection.removeAllRanges();
+    }
+  });
 });
 
 describe("UserBubble messages from another session", () => {

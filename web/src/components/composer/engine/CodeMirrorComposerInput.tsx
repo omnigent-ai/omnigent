@@ -48,11 +48,7 @@ import {
 } from "@/lib/replyDraftDocument";
 import { cn } from "@/lib/utils";
 import { clipboardFiles } from "@/lib/attachments";
-import {
-  copyMentionSelection,
-  copySelectedTranscriptChip,
-  readMentionClipboard,
-} from "@/lib/composerMentionClipboard";
+import { copyMentionSelection, readMentionClipboard } from "@/lib/composerMentionClipboard";
 
 import type {
   ComposerEditorSurface,
@@ -908,14 +904,12 @@ function CodeMirrorComposer({
       latest.current.onScroll?.(event());
     };
     view.scrollDOM.addEventListener("scroll", onScroll, { passive: true });
-    document.addEventListener("copy", copySelectedTranscriptChip);
     const surface = createSurface(view);
     viewRef.current = view;
     surfaceRef.current = surface;
     const unregister = environment.registerSurface(surface);
     return () => {
       unregister();
-      document.removeEventListener("copy", copySelectedTranscriptChip);
       view.scrollDOM.removeEventListener("scroll", onScroll);
       view.destroy();
       viewRef.current = null;

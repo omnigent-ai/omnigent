@@ -1618,7 +1618,7 @@ function SideChatComposer({
           "data-testid": "side-chat-input",
           onKeyDown: handleKeyDown,
           onPaste,
-          clipboardMentions: gridCell ? clipboardMentions : undefined,
+          clipboardMentions: gridCell && quotes.length === 0 ? clipboardMentions : undefined,
           ...highlight.input,
           mentionTokens: gridCell && quotes.length === 0 ? mentionTokens : [],
           className: cn(quotes.length && "max-h-none overflow-y-hidden", highlight.input.className),
@@ -1661,7 +1661,8 @@ function SideChatComposer({
                   onFocus: (event) => focusText(replyQuote.id, event.currentTarget),
                   onKeyDown: handleKeyDown,
                   onPaste,
-                  clipboardMentions: gridCell ? clipboardMentions : undefined,
+                  clipboardMentions:
+                    gridCell && quotes.length === 0 ? clipboardMentions : undefined,
                 })}
                 onRemove={(id) => {
                   if (id === "seed") clearSideChatDraft(childId);

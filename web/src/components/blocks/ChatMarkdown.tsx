@@ -715,6 +715,14 @@ export function SessionMentionPill(props: SessionMentionPillProps) {
   );
 }
 
+function sessionMentionAttributes(id: string, isSubagent: boolean, title: string | undefined) {
+  return {
+    "data-omnigent-mention":
+      title === undefined ? undefined : sessionMentionMarker({ id, title, isSubagent }),
+    "data-omnigent-token": title === undefined ? undefined : `@${title}`,
+  };
+}
+
 // The routing seam's Link rebases the href under an embed's mount, routes plain
 // clicks in-app and leaves modified clicks (new tab) to the browser.
 function RoutedSessionMentionPill({
@@ -728,12 +736,7 @@ function RoutedSessionMentionPill({
     <Link
       to={`/c/${encodeURIComponent(id)}`}
       data-testid="mention-pill"
-      data-omnigent-mention={
-        mentionTitle === undefined
-          ? undefined
-          : sessionMentionMarker({ id, title: mentionTitle, isSubagent })
-      }
-      data-omnigent-token={mentionTitle === undefined ? undefined : `@${mentionTitle}`}
+      {...sessionMentionAttributes(id, isSubagent, mentionTitle)}
       className={cn(MENTION_PILL_CLASS, className)}
       title={isSubagent ? "Subagent" : "Session"}
       onClick={(event) => event.stopPropagation()}
@@ -753,12 +756,7 @@ function SessionPillLink({
   return (
     <a
       data-testid="mention-pill"
-      data-omnigent-mention={
-        mentionTitle === undefined
-          ? undefined
-          : sessionMentionMarker({ id, title: mentionTitle, isSubagent })
-      }
-      data-omnigent-token={mentionTitle === undefined ? undefined : `@${mentionTitle}`}
+      {...sessionMentionAttributes(id, isSubagent, mentionTitle)}
       href={withBasePath(`/c/${encodeURIComponent(id)}`)}
       className={cn(MENTION_PILL_CLASS, className)}
       title={isSubagent ? "Subagent" : "Session"}

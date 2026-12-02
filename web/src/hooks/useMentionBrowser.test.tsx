@@ -604,6 +604,87 @@ describe("pasted chips", () => {
   }
   const png = (name: string) => new File([name], name, { type: "image/png" });
 
+  it.each(["active", "released"] as const)(
+    "keeps an %s attachment token reserved when pasting a mention",
+    (state) => {
+      const input = createFakeComposerSurface("");
+      const { result, rerender } = renderOnInput(input);
+      act(() => result.current.attachPastedFiles([png("a.png")], input, []));
+      if (state === "released") {
+        input.value = "";
+        input.setSelectionRange(0, 0);
+        rerender();
+      }
+      const session = { id: "sess_asset", title: "a.png", isSubagent: false };
+      act(() =>
+        result.current.clipboardMentions.paste(input, {
+          text: "@a.png",
+          mentions: { files: [], sessions: [session] },
+        }),
+      );
+      expect(input.value).toBe(`${state === "active" ? "@a.png " : ""}@a.png (sess_a)`);
+      expect(result.current.mentionedSessions).toEqual([{ ...session, token: "@a.png (sess_a)" }]);
+      expect(result.current.ownedChipTokens()).toEqual(["@a.png"]);
+    },
+  );
+
+  it("reserves a released file tag's token when pasting a different target", () => {
+    const input = createFakeComposerSurface("@readme.md");
+    const { result, rerender } = renderOnInput(input);
+    act(() => result.current.tagFiles([{ path: "readme.md", isDir: false }]));
+    input.value = "";
+    input.setSelectionRange(0, 0);
+    rerender();
+    const session = { id: "sess_readme", title: "readme.md", isSubagent: false };
+    act(() =>
+      result.current.clipboardMentions.paste(input, {
+        text: "@readme.md",
+        mentions: { files: [], sessions: [session] },
+      }),
+    );
+    expect(input.value).toBe("@readme.md (sess_r)");
+    expect(result.current.ownedMentionTokens()).toContain("@readme.md");
+    expect(result.current.mentionedSessions).toEqual([
+      { ...session, token: "@readme.md (sess_r)" },
+    ]);
+  });
+
+  it("does not change tags if a locked input refuses the paste", () => {
+    const input = createFakeComposerSurface("", { locked: true });
+    const { result } = renderOnInput(input);
+    const session = { id: "sess_plan", title: "Plan", isSubagent: false };
+    let inserted = true;
+    act(() => {
+      inserted = result.current.clipboardMentions.paste(input, {
+        text: "@Plan",
+        mentions: { files: [], sessions: [session] },
+      });
+    });
+    expect(inserted).toBe(false);
+    expect(result.current.mentionedSessions).toEqual([]);
+    expect(input.value).toBe("");
+  });
+
+  it("reclaims a released file tag when its copied mention is pasted", () => {
+    const input = createFakeComposerSurface("@readme.md");
+    const { result, rerender } = renderOnInput(input);
+    act(() => result.current.tagFiles([{ path: "readme.md", isDir: false }]));
+    input.value = "";
+    input.setSelectionRange(0, 0);
+    rerender();
+    expect(result.current.mentionedItems).toEqual([]);
+    act(() =>
+      result.current.clipboardMentions.paste(input, {
+        text: "@readme.md",
+        mentions: { files: [{ path: "readme.md", isDir: false }], sessions: [] },
+      }),
+    );
+    expect(input.value).toBe("@readme.md");
+    expect(result.current.mentionedItems).toEqual([
+      { path: "readme.md", isDir: false, token: "@readme.md" },
+    ]);
+  });
+
   it("keeps the chips placed before an insert is refused, and returns the rest", () => {
     const input = createFakeComposerSurface("");
     const insert = input.insertText.bind(input);

@@ -33,16 +33,19 @@ export function parseMentionPillTitle(title: unknown): MentionPillTarget | null 
   const rest = title.slice(MENTION_TITLE_PREFIX.length);
   const session = /^session:(yes|no):([A-Za-z0-9_:-]+?)(?::title=([^:]*))?$/.exec(rest);
   if (session) {
-    try {
-      return {
-        kind: "session",
-        id: session[2],
-        isSubagent: session[1] === "yes",
-        ...(session[3] !== undefined ? { title: decodeURIComponent(session[3]) } : {}),
-      };
-    } catch {
-      return null;
+    const target: MentionPillTarget = {
+      kind: "session",
+      id: session[2],
+      isSubagent: session[1] === "yes",
+    };
+    if (session[3] !== undefined) {
+      try {
+        target.title = decodeURIComponent(session[3]);
+      } catch {
+        // An invalid title does not prevent opening the session.
+      }
     }
+    return target;
   }
   if (!rest.startsWith("file:")) return null;
   let raw: string;
