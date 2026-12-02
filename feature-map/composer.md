@@ -279,7 +279,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   live connection in that session (connected, failed with its error, needs
   sign-in, connecting, disabled, or not loaded when the CLI omits it),
   including servers only the CLI loaded. A connected server whose tool call the
-  server refused with HTTP 403 (or an MCP error saying forbidden) shows **Signed
+  server refused with HTTP 403 shows **Signed
   in, no access** with the server's reason and a hint to request access or use
   another account, and neither Sign in nor Reconnect, until a later call to it
   succeeds or its account state changes; a failed or needs-sign-in row whose

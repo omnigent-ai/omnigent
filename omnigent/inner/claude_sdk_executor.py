@@ -1101,9 +1101,11 @@ class _ClaudeClientState:
     transcript: ClaudeCompactionTranscript = field(default_factory=ClaudeCompactionTranscript)
     # Host-reported account state of each Claude MCP server when last checked.
     mcp_auth: dict[str, str] = field(default_factory=dict)
-    # Latest outcome of each CLI-owned MCP tool, oldest first: the server's 403 reason,
+    # The CLI's MCP server names, from its init message and status replies.
+    mcp_server_names: tuple[str, ...] = ()
+    # Latest call outcome of each CLI MCP server, oldest first: the server's 403 reason,
     # or ``None`` for a success.
-    mcp_tool_outcomes: dict[str, str | None] = field(default_factory=dict)
+    mcp_server_outcomes: dict[str, str | None] = field(default_factory=dict)
     # A status or reconnect request from the /mcp panel timed out, so the CLI may
     # still be busy with it and would hold the next prompt.
     mcp_control_timed_out: bool = False
@@ -1228,7 +1230,7 @@ def _live_mcp_statuses(response: Mapping[str, object]) -> list[LiveMcpServerStat
     return statuses
 
 
-_MCP_TOOL_OUTCOMES_MAX = 256
+_MCP_SERVER_OUTCOMES_MAX = 256
 
 
 def _mcp_tool_prefix(live_name: str) -> str:
@@ -1239,68 +1241,45 @@ def _mcp_tool_prefix(live_name: str) -> str:
     return f"mcp__{segment}__"
 
 
-def _is_cli_mcp_tool(tool_name: str) -> bool:
-    return tool_name.startswith("mcp__") and not tool_name.startswith(_OMNIGENT_MCP_PREFIX)
+def _mcp_tool_server(tool_name: str, server_names: Collection[str]) -> str | None:
+    """The CLI server that owns *tool_name*: the longest known name whose prefix it has.
 
-
-def _is_inventory_server_tool(tool_name: str, inventory_name: str) -> bool:
-    """Whether a tool belongs to the host inventory's server, bare or plugin-provided."""
-    prefix = _mcp_tool_prefix(inventory_name)
-    return tool_name.startswith(prefix) or (
-        tool_name.startswith("mcp__plugin_") and f"_{prefix.removeprefix('mcp__')}" in tool_name
-    )
+    ``None`` for Omnigent's own tools and for a tool no known server owns.
+    """
+    owners = [
+        name
+        for name in server_names
+        if name != _OMNIGENT_MCP_SERVER_NAME and tool_name.startswith(_mcp_tool_prefix(name))
+    ]
+    return max(owners, key=lambda name: len(_mcp_tool_prefix(name)), default=None)
 
 
 def _note_mcp_tool_outcome(
     state: _ClaudeClientState | None, tool_name: str, is_error: bool, error: str
 ) -> None:
-    """Record a CLI-owned MCP tool's success or 403 refusal; other failures say nothing."""
-    if state is None or not _is_cli_mcp_tool(tool_name):
+    """Record a CLI MCP server's success or 403 refusal; other failures say nothing."""
+    if state is None:
+        return
+    server = _mcp_tool_server(tool_name, state.mcp_server_names)
+    if server is None:
         return
     reason = mcp_forbidden_reason(error) if is_error else None
     if is_error and reason is None:
         return
-    outcomes = state.mcp_tool_outcomes
-    outcomes.pop(tool_name, None)
-    outcomes[tool_name] = reason
-    if len(outcomes) > _MCP_TOOL_OUTCOMES_MAX:
-        del outcomes[_evictable_mcp_outcome(outcomes)]
-
-
-def _evictable_mcp_outcome(outcomes: Mapping[str, str | None]) -> str:
-    """The oldest outcome a newer one from its server supersedes, else the oldest.
-
-    A server's latest outcome decides its status, so it is kept while older ones go.
-    Servers are grouped by the tool name up to its last ``__``, a guess when a name
-    itself contains ``__``.
-    """
-    newest_by_server: dict[str, str] = {}
-    for tool_name in outcomes:
-        newest_by_server[tool_name.rsplit("__", 1)[0]] = tool_name
-    return next(
-        (tool for tool in outcomes if newest_by_server[tool.rsplit("__", 1)[0]] != tool),
-        next(iter(outcomes)),
-    )
+    outcomes = state.mcp_server_outcomes
+    outcomes.pop(server, None)
+    outcomes[server] = reason
+    if len(outcomes) > _MCP_SERVER_OUTCOMES_MAX:
+        del outcomes[next(iter(outcomes))]
 
 
 def _with_forbidden(
     statuses: list[LiveMcpServerStatus], outcomes: Mapping[str, str | None]
 ) -> list[LiveMcpServerStatus]:
     """Report a connected server whose latest call was refused as ``forbidden``."""
-    # Longest first, so ``mcp__a__b__t`` belongs to server ``a__b`` over ``a``.
-    prefixes = sorted(
-        ((_mcp_tool_prefix(status.name), status.name) for status in statuses),
-        key=lambda entry: len(entry[0]),
-        reverse=True,
-    )
-    latest: dict[str, str | None] = {}
-    for tool_name, reason in outcomes.items():
-        owner = next((name for prefix, name in prefixes if tool_name.startswith(prefix)), None)
-        if owner is not None:
-            latest[owner] = reason
     return [
         replace(status, status=MCP_FORBIDDEN_STATUS, error=reason)
-        if status.status == "connected" and (reason := latest.get(status.name)) is not None
+        if status.status == "connected" and (reason := outcomes.get(status.name)) is not None
         else status
         for status in statuses
     ]
@@ -3276,9 +3255,9 @@ class ClaudeSDKExecutor(Executor):
             return False
         # A sign-in or sign-out may change the account, so an earlier refusal no longer holds.
         changed = {name for name, status in current.items() if state.mcp_auth.get(name) != status}
-        for tool_name in list(state.mcp_tool_outcomes):
-            if any(_is_inventory_server_tool(tool_name, name) for name in changed):
-                del state.mcp_tool_outcomes[tool_name]
+        for server in list(state.mcp_server_outcomes):
+            if _inventory_mcp_server_name(server) in changed:
+                del state.mcp_server_outcomes[server]
         # A server left out of the snapshot is checked again next turn.
         state.mcp_auth = {name: status for name, status in current.items() if name not in retry}
         return True
@@ -3588,7 +3567,10 @@ class ClaudeSDKExecutor(Executor):
         response = await self._mcp_control(
             state, state.client.get_mcp_status, _MCP_STATUS_TIMEOUT_SECONDS
         )
-        return _with_forbidden(_live_mcp_statuses(response), state.mcp_tool_outcomes)
+        statuses = _live_mcp_statuses(response)
+        if isinstance(response.get("mcpServers"), list):
+            state.mcp_server_names = tuple(status.name for status in statuses)
+        return _with_forbidden(statuses, state.mcp_server_outcomes)
 
     async def reconnect_live_mcp_server(self, session_key: str, name: str) -> None:
         state = self._clients.get(session_key)
@@ -3712,8 +3694,9 @@ class ClaudeSDKExecutor(Executor):
         hooks.setdefault("UserPromptSubmit", []).append(hook_matcher(hooks=[add_context]))
         options.hooks = hooks
 
-    @staticmethod
-    def _install_mcp_forbidden_hook(sdk: _ClaudeSDK, options: SdkOptions) -> None:
+    def _install_mcp_forbidden_hook(
+        self, sdk: _ClaudeSDK, options: SdkOptions, session_key: str
+    ) -> None:
         """Tell the model an MCP server refused this account, so it stops retrying the call."""
         hook_matcher = getattr(sdk, "HookMatcher", None)
         try:
@@ -3732,7 +3715,11 @@ class ClaudeSDKExecutor(Executor):
             tool_name, error = payload.get("tool_name"), payload.get("error")
             if not isinstance(tool_name, str) or not isinstance(error, str):
                 return {}
-            if not _is_cli_mcp_tool(tool_name) or mcp_forbidden_reason(error) is None:
+            state = self._clients.get(session_key)
+            # A tool no known server owns may be anyone's; say nothing rather than guess.
+            if state is None or _mcp_tool_server(tool_name, state.mcp_server_names) is None:
+                return {}
+            if mcp_forbidden_reason(error) is None:
                 return {}
             # The server's own text stays in the tool result, out of this trusted context.
             return {
@@ -4500,7 +4487,7 @@ class ClaudeSDKExecutor(Executor):
 
         self._install_subagent_router_hook(sdk, options, model)
         self._install_framework_context_hook(sdk, options, session_key)
-        self._install_mcp_forbidden_hook(sdk, options)
+        self._install_mcp_forbidden_hook(sdk, options, session_key)
         self._install_ask_user_question_hook(sdk, options)
         if "Bash" in base_tools:
             self._install_bash_policy_hook(sdk, options)
@@ -4977,6 +4964,9 @@ class ClaudeSDKExecutor(Executor):
 
                         if subtype == "init":
                             from omnigent.mcp_disabled_servers import claude_loaded_anyway
+
+                            if client_state is not None:
+                                client_state.mcp_server_names = _init_mcp_server_names(data)
 
                             for name in claude_loaded_anyway(
                                 _init_mcp_server_names(data),
