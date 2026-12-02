@@ -28,6 +28,9 @@ from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketSto
 _PREVIOUS = "130b0e8d0e13"
 _REVISION = "7a1d9c4e82b6"
 _COLUMNS = ("owner_id", "assignee_id", "kind")
+_CONFIGURED_DIALECT = sa.engine.make_url(
+    os.environ.get("OMNIGENT_TEST_DB_URI") or "sqlite://"
+).get_backend_name()
 _INDEXES = {
     f"ix_project_tickets_{suffix}": [
         "workspace_id",
@@ -82,8 +85,6 @@ def previous_revision_engine(tmp_path: Path) -> Iterator[sa.Engine]:
                     table.indexes.remove(index)
             for column in _COLUMNS:
                 table._columns.remove(table.c[column])
-            SqlProjectTicketEvent.__table__.to_metadata(metadata)
-            SqlProjectTicketSession.__table__.to_metadata(metadata)
             # Table copies lose the SQLite-only guards on these value checks.
             # CockroachDB's old schema has none of these constraints.
             for copied_table in metadata.tables.values():
@@ -106,6 +107,32 @@ def previous_revision_engine(tmp_path: Path) -> Iterator[sa.Engine]:
                 cascade = " CASCADE" if admin.dialect.name == "cockroachdb" else ""
                 conn.execute(sa.text(f"DROP DATABASE IF EXISTS {name}{cascade}"))
             admin.dispose()
+
+
+@pytest.fixture
+def postgres_revision_engine(request: pytest.FixtureRequest) -> sa.Engine:
+    # Request the database dynamically so other dialects skip before setup or locking.
+    if _CONFIGURED_DIALECT != "postgresql":
+        pytest.skip("requires PostgreSQL")
+    return request.getfixturevalue("previous_revision_engine")
+
+
+@pytest.fixture
+def ticket_store_engine(previous_revision_engine: sa.Engine) -> sa.Engine:
+    engine = previous_revision_engine
+    if engine.dialect.name == "cockroachdb":
+        # Only store tests need these tables; the migration changes project_tickets alone.
+        metadata = sa.MetaData()
+        for model in (SqlProjectTicketEvent, SqlProjectTicketSession):
+            table = model.__table__.to_metadata(metadata)
+            for constraint in list(table.constraints):
+                if isinstance(constraint, sa.CheckConstraint):
+                    table.constraints.remove(constraint)
+        with engine.connect() as conn:
+            conn.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+            metadata.create_all(conn)
+            conn.commit()
+    return engine
 
 
 def _assert_schema(engine: sa.Engine) -> None:
@@ -149,9 +176,9 @@ def _store(engine: sa.Engine, monkeypatch: pytest.MonkeyPatch) -> SqlAlchemyProj
 
 
 def test_upgrade_preserves_rows_and_downgrade_can_upgrade_again(
-    previous_revision_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
+    ticket_store_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    engine = previous_revision_engine
+    engine = ticket_store_engine
     store = _store(engine, monkeypatch)
     project = uuid4().hex
     actor = EventActor(user_id="owner@example.com")
@@ -182,31 +209,56 @@ def test_upgrade_preserves_rows_and_downgrade_can_upgrade_again(
     _assert_schema(engine)
 
 
-@pytest.mark.parametrize("failure_after", range(1, 7))
+@pytest.mark.parametrize(
+    "failure_after",
+    [pytest.param(None, id="successive_retries")]
+    if _CONFIGURED_DIALECT == "cockroachdb"
+    else range(1, 7),
+)
 def test_upgrade_retries_after_each_step(
-    previous_revision_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch, failure_after: int
+    previous_revision_engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_after: int | None,
 ) -> None:
     engine = previous_revision_engine
-    calls = 0
+    failures = range(1, 7) if failure_after is None else [failure_after]
+    for step in failures:
+        calls = 0
+        # Each CockroachDB attempt resumes after the previous committed step.
+        interrupt_at = 2 if failure_after is None else step + 1
 
-    def after_step(original: Any) -> Any:
-        def invoke(*args: Any, **kwargs: Any) -> Any:
-            nonlocal calls
-            # Fail before the next step, after any preceding DDL has committed.
-            calls += 1
-            if calls == failure_after + 1:
-                raise RuntimeError("injected interruption")
-            return original(*args, **kwargs)
+        def after_step(original: Any, interrupt_at: int = interrupt_at) -> Any:
+            def invoke(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                # Fail before the next step, after any preceding DDL has committed.
+                calls += 1
+                if calls == interrupt_at:
+                    raise RuntimeError("injected interruption")
+                return original(*args, **kwargs)
 
-        return invoke
+            return invoke
 
-    with monkeypatch.context() as patch:
-        patch.setattr(op, "execute", after_step(op.execute))
-        patch.setattr(op, "add_column", after_step(op.add_column))
-        patch.setattr(op, "create_index", after_step(op.create_index))
-        patch.setattr(HeadMaintainer, "update_to_step", after_step(HeadMaintainer.update_to_step))
-        with pytest.raises(RuntimeError, match="injected interruption"):
-            _migrate(engine, "upgrade", _REVISION)
+        with monkeypatch.context() as patch:
+            patch.setattr(op, "execute", after_step(op.execute))
+            patch.setattr(op, "add_column", after_step(op.add_column))
+            patch.setattr(op, "create_index", after_step(op.create_index))
+            patch.setattr(
+                HeadMaintainer, "update_to_step", after_step(HeadMaintainer.update_to_step)
+            )
+            with pytest.raises(RuntimeError, match="injected interruption"):
+                _migrate(engine, "upgrade", _REVISION)
+        if failure_after is None:
+            assert calls == 2
+            inspector = sa.inspect(engine)
+            columns = {column["name"] for column in inspector.get_columns("project_tickets")}
+            indexes = {index["name"] for index in inspector.get_indexes("project_tickets")}
+            assert columns & set(_COLUMNS) == set(_COLUMNS[:step])
+            assert indexes & set(_INDEXES) == set(list(_INDEXES)[: max(0, step - 3)])
+            with engine.connect() as conn:
+                assert (
+                    conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+                    == _PREVIOUS
+                )
     _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
 
@@ -239,9 +291,9 @@ def test_lost_stamp_runs_no_ddl(
 
 
 def test_downgrade_retries_after_lost_stamp(
-    previous_revision_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
+    ticket_store_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    engine = previous_revision_engine
+    engine = ticket_store_engine
     checks_and_indexes = _checks_and_indexes(engine)
     store = _store(engine, monkeypatch)
     project = uuid4().hex
@@ -287,10 +339,8 @@ def test_downgrade_retries_after_lost_stamp(
     _assert_schema(engine)
 
 
-def test_postgres_repairs_invalid_indexes(previous_revision_engine: sa.Engine) -> None:
-    engine = previous_revision_engine
-    if engine.dialect.name != "postgresql":
-        pytest.skip("PostgreSQL concurrent index recovery")
+def test_postgres_repairs_invalid_indexes(postgres_revision_engine: sa.Engine) -> None:
+    engine = postgres_revision_engine
     _migrate(engine, "upgrade", _REVISION)
     with engine.begin() as conn:
         for name in _INDEXES:
@@ -311,10 +361,8 @@ def test_postgres_repairs_invalid_indexes(previous_revision_engine: sa.Engine) -
             ).scalar_one()
 
 
-def test_downgrade_in_caller_owned_transaction(previous_revision_engine: sa.Engine) -> None:
-    engine = previous_revision_engine
-    if engine.dialect.name != "postgresql":
-        pytest.skip("PostgreSQL caller-owned transaction")
+def test_downgrade_in_caller_owned_transaction(postgres_revision_engine: sa.Engine) -> None:
+    engine = postgres_revision_engine
     _migrate(engine, "upgrade", _REVISION)
     with engine.begin() as conn:
         config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
@@ -337,10 +385,10 @@ def test_model_defers_unset_filter_columns() -> None:
         assert column.nullable and column.default is None and column.server_default is None
 
 
-def test_ticket_store_never_names_filter_columns_on_old_schema(
-    previous_revision_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
+def test_ticket_store_works_before_and_after_filter_columns(
+    ticket_store_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    engine = previous_revision_engine
+    engine = ticket_store_engine
     store = _store(engine, monkeypatch)
     statements: list[str] = []
 
@@ -384,13 +432,7 @@ def test_ticket_store_never_names_filter_columns_on_old_schema(
     for verb in ("SELECT", "INSERT", "UPDATE", "DELETE"):
         assert any(statement.lstrip().upper().startswith(verb) for statement in statements)
 
-
-def test_explicit_filter_values_can_be_written_and_loaded(
-    previous_revision_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    engine = previous_revision_engine
     _migrate(engine, "upgrade", _REVISION)
-    store = _store(engine, monkeypatch)
     with workspace_scope(0):
         ticket = store.create_ticket(
             uuid4().hex,
