@@ -41,6 +41,7 @@ export function isMermaidPre(children: ReactNode): boolean {
 // The rendered diagram is Mermaid's own <svg id="mermaid-…"> — scope to it so
 // we don't clone a toolbar/zoom-control icon (all 16×16 <svg>s in the block).
 const DIAGRAM_SVG = 'svg[id^="mermaid-"]';
+export const PENDING_FULLSCREEN_MS = 3_000;
 
 const MermaidFullscreenContext = createContext<((svgMarkup: string) => void) | null>(null);
 
@@ -121,6 +122,12 @@ function MermaidFullscreenButton({ blockRef }: { blockRef: RefObject<HTMLDivElem
     openDrawn();
   }, [openDrawn]);
   useMermaidDrawn(blockRef, waiting ? onDrawn : undefined);
+  // A diagram that draws much later must not open fullscreen on its own.
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => setWaiting(false), PENDING_FULLSCREEN_MS);
+    return () => clearTimeout(timer);
+  }, [waiting]);
 
   return (
     <Button
@@ -138,7 +145,7 @@ function MermaidFullscreenButton({ blockRef }: { blockRef: RefObject<HTMLDivElem
 }
 
 // Mermaid's own <svg id="mermaid-…">, or the card that explains why it couldn't draw.
-const DRAWN_DIAGRAM = 'svg[id^="mermaid-"], [data-testid="mermaid-error"]';
+const DRAWN_DIAGRAM = `${DIAGRAM_SVG}, [data-testid="mermaid-error"]`;
 
 /** Calls `onDrawn` once `ref` holds a drawn diagram or its error card. */
 export function useMermaidDrawn(

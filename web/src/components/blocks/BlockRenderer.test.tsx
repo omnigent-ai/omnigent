@@ -598,11 +598,14 @@ describe("BlockRenderer dispatch", () => {
         const { settle } = await renderSettlingReply(tail);
         settle();
         fireEvent.click(screen.getByTitle("View fullscreen"));
-        await settleRenders();
-        expect(screen.queryByTitle("Exit fullscreen")).toBeInTheDocument();
-        expect(
-          document.querySelector('[data-fullscreen-overlay] svg[id^="mermaid-"]'),
-        ).not.toBeNull();
+        await waitFor(
+          () =>
+            expect(
+              document.querySelector('[data-fullscreen-overlay] svg[id^="mermaid-"]'),
+            ).not.toBeNull(),
+          { timeout: 10_000 },
+        );
+        expect(screen.getByTitle("Exit fullscreen")).toBeInTheDocument();
       },
       15_000,
     );

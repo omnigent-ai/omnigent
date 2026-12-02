@@ -1,6 +1,7 @@
 import userEvent from "@testing-library/user-event";
 import type { Element as HastElement, Root as HastRoot } from "hast";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -9,8 +10,10 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { useTheme } from "next-themes";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AskUserQuestionForm } from "@/components/blocks/AskUserQuestionForm";
+import { ThemeProvider } from "@/components/theme/ThemeProvider";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import type { AnyBlock } from "@/lib/blocks";
 import { CODE_BLOCK_WORD_WRAP_STORAGE_KEY, readCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
@@ -20,6 +23,7 @@ import { setEmbedRoot } from "@/lib/host";
 import { useChatStore } from "@/store/chatStore";
 import { MermaidPreview } from "@/shell/MermaidPreview";
 import { ShellCommandContext } from "@/shell/ShellCommandContext";
+import { MermaidBlock, PENDING_FULLSCREEN_MS } from "./MermaidBlock";
 import { Reasoning, ReasoningContent } from "./reasoning";
 import {
   hasOpenCodeFence,
@@ -608,6 +612,67 @@ it("leaves Escape to the fullscreen diagram while a question waits", async () =>
     else delete (SVGElement.prototype as { getBBox?: unknown }).getBBox;
   }
 }, 15_000);
+
+it("closes the fullscreen diagram when the theme changes", async () => {
+  vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
+  const originalGetBBox = Object.getOwnPropertyDescriptor(SVGElement.prototype, "getBBox");
+  Object.defineProperty(SVGElement.prototype, "getBBox", {
+    configurable: true,
+    value: () => ({ x: 0, y: 0, width: 100, height: 40 }),
+  });
+  function DarkThemeButton() {
+    const { setTheme } = useTheme();
+    return (
+      <button type="button" onClick={() => setTheme("dark")}>
+        Dark
+      </button>
+    );
+  }
+  try {
+    render(
+      <ThemeProvider>
+        <DarkThemeButton />
+        <MessageResponse>{"```mermaid\nflowchart LR\n  Alpha --> Beta\n```"}</MessageResponse>
+      </ThemeProvider>,
+    );
+    await waitFor(() => expect(document.querySelector('svg[id^="mermaid-"]')).not.toBeNull(), {
+      timeout: 10_000,
+    });
+    fireEvent.click(screen.getByTitle("View fullscreen"));
+    expect(document.documentElement).toHaveAttribute("data-fullscreen-overlay-open");
+
+    // The cloned diagram keeps the old theme's colors, so it closes with that theme.
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Dark" })));
+    expect(screen.queryByTitle("Exit fullscreen")).toBeNull();
+    expect(document.documentElement).not.toHaveAttribute("data-fullscreen-overlay-open");
+  } finally {
+    localStorage.removeItem("web-theme");
+    if (originalGetBBox) Object.defineProperty(SVGElement.prototype, "getBBox", originalGetBBox);
+    else delete (SVGElement.prototype as { getBBox?: unknown }).getBBox;
+  }
+}, 15_000);
+
+it.each([
+  ["opens it once drawn", 0, true],
+  ["lapses if it draws much later", PENDING_FULLSCREEN_MS, false],
+])(
+  "a fullscreen click before the diagram draws %s",
+  async (_case, delayMs, opens) => {
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<MermaidBlock block={<div />} />);
+      fireEvent.click(screen.getByTitle("View fullscreen"));
+      expect(screen.queryByTitle("Exit fullscreen")).toBeNull();
+
+      act(() => vi.advanceTimersByTime(delayMs));
+      rerender(<MermaidBlock block={<svg id="mermaid-late" />} />);
+      await act(async () => {});
+      expect(screen.queryByTitle("Exit fullscreen") !== null).toBe(opens);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("preserves ordinary code fences in reasoning", () => {
   const { container } = render(
