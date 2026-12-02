@@ -341,28 +341,6 @@ def test_downgrade_retries_after_lost_stamp(
     _assert_schema(engine)
 
 
-def test_postgres_repairs_invalid_indexes(postgres_revision_engine: sa.Engine) -> None:
-    engine = postgres_revision_engine
-    _migrate(engine, "upgrade", _REVISION)
-    with engine.begin() as conn:
-        for name in _INDEXES:
-            conn.execute(
-                sa.text(
-                    "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(:name)"
-                ),
-                {"name": name},
-            )
-    _migrate(engine, "stamp", _PREVIOUS)
-    _migrate(engine, "upgrade", _REVISION)
-    _assert_schema(engine)
-    with engine.connect() as conn:
-        for name in _INDEXES:
-            assert conn.execute(
-                sa.text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"),
-                {"name": name},
-            ).scalar_one()
-
-
 def test_downgrade_in_caller_owned_transaction(postgres_revision_engine: sa.Engine) -> None:
     engine = postgres_revision_engine
     _migrate(engine, "upgrade", _REVISION)

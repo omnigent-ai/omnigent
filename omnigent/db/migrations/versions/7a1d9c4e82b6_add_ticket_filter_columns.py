@@ -47,18 +47,20 @@ def _publish_schema_changes() -> None:
         bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
 
 
-def _postgres_index_valid(name: str) -> bool | None:
+def _postgres_index(name: str) -> tuple[bool, str] | None:
     return (
         op.get_bind()
         .execute(
             sa.text(
-                "SELECT i.indisvalid FROM pg_index i "
+                "SELECT i.indisvalid, n.nspname FROM pg_index i "
                 "JOIN pg_class c ON c.oid = i.indexrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
                 "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name"
             ),
             {"table": _TABLE, "name": name},
         )
-        .scalar()
+        .tuples()
+        .one_or_none()
     )
 
 
@@ -83,10 +85,12 @@ def upgrade() -> None:
         if op.get_bind().dialect.name == "postgresql":
             # Inspect inside the block so the read cannot start an unowned transaction.
             with op.get_context().autocommit_block():
-                valid = _postgres_index_valid(name)
-                if valid is False:
-                    op.drop_index(name, table_name=_TABLE, postgresql_concurrently=True)
-                if valid is not True:
+                index = _postgres_index(name)
+                if index is not None and not index[0]:
+                    op.drop_index(
+                        name, table_name=_TABLE, schema=index[1], postgresql_concurrently=True
+                    )
+                if index is None or not index[0]:
                     op.create_index(name, _TABLE, columns, postgresql_concurrently=True)
         elif not sa.inspect(op.get_bind()).has_index(_TABLE, name):
             op.create_index(name, _TABLE, columns)
@@ -98,7 +102,11 @@ def downgrade() -> None:
     bind = op.get_bind()
     # The caller may own the PostgreSQL transaction; ordinary drops stay inside it.
     for name, _ in reversed(_INDEXES):
-        if sa.inspect(bind).has_index(_TABLE, name):
+        if bind.dialect.name == "postgresql":
+            index = _postgres_index(name)
+            if index is not None:
+                op.drop_index(name, table_name=_TABLE, schema=index[1])
+        elif sa.inspect(bind).has_index(_TABLE, name):
             op.drop_index(name, table_name=_TABLE)
             _publish_schema_changes()
     if bind.dialect.name in _SQLITE_FAMILY:
