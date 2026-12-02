@@ -2591,7 +2591,8 @@
             "default": "allow",
             "enum": [
               "allow",
-              "skip"
+              "skip",
+              "queue"
             ],
             "title": "Overlap Mode",
             "type": "string"
@@ -8488,6 +8489,16 @@
           "session_list_scoped_archives": {
             "default": true,
             "title": "Session List Scoped Archives",
+            "type": "boolean"
+          },
+          "session_loop_creation": {
+            "default": false,
+            "title": "Session Loop Creation",
+            "type": "boolean"
+          },
+          "session_loops": {
+            "default": false,
+            "title": "Session Loops",
             "type": "boolean"
           },
           "session_message_max_chars": {
@@ -16318,7 +16329,8 @@
               {
                 "enum": [
                   "allow",
-                  "skip"
+                  "skip",
+                  "queue"
                 ],
                 "type": "string"
               },

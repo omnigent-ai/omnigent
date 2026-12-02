@@ -3510,6 +3510,57 @@ async def test_cancelled_launch_releases_provider_recovery_hint(
     assert host_store.list_hosts(_OWNER) == []
 
 
+@pytest.mark.parametrize("in_flight_at_open", [True, False])
+async def test_launch_watch_keeps_a_launch_that_succeeded_while_it_was_open(
+    in_flight_at_open: bool,
+) -> None:
+    """A successful launch leaves the tracker; a watch opened before it settled still has it."""
+    tracker = ManagedLaunchTracker()
+    if in_flight_at_open:
+        tracker.begin("conv-watch")
+    with tracker.watch("conv-watch") as watch:
+        if not in_flight_at_open:
+            assert watch.joinable() is None
+            tracker.begin("conv-watch")
+        launch = tracker.get("conv-watch")
+        assert launch is not None and watch.joinable() is launch
+
+        tracker.finish("conv-watch")
+
+        assert tracker.get("conv-watch") is None
+        assert watch.joinable() is launch and launch.error is None
+
+
+async def test_launch_watch_offers_no_failed_launch_and_stops_following_once_closed() -> None:
+    """A caller retries a failed launch, and a closed watch is no longer told of new ones."""
+    tracker = ManagedLaunchTracker()
+    with tracker.watch("conv-watch") as watch:
+        tracker.begin("conv-watch")
+        tracker.fail("conv-watch", "resume failed")
+        assert watch.joinable() is None
+        failed = watch.seen
+
+    tracker.begin("conv-watch")
+
+    assert watch.seen is failed
+
+
+async def test_launch_watch_keeps_following_after_an_overlapping_watch_closes() -> None:
+    """Two callers decide at once; the one still deciding hears of a launch after the other left.
+
+    Their watches hold equal fields, so closing one must not close the other.
+    """
+    tracker = ManagedLaunchTracker()
+    with tracker.watch("conv-watch") as still_deciding:
+        with tracker.watch("conv-watch"):
+            pass
+        tracker.begin("conv-watch")
+        launch = tracker.get("conv-watch")
+        tracker.finish("conv-watch")
+
+        assert launch is not None and still_deciding.joinable() is launch
+
+
 async def test_launch_non_click_exception_terminates_and_deletes_host(db_uri: str) -> None:
     """
     A raw (non-Click, non-HTTP) exception during host start — a

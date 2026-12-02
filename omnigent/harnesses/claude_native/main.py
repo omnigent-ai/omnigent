@@ -6160,14 +6160,8 @@ async def _ensure_local_claude_resume_transcript(
     try:
         items = await _fetch_all_session_items_for_claude_resume(client, session_id)
     except _ResumeHistoryUnavailableError:
-        # Server history is unreachable (5xx / dropped connections at every
-        # page size, or throttling that outlasts the 429 retries), but an
-        # intact local transcript from a previous run on this machine can
-        # still resume the conversation — far better than silently starting
-        # blank. It may be somewhat stale relative to the server, which the
-        # resumed session tolerates. Other 4xx contract errors (plain
-        # ClickException) still propagate: the server explicitly rejected
-        # the conversation, so reviving local history is unsafe.
+        # After bounded read retries, an intact local transcript can recover
+        # unavailable history. Permanent rejections bypass this fallback.
         if _is_resumable_claude_transcript(target):
             if resume_copy:
                 target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
@@ -6267,7 +6261,7 @@ class _ResumeHistoryUnavailableError(click.ClickException):
 
     Distinct from a plain :class:`click.ClickException` so callers can tell
     "the backend cannot serve the rows right now" (a local-transcript
-    fallback is safe) apart from 4xx contract errors (the server explicitly
+    fallback is safe) apart from permanent rejections (the server explicitly
     rejected the conversation — resuming local history could revive the
     wrong session).
     """
@@ -6321,13 +6315,11 @@ async def _fetch_all_session_items_for_claude_resume(
             raise _ResumeHistoryUnavailableError(
                 f"Failed to fetch history for {session_id!r}: {exc}"
             ) from exc
-        if resp.status_code >= 500 and limit > _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR:
-            # A deployed backend can fail reading one LARGE page of a big
-            # conversation while serving the same rows fine at smaller page
-            # sizes. The history is recoverable, so retry this page smaller
-            # instead of abandoning the resume (which silently launches a
-            # blank session). 4xx responses are contract errors and still
-            # raise immediately below.
+        if (resp.status_code == 499 or resp.status_code >= 500) and (
+            limit > _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR
+        ):
+            # A failed or cancelled backing read can recover at a smaller page
+            # size. Keep the cursor until that page succeeds.
             limit = max(limit // 2, _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR)
             _logger.warning(
                 "History page fetch for %r failed (%s); retrying at smaller limit=%d",
@@ -6336,7 +6328,7 @@ async def _fetch_all_session_items_for_claude_resume(
                 limit,
             )
             continue
-        if resp.status_code >= 500 or resp.status_code == 429:
+        if resp.status_code >= 500 or resp.status_code in {429, 499}:
             # Throttling that outlasts the retries is the server being busy,
             # not a rejection, so the local-transcript fallback still applies.
             raise _ResumeHistoryUnavailableError(
