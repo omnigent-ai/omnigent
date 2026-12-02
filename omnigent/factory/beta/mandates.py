@@ -4,12 +4,12 @@ import asyncio
 import uuid
 from typing import TYPE_CHECKING, Annotated, Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
-from omnigent.factory.beta.store import BetaStoreError, Doc
+from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
 from omnigent.factory.project_settings import validate_mandate
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
@@ -93,14 +93,20 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     async def list_proposals(
         request: Request,
         caller: Annotated[BetaCaller, Depends(gate.project())],
+        after: str | None = None,
+        limit: int = Query(default=50, ge=1, le=PAGE_MAX),
     ) -> dict[str, Any]:
         page = await asyncio.to_thread(
             request.app.state.factory.beta.list_docs,
             caller.project.id,
             "mandate_proposal",
-            limit=50,
+            after=after,
+            limit=limit,
         )
-        return {"items": [proposal_view(doc) for doc in page.items]}
+        return {
+            "items": [proposal_view(doc) for doc in page.items],
+            "next_cursor": page.next_cursor,
+        }
 
     @router.post(path + "/{proposal_id}/accept")
     async def accept(

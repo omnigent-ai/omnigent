@@ -49,6 +49,23 @@ async def test_propose_list_accept_and_dismiss(make: Any, db_uri: str) -> None:
     assert (await client.post(f"{path}/{key}/dismiss")).json() == {"dismissed": True}
     assert (await client.get(path)).json()["items"] == []
     assert (await client.post(f"{path}/{key}/accept")).status_code == 404
+    expected = {
+        (await client.post(path, json={"text": text})).json()["id"]
+        for text in ("First suggestion", "Second suggestion", "Third suggestion")
+    }
+    found = []
+    params = {"limit": 1}
+    while True:
+        response = await client.get(path, params=params)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        found.extend(item["id"] for item in page["items"])
+        if page["next_cursor"] is None:
+            break
+        params["after"] = page["next_cursor"]
+    assert len(found) == 3 and set(found) == expected
+    assert (await client.get(path, params={"limit": 0})).status_code == 422
+    assert (await client.get(path, params={"after": "invalid"})).status_code == 400
 
 
 @pytest.mark.asyncio

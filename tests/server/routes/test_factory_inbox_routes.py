@@ -195,13 +195,24 @@ async def test_the_inbox_rechecks_access_and_reads_a_bounded_set_of_tickets(
     assert {ticket for _, ticket in await _inbox(client, AS_BOB)} == set(tickets)
     monkeypatch.setattr(inbox, "HUMAN_REQUEST_MAX", 2)
     with recorded_statements(db_uri) as statements:
-        assert len(await _inbox(client, AS_BOB)) == 2
+        first = _ok(await client.get(INBOX, headers=AS_BOB))
+        assert len(first["data"]) == 2
     assert len([sql for sql in statements if "FROM project_tickets" in sql]) == 2
+    assert first["next_cursor"] is not None
+    with recorded_statements(db_uri) as statements:
+        second = _ok(
+            await client.get(INBOX, params={"after": first["next_cursor"]}, headers=AS_BOB)
+        )
+    assert len([sql for sql in statements if "FROM project_tickets" in sql]) == 1
+    assert second["next_cursor"] is None
+    found = [item["ticket_id"] for item in first["data"] + second["data"]]
+    assert len(found) == 3 and set(found) == set(tickets)
     # A share that's gone takes the board out of the Inbox.
     _shares(db_uri, project_id, None)
     assert await _inbox(client, AS_BOB) == []
-    bad = await client.get(INBOX, params={"after": "not-a-project"}, headers=AS_BOB)
-    assert bad.status_code == 400
+    for malformed in ("not-a-project", "inbox:[null,42,2,[]]", "inbox:{}"):
+        bad = await client.get(INBOX, params={"after": malformed}, headers=AS_BOB)
+        assert bad.status_code == 400
 
 
 async def test_people_mark_what_they_have_read(board: Any, db_uri: str) -> None:

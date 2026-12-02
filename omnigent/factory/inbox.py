@@ -19,6 +19,7 @@ key, dropping asks whose ticket no longer has ``needs-human``.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Iterable
 from functools import lru_cache
@@ -272,6 +273,44 @@ def _item(project: Project, ticket: Ticket, reason: str, entry: dict[str, Any]) 
     }
 
 
+def _request_cursor(
+    after: str | None, limit: int
+) -> tuple[str | None, str | None, int, tuple[Any, ...] | None]:
+    """Decode a board page and the last consumed candidate within it."""
+    if after is None or parse_id(after) is not None:
+        return parse_id(after), None, limit, None
+    try:
+        if len(after) > 512 or not after.startswith("inbox:"):
+            raise ValueError
+        start, end, size, candidate = json.loads(after[6:])
+        if (
+            (start is not None and (not isinstance(start, str) or parse_id(start) != start))
+            or not isinstance(end, str)
+            or parse_id(end) != end
+            or end is None
+            or type(size) is not int
+            or not 1 <= size <= SEEN_ROWS_PAGE_MAX
+            or not isinstance(candidate, list)
+            or len(candidate) != 5
+            or type(candidate[0]) is not int
+            or type(candidate[4]) is not int
+            or not isinstance(candidate[1], str)
+            or not isinstance(candidate[2], str)
+            or parse_id(candidate[1]) is None
+            or parse_id(candidate[2]) is None
+            or candidate[3] not in ("ask", "cc")
+        ):
+            raise ValueError
+        return start, end, size, tuple(candidate)
+    except (ValueError, TypeError):
+        raise OmnigentError("malformed cursor", code=ErrorCode.INVALID_INPUT) from None
+
+
+def _candidate_key(item: tuple[str, str, dict[str, Any], SeenState]) -> tuple[Any, ...]:
+    project_id, reason, entry, _state = item
+    return (-entry["raised_at"], project_id, entry["ticket_id"], reason, entry["position"])
+
+
 def requests(
     factory: FactoryRuntime,
     user_id: str | None,
@@ -282,13 +321,19 @@ def requests(
 ) -> dict[str, Any]:
     """The viewer's open asks and unread cc's across one page of their boards, newest first.
 
-    :param after: The ``next_cursor`` of the previous page: a project id.
+    :param after: The opaque ``next_cursor`` of the previous page.
     """
     if not user_id or user_id == RESERVED_USER_LOCAL:
         return {"object": "list", "data": [], "next_cursor": None, "asks_more": False}
-    if after is not None and parse_id(after) is None:
-        raise OmnigentError("malformed cursor", code=ErrorCode.INVALID_INPUT)
-    rows, cursor = factory.seen.boards(user_id, after=parse_id(after), limit=limit)
+    start, end, limit, consumed = _request_cursor(after, limit)
+    limit = min(max(limit, 1), SEEN_ROWS_PAGE_MAX)
+    rows, cursor = factory.seen.boards(user_id, after=start, limit=limit)
+    if end is not None:
+        if cursor is not None or any(project_id > end for project_id, _ in rows):
+            cursor = end
+        rows = [(project_id, state) for project_id, state in rows if project_id <= end]
+    elif rows:
+        end = rows[-1][0]
     waiting = {project_id: state for project_id, state in rows if state.asks or state.cc}
     visible = factory.visible_projects(user_id, list(waiting))
     candidates: list[tuple[str, str, dict[str, Any], SeenState]] = []
@@ -301,15 +346,23 @@ def requests(
             for entry in state.cc
             if entry["raised_at"] >= now - CC_MAX_AGE_SECONDS
         ]
-    candidates.sort(key=lambda item: item[2]["raised_at"], reverse=True)
+    candidates.sort(key=_candidate_key)
+    if consumed is not None:
+        candidates = [item for item in candidates if _candidate_key(item) > consumed]
     items: list[dict[str, Any]] = []
     read: dict[tuple[str, str], Ticket | None] = {}
-    for project_id, reason, entry, state in candidates:
+    last_consumed = consumed
+    for candidate in candidates:
+        project_id, reason, entry, state = candidate
         key = (project_id, entry["ticket_id"])
         if key not in read:
             if len(read) >= HUMAN_REQUEST_MAX:
-                continue
+                cursor = "inbox:" + json.dumps(
+                    [start, end, limit, last_consumed], separators=(",", ":")
+                )
+                break
             read[key] = factory.tickets.get_ticket(project_id, entry["ticket_id"])
+        last_consumed = _candidate_key(candidate)
         ticket = read[key]
         if ticket is None:
             continue
