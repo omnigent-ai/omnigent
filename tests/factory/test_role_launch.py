@@ -103,3 +103,44 @@ async def test_rejected_permission_reports_write_nothing(harness: str) -> None:
         await persist(session.id, session, event, store)
     assert store.mock_calls == []
     assert role_relaunch_args(harness, ROLE, session.terminal_launch_args) == args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me", "read-only", None])
+async def test_codex_reports_persist_explicit_role_permissions(mode: str | None) -> None:
+    from omnigent.entities.conversation import Conversation
+    from omnigent.harnesses.codex_native.forwarder import _codex_terminal_launch_args_from_settings
+    from omnigent.server.routes._sessions.helpers import (
+        _persist_external_codex_approval_mode_change,
+    )
+    from omnigent.server.schemas import SessionEventInput
+
+    settings = {
+        "approvalPolicy": "on-request",
+        "sandboxPolicy": {"type": "read-only" if mode == "read-only" else "workspace-write"},
+    }
+    if mode in {"ask-for-approval", "approve-for-me"}:
+        settings["approvalsReviewer"] = "user" if mode == "ask-for-approval" else "auto_review"
+    report = _codex_terminal_launch_args_from_settings(settings)
+    session = Conversation(
+        id="role-session",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="role-session",
+        agent_id="agent",
+        labels=ROLE,
+        terminal_launch_args=[],
+    )
+    store = Mock()
+    await _persist_external_codex_approval_mode_change(
+        session.id,
+        session,
+        SessionEventInput(
+            type="external_codex_approval_mode_change", data={"terminal_launch_args": report}
+        ),
+        store,
+    )
+    store.update_conversation.assert_called_once_with(
+        session.id, terminal_launch_args=role_permission_args("codex-native", mode)
+    )
+    store.set_labels.assert_not_called()
