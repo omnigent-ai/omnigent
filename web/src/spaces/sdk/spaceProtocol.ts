@@ -200,12 +200,12 @@ export interface SpaceInitContext {
   colorScheme: "light" | "dark";
   /** A template preview: data lives in memory and actions are off. Older hosts omit it. */
   preview?: boolean;
-  /** Watch reads an earlier frame of this app made in the same context; see `gadgetWatchCache`. */
-  cachedReads?: GadgetCachedRead[];
+  /** Watch reads an earlier frame of this app made in the same context; see `spaceWatchCache`. */
+  cachedReads?: SpaceCachedRead[];
 }
 
 /** A `data.v1.list` first page, in the SDK's shape, that a watch read before. */
-export interface GadgetCachedRead {
+export interface SpaceCachedRead {
   method: "data.v1.list";
   params: { collection: string; limit?: number };
   result: { items: unknown[]; nextCursor: string | null };

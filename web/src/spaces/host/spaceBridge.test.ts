@@ -12,7 +12,7 @@ import { BridgeError, startSpaceBridge } from "./spaceBridge";
 import { SpaceApiError } from "../api/spaceApi";
 import type { SpaceInitContext } from "../sdk/spaceProtocol";
 import { SPACE_LIMITS } from "../sdk/spaceProtocol";
-import { createGadgetWatchCache } from "./gadgetWatchCache";
+import { createSpaceWatchCache } from "./spaceWatchCache";
 
 type Listener = (event: MessageEvent) => void;
 
@@ -833,7 +833,7 @@ describe("startSpaceBridge", () => {
     };
 
     it("keeps a watch's first page and nothing a one-shot read returns", async () => {
-      const cache = createGadgetWatchCache();
+      const cache = createSpaceWatchCache();
       const callRpc = vi.fn<CallRpc>().mockResolvedValue(listPage);
       const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
 
@@ -853,7 +853,7 @@ describe("startSpaceBridge", () => {
     });
 
     it("forgets a page read while a write was pending once the write settles", async () => {
-      const cache = createGadgetWatchCache();
+      const cache = createSpaceWatchCache();
       let finishWrite: (value: unknown) => void = () => undefined;
       const callRpc = vi
         .fn<CallRpc>()
@@ -881,7 +881,7 @@ describe("startSpaceBridge", () => {
     });
 
     it("does not keep a page the frame is refused for its size, and forgets the older one", async () => {
-      const cache = createGadgetWatchCache();
+      const cache = createSpaceWatchCache();
       cache.store(cacheContext, keptPage as never, cache.begin(cacheContext));
       const huge = {
         ...serverDocument,
@@ -907,11 +907,11 @@ describe("startSpaceBridge", () => {
         });
       const cancel = (port: FakeHostPort, id: string) =>
         port.fromFrame({ v: 1, kind: "cancel", id });
-      const keepOlderPage = (cache: ReturnType<typeof createGadgetWatchCache>) =>
+      const keepOlderPage = (cache: ReturnType<typeof createSpaceWatchCache>) =>
         cache.store(cacheContext, keptPage as never, cache.begin(cacheContext));
 
       it("forgets the older page when the frame cancels the read, as its deadline does", async () => {
-        const cache = createGadgetWatchCache();
+        const cache = createSpaceWatchCache();
         keepOlderPage(cache);
         const callRpc = vi.fn<CallRpc>(hangUntilAborted);
         const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
@@ -924,7 +924,7 @@ describe("startSpaceBridge", () => {
       });
 
       it("keeps a newer page stored after the cancelled read began", async () => {
-        const cache = createGadgetWatchCache();
+        const cache = createSpaceWatchCache();
         keepOlderPage(cache);
         const callRpc = vi.fn<CallRpc>(hangUntilAborted);
         const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
@@ -946,7 +946,7 @@ describe("startSpaceBridge", () => {
       });
 
       it("keeps the page when the bridge is disposed with the read in flight", async () => {
-        const cache = createGadgetWatchCache();
+        const cache = createSpaceWatchCache();
         keepOlderPage(cache);
         const callRpc = vi.fn<CallRpc>(hangUntilAborted);
         const { port, bridge } = start({ callRpc, watchCache: { cache, context: cacheContext } });
@@ -961,7 +961,7 @@ describe("startSpaceBridge", () => {
     });
 
     it("does not keep an empty page", async () => {
-      const cache = createGadgetWatchCache();
+      const cache = createSpaceWatchCache();
       const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
       const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
 
@@ -971,7 +971,7 @@ describe("startSpaceBridge", () => {
     });
 
     it("drops the kept page when the fresh read fails", async () => {
-      const cache = createGadgetWatchCache();
+      const cache = createSpaceWatchCache();
       const callRpc = vi
         .fn<CallRpc>()
         .mockResolvedValueOnce(listPage)
@@ -987,8 +987,8 @@ describe("startSpaceBridge", () => {
       expect(cache.readsFor(cacheContext)).toEqual([]);
     });
 
-    it("forgets the gadget's kept pages on a write, even a failed one, and ignores a read racing it", async () => {
-      const cache = createGadgetWatchCache();
+    it("forgets the space's kept pages on a write, even a failed one, and ignores a read racing it", async () => {
+      const cache = createSpaceWatchCache();
       cache.store(cacheContext, keptPage as never, cache.begin(cacheContext));
       let finishList: (page: unknown) => void = () => undefined;
       const callRpc = vi

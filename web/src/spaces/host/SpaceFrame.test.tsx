@@ -17,10 +17,10 @@ import { SPACES_INFO } from "../ui/testUtils";
 import { resetSpaceRailRequests, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { forgetSpaceSessionStarts, setSpaceSessionStarting } from "./spaceSession";
 import {
-  GADGET_CACHED_READS_MAX_BYTES,
-  gadgetWatchCache,
-  type GadgetWatchCacheContext,
-} from "./gadgetWatchCache";
+  SPACE_CACHED_READS_MAX_BYTES,
+  spaceWatchCache,
+  type SpaceWatchCacheContext,
+} from "./spaceWatchCache";
 
 // The New automation form needs the server's agents and hosts; here it only shows its draft.
 vi.mock("../ui/CreateSpaceAutomationDialog", () => ({
@@ -265,7 +265,7 @@ describe("SpaceFrame", () => {
   });
 
   describe("watch cache hand-off", () => {
-    const frameContext: GadgetWatchCacheContext = {
+    const frameContext: SpaceWatchCacheContext = {
       origin: window.location.origin,
       viewerId: "42",
       appId: "app-1",
@@ -294,11 +294,11 @@ describe("SpaceFrame", () => {
       return (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0].context;
     }
 
-    beforeEach(() => gadgetWatchCache.clear());
-    afterEach(() => gadgetWatchCache.clear());
+    beforeEach(() => spaceWatchCache.clear());
+    afterEach(() => spaceWatchCache.clear());
 
     function keep(context = frameContext) {
-      gadgetWatchCache.store(context, page, gadgetWatchCache.begin(context));
+      spaceWatchCache.store(context, page, spaceWatchCache.begin(context));
     }
 
     it("adds the reads kept for the frame's own context and leaves the field out otherwise", () => {
@@ -310,14 +310,14 @@ describe("SpaceFrame", () => {
     });
 
     it("leaves out pages beyond the budget, keeping the most recent", () => {
-      const text = "x".repeat(GADGET_CACHED_READS_MAX_BYTES / 2);
+      const text = "x".repeat(SPACE_CACHED_READS_MAX_BYTES / 2);
       const big = (collection: string) => ({
         ...page,
         params: { collection, limit: 100 },
         result: { items: [{ id: "c1", text }], nextCursor: null },
       });
       for (const collection of ["a", "b", "c"]) {
-        gadgetWatchCache.store(frameContext, big(collection), gadgetWatchCache.begin(frameContext));
+        spaceWatchCache.store(frameContext, big(collection), spaceWatchCache.begin(frameContext));
       }
       const reads = initFor({ sessionId: "session-1" }).cachedReads;
       expect(

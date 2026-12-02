@@ -31,7 +31,7 @@ import type {
   SpaceSelection,
 } from "./spaceBridge";
 import { BridgeError, startSpaceBridge } from "./spaceBridge";
-import { GADGET_CACHED_READS_MAX_BYTES, gadgetWatchCache } from "./gadgetWatchCache";
+import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
 import {
   composeSpaceContextPrompt,
   spaceBoardNewSessionUrl,
@@ -447,7 +447,7 @@ export function SpaceFrame({
       const watchCache = preview
         ? undefined
         : {
-            cache: gadgetWatchCache,
+            cache: spaceWatchCache,
             context: {
               origin: window.location.origin,
               viewerId: context.viewer.id,
@@ -459,7 +459,7 @@ export function SpaceFrame({
             },
           };
       const cachedReads =
-        watchCache?.cache.readsFor(watchCache.context, GADGET_CACHED_READS_MAX_BYTES) ?? [];
+        watchCache?.cache.readsFor(watchCache.context, SPACE_CACHED_READS_MAX_BYTES) ?? [];
       const channel = new MessageChannel();
       bridgeRef.current = startSpaceBridge({
         port: channel.port1,

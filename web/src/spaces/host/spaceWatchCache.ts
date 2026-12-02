@@ -1,17 +1,17 @@
-// Keeps the first page each watch of a gadget read, so a frame created again for the same
-// gadget in the same context (the viewer left its tab or session and came back) can show it at
+// Keeps the first page each watch of a space read, so a frame created again for the same
+// space in the same context (the viewer left its tab or session and came back) can show it at
 // once while its own reads run. Lives in the host: the frame is opaque-origin and destroyed.
-import type { GadgetCachedRead } from "../sdk/spaceProtocol";
+import type { SpaceCachedRead } from "../sdk/spaceProtocol";
 import { serializedByteLength } from "../sdk/spaceProtocol";
 
-export const GADGET_WATCH_CACHE_TTL_MS = 30 * 60 * 1000;
-export const GADGET_WATCH_CACHE_MAX_ENTRIES_PER_GADGET = 50;
-export const GADGET_WATCH_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+export const SPACE_WATCH_CACHE_TTL_MS = 30 * 60 * 1000;
+export const SPACE_WATCH_CACHE_MAX_ENTRIES_PER_SPACE = 50;
+export const SPACE_WATCH_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 /** What one init message carries of the kept pages, so a frame starts without a large copy. */
-export const GADGET_CACHED_READS_MAX_BYTES = 256 * 1024;
+export const SPACE_CACHED_READS_MAX_BYTES = 256 * 1024;
 
 /** Everything a cached read must match: another value in any field is a different context. */
-export interface GadgetWatchCacheContext {
+export interface SpaceWatchCacheContext {
   /** The server the app talks to. */
   origin: string;
   viewerId: string;
@@ -19,31 +19,31 @@ export interface GadgetWatchCacheContext {
   revisionId: string;
   capabilities: readonly string[];
   permissions: { writeData: boolean; writeOwnData?: boolean; publish: boolean };
-  /** The session the frame is bound to, or null for the viewer's own gadget session. */
+  /** The session the frame is bound to, or null for the viewer's own space session. */
   sessionId: string | null;
 }
 
-export interface GadgetWatchCacheLimits {
+export interface SpaceWatchCacheLimits {
   ttlMs: number;
-  maxEntriesPerGadget: number;
+  maxEntriesPerSpace: number;
   maxBytes: number;
 }
 
 interface Entry {
-  gadgetKey: string;
+  spaceKey: string;
   contextKey: string;
-  read: GadgetCachedRead;
+  read: SpaceCachedRead;
   bytes: number;
   storedAt: number;
   /** Order of storing, so a request can tell data kept before it began from newer data. */
   sequence: number;
 }
 
-function gadgetKeyOf(context: GadgetWatchCacheContext): string {
+function spaceKeyOf(context: SpaceWatchCacheContext): string {
   return JSON.stringify([context.origin, context.viewerId, context.appId]);
 }
 
-function contextKeyOf(context: GadgetWatchCacheContext): string {
+function contextKeyOf(context: SpaceWatchCacheContext): string {
   return JSON.stringify([
     context.origin,
     context.viewerId,
@@ -68,18 +68,18 @@ function paramsKeyOf(method: string, params: Record<string, unknown>): string {
   ]);
 }
 
-export interface GadgetWatchCache {
+export interface SpaceWatchCache {
   /**
    * The reads kept for this exact context, still within their lifetime, least recent first. With
    * `budgetBytes`, the most recent ones that fit together; it stops at the first that would not.
    */
-  readsFor: (context: GadgetWatchCacheContext, budgetBytes?: number) => GadgetCachedRead[];
-  /** Starts a read: pass the token to `store`, which drops it if the gadget changed meanwhile. */
-  begin: (context: GadgetWatchCacheContext) => string;
+  readsFor: (context: SpaceWatchCacheContext, budgetBytes?: number) => SpaceCachedRead[];
+  /** Starts a read: pass the token to `store`, which drops it if the space changed meanwhile. */
+  begin: (context: SpaceWatchCacheContext) => string;
   /** Keeps a read, stamped with the time it was stored; a page with no items is not kept. */
   store: (
-    context: GadgetWatchCacheContext,
-    read: Omit<GadgetCachedRead, "readAt" | "expiresAt">,
+    context: SpaceWatchCacheContext,
+    read: Omit<SpaceCachedRead, "readAt" | "expiresAt">,
     token: string,
   ) => void;
   /**
@@ -87,24 +87,24 @@ export interface GadgetWatchCache {
    * that ended, it forgets only what was stored before that request began.
    */
   drop: (
-    context: GadgetWatchCacheContext,
-    read: Pick<GadgetCachedRead, "method" | "params">,
+    context: SpaceWatchCacheContext,
+    read: Pick<SpaceCachedRead, "method" | "params">,
     token?: string,
   ) => void;
-  /** Forgets everything kept for this gadget and viewer, in every context. */
-  invalidateGadget: (context: GadgetWatchCacheContext) => void;
+  /** Forgets everything kept for this space and viewer, in every context. */
+  invalidateSpace: (context: SpaceWatchCacheContext) => void;
   clear: () => void;
   size: () => { entries: number; bytes: number };
 }
 
-export function createGadgetWatchCache(
-  limits: Partial<GadgetWatchCacheLimits> = {},
+export function createSpaceWatchCache(
+  limits: Partial<SpaceWatchCacheLimits> = {},
   now: () => number = Date.now,
-): GadgetWatchCache {
-  const { ttlMs, maxEntriesPerGadget, maxBytes } = {
-    ttlMs: GADGET_WATCH_CACHE_TTL_MS,
-    maxEntriesPerGadget: GADGET_WATCH_CACHE_MAX_ENTRIES_PER_GADGET,
-    maxBytes: GADGET_WATCH_CACHE_MAX_BYTES,
+): SpaceWatchCache {
+  const { ttlMs, maxEntriesPerSpace, maxBytes } = {
+    ttlMs: SPACE_WATCH_CACHE_TTL_MS,
+    maxEntriesPerSpace: SPACE_WATCH_CACHE_MAX_ENTRIES_PER_SPACE,
+    maxBytes: SPACE_WATCH_CACHE_MAX_BYTES,
     ...limits,
   };
   // Map order is recency: the first entry is the least recently used.
@@ -115,7 +115,7 @@ export function createGadgetWatchCache(
   let totalBytes = 0;
 
   const fullKey = (
-    context: GadgetWatchCacheContext,
+    context: SpaceWatchCacheContext,
     method: string,
     params: Record<string, unknown>,
   ) => `${contextKeyOf(context)}\u0000${paramsKeyOf(method, params)}`;
@@ -132,11 +132,11 @@ export function createGadgetWatchCache(
     return now() - entry.storedAt >= ttlMs;
   }
 
-  function evict(gadgetKey: string): void {
-    let ofGadget = [...entries].filter(([, entry]) => entry.gadgetKey === gadgetKey);
-    while (ofGadget.length > maxEntriesPerGadget) {
-      remove(ofGadget[0][0]);
-      ofGadget = ofGadget.slice(1);
+  function evict(spaceKey: string): void {
+    let ofSpace = [...entries].filter(([, entry]) => entry.spaceKey === spaceKey);
+    while (ofSpace.length > maxEntriesPerSpace) {
+      remove(ofSpace[0][0]);
+      ofSpace = ofSpace.slice(1);
     }
     while (totalBytes > maxBytes && entries.size > 0) {
       remove(entries.keys().next().value as string);
@@ -171,17 +171,17 @@ export function createGadgetWatchCache(
       return chosen.map(([, entry]) => entry.read);
     },
     begin(context) {
-      return `${epoch}:${generations.get(gadgetKeyOf(context)) ?? 0}:${sequence}`;
+      return `${epoch}:${generations.get(spaceKeyOf(context)) ?? 0}:${sequence}`;
     },
     store(context, read, token) {
-      const gadgetKey = gadgetKeyOf(context);
-      if (!token.startsWith(`${epoch}:${generations.get(gadgetKey) ?? 0}:`)) return;
+      const spaceKey = spaceKeyOf(context);
+      if (!token.startsWith(`${epoch}:${generations.get(spaceKey) ?? 0}:`)) return;
       const key = fullKey(context, read.method, read.params);
       remove(key);
-      // An empty page is never served: gadget code may create defaults when it sees one.
+      // An empty page is never served: space code may create defaults when it sees one.
       if (read.result.items.length === 0) return;
       const stored = now();
-      const stamped: GadgetCachedRead = {
+      const stamped: SpaceCachedRead = {
         ...read,
         readAt: new Date(stored).toISOString(),
         expiresAt: new Date(stored + ttlMs).toISOString(),
@@ -189,7 +189,7 @@ export function createGadgetWatchCache(
       const bytes = serializedByteLength(stamped);
       if (bytes === undefined || bytes > maxBytes) return;
       entries.set(key, {
-        gadgetKey,
+        spaceKey,
         contextKey: contextKeyOf(context),
         read: stamped,
         bytes,
@@ -197,7 +197,7 @@ export function createGadgetWatchCache(
         sequence: (sequence += 1),
       });
       totalBytes += bytes;
-      evict(gadgetKey);
+      evict(spaceKey);
     },
     drop(context, read, token) {
       const key = fullKey(context, read.method, read.params);
@@ -205,11 +205,11 @@ export function createGadgetWatchCache(
       const entry = entries.get(key);
       if (entry && entry.sequence <= beganAt) remove(key);
     },
-    invalidateGadget(context) {
-      const gadgetKey = gadgetKeyOf(context);
-      generations.set(gadgetKey, (generations.get(gadgetKey) ?? 0) + 1);
+    invalidateSpace(context) {
+      const spaceKey = spaceKeyOf(context);
+      generations.set(spaceKey, (generations.get(spaceKey) ?? 0) + 1);
       for (const [key, entry] of [...entries]) {
-        if (entry.gadgetKey === gadgetKey) remove(key);
+        if (entry.spaceKey === spaceKey) remove(key);
       }
     },
     clear() {
@@ -222,4 +222,4 @@ export function createGadgetWatchCache(
 }
 
 /** The app-wide cache. A sign-out or server switch reloads the page, which empties it. */
-export const gadgetWatchCache = createGadgetWatchCache();
+export const spaceWatchCache = createSpaceWatchCache();

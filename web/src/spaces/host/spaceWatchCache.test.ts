@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import type { GadgetCachedRead } from "../sdk/spaceProtocol";
-import type { GadgetWatchCacheContext } from "./gadgetWatchCache";
-import { createGadgetWatchCache } from "./gadgetWatchCache";
+import type { SpaceCachedRead } from "../sdk/spaceProtocol";
+import type { SpaceWatchCacheContext } from "./spaceWatchCache";
+import { createSpaceWatchCache } from "./spaceWatchCache";
 
-const CONTEXT: GadgetWatchCacheContext = {
+const CONTEXT: SpaceWatchCacheContext = {
   origin: "https://omnigent.example.com",
   viewerId: "1001",
   appId: "app-1",
@@ -18,28 +18,28 @@ const read = (
   collection = "cards",
   limit = 100,
   items: unknown[] = [{ id: "c1" }],
-): Omit<GadgetCachedRead, "readAt" | "expiresAt"> => ({
+): Omit<SpaceCachedRead, "readAt" | "expiresAt"> => ({
   method: "data.v1.list",
   params: { collection, limit },
   result: { items, nextCursor: null },
 });
 
 function stored(
-  cache: ReturnType<typeof createGadgetWatchCache>,
-  entry: Omit<GadgetCachedRead, "readAt" | "expiresAt">,
+  cache: ReturnType<typeof createSpaceWatchCache>,
+  entry: Omit<SpaceCachedRead, "readAt" | "expiresAt">,
 ) {
   cache.store(CONTEXT, entry, cache.begin(CONTEXT));
 }
 
-describe("gadget watch cache", () => {
+describe("space watch cache", () => {
   it("hands a read back only to the context that made it", () => {
-    const cache = createGadgetWatchCache();
+    const cache = createSpaceWatchCache();
     stored(cache, read());
 
     expect(cache.readsFor(CONTEXT)).toEqual([
       { ...read(), readAt: expect.any(String), expiresAt: expect.any(String) },
     ]);
-    const others: Partial<GadgetWatchCacheContext>[] = [
+    const others: Partial<SpaceWatchCacheContext>[] = [
       { sessionId: "session-2" },
       { sessionId: null },
       { viewerId: "1002" },
@@ -55,7 +55,7 @@ describe("gadget watch cache", () => {
   });
 
   it("keeps reads with different params apart and replaces a read with the same params", () => {
-    const cache = createGadgetWatchCache();
+    const cache = createSpaceWatchCache();
     stored(cache, read("cards", 100, [1]));
     stored(cache, read("cards", 50, [2]));
     stored(cache, read("notes", 100, [3]));
@@ -65,7 +65,7 @@ describe("gadget watch cache", () => {
   });
 
   it("hands over only the most recent reads that fit the budget, and stops at the first that does not", () => {
-    const cache = createGadgetWatchCache();
+    const cache = createSpaceWatchCache();
     const page = (name: string, size: number) => read(name, 100, ["x".repeat(size)]);
     stored(cache, page("old", 100));
     stored(cache, page("big", 600));
@@ -84,7 +84,7 @@ describe("gadget watch cache", () => {
   });
 
   it("stamps each read with when it was stored and when it expires", () => {
-    const cache = createGadgetWatchCache({ ttlMs: 60_000 }, () =>
+    const cache = createSpaceWatchCache({ ttlMs: 60_000 }, () =>
       Date.parse("2026-01-02T03:04:05.000Z"),
     );
     stored(cache, read());
@@ -95,7 +95,7 @@ describe("gadget watch cache", () => {
   });
 
   it("never keeps an empty page, and a fresh empty page replaces an earlier one", () => {
-    const cache = createGadgetWatchCache();
+    const cache = createSpaceWatchCache();
     stored(cache, read("cards", 100, []));
     expect(cache.readsFor(CONTEXT)).toEqual([]);
     stored(cache, read("cards", 100, [{ id: "c1" }]));
@@ -105,7 +105,7 @@ describe("gadget watch cache", () => {
 
   it("drops reads older than the lifetime", () => {
     let time = 0;
-    const cache = createGadgetWatchCache({ ttlMs: 1_000 }, () => time);
+    const cache = createSpaceWatchCache({ ttlMs: 1_000 }, () => time);
     stored(cache, read());
     time = 999;
     expect(cache.readsFor(CONTEXT)).toHaveLength(1);
@@ -114,8 +114,8 @@ describe("gadget watch cache", () => {
     expect(cache.size().entries).toBe(0);
   });
 
-  it("evicts the least recently used read past the per-gadget cap", () => {
-    const cache = createGadgetWatchCache({ maxEntriesPerGadget: 2 });
+  it("evicts the least recently used read past the per-space cap", () => {
+    const cache = createSpaceWatchCache({ maxEntriesPerSpace: 2 });
     const other = { ...CONTEXT, sessionId: "session-2" };
     stored(cache, read("a"));
     cache.store(other, read("b"), cache.begin(other));
@@ -129,7 +129,7 @@ describe("gadget watch cache", () => {
 
   it("keeps the total under the byte cap, dropping the oldest, and refuses one oversized read", () => {
     const big = (name: string) => read(name, 100, ["x".repeat(400)]);
-    const cache = createGadgetWatchCache({ maxBytes: 1_300 });
+    const cache = createSpaceWatchCache({ maxBytes: 1_300 });
     stored(cache, big("a"));
     stored(cache, big("b"));
     stored(cache, big("c"));
@@ -140,8 +140,8 @@ describe("gadget watch cache", () => {
     expect(cache.readsFor(CONTEXT).map((entry) => entry.params.collection)).toEqual(["b", "c"]);
   });
 
-  it("forgets one read, or all of a gadget's reads for the viewer in every context", () => {
-    const cache = createGadgetWatchCache();
+  it("forgets one read, or all of a space's reads for the viewer in every context", () => {
+    const cache = createSpaceWatchCache();
     const elsewhere = { ...CONTEXT, sessionId: "session-2" };
     stored(cache, read("a"));
     stored(cache, read("b"));
@@ -152,16 +152,16 @@ describe("gadget watch cache", () => {
     cache.drop(CONTEXT, read("a"));
     expect(cache.readsFor(CONTEXT).map((entry) => entry.params.collection)).toEqual(["b"]);
 
-    cache.invalidateGadget(CONTEXT);
+    cache.invalidateSpace(CONTEXT);
     expect(cache.readsFor(CONTEXT)).toEqual([]);
     expect(cache.readsFor(elsewhere)).toEqual([]);
     expect(cache.readsFor(otherViewer)).toHaveLength(1);
   });
 
-  it("ignores a read that started before the gadget was invalidated or the cache cleared", () => {
-    const cache = createGadgetWatchCache();
+  it("ignores a read that started before the space was invalidated or the cache cleared", () => {
+    const cache = createSpaceWatchCache();
     const beforeWrite = cache.begin(CONTEXT);
-    cache.invalidateGadget(CONTEXT);
+    cache.invalidateSpace(CONTEXT);
     cache.store(CONTEXT, read(), beforeWrite);
     expect(cache.readsFor(CONTEXT)).toEqual([]);
 
@@ -172,7 +172,7 @@ describe("gadget watch cache", () => {
   });
 
   it("with a token forgets only what was stored before that read began", () => {
-    const cache = createGadgetWatchCache();
+    const cache = createSpaceWatchCache();
     stored(cache, read("cards", 100, [{ id: "old" }]));
     const began = cache.begin(CONTEXT);
     cache.drop(CONTEXT, read(), began);
@@ -189,7 +189,7 @@ describe("gadget watch cache", () => {
   });
 
   it("empties on clear", () => {
-    const cache = createGadgetWatchCache();
+    const cache = createSpaceWatchCache();
     stored(cache, read());
     cache.clear();
     expect(cache.readsFor(CONTEXT)).toEqual([]);
