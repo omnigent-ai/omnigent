@@ -859,6 +859,7 @@ async def test_a_start_that_finds_the_identity_working_only_at_create_resumes_it
         (False, "winner-failure"),
         (False, "abandoned"),
         (False, "slow-winner"),
+        (False, "identity-deleted"),
     ],
     ids=[
         "deleted",
@@ -868,6 +869,7 @@ async def test_a_start_that_finds_the_identity_working_only_at_create_resumes_it
         "winner-failure",
         "abandoned",
         "slow-winner",
+        "identity-deleted",
     ],
 )
 async def test_two_servers_racing_to_start_an_identity_keep_one_session(
@@ -880,6 +882,53 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
 ) -> None:
     first, second = client_for("factory"), client_for("factory")
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
+    if race_kind == "identity-deleted":
+        from unittest.mock import AsyncMock, Mock
+
+        from omnigent.server.routes import sessions
+        from omnigent.server.routes._sessions import orchestration
+
+        conversations = SqlAlchemyConversationStore(db_uri)
+        identities = SqlAlchemyProjectIdentityStore(db_uri)
+        made: list[str] = []
+        bind = SqlAlchemyProjectIdentityStore.set_active_session
+
+        def delete_before_bind(self, project_id, identity_id, session_id, **kwargs):
+            made.append(session_id)
+            assert identities.delete_identity(project_id, identity_id, actor_user_id=ALICE)
+            return bind(self, project_id, identity_id, session_id, **kwargs)
+
+        monkeypatch.setattr(
+            SqlAlchemyProjectIdentityStore, "set_active_session", delete_before_bind
+        )
+        finish = Mock(side_effect=AssertionError("unbound session finalized"))
+        grant = Mock(side_effect=AssertionError("unbound session granted"))
+        dispatch = AsyncMock(side_effect=AssertionError("unbound input dispatched"))
+        launch = AsyncMock(side_effect=AssertionError("unbound session launched"))
+        monkeypatch.setattr(FactoryRuntime, "finish_identity_session_start", finish)
+        monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", grant)
+        monkeypatch.setattr(orchestration, "_dispatch_session_event_to_runner", dispatch)
+        monkeypatch.setattr(sessions.routes_core, "_run_managed_launch", launch)
+        response = await first.post(
+            "/v1/sessions",
+            json={
+                "project_id": project_id,
+                "project_identity_id": identity_id,
+                "host_type": "managed",
+                "workspace": None,
+                "initial_items": [_message("Do not dispatch an unbound start")],
+            },
+            headers=HEADERS,
+        )
+        assert response.status_code == 409, response.text
+        assert "Identity changed" in response.text
+        assert len(made) == 1
+        assert conversations.get_conversation(made[0]) is None
+        assert conversations.list_items(made[0]).data == []
+        assert SqlAlchemyPermissionStore(db_uri).list_for_session(made[0])[0] == []
+        for operation in (finish, grant, dispatch, launch):
+            operation.assert_not_called()
+        return
     if race_kind in {"abandoned", "slow-winner"}:
         from omnigent.factory import runtime as runtime_module
 
@@ -1243,6 +1292,7 @@ async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_pe
     safe_specs = (
         (uuid.uuid4().hex, "claude-native", "plan"),
         (uuid.uuid4().hex, "codex-native", "read-only"),
+        (uuid.uuid4().hex, "cursor-native", "ask"),
     )
     for agent_id, harness, mode in safe_specs:
         name = f"safe-{harness}"
@@ -1264,6 +1314,16 @@ async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_pe
             assert response.status_code == 201, response.text
             session = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
             assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][mode]
+            if harness == "cursor-native" and "sub_agent_name" not in selection:
+                for fork_body in ({}, {"side_chat": True}):
+                    fork = await client.post(
+                        f"/v1/sessions/{session.id}/fork", json=fork_body, headers=HEADERS
+                    )
+                    assert fork.status_code == 201, fork.text
+                    saved = SqlAlchemyConversationStore(db_uri).get_conversation(fork.json()["id"])
+                    assert saved is not None
+                    assert saved.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][mode]
+                    assert saved.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
             assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
                 project_id, identity_id, None, expected=session.id
             )

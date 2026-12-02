@@ -21292,7 +21292,7 @@
     },
     "/v1/projects": {
       "get": {
-        "description": "List the caller's projects.\n\nWithout `limit` or `after` this returns every project in the\ncaller's display order, as the sidebar needs, then the first page of\nFactory projects shared with them, by name. When more are shared,\n`shared_next_cursor` continues them through\n`GET /v1/factory/shared-projects`. With `limit` or `after`, it\nreturns one creation-ordered page of their own.\n\n**Returns:** `{\"object\": \"list\", \"data\": [...]}`, plus `first_id`, `last_id` and `has_more` for a page.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated in multi-user mode, 400 for an unknown `after`.",
+        "description": "List the caller's projects.\n\nWithout `limit` or `after` this returns every project in the\ncaller's display order, as the sidebar needs. The additive\n`shared_projects` field holds the first shared page by name. When more are shared,\n`shared_next_cursor` continues them through\n`GET /v1/factory/shared-projects`. With `limit` or `after`, it\nreturns one creation-ordered page of their own.\n\n**Returns:** `{\"object\": \"list\", \"data\": [...]}`, plus `first_id`, `last_id` and `has_more` for a page.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated in multi-user mode, 400 for an unknown `after`.",
         "operationId": "list_projects_v1_projects_get",
         "parameters": [
           {

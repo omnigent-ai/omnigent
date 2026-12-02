@@ -13887,7 +13887,7 @@ async def _create_session_from_existing_agent(
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
-    if approval_required:
+    if approval_required and body.permission_mode is not None:
         from omnigent.factory.role_launch import role_permission_args
 
         permission_launch_args = role_permission_args(selected_harness, body.permission_mode)
@@ -14089,6 +14089,19 @@ async def _create_session_from_existing_agent(
     if approval_required:
         from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
         from omnigent.server.scheduled.fire import launch_args_skip_approval
+
+        role_spec = sub_spec if sub_spec is not None else own_spec
+        if (
+            body.permission_mode is None
+            and role_spec is not None
+            and _spec_harness(role_spec) == selected_harness
+            and (sub_spec is not None or needs_launch_args_from_spec)
+        ):
+            stored_mode = role_spec.executor.config.get("permission_mode")
+            if stored_mode is not None:
+                from omnigent.factory.role_launch import role_permission_args
+
+                validated_launch_args = role_permission_args(selected_harness, stored_mode)
 
         modes = {body.permission_mode, *automation_permission_labels.values()}
         modes |= set(creator_permission_labels.values())
@@ -14312,6 +14325,11 @@ async def _create_session_from_existing_agent(
                         factory.identities.get_identity, project_id, project_identity_id
                     )
                     taken_by = identity.active_session_id if identity is not None else None
+                    if taken_by is None:
+                        raise OmnigentError(
+                            "Identity changed before its session could bind",
+                            code=ErrorCode.CONFLICT,
+                        )
     except NameAlreadyExistsError as exc:
         await remove_created_worktree()
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc

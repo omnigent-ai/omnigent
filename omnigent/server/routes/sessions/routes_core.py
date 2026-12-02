@@ -5869,8 +5869,9 @@ def register_core_routes(
                 agent_store=agent_store,
                 agent_cache=agent_cache,
             )
-            override_launch_args = role_permission_args(harness, None)
-            if not switching_agent:
+            if switching_agent:
+                override_launch_args = role_permission_args(harness, None)
+            else:
                 override_launch_args = role_relaunch_args(
                     harness or "", source.labels, source.terminal_launch_args
                 )
