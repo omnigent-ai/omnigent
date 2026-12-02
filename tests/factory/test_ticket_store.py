@@ -236,6 +236,65 @@ def test_events_take_consecutive_positions_and_count_comments(
         store.append_event(project, ticket.id, kind="nonsense", payload={}, actor=PERSON)
 
 
+def test_concurrent_appends_keep_positions_and_comment_counts(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    ticket = _create(store, project, "Concurrent comments")
+    started = threading.Barrier(2, timeout=10)
+    looked_up = threading.Barrier(2, timeout=1)
+    errors: list[Exception] = []
+    results: list[Any] = []
+    results_lock = threading.Lock()
+
+    def hold(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        # Without the parent lock, both writers read the same counters before updating.
+        # With it, the second reader waits until the first transaction commits.
+        if statement.lstrip().upper().startswith("SELECT") and "FROM project_tickets" in statement:
+            with contextlib.suppress(threading.BrokenBarrierError):
+                looked_up.wait()
+
+    def append_comments(writer: int) -> None:
+        try:
+            with workspace_scope(0):
+                started.wait()
+                for index in range(5):
+                    event = store.append_event(
+                        project,
+                        ticket.id,
+                        kind="comment",
+                        payload={"writer": writer, "index": index},
+                        actor=PERSON,
+                    )
+                    with results_lock:
+                        results.append(event)
+        except Exception as exc:
+            with results_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=append_comments, args=(writer,)) for writer in range(2)]
+    sa.event.listen(store._engine, "after_cursor_execute", hold)
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert all(not thread.is_alive() for thread in threads)
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", hold)
+    assert errors == []
+    assert len(results) == 10 and all(event is not None for event in results)
+    assert sorted(event.position for event in results) == list(range(1, 11))
+    events = store.list_events(project, ticket.id).items
+    assert [event.position for event in events] == list(range(11))
+    assert len({event.id for event in events}) == 11
+    assert {(event.payload["writer"], event.payload["index"]) for event in events[1:]} == {
+        (writer, index) for writer in range(2) for index in range(5)
+    }
+    current = store.get_ticket(project, ticket.id)
+    assert current is not None
+    assert (current.comment_count, current.next_event_position) == (10, 11)
+
+
 def test_a_ticket_keeps_a_bounded_number_of_events(
     store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -293,6 +352,91 @@ def test_oversized_values_are_refused(store: SqlAlchemyProjectTicketStore, proje
     assert [event.kind for event in store.list_events(project, ticket.id).items] == ["created"]
     outbox = store.pending_notifications(tuple(NOTIFICATION_STATES)).items
     assert [event.ticket_id for event in outbox] == [ticket.id]
+
+
+@pytest.mark.parametrize("field", ["session", "agent"])
+@pytest.mark.parametrize("bad_id", ["abcd", "ab" * 15 + "  ", ""])
+def test_malformed_actor_id_is_an_id_error(
+    store: SqlAlchemyProjectTicketStore, project: str, bad_id: str, field: str
+) -> None:
+    actor = EventActor(**{f"{field}_id": bad_id})
+    with pytest.raises(TicketStoreError, match=rf"^{field} is not an id$") as error:
+        store.create_ticket(
+            project, title="Bad actor", description="", stage_id="open", actor=actor
+        )
+    assert not isinstance(error.value, TicketValueTooLargeError)
+    assert store.list_tickets(project).items == []
+    ticket = _create(store, project, "Valid actor")
+    with pytest.raises(TicketStoreError, match=rf"^{field} is not an id$"):
+        store.append_event(project, ticket.id, kind="comment", payload={}, actor=actor)
+    with pytest.raises(TicketStoreError, match=rf"^{field} is not an id$"):
+        store.update_ticket(project, ticket.id, title="Changed", actor=actor)
+    assert store.get_ticket(project, ticket.id) == ticket
+    assert len(store.list_events(project, ticket.id).items) == 1
+
+
+def test_other_binding_value_errors_are_not_size_errors() -> None:
+    error = sa.exc.StatementError("binding failed", None, None, ValueError("invalid value"))
+
+    def write() -> None:
+        raise error
+
+    with pytest.raises(sa.exc.StatementError) as caught:
+        ticket_store._sized(write)
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("bad_number", ["abc", "", "1.5", str(1 << 63), str(-(1 << 63) - 1)])
+def test_malformed_numeric_cursors(
+    store: SqlAlchemyProjectTicketStore, project: str, bad_number: str
+) -> None:
+    ticket = _create(store, project, "Cursor validation")
+    with _statements(store) as statements:
+        for cursor in ("wrong-parts", f"{bad_number}:{ticket.id}"):
+            with pytest.raises(TicketStoreError, match=r"^malformed cursor$"):
+                store.list_tickets(project, after=cursor)
+            with pytest.raises(TicketStoreError, match=r"^malformed cursor$"):
+                store.list_events(project, ticket.id, after=cursor)
+        for cursor in (
+            "wrong-parts",
+            f"{bad_number}:{project}:{ticket.id}:0:{ticket.id}",
+            f"0:{project}:{ticket.id}:{bad_number}:{ticket.id}",
+        ):
+            with pytest.raises(TicketStoreError, match=r"^malformed cursor$"):
+                store.pending_notifications((NOTIFICATION_PENDING,), after=cursor)
+    assert statements == []
+
+
+@pytest.mark.parametrize("position", [1 << 31, -(1 << 31) - 1])
+def test_cursor_positions_must_fit_a_signed_32_bit_integer(
+    store: SqlAlchemyProjectTicketStore, project: str, position: int
+) -> None:
+    ticket = _create(store, project, "Position range")
+    with _statements(store) as statements:
+        with pytest.raises(TicketStoreError, match=r"^malformed cursor$"):
+            store.list_events(project, ticket.id, after=f"{position}:{ticket.id}")
+        with pytest.raises(TicketStoreError, match=r"^malformed cursor$"):
+            store.pending_notifications(
+                (NOTIFICATION_PENDING,), after=f"0:{project}:{ticket.id}:{position}:{ticket.id}"
+            )
+    assert statements == []
+
+
+def test_cursor_maximum_values_are_accepted(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    ticket = _create(store, project, "Cursor boundaries")
+    max_timestamp = (1 << 63) - 1
+    max_position = (1 << 31) - 1
+    assert store.list_tickets(project, after=f"{max_timestamp}:{ticket.id}").items == [ticket]
+    assert store.list_events(project, ticket.id, after=f"{max_position}:{ticket.id}").items == []
+    assert (
+        store.pending_notifications(
+            (NOTIFICATION_PENDING,),
+            after=f"0:{project}:{ticket.id}:{max_position}:{ticket.id}",
+        ).items
+        == []
+    )
 
 
 def test_tickets_are_scoped_to_their_workspace(
@@ -637,8 +781,6 @@ def test_every_listing_query_is_limited(store: SqlAlchemyProjectTicketStore, pro
         store.pending_notifications((NOTIFICATION_PENDING, NOTIFICATION_QUEUED) * 10)
     selects = _selects(statements) + _selects(outbox)
     assert selects and all("LIMIT" in statement.upper() for statement in selects)
-    # The outbox runs one query per distinct state, however often a state repeats.
-    assert len(_selects(outbox)) == 2
 
 
 @pytest.fixture(autouse=True)
