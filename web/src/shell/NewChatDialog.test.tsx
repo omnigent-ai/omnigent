@@ -6705,6 +6705,44 @@ describe("NewChatLandingScreen", () => {
     );
   });
 
+  it.each(["claude-sdk", "auto"])(
+    "shows Genie's harness row as Default with no Agent SDK switcher and drops a stored %s pick",
+    async (storedHarness) => {
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as unknown as Response);
+      // An Agent SDK pick an older picker stored for the Genie row must not ride its launch.
+      localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ g1: storedHarness }));
+      mockAgents([
+        ...DEFAULT_LANDING_AGENTS,
+        testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+      ]);
+      renderLanding();
+      const picker = screen.getByTestId("new-chat-landing-agent-select");
+      fireEvent.pointerDown(picker, { button: 0 });
+      if (screen.queryByTestId("new-chat-landing-agent-g1") == null) {
+        fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+      }
+      // Genie owns its model, so the row reads Default and offers no SDK switcher.
+      expect(screen.getByTestId("new-chat-landing-agent-summary-g1")).toHaveTextContent("Default");
+      fireEvent.click(screen.getByTestId("new-chat-landing-agent-g1"));
+      closeMenu();
+      expect(screen.queryByTestId("new-chat-landing-config-harness")).toBeNull();
+
+      fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+        target: { value: "run the build" },
+      });
+      fireEvent.submit(screen.getByTestId("new-chat-landing-composer"));
+      await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalledTimes(1));
+      const [, init] = authenticatedFetchMock.mock.calls[0];
+      const body = JSON.parse((init as RequestInit).body as string) as Record<string, unknown>;
+      expect(body.harness_override).toBeUndefined();
+      expect(body.cost_control_mode_override).not.toBe("on");
+      expect(JSON.parse(localStorage.getItem(LAST_HARNESS_KEY) ?? "{}").g1).toBeUndefined();
+    },
+  );
+
   it("keeps legacy Mod+Enter as a default-mode send alias", async () => {
     authenticatedFetchMock.mockResolvedValue({
       ok: true,
