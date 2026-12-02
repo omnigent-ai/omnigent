@@ -16,6 +16,21 @@ export function isBehindOpenLayer(target: Element): boolean {
   return top !== undefined && !top.contains(target);
 }
 
+/**
+ * Whether `target` sits in an open dialog, popover, or menu, such as ⌘K, or in a picker one of
+ * them opened, rather than the page. A picker's list is a layer when it floats in a popper or an
+ * expanded control names it, as a Select's does; a list laid out on the page isn't.
+ */
+export function isInFocusOwningLayer(target: Element): boolean {
+  if (target.closest(`${FOCUS_OWNING_LAYER}, [data-radix-popper-content-wrapper]`)) return true;
+  const listbox = target.closest('[role="listbox"]');
+  if (!listbox?.id) return false;
+  const controls = target.ownerDocument.querySelectorAll('[aria-expanded="true"][aria-controls]');
+  return Array.from(controls).some((control) =>
+    control.getAttribute("aria-controls")!.split(/\s+/).includes(listbox.id),
+  );
+}
+
 /** What a closing picker does with focus: leave it where an action moved it, or restore it. */
 export interface ClosingDialogFocus {
   /** Focus sits outside every `dialogSelector` dialog, where something the picker ran put it. */
