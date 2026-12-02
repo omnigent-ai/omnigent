@@ -179,6 +179,7 @@ def test_identities_have_unique_names_and_a_bounded_count(
 def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_owner(
     store: SqlAlchemyProjectIdentityStore, project: str
 ) -> None:
+    store.ensure_lead(project, actor_user_id=OWNER)
     for overrides in (
         {"icon": "x"},
         {"factory": {}},
@@ -310,6 +311,7 @@ def test_a_manager_still_sets_model_effort_cost_and_routing(
 def test_agents_edit_only_identities_an_agent_created(
     store: SqlAlchemyProjectIdentityStore, project: str
 ) -> None:
+    store.ensure_lead(project, actor_user_id=OWNER)
     agent_session = uuid.uuid4().hex
     made_by_agent = store.create_identity(
         project, actor_user_id=OWNER, name="Helper", created_by_session_id=agent_session

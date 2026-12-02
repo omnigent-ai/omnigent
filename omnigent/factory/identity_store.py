@@ -541,7 +541,14 @@ class SqlAlchemyProjectIdentityStore:
             row = session.get(SqlProjectIdentity, key)
             if row is None:
                 return None
-            if (role := protected_identities(_settings(project)).get(row.id)) is not None:
+            settings = _settings(project)
+            protected = protected_identities(settings)
+            router = effective_router(settings, identity_ids(session, key[1]))
+            if router is not None:
+                protected.setdefault(
+                    router, "the identity that receives the project's routed events"
+                )
+            if (role := protected.get(row.id)) is not None:
                 _require_owner_in_person(project, actor_user_id, by_agent, [role], "edit")
             if by_agent and row.created_by_session_id is None:
                 raise OmnigentError(

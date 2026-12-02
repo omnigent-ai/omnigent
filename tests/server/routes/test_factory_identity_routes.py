@@ -294,6 +294,20 @@ async def test_only_the_owner_in_person_edits_the_lead_router_and_reviewer(
         )
         assert edited.status_code == 200, edited.text
 
+    deleted_lead = await client.delete(_url(project_id, f"/{LEAD}"), headers=AS_ALICE)
+    assert deleted_lead.status_code == 200, deleted_lead.text
+    listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+    fallback = listing["router_identity_id"]
+    assert fallback is not None and fallback != LEAD
+    for edit in ({"instructions": "Route the intake."}, {"name": "Fallback router"}):
+        for headers in (AS_BOB, agent):
+            refused = await client.patch(
+                _url(project_id, f"/{fallback}"), json=edit, headers=headers
+            )
+            assert refused.status_code == 403, refused.text
+        owned = await client.patch(_url(project_id, f"/{fallback}"), json=edit, headers=AS_ALICE)
+        assert owned.status_code == 200, owned.text
+
     # Deleting takes the owner in person.
     for headers in (AS_BOB, agent):
         refused = await client.delete(_url(project_id, f"/{plain}"), headers=headers)
