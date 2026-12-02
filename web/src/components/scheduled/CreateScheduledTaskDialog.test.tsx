@@ -5547,6 +5547,19 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     });
     expect(mutateAsync.mock.calls[0][0].templateId).toBe("github");
   });
+
+  it.each([
+    [true, 0],
+    [false, undefined],
+  ])("creates a trigger with no retries (server has retries=%s)", async (supported, sent) => {
+    renderTrigger("github", { scheduled_task_retries: supported });
+    // A trigger has no Retries row, since it polls again within minutes.
+    expect(screen.queryByTestId("task-retries-trigger")).toBeNull();
+    type("task-trigger-scope", "acme/app");
+    type("task-trigger-instructions", "Fix it.");
+    await submittedPrompt();
+    expect(mutateAsync.mock.calls[0][0].maxRetries).toBe(sent);
+  });
 });
 
 describe("editing template prompts", () => {
@@ -8607,5 +8620,97 @@ describe("CreateScheduledTaskDialog MCP services", () => {
     view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />);
     expect(await screen.findByTestId("task-mcp-services-trigger")).toBeInTheDocument();
     expect(screen.queryByTestId("task-mcp-services-menu")).not.toBeInTheDocument();
+  });
+});
+
+describe("CreateScheduledTaskDialog retries", () => {
+  it.each([false, true])("offers retries only on a server that has them=%s", async (supported) => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ maxRetries: 2 })}
+      />,
+      { info: { scheduled_task_retries: supported } },
+    );
+    expect(screen.queryByTestId("task-retries-trigger") !== null).toBe(supported);
+
+    // An unrelated edit leaves the saved retries alone, shown or not.
+    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const input = updateMutateAsync.mock.calls[0][0].input;
+    expect(input).toMatchObject({ name: "Renamed" });
+    expect(input).not.toHaveProperty("maxRetries");
+  });
+
+  it.each([
+    ["its starting count, 2", null, 2],
+    ["0 once they are turned off", 0, 0],
+    ["the count picked", 4, 4],
+  ] as const)("creates an automation with %s", async (_, picked, sent) => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_retries: true },
+    });
+    closeTopLevelPopovers();
+    const trigger = screen.getByTestId("task-retries-trigger");
+    expect(trigger).toHaveTextContent("2 retries");
+    if (picked !== null) {
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      fireEvent.click(screen.getByTestId(`task-retries-count-${picked}`));
+    }
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    // Stated even when it is 0 or untouched, so the server doesn't pick its own default.
+    expect(mutateAsync.mock.calls[0][0].maxRetries).toBe(sent);
+  });
+
+  it("leaves retries out of a create on a server without them, which would refuse the field", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_retries: false },
+    });
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("maxRetries");
+  });
+
+  it("offers no retries for a trigger, which polls again within minutes", () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialTrigger="github" />, {
+      info: {
+        scheduled_task_retries: true,
+        scheduled_task_session_modes: true,
+        scheduled_task_subhour: true,
+      },
+    });
+    expect(screen.queryByTestId("task-retries-trigger")).toBeNull();
+  });
+
+  it("saves the retry count picked on an edit", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ maxRetries: 0 })}
+      />,
+      { info: { scheduled_task_retries: true } },
+    );
+    closeTopLevelPopovers();
+    const trigger = screen.getByTestId("task-retries-trigger");
+    expect(trigger).toHaveTextContent("Off");
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    fireEvent.click(screen.getByTestId("task-retries-count-2"));
+    expect(trigger).toHaveTextContent("2 retries");
+
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ maxRetries: 2 });
   });
 });

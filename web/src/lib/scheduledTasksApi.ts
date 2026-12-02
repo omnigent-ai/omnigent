@@ -18,6 +18,10 @@ import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentT
 
 export const RANDOM_WORKTREE_BASE_REF = "HEAD";
 
+/** The most retries an automation can have, and how many a new one starts with, as on the server. */
+export const MAX_SCHEDULED_TASK_RETRIES = 5;
+export const DEFAULT_SCHEDULED_TASK_RETRIES = 2;
+
 /** Lifecycle state of a scheduled task. `paused` tasks don't fire. */
 export type ScheduledTaskState = "active" | "paused";
 
@@ -71,6 +75,8 @@ export interface ScheduledTask {
   maxCostUsd?: number | null;
   /** Whether new run sessions, and sessions runs launch, notify the owner; false mutes them. */
   notifications?: boolean;
+  /** Retries of a run whose startup failed before its prompt reached the agent; 0 never retries. */
+  maxRetries?: number;
   /** MCP services every session the automation creates starts with. */
   mcpServices: string[];
   /** `"continue"` sends every run's prompt into `sessionId` instead of a new session. */
@@ -144,6 +150,8 @@ export interface ScheduledTaskRun {
   finishedAt: number | null;
   /** Queryable failure classification, e.g. `no_online_host`; `null` on success. */
   errorCode: string | null;
+  /** 0 for an occurrence's first try, then 1, 2, ... for its automatic retries. */
+  retryAttempt?: number;
   /**
    * The server's description of the failure, e.g. a sandbox provider's recovery
    * steps, capped server-side; `null` when the run recorded none.
@@ -208,6 +216,11 @@ export interface CreateScheduledTaskInput {
   maxCostUsd?: number | null;
   /** False mutes the sessions runs start for the owner; omit to keep notifications on. */
   notifications?: boolean;
+  /**
+   * Retries of a failed startup. Leave out for a server without retries, which
+   * rejects the field; one with them then picks its own default.
+   */
+  maxRetries?: number;
   /** MCP services every run starts with; omit for none. */
   mcpServices?: string[];
   /** `"continue"` keeps one session across runs; omit for a new session per run. */
@@ -258,6 +271,7 @@ export interface UpdateScheduledTaskInput {
   maxCostUsd?: number | null;
   /** Applies to sessions started afterward; existing sessions keep their mute preference. */
   notifications?: boolean;
+  maxRetries?: number;
   /** Replaces the MCP services; `[]` clears them. */
   mcpServices?: string[];
   sessionMode?: ScheduledTaskSessionMode;
@@ -299,6 +313,8 @@ interface ScheduledTaskWire {
   max_cost_usd?: number | null;
   // Absent on servers that predate the automation notifications setting.
   notifications?: boolean;
+  // Absent on servers that predate retries.
+  max_retries?: number;
   mcp_services?: string[];
   session_mode?: ScheduledTaskSessionMode;
   session_id?: string | null;
@@ -336,6 +352,8 @@ interface ScheduledTaskRunWire {
   fired_at: number | null;
   finished_at: number | null;
   error_code: string | null;
+  // Absent on servers that predate retries.
+  retry_attempt?: number;
   error_detail?: string | null;
   conversation_updated_at: number | null;
   conversation_status: string | null;
@@ -399,6 +417,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     permissionMode: wire.permission_mode,
     maxCostUsd: wire.max_cost_usd ?? null,
     notifications: wire.notifications !== false,
+    maxRetries: wire.max_retries ?? 0,
     mcpServices: wire.mcp_services ?? [],
     sessionMode: wire.session_mode ?? "new",
     sessionId: wire.session_id ?? null,
@@ -433,6 +452,7 @@ function runFromWire(wire: ScheduledTaskRunWire): ScheduledTaskRun {
     firedAt: wire.fired_at,
     finishedAt: wire.finished_at,
     errorCode: wire.error_code,
+    retryAttempt: wire.retry_attempt ?? 0,
     errorDetail: wire.error_detail ?? null,
     conversationUpdatedAt: wire.conversation_updated_at ?? null,
     conversationStatus: wire.conversation_status ?? null,
@@ -626,6 +646,8 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   if (input.permissionMode != null) body.permission_mode = input.permissionMode;
   if (input.maxCostUsd != null) body.max_cost_usd = input.maxCostUsd;
   if (input.notifications === false) body.notifications = false;
+  // Sent whenever it is given, 0 included, so the server doesn't pick its own default.
+  if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
   if (input.mcpServices?.length) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
@@ -696,6 +718,7 @@ export async function updateScheduledTask(
   if (input.permissionMode !== undefined) body.permission_mode = input.permissionMode;
   if (input.maxCostUsd !== undefined) body.max_cost_usd = input.maxCostUsd;
   if (input.notifications !== undefined) body.notifications = input.notifications;
+  if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
   if (input.mcpServices !== undefined) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
