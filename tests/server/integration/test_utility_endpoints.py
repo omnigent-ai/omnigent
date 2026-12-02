@@ -123,6 +123,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "factory": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
+        "a2ui": False,
     }
     assert data["sibling_sessions"] is True
     # Spaces are off: the top-level capabilities the web reads say so too.
