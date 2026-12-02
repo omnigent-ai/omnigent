@@ -1815,33 +1815,36 @@ describe("Project ticket board", () => {
         />,
       );
       const activity = await screen.findByRole("region", { name: "Ticket activity" });
-      // The newest item shows first; the earlier one waits behind "Show earlier".
+      // The newest item shows first; the earlier one loads from above the list.
       expect(await within(activity).findByText("Second update")).toBeInTheDocument();
       expect(within(activity).queryByText("First update")).toBeNull();
-      const showEarlier = within(activity).getByRole("button", { name: "Show earlier" });
+      const loadEarlier = within(activity).getByRole("button", { name: "Load earlier activity" });
       const list = within(activity).getByRole("list");
       expect(
-        showEarlier.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING,
+        loadEarlier.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
+      // The control is for keyboard and screen-reader users; nothing visible to click.
+      expect(loadEarlier).toHaveClass("sr-only");
       expect(within(activity).queryByRole("button", { name: "More activity" })).toBeNull();
+      expect(within(activity).queryByRole("button", { name: "Show earlier" })).toBeNull();
       // A person's comment shows their initials circle, not the generic person icon.
       const personAvatar = within(activity)
         .getByText("Second update")
         .closest("li")!
         .querySelector('[data-testid="ticket-person-avatar"]');
       expect(personAvatar).toHaveTextContent("L");
-      fireEvent.click(showEarlier);
+      fireEvent.click(loadEarlier);
       if (failEarlierPage) {
         expect(await within(activity).findByRole("alert")).toHaveTextContent(
-          "Activity unavailable",
+          "Couldn't load earlier activity.",
         );
-        fireEvent.click(within(activity).getByRole("button", { name: "Show earlier" }));
+        fireEvent.click(within(activity).getByRole("button", { name: "Retry" }));
       }
       const first = await within(activity).findByText("First update");
       const second = within(activity).getByText("Second update");
       // Time order: the earlier item loads above the newer one.
       expect(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(within(activity).queryByRole("button", { name: "Show earlier" })).toBeNull();
+      expect(within(activity).queryByRole("button", { name: "Load earlier activity" })).toBeNull();
       expect(within(activity).queryByRole("alert")).toBeNull();
       act(() =>
         client.setQueryData(["project-tickets", "project", "ticket", "activity", true], {
@@ -1855,7 +1858,158 @@ describe("Project ticket board", () => {
     },
   );
 
-  it("keeps paging forwards with More activity on a server that can't read backwards", async () => {
+  describe("loading earlier activity on scroll", () => {
+    // 70 comments in three pages, newest first: positions 45–69, then 20–44, then 0–19.
+    const comment = (position: number): TicketEvent => ({
+      id: `comment-${position}`,
+      ticket_id: ticket.id,
+      position,
+      kind: "comment",
+      user_id: "local",
+      session_id: null,
+      agent_id: null,
+      payload: { text: `Update ${position}` },
+      created_at: 1000 + position,
+    });
+    const page = (from: number, to: number, hasMore: boolean) => ({
+      data: Array.from({ length: to - from + 1 }, (_, index) => comment(from + index)),
+      has_more: hasMore,
+      last_position: to,
+    });
+    let visible = true;
+    let observers: { callback: IntersectionObserverCallback; target?: Element }[] = [];
+    beforeEach(() => {
+      ticket.labels = [];
+      visible = true;
+      observers = [];
+      // The top of the list reports whether it's in view a task after it's observed, as browsers do.
+      vi.stubGlobal(
+        "IntersectionObserver",
+        class {
+          entry: { callback: IntersectionObserverCallback; target?: Element };
+          constructor(callback: IntersectionObserverCallback) {
+            this.entry = { callback };
+            observers.push(this.entry);
+          }
+          observe(target: Element) {
+            this.entry.target = target;
+            setTimeout(() =>
+              this.entry.callback(
+                [{ isIntersecting: visible, target } as IntersectionObserverEntry],
+                this as unknown as IntersectionObserver,
+              ),
+            );
+          }
+          disconnect() {
+            observers = observers.filter((entry) => entry !== this.entry);
+          }
+        },
+      );
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+    const pagesBefore = () =>
+      vi
+        .mocked(api.listTicketEvents)
+        .mock.calls.filter(([, , , kind, before]) => !kind && before !== undefined)
+        .map(([, , , , before]) => before);
+    const mockPages = (failOnce?: number) => {
+      let failing = failOnce;
+      vi.mocked(api.listTicketEvents).mockImplementation(
+        async (_project, _ticket, _after, kind, before) => {
+          if (kind || before === undefined) return { data: [], has_more: false, last_position: -1 };
+          if (before === failing) {
+            failing = undefined;
+            throw new Error("Activity unavailable");
+          }
+          if (before === api.TICKET_LATEST_POSITION) return page(45, 69, true);
+          if (before === 45) return page(20, 44, true);
+          return page(0, 19, false);
+        },
+      );
+    };
+    const renderPanel = () =>
+      renderBoard(
+        <ProjectTicketPanel
+          projectName="Shipping"
+          ticketId="ticket"
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+        />,
+      );
+
+    it("loads one page by itself, then another each time the reader scrolls, each page once", async () => {
+      mockPages();
+      renderPanel();
+      const activity = await screen.findByRole("region", { name: "Ticket activity" });
+      // With the top in view on open, one earlier page loads, and no more until a scroll.
+      expect(await within(activity).findByText("Update 20")).toBeInTheDocument();
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 20);
+        });
+      });
+      expect(within(activity).queryByText("Update 19")).toBeNull();
+      expect(pagesBefore()).toEqual([api.TICKET_LATEST_POSITION, 45]);
+      fireEvent.scroll(window);
+      expect(await within(activity).findByText("Update 0")).toBeInTheDocument();
+      expect(within(activity).getAllByText(/^Update \d+$/)).toHaveLength(70);
+      // Oldest at the top, newest at the bottom next to the composer.
+      const [first, last] = [
+        within(activity).getByText("Update 0"),
+        within(activity).getByText("Update 69"),
+      ];
+      expect(first.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(pagesBefore()).toEqual([api.TICKET_LATEST_POSITION, 45, 20]);
+      // Everything is loaded, so nothing is left to load or to watch.
+      expect(within(activity).queryByRole("button", { name: "Load earlier activity" })).toBeNull();
+      expect(
+        within(activity).queryByRole("button", { name: /More activity|Show earlier/ }),
+      ).toBeNull();
+      expect(observers).toHaveLength(0);
+    });
+
+    it("stops after a failed page and loads the rest on Retry", async () => {
+      mockPages(45);
+      renderPanel();
+      const activity = await screen.findByRole("region", { name: "Ticket activity" });
+      const alert = await within(activity).findByRole("alert");
+      expect(alert).toHaveTextContent("Couldn't load earlier activity.");
+      expect(within(activity).queryByText("Activity unavailable")).toBeNull();
+      // No retry loop on its own while the line shows.
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 20);
+        });
+      });
+      expect(pagesBefore()).toEqual([api.TICKET_LATEST_POSITION, 45]);
+      fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+      expect(await within(activity).findByText("Update 20")).toBeInTheDocument();
+      // The last page waits for the reader to scroll, like any other.
+      fireEvent.scroll(window);
+      expect(await within(activity).findByText("Update 0")).toBeInTheDocument();
+      expect(within(activity).queryByRole("alert")).toBeNull();
+      expect(pagesBefore()).toEqual([api.TICKET_LATEST_POSITION, 45, 45, 20]);
+    });
+
+    it("loads a page when keyboard focus reaches the hidden control", async () => {
+      visible = false;
+      mockPages();
+      renderPanel();
+      const activity = await screen.findByRole("region", { name: "Ticket activity" });
+      expect(await within(activity).findByText("Update 69")).toBeInTheDocument();
+      expect(pagesBefore()).toEqual([api.TICKET_LATEST_POSITION]);
+      act(() => within(activity).getByRole("button", { name: "Load earlier activity" }).focus());
+      expect(await within(activity).findByText("Update 20")).toBeInTheDocument();
+      expect(within(activity).queryByText("Update 19")).toBeNull();
+      expect(pagesBefore()).toEqual([api.TICKET_LATEST_POSITION, 45]);
+      // An inline row shows while a page loads, not a button.
+      expect(within(activity).queryByText("Loading earlier activity…")).toBeNull();
+    });
+  });
+
+  it("keeps paging forwards, loading later activity below, on a server that can't read backwards", async () => {
     capabilities.eventsBefore = false;
     ticket.labels = [];
     const event: TicketEvent = {
@@ -1895,14 +2049,18 @@ describe("Project ticket board", () => {
     );
     const activity = await screen.findByRole("region", { name: "Ticket activity" });
     expect(await within(activity).findByText("First update")).toBeInTheDocument();
-    expect(within(activity).queryByRole("button", { name: "Show earlier" })).toBeNull();
-    const more = within(activity).getByRole("button", { name: "More activity" });
+    expect(
+      within(activity).queryByRole("button", { name: /Show earlier|More activity|Load earlier/ }),
+    ).toBeNull();
+    // Without an observer in the test DOM, the hidden control loads the next page below.
+    const more = within(activity).getByRole("button", { name: "Load more activity" });
+    expect(more).toHaveClass("sr-only");
     const list = within(activity).getByRole("list");
     expect(list.compareDocumentPosition(more) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(more);
     expect(await within(activity).findByText("Second update")).toBeInTheDocument();
     expect(within(activity).getAllByText("First update")).toHaveLength(1);
-    expect(within(activity).queryByRole("button", { name: "More activity" })).toBeNull();
+    expect(within(activity).queryByRole("button", { name: "Load more activity" })).toBeNull();
     expect(api.listTicketEvents).toHaveBeenCalledWith("project", "ticket", 0);
   });
 
@@ -2518,9 +2676,9 @@ describe("Project ticket board", () => {
     expect(
       await within(agents).findByRole("link", { name: "Respond to: Plan the work" }),
     ).toHaveClass("bg-tag-pink");
-    // Only the newest page loaded; older activity waits for "Show earlier".
+    // Only the newest page loaded; older activity waits until the top of the list is near.
     expect(api.listTicketEvents).not.toHaveBeenCalledWith("project", "ticket", -1, undefined, 7);
-    expect(screen.getByRole("button", { name: "Show earlier" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Load earlier activity" })).toBeInTheDocument();
   });
 
   it.each(["prompt", "ticket request"])(

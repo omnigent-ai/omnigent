@@ -1,6 +1,7 @@
 import {
   createContext,
   Fragment,
+  useCallback,
   useContext,
   useEffect,
   useRef,
@@ -38,6 +39,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
+import { nearestScrollParent } from "@/lib/scrollParent";
+import { useKeepPlaceWhenEarlierLoads } from "./useKeepPlaceWhenEarlierLoads";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useNow } from "@/hooks/useNow";
 import { useViewerId } from "@/hooks/useViewerId";
@@ -232,7 +236,9 @@ function Panel({
       {/* The main column keeps the same elements in both layouts, so drafts survive a switch. */}
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          {/* The activity list keeps its own place when earlier items load, so the browser's own
+              scroll anchoring would move it twice. */}
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]">
             <div
               className={cn(
                 "mx-auto w-full space-y-6 p-5",
@@ -1636,6 +1642,14 @@ function TicketActivity({ projectId, ticket }: { projectId: string; ticket: Proj
     loadsOlder: query.loadsOlder,
   });
   const [showAgentNotes, setShowAgentNotes] = useState(false);
+  const listRef = useRef<HTMLOListElement | null>(null);
+  // Once the reader is inside the activity section, a loading page keeps their place.
+  const keepPlace = useKeepPlaceWhenEarlierLoads(listRef, events[0]?.position, activityRef);
+  const { fetchNextPage } = query;
+  const loadEarlier = useCallback(() => {
+    keepPlace();
+    return fetchNextPage();
+  }, [keepPlace, fetchNextPage]);
   if (!query.isPending && !query.error && !query.hasNextPage && events.length === 0) return null;
   const entries = groupAgentNotes(events);
   const hasAgentNotes = entries.some((entry) => Array.isArray(entry));
@@ -1671,19 +1685,11 @@ function TicketActivity({ projectId, ticket }: { projectId: string; ticket: Proj
           </Button>
         )}
       </div>
-      <TicketError error={query.error} />
+      {/* A failed earlier page shows its own retry line below. */}
+      <TicketError error={query.isFetchNextPageError ? null : query.error} />
       {query.isPending && <Spinner aria-label="Loading activity" />}
-      {query.hasNextPage && query.loadsOlder && (
-        <Button
-          variant="ghost"
-          size="sm"
-          loading={query.isFetchingNextPage}
-          onClick={() => void query.fetchNextPage()}
-        >
-          Show earlier
-        </Button>
-      )}
-      <ol>
+      {query.loadsOlder && <ActivityPageLoader query={query} loadMore={loadEarlier} />}
+      <ol ref={listRef}>
         {entries.map((entry) => {
           const group = Array.isArray(entry) ? entry : [entry];
           const divider =
@@ -1707,21 +1713,89 @@ function TicketActivity({ projectId, ticket }: { projectId: string; ticket: Proj
           );
         })}
       </ol>
-      {query.hasNextPage && !query.loadsOlder && (
-        // Older servers page forwards from the oldest activity.
-        <Button
-          variant="ghost"
-          size="sm"
-          loading={query.isFetchingNextPage}
-          onClick={() => void query.fetchNextPage()}
-        >
-          More activity
-        </Button>
-      )}
+      {/* Older servers page forwards from the oldest activity, so newer pages load below. */}
+      {!query.loadsOlder && <ActivityPageLoader query={query} loadMore={query.fetchNextPage} />}
       {(query.hasNextPage || events.length > SUMMARY_MIN_EVENTS) && (
         <TicketHistorySummary projectId={projectId} ticketId={ticket.id} nowMs={now.getTime()} />
       )}
     </section>
+  );
+}
+
+/**
+ * Loads the next page of activity on its own as this edge of the list comes into view, so
+ * there's nothing to click: earlier activity at the top, or on older servers, later activity at
+ * the bottom. A failed page shows a retry line instead of loading again by itself.
+ */
+function ActivityPageLoader({
+  query,
+  loadMore,
+}: {
+  query: ReturnType<typeof useTicketActivity>;
+  /** Loads the next page; for earlier activity, keeping the reader's place. */
+  loadMore: () => unknown;
+}) {
+  const which = query.loadsOlder ? "earlier" : "more";
+  // A null root watches the viewport, which also clips the panel's own scroll box.
+  const viewport = useRef<HTMLElement | null>(null);
+  const failed = query.isFetchNextPageError;
+  // One page loads by itself until the reader scrolls again, so a ticket opened with this edge
+  // in view doesn't page through its whole history, and then refresh every page, on its own.
+  const budget = useRef<AutoLoadBudget>({ scope: "activity", count: 0 });
+  const [scrolls, setScrolls] = useState(0);
+  const { sentinelRef, load } = useLoadMoreWhenVisible<HTMLDivElement>({
+    hasMore: query.hasNextPage,
+    isFetching: query.isFetching,
+    fetchMore: loadMore,
+    scrollRoot: viewport,
+    budget,
+    limit: 1,
+    scopeKey: String(scrolls),
+    paused: failed,
+    pauseAfterError: true,
+  });
+  const { hasNextPage } = query;
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (!sentinel) return;
+    const scroller: HTMLElement | Window = nearestScrollParent(sentinel) ?? window;
+    const allowAnother = () => {
+      if (budget.current.count === 0) return;
+      budget.current.count = 0;
+      setScrolls((value) => value + 1);
+    };
+    scroller.addEventListener("scroll", allowAnother, { passive: true });
+    return () => scroller.removeEventListener("scroll", allowAnother);
+  }, [sentinelRef, hasNextPage, failed]);
+  if (!query.hasNextPage) return null;
+  if (failed)
+    return (
+      <p role="alert" className="flex items-center gap-2 text-sm text-muted-foreground">
+        Couldn't load {which} activity.
+        <Button variant="link" size="sm" className="h-auto p-0" onClick={() => load(false)}>
+          Retry
+        </Button>
+      </p>
+    );
+  return (
+    <div>
+      <div ref={sentinelRef} aria-hidden className="h-px" />
+      {/* Keyboard and screen-reader users reach the next page here; focusing it loads one. */}
+      <button
+        type="button"
+        className="sr-only rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onFocus={() => load(false)}
+        onClick={() => load(false)}
+      >
+        Load {which} activity
+      </button>
+      {query.isFetchingNextPage && (
+        <p role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Spinner aria-hidden className="size-3" />
+          Loading {which} activity…
+        </p>
+      )}
+    </div>
   );
 }
 

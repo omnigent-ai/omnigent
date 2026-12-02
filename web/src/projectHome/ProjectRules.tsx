@@ -27,6 +27,7 @@ import { TicketLoadError } from "./TicketControls";
 import { TicketMarkdown } from "./ticketImages";
 import { useProjectIdentities } from "./useProjectIdentities";
 import { useTicketProject, useTicketStages, useTicketStagesEnabled } from "./useProjectTickets";
+import { nearestScrollParent } from "@/lib/scrollParent";
 
 /** What each sign-off label means, in the owner's and a teammate's terms. */
 const SIGN_OFFS: { label: string; name: string; when: string; who: string }[] = [
@@ -96,15 +97,6 @@ function RulesSection({
       {children}
     </section>
   );
-}
-
-/** The closest ancestor that scrolls on its own, or null when the page itself scrolls. */
-function nearestScrollParent(element: HTMLElement): HTMLElement | null {
-  for (let node = element.parentElement; node; node = node.parentElement) {
-    const overflowY = getComputedStyle(node).overflowY;
-    if (overflowY === "auto" || overflowY === "scroll") return node;
-  }
-  return null;
 }
 
 /** Section anchors: a sticky side list on desktop, a scrolling chip row on phones. */
