@@ -4394,6 +4394,66 @@ async def test_retry_session_single_flight_evicts_after_only_waiter_cancelled(
     assert attempts == 2
 
 
+async def test_retry_session_answers_by_deadline_while_recovery_continues(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Resume outlasting its deadline is told to retry; later Resumes join it."""
+    from omnigent.server.routes.sessions import routes_events
+    from tests._helpers.polling import poll_until_async
+
+    comm = await _connect_host(app)
+    session_id = (await _inline_launch_session(client, comm))["id"]
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    attempts = 0
+    recovered = {"queued": False, "recovered": True, "recovery": "runner_relaunched"}
+
+    async def _slow_recovery(**kwargs: Any) -> dict[str, bool | str]:
+        nonlocal attempts
+        del kwargs
+        attempts += 1
+        started.set()
+        await finish.wait()
+        return recovered
+
+    startup = Mock(retry=AsyncMock(return_value=False))
+    monkeypatch.setattr(routes_events, "_recover_retry_session", _slow_recovery)
+    monkeypatch.setattr(app.state, "startup_inputs", startup)
+    monkeypatch.setattr(routes_events, "_RETRY_SESSION_RESPONSE_DEADLINE_S", 0.05)
+
+    async def _resume() -> httpx.Response:
+        return await asyncio.wait_for(
+            client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={"type": "retry_session", "data": {}},
+            ),
+            timeout=budget(5.0),
+        )
+
+    first = await _resume()
+    assert started.is_set()
+    assert first.status_code == 503, first.text
+    assert first.json()["error"]["code"] == "runner_unavailable", first.text
+    assert "still reconnecting" in first.json()["error"]["message"]
+    second = await _resume()
+    assert second.status_code == 503, second.text
+    assert attempts == 1, "a Resume during the running attempt must join it"
+    startup.retry.assert_not_awaited()
+
+    finish.set()
+    await poll_until_async(
+        lambda: not routes_events._running_retry_sessions, timeout_s=budget(5.0)
+    )
+    assert startup.retry.await_count == 2, "each Resume retries the saved input once recovered"
+    monkeypatch.setattr(routes_events, "_RETRY_SESSION_RESPONSE_DEADLINE_S", budget(5.0))
+    third = await _resume()
+    assert third.status_code == 202, third.text
+    assert third.json() == recovered
+    assert attempts == 2
+
+
 @pytest.mark.parametrize(
     ("error_code", "error_message", "expected_status"),
     [

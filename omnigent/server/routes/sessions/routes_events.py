@@ -10,7 +10,7 @@ import itertools
 import secrets
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Never, cast
 
@@ -385,6 +385,14 @@ _RetryFlight = tuple[str, str | None]
 _retry_recovery_tasks: WorkspaceScopedCache[_RetryFlight, asyncio.Task[dict[str, bool | str]]] = (
     WorkspaceScopedCache()
 )
+# Resume answers within a common five-minute reverse-proxy request limit, and after
+# the default managed launch rendezvous, so a wake still reports its own failure.
+# Waiting longer only turns a recovery that is still running into an opaque
+# gateway timeout.
+_RETRY_SESSION_RESPONSE_DEADLINE_S = 270.0
+# Running Resume attempts, held so one outliving its caller is not collected.
+# custom-lint: disable-next=workspace-scoped-cache -- task objects are unique keys
+_running_retry_sessions: set[asyncio.Task[dict[str, bool | str]]] = set()
 
 # POST /events types that arrive per streamed chunk — the harness echoing its
 # own live output back. Their per-call audit row is pure noise (the content is
@@ -1006,6 +1014,58 @@ async def _retry_session_single_flight(
                 lambda completed_task: _evict_retry_recovery_task(flight, completed_task)
             )
     return await asyncio.shield(task)
+
+
+async def _answer_retry_session_by_deadline(
+    session_id: str,
+    attempt: Coroutine[Any, Any, dict[str, bool | str]],
+) -> dict[str, bool | str]:
+    """Run a Resume attempt to completion, answering its caller by the deadline.
+
+    The attempt keeps running after the deadline, including its retry of a failed
+    saved input, and a later Resume joins its recovery.
+
+    :param session_id: Session being resumed, e.g. ``"conv_abc123"``.
+    :param attempt: The Resume's recovery and follow-up work.
+    :returns: The attempt's result when it finishes by the deadline.
+    :raises OmnigentError: ``RUNNER_UNAVAILABLE`` when the attempt is still running.
+    """
+    task = asyncio.create_task(attempt, name=f"retry-session-{session_id}")
+    _running_retry_sessions.add(task)
+    caller_left = False
+
+    def _finished(completed: asyncio.Task[dict[str, bool | str]]) -> None:
+        _running_retry_sessions.discard(completed)
+        if completed.cancelled():
+            return
+        error = completed.exception()
+        if error is not None and caller_left:
+            _logger.warning(
+                "Resume of session %s failed after its caller stopped waiting",
+                session_id,
+                exc_info=error,
+                extra={"session_id": session_id},
+            )
+
+    task.add_done_callback(_finished)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=_RETRY_SESSION_RESPONSE_DEADLINE_S)
+    except asyncio.CancelledError:
+        caller_left = True
+        raise
+    if task in done:
+        return task.result()
+    caller_left = True
+    _logger.info(
+        "Resume of session %s is still running after %.0fs; answering its caller",
+        session_id,
+        _RETRY_SESSION_RESPONSE_DEADLINE_S,
+        extra={"session_id": session_id},
+    )
+    raise OmnigentError(
+        "The session is still reconnecting. Resume again to keep waiting.",
+        code=ErrorCode.RUNNER_UNAVAILABLE,
+    )
 
 
 class _RunnerNotBoundError(OmnigentError):
@@ -1905,23 +1965,31 @@ def register_events_routes(
                 return {"queued": False, "recovered": True, "recovery": "native_side_chat_ready"}
         if body.type == _RETRY_SESSION_TYPE:
             startup = getattr(request.app.state, "startup_inputs", None)
-            result = await _retry_session_single_flight(
-                request=cast("Request", request),
-                session_id=session_id,
-                conversation=conv,
-                conversation_store=conversation_store,
-                runner_router=runner_router,
-                user_id=user_id,
-                permission_store=permission_store,
+
+            async def _retry_and_resubmit_saved_input(
+                retried: Conversation,
+            ) -> dict[str, bool | str]:
+                result = await _retry_session_single_flight(
+                    request=cast("Request", request),
+                    session_id=session_id,
+                    conversation=retried,
+                    conversation_store=conversation_store,
+                    runner_router=runner_router,
+                    user_id=user_id,
+                    permission_store=permission_store,
+                )
+                recoverer = getattr(request.app.state, "host_session_recoverer", None)
+                if recoverer is not None:
+                    await asyncio.to_thread(recoverer.stop_recovery, retried, only_pending=True)
+                if startup is not None and await startup.retry(session_id):
+                    if retried.host_id is not None:
+                        startup.host_changed(request.app, retried.host_id)
+                    return {**result, "queued": True}
+                return result
+
+            return await _answer_retry_session_by_deadline(
+                session_id, _retry_and_resubmit_saved_input(conv)
             )
-            recoverer = getattr(request.app.state, "host_session_recoverer", None)
-            if recoverer is not None:
-                await asyncio.to_thread(recoverer.stop_recovery, conv, only_pending=True)
-            if startup is not None and await startup.retry(session_id):
-                if conv.host_id is not None:
-                    startup.host_changed(request.app, conv.host_id)
-                return {**result, "queued": True}
-            return result
         # Refuse input the session's saved provider can't serve before saving it.
         if (
             body.type == "message" and body.data.get("role", "user") == "user"
