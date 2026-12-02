@@ -7287,6 +7287,30 @@ async def test_each_run_lists_the_prs_it_created_or_worked_on(
     assert switched.json()["session_mode"] == "new", switched.text
     assert await attribution(20) == expected
 
+    project = await _make_project(client, "Agent project")
+    other = await _make_project(client, "Other project")
+    headers = _agent_headers(db_uri)
+    conversations.set_conversation_project(headers[ORCHESTRATION_SOURCE_HEADER], project)
+    conversations.set_conversation_project(own, project)
+    conversations.set_conversation_project(shared, other)
+    app = client._transport.app
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory,workflows"})
+    base = f"/v1/scheduled-tasks/{task_id}"
+    # The current task is unbound; historical sessions still determine content access.
+    for suffix in ("run-steps", "run-pull-requests"):
+        assert (await client.get(f"{base}/{suffix}", headers=headers)).status_code == 404
+        assert (await client.get(f"{base}/{suffix}", headers=_headers())).status_code == 200
+    selected = await client.patch(
+        base, json={"session_mode": "continue", "session_id": shared}, headers=_headers()
+    )
+    assert selected.status_code == 200, selected.text
+    assert (await client.delete(base, headers=headers)).status_code == 404
+    assert (await client.get(base, headers=_headers())).status_code == 200
+    conversations.set_conversation_project(shared, project)
+    for suffix in ("run-steps", "run-pull-requests"):
+        assert (await client.get(f"{base}/{suffix}", headers=headers)).status_code == 200
+    assert (await client.delete(base, headers=headers)).status_code == 200
+
 
 def _automation_session(db_uri: str, task_id: str, run_id: str, *, serving: bool = True) -> str:
     """A session the automation's run created, bound to a runner that takes messages.
