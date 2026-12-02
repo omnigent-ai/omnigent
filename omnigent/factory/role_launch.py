@@ -21,7 +21,7 @@ ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
 
 # User pass-through flags need an explicit policy before roles can accept them.
 ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
-_DEFAULT_MODES = {"claude-native": "default", "codex-native": "ask-for-approval"}
+_DEFAULT_MODES = {"claude-native": "default", "codex-native": "approve-for-me"}
 
 
 def role_requires_approval(labels: Mapping[str, Any]) -> bool:
@@ -91,7 +91,9 @@ def role_relaunch_args(
 
 
 def role_codex_report_args(labels: Mapping[str, Any], args: list[str]) -> list[str] | None:
-    """Expand the forwarder's omitted default selectors before role validation."""
+    """Expand reported permission settings before role validation."""
+    # The forwarder omits workspace-write/on-request selectors. Reconstruct the
+    # reported reviewer, rather than applying a new session's default to a live one.
     if role_requires_approval(labels):
         require_role_labels(labels)
         profile = ["-c", 'default_permissions=":workspace"', "-c", 'approval_policy="on-request"']
@@ -99,8 +101,8 @@ def role_codex_report_args(labels: Mapping[str, Any], args: list[str]) -> list[s
             canonical = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
             if args in (canonical[4:], [*profile, *canonical[4:]]):
                 return role_permission_args("codex-native", mode)
-        if args == profile:
-            return role_permission_args("codex-native", None)
+        if args in ([], profile):
+            return role_permission_args("codex-native", "ask-for-approval")
         read_only = PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
         read_only_profile = [
             "-c",
