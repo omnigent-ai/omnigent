@@ -98,7 +98,7 @@ def test_the_value_fits_its_size_dropping_markers_then_cc(
     state = SeenState()
     for index in range(10):
         state.mark(_ticket(index), 1, NOW + index)
-        state.add("cc", {**_entry(index, NOW + index), "raised_by": PERSON})
+        state.add("cc", {**_entry(index, NOW + index), "position": 2, "raised_by": PERSON})
     state.add("asks", _entry(50, NOW))
     monkeypatch.setattr(seen, "SEEN_VALUE_MAX_BYTES", len(state.serialized()) - 100)
     state.fit(NOW)
@@ -120,6 +120,17 @@ def test_marking_read_drops_the_cc_entries_read_past() -> None:
     # A marker never moves back.
     state.mark(_ticket(1), 0, NOW + 1)
     assert state.seen[_ticket(1)] == (1, NOW + 1)
+    # Fan-out can arrive in reverse commit order, even after a read marker.
+    newer = {**_entry(1, NOW + 2), "position": 3, "raised_by": PERSON}
+    older = {**_entry(1, NOW + 1), "position": 2, "raised_by": PERSON}
+    state.add("cc", newer)
+    state.add("cc", older)
+    state.mark(_ticket(1), 2, NOW + 3)
+    assert state.cc == [newer]
+    state.mark(_ticket(1), 3, NOW + 4)
+    state.add("cc", older)
+    state.add("cc", newer)
+    assert state.cc == []
 
 
 def test_rows_are_read_by_key_prefix_and_written_under_their_lock(
@@ -182,7 +193,7 @@ def test_rows_are_read_by_key_prefix_and_written_under_their_lock(
 
     def add(index: int) -> None:
         entry = {
-            "ticket_id": _ticket(index),
+            "ticket_id": _ticket(index + 10),
             "position": index,
             "raised_at": 2**40,
             "raised_by": "x",

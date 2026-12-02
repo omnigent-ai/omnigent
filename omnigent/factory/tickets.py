@@ -550,7 +550,14 @@ def _fan_out(
             factory, ticket, ask_position, settled.raised.responders, replaced=previous
         )
     elif settled.acted or needs_human(ticket.labels) is None:
-        inbox.withdraw_ask(factory, ticket.project_id, ticket.id, previous)
+        position = settled.previous.position if settled.previous is not None else None
+        inbox.withdraw_ask(
+            factory,
+            ticket.project_id,
+            ticket.id,
+            previous,
+            through_position=position if position is not None else -1,
+        )
 
 
 def _marked(

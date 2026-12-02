@@ -149,11 +149,23 @@ class SeenState:
 
     def add(self, kind: str, entry: dict[str, Any]) -> None:
         """Add a ``cc`` or ``asks`` entry, replacing the ticket's older one."""
-        kept = [item for item in getattr(self, kind) if item["ticket_id"] != entry["ticket_id"]]
+        entries = getattr(self, kind)
+        if kind == "cc" and self.read_past(entry["ticket_id"], entry["position"]):
+            return
+        if any(
+            item["ticket_id"] == entry["ticket_id"] and item["position"] > entry["position"]
+            for item in entries
+        ):
+            return
+        kept = [item for item in entries if item["ticket_id"] != entry["ticket_id"]]
         setattr(self, kind, [*kept, entry])
 
-    def remove_ask(self, ticket_id: str) -> None:
-        self.asks = [entry for entry in self.asks if entry["ticket_id"] != ticket_id]
+    def remove_ask(self, ticket_id: str, through_position: int) -> None:
+        self.asks = [
+            entry
+            for entry in self.asks
+            if entry["ticket_id"] != ticket_id or entry["position"] > through_position
+        ]
 
     def fit(self, now: int) -> None:
         """Hold every list to its bound and the whole value to its size."""

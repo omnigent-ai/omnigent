@@ -182,13 +182,20 @@ def fan_out_ask(
         lambda state, _now: state.add("asks", entry),
     )
     others = [user for user in dict.fromkeys(replaced) if user not in routed]
-    return failed + withdraw_ask(factory, ticket.project_id, ticket.id, others)
+    return failed + withdraw_ask(
+        factory, ticket.project_id, ticket.id, others, through_position=position - 1
+    )
 
 
 def withdraw_ask(
-    factory: FactoryRuntime, project_id: str, ticket_id: str, responders: Iterable[str]
+    factory: FactoryRuntime,
+    project_id: str,
+    ticket_id: str,
+    responders: Iterable[str],
+    *,
+    through_position: int,
 ) -> int:
-    """Take a ticket's ask out of each responder's Inbox.
+    """Withdraw asks through the settled generation, preserving any newer ask.
 
     :returns: How many rows couldn't be updated.
     """
@@ -198,7 +205,7 @@ def withdraw_ask(
         ticket_id,
         responders,
         "withdraw",
-        lambda state, _now: state.remove_ask(ticket_id),
+        lambda state, _now: state.remove_ask(ticket_id, through_position),
     )
 
 

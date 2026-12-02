@@ -96,7 +96,7 @@ async def test_a_cc_waits_in_the_inbox_until_it_is_read(board: Any, db_uri: str)
 
 
 async def test_an_ask_waits_on_its_responders_until_someone_answers(
-    board: Any, db_uri: str
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, project_id, url = board
     _share(db_uri, project_id, LEVEL_EDIT)
@@ -135,6 +135,33 @@ async def test_an_ask_waits_on_its_responders_until_someone_answers(
     edited = await client.patch(f"{url}/{ticket}", json={"title": "Retitled"}, headers=AS_BOB)
     assert _ok(edited)["ask"] is not None
     assert await _inbox(client, AS_BOB) == []
+
+    # Earlier committed ask/answer fan-outs may arrive after a newer ask.
+    pending: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    update_each = inbox._update_each
+
+    def delay(*args: Any, **kwargs: Any) -> int:
+        pending.append((args, kwargs))
+        return 0
+
+    with monkeypatch.context() as delayed:
+        delayed.setattr(inbox, "_update_each", delay)
+        first = {"add_labels": [{"key": "needs-human", "value": "@bob first question"}]}
+        _ok(await client.patch(f"{url}/{ticket}", json=first, headers=agent))
+        _ok(await client.post(f"{url}/{ticket}/comments", json={"text": "Done"}, headers=AS_BOB))
+    latest = _ok(await client.patch(f"{url}/{ticket}", json=ask, headers=agent))["ask"]
+    for args, kwargs in reversed(pending):
+        assert update_each(*args, **kwargs) == 0
+    state = SqlAlchemyFactorySeenStore(db_uri).get(BOB, project_id)
+    assert [entry["position"] for entry in state.asks] == [latest["position"]]
+    assert await _inbox(client, AS_BOB) == [("ask", ticket)]
+    # Read markers dismiss cc notifications, but an unanswered ask still waits.
+    _ok(
+        await client.post(
+            f"{url}/{ticket}/seen", json={"position": latest["position"]}, headers=AS_BOB
+        )
+    )
+    assert await _inbox(client, AS_BOB) == [("ask", ticket)]
 
 
 async def test_a_failed_inbox_update_doesnt_fail_the_write(
