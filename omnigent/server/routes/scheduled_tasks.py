@@ -2712,8 +2712,15 @@ def create_scheduled_tasks_router(
             await asyncio.to_thread(
                 conversation_store.delete_label, copy_id, SCHEDULED_TASK_SOURCE_LABEL_KEY
             )
+
+        def guard(locked: ScheduledTask) -> None:
+            if agent_scope_enabled(request):
+                request.app.state.agent_session_scope.require_automation(
+                    request, locked.session_id, locked.project_id
+                )
+
         try:
-            await asyncio.to_thread(store.delete, scheduled_task_id)
+            await asyncio.to_thread(store.delete, scheduled_task_id, guard=guard)
         except Exception:
             if copy_id is not None:
                 # The automation stays, so its copy goes on naming it.
