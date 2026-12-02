@@ -85,6 +85,13 @@ _PRIMARY_KEYS = {
 # Every secondary index; all are non-unique.
 _INDEXES = {
     "beta_factory_docs": {
+        "ix_beta_factory_docs_oldest": [
+            "workspace_id",
+            "project_id",
+            "kind",
+            "updated_at",
+            "doc_key",
+        ],
         "ix_beta_factory_docs_expiry": [
             "expires_day",
             "workspace_id",

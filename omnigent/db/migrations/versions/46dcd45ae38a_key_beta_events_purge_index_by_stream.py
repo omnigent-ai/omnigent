@@ -8,25 +8,16 @@ ix_beta_factory_events_purge with its original day-led columns. Schema and
 application releases can deploy independently; the purge is correct with either
 index. PostgreSQL builds the new index concurrently.
 
-Before the old index is dropped, check the purge's latency and EXPLAIN plans in
-development and staging, then for several days in a representative production
-deployment.
-MySQL makes the old index INVISIBLE; restore it with ALTER TABLE
-beta_factory_events ALTER INDEX ix_beta_factory_events_purge VISIBLE.
-CockroachDB makes it NOT VISIBLE; restore it with ALTER INDEX
-beta_factory_events@ix_beta_factory_events_purge VISIBLE. PostgreSQL and SQLite
-keep the old index available throughout observation and rollback. Downgrade
-restores visibility where supported, then drops only the new index on every
-engine. Neither direction changes data or the purge query.
+The day-led index remains visible on every engine: the all-stream fallback still
+needs it to purge unknown or retired streams. The stream-led index supplements it
+for each registered stream's own retention window. Downgrade drops only the new
+index; neither direction changes data or the purge query.
 
 Each DDL step checks the current schema before running, including visibility and
 PostgreSQL index validity, so an unstamped or interrupted attempt can be retried.
 On CockroachDB, each step is committed on its own because earlier table/index
 changes may still be pending in the caller's transaction.
 
-A later revision drops the old index once the first stream writer has merged,
-an EXPLAIN test shows that the purge uses the new index, and the observation
-period has completed.
 """
 
 from __future__ import annotations
@@ -108,7 +99,7 @@ def _postgres_index_valid() -> bool | None:
 
 
 def upgrade() -> None:
-    """Add the replacement before hiding the original index."""
+    """Add the stream index and retain the all-stream index's visibility."""
     _publish_schema_changes()
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
@@ -122,7 +113,7 @@ def upgrade() -> None:
     elif not sa.inspect(bind).has_index(_TABLE, _NEW_INDEX):
         op.create_index(_NEW_INDEX, _TABLE, _COLUMNS)
         _publish_schema_changes()
-    _set_old_visibility(False)
+    _set_old_visibility(True)
 
 
 def downgrade() -> None:

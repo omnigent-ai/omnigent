@@ -1,4 +1,4 @@
-"""Staged purge index retirement and recovery after committed, unstamped DDL."""
+"""Complementary purge indexes and recovery after committed, unstamped DDL."""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ def _assert_schema(engine: Engine, *, upgraded: bool, visible: bool | None = Non
                     {"table": _TABLE, "name": _OLD_INDEX},
                 ).scalars()
             )
-        assert states == {"YES" if (not upgraded if visible is None else visible) else "NO"}
+        assert states == {"YES" if (True if visible is None else visible) else "NO"}
     elif engine.dialect.name == "cockroachdb":
         with engine.connect() as connection:
             states = set(
@@ -81,7 +81,7 @@ def _assert_schema(engine: Engine, *, upgraded: bool, visible: bool | None = Non
                     {"name": _OLD_INDEX},
                 ).scalars()
             )
-        assert states == {not upgraded if visible is None else visible}
+        assert states == {True if visible is None else visible}
 
 
 def test_upgrade_stages_the_index_and_downgrade_restores_visibility(

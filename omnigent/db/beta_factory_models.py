@@ -72,6 +72,14 @@ class SqlBetaFactoryDoc(OmnigentBase):
             uuids=("project_id",),
             integers=("workspace_id", "kind", "updated_at", "expires_day"),
         ),
+        Index(
+            "ix_beta_factory_docs_oldest",
+            "workspace_id",
+            "project_id",
+            "kind",
+            "updated_at",
+            "doc_key",
+        ),
         # The purge job's bounded batches of expired documents, oldest day first.
         Index(
             "ix_beta_factory_docs_expiry",
@@ -121,7 +129,7 @@ class SqlBetaFactoryEvent(OmnigentBase):
             uuids=("project_id", "id"),
             integers=("workspace_id", "stream", "day", "created_at"),
         ),
-        # Kept while the new index is observed; a later revision drops it.
+        # All-stream retention, including unknown and retired streams.
         Index(
             "ix_beta_factory_events_purge",
             "day",
