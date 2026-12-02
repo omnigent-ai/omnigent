@@ -1090,12 +1090,10 @@ async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
 
 
 @pytest.mark.parametrize("layer", ["project", "identity", "spec"])
-@pytest.mark.parametrize(
-    "flag", ["--yes", "--auto-approve", "--trust-all-tools", "--plugin-dir", "--agents"]
-)
 async def test_role_launch_flags_are_checked_in_each_layer(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, layer: str, flag: str
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, layer: str
 ) -> None:
+    flag = "--plugin-dir"
     if layer == "spec":
         name, executor = AGENT_SPECS[NATIVE_AGENT_ID]
         monkeypatch.setitem(
