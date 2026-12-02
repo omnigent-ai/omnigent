@@ -2952,6 +2952,16 @@ async def _persist_external_permission_mode_change(
             session_id,
             mode,
         )
+        # Args saved before roles had to name a mode get the default mode added.
+        saved = conv.terminal_launch_args
+        if disallowed_role_launch_arg(saved or []) is None:
+            pinned = with_explicit_default_mode("claude-native", saved)
+            if pinned != saved:
+                await asyncio.to_thread(
+                    conversation_store.update_conversation,
+                    session_id,
+                    terminal_launch_args=pinned,
+                )
     else:
         merged_args = _merge_claude_permission_launch_args(
             conv.terminal_launch_args,
@@ -2990,8 +3000,8 @@ async def _persist_external_codex_approval_mode_change(
     the read-back label + published live so the web picker tracks the TUI). Both
     are optional but at least one must be present.
 
-    A Lead or role session (*role_session*) never keeps a reported mode that skips
-    approvals for its next launch, and its saved args keep naming a mode.
+    A Lead or role session (*role_session*) saves only a reported preset that keeps
+    approvals, as that preset's own args (see :func:`_keep_role_codex_preset`).
     """
     raw_args = body.data.get("terminal_launch_args")
     raw_mode = body.data.get("approval_mode")
@@ -3019,27 +3029,14 @@ async def _persist_external_codex_approval_mode_change(
                 f"invalid terminal_launch_args: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
-        if role_session and (
-            raw_mode in APPROVAL_SKIPPING_PERMISSION_MODES
-            or disallowed_role_launch_arg(permission_args or []) is not None
-        ):
-            _logger.warning(
-                "Session %s: not keeping the reported Codex mode %r for the next launch "
-                "of a Lead or role session",
+        if not role_session and conv.terminal_launch_args != terminal_launch_args:
+            await asyncio.to_thread(
+                conversation_store.update_conversation,
                 session_id,
-                raw_mode or permission_args,
+                terminal_launch_args=terminal_launch_args,
             )
-        else:
-            if role_session:
-                terminal_launch_args = with_explicit_default_mode(
-                    "codex-native", terminal_launch_args
-                )
-            if conv.terminal_launch_args != terminal_launch_args:
-                await asyncio.to_thread(
-                    conversation_store.update_conversation,
-                    session_id,
-                    terminal_launch_args=terminal_launch_args,
-                )
+    if role_session:
+        await _keep_role_codex_preset(session_id, conv, raw_mode, conversation_store)
     if raw_mode is None:
         return
     if raw_mode not in CODEX_NATIVE_PERMISSION_VALUES:
@@ -3056,6 +3053,56 @@ async def _persist_external_codex_approval_mode_change(
         {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: raw_mode},
     )
     _publish_codex_approval_mode(session_id, raw_mode)
+
+
+async def _keep_role_codex_preset(
+    session_id: str,
+    conv: Conversation,
+    raw_mode: object,
+    conversation_store: ConversationStore,
+) -> None:
+    """Save a Lead or role session's reported Codex preset for its next launch.
+
+    The forwarder spells a mode in Codex's own flags, which the role allowlist
+    refuses, so the reported preset decides instead. A preset that keeps approvals
+    is saved as that preset's own launch args; any other report, full access
+    included, leaves the saved args as they are.
+
+    :param raw_mode: The reported ``approval_mode``, e.g. ``"read-only"``, or ``None``.
+    """
+    if raw_mode is not None and raw_mode not in CODEX_NATIVE_PERMISSION_VALUES:
+        return  # The caller refuses an unknown preset.
+    preset_args = (
+        PERMISSION_LAUNCH_ARGS["codex-native"].get(raw_mode)
+        if isinstance(raw_mode, str) and raw_mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+        else None
+    )
+    if preset_args is None:
+        _logger.warning(
+            "Session %s: not keeping the reported Codex mode %r for the next launch of a "
+            "Lead or role session",
+            session_id,
+            raw_mode,
+        )
+        return
+    try:
+        launch_args = _validate_terminal_launch_args(
+            with_explicit_default_mode(
+                "codex-native",
+                _merge_codex_permission_launch_args(conv.terminal_launch_args, preset_args),
+            )
+        )
+    except ValueError as exc:
+        raise OmnigentError(
+            f"invalid terminal_launch_args: {exc}",
+            code=ErrorCode.INVALID_INPUT,
+        ) from exc
+    if conv.terminal_launch_args != launch_args:
+        await asyncio.to_thread(
+            conversation_store.update_conversation,
+            session_id,
+            terminal_launch_args=launch_args,
+        )
 
 
 def _merge_codex_permission_launch_args(

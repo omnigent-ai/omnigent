@@ -7,7 +7,9 @@ import httpx
 import pytest
 from fastapi import Request
 
+from omnigent.codex_approval_modes import codex_permission_preset_from_thread_settings
 from omnigent.errors import OmnigentError
+from omnigent.harnesses.codex_native.forwarder import _codex_terminal_launch_args_from_settings
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
@@ -416,53 +418,131 @@ async def test_an_ordinary_session_still_keeps_a_reported_skip_mode(
     assert stored.terminal_launch_args == CLAUDE_ARGS["bypassPermissions"]
 
 
-async def test_a_codex_roles_next_launch_keeps_no_reported_full_access(
-    project_client: httpx.AsyncClient, project_agents, db_uri: str
-) -> None:
-    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+# The thread settings Codex reports for each /permissions preset.
+CODEX_THREAD_SETTINGS = {
+    "ask-for-approval": {
+        "approvalPolicy": "on-request",
+        "sandboxPolicy": {"type": "workspace-write"},
+        "approvalsReviewer": "user",
+    },
+    "approve-for-me": {
+        "approvalPolicy": "on-request",
+        "sandboxPolicy": {"type": "workspace-write"},
+        "approvalsReviewer": "auto_review",
+    },
+    "read-only": {
+        "approvalPolicy": "on-request",
+        "sandboxPolicy": {"type": "read-only"},
+        "approvalsReviewer": "user",
+    },
+    "full-access": {"approvalPolicy": "never", "sandboxPolicy": {"type": "danger-full-access"}},
+}
+
+
+def _codex_report(preset: str) -> dict[str, Any]:
+    """The event data the Codex forwarder posts after a switch to *preset*."""
+    settings = CODEX_THREAD_SETTINGS[preset]
+    assert codex_permission_preset_from_thread_settings(settings) == preset
+    return {
+        "terminal_launch_args": _codex_terminal_launch_args_from_settings(settings),
+        "approval_mode": preset,
+    }
+
+
+async def _codex_role(client: httpx.AsyncClient, project_agents) -> str:
+    created = (await client.post("/v1/projects", json={"name": "P"})).json()
     codex = project_agents.get_by_name("codex-native-ui")
     pm = (
-        await project_client.post(
+        await client.post(
             f"/v1/projects/{created['id']}/identities",
             json={"name": "PM", "instructions": "x", "agent_id": codex.id},
         )
     ).json()
-    session_id = pm["active_session_id"]
+    return pm["active_session_id"]
+
+
+async def test_a_codex_roles_next_launch_keeps_its_safe_switches_but_not_full_access(
+    project_client: httpx.AsyncClient, project_agents, db_uri: str
+) -> None:
+    """Each switch a person makes in the TUI is kept unless it skips approvals."""
+    session_id = await _codex_role(project_client, project_agents)
     conversations = SqlAlchemyConversationStore(db_uri)
     assert (
         conversations.get_conversation(session_id).terminal_launch_args
         == (CODEX_ARGS["ask-for-approval"])
     )
+    for preset, kept in (
+        ("full-access", "ask-for-approval"),
+        ("read-only", "read-only"),
+        ("full-access", "read-only"),
+        ("approve-for-me", "approve-for-me"),
+        ("ask-for-approval", "ask-for-approval"),
+    ):
+        await _report(
+            project_client,
+            session_id,
+            "external_codex_approval_mode_change",
+            _codex_report(preset),
+        )
+        after = conversations.get_conversation(session_id)
+        assert after.terminal_launch_args == CODEX_ARGS[kept], preset
+        assert after.labels[CODEX_MODE_LABEL] == preset
+
+
+async def test_a_codex_roles_kept_switch_keeps_its_other_args(
+    project_client: httpx.AsyncClient, project_agents, db_uri: str
+) -> None:
+    session_id = await _codex_role(project_client, project_agents)
+    edited = await project_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"terminal_launch_args": ["--model", "m1", *CODEX_ARGS["ask-for-approval"]]},
+    )
+    assert edited.status_code == 200, edited.text
     await _report(
         project_client,
         session_id,
         "external_codex_approval_mode_change",
-        {"terminal_launch_args": CODEX_ARGS["full-access"], "approval_mode": "full-access"},
+        _codex_report("read-only"),
     )
-    after = conversations.get_conversation(session_id)
-    assert after.terminal_launch_args == CODEX_ARGS["ask-for-approval"]
-    assert after.labels[CODEX_MODE_LABEL] == "full-access"
-    # Codex's own default reports no args; the next launch still names it.
+    stored = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert stored.terminal_launch_args == ["--model", "m1", *CODEX_ARGS["read-only"]]
+
+
+async def test_an_ordinary_codex_session_still_keeps_a_reported_full_access(
+    project_client: httpx.AsyncClient, project_agents, db_uri: str
+) -> None:
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    codex = project_agents.get_by_name("codex-native-ui")
+    worker = (
+        await project_client.post(
+            "/v1/sessions", json={"agent_id": codex.id, "project_id": created["id"]}
+        )
+    ).json()
+    report = _codex_report("full-access")
+    await _report(project_client, worker["id"], "external_codex_approval_mode_change", report)
+    stored = SqlAlchemyConversationStore(db_uri).get_conversation(worker["id"])
+    assert stored.terminal_launch_args == report["terminal_launch_args"]
+
+
+async def test_a_declined_claude_report_names_the_default_on_mode_less_args(
+    project_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A role whose args were saved before roles named a mode still gets the default."""
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    pm = (await project_client.post(identities, json={"name": "PM", "instructions": "x"})).json()
+    session_id = pm["active_session_id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.update_conversation(session_id, terminal_launch_args=["--model", "m1"])
     await _report(
         project_client,
         session_id,
-        "external_codex_approval_mode_change",
-        {"terminal_launch_args": [], "approval_mode": "ask-for-approval"},
+        "external_permission_mode_change",
+        {"permission_mode": "bypassPermissions", "initial_observation": False},
     )
-    assert (
-        conversations.get_conversation(session_id).terminal_launch_args
-        == (CODEX_ARGS["ask-for-approval"])
-    )
-    await _report(
-        project_client,
-        session_id,
-        "external_codex_approval_mode_change",
-        {"terminal_launch_args": CODEX_ARGS["approve-for-me"], "approval_mode": "approve-for-me"},
-    )
-    assert (
-        conversations.get_conversation(session_id).terminal_launch_args
-        == (CODEX_ARGS["approve-for-me"])
-    )
+    stored = conversations.get_conversation(session_id)
+    assert stored.terminal_launch_args == ["--model", "m1", *CLAUDE_ARGS["default"]]
+    assert stored.labels[CLAUDE_MODE_LABEL] == "bypassPermissions"
 
 
 async def test_editing_a_roles_args_keeps_its_mode_named(
