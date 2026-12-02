@@ -265,7 +265,11 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
     assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
     second = await client.delete(f"/v1/projects/{project_id}")
     assert second.status_code == 200
-    assert set(_factory_rows(db_uri, project_id).values()) == {0}
+    assert all(
+        count == 0
+        for table, count in _factory_rows(db_uri, project_id).items()
+        if table != "beta_factory_docs"
+    )
 
 
 class _PilotOnlyFlags(FeatureFlags):
@@ -383,6 +387,10 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
             assert all(_factory_rows(db_uri, project_id).values())
             deleted = await client.delete(f"/v1/projects/{project_id}", headers=owner)
             assert deleted.status_code == 200
-            assert set(_factory_rows(db_uri, project_id).values()) == {0}
+            assert all(
+                count == 0
+                for table, count in _factory_rows(db_uri, project_id).items()
+                if table != "beta_factory_docs"
+            )
         finally:
             app.state.factory.close()

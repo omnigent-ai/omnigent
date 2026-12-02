@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Iterator
 
 import pytest
 
-from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store, project_settings, ticket_store
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
@@ -443,12 +441,6 @@ def test_generic_config_writes_keep_the_factory_namespace(
     projects.create(plain, "Plain", OWNER, config={"model": "m1"})
     plain_cleared = projects.update(plain, user_id=OWNER, config={})
     assert plain_cleared is not None and plain_cleared.config == {}
-
-
-@pytest.fixture(autouse=True)
-def _default_workspace() -> Iterator[None]:
-    with workspace_scope(0):
-        yield
 
 
 def test_identity_settings_name_the_projects_identities_and_stay_bounded(

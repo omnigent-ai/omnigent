@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from typing import Any, cast
 
 import pytest
@@ -328,9 +327,3 @@ def test_grants_are_scoped_to_their_workspace(
         assert provider.level(project, EDITOR) is None
         assert provider.levels([project.id], EDITOR) == {}
         assert provider.shared_with_me(EDITOR, after=None, limit=10).items == []
-
-
-@pytest.fixture(autouse=True)
-def _default_workspace() -> Iterator[None]:
-    with workspace_scope(0):
-        yield

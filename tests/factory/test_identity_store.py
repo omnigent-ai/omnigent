@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -434,12 +433,6 @@ def test_every_read_names_a_key_or_carries_a_limit(
         if "LIMIT" not in statement.upper() and "WHERE" not in statement.upper()
     ]
     assert statements and not unbounded
-
-
-@pytest.fixture(autouse=True)
-def _default_workspace() -> Iterator[None]:
-    with workspace_scope(0):
-        yield
 
 
 def test_only_the_owner_in_person_sets_what_runs_as_the_owner(
