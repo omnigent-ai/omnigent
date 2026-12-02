@@ -448,22 +448,36 @@ main()
                                 lambda: (admission_gate / "entered").exists(),
                                 "replacement creation to enter admission barrier",
                             )
-                            requests_before_admission = len(request_details)
                             assert current_context() == original_context_id
                             submit(
                                 first_entrypoint,
                                 f"Reply with a greeting for {first_entrypoint} turn 3",
                                 original_session_id,
                             )
-                            _wait_for(
-                                lambda: any(
-                                    pending_witness in log.read_text(errors="replace")
-                                    for log in stack.root.rglob("*.log")
+                            pending_thread_id = _wait_for(
+                                lambda: next(
+                                    (
+                                        line.split(pending_witness, 1)[1].split()[0]
+                                        for log in stack.root.rglob("*.log")
+                                        for line in log.read_text(errors="replace").splitlines()
+                                        if pending_witness in line
+                                    ),
+                                    None,
                                 ),
                                 "first model hook to wait for actual session admission",
                             )
+                            assert pending_thread_id != state.thread_id
                             assert read_bridge_state(bridge_dir).session_id == original_session_id
-                            assert len(request_details) == requests_before_admission
+                            requests_before_admission = [
+                                item
+                                for item in request_details
+                                if item["native_thread_id"] == pending_thread_id
+                            ]
+                            assert not requests_before_admission
+                            record_property(
+                                "native_rotation_pre_admission_request_details",
+                                json.dumps(request_details),
+                            )
                             assert current_context() == original_context_id
                     finally:
                         if gate_admission:
@@ -480,6 +494,7 @@ main()
                     session_id = rotated.session_id
                     assert rotated.socket_path == state.socket_path
                     if gate_admission:
+                        assert rotated.thread_id == pending_thread_id
                         assert any(
                             pending_witness + rotated.thread_id in log.read_text(errors="replace")
                             for log in stack.root.rglob("*.log")
@@ -489,7 +504,8 @@ main()
                             "native_rotation_pending_witness", pending_witness + rotated.thread_id
                         )
                         record_property(
-                            "native_rotation_requests_before_admission", requests_before_admission
+                            "native_rotation_requests_before_admission",
+                            len(requests_before_admission),
                         )
                     else:
                         assert current_context() is None

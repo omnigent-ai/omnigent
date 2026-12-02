@@ -1178,7 +1178,8 @@ Cross-harness journeys:
   hook waits for the replacement's committed admission when Terminal input arrives
   during creation; its owner and transport must still match afterward. The two
   pending-admission variants hold only session creation and check that no model
-  work starts until release. Cleanup of the old session does not delay admission.
+  work starts on the replacement thread until release; background title requests
+  keep their own thread identity. Cleanup of the old session does not delay admission.
   The model endpoint is local and the ledger is real. Standalone CLI admission, child/fork
   delegation, other transfer paths,
   durable recovery, live providers and other platforms remain separate gates.
