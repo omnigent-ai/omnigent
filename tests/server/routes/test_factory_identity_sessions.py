@@ -833,8 +833,18 @@ async def test_a_start_that_finds_the_identity_working_only_at_create_resumes_it
         (False, "input"),
         (False, "identity"),
         (False, "winner-failure"),
+        (False, "abandoned"),
+        (False, "slow-winner"),
     ],
-    ids=["deleted", "archived", "durable-input", "identity-result", "winner-failure"],
+    ids=[
+        "deleted",
+        "archived",
+        "durable-input",
+        "identity-result",
+        "winner-failure",
+        "abandoned",
+        "slow-winner",
+    ],
 )
 async def test_two_servers_racing_to_start_an_identity_keep_one_session(
     client_for: Any,
@@ -846,6 +856,84 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
 ) -> None:
     first, second = client_for("factory"), client_for("factory")
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
+    if race_kind in {"abandoned", "slow-winner"}:
+        from omnigent.factory import runtime as runtime_module
+
+        conversations = SqlAlchemyConversationStore(db_uri)
+        identities = SqlAlchemyProjectIdentityStore(db_uri)
+        original = None
+        release = threading.Event()
+        if race_kind == "slow-winner":
+            waiting = threading.Event()
+            grant = SqlAlchemyPermissionStore.grant
+
+            def pause_creator(self, user_id, session_id, *args, **kwargs):
+                candidate = conversations.get_conversation(session_id)
+                if candidate is not None and candidate.title == "Interrupted role":
+                    waiting.set()
+                    assert release.wait(10)
+                return grant(self, user_id, session_id, *args, **kwargs)
+
+            monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", pause_creator)
+            original = asyncio.create_task(
+                first.post(
+                    "/v1/sessions",
+                    json={
+                        "project_id": project_id,
+                        "project_identity_id": identity_id,
+                        "title": "Interrupted role",
+                    },
+                    headers=HEADERS,
+                )
+            )
+            assert await asyncio.to_thread(waiting.wait, 10)
+            abandoned = conversations.get_conversation(
+                identities.get_identity(project_id, identity_id).active_session_id
+            )
+        else:
+            abandoned = conversations.create_conversation(
+                agent_id=PROJECT_AGENT_ID,
+                project_id=project_id,
+                labels={
+                    PROJECT_IDENTITY_LABEL_KEY: identity_id,
+                    PROJECT_IDENTITY_PENDING_LABEL_KEY: "1",
+                },
+            )
+            assert identities.set_active_session(project_id, identity_id, abandoned.id)
+        assert abandoned is not None
+        monkeypatch.setattr(
+            runtime_module,
+            "now_epoch",
+            lambda: abandoned.created_at + runtime_module.IDENTITY_START_TIMEOUT_SECONDS + 1,
+        )
+        # A fresh server recovers a persisted post-binding checkpoint without the creator.
+        recovered = await second.post(
+            "/v1/sessions",
+            json={
+                "project_id": project_id,
+                "project_identity_id": identity_id,
+                "initial_items": [_message("Retry after interrupted creation")],
+            },
+            headers=HEADERS,
+        )
+        release.set()
+        if original is not None:
+            assert (await original).status_code == 409
+        assert recovered.status_code == 201, recovered.text
+        current = identities.get_identity(project_id, identity_id)
+        assert current.active_session_id == recovered.json()["id"] != abandoned.id
+        retired = conversations.get_conversation(abandoned.id)
+        assert retired is None if original is not None else retired.archived
+        with pytest.raises(OmnigentError, match="expired"):
+            first._transport.app.state.factory.finish_identity_session_start(abandoned.id)
+        [item] = conversations.list_items(current.active_session_id).data
+        assert item.data.content == [
+            {"type": "input_text", "text": "Retry after interrupted creation"}
+        ]
+        resumed = await _start(first, project_id, identity_id, HEADERS)
+        assert resumed.json()["session_id"] == current.active_session_id
+        assert resumed.json()["created"] is False
+        return
     # Both servers read the identity before either binds a session.
     barrier = threading.Barrier(2, timeout=10)
     read = FactoryRuntime.identity_session_fields

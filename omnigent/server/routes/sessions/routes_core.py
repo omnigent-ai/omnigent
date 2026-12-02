@@ -2189,9 +2189,7 @@ def register_core_routes(
                 await _accept_initial_input(request, resp.id, body.initial_input, user_id)
                 if conv is not None and PROJECT_IDENTITY_PENDING_LABEL_KEY in conv.labels:
                     await to_thread_joined(
-                        conversation_store.delete_label,
-                        resp.id,
-                        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                        request.app.state.factory.finish_identity_session_start, resp.id
                     )
                     resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
             # Managed host: schedule a BACKGROUND sandbox provision bound

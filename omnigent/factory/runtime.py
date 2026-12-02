@@ -31,7 +31,7 @@ from omnigent.db.account_authority import (
     current_account_user,
 )
 from omnigent.db.db_models import SqlProject, current_workspace_id
-from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
+from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker, now_epoch
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
@@ -198,6 +198,9 @@ class _ProjectReader:
         with self._session("select_factory_project") as session:
             row = session.get(SqlProject, (current_workspace_id(), parsed))
             return project_entity(row) if row is not None else None
+
+
+IDENTITY_START_TIMEOUT_SECONDS = 300
 
 
 class FactoryRuntime:
@@ -495,6 +498,15 @@ class FactoryRuntime:
             or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
         ):
             return None
+        pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
+        if pending == "abandoned" or (
+            pending == "1" and now_epoch() - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
+        ):
+            if pending == "abandoned" or self._sessions.replace_label_if(
+                session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
+            ):
+                self._sessions.update_conversation(session.id, archived=True)
+                return None
         return session
 
     def project_session(self, project: Project, session_id: str | None) -> Conversation | None:
@@ -518,6 +530,16 @@ class FactoryRuntime:
             )
             return None
         return session
+
+    def finish_identity_session_start(self, session_id: str) -> None:
+        """Commit readiness only while this creator still owns its reservation."""
+        if self._sessions is None or not self._sessions.replace_label_if(
+            session_id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value=None
+        ):
+            raise OmnigentError(
+                "The identity start expired; retry using its current session",
+                code=ErrorCode.CONFLICT,
+            )
 
     async def wait_identity_session_ready(self, session_id: str) -> Conversation:
         """Wait for a cross-replica reservation to leave rollback-sensitive creation."""
