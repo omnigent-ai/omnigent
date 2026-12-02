@@ -502,7 +502,11 @@ class NativeCodexPricingOwner:
             and frame.owner is self
             and frame.thread_id == thread_id == self._primary_thread_id
             and frame.raw == NativeCodexUsageBaseline(0, 0, 0)
-            and (thread_id not in self._baselines or self._initial_usage_capture is not None)
+            and (
+                thread_id not in self._baselines
+                or self._initial_usage_capture is not None
+                or self._baselines[thread_id] == frame.raw
+            )
         ):
             return None
         self._usage_modes[key] = "legacy"

@@ -273,6 +273,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                             "-l",
                             prompt,
                         )
+                        _wait_for_pane_text(metadata["tmux_socket"], prompt)
                         _tmux(
                             metadata["tmux_socket"],
                             "send-keys",
@@ -282,9 +283,17 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                         )
                     else:
                         send_user_text(client, session_id=session_id, text=prompt)
-                    usage = _wait_for(
-                        lambda expected=turn: accounted(expected), f"native turn {turn} accounting"
-                    )
+                    try:
+                        usage = _wait_for(
+                            lambda expected=turn: accounted(expected),
+                            f"native turn {turn} accounting",
+                        )
+                    except AssertionError:
+                        record_property(
+                            "native_first_failure_pane",
+                            _tmux(metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"),
+                        )
+                        raise
                     record_property(
                         f"native_first_pane_after_turn_{turn}",
                         _tmux(metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"),

@@ -6343,15 +6343,32 @@ async def _auto_create_codex_terminal(
     # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
     # and ``parent_os_env`` below, launch_terminal falls back to
     # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
-    # Fresh sessions pass no thread id so the TUI creates the thread and the
-    # background task adopts it. Resume sessions pass the persisted
-    # external_session_id so the runner-owned TUI reopens the existing
-    # app-server thread.
+    # An admitted plain launch can own empty-thread creation before TUI input.
+    # Other fresh launches let the TUI create its thread; resumes keep their id.
     # The app-server and event client are live by this point, so the pre-launch
     # setup (arg build + config resolve) shares the terminal launch's teardown
     # below: a raise here must still close them and drop the
     # ``_AUTO_CODEX_APP_SERVERS`` entry, or the failure leaks the app-server.
+    initial_thread_id = launch_config.external_session_id
     try:
+        if (
+            initial_thread_id is None
+            and app_server.initial_pricing_hook
+            and isinstance(pricing_owner, NativeCodexPricingOwner)
+            and not launch_config.terminal_launch_args
+        ):
+            terminal_cli = await _resolve_codex_terminal_cli(
+                workspace=workspace, app_server=app_server, resume=False
+            )
+            if (
+                terminal_cli.command is None
+                and not terminal_cli.codex_args
+                and terminal_cli.codex_cli_version is not None
+                and terminal_cli.codex_cli_version >= (0, 166, 0)
+            ):
+                initial_thread_id = await event_client.start_initial_pricing_thread(
+                    cwd=Path(workspace), model=_codex_launch.model
+                )
         if launch_config.external_session_id is not None:
             if launch_config.reasoning_effort:
                 # A resumed thread runs the rollout's effort, not the config pin.
@@ -6396,7 +6413,7 @@ async def _auto_create_codex_terminal(
             app_server=app_server,
             launch_config=launch_config,
             bridge_dir=bridge_dir,
-            thread_id=launch_config.external_session_id,
+            thread_id=initial_thread_id,
             agent_spec=agent_spec,
             login_required=_codex_launch.login_required,
             terminal_cli=terminal_cli,

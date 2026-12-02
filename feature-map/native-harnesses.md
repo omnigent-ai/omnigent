@@ -1154,11 +1154,14 @@ Cross-harness journeys:
   cost baseline. Check the session cost before and after a resumed turn; provider
   pricing must be available to compare dollars. These tests do not prove live billing.
 - **Codex cost reporting, fresh native terminal:** with launch pricing explicitly
-  enabled on the server, a named static provider and Codex 0.166+, the original
-  runner can observe a complete zero-counter snapshot during the first model
-  hook. A thread ID or hook payload alone supplies no baseline. Missing,
-  incomplete or nonzero snapshots preserve legacy accounting; nonzero cold
-  resumes still require the existing idle boundary.
+  enabled on the server, a named static provider and plain Codex 0.166+ launch,
+  the original runner creates an empty native thread before attaching the TUI.
+  The first model hook confirms its provider and publishes that controlled fresh
+  boundary before work begins. A discovered thread ID or hook payload alone
+  supplies no baseline. Other launches still need complete observed counters;
+  missing, incomplete or nonzero snapshots preserve legacy accounting, and
+  nonzero cold resumes retain their existing idle boundary. Configured wrappers
+  and terminal arguments retain ordinary startup while their admission is open.
   `tests/e2e/test_codex_native_terminal_recovery_e2e.py::test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero`
   covers a first message typed in the native terminal or sent from Chat, then a
   follow-up after configured rates change. Its model endpoint is local and its

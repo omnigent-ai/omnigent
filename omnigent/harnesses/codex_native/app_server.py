@@ -77,6 +77,7 @@ from omnigent.harnesses.codex_native.launch_args import (
 from omnigent.harnesses.codex_native.pricing import (
     NativeCodexPricingCandidate,
     NativeCodexPricingOwner,
+    NativeCodexUsageBaseline,
     NativeCodexUsageEvent,
 )
 from omnigent.harnesses.codex_native.process_registry import (
@@ -1350,8 +1351,52 @@ class CodexAppServerClient:
             raise ValueError("Native pricing owner cannot be replaced")
         self._pricing_owner = owner
 
+    async def start_initial_pricing_thread(
+        self, *, cwd: Path, model: str | None = None
+    ) -> str | None:
+        """Create an empty primary thread before its terminal can accept input."""
+        owner = self._pricing_owner
+        if (
+            not isinstance(owner, NativeCodexPricingOwner)
+            or not owner._publisher_live()
+            or owner._primary_thread_id is not None
+            or self._ws is None
+        ):
+            return None
+        try:
+            async with asyncio.timeout(10.0), self._initial_pricing_lock:
+                if not owner._publisher_live() or owner._primary_thread_id is not None:
+                    return None
+                params: CodexParams = {"cwd": str(cwd)}
+                if model is not None:
+                    params["model"] = model
+                response = await self.request("thread/start", params)
+                result = response.get("result")
+                thread = result.get("thread") if isinstance(result, dict) else None
+                if not isinstance(thread, dict):
+                    return None
+                thread_id = thread.get("id")
+                if not isinstance(thread_id, str) or not thread_id:
+                    return None
+                status = thread.get("status")
+                if (
+                    owner._publisher_live()
+                    and owner._matches_thread(thread_id, response)
+                    and thread.get("turns") == []
+                    and isinstance(status, dict)
+                    and status.get("type") == "idle"
+                ):
+                    # thread/start creates new history before any terminal or turn exists.
+                    owner.note_fresh_thread(thread_id)
+                    owner.confirm_thread(thread_id, response)
+                    owner.bind_primary_thread(thread_id)
+                return thread_id
+        except Exception:  # noqa: BLE001 - optional accounting retains ordinary TUI startup
+            _logger.warning("Owned native thread unavailable; retaining ordinary TUI startup")
+            return None
+
     async def publish_initial_pricing(self) -> None:
-        """Read a complete zero snapshot from the original primary thread before billing."""
+        """Confirm a controlled fresh boundary or observe complete zero counters."""
         owner = self._pricing_owner
         _logger.debug(
             "Native initial pricing source: owner=%s connected=%s",
@@ -1363,6 +1408,23 @@ class CodexAppServerClient:
         capture = None
         try:
             async with asyncio.timeout(3.0), self._initial_pricing_lock:
+                thread_id = owner._primary_thread_id
+                if thread_id is not None and owner._publisher_live():
+                    binding = owner._confirmations.get(thread_id)
+                    if owner._usage_modes.get(
+                        (owner._publisher_session or "", thread_id)
+                    ) == "legacy" or (
+                        binding is not None and binding.invocation_id in owner._usage_contexts
+                    ):
+                        return
+                    if owner._baselines.get(thread_id) == NativeCodexUsageBaseline(0, 0, 0):
+                        response = await self.request(
+                            "thread/resume", {"threadId": thread_id, "excludeTurns": False}
+                        )
+                        binding = owner.confirm_thread(thread_id, response)
+                        if binding is not None:
+                            await owner.publish_thread(binding)
+                        return
                 capture = await owner.begin_initial_usage()
                 _logger.debug(
                     "Native initial pricing admission: capture=%s primary=%s publisher=%s "

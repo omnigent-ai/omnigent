@@ -797,7 +797,7 @@ def _complete_initial_zero() -> dict:
     return event
 
 
-def _admit_initial_pricing(owner, client):
+def _admit_initial_pricing(owner, client, *, bind_primary: bool = True):
     from uuid import uuid4
 
     import httpx
@@ -816,10 +816,110 @@ def _admit_initial_pricing(owner, client):
     pricing.bind_admission("session", uuid4().hex)
     assert pricing.native_reporting_available("session")
     pricing.prepare_native("session", owner, reserve_sequence=Mock(return_value=2**32))
-    owner.bind_primary_thread("owned")
-    owner.bind_primary_thread("foreign")
+    if bind_primary:
+        owner.bind_primary_thread("owned")
+        owner.bind_primary_thread("foreign")
     client._pricing_owner = owner
     return pricing, server, context_id
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "provider",
+        "history",
+        "missing-history",
+        "active",
+        "retired",
+        "lifetime",
+        "provider-at-hook",
+        "legacy-before-hook",
+        "early-zero",
+    ],
+)
+async def test_owned_empty_creation_can_publish_before_any_native_counter_exists(
+    resumed_owner, native_connection, tmp_path: Path, fault: str | None
+) -> None:
+    client, websocket = native_connection
+    pricing, server, context_id = _admit_initial_pricing(resumed_owner, client, bind_primary=False)
+    fresh = {
+        "thread": {"id": "owned", "turns": [], "status": {"type": "idle"}},
+        "modelProvider": "omnigent_provider",
+    }
+    if fault == "provider":
+        fresh["modelProvider"] = "other"
+    elif fault == "history":
+        fresh["thread"]["turns"] = [{"id": "earlier", "status": "completed"}]
+    elif fault == "missing-history":
+        fresh["thread"].pop("turns")
+    elif fault == "active":
+        fresh["thread"]["status"] = {"type": "active", "activeFlags": []}
+
+    async def reply(raw: str) -> None:
+        request = json.loads(raw)
+        if fault == "retired":
+            resumed_owner.retire()
+        elif fault == "lifetime":
+            pricing.forget_session("session")
+        result = (
+            fresh
+            if request["method"] == "thread/start"
+            else {
+                "thread": {"id": "owned", "status": {"type": "active", "activeFlags": []}},
+                "modelProvider": "other" if fault == "provider-at-hook" else "omnigent_provider",
+            }
+        )
+        await _send_resume_reply(websocket, raw, result, [])
+
+    websocket.send = reply
+    assert (
+        await client.start_initial_pricing_thread(cwd=tmp_path, model="fixture-model") == "owned"
+    )
+    server.post.assert_not_awaited()
+    if fault not in {None, "provider-at-hook", "legacy-before-hook", "early-zero"}:
+        assert "owned" not in resumed_owner._baselines
+        assert resumed_owner._primary_thread_id is None
+        await client.publish_initial_pricing()
+        server.post.assert_not_awaited()
+        assert len(websocket.sent) == 1
+        return
+    assert resumed_owner._baselines["owned"] == NativeCodexUsageBaseline(0, 0, 0)
+    if fault == "early-zero":
+        frame = resumed_owner.observe_usage(_complete_initial_zero())
+        assert resumed_owner.usage_context_for_frame("session", "owned", frame) is None
+        assert not resumed_owner._usage_modes
+    if fault == "legacy-before-hook":
+        frame = resumed_owner.observe_usage(_usage_event("owned", (1, 0, 1), (1, 0, 1)))
+        assert resumed_owner.usage_context_for_frame("session", "owned", frame) == "legacy"
+        await client.publish_initial_pricing()
+        server.post.assert_not_awaited()
+        assert len(websocket.sent) == 1
+        return
+    await asyncio.gather(client.publish_initial_pricing(), client.publish_initial_pricing())
+    if fault == "provider-at-hook":
+        server.post.assert_not_awaited()
+        assert resumed_owner._baselines["owned"] is None
+        assert len(websocket.sent) == 2
+        return
+    assert [json.loads(raw)["method"] for raw in websocket.sent] == [
+        "thread/start",
+        "thread/resume",
+    ]
+    assert json.loads(websocket.sent[0])["params"] == {
+        "cwd": str(tmp_path),
+        "model": "fixture-model",
+    }
+    server.post.assert_awaited_once()
+    assert server.post.await_args.kwargs["json"]["baseline"] == {
+        "input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "output_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+    frame = resumed_owner.observe_usage(_usage_event("owned", (1, 0, 1), (1, 0, 1)))
+    context = resumed_owner.usage_context_for_frame("session", "owned", frame)
+    assert context.context_id == context_id
 
 
 async def test_first_active_turn_can_publish_only_an_observed_complete_zero(
