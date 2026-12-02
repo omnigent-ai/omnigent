@@ -10,7 +10,7 @@ import pytest
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import runtime as runtime_module
-from omnigent.factory.beta.store import WORKSPACE_SCOPE, user_scope
+from omnigent.factory.beta.store import USER_SCOPE_PREFIX, WORKSPACE_SCOPE
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import BETA_GATE_TTL_SECONDS, FactoryRuntime
 from omnigent.stores.project_store.access import OwnerOnlyProjectAccessProvider
@@ -109,15 +109,16 @@ def test_a_missing_or_deleted_project_stays_closed(
 def test_reserved_scopes_ask_the_flag_for_the_caller_with_no_read(
     runtime: FactoryRuntime, db_uri: str, flag: _Flag
 ) -> None:
+    scope = USER_SCOPE_PREFIX + "a" * 16
     with (
         _statements([get_or_create_engine(db_uri)]) as statements,
         account_authority_scope(ALICE, "generation"),
     ):
-        assert runtime.beta_open(user_scope(ALICE)) is True
+        assert runtime.beta_open(scope) is True
         assert runtime.beta_open(WORKSPACE_SCOPE) is True
     assert statements == [] and flag.asked == [ALICE, ALICE]
     flag.on = False
-    assert runtime.beta_open(user_scope(ALICE)) is False
+    assert runtime.beta_open(scope) is False
 
 
 def test_the_gate_remembers_a_bounded_number_of_projects(

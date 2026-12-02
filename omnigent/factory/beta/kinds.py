@@ -133,8 +133,8 @@ class DocKind:
     :param cap: Most documents one scope keeps of this kind.
     :param key: What its document keys may hold.
     :param scope: Where its documents live. A kind outside the project's scope needs a
-        TTL or an owner, so a deleted project leaves none behind for good; one with
-        neither is refused.
+        TTL or an owner. User kinds always need a TTL of at most 30 days, so
+        deleting their preference cannot leave documents behind indefinitely.
     :param writes_per_second: Per-pod token-bucket refill for each (scope, kind).
     :param burst: Per-pod token-bucket size.
     :param ttl_days: Days a document lives after its last write; ``None`` lives with
@@ -153,6 +153,8 @@ class DocKind:
     owned_by: OwnedBy | None = None
 
     def __post_init__(self) -> None:
+        if self.scope is Scope.USER and (self.ttl_days is None or not 0 < self.ttl_days <= 30):
+            raise ValueError(f"user kind {self.code} needs ttl_days between 1 and 30")
         if self.scope is Scope.PROJECT:
             if self.owned_by is not None:
                 raise ValueError(f"kind {self.code} lives under a project, so it has no owner")

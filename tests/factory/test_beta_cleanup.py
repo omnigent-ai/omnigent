@@ -13,7 +13,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import cleanup, kinds
 from omnigent.factory.beta.kinds import Scope
-from omnigent.factory.beta.store import WORKSPACE_SCOPE, SqlAlchemyBetaFactoryStore, user_scope
+from omnigent.factory.beta.store import WORKSPACE_SCOPE, SqlAlchemyBetaFactoryStore
 
 ALICE = "alice@example.com"
 
@@ -35,7 +35,7 @@ def _write_everything(store: SqlAlchemyBetaFactoryStore, project: str, channel: 
     """One document of every kind, an event of every stream and an item of every queue."""
     scopes = {
         Scope.PROJECT: project,
-        Scope.USER: user_scope(ALICE),
+        Scope.USER: store.ensure_user_scope(ALICE),
         Scope.WORKSPACE: WORKSPACE_SCOPE,
     }
     # The fields the Slack channel cleaner follows: binding to channel, channel to project.
@@ -75,7 +75,7 @@ def test_a_project_delete_leaves_nothing_of_any_kind_or_stream(
     # Kinds kept outside the project expire on their own.
     for name, kind in kinds.DOC_KINDS.items():
         if kind.scope is Scope.USER:
-            doc = store.get_doc(user_scope(ALICE), name, kind.key.example())
+            doc = store.get_doc(store.get_user_scope(ALICE), name, kind.key.example())
             assert doc is not None and doc.expires_day is not None
     # Queue items go when a worker claims them, since the deleted project's gate is closed.
     closed.add(project)
