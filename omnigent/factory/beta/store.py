@@ -54,7 +54,7 @@ from omnigent.db.beta_factory_models import (
 from omnigent.db.db_models import SqlPreference, SqlProject, current_workspace_id
 from omnigent.db.envelope import open_envelope
 from omnigent.db.keyset import keyset_after
-from omnigent.db.preference_rows import upsert_preference_row
+from omnigent.db.preference_rows import insert_preference_row_if_missing, upsert_preference_row
 from omnigent.db.utils import (
     create_small_pool_engine,
     make_named_managed_session_maker,
@@ -407,6 +407,8 @@ class SqlAlchemyBetaFactoryStore:
 
         Callers pass only the authenticated user or an event's owner, after checking
         the project's opt-in. ``None`` uses the single-user preference namespace.
+        The beta gate checks the account of the current request or hook, so a hook
+        must run in the event owner's account scope before it calls this method.
         """
         if not self._gate(USER_SCOPE_PREFIX + "0" * 16):
             return None
@@ -428,6 +430,8 @@ class SqlAlchemyBetaFactoryStore:
         Returns None while the beta gate is closed.
 
         Use :meth:`get_user_scope` for reads and check the project's opt-in first.
+        The beta gate checks the account of the current request or hook, so a hook
+        must run in the event owner's account scope before it calls this method.
         """
         scope = self.get_user_scope(user_id)
         if scope is not None:
@@ -436,19 +440,30 @@ class SqlAlchemyBetaFactoryStore:
             return None
         scope = USER_SCOPE_PREFIX + secrets.token_bytes(8).hex()
 
-        # Racing first writes may orphan the loser's documents. Beta allows this
-        # loss, and their TTL removes them within 30 days.
-        def write(session: Session) -> None:
+        def write(session: Session) -> str:
             require_active_account(session, user_id)
-            upsert_preference_row(
-                session,
-                user_id=RESERVED_USER_LOCAL if user_id is None else user_id,
-                key=_USER_SCOPE_KEY,
-                value=scope,
+            preference_user = RESERVED_USER_LOCAL if user_id is None else user_id
+            insert_preference_row_if_missing(
+                session, user_id=preference_user, key=_USER_SCOPE_KEY, value=scope
             )
+            saved = session.scalar(
+                select(SqlPreference.value)
+                .where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user,
+                    SqlPreference.key == _USER_SCOPE_KEY,
+                )
+                .with_for_update()
+            )
+            if isinstance(saved, str) and re.fullmatch(USER_SCOPE_PREFIX + r"[0-9a-f]{16}", saved):
+                return saved
+            # Only a malformed existing preference is replaced, under the row lock.
+            upsert_preference_row(
+                session, user_id=preference_user, key=_USER_SCOPE_KEY, value=scope
+            )
+            return scope
 
-        self._write("create_user_scope", write)
-        return scope
+        return self._write("create_user_scope", write)
 
     # ── Documents ───────────────────────────────────────────────────────────
 
@@ -485,6 +500,74 @@ class SqlAlchemyBetaFactoryStore:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
         return True
+
+    def put_attention(
+        self,
+        project_id: str,
+        owner_id: str | None,
+        session_id: str,
+        message_id: str,
+        status: str,
+    ) -> bool:
+        """Mark a session once per latest user message, evicting the oldest at 500.
+
+        The caller checks the event owner's flag first. This operation asks the
+        project's gate, so the hook does not depend on the account of the thread it runs on.
+        The kind counter serializes eviction and insertion across workers.
+        """
+        project = _project(project_id)
+        if not self._gate(project):
+            return False
+        scope = self.ensure_user_scope(owner_id)
+        if scope is None:
+            return False
+        spec = _doc_kind("attention", scope)
+        key = _key(spec, session_id)
+        workspace, now = current_workspace_id(), int(self._clock())
+        table = SqlBetaFactoryDoc
+
+        def write(session: Session) -> bool:
+            counter_pk = _doc_pk(workspace, scope, COUNTER_KIND_CODE, spec.code.to_bytes(2, "big"))
+            counter = session.execute(
+                select(table.payload).where(*counter_pk).with_for_update()
+            ).first()
+            if counter is None:
+                self._count(session, workspace, scope, spec, 0, now)
+            pk = _doc_pk(workspace, scope, spec.code, key)
+            found = session.execute(
+                select(type_coerce(table.payload, LargeBinary)).where(*pk).with_for_update()
+            ).first()
+            previous = _opened(found[0]) if found is not None else None
+            if previous is not None and previous.get("message_id") == message_id:
+                return False
+            bucket = ("doc", workspace, scope, spec.code)
+            if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
+                raise BetaRateLimitError(
+                    "too many attention writes for this user",
+                    retry_after_seconds=_retry_after(spec.writes_per_second),
+                )
+            if found is None and counter is not None and counter.payload.get("n", 0) >= spec.cap:
+                oldest = session.execute(
+                    select(table.doc_key)
+                    .where(
+                        table.workspace_id == workspace,
+                        table.project_id == scope,
+                        table.kind == spec.code,
+                    )
+                    .order_by(table.updated_at, table.doc_key)
+                    .limit(1)
+                    .with_for_update()
+                ).first()
+                if oldest is not None:
+                    session.execute(
+                        delete(table).where(*_doc_pk(workspace, scope, spec.code, oldest.doc_key))
+                    )
+                    self._count(session, workspace, scope, spec, -1, now)
+            payload = {"v": 1, "project_id": project, "message_id": message_id, "status": status}
+            self._upsert(session, workspace, scope, spec, key, now, lambda _: payload)
+            return True
+
+        return self._write("put_attention", write)
 
     def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
         """The document, or ``None`` when missing, unreadable or gated off."""

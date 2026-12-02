@@ -23,6 +23,7 @@ from omnigent.db.utils import thread_handoff_context
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
+    from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -43,8 +44,14 @@ class SessionHooks(Protocol):
         """A priced turn added *delta_usd* to the session's cost; *owner_id* pays for it."""
         ...
 
-    def turn_end(self, session_id: str, status: str) -> None:
+    def turn_end(self, conversation: Conversation, owner_id: str | None, status: str) -> None:
         """A turn ended, as ``completed``, ``failed``, ``cancelled`` or ``incomplete``."""
+        ...
+
+    def stored_turn_end(
+        self, session_id: str, owner_id: str | None, status: str, store: ConversationStore
+    ) -> None:
+        """Check the owner's flag, then load the session on the hook worker."""
         ...
 
 
@@ -97,10 +104,18 @@ def notify_cost_delta(conversation: Conversation, owner_id: str | None, delta_us
         _submit(lambda hooks: hooks.cost_delta(conversation, owner_id, delta_usd))
 
 
-def notify_turn_end(session_id: str, status: str) -> None:
+def notify_turn_end(conversation: Conversation, owner_id: str | None, status: str) -> None:
     """Queue a session's turn end for the hooks; a no-op when none are registered."""
     if _hooks:
-        _submit(lambda hooks: hooks.turn_end(session_id, status))
+        _submit(lambda hooks: hooks.turn_end(conversation, owner_id, status))
+
+
+def notify_stored_turn_end(
+    session_id: str, status: str, store: ConversationStore, *, owner_id: str | None = None
+) -> None:
+    """Queue a turn end. The worker checks the owner's flag before looking up the session."""
+    if _hooks:
+        _submit(lambda hooks: hooks.stored_turn_end(session_id, owner_id, status, store))
 
 
 def flush_session_hooks(timeout: float = 5.0) -> bool:

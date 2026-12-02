@@ -316,7 +316,7 @@ from omnigent.server.schemas import (
     McpServerStartup,
     SessionEventInput,
 )
-from omnigent.server.session_hooks import notify_turn_end
+from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_live_state import (
     forget_live_status,
     handoff_count,
@@ -3084,7 +3084,12 @@ def register_events_routes(
             # means the turn completed normally; "failed" means it errored.
             # No latency or token deltas are available on this path.
             if status in {"idle", "failed"}:
-                notify_turn_end(session_id, "completed" if status == "idle" else "failed")
+                notify_stored_turn_end(
+                    session_id,
+                    "completed" if status == "idle" else "failed",
+                    conversation_store,
+                    owner_id=user_id,
+                )
                 _tel_emit(
                     _TelTurnEndEvent(
                         installation_id=_get_installation_id(),

@@ -139,8 +139,11 @@ ROUTES: list[Callable[[APIRouter, BetaGate], None]] = []
 
 def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     """Mount every beta feature's routes on *app*. Runs no query."""
+    from omnigent.factory.beta.mandates import add_routes as add_mandate_routes
+
     router = APIRouter(route_class=BetaRoute, include_in_schema=False)
     gate = BetaGate(auth_provider)
+    add_mandate_routes(router, gate)
     for add_routes in ROUTES:
         add_routes(router, gate)
     app.include_router(router)

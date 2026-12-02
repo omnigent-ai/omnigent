@@ -20,7 +20,7 @@ import sqlalchemy as sa
 import omnigent
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
-from omnigent.db.db_models import SqlPreference, SqlUser, workspace_scope
+from omnigent.db.db_models import SqlPreference, SqlUser, current_workspace_id, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import kinds
@@ -663,3 +663,54 @@ def test_importing_the_server_app_does_not_load_the_beta_package() -> None:
         cwd=Path(omnigent.__file__).parent.parent,
     )
     assert result.stdout.strip().splitlines()[-1] == "[]"
+
+
+def test_two_racing_first_writes_share_one_user_scope(
+    store: SqlAlchemyBetaFactoryStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    barrier = threading.Barrier(2)
+    draws = iter([b"abcdefgh", b"ijklmnop"])
+
+    def draw(size: int) -> bytes:
+        assert size == 8
+        value = next(draws)
+        barrier.wait(timeout=10)
+        return value
+
+    monkeypatch.setattr(beta_store.secrets, "token_bytes", draw)
+    other = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: True)
+
+    def write(beta: SqlAlchemyBetaFactoryStore, key: str) -> str:
+        scope = beta.ensure_user_scope("alice@example.com")
+        assert scope is not None
+        assert beta.put_doc(scope, "user_note", key, {"v": 1})
+        return scope
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(write, store, "first")
+            second = pool.submit(write, other, "second")
+            scopes = [first.result(timeout=15), second.result(timeout=15)]
+        assert scopes[0] == scopes[1] == store.get_user_scope("alice@example.com")
+        assert {doc.key for doc in store.list_docs(scopes[0], "user_note").items} == {
+            "first",
+            "second",
+        }
+        with get_or_create_engine(db_uri).connect() as connection:
+            assert (
+                connection.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(SqlPreference)
+                    .where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.user_id == "alice@example.com",
+                        SqlPreference.key == "factory_user_scope",
+                    )
+                )
+                == 1
+            )
+    finally:
+        other.close()
