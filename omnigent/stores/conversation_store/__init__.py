@@ -219,6 +219,18 @@ SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY = "omnigent.scheduled_task_worktree_sou
 SCHEDULED_TASK_RUN_LABEL_KEY = "omnigent.scheduled_task_run"
 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY = "omnigent.scheduled_task_initial_run"
 SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX = "omnigent.pending_scheduled_run."
+# Server-owned: the session's current loop, shared by all editors.
+LOOP_TIMER_LABEL_PREFIX = "omnigent.loop_timer."
+LOOP_TIMER_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "current"
+# Server-owned: set once another session supersedes this one (/clear, /rewind). No loop
+# arms or fires here afterwards, so one armed as its viewers moved on can't tick unseen.
+LOOP_TIMER_SUPERSEDED_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "superseded"
+
+
+class LoopSessionSupersededError(Exception):
+    """The source no longer accepts a new loop."""
+
+
 # The run whose agent has appended real activity; copied history never sets it.
 SCHEDULED_TASK_ACTIVITY_LABEL_KEY = "omnigent.scheduled_task_activity"
 
@@ -765,12 +777,15 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """
         Return the conversation, or ``None`` if it does not exist.
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param label_keys: Exact label keys to load; ``None`` loads all labels.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
@@ -1479,6 +1494,26 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]:
+        """
+        Read only the named labels of a conversation.
+
+        For callers that check a few fixed keys: the read is bounded by *keys*
+        however many labels the conversation carries. This default loads the
+        conversation; SQL stores override it to select just those rows.
+
+        :param conversation_id: The conversation to read, e.g. ``"conv_abc123"``.
+        :param keys: The exact label keys wanted, e.g.
+            ``("omnigent.scheduled_task_run",)``.
+        :returns: The labels among *keys* that are set, e.g.
+            ``{"omnigent.scheduled_task_run": "run_abc"}``; empty for a missing
+            conversation.
+        """
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None:
+            return {}
+        return {key: conversation.labels[key] for key in keys if key in conversation.labels}
+
     def replace_label_if(
         self,
         conversation_id: str,
@@ -1513,6 +1548,14 @@ class ConversationStore(ABC):
             self.set_labels(conversation_id, {key: value})
         return True
 
+    def arm_loop(self, conversation_id: str, timer_id: str) -> str | None:
+        """Record a loop and return the previous timer ID. Concurrent stores must serialize
+        this change with supersession and stop on the same source.
+        """
+        if self.get_labels(conversation_id, (LOOP_TIMER_SUPERSEDED_LABEL_KEY,)):
+            raise LoopSessionSupersededError
+        return self.swap_label(conversation_id, LOOP_TIMER_LABEL_KEY, timer_id)
+
     def swap_label(self, conversation_id: str, key: str, value: str) -> str | None:
         """
         Set one label and return the value it replaced.
@@ -1527,8 +1570,7 @@ class ConversationStore(ABC):
         :raises RuntimeError: If other writers kept changing the label.
         """
         for _ in range(_LABEL_SWAP_ATTEMPTS):
-            conversation = self.get_conversation(conversation_id)
-            previous = conversation.labels.get(key) if conversation is not None else None
+            previous = self.get_labels(conversation_id, (key,)).get(key)
             if self.replace_label_if(conversation_id, key, expected=previous, value=value):
                 return previous
         raise RuntimeError(f"label {key!r} on {conversation_id!r} kept changing")
@@ -2302,9 +2344,11 @@ class ConversationStore(ABC):
     def list_conversations_by_runner_id(
         self,
         runner_id: str,
+        *,
+        limit: int | None = None,
     ) -> list[Conversation]:
         """
-        Return all conversations bound to the given ``runner_id``.
+        Return the conversations bound to the given ``runner_id``.
 
         Used by the runner tunnel's connect/disconnect callbacks to
         find the sessions pinned to a specific runner. Implementations
@@ -2316,6 +2360,8 @@ class ConversationStore(ABC):
 
         :param runner_id: Runner identifier, e.g.
             ``"runner_token_a1b2c3d4..."``.
+        :param limit: The maximum number of conversations to return, taking the first
+            ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
         :returns: List of :class:`Conversation` entities with
             ``runner_id`` matching the given value.
         """
