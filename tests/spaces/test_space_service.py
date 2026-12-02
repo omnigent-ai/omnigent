@@ -123,6 +123,7 @@ def test_sharing_data_does_not_grant_frontend_publication(spaces: Fixture) -> No
         teammate.create_revision(app["id"], {})
     assert error.value.code == "PERMISSION_DENIED"
     spaces.access.share(app, 2, READ)
+    assert rpc(teammate, app, "get", id="shared")["value"] == {"title": "Mate"}
     with pytest.raises(SpaceError):
         rpc(teammate, app, "create", id="denied", value={"title": "No"}, operation_id="denied")
     spaces.access.grants.clear()

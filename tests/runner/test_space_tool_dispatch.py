@@ -220,6 +220,14 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
         server, "sys_space_records", space_id=space_id, op="list", collection="cards"
     )
     assert listed["items"] == [replaced]
+    # A different session of the same user can read this published space by ID.
+    other_session_result = await execute_space_tool(
+        "sys_space_records",
+        json.dumps({"space_id": space_id, "op": "list", "collection": "cards"}),
+        server_client=server,
+        conversation_id=OTHER_SESSION,
+    )
+    assert json.loads(other_session_result) == listed
     fetched = await _call(
         server,
         "sys_space_records",

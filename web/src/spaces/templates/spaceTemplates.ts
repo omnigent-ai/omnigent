@@ -4,9 +4,11 @@
 import { DATA_STORY_REVISION } from "./dataStoryTemplate";
 import type { CreateSpaceRevisionRequest } from "../api/spaceApi";
 import { HILL_CLIMBER_REVISION } from "./hillClimberTemplate";
+import { REGRESSION_SENTINEL_REVISION } from "./regressionSentinelTemplate";
 import { WHERE_WAS_I_REVISION } from "./whereWasITemplate";
 
-export type SpaceTemplateId = "where-was-i" | "data-story" | "hill-climber" | "blank";
+export type SpaceTemplateId =
+  "where-was-i" | "data-story" | "hill-climber" | "regression-sentinel" | "blank";
 
 export interface SpaceTemplate {
   id: SpaceTemplateId;
@@ -60,6 +62,14 @@ const messages = {
   climbSuggestScan: "Find targets in my sessions from the last 2 weeks",
   climbSuggestOwn: "Climb the wall time of our test suite",
   climbSuggestLocal: "Keep experiments local: nothing in staging or production",
+  sentinelName: "Regression sentinel",
+  sentinelDescription:
+    "Guards a metric on a schedule, investigates regressions and proposes fixes.",
+  sentinelShowsTargets: "A metric from your sessions or a finished Hill climber, or one you name",
+  sentinelShowsPlan: "A measurement plan with a baseline, schedule and regression threshold",
+  sentinelShowsWork: "Measurements, bisect results, fix work and decisions waiting on you",
+  sentinelSuggestScan: "Find a metric to guard",
+  sentinelSuggestOwn: "Guard the build time of this project",
   blankName: "Blank",
   blankDescription: "An empty space. Describe what it should do in its session.",
   blankShows: "Nothing yet: its session builds it with you",
@@ -108,6 +118,14 @@ export const SPACE_TEMPLATES: readonly SpaceTemplate[] = [
     ],
     suggestions: [messages.climbSuggestScan, messages.climbSuggestOwn, messages.climbSuggestLocal],
     revision: HILL_CLIMBER_REVISION,
+  },
+  {
+    id: "regression-sentinel",
+    name: messages.sentinelName,
+    description: messages.sentinelDescription,
+    shows: [messages.sentinelShowsTargets, messages.sentinelShowsPlan, messages.sentinelShowsWork],
+    suggestions: [messages.sentinelSuggestScan, messages.sentinelSuggestOwn],
+    revision: REGRESSION_SENTINEL_REVISION,
   },
   {
     id: "blank",

@@ -1,0 +1,1103 @@
+import { createHash } from "node:crypto";
+
+import { waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  REGRESSION_SENTINEL_GUIDE,
+  REGRESSION_SENTINEL_HTML,
+  REGRESSION_SENTINEL_REVISION,
+} from "./regressionSentinelTemplate";
+import {
+  bootTemplatePage,
+  jsonBytes,
+  recordingCollections,
+  schemaKeywords,
+  SERVER_SCHEMA_KEYWORDS,
+  type TemplateDoc,
+  type TemplateListener,
+} from "./templateTestKit";
+import { spaceTemplate } from "./spaceTemplates";
+
+const COLLECTIONS = ["sentinels", "suggestions", "regressions", "tasks", "series"] as const;
+const PLANNED = {
+  title: "Build time",
+  stage: "planned",
+  metric: { name: "Build time", unit: "s", baseline: 60, threshold: 66, direction: "lower" },
+  plan: { revision: 1, summary: "Measure every hour", interval_s: 3600 },
+};
+const WAITING = {
+  sentinel_id: "m1",
+  title: "Approve merge",
+  kind: "merge",
+  status: "needs_approval",
+  ask: "Merge the fix?",
+  asked_at: "2026-01-01T00:00:00Z",
+};
+
+type Records = Partial<Record<(typeof COLLECTIONS)[number], Record<string, unknown>>>;
+function startSentinel({
+  preview = false,
+  request,
+  createHook,
+  resizeObserver = false,
+  can = () => true,
+}: {
+  preview?: boolean;
+  resizeObserver?: boolean;
+  can?: (permission: string) => boolean;
+  request?: (
+    action: string,
+    params: unknown,
+    options?: { idempotencyKey?: string },
+  ) => Promise<{ actionId: string }>;
+  createHook?: (
+    name: string,
+    value: unknown,
+    options: { id?: string; idempotencyKey?: string },
+    create: (value: unknown, options: { id?: string }) => Promise<TemplateDoc>,
+  ) => Promise<TemplateDoc>;
+} = {}) {
+  const { listeners, writes, pages, failing, collection: raw } = recordingCollections();
+  const requests: {
+    action: string;
+    params: unknown;
+    options?: { idempotencyKey?: string };
+    writesBefore: number;
+  }[] = [];
+  const progress: TemplateListener[] = [];
+  const collection = (name: string) => {
+    const inner = raw(name);
+    return {
+      ...inner,
+      create: (value: unknown, options: { id?: string; idempotencyKey?: string } = {}) =>
+        createHook ? createHook(name, value, options, inner.create) : inner.create(value, options),
+    };
+  };
+  const html = resizeObserver
+    ? REGRESSION_SENTINEL_HTML.replace(
+        "<script>",
+        "<script>window.ResizeObserver = class { constructor(cb) { document.__chartResize = cb; } observe(node) { document.__chartObserved = node; } disconnect() {} };",
+      )
+    : REGRESSION_SENTINEL_HTML;
+  bootTemplatePage(html, {
+    context: {
+      app: { id: "app1", name: "Sentinel" },
+      viewer: { displayName: "viewer@example.com" },
+      preview,
+    },
+    can,
+    ui: { colorScheme: "light" },
+    data: { collection },
+    navigation: { openSession: () => Promise.resolve({ opened: true }) },
+    agent: {
+      request: (action: string, params: unknown, options?: { idempotencyKey?: string }) => {
+        requests.push({ action, params, options, writesBefore: writes.length });
+        return request
+          ? request(action, params, options)
+          : Promise.resolve({ actionId: `a${requests.length}` });
+      },
+      watch: (listener: TemplateListener) => {
+        progress.push(listener);
+        return { dispose: () => undefined };
+      },
+    },
+  });
+  const load = async (records: Records = {}) => {
+    const all = await Promise.all(
+      COLLECTIONS.map((name) =>
+        Promise.all(
+          Object.entries(records[name] ?? {}).map(([recordId, value]) =>
+            collection(name).create(value, { id: recordId }),
+          ),
+        ),
+      ),
+    );
+    writes.splice(0);
+    COLLECTIONS.forEach((name, index) =>
+      listeners[name]?.({ status: "live", items: all[index], nextCursor: null } as never),
+    );
+  };
+  return {
+    requests,
+    writes,
+    progress,
+    load,
+    listeners,
+    pages,
+    failing,
+    collection,
+    ready: () => COLLECTIONS.every((name) => listeners[name]),
+  };
+}
+const button = (label: string) =>
+  [...document.querySelectorAll("button")].find((item) => item.textContent?.trim() === label) as
+    HTMLButtonElement | undefined;
+function typeInto(selector: string, value: string) {
+  const field = document.querySelector(selector) as HTMLTextAreaElement;
+  field.value = value;
+  field.dispatchEvent(new Event("input"));
+}
+afterEach(() => {
+  document.body.innerHTML = "";
+  vi.restoreAllMocks();
+  delete (document as Document & { __chartResize?: () => void }).__chartResize;
+  delete (document as Document & { __chartObserved?: Element }).__chartObserved;
+});
+
+describe("Regression sentinel", () => {
+  it("registers a bounded revision with declared actions and reference constraints", () => {
+    expect(spaceTemplate("regression-sentinel")?.revision).toBe(REGRESSION_SENTINEL_REVISION);
+    expect(new TextEncoder().encode(REGRESSION_SENTINEL_HTML).length).toBeLessThanOrEqual(
+      1024 * 1024,
+    );
+    expect(new TextEncoder().encode(REGRESSION_SENTINEL_GUIDE).length).toBeLessThanOrEqual(
+      16 * 1024,
+    );
+    expect(jsonBytes(REGRESSION_SENTINEL_REVISION.collections)).toBeLessThanOrEqual(16 * 1024);
+    expect(REGRESSION_SENTINEL_REVISION.actions?.length).toBeLessThanOrEqual(16);
+    for (const action of REGRESSION_SENTINEL_REVISION.actions ?? [])
+      expect(action.description.length).toBeLessThanOrEqual(2000);
+    for (const schema of [
+      ...Object.values(REGRESSION_SENTINEL_REVISION.collections),
+      ...(REGRESSION_SENTINEL_REVISION.actions ?? []).map((action) => action.params),
+    ]) {
+      for (const keyword of schemaKeywords(schema))
+        expect(SERVER_SCHEMA_KEYWORDS.has(keyword)).toBe(true);
+    }
+    expect(REGRESSION_SENTINEL_REVISION.constraints).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "max_records", collection: "sentinels", max: 1 }),
+        expect.objectContaining({
+          kind: "max_records",
+          collection: "suggestions",
+          where: { status: "open" },
+        }),
+        expect.objectContaining({
+          kind: "reference",
+          collection: "tasks",
+          target: "sentinels",
+          on_delete: "cascade",
+        }),
+      ]),
+    );
+    expect(REGRESSION_SENTINEL_REVISION.actions?.map((action) => action.name)).toEqual([
+      "scan_metrics",
+      "evaluate_metric",
+      "revise_plan",
+      "start_guard",
+      "control_guard",
+      "measure_now",
+      "respond_to_task",
+    ]);
+    const requested = new Set(
+      [...REGRESSION_SENTINEL_HTML.matchAll(/\brequest\([^,]+, "([a-z_]+)"/g)].map(
+        (match) => match[1],
+      ),
+    );
+    expect([...requested].sort()).toEqual(
+      REGRESSION_SENTINEL_REVISION.actions?.map((action) => action.name).sort(),
+    );
+  });
+
+  it("defines scheduled monitoring, approved destructive work and copy ownership", () => {
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(/sys_space_list lists only the person's own spaces/);
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(/space ID or link/);
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(
+      /Pushing the branch and opening its reviewable PR are allowed/i,
+    );
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(
+      /Merging, deploying, reverting, quarantining, flag ramps/,
+    );
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(/Drive the PR through review and CI to merge-ready/);
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(
+      /Measurements under the approved plan.*covered by Go/,
+    );
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(
+      /changes to shared, staging or production environments require/,
+    );
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(/measurement_timer_id/);
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(/interval_s and repeat true/);
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(/seconds` 3600, `repeat` true/);
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(/interval is below 120 seconds/);
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(/Pause or Stop cancels only this session's timers/);
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(/do not create a second measurement schedule/);
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(/never message the source loop or cancel its timers/);
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(
+      /both timestamps are absent and the digest is absent or differs/,
+    );
+    expect(REGRESSION_SENTINEL_GUIDE).toMatch(
+      /nonempty `response.answer_id` equals `params.answer_id`/,
+    );
+  });
+
+  it("binds evaluation and revision to their displayed target and plan", async () => {
+    const { ready, load, requests } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { title: "Build time", stage: "new" } } });
+    await waitFor(() => expect(button("Evaluate")).toBeDefined());
+    button("Evaluate")?.click();
+    expect(requests[0].params).toMatchObject({ sentinel_id: "m1" });
+    const evaluate = REGRESSION_SENTINEL_REVISION.actions!.find(
+      (item) => item.name === "evaluate_metric",
+    )!;
+    const revise = REGRESSION_SENTINEL_REVISION.actions!.find(
+      (item) => item.name === "revise_plan",
+    )!;
+    expect(evaluate.params).toMatchObject({ required: ["sentinel_id"] });
+    expect(evaluate.description).toMatch(/refuse.*params.sentinel_id/i);
+    expect(revise.params).toMatchObject({ required: ["sentinel_id", "plan_revision", "feedback"] });
+    expect(revise.description).toMatch(
+      /refuse if params.sentinel_id or params.plan_revision differs/,
+    );
+    expect(revise.description).toMatch(/report done/);
+  });
+
+  it("leaves a scan retry available without blocking a newly chosen metric", async () => {
+    let scanAttempts = 0;
+    const { ready, load, requests, listeners } = startSentinel({
+      request: (action) =>
+        action === "scan_metrics" && ++scanAttempts === 1
+          ? Promise.reject(
+              Object.assign(new Error("timeout"), {
+                code: "DEADLINE_EXCEEDED",
+                operationId: "scan-op",
+              }),
+            )
+          : Promise.resolve({ actionId: "accepted" }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    await waitFor(() => expect(button("Find metrics")).toBeDefined());
+    button("Find metrics")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    typeInto("#title", "Build time");
+    button("Guard this metric")?.click();
+    await waitFor(() => expect(button("Evaluate")).toBeDefined());
+    listeners.tasks?.({ status: "live", items: [], nextCursor: null } as never);
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(button("Evaluate")?.disabled).toBe(false);
+    expect(button("Pick a different metric")?.disabled).toBe(false);
+    button("Retry")?.click();
+    await waitFor(() =>
+      expect(requests.filter((request) => request.action === "scan_metrics")).toHaveLength(2),
+    );
+    expect(requests[1].options).toEqual({ idempotencyKey: "scan-op" });
+  });
+
+  it.each(["reconnecting", "stale"])(
+    "does not treat an initial empty %s snapshot as loaded",
+    async (status) => {
+      const { ready, listeners } = startSentinel();
+      await waitFor(() => expect(ready()).toBe(true));
+      for (const name of COLLECTIONS.filter((collectionName) => collectionName !== "sentinels"))
+        listeners[name]?.({ status: "live", items: [], nextCursor: null } as never);
+      listeners.sentinels?.({ status, items: [], nextCursor: null } as never);
+      await waitFor(() => expect(document.body.textContent).toContain("Loading…"));
+      expect(button("Guard this metric")).toBeUndefined();
+      expect(document.getElementById("conn")?.textContent).toContain(
+        status === "stale" ? "Offline" : "Reconnecting",
+      );
+      listeners.sentinels?.({ status: "live", items: [], nextCursor: null } as never);
+      await waitFor(() => expect(button("Guard this metric")).toBeDefined());
+    },
+  );
+
+  it("keeps a loaded target visible on an empty reconnecting snapshot", async () => {
+    const { ready, load, listeners } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: PLANNED } });
+    await waitFor(() => expect(button("Go: start guarding")).toBeDefined());
+    listeners.sentinels?.({ status: "reconnecting", items: [], nextCursor: null } as never);
+    await waitFor(() => expect(document.getElementById("conn")?.textContent).toBe("Reconnecting…"));
+    expect(button("Go: start guarding")).toBeDefined();
+    expect(button("Guard this metric")).toBeUndefined();
+  });
+
+  it("dismisses an open suggestion and frees its open slot", async () => {
+    const { ready, load, collection } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ suggestions: { s1: { title: "Build time", status: "open" } } });
+    await waitFor(() => expect(button("Dismiss")).toBeDefined());
+    button("Dismiss")?.click();
+    await waitFor(async () =>
+      expect((await collection("suggestions").get("s1"))?.value).toMatchObject({
+        status: "dismissed",
+      }),
+    );
+    await waitFor(() => expect(button("Dismiss")).toBeUndefined());
+  });
+
+  it("shows feasibility and a plan-waiting pill", async () => {
+    const { ready, load } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      sentinels: {
+        m1: {
+          ...PLANNED,
+          feasibility: {
+            verdict: "caveats",
+            summary: "The baseline is noisy",
+            checks: ["Check the benchmark again"],
+          },
+        },
+      },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Plan waiting for your go"));
+    expect(document.querySelector('[aria-label="Feasibility"]')?.textContent).toContain(
+      "The baseline is noisy",
+    );
+    expect(document.querySelector('[aria-label="Feasibility"]')?.textContent).toContain(
+      "Check the benchmark again",
+    );
+    expect(REGRESSION_SENTINEL_REVISION.capabilities).not.toContain("sessions.read");
+  });
+
+  it("shows not-feasible blockers and does not send a revision without a revision number", async () => {
+    const { ready, load, collection, listeners, requests } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      sentinels: {
+        m1: {
+          ...PLANNED,
+          stage: "not_feasible",
+          feasibility: {
+            verdict: "not_feasible",
+            summary: "Benchmark unavailable",
+            checks: ["Connect the measurement tool"],
+          },
+        },
+      },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Benchmark unavailable"));
+    expect(document.body.textContent).toContain("Connect the measurement tool");
+    const changed = await collection("sentinels").replace("m1", {
+      ...PLANNED,
+      plan: { summary: "Missing revision" },
+    });
+    listeners.sentinels?.({ status: "live", items: [changed], nextCursor: null } as never);
+    await waitFor(() => expect(button("Revise plan")).toBeDefined());
+    expect(button("Revise plan")?.disabled).toBe(true);
+    expect(button("Go: start guarding")?.disabled).toBe(true);
+    expect(requests).toHaveLength(0);
+  });
+
+  it("shows Metric as the current step before a target is picked", async () => {
+    const { ready, load } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    await waitFor(() => expect(button("Guard this metric")).toBeDefined());
+    const steps = [...document.querySelectorAll(".stepper .step")];
+    expect(steps).toHaveLength(4);
+    expect(steps.map((step) => step.textContent)).toEqual([
+      "1 · Metric",
+      "2 · Check",
+      "3 · Plan",
+      "4 · Guarding",
+    ]);
+    expect(steps[0].getAttribute("aria-current")).toBe("step");
+    expect(steps.slice(1).every((step) => !step.hasAttribute("aria-current"))).toBe(true);
+  });
+
+  it("sizes a chart to its container and redraws it at a fixed pixel height", async () => {
+    let measuredWidth = 1100;
+    vi.spyOn(SVGElement.prototype, "getBoundingClientRect").mockImplementation(
+      () => ({ width: measuredWidth }) as DOMRect,
+    );
+    const { ready, load } = startSentinel({ resizeObserver: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      sentinels: { m1: { ...PLANNED, stage: "guarding" } },
+      series: {
+        s1: { sentinel_id: "m1", name: "Build time", points: [{ value: 60 }, { value: 70 }] },
+      },
+    });
+    await waitFor(() =>
+      expect(document.querySelector("svg.chart")?.getAttribute("viewBox")).toBe("0 0 1100 250"),
+    );
+    const svg = document.querySelector("svg.chart")!;
+    expect(svg.getAttribute("height")).toBe("250");
+    expect(REGRESSION_SENTINEL_HTML).toContain(
+      "svg.chart { display: block; width: 100%; height: 250px;",
+    );
+    expect(REGRESSION_SENTINEL_HTML).toContain("font-size: 11px;");
+    const resizeDocument = document as Document & {
+      __chartResize?: () => void;
+      __chartObserved?: Element;
+    };
+    expect(resizeDocument.__chartObserved).toBe(svg);
+    measuredWidth = 480;
+    resizeDocument.__chartResize?.();
+    expect(svg.getAttribute("viewBox")).toBe("0 0 480 250");
+    expect(svg.getAttribute("height")).toBe("250");
+    expect(svg.innerHTML).not.toMatch(/NaN|Infinity/);
+  });
+
+  it("previews synthetic results with all mutating controls disabled", async () => {
+    const { requests, writes } = startSentinel({ preview: true });
+    await waitFor(() => expect(document.body.textContent).toContain("Build time rose above 66 s"));
+    expect(document.body.textContent).toContain("Culprit: Commit c4");
+    expect(document.body.textContent).toContain("Waiting on you");
+    expect(
+      [...document.querySelectorAll<HTMLButtonElement>("button")].every((item) => item.disabled),
+    ).toBe(true);
+    expect(requests).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+  });
+
+  it("creates a metric, then requests evaluation on a fresh click", async () => {
+    const { ready, load, writes, requests } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    await waitFor(() => expect(button("Guard this metric")).toBeDefined());
+    typeInto("#title", "Build time");
+    button("Guard this metric")?.click();
+    await waitFor(() => expect(button("Evaluate")).toBeDefined());
+    expect(writes).toHaveLength(1);
+    expect(requests).toHaveLength(0);
+    button("Evaluate")?.click();
+    expect(requests).toMatchObject([
+      {
+        action: "evaluate_metric",
+        params: { request_id: expect.stringMatching(/^request-/) },
+        writesBefore: 1,
+      },
+    ]);
+  });
+
+  it("retires a lost creation when its exact record is observed", async () => {
+    let attempts = 0;
+    const { ready, load, requests, writes, listeners, collection } = startSentinel({
+      createHook: async (name, value, options, create) => {
+        const doc = await create(value, options);
+        if (name === "sentinels" && ++attempts === 1)
+          throw Object.assign(new Error("lost receipt"), { code: "DEADLINE_EXCEEDED" });
+        return doc;
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    await waitFor(() => expect(button("Guard this metric")).toBeDefined());
+    typeInto("#title", "Build time");
+    button("Guard this metric")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    const created = writes[0];
+    const doc = await collection("sentinels").get(created.id);
+    listeners.sentinels?.({ status: "live", items: [doc], nextCursor: null } as never);
+    await waitFor(() => expect(button("Pick a different metric")).toBeDefined());
+    expect(button("Retry")).toBeUndefined();
+    button("Pick a different metric")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Discard")?.click();
+    await waitFor(() => expect(button("Guard this metric")).toBeDefined());
+    typeInto("#title", "Startup latency");
+    button("Guard this metric")?.click();
+    await waitFor(() => expect(button("Evaluate")).toBeDefined());
+    expect(attempts).toBe(2);
+    expect(requests).toHaveLength(0);
+  });
+
+  it("renders plan Markdown as safe headings and lists", async () => {
+    const { ready, load } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      sentinels: {
+        m1: {
+          ...PLANNED,
+          plan: {
+            ...PLANNED.plan,
+            markdown:
+              "### Approach\n- Run the local benchmark\n- Check **noise**\n\n<img src=x onerror=alert(1)>",
+          },
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(document.querySelector("#plan-card .md h4")?.textContent).toBe("Approach"),
+    );
+    expect(
+      [...document.querySelectorAll("#plan-card .md li")].map((item) => item.textContent),
+    ).toEqual(["Run the local benchmark", "Check noise"]);
+    expect(document.querySelector("#plan-card .md li strong")?.textContent).toBe("noise");
+    expect(document.querySelector("#plan-card .md img")).toBeNull();
+    expect(document.querySelector("#plan-card .md")?.textContent).toContain(
+      "<img src=x onerror=alert(1)>",
+    );
+  });
+
+  it("retries an uncertain create even if its suggestion was dismissed elsewhere", async () => {
+    let attempts = 0;
+    const { ready, load, collection, listeners } = startSentinel({
+      createHook: (name, value, options, create) => {
+        if (name === "sentinels" && ++attempts === 1)
+          return Promise.reject(Object.assign(new Error("timeout"), { code: "DEADLINE_EXCEEDED" }));
+        return create(value, options);
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ suggestions: { s1: { title: "Build time", status: "open" } } });
+    await waitFor(() => expect(button("Guard this")).toBeDefined());
+    button("Guard this")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    const dismissed = await collection("suggestions").replace("s1", {
+      title: "Build time",
+      status: "dismissed",
+    });
+    listeners.suggestions?.({ status: "live", items: [dismissed], nextCursor: null } as never);
+    await waitFor(() => expect(button("Guard this")).toBeUndefined());
+    button("Retry")?.click();
+    await waitFor(() => expect(button("Evaluate")).toBeDefined());
+    expect(attempts).toBe(2);
+  });
+
+  it.each([
+    ["planned", "Plan ready", "warn"],
+    ["guarding", "Guarding", "good"],
+    ["paused", "Paused", "warn"],
+    ["not_feasible", "Not workable", "crit"],
+  ])("shows a human-readable %s status and progress", async (stage, label, tone) => {
+    const { ready, load } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage } } });
+    await waitFor(() => expect(document.querySelector("main .badge")?.textContent).toBe(label));
+    expect(document.querySelector("main .badge")?.classList.contains(tone)).toBe(true);
+    expect(document.querySelector("main .badge")?.textContent).not.toBe(stage);
+    expect(
+      [...document.querySelectorAll(".stepper .step")].map((item) => item.textContent),
+    ).toEqual([
+      expect.stringContaining("Metric"),
+      expect.stringContaining("Check"),
+      expect.stringContaining("Plan"),
+      expect.stringContaining("Guarding"),
+    ]);
+  });
+
+  it.each([
+    [3600, "every hour"],
+    [86400, "every day"],
+    [21600, "every 6 hours"],
+    [120, "every 2 minutes"],
+    [125, "every 125 seconds"],
+  ])("describes a %i-second schedule as %s", async (seconds, label) => {
+    const { ready, load } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      sentinels: { m1: { ...PLANNED, plan: { ...PLANNED.plan, interval_s: seconds } } },
+    });
+    await waitFor(() =>
+      expect(document.querySelector("#plan-card")?.textContent).toContain("Schedule: " + label),
+    );
+  });
+
+  it("presents a waiting plan and its decisions in one highlighted card", async () => {
+    const { ready, load } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: PLANNED } });
+    await waitFor(() => expect(document.querySelector("#plan-card.attn-soft")).not.toBeNull());
+    expect(document.querySelector("#plan-waiting .needs-pill")?.textContent).toContain(
+      "Plan waiting for your go",
+    );
+    const go = button("Go: start guarding"),
+      revise = button("Revise plan"),
+      discard = button("Pick a different metric");
+    expect(go?.parentElement).toBe(revise?.parentElement);
+    expect(go?.parentElement).toBe(discard?.parentElement);
+  });
+
+  it.each([
+    ["feasible", "Workable", "good"],
+    ["caveats", "Workable, with caveats", "warn"],
+    ["not_feasible", "Not workable right now", "crit"],
+  ])(
+    "shows %s feasibility with explicit check statuses and notes",
+    async (verdict, label, tone) => {
+      const { ready, load } = startSentinel();
+      await waitFor(() => expect(ready()).toBe(true));
+      await load({
+        sentinels: {
+          m1: {
+            ...PLANNED,
+            feasibility: {
+              verdict,
+              summary: "Checked the measurement.",
+              check_details: [
+                { label: "Benchmark runs", status: "pass", note: "Command verified" },
+                { label: "Noise", status: "warn", note: "Repeat measurements" },
+                { label: "Tool access", status: "fail", note: "Needs access" },
+              ],
+            },
+          },
+        },
+      });
+      await waitFor(() => expect(document.querySelector(".verdict")?.textContent).toContain(label));
+      expect(document.querySelector(".verdict")?.classList.contains(tone)).toBe(true);
+      const checks = [...document.querySelectorAll(".checks li")];
+      expect(checks).toHaveLength(3);
+      for (const [index, status, note] of [
+        [0, "pass", "Command verified"],
+        [1, "warn", "Repeat measurements"],
+        [2, "fail", "Needs access"],
+      ] as const) {
+        expect(checks[index].querySelector(".icon")?.getAttribute("aria-label")).toBe(status);
+        expect(checks[index].textContent).toContain(note);
+      }
+    },
+  );
+
+  it("shows legacy checks without inventing a status", async () => {
+    const { ready, load } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      sentinels: {
+        m1: { ...PLANNED, feasibility: { verdict: "feasible", checks: ["Tool checked"] } },
+      },
+    });
+    await waitFor(() =>
+      expect(document.querySelector(".checks li")?.textContent).toContain("Tool checked"),
+    );
+    expect(document.querySelector(".checks .icon")?.getAttribute("aria-label")).toBe(
+      "Status not recorded",
+    );
+  });
+
+  it("shows running tiles, waiting tasks and a chart data table", async () => {
+    const { ready, load } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      sentinels: { m1: { ...PLANNED, stage: "guarding" } },
+      tasks: { t1: WAITING },
+      series: {
+        s1: {
+          sentinel_id: "m1",
+          name: "Build time",
+          unit: "s",
+          baseline: 60,
+          threshold: 66,
+          points: [{ value: 60 }, { value: 70, commit: "abc" }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelectorAll(".tile")).toHaveLength(4));
+    expect(document.querySelector('[aria-label="Waiting on you"]')).not.toBeNull();
+    expect(document.querySelector("svg.chart")).not.toBeNull();
+    button("Table")?.click();
+    await waitFor(() =>
+      expect(document.querySelector("table.data")?.textContent).toContain("70 s"),
+    );
+    expect(document.querySelector("table.data")?.textContent).toContain("abc");
+  });
+
+  it("shows the complete measurement plan before Go", async () => {
+    const { ready, load } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      sentinels: {
+        m1: {
+          ...PLANNED,
+          metric: { ...PLANNED.metric, how_measured: "Run the local benchmark" },
+          plan: {
+            ...PLANNED.plan,
+            markdown: "Five runs on each revision",
+            noise: "Two percent",
+            bisect: "Bisect the commits",
+            fix: "Open a fix PR",
+          },
+        },
+      },
+    });
+    await waitFor(() => expect(button("Go: start guarding")).toBeDefined());
+    for (const text of [
+      "Five runs on each revision",
+      "Run the local benchmark",
+      "every hour",
+      "Two percent",
+      "Bisect the commits",
+      "Open a fix PR",
+      "Threshold66 s",
+    ])
+      expect(document.body.textContent).toContain(text);
+  });
+
+  it("requests Go before writing feedback and retries an uncertain receipt with the same IDs", async () => {
+    let count = 0;
+    const { ready, load, writes, requests } = startSentinel({
+      request: () => {
+        count++;
+        return count === 1
+          ? Promise.reject(
+              Object.assign(new Error("timeout"), {
+                code: "DEADLINE_EXCEEDED",
+                operationId: "op1",
+              }),
+            )
+          : Promise.resolve({ actionId: "a1" });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: PLANNED } });
+    await waitFor(() => expect(button("Go: start guarding")).toBeDefined());
+    typeInto("#feedback", "Use the local benchmark");
+    button("Go: start guarding")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(writes).toHaveLength(0);
+    button("Retry")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(requests).toHaveLength(2);
+    expect(requests[0].params).toMatchObject({
+      sentinel_id: "m1",
+      plan_revision: 1,
+      note: "Use the local benchmark",
+    });
+    expect(requests[1].params).toEqual(requests[0].params);
+    expect(requests[1].options).toEqual({ idempotencyKey: "op1" });
+    expect(requests[0].writesBefore).toBe(0);
+  });
+
+  it("allows a definite click refusal to retry and save its continuation", async () => {
+    let count = 0;
+    const { ready, load, writes, requests } = startSentinel({
+      request: () => {
+        count++;
+        return count === 1
+          ? Promise.reject(
+              Object.assign(new Error("Only right after a click"), {
+                code: "PERMISSION_DENIED",
+                operationId: "gate-op",
+              }),
+            )
+          : Promise.resolve({ actionId: "a1" });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: PLANNED } });
+    await waitFor(() => expect(button("Go: start guarding")).toBeDefined());
+    typeInto("#feedback", "Use local runs");
+    button("Go: start guarding")?.click();
+    await waitFor(() => expect(button("Retry")?.disabled).toBe(false));
+    button("Retry")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(requests[1].params).toEqual(requests[0].params);
+  });
+
+  it("does not retry a lost pre-start receipt against a changed plan", async () => {
+    const { ready, load, requests, collection, listeners } = startSentinel({
+      request: () =>
+        Promise.reject(
+          Object.assign(new Error("timeout"), { code: "DEADLINE_EXCEEDED", operationId: "op1" }),
+        ),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: PLANNED } });
+    await waitFor(() => expect(button("Go: start guarding")).toBeDefined());
+    button("Go: start guarding")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    const changed = await collection("sentinels").replace("m1", {
+      ...PLANNED,
+      plan: { ...PLANNED.plan, revision: 2 },
+    });
+    listeners.sentinels?.({ status: "live", items: [changed], nextCursor: null } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("different target or plan"));
+    expect(button("Retry")).toBeUndefined();
+    expect(requests).toHaveLength(1);
+  });
+
+  it("does not save stale feedback when a Go receipt arrives after the plan changes", async () => {
+    let resolve!: (value: { actionId: string }) => void;
+    const { ready, load, writes, collection, listeners } = startSentinel({
+      request: () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: PLANNED } });
+    await waitFor(() => expect(button("Go: start guarding")).toBeDefined());
+    typeInto("#feedback", "Use local runs");
+    button("Go: start guarding")?.click();
+    const changed = await collection("sentinels").replace("m1", {
+      ...PLANNED,
+      plan: { ...PLANNED.plan, revision: 2 },
+    });
+    writes.splice(0);
+    listeners.sentinels?.({ status: "live", items: [changed], nextCursor: null } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Plan · revision 2"));
+    resolve({ actionId: "a1" });
+    await new Promise((done) => {
+      setTimeout(done, 30);
+    });
+    expect(writes).toHaveLength(0);
+  });
+
+  it("reconciles a lost pre-start receipt only from matching terminal progress", async () => {
+    const { ready, load, writes, requests, progress, collection, listeners } = startSentinel({
+      request: () =>
+        Promise.reject(
+          Object.assign(new Error("timeout"), { code: "DEADLINE_EXCEEDED", operationId: "op1" }),
+        ),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: PLANNED } });
+    await waitFor(() => expect(button("Revise plan")).toBeDefined());
+    typeInto("#feedback", "Use local runs");
+    button("Revise plan")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    const changed = await collection("sentinels").replace("m1", {
+      ...PLANNED,
+      plan: { ...PLANNED.plan, revision: 2 },
+    });
+    writes.splice(0);
+    listeners.sentinels?.({ status: "live", items: [changed], nextCursor: null } as never);
+    const params = requests[0].params as Record<string, unknown>;
+    expect(params).toMatchObject({
+      sentinel_id: "m1",
+      plan_revision: 1,
+      feedback: "Use local runs",
+    });
+    progress[0]({
+      status: "live",
+      items: [
+        {
+          id: "wrong",
+          action: "revise_plan",
+          params: { ...params, request_id: "wrong" },
+          status: "done",
+        },
+      ],
+    });
+    await waitFor(() => expect(button("Go: start guarding")?.disabled).toBe(true));
+    progress[0]({
+      status: "live",
+      items: [{ id: "right", action: "revise_plan", params, status: "done" }],
+    });
+    await waitFor(() => expect(button("Go: start guarding")?.disabled).toBe(false));
+    expect(document.body.textContent).toContain("Review the current plan");
+    expect(writes).toHaveLength(0);
+  });
+
+  it("keeps an already-recorded first answer", async () => {
+    let resolve!: (value: { actionId: string }) => void;
+    const { ready, load, writes, collection } = startSentinel({
+      request: () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage: "guarding" } }, tasks: { t1: WAITING } });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    button("Approve")?.click();
+    await collection("tasks").replace("t1", {
+      ...WAITING,
+      response: { decision: "reject", text: "No", answer_id: "first" },
+    });
+    writes.splice(0);
+    resolve({ actionId: "a1" });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Someone already answered this"),
+    );
+    expect(writes).toHaveLength(0);
+    expect((await collection("tasks").get("t1"))?.value).toMatchObject({
+      response: { answer_id: "first" },
+    });
+  });
+
+  it("sends a question-bound first answer before writing it", async () => {
+    const { ready, load, writes, requests } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage: "guarding" } }, tasks: { t1: WAITING } });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    typeInto("#resp-t1", "Looks good");
+    button("Approve")?.click();
+    expect(requests).toHaveLength(1);
+    const params = requests[0].params as { answer_id: string; question: string; asked_at: string };
+    const fingerprint = JSON.stringify([
+      WAITING.status,
+      WAITING.title,
+      WAITING.kind,
+      WAITING.ask,
+      "",
+      [],
+      WAITING.asked_at,
+    ]);
+    expect(params.question).toBe(createHash("sha256").update(fingerprint).digest("hex"));
+    expect(params.asked_at).toBe(WAITING.asked_at);
+    expect(requests[0].writesBefore).toBe(0);
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      collection: "tasks",
+      value: { response: { answer_id: params.answer_id, text: "Looks good" } },
+    });
+  });
+
+  it("does not carry an unsent draft into a changed question", async () => {
+    const { ready, load, collection, listeners, requests } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage: "guarding" } }, tasks: { t1: WAITING } });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    typeInto("#resp-t1", "A note for the old question");
+    const changed = await collection("tasks").replace("t1", {
+      ...WAITING,
+      ask: "Approve a different fix?",
+      asked_at: "2026-01-01T00:01:00Z",
+    });
+    listeners.tasks?.({ status: "live", items: [changed], nextCursor: null } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Approve a different fix?"));
+    expect((document.querySelector("#resp-t1") as HTMLTextAreaElement).value).toBe("");
+    expect(requests).toHaveLength(0);
+  });
+
+  it("reuses a timed-out answer's operation and answer IDs on Retry", async () => {
+    let count = 0;
+    const { ready, load, requests, writes } = startSentinel({
+      request: () => {
+        count++;
+        return count === 1
+          ? Promise.reject(
+              Object.assign(new Error("timeout"), {
+                code: "DEADLINE_EXCEEDED",
+                operationId: "answer-op",
+              }),
+            )
+          : Promise.resolve({ actionId: "a1" });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage: "guarding" } }, tasks: { t1: WAITING } });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    button("Approve")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(button("Approve")?.disabled).toBe(true);
+    button("Retry")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(requests[1].params).toEqual(requests[0].params);
+    expect(requests[1].options).toEqual({ idempotencyKey: "answer-op" });
+  });
+
+  it("keeps a new question answerable after an old answer times out", async () => {
+    const { ready, load, collection, listeners, requests } = startSentinel({
+      request: () =>
+        Promise.reject(
+          Object.assign(new Error("timeout"), {
+            code: "DEADLINE_EXCEEDED",
+            operationId: "old-answer",
+          }),
+        ),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage: "guarding" } }, tasks: { t1: WAITING } });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    button("Approve")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    const changed = await collection("tasks").replace("t1", {
+      ...WAITING,
+      ask: "Approve a different fix?",
+      asked_at: "2026-01-01T00:01:00Z",
+    });
+    listeners.tasks?.({ status: "live", items: [changed], nextCursor: null } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Approve a different fix?"));
+    expect(button("Retry")).toBeUndefined();
+    expect(button("Approve")?.disabled).toBe(false);
+    button("Approve")?.click();
+    expect(requests).toHaveLength(2);
+    expect(requests[1].params).not.toEqual(requests[0].params);
+  });
+
+  it("disables write and action controls for a read-only viewer", async () => {
+    const { ready, load, requests, writes } = startSentinel({ can: () => false });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: PLANNED }, tasks: { t1: WAITING } });
+    await waitFor(() => expect(button("Go: start guarding")).toBeDefined());
+    expect(button("Go: start guarding")?.disabled).toBe(true);
+    expect(button("Pick a different metric")?.disabled).toBe(true);
+    expect(button("Approve")?.disabled).toBe(true);
+    button("Go: start guarding")?.click();
+    button("Approve")?.click();
+    expect(requests).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+  });
+
+  it("shows a copied sentinel's resume control and blocks Stop while Pause is pending", async () => {
+    const { ready, load } = startSentinel({ request: () => new Promise(() => {}) });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      sentinels: { m1: { ...PLANNED, stage: "guarding", owner_space_id: "source-space" } },
+    });
+    await waitFor(() => expect(button("Resume")).toBeDefined());
+    expect(document.body.textContent).toContain("Copied from another space");
+    button("Stop")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("Stop guarding this metric?"));
+    button("Pause")?.click();
+    await waitFor(() => expect(button("Stop")?.disabled).toBe(true));
+  });
+
+  it("follows an empty first sentinel page before offering metric creation", async () => {
+    const { ready, load, pages, listeners } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    pages.sentinels = {
+      later: { items: [{ id: "m1", version: "v1", value: PLANNED }], nextCursor: null },
+    };
+    listeners.sentinels?.({ status: "live", items: [], nextCursor: "later" } as never);
+    await waitFor(() => expect(button("Go: start guarding")).toBeDefined());
+    expect(button("Guard this metric")).toBeUndefined();
+  });
+
+  it("preserves an oversized multibyte answer without requesting or writing", async () => {
+    const { ready, load, writes, requests } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage: "guarding" } }, tasks: { t1: WAITING } });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    const text = "🙂".repeat(2100);
+    typeInto("#resp-t1", text);
+    button("Approve")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("This is too long to send"));
+    expect(requests).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+    expect((document.querySelector("#resp-t1") as HTMLTextAreaElement).value).toBe(text);
+  });
+
+  it.each([60, 60 + 1e-12])(
+    "draws bounded ticks for constant and near-equal values",
+    async (value) => {
+      const { ready, load } = startSentinel();
+      await waitFor(() => expect(ready()).toBe(true));
+      await load({
+        sentinels: { m1: { ...PLANNED, stage: "guarding" } },
+        series: {
+          s1: {
+            sentinel_id: "m1",
+            name: "Build time",
+            baseline: 60,
+            threshold: 60,
+            points: [{ value: 60 }, { value }],
+          },
+        },
+      });
+      await waitFor(() => expect(document.querySelector("svg.chart")).not.toBeNull());
+      const chart = document.querySelector("svg.chart") as SVGElement;
+      expect(chart.innerHTML).not.toMatch(/NaN|Infinity/);
+      expect(chart.querySelectorAll("line.grid").length).toBeGreaterThan(0);
+      expect(chart.querySelectorAll("line.grid").length).toBeLessThanOrEqual(6);
+      expect(chart.textContent).toContain("Baseline");
+      expect(chart.textContent).toContain("Threshold");
+    },
+  );
+  it("draws a single measurement point and finite extreme values", async () => {
+    const { ready, load } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      sentinels: { m1: { ...PLANNED, stage: "guarding" } },
+      series: {
+        s1: {
+          sentinel_id: "m1",
+          name: "Build time",
+          baseline: 1e300,
+          threshold: 1.1e300,
+          points: [{ value: 1e300 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("svg.chart circle")).not.toBeNull());
+    expect(document.querySelector("svg.chart")?.innerHTML).not.toMatch(/NaN|Infinity/);
+  });
+});
