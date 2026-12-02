@@ -13,7 +13,8 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { useMemo } from "react";
+import { createContext, useContext, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   BotIcon,
   CopyIcon,
@@ -28,6 +29,12 @@ import remarkBreaks from "remark-breaks";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { MessageResponse } from "@/components/ai-elements/message";
 import {
+  parsePullRequestRefHref,
+  pullRequestRefUrl,
+  remarkPullRequestRefs,
+  type PullRequestRef,
+} from "@/components/ai-elements/pullRequestRefs";
+import {
   sameServerSessionPath,
   shortFileCitationLabel,
   splitWorkspaceFileCitation,
@@ -35,6 +42,7 @@ import {
   WORKSPACE_IMAGE_ATTR,
 } from "@/components/ai-elements/streamdown-security";
 import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import {
@@ -43,7 +51,7 @@ import {
   ContextMenuItem,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
-import { VideoPlayer } from "@/components/VideoPlayer";
+import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
@@ -60,6 +68,7 @@ import {
   useWorkspacePaths,
 } from "@/shell/FileViewerContext";
 import { resolveChatFilePath, useWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
+import { usePullRequestInfoSnapshot } from "@/hooks/usePullRequests";
 import { showToast } from "@/components/ui/toast";
 
 // Streamdown hands each component override the source hast node alongside the
@@ -361,13 +370,17 @@ function WorkspaceFileLink({
   const { root, home } = useWorkspacePaths();
 
   if (!path) {
-    if (typeof href === "string" && isRemoteVideoUrl(href)) {
+    const pullRequestRef = parsePullRequestRefHref(href);
+    if (pullRequestRef) {
       return (
-        <VideoPlayer
-          compact
-          src={href}
-          title={typeof children === "string" ? children : "Video recording"}
-        />
+        <PullRequestRefLink
+          pullRequestRef={pullRequestRef}
+          className={className}
+          title={title}
+          {...props}
+        >
+          {children}
+        </PullRequestRefLink>
       );
     }
     const sessionPath = currentServerSessionPath(href);
@@ -387,11 +400,12 @@ function WorkspaceFileLink({
     // popup fallback so a click still works where new tabs can't open.
     const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
     const pullRequest = githubPullRequest(rebased);
-    return (
+    const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
+    const link = (
       <a
         href={rebased}
         className={cn(STREAMDOWN_LINK_CLASS, className)}
-        title={title ?? (pullRequest ? rebased : undefined)}
+        title={title ?? (pullRequest || video ? rebased : undefined)}
         data-streamdown="link"
         {...props}
         onClick={
@@ -409,6 +423,16 @@ function WorkspaceFileLink({
           children
         )}
       </a>
+    );
+    if (!video) return link;
+    return (
+      <>
+        {link}
+        <MessageVideo
+          src={video}
+          title={typeof children === "string" ? children : "Video recording"}
+        />
+      </>
     );
   }
 
@@ -464,20 +488,6 @@ function WorkspaceFileLink({
     );
   }
 
-  if (conversationId && !isFolder && isVideoFile(resolvedPath)) {
-    return (
-      <VideoPlayer
-        compact
-        conversationId={conversationId}
-        path={resolvedPath}
-        title={
-          typeof children === "string" ? children : (resolvedPath.split("/").pop() ?? resolvedPath)
-        }
-        onOpenFile={openWorkspaceFile}
-      />
-    );
-  }
-
   // Link text that spells out the linked file and position shows just its name;
   // a descriptive label, or text citing a different place, is kept as written.
   const linkText = typeof children === "string" ? children : null;
@@ -488,7 +498,7 @@ function WorkspaceFileLink({
 
   // No href: the parked fragment would still navigate on cmd/middle-click, and
   // no URL opens the FileViewer. role/tabIndex/onKeyDown restore button semantics.
-  return (
+  const link = (
     <FileLinkContextMenu path={copyPath}>
       <a
         {...props}
@@ -512,6 +522,60 @@ function WorkspaceFileLink({
         {shortLabel ?? children}
       </a>
     </FileLinkContextMenu>
+  );
+  if (!conversationId || isFolder || !isVideoFile(resolvedPath)) return link;
+  return (
+    <>
+      {link}
+      <MessageVideo
+        conversationId={conversationId}
+        path={resolvedPath}
+        title={linkText ?? resolvedPath.split("/").pop() ?? resolvedPath}
+        onOpenFile={openWorkspaceFile}
+      />
+    </>
+  );
+}
+
+/** The element after a message's text that holds its video players. */
+const MessageVideoRowContext = createContext<HTMLElement | null>(null);
+
+/** Plays a linked video below the message, so the player never splits the text. */
+function MessageVideo(props: VideoPlayerProps) {
+  const row = useContext(MessageVideoRowContext);
+  return row ? createPortal(<VideoPlayer compact className="shrink-0" {...props} />, row) : null;
+}
+
+/** Resolve a parked PR reference once session repo data arrives; text until then. */
+function PullRequestRefLink({
+  pullRequestRef,
+  children,
+  className,
+  title,
+  ...props
+}: React.ComponentPropsWithoutRef<"a"> & { pullRequestRef: PullRequestRef }) {
+  // Side chats resolve against their own session but open links in the parent viewer.
+  const scopedConversationId = useContext(ConversationScopeContext);
+  const fileViewerConversationId = useFileViewerConversationId();
+  const { data } = usePullRequestInfoSnapshot(scopedConversationId ?? fileViewerConversationId);
+  const url = data ? pullRequestRefUrl(pullRequestRef, data) : null;
+  if (!url) return <span className={className}>{children}</span>;
+  return (
+    <a
+      {...props}
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={cn(STREAMDOWN_LINK_CLASS, className)}
+      title={title ?? url}
+      data-streamdown="link"
+      onClick={(event) => {
+        props.onClick?.(event);
+        followLinkWithPopupFallback(event, url, fileViewerConversationId);
+      }}
+    >
+      <PullRequestLinkLabel>{children}</PullRequestLinkLabel>
+    </a>
   );
 }
 
@@ -632,6 +696,8 @@ interface SessionMentionPillProps {
   id: string;
   isSubagent: boolean;
   children: React.ReactNode;
+  /** Extra pill classes, e.g. ``"min-w-0"`` so a long title truncates in a flex row. */
+  className?: string;
 }
 
 /** A session pill (e.g. ``@Fix CI``) that opens session ``id`` without reloading the page. */
@@ -646,12 +712,17 @@ export function SessionMentionPill(props: SessionMentionPillProps) {
 
 // The routing seam's Link rebases the href under an embed's mount, routes plain
 // clicks in-app and leaves modified clicks (new tab) to the browser.
-function RoutedSessionMentionPill({ id, isSubagent, children }: SessionMentionPillProps) {
+function RoutedSessionMentionPill({
+  id,
+  isSubagent,
+  children,
+  className,
+}: SessionMentionPillProps) {
   return (
     <Link
       to={`/c/${encodeURIComponent(id)}`}
       data-testid="mention-pill"
-      className={MENTION_PILL_CLASS}
+      className={cn(MENTION_PILL_CLASS, className)}
       title={isSubagent ? "Subagent" : "Session"}
       onClick={(event) => event.stopPropagation()}
     >
@@ -660,12 +731,12 @@ function RoutedSessionMentionPill({ id, isSubagent, children }: SessionMentionPi
   );
 }
 
-function SessionPillLink({ id, isSubagent, children }: SessionMentionPillProps) {
+function SessionPillLink({ id, isSubagent, children, className }: SessionMentionPillProps) {
   return (
     <a
       data-testid="mention-pill"
       href={withBasePath(`/c/${encodeURIComponent(id)}`)}
-      className={MENTION_PILL_CLASS}
+      className={cn(MENTION_PILL_CLASS, className)}
       title={isSubagent ? "Subagent" : "Session"}
       onClick={(event) => event.stopPropagation()}
     >
@@ -834,6 +905,9 @@ function remarkHtmlAsText() {
  * When `literalHtml` is set, raw HTML shows as written instead of rendering,
  * so markup or comments in a tool's text can't hide part of it.
  *
+ * When `linkPullRequestRefs` is set, `#1234` and `owner/repo#12` link to the
+ * PR in the session's repo. Opt-in because tool output often contains non-PR `#N`.
+ *
  * `leadingCommand` tints that token where it opens the text, without changing
  * how the rest parses. Only for text whose raw HTML renders as text.
  */
@@ -843,22 +917,28 @@ export function FilePathAwareMessageResponse({
   literalHtml = false,
   leadingCommand,
   isStreaming = false,
+  linkPullRequestRefs = false,
   ...props
 }: React.ComponentProps<typeof MessageResponse> & {
   breaks?: boolean;
   literalHtml?: boolean;
+  linkPullRequestRefs?: boolean;
   leadingCommand?: string;
 }) {
   const components =
     leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
+  const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
   // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
   const remarkPlugins = useMemo(
     () =>
-      breaks || literalHtml || leadingCommand !== undefined
+      breaks || literalHtml || linkPullRequestRefs || leadingCommand !== undefined
         ? [
             ...Object.values(defaultRemarkPlugins),
+            // Before the leading command split: PR splitting rebuilds text nodes, which
+            // would drop its `kbd` tag, and its new nodes have no source position.
+            ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
             ...(literalHtml ? [remarkHtmlAsText] : []),
             ...(leadingCommand !== undefined
               ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
@@ -866,7 +946,7 @@ export function FilePathAwareMessageResponse({
             ...(breaks ? [remarkBreaks] : []),
           ]
         : undefined,
-    [breaks, literalHtml, leadingCommand],
+    [breaks, literalHtml, linkPullRequestRefs, leadingCommand],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few
@@ -896,19 +976,27 @@ export function FilePathAwareMessageResponse({
   }
 
   return (
-    <MessageResponse
-      // Streamdown's memo ignores plugin changes, so a command published after
-      // the first render needs a fresh tree.
-      key={leadingCommand}
-      {...props}
-      components={components}
-      remarkPlugins={remarkPlugins}
-      markFileLinks
-      // The shown text can trail the latest by one interval after the stream ends.
-      isStreaming={isStreaming || throttledText !== normalizedText}
-    >
-      {isString ? throttledText : children}
-    </MessageResponse>
+    <MessageVideoRowContext.Provider value={videoRow}>
+      <MessageResponse
+        // Streamdown's memo ignores plugin changes, so a command published after
+        // the first render needs a fresh tree.
+        key={leadingCommand}
+        {...props}
+        components={components}
+        remarkPlugins={remarkPlugins}
+        markFileLinks
+        // The shown text can trail the latest by one interval after the stream ends.
+        isStreaming={isStreaming || throttledText !== normalizedText}
+      >
+        {isString ? throttledText : children}
+      </MessageResponse>
+      {/* Several videos scroll sideways instead of stacking. */}
+      <div
+        ref={setVideoRow}
+        data-testid="message-videos"
+        className="flex gap-2 overflow-x-auto empty:hidden"
+      />
+    </MessageVideoRowContext.Provider>
   );
 }
 

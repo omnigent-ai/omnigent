@@ -866,7 +866,9 @@ def _run_with_remote_server(
 
                 :returns: None.
                 """
-                new_headers = _remote_headers(server_url=base_url, host_id=host_id)
+                new_headers = await asyncio.to_thread(
+                    _remote_headers, server_url=base_url, host_id=host_id
+                )
                 headers.clear()
                 headers.update(new_headers)
 
@@ -2117,6 +2119,7 @@ class _CodexResumeHistoryUnavailableError(click.ClickException):
 
 _CODEX_HISTORY_FETCH_ATTEMPTS = 3
 _CODEX_HISTORY_RETRY_MAX_DELAY_S = 10.0
+_CODEX_HISTORY_RETRY_STATUSES = frozenset({429, 499, 500, 502, 503, 504})
 
 
 async def _codex_history_retry_sleep(delay: float) -> None:
@@ -2145,6 +2148,8 @@ async def _fetch_all_session_items_for_codex_resume(
         params: dict[str, str | int] = {"limit": 1000, "order": "asc"}
         if after is not None:
             params["after"] = after
+        resp: httpx.Response | None = None
+        transport_error: httpx.TransportError | None = None
         for attempt in range(1, _CODEX_HISTORY_FETCH_ATTEMPTS + 1):
             try:
                 resp = await client.get(
@@ -2152,10 +2157,10 @@ async def _fetch_all_session_items_for_codex_resume(
                     params=params,
                 )
             except httpx.TransportError as exc:
-                raise _CodexResumeHistoryUnavailableError(
-                    f"Failed to fetch history for {session_id!r}: {exc}"
-                ) from exc
-            if resp.status_code != 429 or attempt == _CODEX_HISTORY_FETCH_ATTEMPTS:
+                resp, transport_error = None, exc
+            if (resp is not None and resp.status_code not in _CODEX_HISTORY_RETRY_STATUSES) or (
+                attempt == _CODEX_HISTORY_FETCH_ATTEMPTS
+            ):
                 break
             delay = jittered_retry_delay(
                 resp,
@@ -2165,15 +2170,20 @@ async def _fetch_all_session_items_for_codex_resume(
             if delay is None:
                 break
             _logger.warning(
-                "Session history throttled for %r (attempt %d/%d); retrying in %.2fs",
+                "Session history read failed for %r (%s, attempt %d/%d); retrying in %.2fs",
                 session_id,
+                resp.status_code if resp is not None else "transport error",
                 attempt,
                 _CODEX_HISTORY_FETCH_ATTEMPTS,
                 delay,
                 extra={"session_id": session_id},
             )
             await _codex_history_retry_sleep(delay)
-        if resp.status_code == 429 or resp.status_code >= 500:
+        if resp is None:
+            raise _CodexResumeHistoryUnavailableError(
+                f"Failed to fetch history for {session_id!r}: {transport_error}"
+            ) from transport_error
+        if resp.status_code in {429, 499} or resp.status_code >= 500:
             raise _CodexResumeHistoryUnavailableError(
                 f"Failed to fetch history for {session_id!r} "
                 f"({resp.status_code}): {error_text(resp)}"

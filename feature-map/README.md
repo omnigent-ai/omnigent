@@ -128,7 +128,12 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   walkthrough, capability-dependent content, and browser-local dismissal.
 
 - [Pull request conversations](./pull-request-conversations.md) covers inline
-  GitHub threads and replies through Workspace, composer, mobile and Canvas.
+  GitHub threads and replies through Workspace, composer, mobile and Canvas, and
+  PR reference links in chat messages.
+
+- [Pull request page](./pull-request-page.md) covers the new pull request page
+  behind `pull_requests_v2`: host recovery, comment recovery, Finish and Discard
+  for a pending review, and the commit history.
 
 - [Pull request review navigation](./pull-request-review-navigation.md) covers the
   Changes tab's path filter, find in the fetched patch, copy and open actions, and
@@ -139,6 +144,9 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 
 - [Workspace content search](./workspace-content-search.md) covers runner-backed
   text search, result navigation and its release flag.
+
+- [Vega-Lite charts](./vega-lite-charts.md) covers agent chart fences in chat,
+  chart file previews, downloads, safety limits and the release flag.
 
 - [Harness acceptance](./harness-acceptance.md) standardizes the SDK/native
   checklist, connects existing bench probes to user journeys, and records
@@ -229,6 +237,7 @@ map an area, remove it here in the same change.
 - Web sign-in: `tests/e2e_ui/auth/`
 - Branding and base-path deploys: `tests/e2e_ui/branding/`, `tests/e2e_ui/base_path/`
 - Hotkeys: `tests/e2e_ui/hotkeys/`
+- Settings search and Appearance settings: `tests/e2e_ui/appearance/`
 - Message rendering: `tests/e2e_ui/messages/` (only per-harness render parity,
   Claude and Codex shell-command settlement, refused-delivery persistence, and
   tool-run folding are mapped)

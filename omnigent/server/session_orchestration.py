@@ -21,7 +21,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 
 def _shared_with_editors(session_id: str, user_id: str, permissions: PermissionStore) -> bool:
@@ -35,6 +35,22 @@ def _shared_with_editors(session_id: str, user_id: str, permissions: PermissionS
             return False
 
 
+def _unusable_session_error(
+    identifier: str, session: Conversation, unusable: Conversation
+) -> OmnigentError:
+    """Tell the owner that the session, or one it belongs to, is closed or archived."""
+    closed = is_session_closed(unusable.labels, unusable.title)
+    if unusable.id == session.id:
+        subject = f"Session {identifier} is {'closed' if closed else 'archived'}"
+        remedy = "use another session" if closed else "unarchive it or use another session"
+    else:
+        subject = (
+            f"Session {identifier} belongs to {'a closed' if closed else 'an archived'} session"
+        )
+        remedy = "use another session" if closed else "unarchive that session or use another one"
+    return OmnigentError(f"{subject}; {remedy}", code=ErrorCode.FORBIDDEN)
+
+
 def require_owned_session(
     identifier: str,
     user_id: str,
@@ -42,19 +58,38 @@ def require_owned_session(
     permissions: PermissionStore,
     *,
     private: bool = False,
+    allow_inactive: bool = False,
+    label_keys: tuple[str, ...] | None = None,
 ) -> Conversation:
     """Resolve actual ownership and inherited sharing, without administrator bypass."""
+    if label_keys is not None:
+        label_keys = tuple(
+            dict.fromkeys(
+                (*label_keys, CLOSED_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
+            )
+        )
+
+    def get(session_id: str) -> Conversation | None:
+        if label_keys is None:
+            return conversations.get_conversation(session_id)
+        return conversations.get_conversation(session_id, label_keys=label_keys)
+
     session_id = normalize_uuid(identifier)
-    session = conversations.get_conversation(session_id) if session_id else None
+    session = get(session_id) if session_id else None
     current, seen = session, set()
+    # Named only where the chain would otherwise be accepted, so every other refusal
+    # wins and callers who don't own the chain learn nothing new.
+    unusable: Conversation | None = None
     while current is not None:
-        if current.id in seen or len(seen) >= 32 or current.archived:
+        if current.id in seen or len(seen) >= 32:
             break
-        if is_session_closed(current.labels, current.title):
-            break
+        if unusable is None and (
+            current.archived or is_session_closed(current.labels, current.title)
+        ):
+            unusable = current
         seen.add(current.id)
         if current.parent_conversation_id is not None:
-            current = conversations.get_conversation(current.parent_conversation_id)
+            current = get(current.parent_conversation_id)
             continue
         grant = permissions.get(user_id, current.id)
         if grant is None or grant.level != LEVEL_OWNER:
@@ -71,9 +106,11 @@ def require_owned_session(
             if current.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
                 # Side chats keep their own grants but inherit source restrictions.
                 source_id = current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
-                current = conversations.get_conversation(source_id) if source_id else None
+                current = get(source_id) if source_id else None
                 continue
         assert session is not None
+        if unusable is not None and not allow_inactive:
+            raise _unusable_session_error(identifier, session, unusable)
         return session
     raise OmnigentError("Session is not owned or available", code=ErrorCode.FORBIDDEN)
 

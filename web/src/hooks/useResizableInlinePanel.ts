@@ -8,6 +8,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -33,6 +34,13 @@ const DEFAULT_SSR_PX = 500;
 function defaultWidthPx(): number {
   if (typeof window === "undefined") return DEFAULT_SSR_PX;
   const candidate = Math.round(window.innerWidth * DEFAULT_RATIO);
+  return Math.max(DEFAULT_MIN_PX, Math.min(DEFAULT_MAX_PX, candidate));
+}
+
+/** The default width once the window grows by it, which keeps the chat's width unchanged. */
+function defaultWidthInWiderWindowPx(): number {
+  if (typeof window === "undefined") return DEFAULT_SSR_PX;
+  const candidate = Math.round((window.innerWidth * DEFAULT_RATIO) / (1 - DEFAULT_RATIO));
   return Math.max(DEFAULT_MIN_PX, Math.min(DEFAULT_MAX_PX, candidate));
 }
 
@@ -227,20 +235,22 @@ export function useResizableInlinePanel(
     loadSession(sessionId);
   }, [sessionId]);
 
-  // Re-clamp on viewport resize so the panel can't overflow a shrunken window.
-  // Re-derive the effective width from the persisted preference so widening the
-  // window restores the user's saved choice. Deliberately clamped WITHOUT
-  // `reservedPx`: the store holds the preferred width, and the reserve is
-  // applied at render time, so an open sidebar's squeeze is never written in
-  // (collapsing it restores this width).
+  // A drag cannot cross a session switch or a tentative width key.
+  useLayoutEffect(() => {
+    if (!isDragging) return;
+    setIsDragging(false);
+    if (sessionId === currentSessionId) setStoredWidthRaw(preferredWidth);
+  }, [sessionId, persistEnabled]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Re-clamp the saved choice to the new viewport (without one, the default tracks it).
+  // No `reservedPx` here: the sidebar's squeeze is applied at render time only.
   useEffect(() => {
     function onResize() {
-      setStoredWidth((prev) => {
-        const base = preferredWidth ?? prev;
-        return base !== null
-          ? clamp(base, minWidthRef.current, 0, chatMinRef.current)
-          : defaultWidthPx();
-      });
+      setStoredWidthRaw(
+        preferredWidth !== null
+          ? clamp(preferredWidth, minWidthRef.current, 0, chatMinRef.current)
+          : null,
+      );
       // Force a re-render even when the stored width is unchanged, so the
       // render-time reserve clamp re-runs against the new viewport.
       bumpViewport();
@@ -256,12 +266,13 @@ export function useResizableInlinePanel(
     (e: React.MouseEvent) => {
       if (!persistEnabled) return;
       e.preventDefault();
+      loadSession(sessionId);
       setIsDragging(true);
       addDragOverlay();
       document.body.style.cursor = "col-resize";
       document.body.style.userSelect = "none";
     },
-    [addDragOverlay, persistEnabled],
+    [addDragOverlay, persistEnabled, sessionId],
   );
 
   const onKeyDown = useCallback(
@@ -270,6 +281,7 @@ export function useResizableInlinePanel(
       const step = 20;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
+        loadSession(sessionId);
         setStoredWidth(
           (prev) =>
             clamp(
@@ -282,6 +294,7 @@ export function useResizableInlinePanel(
         );
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
+        loadSession(sessionId);
         setStoredWidth(
           (prev) =>
             clamp(
@@ -294,7 +307,7 @@ export function useResizableInlinePanel(
         );
       }
     },
-    [persistEnabled, resolvedWidth],
+    [persistEnabled, resolvedWidth, sessionId],
   );
 
   // Drag listeners live only while a drag is active — no idle window-level
@@ -357,8 +370,17 @@ export function useResizableInlinePanel(
     [onMouseDown, onKeyDown, persistEnabled],
   );
 
+  // Read when the panel opens, so a window resized since the last render is measured.
+  // The store holds the choice clamped to this viewport; a wider window can fit all of it.
+  const widthInWiderWindow = useCallback(() => {
+    const chosen = sessionId === currentSessionId ? preferredWidth : effectiveRaw;
+    return Math.max(minWidthPx, chosen ?? defaultWidthInWiderWindowPx());
+  }, [sessionId, effectiveRaw, minWidthPx]);
+
   return {
     panelWidth: resolvedWidth,
+    /** How much wider the window must get for the panel to leave the chat its width. */
+    widthInWiderWindow,
     preferredContentWidth: preferredPanelWidth + chatMinWidthPx + GAP_PX,
     handleProps,
     isDragging,

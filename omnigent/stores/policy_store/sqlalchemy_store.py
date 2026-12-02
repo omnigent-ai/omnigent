@@ -113,6 +113,9 @@ class SqlAlchemyPolicyStore(PolicyStore):
                 session.execute(
                     select(SqlPolicy)
                     .where(SqlPolicy.workspace_id == current_workspace_id())
+                    # Only session policies carry a session_id; naming the scope lets
+                    # the check seek ix_policies_scope_session.
+                    .where(SqlPolicy.scope == encode_policy_scope("session"))
                     .where(SqlPolicy.session_id == session_id)
                     .where(SqlPolicy.name_cksum == policy_name_cksum(name))
                 )
@@ -201,6 +204,7 @@ class SqlAlchemyPolicyStore(PolicyStore):
                     session.execute(
                         select(SqlPolicy)
                         .where(SqlPolicy.workspace_id == current_workspace_id())
+                        .where(SqlPolicy.scope == encode_policy_scope("session"))
                         .where(SqlPolicy.session_id == session_id)
                         .where(SqlPolicy.name_cksum == policy_name_cksum(name))
                         .where(SqlPolicy.id != policy_id)

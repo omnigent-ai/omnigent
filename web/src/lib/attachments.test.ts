@@ -74,9 +74,26 @@ describe("classifyAttachment", () => {
 
   it("rejects types outside the supported allowlist", () => {
     expect(classifyAttachment(makeFile("a.bin", "application/octet-stream"))).toBeNull();
-    expect(classifyAttachment(makeFile("a.mp4", "video/mp4"))).toBeNull();
+    expect(classifyAttachment(makeFile("a.avi", "video/x-msvideo"))).toBeNull();
     expect(classifyAttachment(makeFile("song.mp3", "audio/mpeg"))).toBeNull();
     expect(classifyAttachment(makeFile("noext", ""))).toBeNull();
+  });
+
+  it.each([
+    ["clip.MP4", "video/mp4"],
+    ["Screen Recording.mov", "video/quicktime"],
+    ["Screen Recording.MOV", ""],
+    ["demo.webm", "video/webm"],
+    ["clip.mp4", "application/octet-stream"],
+    ["clip.mov", "text/plain"],
+  ])("delivers the video %s (%s) as a file", (name, mime) => {
+    expect(classifyAttachment(makeFile(name, mime))).toBe("file");
+    expect(
+      classifyAttachment(makeFile(name, mime), { extensions: [".zip"], all_types: true }),
+    ).toBe("file");
+    expect(
+      classifyAttachment(makeFile(name, mime), { extensions: [], all_types: false }),
+    ).toBeNull();
   });
 
   it("recognizes a text/code extension the MIME mislabels", () => {
@@ -107,7 +124,7 @@ describe("classifyAttachment", () => {
 describe("attachmentAccept", () => {
   it("lists inline types plus the policy's filesystem extensions", () => {
     expect(attachmentAccept()).toBe(
-      "image/*,application/pdf,text/*,application/json,.tsv,.zip,.docx,.xlsx,.pptx,.db,.sqlite,.sqlite3",
+      "image/*,application/pdf,text/*,application/json,.tsv,.zip,.docx,.xlsx,.pptx,.db,.sqlite,.sqlite3,.mp4,.mov,.webm",
     );
     expect(attachmentAccept({ extensions: [".gz"], all_types: false })).toBe(
       "image/*,application/pdf,text/*,application/json,.tsv,.gz",
@@ -127,22 +144,30 @@ describe("attachmentAccept", () => {
 
 describe("validateAttachments", () => {
   it("accepts supported files within their size limit", () => {
-    const files = [makeFile("a.png", "image/png"), makeFile("a.pdf", "application/pdf")];
+    const files = [
+      makeFile("a.png", "image/png"),
+      makeFile("a.pdf", "application/pdf"),
+      makeFile("clip.mp4", "video/mp4"),
+      makeFile("Screen Recording.mov", "video/quicktime"),
+      makeFile("demo.webm", "video/webm"),
+    ];
     const { accepted, errors } = validateAttachments(files);
-    expect(accepted).toHaveLength(2);
+    expect(accepted).toEqual(files);
     expect(errors).toHaveLength(0);
   });
 
   it("rejects unsupported types with a message", () => {
-    const { accepted, errors } = validateAttachments([makeFile("clip.mp4", "video/mp4")]);
+    const { accepted, errors } = validateAttachments([makeFile("clip.avi", "video/x-msvideo")]);
     expect(accepted).toHaveLength(0);
     expect(errors).toHaveLength(1);
-    expect(errors[0]).toContain("clip.mp4");
+    expect(errors[0]).toContain("clip.avi");
   });
 
   it("names the types the server accepts when rejecting", () => {
-    const clip = [makeFile("clip.mp4", "video/mp4")];
-    expect(validateAttachments(clip).errors[0]).toContain("archives, office documents");
+    const clip = [makeFile("clip.avi", "video/x-msvideo")];
+    expect(validateAttachments(clip).errors[0]).toContain(
+      "databases, and MP4, MOV, and WebM videos",
+    );
     expect(
       validateAttachments(clip, { extensions: [".har", ".gz"], all_types: false }).errors[0],
     ).toContain("only images, PDF, text/code, and .gz, .har files are supported");
@@ -162,19 +187,29 @@ describe("validateAttachments", () => {
     expect(errors).toHaveLength(0);
   });
 
-  it("accepts an archive up to its larger limit", () => {
-    const zip = makeFile("bundle.zip", "application/zip", 30 * MB);
-    const { accepted, errors } = validateAttachments([zip]);
-    expect(accepted).toEqual([zip]);
-    expect(errors).toHaveLength(0);
-  });
+  it.each(["bundle.zip", "clip.mp4", "Screen Recording.mov", "demo.webm"])(
+    "accepts %s up to the file limit",
+    (name) => {
+      const file = makeFile(name, "application/octet-stream", ATTACHMENT_SIZE_LIMITS_MB.file * MB);
+      const { accepted, errors } = validateAttachments([file]);
+      expect(accepted).toEqual([file]);
+      expect(errors).toHaveLength(0);
+    },
+  );
 
-  it("rejects an archive over its limit", () => {
-    const huge = makeFile("bundle.zip", "application/zip", ATTACHMENT_SIZE_LIMITS_MB.file * MB + 1);
-    const { accepted, errors } = validateAttachments([huge]);
-    expect(accepted).toHaveLength(0);
-    expect(errors[0]).toContain("too large");
-  });
+  it.each(["bundle.zip", "clip.mp4", "Screen Recording.mov", "demo.webm"])(
+    "rejects %s over the file limit",
+    (name) => {
+      const huge = makeFile(
+        name,
+        "application/octet-stream",
+        ATTACHMENT_SIZE_LIMITS_MB.file * MB + 1,
+      );
+      const { accepted, errors } = validateAttachments([huge]);
+      expect(accepted).toHaveLength(0);
+      expect(errors[0]).toContain("too large");
+    },
+  );
 
   it("rejects files over their per-type size limit", () => {
     const bigImage = makeFile("huge.png", "image/png", ATTACHMENT_SIZE_LIMITS_MB.image * MB + 1);
@@ -199,7 +234,7 @@ describe("validateAttachments", () => {
   it("partitions a mixed batch into accepted + errors", () => {
     const ok = makeFile("a.png", "image/png");
     const zip = makeFile("a.zip", "application/zip");
-    const badType = makeFile("a.mp4", "video/mp4");
+    const badType = makeFile("a.avi", "video/x-msvideo");
     const tooBig = makeFile("big.pdf", "application/pdf", ATTACHMENT_SIZE_LIMITS_MB.pdf * MB + 1);
     const { accepted, errors } = validateAttachments([ok, zip, badType, tooBig]);
     expect(accepted).toEqual([ok, zip]);

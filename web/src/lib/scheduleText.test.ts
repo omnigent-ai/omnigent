@@ -199,6 +199,10 @@ describe("validateSchedule — 1-hour floor + required selections", () => {
 });
 
 describe("describeSchedule", () => {
+  it("describes a withheld trigger rule as nothing", () => {
+    expect(describeSchedule(null)).toBe("");
+  });
+
   it("describes a one-time rule as once", () => {
     expect(
       describeSchedule(
@@ -353,6 +357,10 @@ describe("describeSchedule", () => {
 });
 
 describe("nextRunAtMs", () => {
+  it("has no next run without a rule", () => {
+    expect(nextRunAtMs(null, "UTC")).toBeNull();
+  });
+
   it("computes the next daily occurrence after now", () => {
     // 2026-01-01 06:00 UTC; a 9:00 UTC daily rule fires later the same day.
     const now = new Date("2026-01-01T06:00:00Z");
@@ -596,6 +604,26 @@ describe("describeRunFailure", () => {
     expect(describeRunFailure("runner_start_failed", "failed").stage).toBe("Runner");
     expect(describeRunFailure("startup_expired", "failed").stage).toBe("Startup");
     expect(describeRunFailure("incomplete", "failed").stage).toBe("Running");
+  });
+
+  it("says why a retry never started", () => {
+    expect(describeRunFailure("retry_superseded", "skipped")).toEqual({
+      stage: "Retry",
+      reason: "The automation's next run came due before this retry started.",
+    });
+    expect(describeRunFailure("task_paused", "skipped").reason).toContain("paused");
+    expect(describeRunFailure("retry_cancelled", "skipped").reason).toContain("turned off");
+  });
+
+  it("says a skipped run waited on the previous one", () => {
+    expect(describeRunFailure("previous_run_active", "skipped")).toEqual({
+      stage: "Schedule",
+      reason: "The previous run was still going.",
+    });
+    expect(describeRunFailure("queue_full", "skipped")).toEqual({
+      stage: "Schedule",
+      reason: "Another run was already queued behind the previous run.",
+    });
   });
 
   it("points settings failures at editing the automation", () => {

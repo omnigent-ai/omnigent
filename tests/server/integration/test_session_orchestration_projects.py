@@ -13,6 +13,7 @@ from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes._sessions import common as sessions_common
@@ -75,6 +76,7 @@ async def _start_worker(
     *,
     body: dict | None = None,
     tool_args: dict | None = None,
+    runner_headers: dict[str, str] | None = None,
 ) -> str:
     """Start a managed worker from ``source``.
 
@@ -84,7 +86,7 @@ async def _start_worker(
     """
     from omnigent.server.routes.sessions import routes_core
 
-    auth_client.headers.update(_bind_runner(db_uri, source["id"]))
+    auth_client.headers.update(runner_headers or _bind_runner(db_uri, source["id"]))
     _stub_late_runner_bind(monkeypatch)
     launched = asyncio.Event()
 
@@ -147,10 +149,18 @@ _NESTED_ONLY = pytest.mark.parametrize(
 )
 
 
+@pytest.mark.parametrize("factory", [False, True])
 @pytest.mark.parametrize("filed", [True, False])
 @pytest.mark.parametrize("child_sender", [True, False])
 async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
-    auth_client, auth_app, db_uri, monkeypatch, filed, child_sender, orchestration_environment
+    auth_client,
+    auth_app,
+    db_uri,
+    monkeypatch,
+    filed,
+    child_sender,
+    orchestration_environment,
+    factory,
 ):
     auth_client.headers["X-Forwarded-Email"] = "alice"
     source = await _create_session_as(auth_client, "", "alice")
@@ -165,6 +175,14 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         )
         await _file(auth_client, db_uri, source["id"], project_id)
 
+    runner_headers = None
+    if factory:
+        flags = "factory," + (
+            "sibling_sessions" if orchestration_environment else "-sibling_sessions"
+        )
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": flags})
+        runner_headers = _bind_runner(db_uri, source["id"])
+        auth_client.headers.update(runner_headers)
     sender = source
     if child_sender:
         response = await auth_client.post(
@@ -173,19 +191,78 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         )
         assert response.status_code == 201, response.text
         sender = response.json()
-    worker_id = await _start_worker(auth_client, auth_app, db_uri, monkeypatch, sender)
+        child = SqlAlchemyConversationStore(db_uri).get_conversation(sender["id"])
+        assert child.project_id is None
+        assert child.workspace != "/project-default"
+        assert child.git_branch is None
+    worker_id = await _start_worker(
+        auth_client, auth_app, db_uri, monkeypatch, sender, runner_headers=runner_headers
+    )
 
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(worker_id)
     assert worker.labels[CREATED_BY_SESSION_LABEL_KEY] == sender["id"]
     assert worker.family_id == (source["id"] if orchestration_environment else None)
     assert worker.parent_conversation_id is None
     assert worker.project_id == (
-        project_id if orchestration_environment or not child_sender else None
+        project_id if factory or orchestration_environment or not child_sender else None
     )
     # Only the filing carries over: the worker keeps its own agent and placement.
     assert worker.agent_id == source["agent_id"]
     assert worker.workspace != "/project-default"
     assert worker.git_branch is None
+
+    if factory and filed and child_sender and not orchestration_environment:
+        from tests.server.integration.test_session_orchestration import (
+            _answer_workspace_and_launch,
+        )
+        from tests.server.integration.test_sessions_permissions import _register_online_host
+
+        store = SqlAlchemyConversationStore(db_uri)
+        assert store.get_conversation(sender["id"]).project_id is None
+        host_id = uuid.uuid4().hex
+        _register_online_host(auth_app, host_id, "alice")
+        monkeypatch.setattr(
+            auth_app.state.host_registry, "send_text", _answer_workspace_and_launch
+        )
+        store.set_host_id(sender["id"], host_id, workspace="/work/agent")
+        launched = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {"agent_id": source["agent_id"], "placement": "same_host", "message": "Go"}
+                ),
+                server_client=auth_client,
+                conversation_id=sender["id"],
+            )
+        )
+        assert "error" not in launched, launched
+        worker_id = launched["conversation_id"]
+        same_host = store.get_conversation(worker_id)
+        assert same_host.project_id == project_id
+        assert same_host.workspace == "/work/agent" and same_host.git_branch is None
+        changed = await auth_client.patch(
+            f"/v1/sessions/{worker_id}",
+            json={"title": "Continue here"},
+            headers={ORCHESTRATION_SOURCE_HEADER: sender["id"]},
+        )
+        assert changed.status_code == 200, changed.text
+
+    if factory and filed and child_sender:
+        for key in runner_headers or {}:
+            auth_client.headers.pop(key, None)
+        auth_client.headers.pop(ORCHESTRATION_SOURCE_HEADER, None)
+        moved_project = await _project(auth_client, "Moved")
+        await _file(auth_client, db_uri, source["id"], moved_project)
+        auth_client.headers.update(runner_headers or {})
+        changed = await auth_client.patch(
+            f"/v1/sessions/{sender['id']}",
+            json={"title": "Follow the parent"},
+            headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        )
+        assert changed.status_code == 200, changed.text
+        child = SqlAlchemyConversationStore(db_uri).get_conversation(sender["id"])
+        assert child.project_id is None
+        assert child.title == "Follow the parent"
 
 
 async def test_worker_handles_unavailable_source_project(
@@ -645,6 +722,127 @@ async def test_organizing_tools_rename_pin_archive_and_manage_projects(
 
 
 @_ONE_ENVIRONMENT
+async def test_the_tool_archives_sub_agents_in_any_of_the_owners_trees(
+    auth_client, peers, db_uri, monkeypatch
+):
+    source, target, _ = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    # One sub-agent in another tree, and one of the caller's own on its runner.
+    other_tree_child = store.create_conversation(
+        kind="sub_agent",
+        agent_id=source["agent_id"],
+        parent_conversation_id=target["id"],
+        title="researcher:auth",
+    )
+    own_child = store.create_conversation(
+        kind="sub_agent",
+        agent_id=source["agent_id"],
+        parent_conversation_id=source["id"],
+        title="Worker",
+    )
+    # Stopping a native side chat closes it without releasing its title.
+    closed_child = store.create_conversation(
+        kind="sub_agent",
+        agent_id=source["agent_id"],
+        parent_conversation_id=target["id"],
+        title="Stopped worker",
+        labels={"omnigent.closed": "true"},
+    )
+    children = (other_tree_child, own_child, closed_child)
+    runner_id = store.get_conversation(source["id"]).runner_id
+    assert runner_id
+    assert store.set_runner_id(own_child.id, runner_id) is True
+    stopped: list[str] = []
+
+    async def record_stop(session_id: str, _runner_router) -> bool:
+        stopped.append(session_id)
+        return True
+
+    monkeypatch.setattr(sessions_module, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
+    monkeypatch.setattr(orchestration, "_stop_session_via_runner", record_stop)
+    store.set_session_live_status(source["id"], "running")
+    for session_id in (source["id"], target["id"], *(child.id for child in children)):
+        monkeypatch.setitem(sessions_common._session_status_cache, session_id, "running")
+
+    for child in children:
+        result = await _project_tool(
+            auth_client, source, "sys_session_update", session_id=child.id, archived=True
+        )
+        assert result == {
+            "session_id": child.id,
+            "status": "updated",
+            "archived": True,
+            "closed": True,
+        }
+    await asyncio.gather(*list(orchestration._detached_stop_tasks))
+    # Only the archived sub-agents stop; their parents keep running.
+    assert sorted(stopped) == sorted(child.id for child in children)
+    assert store.get_conversation(source["id"]).live_status == "running"
+    assert store.get_conversation(target["id"]).archived is not True
+    for child in children:
+        title = child.title
+        saved = store.get_conversation(child.id)
+        assert saved.archived is True and saved.labels["omnigent.closed"] == "true"
+        assert saved.title == f"{title}:closed:{child.id}"
+        shown = (await auth_client.get(f"/v1/sessions/{child.id}")).json()
+        assert shown["title"] == title
+        # The parent can start a new sub-agent under the freed name.
+        store.create_conversation(
+            kind="sub_agent",
+            agent_id=source["agent_id"],
+            parent_conversation_id=saved.parent_conversation_id,
+            title=title,
+        )
+
+    # Snapshots hide the tombstone; archiving again must preserve the stored title.
+    repeated = await _project_tool(
+        auth_client, source, "sys_session_update", session_id=closed_child.id, archived=True
+    )
+    await asyncio.gather(*list(orchestration._detached_stop_tasks))
+    assert repeated["closed"] is True and repeated["archived"] is True
+    assert store.get_conversation(closed_child.id).title == (
+        f"Stopped worker:closed:{closed_child.id}"
+    )
+
+    # Siblings left on the caller's runner after their parent was rebound: the
+    # host-bound one owns it, so archiving it would stop the caller; it is refused.
+    rebound = store.create_conversation(
+        kind="sub_agent",
+        agent_id=source["agent_id"],
+        parent_conversation_id=target["id"],
+        title="Rebound",
+    )
+    owner = store.create_conversation(
+        kind="sub_agent",
+        agent_id=source["agent_id"],
+        parent_conversation_id=rebound.id,
+        title="Owner",
+    )
+    sibling = store.create_conversation(
+        kind="sub_agent",
+        agent_id=source["agent_id"],
+        parent_conversation_id=rebound.id,
+        title="Sibling",
+    )
+    assert store.set_runner_id(rebound.id, "rebound-runner") is True
+    store.set_host_id(owner.id, "c1b2c3d4e5f61234567890abcdef0123", workspace="/tmp/ws")
+    for session_id in (owner.id, sibling.id):
+        assert store.set_runner_id(session_id, runner_id) is True
+    stopped.clear()
+    refused = json.loads(
+        await execute_tool(
+            tool_name="sys_session_update",
+            arguments=json.dumps({"session_id": owner.id, "archived": True}),
+            server_client=auth_client,
+            conversation_id=sibling.id,
+        )
+    )
+    assert "owns the runner it runs on" in refused["error"], refused
+    assert store.get_conversation(owner.id).archived is not True
+    assert stopped == []
+
+
+@_ONE_ENVIRONMENT
 async def test_organizing_tools_refuse_a_source_shared_with_edit_access(
     auth_client, peers, db_uri
 ):
@@ -681,37 +879,78 @@ async def test_organizing_tools_refuse_a_source_shared_with_edit_access(
 
 
 @_ONE_ENVIRONMENT
-async def test_a_child_cannot_archive_its_rebound_parent(auth_client, peers, db_uri):
+@pytest.mark.parametrize("parent_case", ["rebound-root", "sub-agent", "sub-agent-undo"])
+async def test_a_child_cannot_archive_its_parent(
+    auth_client, peers, db_uri, monkeypatch, parent_case
+):
     source, _, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
+    parent = store.get_conversation(source["id"])
+    if parent_case != "rebound-root":
+        parent = store.create_conversation(
+            kind="sub_agent",
+            agent_id=source["agent_id"],
+            parent_conversation_id=source["id"],
+            title="Lead",
+            runner_id=parent.runner_id,
+        )
     child = store.create_conversation(
-        agent_id=source["agent_id"], parent_conversation_id=source["id"]
+        kind="sub_agent",
+        agent_id=source["agent_id"],
+        parent_conversation_id=parent.id,
+        title="Helper",
     )
-    # The parent moved to another runner while the child stayed on the original.
     auth_client.headers.update(_bind_runner(db_uri, child.id))
-    store.clear_runner_id(source["id"])
-    assert store.set_runner_id(source["id"], "rebound-runner")
-
-    existing_id = await _project(auth_client, "Existing")
+    if parent_case == "rebound-root":
+        # The parent moved to another runner while the child stayed on the original.
+        store.clear_runner_id(parent.id)
+        assert store.set_runner_id(parent.id, "rebound-runner")
 
     async def archive_parent(**fields) -> dict:
-        return json.loads(
-            await execute_tool(
-                tool_name="sys_session_update",
-                arguments=json.dumps({"session_id": source["id"], "archived": True, **fields}),
-                server_client=auth_client,
-                conversation_id=child.id,
-            )
+        return await _project_tool(
+            auth_client,
+            {"id": child.id},
+            "sys_session_update",
+            session_id=parent.id,
+            archived=True,
+            **fields,
         )
 
-    result = await archive_parent()
+    async def undo_after_snapshot(response):
+        if response.request.method == "GET" and response.request.url.path == (
+            f"/v1/sessions/{parent.id}"
+        ):
+            await response.aread()
+            assert response.json()["archived"] is True
+            restored = await auth_client.patch(
+                f"/v1/sessions/{parent.id}", json={"archived": False}
+            )
+            assert restored.status_code == 200, restored.text
+
+    with monkeypatch.context() as patch:
+        if parent_case == "sub-agent-undo":
+            store.update_conversation(parent.id, archived=True)
+            # Undo after the read keeps source validation from masking the lineage guard.
+            patch.setitem(
+                auth_client.event_hooks,
+                "response",
+                [*auth_client.event_hooks["response"], undo_after_snapshot],
+            )
+        result = await archive_parent()
     assert "cannot archive a session it runs under" in result["error"], result
+    unchanged = store.get_conversation(parent.id)
+    assert unchanged.archived is not True and unchanged.title == parent.title
+    assert unchanged.labels == parent.labels and unchanged.project_id is None
+    if parent_case != "rebound-root":
+        return
+
+    existing_id = await _project(auth_client, "Existing")
     into_existing = await archive_parent(project="Existing")
     assert "a session it runs under" in into_existing["error"], into_existing
     into_new = await archive_parent(project="Brand new")
     assert "in separate calls" in into_new["error"], into_new
-    parent = store.get_conversation(source["id"])
-    assert parent.archived is not True and parent.project_id is None
+    unchanged = store.get_conversation(parent.id)
+    assert unchanged.archived is not True and unchanged.project_id is None
     projects = (await auth_client.get("/v1/projects")).json()["data"]
     assert [project["id"] for project in projects] == [existing_id]
 

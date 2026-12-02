@@ -411,6 +411,195 @@ async def test_mcp_services_reach_a_server_that_supports_them() -> None:
     assert body["mcp_services"] == ["github"]
 
 
+_WORKFLOW_CREATE = {
+    "name": "n",
+    "rrule": "FREQ=DAILY",
+    "agent_id": "ag_1",
+    "permission_mode": None,
+    "workflow_id": "0123456789abcdef0123456789abcdef",
+    "workflow_details": "Only bugs",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "info",
+    [_Resp(body={"scheduled_task_session_modes": True}), _Resp(status_code=500)],
+    ids=["missing", "info-fails"],
+)
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("sys_scheduled_task_create", _WORKFLOW_CREATE),
+        (
+            "sys_scheduled_task_update",
+            {**_REVIEW_FIELDS, "scheduled_task_id": _TASK_ID, "workflow_details": "Only bugs"},
+        ),
+    ],
+)
+async def test_a_saved_workflow_is_refused_before_an_older_server_sees_it(
+    tool_name: str, arguments: dict[str, object], info: _Resp
+) -> None:
+    """The refusal gives the prompt that runs a saved workflow on such a server."""
+    client = _RecordingClient(info=info)
+    out = await _execute_scheduled_task_tool(
+        tool_name, json.dumps(arguments), server_client=client
+    )
+
+    assert [url for _, url, _ in client.calls] == ["/v1/info"]
+    error = json.loads(out)["error"]
+    assert "does not support workflow_id" in error
+    assert "'/workflow Run the saved workflow" in error
+
+
+@pytest.mark.asyncio
+async def test_a_saved_workflow_reaches_a_server_that_writes_its_prompt() -> None:
+    client = _RecordingClient(
+        _Resp(body={"id": "t1"}), info=_Resp(body={"scheduled_task_workflow_id": True})
+    )
+    await _execute_scheduled_task_tool(
+        "sys_scheduled_task_create", json.dumps(_WORKFLOW_CREATE), server_client=client
+    )
+    verb, url, body = client.calls[-1]
+    assert (verb, url) == ("POST", "/v1/scheduled-tasks")
+    assert "prompt" not in body
+    assert (body["workflow_id"], body["workflow_details"]) == (
+        _WORKFLOW_CREATE["workflow_id"],
+        "Only bugs",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field", ["workflow_id", "workflow_details"], ids=["stop-the-workflow", "clear-details"]
+)
+async def test_an_update_forwards_an_explicit_null_workflow_field(field: str) -> None:
+    client = _RecordingClient(
+        _Resp(body={"id": _TASK_ID}), info=_Resp(body={"scheduled_task_workflow_id": True})
+    )
+    await _execute_scheduled_task_tool(
+        "sys_scheduled_task_update",
+        json.dumps({**_REVIEW_FIELDS, "scheduled_task_id": _TASK_ID, field: None}),
+        server_client=client,
+    )
+    verb, url, body = client.calls[-1]
+    assert verb == "PATCH" and url.endswith(_TASK_ID)
+    assert body[field] is None
+    assert body["prompt"] == _REVIEW_FIELDS["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_a_create_sends_either_a_prompt_or_a_saved_workflow() -> None:
+    client = _RecordingClient(info=_Resp(body={"scheduled_task_workflow_id": True}))
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_create",
+        json.dumps({**_WORKFLOW_CREATE, "prompt": "Review every issue."}),
+        server_client=client,
+    )
+    assert "Leave out prompt with workflow_id" in json.loads(out)["error"]
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("advertised", "max_retries", "refusal"),
+    [
+        ({"scheduled_task_retries": True}, 2, None),
+        ({"scheduled_task_retries": True}, 0, None),
+        # Retries turned off: 0 still goes through, to clear a number saved while they were on.
+        ({"scheduled_task_retries": False}, 0, None),
+        ({"scheduled_task_retries": False}, 2, "has automatic retries turned off"),
+        # A server from before retries rejects the field itself, whatever its value.
+        ({}, 0, "does not support max_retries"),
+        ({}, 2, "does not support max_retries"),
+    ],
+    ids=["on-2", "on-0", "off-0", "off-2", "absent-0", "absent-2"],
+)
+@pytest.mark.parametrize(
+    ("tool_name", "target", "verb"),
+    [
+        (
+            "sys_scheduled_task_create",
+            {"name": "n", "rrule": "FREQ=DAILY", "agent_id": "ag_1"},
+            "POST",
+        ),
+        ("sys_scheduled_task_update", {"scheduled_task_id": _TASK_ID}, "PATCH"),
+    ],
+    ids=["create", "update"],
+)
+async def test_max_retries_reaches_only_a_server_that_takes_it(
+    tool_name: str,
+    target: dict[str, str],
+    verb: str,
+    advertised: dict[str, bool],
+    max_retries: int,
+    refusal: str | None,
+) -> None:
+    """A server that wouldn't take the field would reject it with a bare 422."""
+    client = _RecordingClient(_Resp(body={"id": "t1"}), info=_Resp(body=advertised))
+    out = await _execute_scheduled_task_tool(
+        tool_name,
+        json.dumps({**_REVIEW_FIELDS, **target, "max_retries": max_retries}),
+        server_client=client,
+    )
+    if refusal is not None:
+        assert [url for _, url, _ in client.calls] == ["/v1/info"]
+        error = json.loads(out)["error"]
+        assert refusal in error
+        if not advertised:
+            # Leaving the field out of an update doesn't clear retries the task already has.
+            assert "an update keeps the number the task has" in error
+        return
+    sent_verb, _url, body = client.calls[-1]
+    assert sent_verb == verb
+    assert body["max_retries"] == max_retries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("advertised", "mode", "refusal"),
+    [
+        (["allow", "skip"], "skip", None),
+        (["allow", "skip", "queue"], "queue", None),
+        (
+            ["allow", "skip"],
+            "queue",
+            "does not support overlap_mode 'queue'; it accepts 'allow', 'skip'",
+        ),
+        (["allow"], "allow", None),
+        (["allow"], "skip", "does not support overlap_mode 'skip'; it accepts 'allow'"),
+        # An older server rejects the field itself, whatever its value.
+        (None, "allow", "does not support overlap_mode; omit it"),
+        (None, "skip", "does not support overlap_mode; omit it"),
+    ],
+    ids=[
+        "skip",
+        "queue",
+        "queue-unsupported",
+        "allow-only",
+        "feature-off",
+        "older-server-default",
+        "older-server",
+    ],
+)
+async def test_an_overlap_mode_reaches_only_a_server_that_accepts_it(
+    advertised: list[str] | None, mode: str, refusal: str | None
+) -> None:
+    info = {} if advertised is None else {"scheduled_task_overlap_modes": advertised}
+    client = _RecordingClient(_Resp(body={"id": "t1"}), info=_Resp(body=info))
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_update",
+        json.dumps({**_REVIEW_FIELDS, "scheduled_task_id": _TASK_ID, "overlap_mode": mode}),
+        server_client=client,
+    )
+    if refusal is not None:
+        assert [url for _, url, _ in client.calls] == ["/v1/info"]
+        assert json.loads(out)["error"].endswith(refusal)
+        return
+    verb, _url, body = client.calls[-1]
+    assert (verb, body["overlap_mode"]) == ("PATCH", mode)
+
+
 @pytest.mark.asyncio
 async def test_list_gets() -> None:
     client = _RecordingClient(_Resp(body={"scheduled_tasks": []}))
@@ -779,9 +968,9 @@ def test_create_tool_schema_makes_workspace_and_host_optional() -> None:
     assert "base_branch" not in properties
     assert "workspace" not in schema["required"]
     assert "host_id" not in schema["required"]
+    # workflow_id can stand in for prompt; the review check requires one of them.
     assert set(schema["required"]) == {
         "name",
-        "prompt",
         "rrule",
         "agent_id",
         "permission_mode",

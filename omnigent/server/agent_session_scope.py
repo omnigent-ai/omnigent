@@ -1,0 +1,513 @@
+"""Restrict agent session operations to their projects while Factory is enabled.
+
+Named calls act as their verified source session. Token-only calls are runner
+infrastructure: a runner may operate on its caller-owned, bound sessions without
+an origin-list lookup. Other targets must satisfy every verified filed origin.
+The scope only removes reach; each route still enforces its ordinary permissions.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from starlette.requests import HTTPConnection, Request
+
+from omnigent.entities import Conversation
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.server.auth import LEVEL_READ, AuthProvider
+from omnigent.server.feature_flags import factory_enabled
+from omnigent.server.permissions import check_session_access
+from omnigent.server.routes._agent_origin import (
+    is_agent_connection,
+    resolve_agent_origin,
+    runner_hosts_session,
+)
+from omnigent.stores import ConversationStore, PermissionStore
+from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
+from omnigent.util.uuid import normalize_uuid
+
+_MAX_LINEAGE = 32
+_MAX_MUTATION_SUBTREE = 256
+SESSION_SCOPE_LABEL_KEYS = (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
+SessionOperation = Literal["read", "change", "own"]
+
+
+@dataclass(frozen=True)
+class AgentSource:
+    """Verified origins and their effective projects; empty means unverified."""
+
+    sessions: tuple[tuple[str, str | None], ...]
+    unresolved: bool = False
+
+
+def agent_scope_enabled(connection: HTTPConnection) -> bool:
+    """Whether this call needs agent scope, without querying session storage."""
+    return is_agent_connection(connection) and factory_enabled(connection.app.state.feature_flags)
+
+
+class AgentSessionScope:
+    """Decide session access, mutations and creation using one bounded policy."""
+
+    def __init__(
+        self,
+        conversations: ConversationStore,
+        *,
+        permission_store: PermissionStore | None,
+        auth_provider: AuthProvider | None,
+    ) -> None:
+        self._conversations = conversations
+        self._permission_store = permission_store
+        self._auth_provider = auth_provider
+
+    def _owner(self, connection: HTTPConnection) -> str | None:
+        if "agent_scope_owner" in connection.scope:
+            return connection.scope["agent_scope_owner"]
+        return self._auth_provider.get_user_id(connection) if self._auth_provider else None
+
+    def _get(self, session_id: str | None, cache: dict[str, Any]) -> Any | None:
+        normalized = normalize_uuid(session_id) if session_id else None
+        if not normalized:
+            return None
+        if normalized not in cache:
+            cache[normalized] = self._conversations.get_conversation(
+                normalized, label_keys=SESSION_SCOPE_LABEL_KEYS
+            )
+        return cache[normalized]
+
+    def _lineage(self, conversation: Any, cache: dict[str, Any]) -> list[Any] | None:
+        """Return at most 32 ancestors, or None if the root cannot be reached."""
+        chain = [conversation]
+        while parent_id := (
+            chain[-1].parent_conversation_id
+            or getattr(chain[-1], "side_chat_parent_id", None)
+            or (chain[-1].labels or {}).get(SIDE_CHAT_SOURCE_LABEL_KEY)
+        ):
+            if len(chain) >= _MAX_LINEAGE:
+                return None
+            parent = self._get(parent_id, cache)
+            if parent is None or any(parent.id == seen.id for seen in chain):
+                return None
+            chain.append(parent)
+        return chain
+
+    def _calling_sessions(self, connection: HTTPConnection, cache: dict[str, Any]) -> list[Any]:
+        origin = resolve_agent_origin(
+            connection,
+            owner=self._owner(connection),
+            auth_provider=self._auth_provider,
+            conversation_store=self._conversations,
+            permission_store=self._permission_store,
+        )
+        if origin.overflow:
+            return []
+        return [
+            session
+            for session_id in sorted(origin.session_ids)
+            if (session := self._get(session_id, cache)) is not None
+        ]
+
+    def source(
+        self, connection: HTTPConnection, cache: dict[str, Any] | None = None
+    ) -> AgentSource | None:
+        """Return origins; None means a human, Factory off, or verified unfiled origins."""
+        if not agent_scope_enabled(connection):
+            return None
+        cache = {} if cache is None else cache
+        sessions = self._calling_sessions(connection, cache)
+        filed: list[tuple[str, str | None]] = []
+        for session in sessions:
+            lineage = self._lineage(session, cache)
+            if lineage is None:
+                return AgentSource((), unresolved=True)
+            filed.append(
+                (session.id, next((item.project_id for item in lineage if item.project_id), None))
+            )
+        if filed and all(project is None for _, project in filed):
+            return None
+        return AgentSource(tuple(filed))
+
+    def _own_target(self, connection: HTTPConnection, target: Any, cache: dict[str, Any]) -> bool:
+        if ORCHESTRATION_SOURCE_HEADER in connection.headers:
+            if (
+                normalize_uuid(connection.headers.get(ORCHESTRATION_SOURCE_HEADER, ""))
+                != target.id
+            ):
+                return False
+            # Resolve before ancestry, so a broken chain cannot block the source itself.
+            return target.id in {
+                session.id for session in self._calling_sessions(connection, cache)
+            }
+        return runner_hosts_session(
+            connection,
+            target,
+            owner=self._owner(connection),
+            auth_provider=self._auth_provider,
+            conversation_store=self._conversations,
+            permission_store=self._permission_store,
+        )
+
+    def hidden(
+        self, target: Any, source: AgentSource, cache: dict[str, Any] | None = None
+    ) -> bool:
+        """Whether the target is unreadable under every filed origin's read rule."""
+        if source.unresolved:
+            return True
+        cache = {} if cache is None else cache
+        lineage = self._lineage(target, cache)
+        if lineage is None:
+            return True
+        project = next((item.project_id for item in lineage if item.project_id), None)
+        if project is None:
+            return False
+        started_by = {item.id for item in lineage} | {
+            (item.labels or {}).get(CREATED_BY_SESSION_LABEL_KEY) for item in lineage
+        }
+        return not source.sessions or any(
+            own_project is not None and own_project != project and session_id not in started_by
+            for session_id, own_project in source.sessions
+        )
+
+    def require(
+        self, connection: HTTPConnection, session_id: str, operation: SessionOperation = "change"
+    ) -> None:
+        """Check a path or secondary session reference before any side effect."""
+        if not agent_scope_enabled(connection):
+            return
+        cache: dict[str, Any] = {}
+        target = self._get(session_id, cache)
+        if target is not None and self._own_target(connection, target, cache):
+            return
+        source = self.source(connection, cache)
+        if source is None:
+            return
+        if target is None:
+            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+        if self.hidden(target, source, cache):
+            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+        if self._permission_store is not None and not check_session_access(
+            self._owner(connection),
+            target.id,
+            LEVEL_READ,
+            self._permission_store,
+            self._conversations,
+            conversation=target,
+            label_keys=(),
+        ):
+            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+        if operation == "read":
+            return
+        lineage = self._lineage(target, cache)
+        project = next((item.project_id for item in lineage or [] if item.project_id), None)
+        if (
+            operation == "own"
+            or not project
+            or not source.sessions
+            or any(
+                own_project is not None and own_project != project
+                for _, own_project in source.sessions
+            )
+        ):
+            raise OmnigentError("This agent cannot change that session", code=ErrorCode.FORBIDDEN)
+
+    def require_subtree(self, connection: HTTPConnection, session_id: str) -> None:
+        """Check every affected node before a scoped agent starts recursive deletion."""
+        if not agent_scope_enabled(connection) or self.source(connection) is None:
+            return
+        seen = {session_id}
+        pending = deque([session_id])
+        while pending:
+            parent_id = pending.popleft()
+            self.require(connection, parent_id)
+            remaining = _MAX_MUTATION_SUBTREE - len(seen)
+            children = self._conversations.list_child_conversation_ids_page(
+                parent_id, limit=remaining + 1
+            )
+            if len(children) > remaining or any(child_id in seen for child_id, _ in children):
+                raise OmnigentError(
+                    "The session subtree could not be fully authorized",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            for child_id, _ in children:
+                seen.add(child_id)
+                pending.append(child_id)
+
+    def require_automation(
+        self,
+        connection: HTTPConnection,
+        session_id: str | None,
+        project_id: str | None = None,
+        *,
+        rrule: str | None = None,
+    ) -> bool:
+        """Scoped agents may schedule only a session whose scope can be checked."""
+        restricted = self.source(connection) is not None
+        if session_id is not None:
+            self.require(connection, session_id)
+        elif restricted:
+            # Deferred creation has no persisted origin to enforce when the task fires.
+            raise OmnigentError(
+                "Project-scoped agents can only manage automations that continue a session",
+                code=ErrorCode.FORBIDDEN,
+            )
+
+        if restricted and project_id is not None:
+            self.project_for_create(connection, None, project_id, True)
+        if restricted and rrule is not None:
+            from omnigent.server.scheduled.rrule import is_one_time_rule
+
+            if not is_one_time_rule(rrule):
+                raise OmnigentError(
+                    "Project-scoped agents can only edit one-time automations "
+                    "for an existing session; "
+                    "ask the owner to manage recurring automations",
+                    code=ErrorCode.FORBIDDEN,
+                )
+        return restricted
+
+    def hidden_ids(self, connection: HTTPConnection, conversations: list[Any]) -> set[str]:
+        if not agent_scope_enabled(connection):
+            return set()
+        cache: dict[str, Any] = {}
+        source = self.source(connection, cache)
+        if source is None:
+            return set()
+        return {
+            conv.id
+            for conv in conversations
+            if not self._own_target(connection, conv, cache) and self.hidden(conv, source, cache)
+        }
+
+    def project_for_create(
+        self,
+        connection: HTTPConnection,
+        parent_id: str | None,
+        project_id: str | None,
+        explicit_project: bool,
+    ) -> str | None:
+        """Resolve the creation project without allowing an agent to change its scope."""
+        if not agent_scope_enabled(connection):
+            return project_id
+        cache: dict[str, Any] = {}
+        if parent_id:
+            self.require(connection, parent_id, "change")
+            parent = self._get(parent_id, cache)
+            lineage = self._lineage(parent, cache) if parent else None
+            if lineage is None:
+                raise OmnigentError(
+                    "The parent's project could not be checked", code=ErrorCode.FORBIDDEN
+                )
+            selected = next((item.project_id for item in lineage if item.project_id), None)
+        else:
+            source = self.source(connection, cache)
+            if source is None:
+                return project_id
+            projects = {project for _, project in source.sessions if project is not None}
+            if source.unresolved or len(projects) != 1:
+                raise OmnigentError(
+                    "A single verified project is required", code=ErrorCode.FORBIDDEN
+                )
+            selected = projects.pop()
+        if explicit_project and (project_id or None) != selected:
+            raise OmnigentError(
+                "Agent-created sessions stay in their source project", code=ErrorCode.FORBIDDEN
+            )
+        return selected
+
+    def require_events(
+        self, connection: HTTPConnection, session_id: str, events: Sequence[Any]
+    ) -> None:
+        """Authorize all event targets before any entry in a batch runs."""
+        from omnigent.server.routes._sessions.common import _RUNNER_SESSION_EVENT_TYPES
+
+        checked: set[tuple[str, SessionOperation]] = set()
+        for event in events:
+            event_type = event.type
+            operation: SessionOperation = (
+                "own"
+                if event_type in _RUNNER_SESSION_EVENT_TYPES
+                or event_type == "external_btw_dismiss"
+                else "change"
+            )
+            checks = [(session_id, operation)]
+            # A superseded report only redirects readers; it never changes its target.
+            if event_type == "external_session_superseded":
+                target = event.data.get("target_conversation_id")
+                if isinstance(target, str):
+                    checks.append((target, "read"))
+            for target, operation in checks:
+                if (target, operation) not in checked:
+                    self.require(connection, target, operation)
+                    checked.add((target, operation))
+
+    def dependency(self) -> Callable[[HTTPConnection], Awaitable[None]]:
+        async def refuse_other_project_session(connection: HTTPConnection) -> None:
+            if not agent_scope_enabled(connection):
+                return
+            if self._auth_provider is not None and self._owner(connection) is None:
+                return  # Preserve the route's authentication response before scope lookup.
+            session_id = connection.path_params.get("session_id") or connection.path_params.get(
+                "source_id"
+            )
+            if not isinstance(session_id, str):
+                return
+            path = connection.url.path
+            method = connection.scope.get("method")
+            if (
+                method == "PATCH"
+                and isinstance(connection, Request)
+                and path.rstrip("/").endswith(session_id)
+            ):
+                try:
+                    body = await connection.json()
+                except ValueError:
+                    return  # Leave malformed bodies to the route's request validation.
+                if isinstance(body, dict) and {
+                    "project_id",
+                    "nest_source_id",
+                    "runner_id",
+                }.intersection(body):
+                    await asyncio.to_thread(self.require, connection, session_id, "read")
+                    raise OmnigentError(
+                        "Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN
+                    )
+            if method == "POST" and path.endswith("/events"):
+                return  # Parsed events are authorized together by the handler.
+            operation: SessionOperation = "read" if method in {"GET", "HEAD"} else "change"
+            if method == "POST" and path.endswith(
+                ("/mcp", "/policies/evaluate", "/hooks/route-turn", "/recovery/admit")
+            ):
+                operation = "own"
+            elif connection.scope["type"] == "websocket":
+                operation = (
+                    "read"
+                    if connection.query_params.get("read_only", "").lower()
+                    in {"true", "1", "yes", "on"}
+                    else "change"
+                )
+            elif method == "POST" and "/workspace/" in path:
+                from omnigent.host.workspace_methods import (
+                    NON_PULL_REQUEST_METHODS,
+                    WORKSPACE_METHODS,
+                )
+
+                workspace_method = connection.path_params.get("method")
+                described = (
+                    WORKSPACE_METHODS.get(workspace_method)
+                    if isinstance(workspace_method, str)
+                    else None
+                )
+                if described and (
+                    described.no_side_effects or workspace_method in NON_PULL_REQUEST_METHODS
+                ):
+                    operation = "read"
+            elif (
+                method == "POST"
+                and path.endswith("/browser/action_request")
+                and isinstance(connection, Request)
+            ):
+                try:
+                    body = await connection.json()
+                except ValueError:
+                    return  # Leave malformed bodies to the route's request validation.
+                if (
+                    isinstance(body, dict)
+                    and isinstance(body.get("action"), str)
+                    and body["action"] in {"snapshot", "screenshot"}
+                ):
+                    operation = "read"
+            await asyncio.to_thread(self.require, connection, session_id, operation)
+
+        return refuse_other_project_session
+
+
+async def visible_sessions(
+    connection: HTTPConnection, rows: list[Conversation]
+) -> list[Conversation]:
+    """Filter child rows before any content lookup or response serialization."""
+    if not agent_scope_enabled(connection):
+        return rows
+    hidden = await asyncio.to_thread(
+        connection.app.state.agent_session_scope.hidden_ids, connection, rows
+    )
+    return [row for row in rows if row.id not in hidden]
+
+
+async def require_session_scope(
+    connection: Any, session_id: str, operation: SessionOperation = "change"
+) -> None:
+    """Apply the same policy to session IDs that are not in a route's path."""
+    if agent_scope_enabled(connection):
+        connection = _scope_connection(connection)
+        await asyncio.to_thread(
+            connection.app.state.agent_session_scope.require, connection, session_id, operation
+        )
+
+
+async def require_automation_scope(
+    connection: HTTPConnection,
+    session_id: str | None,
+    project_id: str | None = None,
+    *,
+    rrule: str | None = None,
+) -> bool:
+    """Check a scheduled target, including tasks that would create a new session."""
+    if agent_scope_enabled(connection):
+        return await asyncio.to_thread(
+            connection.app.state.agent_session_scope.require_automation,
+            connection,
+            session_id,
+            project_id,
+            rrule=rrule,
+        )
+    return False
+
+
+async def scope_session_create(connection: HTTPConnection, body: Any) -> None:
+    """Apply the creation rule to either JSON or multipart metadata."""
+    if agent_scope_enabled(connection):
+        explicit_project = "project_id" in body.model_fields_set
+        body.project_id = await asyncio.to_thread(
+            connection.app.state.agent_session_scope.project_for_create,
+            connection,
+            body.parent_session_id or body.sibling_source_id,
+            body.project_id,
+            explicit_project,
+        )
+        if not explicit_project:
+            # Execution children follow their parent's filing when it changes.
+            if body.parent_session_id:
+                body.project_id = None
+            body.model_fields_set.discard("project_id")
+
+
+def _scope_connection(context: Any) -> HTTPConnection:
+    """Preserve an authenticated internal dispatch's identity for origin verification."""
+    if isinstance(context, HTTPConnection):
+        return context
+    return HTTPConnection(
+        {
+            "type": "http",
+            "app": context.app,
+            "headers": context.headers.raw,
+            "client": None,
+            "agent_scope_owner": context.user_id,
+            "agent_scope_runner_id": getattr(context, "runner_id", None),
+        }
+    )
+
+
+async def require_session_events(connection: Any, session_id: str, events: Sequence[Any]) -> None:
+    """Check parsed events at both the HTTP and internal dispatch boundaries."""
+    if agent_scope_enabled(connection):
+        connection = _scope_connection(connection)
+        await asyncio.to_thread(
+            connection.app.state.agent_session_scope.require_events, connection, session_id, events
+        )

@@ -277,6 +277,20 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
   launch_failed: { stage: "Launch", reason: "The agent session failed to launch." },
   startup_expired: { stage: "Startup", reason: "The run stopped before the agent started." },
   incomplete: { stage: "Running", reason: "The agent stopped reporting before the run finished." },
+  retry_superseded: {
+    stage: "Retry",
+    reason: "The automation's next run came due before this retry started.",
+  },
+  task_paused: { stage: "Schedule", reason: "The automation was paused before this run started." },
+  retry_cancelled: {
+    stage: "Retry",
+    reason: "The automation's retries were turned off or reduced before this retry started.",
+  },
+  previous_run_active: { stage: "Schedule", reason: "The previous run was still going." },
+  queue_full: {
+    stage: "Schedule",
+    reason: "Another run was already queued behind the previous run.",
+  },
 };
 
 /**
@@ -338,7 +352,9 @@ const MONTH_NAMES = [
  * formatter doesn't special-case, so a valid-but-unusual rule still renders
  * something readable rather than blank.
  */
-export function describeSchedule(rrule: string, timezone?: string): string {
+export function describeSchedule(rrule: string | null, timezone?: string): string {
+  // The server withholds a trigger automation's rule when it decides when the trigger polls.
+  if (rrule === null) return "";
   const rule = tryParse(rrule);
   if (!rule) return rrule;
   const o = rule.origOptions;
@@ -520,10 +536,11 @@ function dayLabelList(days: number[]): string {
  * `python-dateutil` evaluation localizes the rule.
  */
 export function nextRunAtMs(
-  rrule: string,
+  rrule: string | null,
   timezone: string,
   now: Date = new Date(),
 ): number | null {
+  if (rrule === null) return null;
   const base = tryParse(rrule);
   if (!base) return null;
   // rrule's `.after` treats the DTSTART/occurrences as UTC-naive wall times.

@@ -514,6 +514,37 @@ describe("FilesPanel on an asleep sandbox", () => {
   });
 });
 
+describe("FilesPanel while its sandbox launches", () => {
+  afterEach(() => {
+    sandboxStarting = false;
+  });
+
+  it.each([true, false])(
+    "says the sandbox is starting instead of the failed environment read (flatView=%s)",
+    (flatView) => {
+      sandboxStarting = true;
+      renderPanel({
+        conversationId: "conv_launching",
+        flatView,
+        files: [],
+        listsLoaded: false,
+        environment: { data: undefined, isLoading: false, isError: true, error: new Error("409 ") },
+      });
+
+      expect(screen.getByRole("status")).toHaveTextContent("Starting sandbox…");
+      expect(screen.queryByText(/Failed to load/)).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps showing a list that loaded while the sandbox starts", () => {
+    sandboxStarting = true;
+    renderPanel({ conversationId: "conv_launching", files: [file("README.md")] });
+
+    expect(screen.getByText("README.md")).toBeInTheDocument();
+    expect(screen.queryByText("Starting sandbox…")).not.toBeInTheDocument();
+  });
+});
+
 describe("FilesPanel scope (fixed by the caller's Files/Changes tab)", () => {
   it("does not enable the root filesystem listing while showing Changed files", () => {
     renderPanel({

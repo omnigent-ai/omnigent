@@ -72,24 +72,42 @@ def clean_env(tmp_path, monkeypatch: pytest.MonkeyPatch):
     return tmp_path
 
 
-@pytest.mark.skipif(os.name == "nt", reason="directory symlinks require POSIX test support")
+@pytest.mark.parametrize(
+    "configured",
+    [
+        pytest.param(
+            "alias",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="directory symlinks require POSIX test support"
+            ),
+        ),
+        pytest.param(None, id="unset"),
+        pytest.param("", id="empty"),
+    ],
+)
 def test_claude_user_settings_sources_include_alias_and_target(
-    clean_env: Path, monkeypatch: pytest.MonkeyPatch
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch, configured: str | None
 ) -> None:
     workspace = clean_env / "workspace"
     workspace.mkdir()
-    config = clean_env / "parent-config"
+    config = clean_env / ("parent-config" if configured == "alias" else ".claude")
     config.mkdir()
     (config / "settings.json").write_text('{"env":{"ANTHROPIC_AUTH_TOKEN":"parent-only"}}')
-    (workspace / "alias").symlink_to(config, target_is_directory=True)
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "alias")
+    selected = workspace / "alias" if configured == "alias" else config
+    if configured == "alias":
+        selected.symlink_to(config, target_is_directory=True)
+    (workspace / "settings.json").write_text('{"env":{"ANTHROPIC_AUTH_TOKEN":"cwd-only"}}')
+    if configured is None:
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", configured)
 
     settings, sources = ambient.read_claude_user_settings_with_sources(str(workspace))
 
     assert settings == {"env": {"ANTHROPIC_AUTH_TOKEN": "parent-only"}}
     assert set(sources) == {
-        workspace / "alias",
-        workspace / "alias" / "settings.json",
+        selected,
+        selected / "settings.json",
         config,
         config / "settings.json",
     }
@@ -585,6 +603,7 @@ def test_codex_config_provider_transport_reads_base_url_and_auth(
     from omnigent.onboarding.ambient import (
         _codex_config_path,
         codex_config_provider_transport,
+        codex_config_uses_databricks_gateway,
     )
 
     _write_codex_config(
@@ -601,6 +620,37 @@ def test_codex_config_provider_transport_reads_base_url_and_auth(
     )
     assert transport.auth_refresh_interval_ms == refresh_interval
     assert transport.auth_timeout_ms == timeout
+
+    config_path = _codex_config_path()
+    assert codex_config_uses_databricks_gateway(config_path, "Databricks")
+    config_path.write_text(
+        config_path.read_text().replace("model_providers.Databricks", "model_providers.openai")
+    )
+    assert not codex_config_uses_databricks_gateway(config_path, "openai")
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        pytest.param("https://gateway.example.com/codex/v1", id="unrelated-endpoint"),
+        pytest.param("https://workspace.ai-gateway.example.test/anthropic", id="wrong-surface"),
+        pytest.param("http://workspace.ai-gateway.example.test/codex/v1", id="http"),
+        pytest.param("https://[invalid/codex/v1", id="malformed-url"),
+    ],
+)
+def test_codex_config_rejects_incompatible_gateway(
+    clean_env: Path, endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    _write_codex_config(
+        clean_env,
+        f'[model_providers.Databricks]\nbase_url = "{endpoint}"\n',
+    )
+    assert not ambient.codex_config_uses_databricks_gateway(
+        ambient._codex_config_path(), "Databricks"
+    )
 
 
 def test_codex_config_provider_transport_missing_table_returns_none(clean_env) -> None:

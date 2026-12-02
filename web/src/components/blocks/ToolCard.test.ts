@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { RenderItem } from "@/lib/renderItems";
@@ -117,6 +118,114 @@ describe("getOutputPreview", () => {
     expect(expanded.text).toBe(output);
     expect(expanded.isTruncated).toBe(false);
   });
+});
+
+describe("Tool collapsible presence", () => {
+  it.each(["card", "summary"])(
+    "mounts %s content on keyboard open and retains it through the exit animation",
+    async (kind) => {
+      const computedStyle = window.getComputedStyle.bind(window);
+      const styleSpy = vi.spyOn(window, "getComputedStyle").mockImplementation((element) => {
+        const styles = computedStyle(element);
+        if (
+          !(element instanceof HTMLElement) ||
+          element.getAttribute("data-slot") !== "collapsible-content"
+        )
+          return styles;
+        // Model live computed styles: jsdom snapshots `display` at the hidden mount,
+        // and animation names must follow data-state and Radix's inline suppression.
+        return new Proxy(styles, {
+          get(target, property) {
+            if (property === "animationName") {
+              if (element.style.animationName === "none") return "none";
+              return element.getAttribute("data-state") === "closed" ? "exit" : "enter";
+            }
+            if (property === "display") return "block";
+            const value = Reflect.get(target, property);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      });
+      onTestFinished(() => styleSpy.mockRestore());
+      const tool = createElement(ToolCard, {
+        name: "custom_tool",
+        arguments: {},
+        output: "tool result",
+        state: "output-available",
+      });
+      const summary = createElement(ToolGroupSummary, {
+        tools: [
+          {
+            kind: "native_tool",
+            itemId: "tool_1",
+            toolType: "custom_tool",
+            label: "Custom tool",
+            data: {},
+          },
+        ],
+      });
+      const { container } = render(
+        createElement(TooltipProvider, null, kind === "card" ? tool : summary),
+      );
+      const trigger = container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!;
+      expect(trigger).not.toHaveAttribute("aria-controls");
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(container.querySelector('[data-slot="collapsible-content"]')).toBeNull();
+
+      const user = userEvent.setup();
+      await user.tab();
+      expect(trigger).toHaveFocus();
+      await user.keyboard("{Enter}");
+      const contentId = trigger.getAttribute("aria-controls")!;
+      expect(contentId).toBeTruthy();
+      const body = document.getElementById(contentId)!;
+      expect(body).toBeVisible();
+      expect(body).not.toBeEmptyDOMElement();
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      // The first open must play the fade-in: Radix suppresses the enter
+      // animation with an inline animation-name when a body mounts already open.
+      expect(body.style.animationName).not.toBe("none");
+      // Model the browser's frame between open and close: Radix lifts its
+      // mount-open suppression on the first animation frame, and the enter
+      // animation starts. Radix registered its rAF first, so it runs before ours.
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+      fireEvent(
+        body,
+        Object.assign(new Event("animationstart", { bubbles: true }), { animationName: "enter" }),
+      );
+
+      await user.keyboard(" ");
+      expect(trigger).toHaveFocus();
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(body).toHaveAttribute("data-state", "closed");
+      expect(body).not.toHaveAttribute("hidden");
+      expect(body).not.toBeEmptyDOMElement();
+      fireEvent(
+        body,
+        Object.assign(new Event("animationend", { bubbles: true }), { animationName: "exit" }),
+      );
+      expect(document.getElementById(contentId)).toBe(body);
+      expect(body).toHaveAttribute("hidden");
+      expect(body).toBeEmptyDOMElement();
+      // Collapsed again: aria-controls must never reference a missing id.
+      const controls = trigger.getAttribute("aria-controls");
+      expect(controls === null || document.getElementById(controls) !== null).toBe(true);
+
+      await user.keyboard("{Enter}");
+      expect(document.getElementById(contentId)).toBe(body);
+      expect(body).toBeVisible();
+      expect(trigger).toHaveAttribute("aria-controls", contentId);
+      // The reopen reuses the retained body, so its animation must be live too.
+      expect(body.style.animationName).not.toBe("none");
+      if (kind === "card") {
+        expect(body).toHaveTextContent("tool result");
+      } else {
+        expect(body.querySelector('[data-slot="collapsible-trigger"]')).not.toBeNull();
+      }
+    },
+  );
 });
 
 describe("ToolCard rendering", () => {
