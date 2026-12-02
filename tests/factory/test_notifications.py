@@ -15,7 +15,12 @@ import pytest
 from sqlalchemy import delete
 
 from omnigent.db.account_authority import current_account_user
-from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id, workspace_scope
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlProjectIdentity,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.entities import Project
 from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
@@ -347,9 +352,15 @@ async def test_off_and_deleted_projects_are_skipped_so_they_cant_fill_the_page(
         for index in range(12):
             board.comment(project, ticket, f"Comment {index}")
     board.factory.settings.update(turned_off.id, actor_user_id=OWNER, changes={"enabled": False})
-    assert SqlAlchemyProjectStore(board.db_uri).delete(deleted.id, user_id=OWNER)
     board.flag_off.add("off@example.com")
     with board.factory.identities._engine.begin() as connection:
+        # Inject orphaned outbox rows; normal deletion refuses to leave tickets behind.
+        removed = connection.execute(
+            delete(SqlProject).where(
+                SqlProject.workspace_id == current_workspace_id(), SqlProject.id == deleted.id
+            )
+        )
+        assert removed.rowcount == 1
         connection.execute(
             delete(SqlProjectIdentity).where(
                 SqlProjectIdentity.workspace_id == current_workspace_id(),
