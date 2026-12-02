@@ -1777,21 +1777,27 @@ async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
     )
     assert created.status_code == 201, created.text
     url = f"/v1/sessions/{created.json()['id']}"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    # Claude rejects these permission/approval modes but permits saved launch args and labels.
+    expected_statuses = [400, 400, 400, 400, 200, 200, 200]
     with recorded_statements(db_uri) as statements:
-        responses = [
-            await client.patch(url, json=edit, headers=HEADERS) for edit in APPROVAL_SKIPPING_EDITS
-        ]
-    # Whatever each edit answers, it isn't the role refusal, and no Factory table is read.
-    assert all("Factory role" not in response.text for response in responses)
+        for edit, expected_status in zip(APPROVAL_SKIPPING_EDITS, expected_statuses, strict=True):
+            before = conversations.get_conversation(created.json()["id"])
+            assert before is not None
+            response = await client.patch(url, json=edit, headers=HEADERS)
+            assert response.status_code == expected_status, (edit, response.text)
+            assert "Factory role" not in response.text
+            saved = conversations.get_conversation(before.id)
+            if expected_status == 400:
+                assert saved == before
+            else:
+                assert saved is not None
+                assert saved.terminal_launch_args == edit.get(
+                    "terminal_launch_args", before.terminal_launch_args
+                )
+                assert saved.labels == {**before.labels, **edit.get("labels", {})}
     assert not [s for s in statements if "project_identit" in s or "project_ticket" in s]
     assert not [s for s in statements if "project_shares" in s or "beta_factory" in s]
-    flagged = await client.patch(
-        url, json={"terminal_launch_args": ["--dangerously-skip-permissions"]}, headers=HEADERS
-    )
-    assert flagged.status_code == 200, flagged.text
-    session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
-    assert session is not None
-    assert session.terminal_launch_args == ["--dangerously-skip-permissions"]
 
 
 @pytest.mark.parametrize("layer", ["project", "identity", "spec"])
