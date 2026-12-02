@@ -10,6 +10,24 @@ const dns = require("node:dns");
 // javascript:, ...) is a privileged surface or code channel and is rejected.
 const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
 
+// Schemes the browser handles itself; any other scheme belongs to an OS app.
+const BROWSER_SCHEMES = new Set([
+  ...ALLOWED_SCHEMES,
+  "about:",
+  "blob:",
+  "chrome:",
+  "chrome-extension:",
+  "chrome-untrusted:",
+  "data:",
+  "devtools:",
+  "file:",
+  "filesystem:",
+  "javascript:",
+  "view-source:",
+  "ws:",
+  "wss:",
+]);
+
 // Exact loopback hosts an eligible context may open without an IP check; its
 // `*.localhost` subdomains must also connect to loopback (isAgentConnectionAllowed).
 // Other loopback spellings and DNS names that resolve to loopback stay blocked.
@@ -190,6 +208,23 @@ function isLoopbackPreviewUrl(url) {
 function isLoopbackAddress(address) {
   const canonical = canonicalAddress(address);
   return canonical === "0:0:0:0:0:0:0:1" || (canonical?.startsWith("127.") ?? false);
+}
+
+/**
+ * The scheme of a URL an OS app opens (`com-okta-authenticator:`, `zoommtg:`),
+ * or null for web, browser-internal and unparseable URLs.
+ *
+ * @param {string} url
+ * @returns {string | null} The scheme including its colon.
+ */
+function externalAppScheme(url) {
+  let protocol;
+  try {
+    protocol = new URL(url).protocol;
+  } catch {
+    return null;
+  }
+  return BROWSER_SCHEMES.has(protocol) ? null : protocol;
 }
 
 /**
@@ -374,6 +409,7 @@ async function isProxyAddress(ip, pacResult, resolveHost) {
 
 module.exports = {
   isAgentNavigationAllowed,
+  externalAppScheme,
   checkAgentNavigation,
   isAgentConnectionAllowed,
   isProxyAddress,

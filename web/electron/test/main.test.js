@@ -2696,6 +2696,68 @@ describe("browser permission wiring", () => {
     });
   }
 
+  it("asks before the visible Browser tab page opens an app link", async () => {
+    const h = loadNavigationHarness({ registerFallbacks: false, realBrowserRegistry: true });
+    try {
+      h.win.isVisible = () => true;
+      h.win.isMinimized = () => false;
+      h.electron.session.fromPartition = () => ({
+        setPermissionRequestHandler() {},
+        setPermissionCheckHandler() {},
+        webRequest: { onBeforeRequest() {}, onBeforeSendHeaders() {}, onHeadersReceived() {} },
+      });
+      h.electron.createWebContentsView = () => {
+        const wc = Object.assign(new EventEmitter(), {
+          ipc: new EventEmitter(),
+          getURL: () => "https://login.example/verify",
+          setWindowOpenHandler() {},
+          loadURL() {},
+        });
+        return { webContents: wc, setVisible() {}, setBounds() {}, getBounds: () => ({}) };
+      };
+      const dialogs = [];
+      let response = 0;
+      h.electron.dialog.showMessageBox = async (parent, options) => {
+        dialogs.push({ parent, options });
+        return { response, checkboxChecked: false };
+      };
+      const opened = [];
+      h.electron.shell.openExternal = async (url) => opened.push(url);
+      const appLink = "com-okta-authenticator:/deviceChallenge?challengeRequest=abc";
+      const registry = h.api.createBrowserRegistryForWindow(h.win);
+      const pane = registry.openOrNavigate("a", "https://login.example/verify", undefined, {
+        agent: true,
+      }).entry.view.webContents;
+      const clickAndLaunch = async () => {
+        pane.emit("input-event", {}, { type: "mouseDown" });
+        pane.emit("will-frame-navigate", { url: appLink, isMainFrame: false, preventDefault() {} });
+        await new Promise(setImmediate);
+      };
+
+      await clickAndLaunch();
+      assert.equal(dialogs.length, 0, "a detached pane cannot prompt");
+      registry.setActive("a");
+      await clickAndLaunch();
+      assert.equal(dialogs.length, 1);
+      const [{ parent, options }] = dialogs;
+      assert.equal(parent, h.win);
+      assert.deepEqual([...options.buttons], ["Cancel", "Open"]);
+      assert.equal(options.defaultId, 0);
+      assert.equal(options.message, "Open this com-okta-authenticator link?");
+      assert.equal(options.detail, `https://login.example wants to open:\n\n${appLink}`);
+      assert.equal(options.checkboxLabel, undefined, "Browser tab sites get no Always allow");
+      assert.equal(options.signal.aborted, false);
+      assert.deepEqual(opened, [], "Cancel opens nothing");
+
+      response = 1;
+      await clickAndLaunch();
+      await new Promise(setImmediate);
+      assert.deepEqual(opened, [appLink]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it("leaves WebAuthn in Windows Browser tabs to the system dialog", () => {
     const h = loadNavigationHarness({
       registerFallbacks: false,

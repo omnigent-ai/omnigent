@@ -3886,18 +3886,13 @@ async function confirmExternalProtocol(win, url, scheme) {
     void shell.openExternal(url);
     return;
   }
-  const requester = originOf(win.webContents.getURL());
-  const { response, checkboxChecked } = await dialog.showMessageBox(win, {
-    type: "warning",
-    buttons: ["Cancel", "Open"],
-    defaultId: 0, // Cancel is the safe default
-    cancelId: 0,
-    message: `Open this ${scheme.slice(0, -1)} link?`,
-    detail: `${requester ?? "This page"} wants to open:\n\n${url}`,
+  const { response, checkboxChecked } = await showExternalProtocolDialog(win, {
+    url,
+    scheme,
+    requester: originOf(win.webContents.getURL()),
     checkboxLabel: onPinnedServer
       ? `Always allow ${scheme.slice(0, -1)} links from ${new URL(pinned).host}`
       : undefined,
-    checkboxChecked: false,
   });
   if (response !== 1) return;
   if (checkboxChecked && onPinnedServer) {
@@ -3910,6 +3905,35 @@ async function confirmExternalProtocol(win, url, scheme) {
     saveSettings(settings);
   }
   void shell.openExternal(url);
+}
+
+function showExternalProtocolDialog(win, { url, scheme, requester, checkboxLabel, signal }) {
+  return dialog.showMessageBox(win, {
+    type: "warning",
+    buttons: ["Cancel", "Open"],
+    defaultId: 0, // Cancel is the safe default
+    cancelId: 0,
+    message: `Open this ${scheme.slice(0, -1)} link?`,
+    detail: `${requester ?? "This page"} wants to open:\n\n${url}`,
+    checkboxLabel,
+    checkboxChecked: false,
+    signal,
+  });
+}
+
+/**
+ * Ask before a Browser tab page hands a URL to an OS app (Okta Verify, Zoom).
+ * Pages there are arbitrary sites, so the pinned server's "Always allow" grants
+ * never apply. An aborted `signal` closes the dialog as cancelled.
+ */
+async function confirmBrowserViewProtocol(win, { url, scheme, origin, signal }) {
+  const { response } = await showExternalProtocolDialog(win, {
+    url,
+    scheme,
+    requester: origin,
+    signal,
+  });
+  if (response === 1) void shell.openExternal(url);
 }
 
 /**
@@ -4879,6 +4903,8 @@ function createBrowserRegistryForWindow(win) {
     },
     copyTextToClipboard: (text) => clipboard.writeText(text),
     openUrlExternal: (url) => void shell.openExternal(url),
+    confirmExternalProtocol: ({ webContents, ...request }) =>
+      canPrompt(webContents) ? confirmBrowserViewProtocol(win, request) : undefined,
     showContextMenu: (items) => {
       Menu.buildFromTemplate(items).popup({ window: win });
     },

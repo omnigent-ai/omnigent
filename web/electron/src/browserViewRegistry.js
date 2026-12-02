@@ -20,6 +20,7 @@
 const { randomUUID } = require("node:crypto");
 const {
   checkAgentNavigation,
+  externalAppScheme,
   isAgentConnectionAllowed,
   isAgentNavigationAllowed,
   isDirectOnly,
@@ -39,6 +40,16 @@ const {
 
 // Each view is a separate renderer process; the cap bounds memory per window.
 const DEFAULT_CAP = 20;
+
+// The frame that started a navigation, else the tab's page; an opaque origin stays unnamed.
+function navigationOrigin(event, wc) {
+  try {
+    const origin = event?.initiator ? event.initiator.origin : new URL(wc.getURL()).origin;
+    return origin && origin !== "null" ? origin : null;
+  } catch {
+    return null;
+  }
+}
 
 // Map WebSocket handshakes onto the HTTP URL rules.
 function httpUrlForWebSocket(url) {
@@ -103,6 +114,8 @@ function createBrowserViewRegistry({
   copyTextToClipboard = () => {}, // (text) => clipboard.writeText(text)
   showContextMenu = () => {}, // (items) => Menu.buildFromTemplate(items).popup(...)
   onSuppressionChange = () => {}, // dismiss shell-owned UI when an overlay hides the pane
+  // ({ webContents, url, scheme, origin, signal }) => ask before an OS app opens a page's link.
+  confirmExternalProtocol = () => {},
   allowsLocalhost: contextAllowsLocalhost = () => false,
   // (hostname, partition) => Promise<string[]> for the agent DNS check, and
   // (url, partition) => Promise<string> ("DIRECT" or a PAC-style proxy list).
@@ -224,6 +237,9 @@ function createBrowserViewRegistry({
       // Enables navigation guards; renderer IPC always sets it.
       navigationPolicyEnforced: false,
       agentContext: null,
+      // One app-link prompt per document or user input, so a page cannot repeat prompts.
+      externalProtocolArmed: true,
+      externalProtocolPrompt: null,
       // Design-mode listeners + webContents, set by browserIpc's enable handler
       // and cleared on disable/close (console-message forwarder + native-gesture
       // tracker). Null until design mode is enabled for this entry.
@@ -259,6 +275,7 @@ function createBrowserViewRegistry({
     installWindowOpenPolicy(entry);
     attachViewContextMenu(entry);
     attachAgentNavGuard(conversationId, entry);
+    attachExternalProtocolArming(entry);
     attachRecentSessionInput(entry);
     return { ok: true, entry, created: true };
   }
@@ -361,6 +378,7 @@ function createBrowserViewRegistry({
         });
         // Lets agent history navigation report the block.
         if (event?.isMainFrame !== false) entry.agentNavBlockedError = verdict.error;
+        offerExternalProtocol(entry, event, targetUrl);
       }
     };
     wc.on("will-navigate", (event, targetUrl) => {
@@ -373,6 +391,48 @@ function createBrowserViewRegistry({
     wc.on("will-frame-navigate", (event) => {
       // will-frame-navigate passes a single event whose `.url` is the target.
       guard(event, event && event.url);
+    });
+  }
+
+  // The view never loads an app link, but the user may still open it in its app.
+  function offerExternalProtocol(entry, event, url) {
+    const scheme = externalAppScheme(url);
+    if (scheme === null || !entry.externalProtocolArmed) return;
+    entry.externalProtocolArmed = false;
+    entry.externalProtocolPrompt?.abort();
+    const prompt = new AbortController();
+    entry.externalProtocolPrompt = prompt;
+    const wc = entry.view.webContents;
+    void Promise.resolve()
+      .then(() =>
+        confirmExternalProtocol({
+          webContents: wc,
+          url,
+          scheme,
+          origin: navigationOrigin(event, wc),
+          signal: prompt.signal,
+        }),
+      )
+      .catch(() => {})
+      .finally(() => {
+        if (entry.externalProtocolPrompt === prompt) entry.externalProtocolPrompt = null;
+      });
+  }
+
+  // Like Chrome, a page needs a new document or the user's click or key press to ask again.
+  function attachExternalProtocolArming(entry) {
+    const wc = entry.view && entry.view.webContents;
+    if (!wc || typeof wc.on !== "function") return;
+    wc.on("input-event", (_event, input) => {
+      if (agentInputInFlight(wc)) return;
+      const type = input && input.type;
+      if (type === "mouseDown" || type === "keyDown" || type === "rawKeyDown") {
+        entry.externalProtocolArmed = true;
+      }
+    });
+    wc.on("did-navigate", () => {
+      entry.externalProtocolPrompt?.abort();
+      entry.externalProtocolArmed = true;
     });
   }
 
@@ -826,6 +886,7 @@ function createBrowserViewRegistry({
       entry.designModeWebContents = null;
     }
     entry.boundsController.clear();
+    entry.externalProtocolPrompt?.abort();
     try {
       entry.view.webContents.close();
     } catch {

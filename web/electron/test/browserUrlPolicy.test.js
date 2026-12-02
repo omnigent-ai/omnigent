@@ -11,6 +11,7 @@ const assert = require("node:assert/strict");
 
 const {
   checkAgentNavigation,
+  externalAppScheme,
   isAgentConnectionAllowed,
   isAgentNavigationAllowed,
   isDirectOnly,
@@ -390,6 +391,34 @@ describe("browserUrlPolicy — loopback preview URLs", () => {
       undefined,
     ]) {
       assert.equal(isLoopbackPreviewUrl(url), false, String(url));
+    }
+  });
+});
+
+describe("browserUrlPolicy — external app links", () => {
+  it("names the scheme of a URL only an OS app opens", () => {
+    assert.equal(
+      externalAppScheme("com-okta-authenticator:/deviceChallenge?challengeRequest=x"),
+      "com-okta-authenticator:",
+    );
+    assert.equal(externalAppScheme("zoommtg://example.com/join?confno=1"), "zoommtg:");
+    assert.equal(externalAppScheme("mailto:user@example.com"), "mailto:");
+    for (const url of [
+      "https://example.com/",
+      "http://example.com/",
+      "ws://example.com/",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "data:text/html,hi",
+      "blob:https://example.com/uuid",
+      "about:blank",
+      "chrome://settings",
+      "devtools://devtools/bundled/inspector.html",
+      "view-source:https://example.com/",
+      "not a url",
+      undefined,
+    ]) {
+      assert.equal(externalAppScheme(url), null, String(url));
     }
   });
 });
