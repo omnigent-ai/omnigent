@@ -7,6 +7,7 @@ import base64
 import contextlib
 import json
 import os
+import shlex
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -7408,6 +7409,10 @@ def test_forwarder_streams_codex_command_output_before_completed_item(tmp_path: 
         ("/bin/bash -lc \"ls -la ~ && echo \\\\\"'$done'", "ls -la ~ && echo \\$done"),
         ("/bin/bash -lc 'for i in 1 2; do\n  echo $i\ndone'", "for i in 1 2; do\n  echo $i\ndone"),
         ("pwsh -NoProfile -Command ls", "pwsh -NoProfile -Command ls"),
+        ("  '/bin/ba'sh '-l'c 'echo '\"hi\"  ", "echo hi"),
+        ("/bin/bash -lc ''", ""),
+        ("/bin/bash -lc 'unterminated", "/bin/bash -lc 'unterminated"),
+        ("/bin/bash -lc 'echo hi' extra", "/bin/bash -lc 'echo hi' extra"),
     ],
 )
 def test_user_shell_command_recovers_the_typed_command(
@@ -7421,10 +7426,31 @@ def test_user_shell_command_recovers_the_typed_command(
 
 
 @pytest.mark.parametrize("live", [True, False], ids=["live", "resume-backfill"])
+@pytest.mark.parametrize(
+    "typed_command",
+    [
+        pytest.param("gcloud auth list", id="short"),
+        pytest.param("printf '%s\\n' '" + "x" * 200_000 + "'", id="long-literal"),
+        pytest.param("cat <<'EOF'\n" + "x" * 200_000 + "\nEOF", id="long-heredoc"),
+        pytest.param("printf '%s\\n' " + shlex.quote("a'b\"c\\" * 30_000), id="long-quotes"),
+    ],
+)
 def test_forwarder_mirrors_user_shell_command_as_terminal_command(
-    tmp_path: Path, live: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool, typed_command: str
 ) -> None:
     """A ``thread/shellCommand`` run is a terminal command, not a model tool call."""
+    if len(typed_command) > 100_000:
+
+        def reject_character_parser(command: str) -> list[str]:
+            pytest.fail("Large shell input must not use per-character shlex token concatenation")
+
+        monkeypatch.setattr(
+            codex_native_forwarder,
+            "shlex",
+            SimpleNamespace(split=reject_character_parser),
+            raising=False,
+        )
+
     write_bridge_state(
         tmp_path,
         CodexNativeBridgeState(
@@ -7439,7 +7465,7 @@ def test_forwarder_mirrors_user_shell_command_as_terminal_command(
     started_item = {
         "type": "commandExecution",
         "id": "shell_1",
-        "command": "/bin/bash -lc 'gcloud auth list'",
+        "command": shlex.join(["/bin/bash", "-lc", typed_command]),
         "cwd": "/repo",
         "source": "userShell",
         "status": "inProgress",
@@ -7494,7 +7520,7 @@ def test_forwarder_mirrors_user_shell_command_as_terminal_command(
     assert [payload["data"] for payload in posted] == [
         {
             "item_type": "terminal_command",
-            "item_data": {"kind": "input", "input": "gcloud auth list"},
+            "item_data": {"kind": "input", "input": typed_command},
             "response_id": "codex_turn_123",
             "source_id": "thread_123:turn_123:shell_1:input",
         },
