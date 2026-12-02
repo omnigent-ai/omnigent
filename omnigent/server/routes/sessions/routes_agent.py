@@ -112,6 +112,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.permission_store import PermissionStore
 
 # User-Agent products of Omnigent clients that read bundles as written (see agent/contents).
@@ -310,6 +311,16 @@ def register_agent_routes(
             raise OmnigentError(
                 "Agent bundle not found in artifact store",
                 code=ErrorCode.INTERNAL_ERROR,
+            )
+        if conv.labels.get(PROJECT_IDENTITY_LABEL_KEY):
+            from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
+
+            await asyncio.to_thread(
+                require_cached_agent_keeps_approval,
+                agent_cache,
+                agent,
+                "This identity",
+                sub_agent_name=conv.sub_agent_name,
             )
         if redacted:
             bundle_bytes = await asyncio.to_thread(
@@ -510,6 +521,11 @@ def register_agent_routes(
                 f"name '{agent.name}'; name is immutable",
                 code=ErrorCode.INVALID_INPUT,
             )
+
+        if conv.labels.get(PROJECT_IDENTITY_LABEL_KEY):
+            from omnigent.factory.agent_rules import require_spec_keeps_approval
+
+            require_spec_keeps_approval(spec, "This identity", sub_agent_name=conv.sub_agent_name)
 
         from omnigent.runner.routing import routing_host_id
         from omnigent.server.runtime_compatibility import (
