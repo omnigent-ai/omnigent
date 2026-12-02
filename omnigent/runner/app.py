@@ -3538,6 +3538,7 @@ def create_runner_app(
                 ensure_comment_relay=_ensure_comment_relay_started,
                 rebind_bridge=_rebind_claude_bridge,
                 prepare_codex_pricing=_prepare_codex_pricing,
+                codex_pricing_admitted=launch_pricing.native_reporting_available,
             )
             _launch_pre: Callable[[bool], Awaitable[PreLaunchResult]] | None = None
             _launch_build: (
@@ -6195,6 +6196,11 @@ def create_runner_app(
                     extra={"session_id": _captured_session_id},
                 )
 
+        async def _observe_initial_codex_pricing() -> None:
+            from omnigent.runner.native.orchestration import publish_codex_initial_pricing
+
+            await publish_codex_initial_pricing(session_id, bridge_dir)
+
         try:
             if current is not None and current.bridge_dir == bridge_dir:
                 # Native policy hooks can cache the relay URL/token at startup.
@@ -6210,6 +6216,7 @@ def create_runner_app(
                         policy_client=server_client,
                         session_id=session_id,
                         file_change_observer=_observe_native_file_changes,
+                        initial_codex_pricing=_observe_initial_codex_pricing,
                     )
         except (OSError, RuntimeError):
             _logger.warning(
@@ -9340,6 +9347,7 @@ def create_runner_app(
         _pi_terminal_ensure_locks=_pi_terminal_ensure_locks,
         _publish_event=_publish_event,
         prepare_codex_pricing=_prepare_codex_pricing,
+        codex_pricing_admitted=launch_pricing.native_reporting_available,
         _qwen_terminal_ensure_locks=_qwen_terminal_ensure_locks,
         _rebind_claude_bridge=_rebind_claude_bridge,
         _record_session_claude_launch_config=_record_session_claude_launch_config,

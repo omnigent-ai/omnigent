@@ -138,6 +138,14 @@ class RunnerLaunchPricing:
         )
         return await self._context_for_invocation(session_id, connected)
 
+    def native_reporting_available(self, session_id: str) -> bool:
+        """Only a modern admitted session should install the optional native pricing hook."""
+        return (
+            self._server_client is not None
+            and self._admissions.get(session_id) is not None
+            and self._lifetimes.get(session_id) is not None
+        )
+
     def prepare_native(
         self,
         session_id: str,
@@ -151,8 +159,7 @@ class RunnerLaunchPricing:
         lifetime = self._lifetimes.get(session_id)
         if (
             not isinstance(owner, NativeCodexPricingOwner)
-            or self._server_client is None
-            or self._admissions.get(session_id) is None
+            or not self.native_reporting_available(session_id)
             or lifetime is None
         ):
             return

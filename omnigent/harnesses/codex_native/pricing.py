@@ -184,9 +184,11 @@ class NativeCodexResumeUsageCapture:
     process: _OwnedProcess = field(repr=False)
     candidate: NativeCodexPricingCandidate = field(repr=False)
     _ready: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+    _snapshot_ready: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _observed: bool = field(default=False, init=False, repr=False)
     _started: bool = field(default=False, init=False, repr=False)
     _baseline: NativeCodexUsageBaseline | None = field(default=None, init=False, repr=False)
+    _initial_zero: bool = field(default=False, init=False, repr=False)
 
     def observe(self, message: Mapping[str, object]) -> None:
         """A later usage frame cannot repair an invalid first snapshot or an active turn."""
@@ -199,9 +201,20 @@ class NativeCodexResumeUsageCapture:
         elif message.get("method") == "thread/tokenUsage/updated" and not self._observed:
             self._observed = True
             usage = params.get("tokenUsage")
-            self._baseline = NativeCodexUsageBaseline.from_usage(
-                usage.get("total") if isinstance(usage, dict) else None
+            total = usage.get("total") if isinstance(usage, dict) else None
+            self._baseline = NativeCodexUsageBaseline.from_usage(total)
+            self._initial_zero = isinstance(total, dict) and all(
+                type(total.get(key)) is int and total[key] == 0
+                for key in (
+                    "totalTokens",
+                    "inputTokens",
+                    "cachedInputTokens",
+                    "cacheWriteInputTokens",
+                    "outputTokens",
+                    "reasoningOutputTokens",
+                )
             )
+            self._snapshot_ready.set()
             self._ready.set()
 
     async def wait(self) -> NativeCodexUsageBaseline | None:
@@ -212,6 +225,15 @@ class NativeCodexResumeUsageCapture:
         except TimeoutError:
             return None
         return None if self._started else self._baseline
+
+    async def wait_initial_zero(self) -> NativeCodexUsageBaseline | None:
+        """An active first turn may prove zero, never a nonzero resume boundary."""
+        try:
+            async with asyncio.timeout(1.0):
+                await self._snapshot_ready.wait()
+        except TimeoutError:
+            return None
+        return self._baseline if self._initial_zero else None
 
 
 @dataclass(frozen=True)
@@ -285,6 +307,13 @@ class NativeCodexPricingOwner:
     _resume_captures: dict[str, NativeCodexResumeUsageCapture] = field(
         default_factory=dict, init=False, repr=False
     )
+    _primary_thread_id: str | None = field(default=None, init=False, repr=False)
+    _primary_thread_ready: asyncio.Event = field(
+        default_factory=asyncio.Event, init=False, repr=False
+    )
+    _initial_usage_capture: NativeCodexResumeUsageCapture | None = field(
+        default=None, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         self._initial_process = self.process
@@ -304,6 +333,49 @@ class NativeCodexPricingOwner:
         self._confirmations.clear()
         self._publisher = None
         self._publisher_current = None
+        self._primary_thread_ready.set()
+
+    def bind_primary_thread(self, thread_id: str) -> None:
+        """The runner's original thread discovery fixes the only fresh probe target."""
+        if self._live() and thread_id and self._primary_thread_id is None:
+            self._primary_thread_id = thread_id
+            self._primary_thread_ready.set()
+
+    def _publisher_live(self) -> bool:
+        return (
+            self._live()
+            and self._publisher is not None
+            and self._publisher_session is not None
+            and self._publisher_current is not None
+            and self._publisher_current()
+        )
+
+    async def begin_initial_usage(self) -> NativeCodexResumeUsageCapture | None:
+        """Probe only the admitted original thread, without accepting hook-supplied IDs."""
+        if not self._publisher_live():
+            return None
+        try:
+            async with asyncio.timeout(1.0):
+                await self._primary_thread_ready.wait()
+        except TimeoutError:
+            return None
+        thread_id = self._primary_thread_id
+        if (
+            not self._publisher_live()
+            or thread_id is None
+            or thread_id in self._resume_captures
+            or (self._publisher_session or "", thread_id) in self._usage_modes
+        ):
+            return None
+        capture = self.begin_resume_usage(thread_id)
+        self._initial_usage_capture = capture
+        return capture
+
+    def end_initial_usage(self, capture: NativeCodexResumeUsageCapture) -> None:
+        """A failed or cancelled probe cannot adopt a later counter boundary."""
+        if self._initial_usage_capture is capture:
+            self._baselines.setdefault(capture.thread_id, None)
+            self._initial_usage_capture = None
 
     def prepare_publisher(
         self,
@@ -421,6 +493,16 @@ class NativeCodexPricingOwner:
         if any(
             context.session_id == session_id and context.binding.thread_id == thread_id
             for context in self._usage_contexts.values()
+        ):
+            return None
+        if (
+            self._publisher_live()
+            and self._publisher_session == session_id
+            and frame is not None
+            and frame.owner is self
+            and frame.thread_id == thread_id == self._primary_thread_id
+            and frame.raw == NativeCodexUsageBaseline(0, 0, 0)
+            and (thread_id not in self._baselines or self._initial_usage_capture is not None)
         ):
             return None
         self._usage_modes[key] = "legacy"

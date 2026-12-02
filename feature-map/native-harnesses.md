@@ -1153,6 +1153,17 @@ Cross-harness journeys:
   older reporter keeps server pricing; its last display subtotal is not a complete
   cost baseline. Check the session cost before and after a resumed turn; provider
   pricing must be available to compare dollars. These tests do not prove live billing.
+- **Codex cost reporting, fresh native terminal:** with launch pricing explicitly
+  enabled on the server, a named static provider and Codex 0.166+, the original
+  runner can observe a complete zero-counter snapshot during the first model
+  hook. A thread ID or hook payload alone supplies no baseline. Missing,
+  incomplete or nonzero snapshots preserve legacy accounting; nonzero cold
+  resumes still require the existing idle boundary.
+  `tests/e2e/test_codex_native_terminal_recovery_e2e.py::test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero`
+  covers a first message typed in the native terminal or sent from Chat, then a
+  follow-up after configured rates change. Its model endpoint is local and its
+  ledger is real. Standalone CLI admission, child/fork/rotation delegation,
+  durable recovery, live providers and other platforms remain separate gates.
 - **`resume`, bare picker scoped to this host:**
   `tests/e2e/test_native_resume_picker_cross_host_e2e.py::test_bare_resume_picker_excludes_other_hosts_sessions`
 - **`approvals`, Pi extension dialogs:**

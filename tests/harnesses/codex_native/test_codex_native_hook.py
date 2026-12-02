@@ -1461,6 +1461,45 @@ def test_route_turn_writes_a_session_scoped_marker_on_a_terminal_no_op(
     assert marker["decision_id"] == "decision-7"
 
 
+@pytest.mark.parametrize("advertised", [False, True])
+def test_initial_pricing_hook_uses_only_the_parent_observation_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, advertised: bool
+) -> None:
+    calls = []
+    monkeypatch.setattr(
+        codex_native_hook,
+        "read_relay_policy_config",
+        lambda _path: ("http://127.0.0.1:12345", "local-token", "session") if advertised else None,
+    )
+    monkeypatch.setattr(codex_native_hook, "_post_json", lambda *args: calls.append(args))
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO('{"thread_id":"foreign","baseline":{"input_tokens":999}}'),
+    )
+    assert codex_native_hook.main(["initial-pricing", "--bridge-dir", str(tmp_path)]) == 0
+    assert calls == (
+        [("http://127.0.0.1:12345/hook/codex/initial-pricing", "local-token", {}, 4.0)]
+        if advertised
+        else []
+    )
+    assert capsys.readouterr().out == ""
+
+
+def test_initial_pricing_hook_is_optional_and_preserves_policy_and_routing(tmp_path: Path) -> None:
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hooks_settings
+
+    off = _codex_policy_hooks_settings(tmp_path, sys.executable, turn_routing=True)
+    on = _codex_policy_hooks_settings(
+        tmp_path, sys.executable, turn_routing=True, initial_pricing=True
+    )
+    initial = on["hooks"].pop("PreModelRequest")
+    assert on == off
+    assert len(initial) == len(initial[0]["hooks"]) == 1
+    assert " initial-pricing " in initial[0]["hooks"][0]["command"]
+    assert initial[0]["hooks"][0]["timeout"] == 5
+
+
 def test_route_turn_is_not_registered_for_a_session_that_cannot_route(
     tmp_path: Path,
 ) -> None:

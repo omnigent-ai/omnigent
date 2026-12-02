@@ -787,3 +787,236 @@ async def test_only_a_controlled_new_thread_can_start_with_zero_usage(resumed_ow
     confirmed = resumed_owner.confirm_thread("fresh", response)
     assert confirmed.usage_baseline == NativeCodexUsageBaseline(0, 0, 0)
     assert resumed_owner.begin_resume_usage("fresh") is None
+
+
+def _complete_initial_zero() -> dict:
+    event = _usage_event("owned", (0, 0, 0), (0, 0, 0))
+    event["params"]["tokenUsage"]["total"].update(
+        totalTokens=0, cacheWriteInputTokens=0, reasoningOutputTokens=0
+    )
+    return event
+
+
+def _admit_initial_pricing(owner, client):
+    from uuid import uuid4
+
+    import httpx
+
+    from omnigent.runner.launch_pricing import RunnerLaunchPricing
+
+    context_id = uuid4().hex
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    server.post.return_value = httpx.Response(
+        200,
+        json={"context_id": context_id},
+        request=httpx.Request("POST", "https://server.test/launch-pricing"),
+    )
+    pricing = RunnerLaunchPricing(server)
+    assert not pricing.native_reporting_available("session")
+    pricing.bind_admission("session", uuid4().hex)
+    assert pricing.native_reporting_available("session")
+    pricing.prepare_native("session", owner, reserve_sequence=Mock(return_value=2**32))
+    owner.bind_primary_thread("owned")
+    owner.bind_primary_thread("foreign")
+    client._pricing_owner = owner
+    return pricing, server, context_id
+
+
+async def test_first_active_turn_can_publish_only_an_observed_complete_zero(
+    resumed_owner, native_connection
+) -> None:
+    client, websocket = native_connection
+    _, server, context_id = _admit_initial_pricing(resumed_owner, client)
+    early = _complete_initial_zero()
+    early_posts = _RecordingClient()
+    early_usage = forwarder._SessionUsageCoalescer(
+        early_posts, "session", pricing_owner=resumed_owner
+    )
+    early_usage.record(early["params"], pricing_frame=resumed_owner.observe_usage(early))
+    await early_usage.flush()
+    assert early_posts.posts[0][1]["data"] == {"context_tokens": 0, "context_window": 258400}
+    assert not resumed_owner._usage_modes
+    result = {
+        "thread": {"id": "owned", "status": {"type": "active", "activeFlags": []}},
+        "modelProvider": "omnigent_provider",
+    }
+
+    async def reply(raw: str) -> None:
+        await _send_resume_reply(
+            websocket,
+            raw,
+            result,
+            [
+                {"method": "turn/started", "params": {"threadId": "owned"}},
+                _complete_initial_zero(),
+            ],
+        )
+
+    websocket.send = reply
+    await asyncio.gather(client.publish_initial_pricing(), client.publish_initial_pricing())
+    server.post.assert_awaited_once()
+    assert [json.loads(raw) for raw in websocket.sent] == [
+        {
+            "id": 1,
+            "method": "thread/resume",
+            "params": {"threadId": "owned", "excludeTurns": True},
+        }
+    ]
+    assert server.post.await_args.kwargs["json"]["baseline"] == {
+        "input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "output_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+    assert not client._event_observers and not client._pending_requests
+    assert resumed_owner._initial_usage_capture is None
+    paid = _usage_event("owned", (4, 1, 2), (4, 1, 2))
+    frame = resumed_owner.observe_usage(paid)
+    posts = _RecordingClient()
+    usage = forwarder._SessionUsageCoalescer(posts, "session", pricing_owner=resumed_owner)
+    usage.record(paid["params"], pricing_frame=frame)
+    await usage.flush()
+    assert posts.posts[0][1]["data"]["launch_pricing_context_id"] == context_id
+    assert posts.posts[0][1]["data"]["cumulative_input_tokens"] == 4
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "inputTokens",
+        "cachedInputTokens",
+        "cacheWriteInputTokens",
+        "outputTokens",
+        "reasoningOutputTokens",
+        "totalTokens",
+        "missing-cache-write",
+        "boolean",
+        "last-only",
+        "invalid-first",
+        "provider",
+        "thread",
+        "retired",
+        "admission",
+    ],
+)
+async def test_initial_probe_cannot_adopt_nonzero_incomplete_or_foreign_counters(
+    resumed_owner, native_connection, fault: str
+) -> None:
+    client, websocket = native_connection
+    pricing, server, _ = _admit_initial_pricing(resumed_owner, client)
+    result = {"thread": {"id": "owned"}, "modelProvider": "omnigent_provider"}
+    initial = _complete_initial_zero()
+    total = initial["params"]["tokenUsage"]["total"]
+    if fault in total:
+        total[fault] = 1
+    elif fault == "missing-cache-write":
+        total.pop("cacheWriteInputTokens")
+    elif fault == "boolean":
+        total["totalTokens"] = False
+    elif fault == "last-only":
+        initial["params"]["tokenUsage"].pop("total")
+    events = [initial]
+    if fault == "invalid-first":
+        invalid = _complete_initial_zero()
+        invalid["params"]["tokenUsage"]["total"]["outputTokens"] = "0"
+        events.insert(0, invalid)
+    elif fault == "provider":
+        result["modelProvider"] = "foreign"
+    elif fault == "thread":
+        result["thread"]["id"] = "foreign"
+
+    async def reply(raw: str) -> None:
+        if fault == "retired":
+            resumed_owner.retire()
+        elif fault == "admission":
+            pricing.forget_session("session")
+        await _send_resume_reply(websocket, raw, result, events)
+
+    websocket.send = reply
+    await client.publish_initial_pricing()
+    server.post.assert_not_awaited()
+    assert not resumed_owner._usage_contexts
+    assert not client._event_observers and not client._pending_requests
+    assert resumed_owner._initial_usage_capture is None
+    await client.publish_initial_pricing()
+    assert len(websocket.sent) == 1, "a later frame must not repair the original boundary"
+
+
+@pytest.mark.parametrize("growth_before_ack", [False, True])
+async def test_initial_zero_waits_for_ack_but_nonzero_fallback_fixes_legacy_first(
+    resumed_owner, native_connection, growth_before_ack: bool
+) -> None:
+    client, websocket = native_connection
+    _, server, context_id = _admit_initial_pricing(resumed_owner, client)
+    entered, release = asyncio.Event(), asyncio.Event()
+    response = server.post.return_value
+
+    async def pending_ack(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return response
+
+    server.post.side_effect = pending_ack
+
+    async def reply(raw: str) -> None:
+        await _send_resume_reply(
+            websocket,
+            raw,
+            {"thread": {"id": "owned"}, "modelProvider": "omnigent_provider"},
+            [_complete_initial_zero()],
+        )
+
+    websocket.send = reply
+    task = asyncio.create_task(client.publish_initial_pricing())
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+        seeded = client._events.get_nowait()
+        posts = _RecordingClient()
+        usage = forwarder._SessionUsageCoalescer(posts, "session", pricing_owner=resumed_owner)
+        usage.record(seeded["params"], pricing_frame=seeded.pricing_frame)
+        await usage.flush()
+        assert posts.posts[0][1]["data"] == {"context_tokens": 0, "context_window": 258400}
+        assert not resumed_owner._usage_modes
+        paid = _usage_event("owned", (4, 1, 2), (4, 1, 2))
+        if growth_before_ack:
+            usage.record(paid["params"], pricing_frame=resumed_owner.observe_usage(paid))
+            await usage.flush()
+            assert resumed_owner._usage_modes[("session", "owned")] == "legacy"
+        release.set()
+        await task
+        usage.record(paid["params"], pricing_frame=resumed_owner.observe_usage(paid))
+        await usage.flush()
+        if growth_before_ack:
+            assert not resumed_owner._usage_contexts
+            assert all("launch_pricing_context_id" not in body["data"] for _, body in posts.posts)
+        else:
+            assert posts.posts[-1][1]["data"]["launch_pricing_context_id"] == context_id
+    finally:
+        release.set()
+        await task
+
+
+async def test_cancelled_initial_probe_cleans_up_and_cannot_change_its_boundary(
+    resumed_owner, native_connection
+) -> None:
+    client, websocket = native_connection
+    _, server, _ = _admit_initial_pricing(resumed_owner, client)
+    entered = asyncio.Event()
+
+    async def pending_request(raw: str) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    websocket.send = pending_request
+    task = asyncio.create_task(client.publish_initial_pricing())
+    async with asyncio.timeout(2):
+        await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert resumed_owner._initial_usage_capture is None
+    assert not client._event_observers and not client._pending_requests
+    assert resumed_owner._baselines["owned"] is None
+    await client.publish_initial_pricing()
+    server.post.assert_not_awaited()

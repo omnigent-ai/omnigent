@@ -1340,6 +1340,7 @@ class CodexAppServerClient:
         self._event_observers: dict[object, Callable[[CodexMessage], None]] = {}
         self._next_id = 1
         self._subscribed_thread_ids: set[str] = set()
+        self._initial_pricing_lock = asyncio.Lock()
 
     def bind_pricing_owner(self, owner: NativeCodexPricingOwner) -> None:
         """Bind the original process authority before opening its event connection."""
@@ -1348,6 +1349,36 @@ class CodexAppServerClient:
         if self._pricing_owner is not None and self._pricing_owner is not owner:
             raise ValueError("Native pricing owner cannot be replaced")
         self._pricing_owner = owner
+
+    async def publish_initial_pricing(self) -> None:
+        """Read a complete zero snapshot from the original primary thread before billing."""
+        owner = self._pricing_owner
+        if not isinstance(owner, NativeCodexPricingOwner) or self._ws is None:
+            return
+        capture = None
+        try:
+            async with asyncio.timeout(3.0), self._initial_pricing_lock:
+                capture = await owner.begin_initial_usage()
+                if capture is None:
+                    return
+                with self.observe_events(capture.observe):
+                    response = await self.request(
+                        "thread/resume", {"threadId": capture.thread_id, "excludeTurns": True}
+                    )
+                    baseline = (
+                        await capture.wait_initial_zero()
+                        if owner.confirm_thread(capture.thread_id, response) is not None
+                        else None
+                    )
+                    owner.finish_resume_usage(capture, baseline)
+                    binding = owner.confirm_thread(capture.thread_id, response)
+                    if binding is not None and baseline is not None:
+                        await owner.publish_thread(binding)
+        except Exception:  # noqa: BLE001 - optional accounting cannot block a turn
+            _logger.warning("Initial native pricing unavailable; retaining legacy accounting")
+        finally:
+            if capture is not None:
+                owner.end_initial_usage(capture)
 
     async def connect(self) -> None:
         """
@@ -2639,6 +2670,10 @@ class CodexNativeAppServer:
         default=None, init=False, repr=False, compare=False
     )
     _pricing_probe: object | None = field(default=None, init=False, repr=False, compare=False)
+    initial_pricing_hook: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    initial_pricing_client: CodexAppServerClient | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     developer_instructions: str | None = None
     ap_server_url: str | None = None
     ap_auth_headers: dict[str, str] | None = None
@@ -2935,6 +2970,12 @@ class CodexNativeAppServer:
                 # is the switch for the first-message routing hook. Same
                 # rendezvous-as-switch shape as the subagent router above.
                 turn_routing=_turn_router_advertised(self.bridge_dir),
+                initial_pricing=(
+                    self.initial_pricing_hook
+                    and self.pricing_candidate is not None
+                    and codex_version is not None
+                    and codex_version >= _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
+                ),
             )
             if self.ap_server_url:
                 write_policy_hook_config(
@@ -3339,6 +3380,7 @@ class CodexNativeAppServer:
         self.pricing_owner = None
         self.connected_pricing_candidate = None
         self._pricing_probe = None
+        self.initial_pricing_client = None
 
     async def close(self) -> None:
         """
@@ -3581,6 +3623,7 @@ def _codex_policy_hooks_settings(
     python_executable: str | None,
     *,
     turn_routing: bool = False,
+    initial_pricing: bool = False,
 ) -> _JsonObject:
     """
     Build the ``hooks.json`` payload registering the policy hook.
@@ -3600,6 +3643,8 @@ def _codex_policy_hooks_settings(
         endpoint for this session, i.e. it launched with Smart Routing on.
         ``False`` leaves the first-message routing hook unregistered, so a
         session that will never route pays no per-prompt round trip.
+    :param initial_pricing: Register the optional first-counter probe only for
+        an admitted session on a supported CLI.
     :returns: A ``hooks.json``-shaped dict.
     """
     hook: _JsonObject = {
@@ -3613,13 +3658,34 @@ def _codex_policy_hooks_settings(
     prompt_submit: list[_JsonObject] = [hook]
     if turn_routing:
         prompt_submit.append(_codex_route_turn_hook(bridge_dir, python_executable))
-    return {
-        "hooks": {
-            "PreToolUse": [{"hooks": [hook]}],
-            "PostToolUse": [{"hooks": [hook, observer]}],
-            "UserPromptSubmit": [{"hooks": prompt_submit}],
-        }
+    hooks: _JsonObject = {
+        "PreToolUse": [{"hooks": [hook]}],
+        "PostToolUse": [{"hooks": [hook, observer]}],
+        "UserPromptSubmit": [{"hooks": prompt_submit}],
     }
+    if initial_pricing:
+        hooks["PreModelRequest"] = [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": shlex.join(
+                            [
+                                python_executable or sys.executable,
+                                "-I",
+                                "-m",
+                                _POLICY_HOOK_MODULE,
+                                "initial-pricing",
+                                "--bridge-dir",
+                                str(bridge_dir),
+                            ]
+                        ),
+                        "timeout": 5,
+                    }
+                ]
+            }
+        ]
+    return {"hooks": hooks}
 
 
 def _codex_route_turn_hook(bridge_dir: Path, python_executable: str | None) -> _JsonObject:
@@ -3670,6 +3736,7 @@ def _write_codex_policy_hooks_file(
     router_session_id: str | None = None,
     user_hooks_source: Path | None = None,
     turn_routing: bool = False,
+    initial_pricing: bool = False,
 ) -> None:
     """
     Write ``hooks.json`` into the private CODEX_HOME (atomically).
@@ -3692,10 +3759,16 @@ def _write_codex_policy_hooks_file(
     :param turn_routing: ``True`` when the session launched with Smart Routing
         on, which registers the ``UserPromptSubmit`` first-message routing
         hook.
+    :param initial_pricing: Register the optional first-counter observation.
     :returns: None.
     """
     payloads: list[Mapping[str, object]] = [
-        _codex_policy_hooks_settings(bridge_dir, python_executable, turn_routing=turn_routing)
+        _codex_policy_hooks_settings(
+            bridge_dir,
+            python_executable,
+            turn_routing=turn_routing,
+            initial_pricing=initial_pricing,
+        )
     ]
     if router_bridge_dir is not None:
         payloads.append(

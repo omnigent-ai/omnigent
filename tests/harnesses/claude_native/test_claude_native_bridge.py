@@ -9043,6 +9043,46 @@ async def test_observe_tool_relay_refuses_bodies_over_one_mib(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_initial_codex_pricing_relay_never_trusts_hook_supplied_authority(
+    tmp_path: Path,
+) -> None:
+    observed = []
+
+    async def observe() -> None:
+        observed.append("original-parent")
+
+    bridge_dir = claude_native_bridge.prepare_bridge_dir("conv_initial", workspace=tmp_path)
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[],
+        tool_executor=None,
+        loop=asyncio.get_running_loop(),
+        session_id="conv_initial",
+        initial_codex_pricing=observe,
+    )
+    try:
+        info = json.loads((bridge_dir / claude_native_bridge._TOOL_RELAY_FILE).read_text())
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+            url = f"{info['url']}/hook/codex/initial-pricing"
+            refused = await client.post(url, json={})
+            assert refused.status_code == 401 and not observed
+            forged = {"session_id": "foreign", "thread_id": "foreign", "baseline": 99}
+            accepted = await client.post(
+                url, json=forged, headers={"Authorization": f"Bearer {info['token']}"}
+            )
+            assert accepted.status_code == 200 and accepted.json() == {}
+            assert observed == ["original-parent"]
+            relay._closed.set()
+            closed = await client.post(
+                url, json={}, headers={"Authorization": f"Bearer {info['token']}"}
+            )
+            assert closed.status_code == 200 and closed.json() == {}
+            assert observed == ["original-parent"]
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
 async def test_start_tool_relay_accepts_antigravity_native_bridge_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

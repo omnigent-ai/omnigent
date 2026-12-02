@@ -185,6 +185,7 @@ def register_resource_routes(
     server_client: httpx.AsyncClient,
     terminal_registry: TerminalRegistry | None,
     prepare_codex_pricing: NativeCodexPricingPreparer | None = None,
+    codex_pricing_admitted: Callable[[str], bool] | None = None,
 ) -> ResourceRoutes:
     """Register the ``/v1/sessions/{id}/resources/...`` routes on *app*.
 
@@ -446,6 +447,7 @@ def register_resource_routes(
                 ensure_comment_relay=_ensure_comment_relay_started,
                 rebind_bridge=_rebind_claude_bridge,
                 prepare_codex_pricing=prepare_codex_pricing,
+                codex_pricing_admitted=codex_pricing_admitted,
             )
             _ensure_build: (
                 Callable[[NativeLaunchContext], Awaitable[NativeLaunchContext]] | None
