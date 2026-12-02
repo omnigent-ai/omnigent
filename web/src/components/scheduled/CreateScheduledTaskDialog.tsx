@@ -55,6 +55,7 @@ import { ComposerConfigSections } from "@/components/composer/ComposerConfigSect
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
 import { PickerSectionHeader } from "@/components/composer/HarnessMenuRow";
+import { AutomationRetryField } from "@/components/scheduled/AutomationRetryField";
 import {
   TriggerTemplateFields,
   type TriggerMcpService,
@@ -144,6 +145,7 @@ import {
   type ScheduleModel,
 } from "@/lib/scheduleBuilder";
 import {
+  DEFAULT_SCHEDULED_TASK_RETRIES,
   ScheduledTaskApiError,
   RANDOM_WORKTREE_BASE_REF,
   type ScheduledTask,
@@ -320,6 +322,7 @@ export function CreateScheduledTaskDialog({
   const worktreesSupported = info !== "loading" && info.scheduled_task_worktrees === true;
   const notificationsSupported = info !== "loading" && info.scheduled_task_notifications === true;
   const sessionModesSupported = info !== "loading" && info.scheduled_task_session_modes === true;
+  const retriesSupported = info !== "loading" && info.scheduled_task_retries === true;
   const triggersSupported =
     sessionModesSupported && isFeatureEnabled(info, "session_orchestration");
   // Provider-named label for the sandbox host option (e.g. "Modal Sandbox"),
@@ -557,6 +560,7 @@ export function CreateScheduledTaskDialog({
   const [workspace, setWorkspace] = useState<string>("");
   const [baseBranch, setBaseBranch] = useState<string | null>(null);
   const [notifications, setNotifications] = useState(true);
+  const [maxRetries, setMaxRetries] = useState(DEFAULT_SCHEDULED_TASK_RETRIES);
   // When on, each fire runs in a FRESH managed sandbox (execution_target =
   // "managed_sandbox") instead of a connected host. Catalog-backed providers
   // offer repository selection instead of browsing a connected host.
@@ -681,6 +685,7 @@ export function CreateScheduledTaskDialog({
       setSystemPrompt(parts.systemPrompt);
       setTimezone(editingTask?.timezone ?? localTimezone());
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
+      setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
       if (editingTask) {
         const parsedSchedule = savedSchedule;
         setName(editingTask.name);
@@ -1304,6 +1309,8 @@ export function CreateScheduledTaskDialog({
     (sessionMode === "continue" && (editingTemplateTrigger || isTriggerPrompt(effectivePrompt)));
   const usesTriggerSchedule =
     triggerMode || triggerType !== "schedule" || editedTriggerSource !== null;
+  // A trigger polls again within minutes, which a retry would rarely beat.
+  const retriesShown = retriesSupported && !usesTriggerSchedule;
   const compatibleTriggerSchedule =
     validateSchedule(defaultTriggerSchedule, {
       sessionMode,
@@ -1780,6 +1787,11 @@ export function CreateScheduledTaskDialog({
       } else if (hostId !== "" && selectedWorkspace !== "") {
         workspacePatch = { workspace: selectedWorkspace };
       }
+      // A create states its retries to any server that has them, 0 for a trigger, which
+      // has no Retries row; an edit sends them only when the row changed them.
+      const sendsRetries = editingTask
+        ? retriesShown && maxRetries !== (editingTask.maxRetries ?? 0)
+        : retriesSupported;
       const input = {
         name: name.trim(),
         prompt: systemPrompt === null ? effectivePrompt.trim() : effectivePrompt,
@@ -1787,6 +1799,7 @@ export function CreateScheduledTaskDialog({
         rrule: editingTask?.rrule && scheduleUnchanged ? editingTask.rrule : buildRRule(schedule),
         timezone,
         ...(maxCostUsd !== (editingTask?.maxCostUsd ?? null) ? { maxCostUsd } : {}),
+        ...(sendsRetries ? { maxRetries: retriesShown ? maxRetries : 0 } : {}),
         ...(executionTargetChanged ? { executionTarget } : {}),
         ...(worktreesSupported && baseBranch !== (editingTask?.baseBranch ?? null)
           ? { baseBranch }
@@ -2645,6 +2658,14 @@ export function CreateScheduledTaskDialog({
                                 </DropdownMenuContent>
                               </DropdownMenu>
                             </div>
+                          )}
+
+                          {retriesShown && (
+                            <AutomationRetryField
+                              maxRetries={maxRetries}
+                              onMaxRetriesChange={setMaxRetries}
+                              triggerClassName={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                            />
                           )}
 
                           {(!sandboxMode || sandboxRepoCatalog.length > 0) && (

@@ -22,6 +22,11 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict
 
+# The most automatic retries of a failed startup a task can have, and how many a
+# create that leaves them out gets on a server that supports retries.
+MAX_SCHEDULED_TASK_RETRIES = 5
+DEFAULT_SCHEDULED_TASK_RETRIES = 2
+
 
 class ScheduledRunLogContext(BaseModel):
     """Occurrence identity retained with a saved prompt across replica changes."""
@@ -76,6 +81,9 @@ class ScheduledTask:
     :param notifications: Whether the sessions its runs start, and the sessions
         those runs launch, notify ``user_id``. ``False`` starts them muted;
         sessions already started keep their own mute.
+    :param max_retries: How many times a run whose startup failed before its
+        prompt reached the agent is started again, e.g. ``3``. ``0`` (the
+        default) never retries.
     :param session_mode: ``"new"`` (default) starts a new session per firing;
         ``"continue"`` sends each firing's prompt into ``session_id``.
     :param session_id: The session a ``"continue"`` task sends its prompt to.
@@ -127,6 +135,7 @@ class ScheduledTask:
     mcp_services: tuple[str, ...] = ()
     max_cost_usd: float | None = None
     notifications: bool = True
+    max_retries: int = 0
     session_mode: str = "new"
     kind: str = "automation"
     session_id: str | None = None
@@ -174,6 +183,10 @@ class ScheduledTaskRun:
     :param error_code: Short failure classification (e.g. ``"timeout"``,
         ``"rate_limited"``) for future retry logic; ``None`` unless
         ``status == "failed"``.
+    :param prompt_dispatch: ``"not_started"`` from the claim until the run's
+        prompt is about to leave its executor, then ``"started"``. ``None`` on a
+        run that was never claimed, or was claimed by a release that doesn't
+        record it.
     """
 
     id: str
@@ -189,3 +202,4 @@ class ScheduledTaskRun:
     trigger_key: str | None = None
     host_id: str | None = None
     lease_expires_at: int | None = None
+    prompt_dispatch: str | None = None

@@ -35,6 +35,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from omnigent.db.account_authority import account_generation, current_account_user
 from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
+from omnigent.entities.scheduled_task import (
+    DEFAULT_SCHEDULED_TASK_RETRIES,
+    MAX_SCHEDULED_TASK_RETRIES,
+)
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
@@ -91,6 +95,8 @@ from omnigent.server.scheduled.run_sharing import delete_task_grants
 from omnigent.server.scheduled.schedule import (
     continued_sandbox_host_id,
     is_trigger_automation,
+    is_trigger_prompt,
+    retry_attempt,
     timer_rule,
 )
 from omnigent.server.scheduled.telemetry import log_task_created
@@ -209,6 +215,9 @@ class CreateScheduledTaskRequest(BaseModel):
     max_cost_usd: float | None = Field(default=None, gt=0)
     # False mutes, for the owner, the sessions its runs start and any sessions those launch.
     notifications: bool = True
+    # Retries of a run whose startup failed before its prompt reached the agent. Above 0
+    # needs retry support; left out, ``_new_task_max_retries`` picks the default.
+    max_retries: int | None = Field(default=None, ge=0, le=MAX_SCHEDULED_TASK_RETRIES)
     # "continue" sends every run's prompt into one session: ``session_id`` when
     # given, else the session the first run creates. A prompt that runs a saved
     # workflow needs "new" (see ``workflow_session_reuse_error``).
@@ -295,6 +304,7 @@ class UpdateScheduledTaskRequest(BaseModel):
     max_cost_usd: float | None = Field(default=None, gt=0)  # null clears the cap
     # Applies to sessions started afterward; existing sessions keep their mute.
     notifications: bool | None = None
+    max_retries: int | None = Field(default=None, ge=0, le=MAX_SCHEDULED_TASK_RETRIES)
     session_mode: Literal["new", "continue"] | None = None
     # Null makes a continue-mode task's next run start a new session.
     session_id: str | None = Field(default=None, min_length=1)
@@ -326,6 +336,35 @@ class UpdateScheduledTaskRequest(BaseModel):
         if "agent_id" in self.model_fields_set and self.agent_id is None:
             raise ValueError("agent_id cannot be null")
         return self
+
+
+def retries_supported(request: Request) -> bool:
+    """Whether tasks may save ``max_retries`` above 0.
+
+    Gated by the ``automation_retries`` release feature, because an older database
+    scheduler polling the same database starts a waiting retry even once the
+    task's next occurrence is due.
+    """
+    return bool(getattr(request.app.state, "automation_retries_enabled", False))
+
+
+def _require_retry_support(request: Request, max_retries: int) -> None:
+    if max_retries > 0 and not retries_supported(request):
+        raise OmnigentError(
+            "max_retries needs automation retries, which this server does not enable",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
+def _new_task_max_retries(request: Request, body: CreateScheduledTaskRequest) -> int:
+    """The retries a new task gets: the request's, or the default for one that leaves them out."""
+    if body.max_retries is None:
+        # A trigger polls again within minutes, and a reminder is completed without a retry.
+        polls = body.session_mode == "continue" and is_trigger_prompt(body.prompt or "")
+        retried = body.kind == "automation" and not polls and retries_supported(request)
+        return DEFAULT_SCHEDULED_TASK_RETRIES if retried else 0
+    _require_retry_support(request, body.max_retries)
+    return body.max_retries
 
 
 def _validate_worktree_target(
@@ -413,6 +452,7 @@ def _to_response(
         "mcp_services": list(task.mcp_services),
         "max_cost_usd": task.max_cost_usd,
         "notifications": task.notifications,
+        "max_retries": task.max_retries,
         "session_mode": task.session_mode,
         "session_id": task.session_id,
         "source_session_id": task.source_session_id,
@@ -489,6 +529,8 @@ def _run_to_response(
         "fired_at": run.fired_at,
         "finished_at": run.finished_at,
         "error_code": run.error_code,
+        # 0 for an occurrence's first try, then 1, 2, ... for its automatic retries.
+        "retry_attempt": retry_attempt(run.trigger_key),
         "error_detail": (
             run.error[:_RUN_ERROR_DETAIL_MAX_CHARS] if include_error_detail and run.error else None
         ),
@@ -654,6 +696,7 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
         mcp_services=list(task.mcp_services),
         max_cost_usd=task.max_cost_usd,
         notifications=task.notifications,
+        max_retries=task.max_retries,
         session_mode="continue" if task.session_mode == "continue" else "new",
         workspace=task.workspace,
         base_branch=task.base_branch,
@@ -1436,6 +1479,9 @@ def create_scheduled_tasks_router(
         ):
             # A run files nothing into a deleted project, so the copy starts unfiled.
             create = create.model_copy(update={"project_id": None})
+        if not retries_supported(request):
+            # Retries saved before the release feature was turned off are not copied.
+            create = create.model_copy(update={"max_retries": 0})
         return await _create_task(request, create, cloned_from=task)
 
     async def _create_task(
@@ -1475,6 +1521,7 @@ def create_scheduled_tasks_router(
                 "first_run_at needs one-time automations, which this server does not enable",
                 code=ErrorCode.INVALID_INPUT,
             )
+        max_retries = _new_task_max_retries(request, body)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         timezone = await asyncio.to_thread(_resolve_create_timezone, body, store, owner_id)
         permission_mode = validate_scheduled_permission_mode(body.permission_mode)
@@ -1579,6 +1626,7 @@ def create_scheduled_tasks_router(
                     mcp_services=mcp_services,
                     max_cost_usd=body.max_cost_usd,
                     notifications=body.notifications,
+                    max_retries=max_retries,
                     session_mode=body.session_mode,
                     session_id=body.session_id,
                     source_session_id=source_copy.id if source_copy is not None else None,
@@ -2167,10 +2215,10 @@ def create_scheduled_tasks_router(
         if body.timezone is not None:
             _validate_timezone_or_400(body.timezone)
         fields = body.model_dump(exclude_unset=True)
-        if fields.get("session_mode") is None:
-            fields.pop("session_mode", None)
-        if fields.get("mcp_services") is None:
-            fields.pop("mcp_services", None)
+        for name in ("session_mode", "mcp_services", "max_retries"):
+            if fields.get(name) is None:
+                fields.pop(name, None)
+        _require_retry_support(request, fields.get("max_retries", 0))
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)
         if await asyncio.to_thread(_align_stored_workflow, existing, fields):
             derives_workflow_prompt = True
