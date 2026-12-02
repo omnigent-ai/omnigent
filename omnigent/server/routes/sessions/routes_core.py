@@ -2499,6 +2499,18 @@ def register_core_routes(
             parsed_metadata = parsed_metadata.model_copy(update={"labels": labels})
             spec = selected_mcp_spec(spec, labels)
 
+        from omnigent.factory.role_launch import role_requires_approval
+
+        if parent_conv is not None and role_requires_approval(parent_conv.labels):
+            from omnigent.factory.agent_rules import role_spec_launch_args
+
+            role_spec_launch_args(
+                spec,
+                parsed_metadata.labels,
+                parsed_metadata.terminal_launch_args,
+                "This role's child",
+            )
+
         # Caller-supplied external host: validate the workspace against
         # the uploaded spec's os_env boundary BEFORE creating the row
         # (mirroring the JSON path — a bad workspace never produces a
