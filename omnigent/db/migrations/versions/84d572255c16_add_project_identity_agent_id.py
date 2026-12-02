@@ -53,4 +53,13 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Remove only the agent reference, preserving the identity rows."""
     if _has_column():
-        op.drop_column(_TABLE, _COLUMN)
+        bind = op.get_bind()
+        if bind.dialect.name == "sqlite" and not getattr(
+            bind.connection.driver_connection, "in_transaction", False
+        ):
+            # Keep the batch table creation and version stamp in the same transaction.
+            bind.exec_driver_sql("BEGIN")
+        with op.batch_alter_table(_TABLE) as batch_op:
+            if op.get_bind().dialect.name in {"sqlite", "cloudflare_d1"}:
+                batch_op.drop_constraint("ck_project_identities_agent_id_uuid", type_="check")
+            batch_op.drop_column(_COLUMN)
