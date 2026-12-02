@@ -25,6 +25,7 @@ from functools import cached_property
 from types import MappingProxyType
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
@@ -123,7 +124,11 @@ def factory_turned_on(snapshot: FactorySettingsSnapshot) -> bool:
     Older servers accept arbitrary config keys, so the JSON alone cannot establish
     owner opt-in. Disabled projects do not query identities.
     """
-    return snapshot.settings.get("enabled") is True and snapshot._lead_exists
+    return _enabled(snapshot.settings) and snapshot._lead_exists
+
+
+def _enabled(settings: Mapping[str, Any]) -> bool:
+    return settings.get("enabled") is True
 
 
 def _invalid(message: str) -> OmnigentError:
@@ -292,12 +297,39 @@ class SqlAlchemyFactorySettingsStore:
             query_name_prefix="omnigent.factory.project_settings",
             immediate=True,
         )
+        self._read_session = make_named_managed_session_maker(
+            get_or_create_engine(storage_location),
+            query_name_prefix="omnigent.factory.project_settings",
+        )
 
     def snapshot(self, project: Project) -> FactorySettingsSnapshot:
         """Capture a project's settings and memoize its opt-in check for this read."""
         return FactorySettingsSnapshot(
             project.id, factory_settings(project.config), self._identities
         )
+
+    def projects_turned_on(self, projects: Mapping[str, Mapping[str, Any]]) -> set[str]:
+        """Return opted-in project ids from stored configs with one Lead query at most.
+
+        Projects without an explicit true ``enabled`` setting need no identity read.
+        """
+        candidates = [
+            project_id
+            for project_id, config in projects.items()
+            if _enabled(factory_settings(config))
+        ]
+        if not candidates:
+            return set()
+        with self._read_session("select_projects_with_lead") as session:
+            return set(
+                session.scalars(
+                    select(SqlProjectIdentity.project_id).where(
+                        SqlProjectIdentity.workspace_id == current_workspace_id(),
+                        SqlProjectIdentity.project_id.in_(candidates),
+                        SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+                    )
+                )
+            )
 
     def update(
         self,
