@@ -26,10 +26,11 @@ interface ShownRead {
 }
 
 /**
- * The pair to show for `prUrl` at `revision`, from `changes` and `prDiff` read at it. Until both
- * have answered, and while neither failed, it's the pair last shown for the same PR and read
- * session at an earlier revision, where both halves are still cached. Only where `keepPrevious`:
- * a view that marks the kept pair as outdated.
+ * The pair to show for `prUrl` at `revision`, from `changes` and `prDiff` read at it. While every
+ * half still to come is being read, and neither failed, it's the pair last shown for the same PR
+ * and read session at an earlier revision, where both halves are still cached. A read that is
+ * off, such as with the host offline, keeps nothing. Only where `keepPrevious`: a view that
+ * marks the kept pair as outdated.
  */
 export function useShownChangesPair<Files, Patch>(
   readSession: string | undefined,
@@ -42,7 +43,9 @@ export function useShownChangesPair<Files, Patch>(
   const complete = changes.data !== undefined && prDiff.data !== undefined;
   const shown = useRef<ShownRead | null>(null);
   useEffect(() => {
-    if (complete && readSession && prUrl) shown.current = { readSession, prUrl, revision };
+    if (complete && readSession && prUrl && isPinned(revision)) {
+      shown.current = { readSession, prUrl, revision };
+    }
   }, [complete, readSession, prUrl, revision]);
 
   const previous = shown.current;
@@ -51,6 +54,9 @@ export function useShownChangesPair<Files, Patch>(
     !complete &&
     !changes.error &&
     !prDiff.error &&
+    stillReading(changes) &&
+    stillReading(prDiff) &&
+    isPinned(revision) &&
     previous !== null &&
     previous.readSession === readSession &&
     previous.prUrl === prUrl &&
@@ -73,6 +79,17 @@ export function useShownChangesPair<Files, Patch>(
     revision: previous.revision,
     outdated: true,
   };
+}
+
+/** Whether `revision` names both a base and a head, as `base:head`; `":"` names neither. */
+function isPinned(revision: string): boolean {
+  const [base, head] = revision.split(":");
+  return !!base && !!head;
+}
+
+/** Whether `result` has answered, or is reading or queued to; a read that is off isn't. */
+function stillReading(result: UseQueryResult<unknown>): boolean {
+  return result.data !== undefined || result.fetchStatus !== "idle";
 }
 
 /** The data cached under `queryKey`, kept current as the cache changes; none without a key. */

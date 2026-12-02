@@ -4649,7 +4649,9 @@ export function PullRequestPanelDetails({
                   outdated={shownPair.outdated}
                   layout={diffStyle}
                   onLayoutChange={changeDiffStyle}
-                  loadDiffFiles={loadDiffFiles}
+                  // The host reads a file only at the PR's current head, so a previous push's
+                  // hunks can't expand until the latest push's patch replaces them.
+                  loadDiffFiles={shownPair.outdated ? undefined : loadDiffFiles}
                   focusedThread={focusedThread}
                   unresolvedCount={unresolved.length}
                   onNavigateUnresolved={navigateThread}

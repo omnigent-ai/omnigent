@@ -3307,13 +3307,24 @@ describe("on the new pull request page", () => {
         data: [file("old.py", "modified", 1, 1)],
       };
 
-      /** Changes showed the first push, then a push moved the head while its reads are pending. */
-      const pushWhileOpen = async (shown: () => Promise<unknown>) => {
+      /**
+       * Changes showed the first push, then a push moved the head while its reads are pending,
+       * or `off` as with the host offline.
+       */
+      const pushWhileOpen = async (shown: () => Promise<unknown>, { off = false } = {}) => {
         const pr = state.info!.data!.pr!;
         state.info!.data!.selected_pr_url = url;
         Object.assign(pr, { url, base_sha: "b".repeat(40), head_sha: "1".repeat(40) });
+        // Conversations can start on the push the patch is at.
+        serveReviewThreads("src/app.ts");
+        Object.assign(state.info!.data!.capabilities!, { review_thread_creation: true });
         state.changes = { ...state.changes!, data: keptFiles } as never;
-        state.diff = { object: "session.github.pr_diff", patch: "FIRST PATCH" };
+        state.diff = {
+          object: "session.github.pr_diff",
+          patch: "FIRST PATCH",
+          head_sha: pr.head_sha,
+          base_sha: pr.base_sha,
+        };
         const view = renderPanel(false, undefined, (client) => {
           client.setQueryData(
             pullRequestChangedFilesQueryOptions("conv_1", url, first).queryKey,
@@ -3330,9 +3341,10 @@ describe("on the new pull request page", () => {
         pr.head_sha = "2".repeat(40);
         state.changes = {
           data: undefined,
-          isLoading: true,
+          isLoading: !off,
           error: null,
-          isFetching: true,
+          isFetching: !off,
+          fetchStatus: off ? "idle" : "fetching",
         } as never;
         state.diffLoading = true;
         view.rerender(<PullRequestPanel conversationId="conv_1" />);
@@ -3343,26 +3355,56 @@ describe("on the new pull request page", () => {
         const view = await pushWhileOpen(async () => {
           await screen.findByTestId("shared-review");
           expect(sharedReview.props).toMatchObject({ outdated: false, revision: first });
+          // On the first push, a conversation can start and unchanged lines expand.
+          await waitFor(() =>
+            expect((sharedReview.props!.context as ReviewThreadContext).canCreate).toBe(true),
+          );
+          expect(sharedReview.props!.loadDiffFiles).toEqual(expect.any(Function));
         });
         await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
+        expect(screen.getByText("Updating to the latest push…")).toBeInTheDocument();
         expect(screen.queryByText("Loading changes…")).toBeNull();
         expect(sharedReview.props).toMatchObject({ revision: first, patch: { status: "ready" } });
         expect(
           (sharedReview.props!.files as { path: string }[]).map((entry) => entry.path),
         ).toEqual(["old.py"]);
-        // A draft keeps its text but can't start a conversation on the previous push's lines.
+        // A draft keeps its text but can't start a conversation on the previous push's lines,
+        // and those lines don't expand: the host reads files only at the latest push.
         expect(sharedReview.props!.context).toMatchObject({
           canCreate: false,
           waitingForLatestPush: true,
         });
+        expect(sharedReview.props!.loadDiffFiles).toBeUndefined();
 
-        state.changes = { ...state.changes!, data: keptFiles, isLoading: false } as never;
-        state.diff = { object: "session.github.pr_diff", patch: "SECOND PATCH" };
+        state.changes = {
+          ...state.changes!,
+          data: keptFiles,
+          isLoading: false,
+          isFetching: false,
+          fetchStatus: "idle",
+        } as never;
+        state.diff = {
+          object: "session.github.pr_diff",
+          patch: "SECOND PATCH",
+          head_sha: "2".repeat(40),
+          base_sha: "b".repeat(40),
+        };
         state.diffLoading = false;
         view.rerender(<PullRequestPanel conversationId="conv_1" />);
         await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: false }));
         expect(sharedReview.props!.revision).toBe(`${"b".repeat(40)}:${"2".repeat(40)}`);
         expect(sharedReview.props!.context).toMatchObject({ waitingForLatestPush: false });
+        await waitFor(() =>
+          expect((sharedReview.props!.context as ReviewThreadContext).canCreate).toBe(true),
+        );
+        expect(sharedReview.props!.loadDiffFiles).toEqual(expect.any(Function));
+      });
+
+      it("marks nothing Outdated while the latest push's reads are off", async () => {
+        await pushWhileOpen(() => screen.findByTestId("shared-review"), { off: true });
+        // The previous push's review gives way, and nothing says it's updating.
+        await waitFor(() => expect(screen.queryByTestId("shared-review")).toBeNull());
+        expect(screen.queryByText("Updating to the latest push…")).toBeNull();
       });
 
       it("shows the loading state instead under Classic, which has no Outdated mark", async () => {

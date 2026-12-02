@@ -36,16 +36,27 @@ const patchAt = (revision: string): Patch => ({
 
 /** A read's result as the panel's hooks give it: answered with `data`, reading, or failed. */
 function result<Data>(data: Data | undefined, error: Error | null = null): UseQueryResult<Data> {
+  const reading = data === undefined && !error;
   return {
     data,
     error,
-    isLoading: data === undefined && !error,
-    isPending: data === undefined && !error,
+    isLoading: reading,
+    isPending: reading,
     isSuccess: data !== undefined,
     isError: !!error,
     status: error ? "error" : data === undefined ? "pending" : "success",
+    fetchStatus: reading ? "fetching" : "idle",
     refetch: vi.fn(),
   } as unknown as UseQueryResult<Data>;
+}
+
+/** A read that is off, such as with the host offline: pending, and nothing running. */
+function disabled<Data>(): UseQueryResult<Data> {
+  return {
+    ...result<Data>(undefined),
+    isLoading: false,
+    fetchStatus: "idle",
+  } as UseQueryResult<Data>;
 }
 
 interface Live {
@@ -179,6 +190,41 @@ describe("useShownChangesPair", () => {
     const { view } = afterPush({ patch: failed });
     expect(view.result.current.outdated).toBe(false);
     expect(view.result.current.prDiff).toBe(failed);
+  });
+
+  it("keeps nothing while the latest push's reads are off, such as with the host offline", () => {
+    const off = afterPush({ files: disabled<Files>(), patch: disabled<Patch>() });
+    expect(off.view.result.current.outdated).toBe(false);
+    expect(off.view.result.current.revision).toBe(SECOND);
+    // One half answered and the other off: that half would never come.
+    const half = afterPush({ files: result(filesAt(SECOND)), patch: disabled<Patch>() });
+    expect(half.view.result.current.outdated).toBe(false);
+  });
+
+  it("keeps the previous pair while a read is queued, as when the browser is offline", () => {
+    const paused = { ...result<Patch>(undefined), fetchStatus: "paused" } as UseQueryResult<Patch>;
+    const { view } = afterPush({ patch: paused });
+    expect(view.result.current.outdated).toBe(true);
+  });
+
+  it("keeps nothing once the PR has no head or base, and never a pair read without them", () => {
+    const { view } = afterPush({ revision: ":" });
+    expect(view.result.current).toMatchObject({ revision: ":", outdated: false });
+
+    // A pair shown at `:`, before the PR's revision was known, is no previous push.
+    const client = new QueryClient();
+    const unpinned = cachePair(client, ":");
+    const early = renderChanges(client, {
+      revision: ":",
+      files: result(unpinned.files),
+      patch: result(unpinned.patch),
+    });
+    early.rerender({
+      revision: FIRST,
+      files: result<Files>(undefined),
+      patch: result<Patch>(undefined),
+    });
+    expect(early.result.current).toMatchObject({ revision: FIRST, outdated: false });
   });
 
   it("keeps nothing for another PR or another read session", () => {
