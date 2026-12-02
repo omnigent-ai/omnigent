@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode, encode
-from omnigent.db.db_models import SqlPreference, SqlProject, current_workspace_id
+from omnigent.db.db_models import SqlPreference, SqlProject, SqlProjectTicket, current_workspace_id
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.utils import (
     get_or_create_engine,
@@ -373,6 +373,19 @@ class SqlAlchemyProjectStore(ProjectStore):
                 from omnigent.factory.ticket_store import DELETE_BATCH
 
                 # Factory writers hold this same parent lock until their inserts commit.
+                remaining_ticket = session.execute(
+                    select(SqlProjectTicket.id)
+                    .where(
+                        SqlProjectTicket.workspace_id == current_workspace_id(),
+                        SqlProjectTicket.project_id == project_id,
+                    )
+                    .limit(1)
+                ).first()
+                if remaining_ticket is not None:
+                    raise OmnigentError(
+                        "Project ticket cleanup is incomplete; try deleting it again",
+                        code=ErrorCode.CONFLICT,
+                    )
                 if delete_project_identities_batch(session, project_id) == DELETE_BATCH:
                     raise OmnigentError(
                         "Project identity cleanup is incomplete; try deleting it again",

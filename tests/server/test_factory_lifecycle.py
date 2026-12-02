@@ -22,6 +22,8 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory import tickets as ticket_service
+from omnigent.factory.access import FactoryCaller
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -212,15 +214,24 @@ async def test_deleting_a_factory_project_removes_its_data_first(
     if namespace == "release-off":
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
 
-    release = threading.Event()
     called = False
 
     def unavailable(*args, **kwargs):
         nonlocal called
         called = True
-        if namespace == "on":
-            release.wait(5)
         raise RuntimeError("beta unavailable")
+
+    tickets = app.state.factory.tickets
+    create = tickets.create_ticket
+    ready, resume, committed = threading.Event(), threading.Event(), threading.Event()
+
+    def create_after_authorization(*args: Any, **kwargs: Any) -> Any:
+        ready.set()
+        assert resume.wait(5)
+        try:
+            return create(*args, **kwargs)
+        finally:
+            committed.set()
 
     cleanup = app.state.factory.delete_project_data
 
@@ -233,13 +244,24 @@ async def test_deleting_a_factory_project_removes_its_data_first(
         SqlProjectShareProvider(db_uri).grant(
             project, "concurrent@example.test", LEVEL_EDIT, actor=cast(str, project.user_id)
         )
+        resume.set()
+        assert committed.wait(5)
         return complete
 
     with monkeypatch.context() as patch:
         patch.setattr(app.state.factory, "delete_project_data", create_after_cleanup)
         patch.setattr(app.state.factory.beta, "delete_project", unavailable)
+        patch.setattr(tickets, "create_ticket", create_after_authorization)
+        pending_create = asyncio.create_task(
+            asyncio.to_thread(
+                ticket_service.create_ticket,
+                app.state.factory,
+                FactoryCaller(project.user_id, project, LEVEL_MANAGE),
+                title="Concurrent ticket",
+            )
+        )
         try:
-            tickets = app.state.factory.tickets
+            assert await asyncio.to_thread(ready.wait, 5)
             with mock_patch.object(
                 tickets, "delete_project_tickets", wraps=tickets.delete_project_tickets
             ) as delete:
@@ -248,8 +270,14 @@ async def test_deleting_a_factory_project_removes_its_data_first(
                 )
                 assert delete.call_count == 1
         finally:
-            release.set()
+            resume.set()
+            concurrent_ticket = await pending_create
     assert not called
+    assert response.status_code == 409, response.text
+    assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
+    assert tickets.get_ticket(project_id, concurrent_ticket["id"]) is not None
+    assert _factory_rows(db_uri, project_id)["project_ticket_events"] == 1
+    response = await client.delete(f"/v1/projects/{project_id}")
     with pytest.raises(OmnigentError) as missing:
         app.state.factory.identities.create_identity(
             project_id, actor_user_id=None, name="After deletion"
