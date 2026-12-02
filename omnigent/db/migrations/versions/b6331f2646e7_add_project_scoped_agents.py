@@ -18,12 +18,13 @@ to ``agents`` continue during the build.
 
 This is the one change to an existing table in the project ticket board schema.
 The column is nullable with no default, so the upgrade backfills nothing. The model
-maps the column, so every read of an agent selects it, and this migration must run
-before any server with that mapping starts. Servers apply pending migrations when
-they first open the database; a deployment that applies schema separately must
-apply this revision first. Servers already running from before it keep working,
-since they don't read the column. An older server started after it refuses the
-revision it doesn't know.
+maps the column as deferred, and ordinary agent queries never name it; only Factory
+code reads or writes it. So while Factory is off, a server with this build keeps
+working on a database that doesn't have the column yet, and a deployment that
+applies its schema separately can apply this revision later. Servers apply pending
+migrations when they first open the database. Servers already running from before
+it keep working, since they don't read the column. An older server started after it
+refuses the revision it doesn't know.
 
 Rollback: stop the servers that have this revision, downgrade to
 ``130b0e8d0e13`` with one of their builds, then start the older release. The

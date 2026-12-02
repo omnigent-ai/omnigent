@@ -195,6 +195,16 @@ class SqlAgent(OmnigentBase):
         for template agents, single-user mode, and rows created before this
         column existed (an unowned session-scoped agent is admin-only to
         mutate).
+    :param project_id: The project a project-scoped agent belongs to, or
+        ``None`` for a personal or server agent. Only Factory code uses it, and
+        some databases don't have the column yet, so ordinary agent queries
+        must never name it. The column is deferred: agent reads don't select
+        it, Factory code loads it with ``undefer``, and reading it without
+        loading it raises an error instead of running another query. It has no
+        default, and ``evaluates_none()`` leaves it out of an INSERT when it
+        isn't set; otherwise SQLAlchemy writes an explicit NULL for every
+        nullable column without a default. Setting it, even to ``None``, still
+        writes it.
     """
 
     __tablename__ = "agents"
@@ -223,8 +233,11 @@ class SqlAgent(OmnigentBase):
     # user agent is admin-only).
     created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # The project a project-scoped agent belongs to; NULL for a personal or server
-    # agent. Relates to ``projects.id`` with no database foreign key.
-    project_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    # agent. Relates to ``projects.id`` with no database foreign key. Ordinary
+    # agent queries never name it; see the class docstring.
+    project_id: Mapped[str | None] = mapped_column(
+        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
         CheckConstraint("kind IN (1, 2)", name="ck_agents_kind"),
