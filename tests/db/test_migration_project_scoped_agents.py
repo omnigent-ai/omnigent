@@ -22,6 +22,7 @@ from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.dialects import mysql
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlAgent, Uuid16
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache, get_or_create_engine
@@ -147,6 +148,9 @@ def test_project_id_and_index_at_head(db_engine: Engine) -> None:
     indexes = {index["name"]: index for index in inspector.get_indexes("agents")}
     assert indexes[_INDEX]["column_names"] == _INDEX_COLUMNS
     assert not indexes[_INDEX]["unique"]
+    column = SqlAgent.__table__.c.project_id
+    assert column.type.compile(dialect=mysql.dialect()) == "BINARY(16)"
+    assert column.nullable is True
     # The existing per-owner index stays for servers from before this revision.
     assert indexes["ix_agents_kind_owner_created"]["column_names"] == [
         "workspace_id",
@@ -157,19 +161,31 @@ def test_project_id_and_index_at_head(db_engine: Engine) -> None:
     ]
 
 
-def test_project_id_is_binary_uuid_on_mysql() -> None:
-    column = SqlAgent.__table__.c.project_id
-    assert column.type.compile(dialect=mysql.dialect()) == "BINARY(16)"
-    assert column.nullable is True
-
-
 def test_upgrade_keeps_existing_agents_and_changes_only_the_new_column_and_index(
     previous_revision_engine: Engine,
 ) -> None:
     """Agents written before the revision become personal agents (``project_id``
     NULL), unchanged, and no other table, column or index changes."""
     engine = previous_revision_engine
-    _insert_agent(engine, b"\x01" * 16)
+    with Session(engine) as session:
+        session.add(
+            SqlAgent(
+                workspace_id=0,
+                id="01" * 16,
+                created_at=1,
+                name="reviewer",
+                bundle_location="bundles/reviewer",
+                version=1,
+                kind=2,
+                created_by="owner@example.com",
+            )
+        )
+        session.commit()
+        ordinary = session.get(SqlAgent, (0, "01" * 16))
+        assert ordinary is not None and ordinary.name == "reviewer"
+        assert "project_id" in sa.inspect(ordinary).unloaded
+        with pytest.raises(sa.exc.InvalidRequestError, match="raiseload"):
+            _ = ordinary.project_id
     _insert_agent(engine, b"\x02" * 16, name="builtin", kind=1, created_by=None)
     before = _schema(engine)
 
