@@ -2690,10 +2690,12 @@ async def test_non_subagent_session_not_healed_via_parent(
 
 
 @pytest.mark.parametrize("recovery_path", ["heal", "refresh"])
+@pytest.mark.parametrize("pricing_enabled", [False, True], ids=["legacy", "pricing"])
 async def test_sdk_subagent_recovery_skips_session_init(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     recovery_path: str,
+    pricing_enabled: bool,
 ) -> None:
     """
     For SDK (non-native) sub-agents, message-send after heal must NOT call
@@ -2705,6 +2707,7 @@ async def test_sdk_subagent_recovery_skips_session_init(
     This test pins the contract: the heal path sets
     ``_runner_needs_session_init = False`` for non-native harnesses.
     """
+    monkeypatch.setenv("OMNIGENT_LAUNCH_PRICING_CONTEXTS", "1" if pricing_enabled else "0")
     parent = await _create_parent_with_subagents(
         client,
         name="msg-heal-sdk-no-init",

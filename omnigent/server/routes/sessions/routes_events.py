@@ -60,6 +60,7 @@ from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
 from omnigent.inner.native_attachments import parse_data_uri
+from omnigent.launch_pricing import launch_pricing_enabled
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runner.identity import (
@@ -4045,7 +4046,10 @@ def register_events_routes(
             _runner_needs_session_init
             or (
                 conv.runner_id is not None
-                and _is_native_terminal_session(conv)
+                and (
+                    _is_native_terminal_session(conv)
+                    or (launch_pricing_enabled() and conv.kind != "sub_agent")
+                )
                 and initializer is not None
                 and not initializer.is_initialized(conv, runner_client)
             )
