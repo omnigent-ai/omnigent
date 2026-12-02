@@ -255,11 +255,19 @@ async def test_people_mark_what_they_have_read(board: Any, db_uri: str) -> None:
     assert missing.status_code == 404
 
 
-async def test_deleting_the_project_removes_everyones_read_state(board: Any, db_uri: str) -> None:
+async def test_deleting_the_project_removes_everyones_read_state(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("omnigent.factory.runtime.PROJECT_DELETE_MAX_BATCHES", 1)
+    monkeypatch.setattr("omnigent.factory.runtime.SHARED_PROJECT_PAGE", 1)
+    monkeypatch.setattr("omnigent.factory.share_provider.DELETE_BATCH", 1)
     client, project_id, url = board
     _share(db_uri, project_id, LEVEL_EDIT)
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, CAROL, LEVEL_EDIT, actor=ALICE)
     ticket = _ok(await client.post(url, json={"title": "t"}, headers=AS_ALICE))["id"]
-    for headers in (AS_ALICE, AS_BOB):
+    for headers in (AS_ALICE, AS_BOB, AS_CAROL):
         _ok(await client.post(f"{url}/{ticket}/seen", json={"position": 0}, headers=headers))
 
     def rows() -> int:
@@ -267,7 +275,7 @@ async def test_deleting_the_project_removes_everyones_read_state(board: Any, db_
         with get_or_create_engine(db_uri).connect() as conn:
             return conn.execute(count).scalar_one()
 
-    assert rows() == 2
+    assert rows() == 3
     deleted = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
     assert deleted.status_code in (200, 204), deleted.text
     assert rows() == 0

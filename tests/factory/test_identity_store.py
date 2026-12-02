@@ -29,6 +29,9 @@ OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
 # Owner-only because they pick the host, checkout and MCP credentials that run as the owner.
 PLACEMENT_AND_TOOL_OVERRIDES: dict[str, Any] = {
+    "harness": "claude-native",
+    "permission_mode": "plan",
+    "terminal_launch_args": [],
     "host_id": "host-1",
     "workspace": "/srv/board",
     "base_branch": "release",
@@ -293,7 +296,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
 
 def test_only_model_effort_cost_and_routing_are_open_to_managers() -> None:
     assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
-    assert set(PLACEMENT_AND_TOOL_OVERRIDES) <= OWNER_ONLY_OVERRIDE_KEYS
+    assert set(PLACEMENT_AND_TOOL_OVERRIDES) == OWNER_ONLY_OVERRIDE_KEYS
 
 
 @pytest.mark.parametrize(("key", "value"), sorted(PLACEMENT_AND_TOOL_OVERRIDES.items()))

@@ -88,6 +88,13 @@ def delete_project_shares_batch(session: Session, project_id: str) -> int:
     )
     if users:
         session.execute(
+            delete(SqlPreference).where(
+                SqlPreference.workspace_id == current_workspace_id(),
+                SqlPreference.user_id.in_(users),
+                SqlPreference.key == seen_key(project_id),
+            )
+        )
+        session.execute(
             delete(SqlProjectShare).where(
                 SqlProjectShare.workspace_id == current_workspace_id(),
                 SqlProjectShare.project_id == project_id,

@@ -241,16 +241,17 @@ def test_list_pages_seek_the_cursor_among_rows_sharing_its_created_at(
     monkeypatch.setattr("omnigent.stores.agent_store.sqlalchemy_store.now_epoch", lambda: 1_000)
     project_id = uuid.uuid4().hex
     for i in range(7):
+        agent_id = uuid.uuid4().hex
         if listing == "project":
             agent_store.create_project_agent(
-                uuid.uuid4().hex,
+                agent_id,
                 f"agent-{i}",
-                f"loc-{i}/hash",
+                f"{agent_id}/hash",
                 owner=None,
                 project_id=project_id,
             )
         else:
-            agent_store.create(uuid.uuid4().hex, f"agent-{i}", f"loc-{i}/hash")
+            agent_store.create(agent_id, f"agent-{i}", f"{agent_id}/hash")
 
     def page_after(limit: int, after: str | None = None):
         if listing == "project":
@@ -258,6 +259,7 @@ def test_list_pages_seek_the_cursor_among_rows_sharing_its_created_at(
         return agent_store.list(limit=limit, after=after, order=listing)
 
     everything = [a.id for a in page_after(100).data]
+    assert len(everything) == 7
     statements: list[tuple[str, object]] = []
 
     def capture(
@@ -282,6 +284,7 @@ def test_list_pages_seek_the_cursor_among_rows_sharing_its_created_at(
         sa.event.remove(agent_store._engine, "before_cursor_execute", capture)
 
     assert walked == everything
+    assert len(statements) >= 3
     if agent_store._engine.dialect.name != "sqlite":
         return
     with agent_store._engine.connect() as connection:
