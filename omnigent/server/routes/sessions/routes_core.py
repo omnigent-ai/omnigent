@@ -5880,6 +5880,11 @@ def register_core_routes(
                     override_launch_args = role_permission_args(harness, mode)
             launch_args_set = True
             extra_labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+            if continue_source and PROJECT_IDENTITY_LABEL_KEY in source.labels:
+                extra_labels[PROJECT_IDENTITY_LABEL_KEY] = source.labels[
+                    PROJECT_IDENTITY_LABEL_KEY
+                ]
+                extra_labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] = "1"
 
         # Side chats use the source for shared-runner routing and stay hidden
         # from the sidebar while appearing in the Workspace rail.
@@ -6575,6 +6580,24 @@ def register_core_routes(
         await _require_access_and_level(
             user_id, source.id, LEVEL_OWNER, permission_store, conversation_store
         )
+        factory = getattr(request.app.state, "factory", None)
+        identity_id = source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        if identity_id is not None:
+            identity = (
+                await asyncio.to_thread(
+                    factory.identities.get_identity, source.project_id, identity_id
+                )
+                if factory is not None and source.project_id is not None
+                else None
+            )
+            if (
+                identity is None
+                or identity.active_session_id != source.id
+                or PROJECT_IDENTITY_PENDING_LABEL_KEY in source.labels
+            ):
+                raise OmnigentError(
+                    "Role continuation source is no longer active", code=ErrorCode.CONFLICT
+                )
         if source.kind == "sub_agent":
             raise OmnigentError(
                 f"{command} is only available in a top-level session.",
@@ -6683,6 +6706,20 @@ def register_core_routes(
                         **fork_options,
                     )
                     assert fork is not None
+                    if identity_id is not None:
+                        assert factory is not None
+                        bound = await asyncio.to_thread(
+                            factory.identities.set_active_session,
+                            source.project_id,
+                            identity_id,
+                            fork.id,
+                            expected=source.id,
+                        )
+                        if not bound:
+                            raise OmnigentError(
+                                "Role continuation source is no longer active",
+                                code=ErrorCode.CONFLICT,
+                            )
                     # The same conversation continues there, and every live viewer
                     # of the source is redirected to it, so it shares exactly as
                     # the source does (no creation default was applied).
@@ -6766,7 +6803,24 @@ def register_core_routes(
                             # A source deleted meanwhile has nothing left to detach.
                             if exc.code != ErrorCode.NOT_FOUND:
                                 raise
+                    if identity_id is not None:
+                        assert factory is not None
+                        await asyncio.to_thread(factory.finish_identity_session_start, fork.id)
                 except Exception:
+                    if identity_id is not None:
+                        assert factory is not None
+                        try:
+                            await asyncio.to_thread(
+                                factory.identities.set_active_session,
+                                source.project_id,
+                                identity_id,
+                                source.id,
+                                expected=fork_id,
+                            )
+                        except Exception:
+                            _logger.warning(
+                                "Failed to restore the role after continuation", exc_info=True
+                            )
                     # Leave no fork for a retry to duplicate, nor its runner session.
                     if runner_dispatched:
                         await _release_unreturned_runner_session(

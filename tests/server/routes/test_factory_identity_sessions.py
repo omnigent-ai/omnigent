@@ -1690,3 +1690,114 @@ async def test_role_launch_flags_are_checked_in_each_layer(
     )
     assert response.status_code == 400, response.text
     assert "launch args" in response.text
+
+
+@pytest.mark.parametrize(
+    ("harness", "command", "failure"),
+    [
+        ("claude-sdk", "clear", None),
+        ("claude-sdk", "rewind", None),
+        ("claude-native", "rewind", None),
+        ("claude-sdk", "clear", "binding"),
+        ("claude-sdk", "rewind", "grant"),
+    ],
+)
+async def test_role_clear_and_rewind_transfer_the_active_identity_before_handoff(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    command: str,
+    failure: str | None,
+) -> None:
+    from omnigent.entities import NewConversationItem
+    from omnigent.factory.instructions import FactoryInstructionsProvider
+    from omnigent.server import session_instructions
+    from tests.server.integration._session_continuation import _RUNNER_ID, install_live_runner
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    identities = app.state.factory.identities
+    identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, instructions="Review every change."
+    )
+    started = await _start(client, project_id, identity_id)
+    assert started.status_code == 200, started.text
+    source_id = started.json()["session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    store.update_conversation(source_id, harness_override=harness)
+    store.replace_runner_id(source_id, _RUNNER_ID)
+    [prompt] = store.append(
+        source_id,
+        [
+            NewConversationItem.model_validate(
+                {**_message("Review this."), "response_id": "resp_review"}
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        session_instructions, "_providers", [FactoryInstructionsProvider(app.state.factory)]
+    )
+    bind = identities.set_active_session
+    winner = uuid.uuid4().hex
+    attempted: list[str] = []
+
+    def transfer(project: str, identity: str, session: str, *, expected: object) -> bool:
+        if expected == source_id:
+            attempted.append(session)
+            if failure == "binding":
+                bind(project, identity, winner, expected=source_id)
+        return bind(project, identity, session, expected=expected)
+
+    monkeypatch.setattr(identities, "set_active_session", transfer)
+    if failure == "grant":
+        grant = SqlAlchemyPermissionStore.grant
+
+        def grant_source_only(self: Any, user: str, session: str, level: int) -> Any:
+            if session != source_id:
+                raise OmnigentError("grant failed", code=ErrorCode.INTERNAL_ERROR)
+            return grant(self, user, session, level)
+
+        monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", grant_source_only)
+
+    async with install_live_runner(app, monkeypatch) as runner:
+        runner.posts.clear()
+
+        def observe_handoff() -> None:
+            active = identities.get_identity(project_id, identity_id)
+            assert active is not None and active.active_session_id == attempted[-1]
+            successor = store.get_conversation(attempted[-1])
+            assert successor is not None
+            assert successor.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
+            assert successor.labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] == "1"
+
+        runner.on_session_init = observe_handoff
+        response = await client.post(
+            f"/v1/sessions/{source_id}/{'events' if command == 'clear' else 'rewind'}",
+            json={"type": "clear", "data": {}} if command == "clear" else {"item_id": prompt.id},
+            headers=HEADERS,
+        )
+        active = identities.get_identity(project_id, identity_id)
+        assert active is not None
+        if failure:
+            assert response.status_code == (409 if failure == "binding" else 500), response.text
+            assert active.active_session_id == (winner if failure == "binding" else source_id)
+            assert len(attempted) == 1 and store.get_conversation(attempted[0]) is None
+            assert not [body for path, body in runner.posts if path == "/v1/sessions"]
+            assert runner.superseded == []
+            return
+        assert response.status_code == (202 if command == "clear" else 200), response.text
+        successor_id = response.json()["session_id"]
+        assert active.active_session_id == successor_id
+        successor = store.get_conversation(successor_id)
+        assert (
+            successor is not None and successor.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
+        )
+        assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in successor.labels
+        [init] = [body for path, body in runner.posts if path == "/v1/sessions"]
+        assert "Review every change." in init["session_init"]["session_instructions"]
+        resumed = await _start(client, project_id, identity_id)
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["session_id"] == successor_id
+        assert resumed.json()["created"] is False

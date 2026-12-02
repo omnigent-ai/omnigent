@@ -1488,8 +1488,7 @@ class SqlAlchemyBetaFactoryStore:
     def _dead_letter(
         self, spec: WorkQueue, item: QueueItem, *, attempts_used: int | None = None
     ) -> None:
-        """Replace an item that ran out of attempts with a dead-letter document. The
-        Drop it instead when the dead letter cannot be safely counted or stored."""
+        """Replace exhausted work with a dead letter, or drop it if counting or storage fails."""
         workspace, now = current_workspace_id(), int(self._clock())
         letter = {
             "v": 1,
