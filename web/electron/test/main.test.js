@@ -2754,18 +2754,25 @@ describe("browser permission wiring", () => {
       await new Promise(setImmediate);
       assert.deepEqual(opened, [appLink]);
 
-      h.electron.dialog.showMessageBox = (_parent, { signal }) =>
+      let answer;
+      h.electron.dialog.showMessageBox = () =>
         new Promise((resolve) => {
-          signal.addEventListener("abort", () => resolve({ response: 1 }));
+          answer = resolve;
         });
+      const openLate = async () => {
+        answer({ response: 1 });
+        await new Promise(setImmediate);
+      };
       await clickAndLaunch();
-      pane.emit("did-navigate");
-      await new Promise(setImmediate);
-      assert.deepEqual(
-        opened,
-        [appLink],
-        "a prompt answered after the page moved on opens nothing",
-      );
+      pane.emit("did-start-navigation", {}, "https://login.example/slow", false, true);
+      await openLate();
+      assert.deepEqual(opened, [appLink], "Open after a new page started opens nothing");
+
+      registry.openOrNavigate("b", "https://example.com/", undefined, { agent: true });
+      await clickAndLaunch();
+      registry.setActive("b");
+      await openLate();
+      assert.deepEqual(opened, [appLink], "Open after switching tabs opens nothing");
     } finally {
       h.cleanup();
     }

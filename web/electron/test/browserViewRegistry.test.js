@@ -850,10 +850,14 @@ describe("browserViewRegistry — app links a page opens", () => {
       [true, true, true, false],
     );
 
-    emit("did-navigate", {}, "https://login.example/next");
-    assert.equal(requests[3].signal.aborted, true, "a new document closes the old prompt");
+    emit("did-start-navigation", {}, "https://login.example/verify#push", true, true);
+    emit("did-start-navigation", {}, "https://frame.example/", false, false);
+    emit("did-start-navigation", {}, OKTA_VERIFY, false, true);
+    assert.equal(requests[3].signal.aborted, false, "only a new page closes the prompt");
+    emit("did-start-navigation", {}, "https://login.example/next", false, true);
+    assert.equal(requests[3].signal.aborted, true, "a starting page closes the old prompt");
     await launch();
-    assert.equal(requests.length, 4, "a new document alone does not allow another prompt");
+    assert.equal(requests.length, 4, "a new page alone does not allow another prompt");
     emit("input-event", {}, { type: "mouseDown" });
     await launch();
     assert.equal(requests.length, 5);
@@ -884,7 +888,7 @@ describe("browserViewRegistry — app links a page opens", () => {
     assert.equal(prompts.length, 2);
 
     await clickAndLaunch();
-    emit("did-navigate", {}, "https://login.example/next");
+    emit("did-start-navigation", {}, "https://login.example/next", false, true);
     prompts[1].close();
     await settle();
     assert.equal(prompts.length, 2, "a page that moved on before its turn never asks");
@@ -913,6 +917,23 @@ describe("browserViewRegistry — app links a page opens", () => {
     await settle();
     assert.equal(prompts.length, 2);
     assert.equal(prompts[1].request.webContents, registry.get("b").view.webContents);
+  });
+
+  it("closes a tab's prompt when the tab leaves the screen", async () => {
+    const { registry, fire, requests } = makeAppLinkRegistry();
+    registry.setActive("conv");
+    fire("will-frame-navigate", OKTA_VERIFY, { isMainFrame: false });
+    await settle();
+    registry.openOrNavigate("other", "https://login.example/", undefined, { agent: true });
+    assert.equal(requests[0].signal.aborted, false, "a background tab leaves the prompt open");
+    registry.setActive("other");
+    assert.equal(requests[0].signal.aborted, true, "switching tabs closes the hidden tab's prompt");
+
+    fire("will-frame-navigate", OKTA_VERIFY, { isMainFrame: false });
+    await settle();
+    assert.equal(requests.length, 2);
+    registry.setActive(null);
+    assert.equal(requests[1].signal.aborted, true, "unmounting the pane closes its prompt");
   });
 
   it("does not take an agent's click as the user's request to ask again", async () => {

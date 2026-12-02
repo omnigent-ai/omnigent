@@ -3924,16 +3924,17 @@ function showExternalProtocolDialog(win, { url, scheme, requester, checkboxLabel
 /**
  * Ask before a Browser tab page hands a URL to an OS app (Okta Verify, Zoom).
  * Pages there are arbitrary sites, so the pinned server's "Always allow" grants
- * never apply. An aborted `signal` closes the dialog and discards its answer.
+ * never apply. An aborted `signal` closes the dialog and discards its answer, and
+ * Open does nothing once `isShown()` says the tab has left the screen.
  */
-async function confirmBrowserViewProtocol(win, { url, scheme, origin, signal }) {
+async function confirmBrowserViewProtocol(win, { url, scheme, origin, signal, isShown }) {
   const { response } = await showExternalProtocolDialog(win, {
     url,
     scheme,
     requester: origin,
     signal,
   });
-  if (response === 1 && !signal?.aborted) shell.openExternal(url).catch(() => {});
+  if (response === 1 && !signal?.aborted && isShown()) shell.openExternal(url).catch(() => {});
 }
 
 /**
@@ -4805,12 +4806,10 @@ function startArcaPreviewConsentRecovery({ win, target, sourceHostId }) {
  * @returns {ReturnType<typeof createBrowserViewRegistry>}
  */
 function createBrowserRegistryForWindow(win) {
+  const showsView = (wc) =>
+    !win.isDestroyed() && registry.get(registry.activeConversationId())?.view.webContents === wc;
   const canPrompt = (wc) =>
-    !win.isDestroyed() &&
-    win.isVisible() &&
-    !win.isMinimized() &&
-    !registry.isSuppressed() &&
-    registry.get(registry.activeConversationId())?.view.webContents === wc;
+    showsView(wc) && win.isVisible() && !win.isMinimized() && !registry.isSuppressed();
   const registry = createBrowserViewRegistry({
     WebContentsViewCtor: (opts) => {
       if (BROWSER_VIEW_PRELOAD) opts.webPreferences.preload = BROWSER_VIEW_PRELOAD;
@@ -4904,7 +4903,9 @@ function createBrowserRegistryForWindow(win) {
     copyTextToClipboard: (text) => clipboard.writeText(text),
     openUrlExternal: (url) => void shell.openExternal(url),
     confirmExternalProtocol: ({ webContents, ...request }) =>
-      canPrompt(webContents) ? confirmBrowserViewProtocol(win, request) : undefined,
+      canPrompt(webContents)
+        ? confirmBrowserViewProtocol(win, { ...request, isShown: () => showsView(webContents) })
+        : undefined,
     showContextMenu: (items) => {
       Menu.buildFromTemplate(items).popup({ window: win });
     },

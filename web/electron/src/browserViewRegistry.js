@@ -442,8 +442,11 @@ function createBrowserViewRegistry({
         entry.externalProtocolArmed = true;
       }
     });
-    wc.on("did-navigate", () => {
-      entry.externalProtocolPrompt?.controller.abort();
+    // A prompt answers for the page on screen, so a new page closes it once it starts.
+    wc.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace && externalAppScheme(url) === null) {
+        entry.externalProtocolPrompt?.controller.abort();
+      }
     });
   }
 
@@ -803,6 +806,7 @@ function createBrowserViewRegistry({
         const prev = entries.get(activeConversationId);
         if (prev) {
           cancelRecentSessionInput(prev, true);
+          prev.externalProtocolPrompt?.controller.abort();
           try {
             detachFromHost(prev.view);
           } catch {
@@ -822,6 +826,7 @@ function createBrowserViewRegistry({
         const prev = entries.get(activeConversationId);
         if (prev) {
           cancelRecentSessionInput(prev, true);
+          prev.externalProtocolPrompt?.controller.abort();
           try {
             detachFromHost(prev.view);
           } catch {
@@ -842,6 +847,7 @@ function createBrowserViewRegistry({
       const prev = entries.get(activeConversationId);
       if (prev) {
         cancelRecentSessionInput(prev, true);
+        prev.externalProtocolPrompt?.controller.abort();
         try {
           detachFromHost(prev.view);
         } catch {
