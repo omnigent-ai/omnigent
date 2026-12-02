@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from omnigent.entities import MessageData, NewConversationItem
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.permissions import project_session_levels
@@ -91,9 +92,46 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             here, inputs, session, "After Stop", user_id=None, stable_id="f" * 32
         )
         await _settled(inputs)
+        submitted = asyncio.Event()
+
+        async def delay_receipt(context, session_id, event):
+            await dispatch(context, session_id, event)
+            submitted.set()
+            return {"pending_id": "delayed"}
+
+        inputs.dispatch = delay_receipt
+        delayed_id = "1" * 32
+        assert await deliver_turn(
+            here, inputs, session, "Submitted", user_id=None, stable_id=delayed_id
+        )
+        await asyncio.wait_for(submitted.wait(), timeout=5)
+        await inputs.cancel(session.id)
+        inputs.dispatch = dispatch
+        assert await deliver_turn(
+            here, inputs, session, "After receipt", user_id=None, stable_id="2" * 32
+        )
+        queued, failed = await inputs.snapshot(session.id)
+        assert len(queued) == 1 and queued[0]["content"][0]["text"] == "After receipt"
+        assert failed == []
+        assert sent[-1] == "Submitted"
+        conversations.append(
+            session.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="received",
+                    stable_id=delayed_id,
+                    replaces_pending_id=delayed_id,
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "Submitted"}]
+                    ),
+                )
+            ],
+        )
+        await _settled(inputs)
     finally:
         await inputs.shutdown()
-    assert sent == ["One", "Two", "After Stop"]
+    assert sent == ["One", "Two", "After Stop", "Submitted", "After receipt"]
     assert conversations.list_pending_inputs(session.id) == []
 
 

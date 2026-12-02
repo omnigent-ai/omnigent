@@ -488,11 +488,13 @@ class ManagedStartupInputs:
             after it (oldest first), so clients show it where it was sent.
         """
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-        if conv is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
+        if conv is None:
             return [], []
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+            if conv.labels.get(STARTUP_LABEL) == "cancelled" and item.status == "incomplete":
+                continue
             entry = {
                 "pending_id": pending_inputs.make_pending_id(session_id, item.id),
                 "content": input_content(item),
@@ -632,15 +634,18 @@ class ManagedStartupInputs:
                 wake.clear()
                 try:
                     conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-                    if (
-                        conv is None
-                        or conv.labels.get(STARTUP_LABEL) == "cancelled"
-                        or not self.drains_here(app, conv)
-                    ):
+                    if conv is None or not self.drains_here(app, conv):
                         return
                     items = await asyncio.to_thread(
                         self.conversations.list_pending_inputs, session_id
                     )
+                    if conv.labels.get(STARTUP_LABEL) == "cancelled":
+                        if any(item.status == "incomplete" for item in items):
+                            # An interrupted submitted turn must settle before later inputs run.
+                            with contextlib.suppress(TimeoutError):
+                                await asyncio.wait_for(wake.wait(), timeout=0.25)
+                            continue
+                        await self._finish(session_id)
                     head = next((item for item in items if item.status != "failed"), None)
                     if head is None:
                         await self._finish(session_id)
