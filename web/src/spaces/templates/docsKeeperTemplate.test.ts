@@ -13,7 +13,6 @@ import {
   jsonBytes,
   recordingCollections,
   schemaKeywords,
-  type TemplateListener,
   type TemplateDoc,
 } from "./templateTestKit";
 
@@ -133,48 +132,29 @@ function gateRefusal() {
 
 function startKeeper({
   preview = false,
-  refuseRequests = false,
-  fastWalks = false,
   request,
-  htmlOverride,
   createHook,
-  replaceHook,
 }: {
   preview?: boolean;
-  /** Every action request is refused, as when the click that sent it was too long ago. */
-  refuseRequests?: boolean;
-  /** Shorten page-walk pacing so a test can exercise a subsequent poll. */
-  fastWalks?: boolean;
-  htmlOverride?: string;
   createHook?: (
     name: string,
     value: unknown,
     options: { id?: string; idempotencyKey?: string },
     create: (value: unknown, options: { id?: string }) => Promise<TemplateDoc>,
   ) => Promise<TemplateDoc>;
-  replaceHook?: (
-    name: string,
-    id: string,
-    value: unknown,
-    replace: (id: string, value: unknown, options?: WriteOptions) => Promise<TemplateDoc>,
-    options?: WriteOptions,
-  ) => Promise<TemplateDoc>;
   request?: (
     action: string,
     options: { idempotencyKey?: string } | undefined,
   ) => Promise<{ actionId: string }>;
 } = {}) {
-  const { listeners, writes, pages, failing, collection: rawCollection } = recordingCollections();
-  const deletions: { collection: string; id: string }[] = [];
+  const { listeners, writes, collection: rawCollection } = recordingCollections();
   const deleted = new Set<string>();
-  const conflicts: { collection: string; id: string }[] = [];
   let revision = 1;
   const collection = (name: string) => {
     const inner = rawCollection(name);
     const checkVersion = async (id: string, options?: WriteOptions) => {
       const current = deleted.has(name + "/" + id) ? null : await inner.get(id);
       if (options?.ifVersion && current?.version !== options.ifVersion) {
-        conflicts.push({ collection: name, id });
         throw Object.assign(new Error("version conflict"), { code: "CONFLICT" });
       }
     };
@@ -188,21 +168,16 @@ function startKeeper({
       ...inner,
       create: (value: unknown, options: { id?: string; idempotencyKey?: string } = {}) =>
         createHook ? createHook(name, value, options, inner.create) : inner.create(value, options),
-      replace: (id: string, value: unknown, options?: WriteOptions) =>
-        replaceHook
-          ? replaceHook(name, id, value, checkedReplace, options)
-          : checkedReplace(id, value, options),
+      replace: checkedReplace,
       get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
       delete: async (id: string, options?: WriteOptions) => {
         await checkVersion(id, options);
         await inner.delete();
-        deletions.push({ collection: name, id });
         deleted.add(name + "/" + id);
         return { deleted: true };
       },
     };
   };
-  const watchOptions: { actionIds?: string[]; intervalMs?: number }[] = [];
   /** Each request, with how many records the page had written before it. */
   const requests: { action: string; params: unknown; writesBefore: number }[] = [];
   const client = {
@@ -222,28 +197,12 @@ function startKeeper({
       request: (action: string, params: unknown, options?: { idempotencyKey?: string }) => {
         requests.push({ action, params, writesBefore: writes.length });
         if (request) return request(action, options);
-        if (refuseRequests) return Promise.reject(gateRefusal());
-        return Promise.resolve({ actionId: `a${Math.random()}`, delivery: "sent" });
+        return Promise.resolve({ actionId: `a${requests.length}`, delivery: "sent" });
       },
-      watch: (
-        _listener: TemplateListener,
-        options: { actionIds?: string[]; intervalMs?: number },
-      ) => {
-        watchOptions.push(options);
-        return {
-          dispose: () => undefined,
-          refresh: () => undefined,
-        };
-      },
+      watch: () => ({ dispose: () => undefined, refresh: () => undefined }),
     },
   };
-  const html = fastWalks
-    ? (htmlOverride ?? DOCS_KEEPER_HTML).replace(
-        "walkEveryMs: 12000, walkDelayMs: index * 300",
-        "walkEveryMs: 1, walkDelayMs: 0",
-      )
-    : (htmlOverride ?? DOCS_KEEPER_HTML);
-  bootTemplatePage(html, client);
+  bootTemplatePage(DOCS_KEEPER_HTML, client);
 
   /** Stores the records so the page can read them back, then sends its first snapshots. */
   const load = async (records: Records = {}) => {
@@ -266,13 +225,8 @@ function startKeeper({
     load,
     writes,
     requests,
-    deletions,
-    conflicts,
-    pages,
-    failing,
     listeners,
     collection,
-    watchOptions,
     ready: () => COLLECTIONS.every((name) => listeners[name] !== undefined),
   };
 }
@@ -459,7 +413,7 @@ describe("docs keeper template", () => {
   });
 
   it("dismisses an open item after confirmation, and offers no Dismiss while its doc PR is open", async () => {
-    const { load, writes, ready } = startKeeper();
+    const { load, writes, collection, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       keepers: { k1: ACTIVE },
@@ -480,25 +434,36 @@ describe("docs keeper template", () => {
     button("Dismiss")?.click();
     await waitFor(() => expect(document.body.textContent).toContain("Dismiss this item?"));
     expect(writes).toHaveLength(0);
+    // The loop opens the doc PR after the confirmation is on screen; confirming must refuse.
+    await collection("items").replace("i2", { ...ITEM_DRAFTING, pr_open: true });
+    const refused = writes.length;
     button("Dismiss")?.click();
-    await waitFor(() => expect(writes).toHaveLength(1));
-    expect(writes[0]).toMatchObject({
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Its doc pull request is now open"),
+    );
+    expect(writes.length).toBe(refused);
+    // With the record back as displayed, dismissing the same item goes through.
+    await collection("items").replace("i2", ITEM_DRAFTING);
+    button("Dismiss")?.click(); // reopen the confirmation
+    await waitFor(() => expect(document.body.textContent).toContain("Dismiss this item?"));
+    const allowed = writes.length;
+    button("Dismiss")?.click(); // confirm
+    await waitFor(() => expect(writes.length).toBe(allowed + 1));
+    expect(writes[allowed]).toMatchObject({
       collection: "items",
       id: "i2",
       value: { status: "dismissed", open: false, pr_open: false },
     });
   });
 
-  it("blocks dismissing an item while its merge approval is unresolved", async () => {
+  it("blocks dismissing an item while its merge approval is unsent or unresolved", async () => {
+    let failRequest: ((error: unknown) => void) | undefined;
     const { load, requests, ready } = startKeeper({
       request: (action) =>
         action === "respond_to_task"
-          ? Promise.reject(
-              Object.assign(new Error("receipt lost"), {
-                code: "DEADLINE_EXCEEDED",
-                operationId: "resp-op",
-              }),
-            )
+          ? new Promise((_resolve, reject) => {
+              failRequest = reject;
+            })
           : Promise.resolve({ actionId: "a1", delivery: "sent" }),
     });
     await waitFor(() => expect(ready()).toBe(true));
@@ -508,33 +473,39 @@ describe("docs keeper template", () => {
       tasks: { t1: { ...MERGE_TASK, item_id: "i1" } },
     });
     await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    // While the approval request is still in flight, its question-scoped lock holds Dismiss off.
     button("Approve")?.click();
-    await waitFor(() => expect(button("Retry")).toBeDefined());
     expect(requests[0].action).toBe("respond_to_task");
-    const dismiss = button("Dismiss") as HTMLButtonElement;
-    expect(dismiss).toBeDefined();
-    expect(dismiss.disabled).toBe(true);
+    await waitFor(() => expect((button("Dismiss") as HTMLButtonElement).disabled).toBe(true));
+    // The request then fails with an unknown outcome; the unresolved lock keeps it off.
+    failRequest!(
+      Object.assign(new Error("receipt lost"), {
+        code: "DEADLINE_EXCEEDED",
+        operationId: "resp-op",
+      }),
+    );
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect((button("Dismiss") as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("binds go to the viewed plan and refuses a stale request after the plan changes", async () => {
-    const attempts: { action: string }[] = [];
-    const { load, requests, ready } = startKeeper({
-      request: (action) => {
-        attempts.push({ action });
-        return Promise.reject(gateRefusal());
-      },
+    const { load, requests, listeners, collection, ready } = startKeeper({
+      request: () => Promise.reject(gateRefusal()),
     });
     await waitFor(() => expect(ready()).toBe(true));
     await load({ keepers: { k1: PLANNED } });
     await waitFor(() => expect(button("Go: keep these docs current")).toBeDefined());
     button("Go: keep these docs current")?.click();
     await waitFor(() => expect(button("Retry")).toBeDefined());
-    const first = (requests[0].params as { plan_revision?: number }).plan_revision;
-    expect(first).toBe(1);
-    // The plan changed meanwhile; the retry carries the same binding and is refused again.
-    button("Retry")?.click();
-    expect(attempts).toHaveLength(2);
-    expect((requests[1].params as { plan_revision?: number }).plan_revision).toBe(1);
+    expect((requests[0].params as { plan_revision?: number }).plan_revision).toBe(1);
+    // The plan moved to revision 2 in the meantime; the stale retry is withdrawn, not resent.
+    const changed = JSON.parse(JSON.stringify(PLANNED)) as typeof PLANNED;
+    changed.plan.revision = 2;
+    const doc = await collection("keepers").replace("k1", changed);
+    listeners.keepers?.({ status: "live", items: [doc], nextCursor: null } as never);
+    await waitFor(() => expect(button("Retry")).toBeUndefined());
+    expect(document.body.textContent).toContain("revision 2");
+    expect(requests).toHaveLength(1);
   });
 
   it("renders a planned keeper's Docs set card without [object placeholders", async () => {
@@ -547,6 +518,37 @@ describe("docs keeper template", () => {
     expect(document.body.textContent).toContain("A pass every day");
     expect(document.body.textContent).toContain("Every day");
     expect(document.body.textContent).not.toContain("1 day");
+  });
+
+  it("bounds the pass cadence to the timer limit", async () => {
+    const plan = (
+      DOCS_KEEPER_REVISION.collections.keepers as { properties: Record<string, unknown> }
+    ).properties.plan as { properties: Record<string, unknown> };
+    expect((plan.properties as Record<string, unknown>).cadence_interval_s).toEqual({
+      type: "number",
+      minimum: 120,
+      maximum: 1000000,
+    });
+    // At the ceiling the plan still renders; one second over it renders no schedule.
+    const atLimit = startKeeper();
+    await waitFor(() => expect(atLimit.ready()).toBe(true));
+    await atLimit.load({
+      keepers: { k1: { ...PLANNED, plan: { ...PLANNED.plan, cadence_interval_s: 1000000 } } },
+    });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("A pass every 1000000 seconds"),
+    );
+    document.body.replaceChildren();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 30);
+    });
+    const overLimit = startKeeper();
+    await waitFor(() => expect(overLimit.ready()).toBe(true));
+    await overLimit.load({
+      keepers: { k1: { ...PLANNED, plan: { ...PLANNED.plan, cadence_interval_s: 1000001 } } },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Docs set"));
+    expect(document.body.textContent).not.toContain("A pass every");
   });
 
   it("names sub-day cadences in natural units", async () => {
