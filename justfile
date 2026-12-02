@@ -58,6 +58,9 @@ _ensure-omnidev:
         && [ "$(omnidev --source-id 2>/dev/null)" = "$source_id" ]; then exit 0; fi
     echo "omnidev is missing or was built from other source (an older version or another checkout); reinstalling…"
     OMNIDEV_SOURCE_ID=$source_id just _install-omnidev
+    if [ -n "$source_id" ] && [ "$(omnidev --source-id 2>/dev/null)" != "$source_id" ]; then
+        echo "warning: $(command -v omnidev) on PATH shadows the omnidev that cargo just installed" >&2
+    fi
 
 # --- Aggregate setup checks / installs ---
 
