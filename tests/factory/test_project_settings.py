@@ -360,7 +360,7 @@ def test_a_ticket_with_a_full_history_still_moves_when_its_stage_is_removed(
 
 
 def test_generic_config_writes_keep_the_factory_namespace(
-    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore, db_uri: str
 ) -> None:
     """The project store ignores a client's ``factory`` key and keeps the stored one."""
     project_id = uuid.uuid4().hex
@@ -380,6 +380,56 @@ def test_generic_config_writes_keep_the_factory_namespace(
     }
     cleared = projects.update(project_id, user_id=OWNER, config={})
     assert cleared is not None and cleared.config == {"factory": {"enabled": True, "mandate": "M"}}
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+    from threading import Event
+
+    import sqlalchemy as sa
+    from sqlalchemy.orm import Session
+
+    from omnigent.db.db_models import SqlProject
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    engine = get_or_create_engine(db_uri)
+    if engine.dialect.name == "postgresql":
+        reading = Event()
+        selects = []
+
+        def before_read(_conn, _cursor, statement, *_args):
+            if "FROM projects" in statement:
+                selects.append(statement)
+                reading.set()
+
+        with Session(engine) as writer:
+            row = writer.get(SqlProject, (0, project_id), with_for_update=True)
+            assert row is not None
+            row.config = encode_config({"factory": {"enabled": True, "mandate": "New mandate"}})
+            writer.flush()
+            sa.event.listen(engine, "before_cursor_execute", before_read)
+            try:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(
+                        copy_context().run,
+                        projects.update,
+                        project_id,
+                        user_id=OWNER,
+                        config={"model": "m3"},
+                    )
+                    try:
+                        assert reading.wait(timeout=5)
+                        assert "FOR UPDATE" in selects[0]
+                    finally:
+                        writer.commit()
+                    concurrent = pending.result(timeout=5)
+                assert concurrent is not None
+                assert concurrent.config == {
+                    "model": "m3",
+                    "factory": {"enabled": True, "mandate": "New mandate"},
+                }
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", before_read)
+
     # A project that never turned Factory on behaves as before.
     plain = uuid.uuid4().hex
     projects.create(plain, "Plain", OWNER, config={"model": "m1"})
