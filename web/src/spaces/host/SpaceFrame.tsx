@@ -31,6 +31,7 @@ import type {
   SpaceSelection,
 } from "./spaceBridge";
 import { BridgeError, startSpaceBridge } from "./spaceBridge";
+import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
 import {
   composeSpaceContextPrompt,
   spaceBoardNewSessionUrl,
@@ -444,10 +445,28 @@ export function SpaceFrame({
         colorScheme: latest.colorScheme === "dark" ? "dark" : "light",
         ...(preview ? { preview: true } : {}),
       };
+      // A preview's data is in memory and a different one each time, so it is never kept.
+      const watchCache = preview
+        ? undefined
+        : {
+            cache: spaceWatchCache,
+            context: {
+              origin: window.location.origin,
+              viewerId: context.viewer.id,
+              appId: context.app.id,
+              revisionId: context.revisionId,
+              capabilities: context.capabilities,
+              permissions: context.permissions,
+              sessionId: latest.sessionId ?? null,
+            },
+          };
+      const cachedReads =
+        watchCache?.cache.readsFor(watchCache.context, SPACE_CACHED_READS_MAX_BYTES) ?? [];
       const channel = new MessageChannel();
       bridgeRef.current = startSpaceBridge({
         port: channel.port1,
-        context,
+        context: cachedReads.length > 0 ? { ...context, cachedReads } : context,
+        watchCache,
         callRpc: (method: SpaceMethod, params: Record<string, unknown>, signal: AbortSignal) =>
           preview
             ? previewRpc(method, params)

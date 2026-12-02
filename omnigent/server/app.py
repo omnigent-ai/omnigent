@@ -20,12 +20,12 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import httpx
 import yaml
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.exc import StatementError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
@@ -385,6 +385,10 @@ class ServerInfoResponse(BaseModel):
     # ``POST /v1/sessions/{id}/timers`` saves sys_timer_set timers as scheduled tasks,
     # which needs the database scheduler; absent on older servers.
     session_timers: bool = False
+    # A ``/loop`` timer replaces the running loop in its session and
+    # ``DELETE /v1/sessions/{id}/timers?origin=loop`` stops it; absent on older servers.
+    session_loops: bool = False
+    session_loop_creation: bool = False
     automation_trigger_poll_minutes: int = 10
     # Longest session message this server delivers; older servers omit it and
     # deliver at most 8,000 characters.
@@ -495,6 +499,12 @@ class ServerInfoResponse(BaseModel):
     # ``POST /v1/scheduled-tasks/{id}/clone`` copies an automation under a new ID, on
     # the database scheduler (``automations_v2``) only; absent on older servers.
     scheduled_task_clone: bool = False
+    # Scheduled tasks accept ``max_retries`` above 0. Needs the database scheduler and
+    # the ``automation_retries`` release feature; absent on older servers.
+    scheduled_task_retries: bool = False
+    # The ``overlap_mode`` values scheduled tasks accept; more than ``allow`` needs the
+    # ``automation_overlap_mode`` release feature. Empty on older servers.
+    scheduled_task_overlap_modes: list[str] = Field(default_factory=list)
     # Session PATCH and project create check the agent tool's calling session;
     # absent on older servers, where moves must not run.
     session_move_source_checks: bool = False
@@ -2539,6 +2549,7 @@ def create_app(
                 build_busy_until,
                 build_on_fire,
                 build_run_now,
+                build_session_busy,
             )
 
             fire_deps = FireDeps(
@@ -2578,6 +2589,7 @@ def create_app(
                 executor = ClaimedRunExecutor(
                     fire_deps, fire_identity=dispatch_hooks.fire_identity
                 )
+
                 scheduled_task_scheduler = PersistentTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
@@ -2589,6 +2601,7 @@ def create_app(
                     busy_until=(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
+                    session_busy=build_session_busy(fire_deps),
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
                     lease_seconds=dispatch_config.lease_seconds,
@@ -2726,7 +2739,21 @@ def create_app(
         else None
     )
 
-    app = FastAPI(title="Omnigent Server", lifespan=_lifespan)
+    from omnigent.server.agent_session_scope import AgentSessionScope
+
+    agent_scope = AgentSessionScope(
+        conversation_store,
+        permission_store=permission_store,
+        auth_provider=auth_provider,
+    )
+    # This runs on every route that names a session: while Factory is on, an agent can't
+    # reach sessions in another project.
+    app = FastAPI(
+        title="Omnigent Server",
+        lifespan=_lifespan,
+        dependencies=[Depends(agent_scope.dependency())],
+    )
+    app.state.agent_session_scope = agent_scope
     from omnigent.runtime import telemetry
 
     telemetry.instrument_fastapi_app(app)
@@ -2895,6 +2922,18 @@ def create_app(
     # and creating them waits until every scheduler on the database does.
     app.state.one_time_automations_enabled = automations_v2_enabled and (
         resolved_feature_flags.enabled(Feature.ONE_TIME_AUTOMATIONS)
+    )
+    # Saving retries waits until every scheduler on the database applies the retry rules.
+    app.state.automation_retries_enabled = automations_v2_enabled and (
+        resolved_feature_flags.enabled(Feature.AUTOMATION_RETRIES)
+    )
+    # Saving an overlap mode waits until every scheduler on the database follows it.
+    app.state.automation_overlap_mode_enabled = automations_v2_enabled and (
+        resolved_feature_flags.enabled(Feature.AUTOMATION_OVERLAP_MODE)
+    )
+    # Queuing waits, in turn, until every one of them holds a queued run back.
+    app.state.automation_overlap_queue_enabled = app.state.automation_overlap_mode_enabled and (
+        resolved_feature_flags.enabled(Feature.AUTOMATION_OVERLAP_QUEUE)
     )
 
     app.state.scheduled_task_store = scheduled_task_store
@@ -4350,7 +4389,21 @@ def create_app(
                 "scheduled_task_shared_with_me": automation_sharing,
                 "scheduled_task_clone": automations_enabled
                 and bool(app.state.scheduled_task_dispatch_enabled),
+                "scheduled_task_retries": automations_enabled
+                and bool(app.state.automation_retries_enabled),
+                "scheduled_task_overlap_modes": [
+                    mode
+                    for mode, enabled in (
+                        ("allow", True),
+                        ("skip", app.state.automation_overlap_mode_enabled),
+                        ("queue", app.state.automation_overlap_queue_enabled),
+                    )
+                    if enabled and (automations_enabled or mode == "allow")
+                ],
                 "session_timers": bool(app.state.session_timers_enabled),
+                "session_loops": scheduled_task_store is not None,
+                "session_loop_creation": bool(app.state.session_timers_enabled)
+                and app.state.feature_flags.enabled(Feature.SESSION_LOOPS),
                 "session_move_source_checks": True,
                 "session_organize_source_checks": True,
                 "session_archive_runner_checks": True,

@@ -25,7 +25,7 @@ from omnigent.db.utils import _build_alembic_config, _run_migrations
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 
-_PREVIOUS = "130b0e8d0e13"
+_PREVIOUS = "e65ac7910b42"
 _REVISION = "7a1d9c4e82b6"
 _COLUMNS = ("owner_id", "assignee_id", "kind")
 _CONFIGURED_DIALECT = sa.engine.make_url(

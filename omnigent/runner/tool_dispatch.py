@@ -262,9 +262,11 @@ _SESSION_WRAPPER_LABEL_KEY = "omnigent.wrapper"
 # still fails out promptly. Guarded by tests/test_ask_timeout_infinite.py.
 _ASK_GATE_DELIVERY_READ_TIMEOUT_S: float = 86400.0
 _ASK_GATE_DELIVERY_TIMEOUT = httpx.Timeout(_ASK_GATE_DELIVERY_READ_TIMEOUT_S, connect=30.0)
-# A managed create returns once its session is stored and provisions the sandbox
-# afterwards, but a loaded server can take longer than 30s to store it.
-_MANAGED_SESSION_CREATE_TIMEOUT = httpx.Timeout(120.0, connect=30.0)
+# A busy server can take over 30s to create a session, and giving up first may
+# strand it with no safe retry. Managed sandboxes are provisioned after the
+# response, so this covers only the server's own create work.
+_SESSION_CREATE_READ_TIMEOUT_S = 120.0
+_SESSION_CREATE_TIMEOUT = httpx.Timeout(30.0, read=_SESSION_CREATE_READ_TIMEOUT_S)
 
 # Read timeouts for the two MCP-proxy hops that carry a tool call back to the
 # runner (runner → Omnigent server → runner). ``sys_os_shell`` accepts caller-provided
@@ -4132,10 +4134,12 @@ async def _execute_session_create(
                 host_id=host_id,
                 json=body,
                 headers=headers,
-                timeout=_MANAGED_SESSION_CREATE_TIMEOUT if placement == "managed" else 30.0,
+                timeout=_SESSION_CREATE_TIMEOUT,
             )
         else:
-            resp = await server_client.post(endpoint, json=body, headers=headers, timeout=30.0)
+            resp = await server_client.post(
+                endpoint, json=body, headers=headers, timeout=_SESSION_CREATE_TIMEOUT
+            )
     except Exception as exc:  # noqa: BLE001
         if placement != "child" and create_requested:
             return json.dumps(unconfirmed_creation)
@@ -5524,6 +5528,8 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "reasoning_effort",
     "permission_mode",
     "max_cost_usd",
+    "max_retries",
+    "overlap_mode",
     "mcp_services",
     "session_mode",
     "session_id",
@@ -5546,6 +5552,8 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "permission_mode",
     "mcp_services",
     "max_cost_usd",
+    "max_retries",
+    "overlap_mode",
     "session_mode",
     "session_id",
     "workspace",
@@ -5559,6 +5567,10 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
 _SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 # IDs a deployment allocates in another form, limited to characters safe in one path segment.
 _SCHEDULED_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_RETRIES_TURNED_OFF = (
+    "has automatic retries turned off; omit max_retries, or send 0, which on an update "
+    "clears the number the task has saved"
+)
 # Optional fields an older server forbids, the ``/v1/info`` flag that admits
 # them, and how to retry without them.
 _SCHEDULED_TASK_GATED_FIELDS = (
@@ -5580,7 +5592,18 @@ _SCHEDULED_TASK_GATED_FIELDS = (
         "exactly '/workflow Run the saved workflow \"<name>\" (ID <id>).', optionally "
         "followed by a blank line and this run's details",
     ),
+    (
+        ("max_retries",),
+        "scheduled_task_retries",
+        "does not support max_retries; omit it: a new task then runs without automatic "
+        "retries, and an update keeps the number the task has",
+    ),
 )
+
+
+# Optional fields whose values an older server may not accept, and the ``/v1/info`` list
+# of the values it does.
+_SCHEDULED_TASK_GATED_VALUES = (("overlap_mode", "scheduled_task_overlap_modes"),)
 
 
 async def _scheduled_task_session_fields_refusal(
@@ -5599,13 +5622,38 @@ async def _scheduled_task_session_fields_refusal(
         for fields, capability, reason in _SCHEDULED_TASK_GATED_FIELDS
         if any(field in payload for field in fields)
     ]
-    if not gated:
+    gated_values = [
+        (field, capability)
+        for field, capability in _SCHEDULED_TASK_GATED_VALUES
+        if field in payload
+    ]
+    if not gated and not gated_values:
         return None
     info = await get_info()
     advertised = info.json() if info.status_code < 400 else {}
     for capability, reason in gated:
-        if advertised.get(capability) is not True:
-            return json.dumps({"error": f"{tool_name}: this Omnigent server {reason}"})
+        if advertised.get(capability) is True:
+            continue
+        if capability == "scheduled_task_retries" and advertised.get(capability) is False:
+            # The server knows the field and has retries turned off: it still takes 0,
+            # which clears the number a task has saved.
+            if type(payload.get("max_retries")) is int and payload["max_retries"] == 0:
+                continue
+            reason = _RETRIES_TURNED_OFF
+        return json.dumps({"error": f"{tool_name}: this Omnigent server {reason}"})
+    for field, capability in gated_values:
+        accepted = advertised.get(capability)
+        if not isinstance(accepted, list) or not accepted:
+            return json.dumps(
+                {"error": f"{tool_name}: this Omnigent server does not support {field}; omit it"}
+            )
+        if payload[field] not in accepted:
+            return json.dumps(
+                {
+                    "error": f"{tool_name}: this Omnigent server does not support {field} "
+                    f"{payload[field]!r}; it accepts {', '.join(map(repr, accepted))}"
+                }
+            )
     return None
 
 

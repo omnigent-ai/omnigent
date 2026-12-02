@@ -1,7 +1,7 @@
 """Add nullable ticket filter columns and indexes without changing ticket data.
 
 Revision ID: 7a1d9c4e82b6
-Revises: 130b0e8d0e13
+Revises: e65ac7910b42
 
 Server-side lanes and filters will use these columns in a later release. The
 model defers them and omits unset values from inserts so existing ticket code
@@ -20,7 +20,7 @@ from alembic import op
 from omnigent.db.db_models import Uuid16
 
 revision: str = "7a1d9c4e82b6"
-down_revision: str | None = "130b0e8d0e13"
+down_revision: str | None = "e65ac7910b42"
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 

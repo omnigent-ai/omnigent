@@ -10,6 +10,7 @@ what an event means); those belong to the Factory module.
 from __future__ import annotations
 
 import heapq
+import re
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -32,7 +33,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
-from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 #: Stored event kind codes. Codes are stable; add new kinds at the end.
 EVENT_KINDS: dict[str, int] = {
@@ -264,9 +265,21 @@ def _sized(write: Callable[[], _T]) -> _T:
     try:
         return write()
     except StatementError as exc:
-        if isinstance(exc.orig, ValueError):
+        if isinstance(exc.orig, ValueError) and re.fullmatch(
+            r"(?:stored value|text|value) exceeds \d+ bytes(?: of JSON)?", str(exc.orig)
+        ):
             raise TicketValueTooLargeError(str(exc.orig)) from exc
         raise
+
+
+def _cursor_int(value: str, *, bits: int = 64) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise TicketStoreError("malformed cursor") from exc
+    if not -(1 << (bits - 1)) <= parsed < (1 << (bits - 1)):
+        raise TicketStoreError("malformed cursor")
+    return parsed
 
 
 def _split_cursor(cursor: str, parts: int) -> list[str]:
@@ -378,7 +391,7 @@ class SqlAlchemyProjectTicketStore:
                 keyset_after(
                     self._dialect,
                     (SqlProjectTicket.created_at, SqlProjectTicket.id),
-                    (int(created_at), _require_id(last_id, "cursor")),
+                    (_cursor_int(created_at), _require_id(last_id, "cursor")),
                     descending=True,
                 )
             )
@@ -502,7 +515,7 @@ class SqlAlchemyProjectTicketStore:
                 keyset_after(
                     self._dialect,
                     (SqlProjectTicketEvent.position, SqlProjectTicketEvent.id),
-                    (int(position), _require_id(last_id, "cursor")),
+                    (_cursor_int(position, bits=32), _require_id(last_id, "cursor")),
                 )
             )
         stmt = stmt.order_by(SqlProjectTicketEvent.position, SqlProjectTicketEvent.id).limit(
@@ -556,10 +569,10 @@ class SqlAlchemyProjectTicketStore:
         if after is not None:
             workspace, project, ticket, position, last_id = _split_cursor(after, 5)
             cursor = (
-                int(workspace),
+                _cursor_int(workspace),
                 _require_id(project, "cursor"),
                 _require_id(ticket, "cursor"),
-                int(position),
+                _cursor_int(position, bits=32),
                 _require_id(last_id, "cursor"),
             )
         order = (
@@ -810,8 +823,12 @@ class SqlAlchemyProjectTicketStore:
             position=position,
             kind=EVENT_KINDS[kind],
             user_id=actor.user_id,
-            session_id=normalize_uuid(actor.session_id) if actor.session_id else None,
-            agent_id=normalize_uuid(actor.agent_id) if actor.agent_id else None,
+            session_id=(
+                _require_id(actor.session_id, "session") if actor.session_id is not None else None
+            ),
+            agent_id=(
+                _require_id(actor.agent_id, "agent") if actor.agent_id is not None else None
+            ),
             payload=payload,
             created_at=now,
             notification_state=notification_state,
