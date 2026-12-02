@@ -556,6 +556,48 @@ describe("ci doctor template", () => {
     await waitFor(() => expect(document.body.textContent).not.toContain("Waiting on you"));
   });
 
+  it("sends a near-budget multibyte answer in full and shortens only its saved copy", async () => {
+    const text = "😀".repeat(1900);
+    const { load, writes, requests, ready } = startDoctor();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      checks: { c1: WATCHING },
+      tasks: {
+        t2: {
+          check_id: "c1",
+          title: "Merge the roll-up fix",
+          kind: "fix",
+          status: "needs_approval",
+          ask: "a".repeat(4000),
+          detail: "d".repeat(4000),
+          result: "r".repeat(4000),
+        },
+      },
+    });
+
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    typeInto("#resp-t2", text);
+    button("Approve")?.click();
+
+    // The action carries the complete answer.
+    expect(requests[0]).toMatchObject({
+      action: "respond_to_task",
+      params: { task_id: "t2", decision: "approve", text },
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    // The saved copy is trimmed to the record budget but keeps the answer identity.
+    expect(jsonBytes(writes[0].value)).toBeLessThanOrEqual(16384);
+    const saved = (writes[0].value as { response: { text: string; answer_id: string } }).response;
+    expect(saved.answer_id).toEqual((requests[0].params as { answer_id: string }).answer_id);
+    expect(saved.text.length).toBeLessThan(text.length);
+    expect(text.startsWith(saved.text)).toBe(true);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "The full answer was sent, but its saved copy was shortened to fit.",
+      ),
+    );
+  });
+
   it("draws the watch's counts, latest flake rate, and its passes as a table", async () => {
     const { load, ready } = startDoctor();
     await waitFor(() => expect(ready()).toBe(true));
@@ -676,11 +718,44 @@ describe("ci doctor template", () => {
 
     await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
     expect(button("Dismiss")?.disabled).toBe(true);
+    expect(document.body.textContent).toContain("Answer or withdraw its task first");
     button("Dismiss")?.click();
     expect(document.body.textContent).not.toContain(
       "Dismiss this test? It stays in the history, and the next pass will not re-sight it.",
     );
     expect(writes).toHaveLength(0);
+  });
+
+  it("hides a dismissed test's question and closes it to answers", async () => {
+    const { load, ready } = startDoctor();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      checks: { c1: WATCHING },
+      tests: {
+        n1: { ...NEWLY_BROKEN, kind: "flaky", status: "dismissed", open: false },
+      },
+      tasks: {
+        t9: {
+          check_id: "c1",
+          test_record_id: "n1",
+          title: "Merge the roll-up fix",
+          kind: "fix",
+          status: "needs_approval",
+          ask: "Merge the roll-up fix?",
+        },
+      },
+    });
+
+    // The question is hidden from Waiting on you, though the task itself is still listed.
+    await waitFor(() => expect(document.body.textContent).toContain("Merge the roll-up fix"));
+    expect(document.querySelector('section[aria-label="Waiting on you"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("Waiting on you (1)");
+    // The task card shows it as waiting on approval without any way to answer it here.
+    const tasksCard = [...document.querySelectorAll(".card")].find(
+      (item) => item.querySelector("h3")?.textContent === "Tasks",
+    );
+    expect(tasksCard?.textContent).toContain("Merge the roll-up fix");
+    expect(button("Approve")).toBeUndefined();
   });
 
   it("reads the cadence in singular units", async () => {
@@ -866,6 +941,36 @@ describe("ci doctor revision", () => {
     expect(evaluate?.description).toMatch(/check_id[^.]*does not match[^.]*leave it unchanged/);
   });
 
+  it("rejects planning actions that arrive after the watch starts", () => {
+    const text = (name: string) =>
+      CI_DOCTOR_REVISION.actions?.find((action) => action.name === name)?.description ?? "";
+    for (const name of ["evaluate_check", "revise_plan"]) {
+      expect(text(name)).toMatch(/require a pre-start stage/);
+      expect(text(name)).toMatch(
+        /already `watching`, `paused` or `done`[^.]*refuse without changing anything/,
+      );
+      expect(text(name)).toMatch(/It is already running; pause or stop it first/);
+      expect(text(name)).toMatch(/[Rr]e-?check the stage after any conditional-write conflict/);
+    }
+    const start = CI_DOCTOR_REVISION.actions?.find((action) => action.name === "start_doctoring");
+    expect(start?.description).toMatch(
+      /params\.check_id and params\.plan_revision[^.]*does not match/,
+    );
+    expect(CI_DOCTOR_REVISION.guide ?? "").toMatch(
+      /delayed `revise_plan` or `evaluate_check`[^.]*recheck the freshly read stage|arriv(?:es|ing) after Go must recheck the freshly read stage/,
+    );
+  });
+
+  it("offers no planning controls once the watch is running", async () => {
+    const { load, ready } = startDoctor();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ checks: { c1: WATCHING } });
+    await waitFor(() => expect(button("Check now")).toBeDefined());
+    expect(button("Revise plan with feedback")).toBeUndefined();
+    expect(button("Check workability")).toBeUndefined();
+    expect(button("Go: start watching")).toBeUndefined();
+  });
+
   it("caps open tests where open is true and keeps bounded history", () => {
     const rule = CI_DOCTOR_REVISION.constraints?.find((item) => item.name === "open_tests");
     expect(rule).toMatchObject({
@@ -900,19 +1005,22 @@ describe("ci doctor revision", () => {
       /`open` mirrors the status[^.]*first five, false for the last three[^.]*set both fields together/,
     );
     expect(guide).toMatch(/at most 25 open/);
-    expect(guide).toMatch(/delete the oldest `fixed` and `wont_fix` records as needed/);
-    expect(guide).toMatch(/never delete a record with a task waiting on the person/i);
+    expect(guide).toMatch(/delete the oldest `fixed` and `wont_fix` records/);
+    expect(guide).toMatch(/never delete (a record|one) with a task waiting on the person/i);
     expect(guide).toMatch(/never a `dismissed` record[^.]*only memory its test is off the table/);
-    expect(guide).toMatch(/retained dismissals fill the cap[^.]*ask the person which to forget/);
+    expect(guide).toMatch(/retained dismissals fill the cap[^.]*ask which to forget/);
     expect(guide).toMatch(
       /A test the person dismisses stays `dismissed`[^.]*never reopen or re-sight it/,
     );
-    expect(guide).toMatch(/Close its open tasks first[^.]*answered or withdrawn/);
+    expect(guide).toMatch(/the loop (then )?stops its `todo` and `running` work/);
+    expect(guide).toMatch(/`respond_to_task` refuses its answers with no work done/);
+    expect(guide).toMatch(/refuses to dismiss while the test has an unanswered task/);
+    expect(guide).toMatch(/[Aa] waiting approval or question is answered or withdrawn/);
     expect(guide).toMatch(/rule `unique_test`[^.]*duplicate is refused/);
     expect(guide).toMatch(/within 16,384 UTF-8 bytes[^.]*not the kit's 26,624/);
-    expect(guide).toMatch(/`unique_test` index[^.]*100-record cap/);
+    expect(guide).toMatch(/`unique_test` index[^.]*30,720 bytes/);
     expect(guide).toMatch(
-      /delete the oldest `done`, `failed` and `skipped` tasks as needed[^.]*linked to an open test/,
+      /delete the oldest `done`, `failed` and `skipped` tasks[^.]*linked to an open test/,
     );
     expect(CI_DOCTOR_REVISION.constraints).toContainEqual(
       expect.objectContaining({ name: "retained_tests" }),
@@ -933,7 +1041,8 @@ describe("ci doctor revision", () => {
     );
     expect(action).toMatch(/ifVersion/);
     expect(action).toMatch(/response\.answer_id[^.]*params\.answer_id/);
-    expect(action).toMatch(/task ID and answer to the loop session/);
+    expect(action).toMatch(/task ID and answer to the loop with sys_session_send/);
+    expect(action).toMatch(/test record is `dismissed`[^.]*no work done/);
     expect(action).toMatch(/Do not send directly to the task's session/);
     expect(action).toMatch(/That question was already answered/);
     expect(CI_DOCTOR_TASK_SCHEMA.properties.response.properties.answer_id).toEqual({

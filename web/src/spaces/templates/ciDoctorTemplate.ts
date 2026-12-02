@@ -827,7 +827,12 @@ const PAGE_SCRIPT = `
     if (!errs.has(key)) errs.set(key, { message: "The question changed. Review it before answering." });
     if (doc) setLocal("tasks", doc); else scheduleRender();
   }
-  const waiting = (t) => NEEDS.includes(t.value.status) && !t.value.response && !answerOf(t);
+  // A question whose test was dismissed is closed: hidden here, refused in respondTask.
+  const parentDismissed = (t) => {
+    const test = t.value.test_record_id && store.tests.get(t.value.test_record_id);
+    return !!(test && test.value.status === "dismissed");
+  };
+  const waiting = (t) => !parentDismissed(t) && NEEDS.includes(t.value.status) && !t.value.response && !answerOf(t);
   const waitingTasks = (c) => mine("tasks", c).filter(waiting).sort((a, b) => NEEDS.indexOf(a.value.status) - NEEDS.indexOf(b.value.status));
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, busy, drafts, field, respondTask,
     refAttrs: (task, title) => refAttrs("tasks", task, title), badge, TASK, NEEDS, md, errLine,
@@ -1277,6 +1282,11 @@ const PAGE_SCRIPT = `
   }
   async function respondTask(t, decision, text) {
     const key = "resp:" + t.id;
+    if (parentDismissed(t)) {
+      errs.set(key, { message: "That test was dismissed; its questions are closed." });
+      scheduleRender();
+      return;
+    }
     const question = taskQuestion(t.value);
     const response = { decision, text: text || "", answer_id: randomId("answer"), at: nowIso() };
     const by = viewerName(); if (by) response.by = by;
@@ -1419,6 +1429,9 @@ const PAGE_SCRIPT = `
       const dismissBlocked = busy.has(dismissKey)
         || linked.some((task) => waiting(task)
           || [...unresolvedAnswers.values()].some((pending) => pending.taskId === task.id));
+      const dismissWaiting = !busy.has(dismissKey)
+        && linked.some((task) => waiting(task)
+          || [...unresolvedAnswers.values()].some((pending) => pending.taskId === task.id));
       return h("div", Object.assign({ class: "item" }, refAttrs("tests", t, v.title || v.test_id)),
         h("div", { class: "row" }, badge(kind[0], kind[1]), badge(sx[0], sx[1]),
           h("span", { class: "t", style: "margin-left:auto" }, v.title || v.test_id)),
@@ -1435,7 +1448,8 @@ const PAGE_SCRIPT = `
         v.status !== "dismissed" ? h("div", { class: "row", style: "margin-top:6px" },
           ui.confirm === dismissKey
             ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Dismiss this test? It stays in the history, and the next pass will not re-sight it.", "Dismiss", () => { ui.confirm = null; dismiss(); }, dismissBlocked)
-            : h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: dismissBlocked, onclick: () => { ui.confirm = dismissKey; scheduleRender(); } }, busy.has(dismissKey) ? "Dismissing…" : "Dismiss")) : null,
+            : h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: dismissBlocked, onclick: () => { ui.confirm = dismissKey; scheduleRender(); } }, busy.has(dismissKey) ? "Dismissing…" : "Dismiss"),
+          dismissWaiting ? h("span", { class: "small-text muted" }, "Answer or withdraw its task first") : null) : null,
         errLine("tdis:" + t.id));
     };
     const createKey = "test:" + c.id;
@@ -1495,24 +1509,27 @@ ${PAGE_BODY}
 export const CI_DOCTOR_GUIDE = [
   "# CI doctor",
   "",
-  "One repository's CI per CI doctor space: sort its failing and flaky tests into pre-existing and newly broken, fix or quarantine them, and track the flake rate. Use another CI doctor for another repository.",
+  "One repository's CI per CI doctor space: sort its failing and flaky tests into pre-existing and newly broken, fix or quarantine them, and track the flake rate. Use another for another repository.",
   "",
   "## Single-owner watch",
   "",
-  "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles answers without an owner or loop. `start_doctoring` conditionally sets `watching`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the watch or answer its tasks. Check `sys_session_get_info` and ownership; if missing or different, or the loop is another session's, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
+  "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles answers itself. `start_doctoring` sets `watching`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the watch or answer its tasks. Check `sys_session_get_info` and ownership; if missing or different, or the loop is another session's, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
   "",
-  "This is agent-side guidance, not server-enforced: another editor's page records their answer briefly, and a page write after cleanup can remain. On refusal, remove a response only if its nonempty `response.answer_id` equals `params.answer_id`; use sys_space_records with `if_version`, re-read on conflict, and leave other responses alone. Report `done` that only the person who started the watch can answer from their own space session. Without a matching ID, do not clear a response.",
+  "This is agent-side guidance, not server-enforced: another editor's page records their answer briefly, and a page write after cleanup can remain. On refusal, remove only a response whose nonempty `response.answer_id` equals `params.answer_id` (`if_version`, re-read on conflict), and report `done` that only the person who started the watch can answer.",
   "",
-  "If `owner_space_id` is set and differs from this space's ID, this watch was copied; before handling an action, adopt it. Never message the source's loop; clear `cadence_timer_id` and `stall_timer_id` without calling sys_timer_cancel (they are the source's). Repair copied tasks with `if_version`: clear their source `session_id`, move `running` tasks to `todo` with a note, and make a task waiting on a quarantine, revert, merge or rollout `blocked` with `ask` and options to drive it here or leave it to the original. For a new question, clear the old response and set a new `asked_at`. Then claim it with `if_version`: set `owner_session_id` and `owner_space_id` to this session and space, clear the timer IDs and, if it was `watching`, set `paused` with agent `feedback` and a `status_note` saying Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space a non-owner must still refuse; missing `owner_space_id` alone is not proof of a copy. Re-read the task after adoption. Resume starts this space's loop and timers; Pause or Stop need no source loop. For an answer without a local loop, the owner starts a paused loop and relays the answer without resuming work; a `done` copy can be resumed too.",
+  "If `owner_space_id` is set and differs from this space's ID, the watch was copied; adopt it before handling an action. Never message the source's loop; clear `cadence_timer_id` and `stall_timer_id` without calling sys_timer_cancel (they are the source's). Repair copied tasks with `if_version`: clear their source `session_id`, return `running` tasks to `todo`, and make one waiting on a quarantine, revert, merge or rollout `blocked` with `ask` and options to drive it here or leave it to the original. Clear a stale response before a new question, with a new `asked_at`. Then claim it with `if_version`: set `owner_session_id` and `owner_space_id`, clear the timer IDs and, if it was `watching`, set `paused` with agent `feedback` and a `status_note` saying Resume continues here; on conflict re-read and stop if another session claimed it. In the same space a non-owner must still refuse; missing `owner_space_id` alone is not proof of a copy. Re-read the task after adoption. For an answer without a local loop, the owner starts a paused loop and relays it without resuming work.",
   "",
   "## Flow",
   "",
   '1. No `checks` record yet: the page asks which CI to watch. `scan_sessions` fills `suggestions`; the person picks one ("Watch this") or names their own; either way the page creates the single `checks` record (stage `new`) and requests `evaluate_check`.',
   "2. `evaluate_check`: stage `evaluating`, then `planned` or `not_feasible`.",
-  "3. `planned`: the person sends feedback (`revise_plan`) or says go (`start_doctoring`).",
+  "3. `planned`: the person sends feedback (`revise_plan`) or says go (`start_doctoring`). A delayed " +
+    "`revise_plan` or `evaluate_check` arriving after Go must recheck the freshly read stage: only " +
+    "pre-start stages may change; refuse without changing anything, report `done` that the watch is " +
+    "already running, and recheck after any write conflict.",
   "4. `watching`, `paused` and `done`, changed through `control_checks`.",
   "",
-  'Before go, the person can discard the target ("Pick a different target"). The page deletes the `checks` record, which deletes its tests, tasks and series, and sets the picked suggestion back to `saved` (or `not_feasible` if the check said so). Actions about the old target are moot: report them done.',
+  'Before go, the person can discard the target ("Pick a different target"): the page deletes the `checks` record — its tests, tasks and series with it — and sets the picked suggestion back to `saved` (or `not_feasible` if the check said so). Actions about the old target are moot: report them done.',
   "",
   "## Checking workability",
   "",
@@ -1525,16 +1542,16 @@ export const CI_DOCTOR_GUIDE = [
   "5. Culprit path: recent default-branch history is available, so a first-seen commit can be compared with its base or bisected.",
   "6. The flake definition, lookback, cadence and the open-records cap.",
   "",
-  "Write `workability` (verdict `workable`, `caveats` or `not_workable`, `checks` with pass, warn or fail and notes, `reasons`). Without readable CI data or a culprit path, fill `unblockers` and set stage `not_feasible`. Otherwise write `plan`: one-sentence summary; markdown with the pass procedure and what needs approval; `loop` (the pass steps); `flake_definition`; `lookback`; `cadence_s` (86400 for daily; 120 to 1,000,000, the timer's range); `budget` (the record budget); `risks`; and revision (1 or previous + 1). Set stage `planned`.",
+  "Write `workability` (verdict, checks with pass, warn or fail and notes, reasons). Without readable CI data or a culprit path, fill `unblockers` and set stage `not_feasible`. Otherwise write `plan`: summary; markdown with the pass procedure and what needs approval; `loop` (the pass steps); `flake_definition`; `lookback`; `cadence_s` (86400 for daily; 120 to 1,000,000, the timer's range); `budget` (the record budget); `risks`; revision (1 or previous + 1). Set stage `planned`.",
   "",
   'On the first evaluation, rename the space from "CI doctor" to "CI doctor: <repo>" with `sys_space_rename` (repo part under 60 characters); keep any other name.',
   "",
   "## Collections",
   "",
-  "- `checks`: at most one record (rule `one_check`); this is the watch. `workability` and `plan` as above; `feedback` (the conversation: kinds feedback, go and context from the person, agent from you; keep at most 50, dropping the oldest or shortening the newest to fit the record budget (see Retention)), `evidence` (motivating sessions), `status_note` (the one-line live status by the controls), `owner_session_id` and `owner_space_id`, `cadence_timer_id` and `stall_timer_id` (both timers; see Checking for stalls).",
-  "- `suggestions`: candidate CI targets from `scan_sessions` (title, description, evidence, draft scope). Set `status` explicitly: `open`, `picked`, `dismissed`, `not_feasible` (picked then discarded as not workable), or `saved` (not counted as open). At most 30 open and 100 total; before scanning, delete the oldest dismissed records as needed, keeping the rest for deduplication.",
-  "- `tests`: one record per failing or flaky test (the queue); one per test per watch (rule `unique_test`): a duplicate is refused, so update the existing record. `test_id` identifies the test in its CI; `title` is a readable name. `kind` is `newly_broken`, `pre_existing`, `flaky` or `infra`. `status` runs `triaging`, `fixing`, `pr_open`, `awaiting_approval`, `quarantined`, then `fixed`, `wont_fix` or `dismissed`. `open` mirrors the status: true exactly while the status is one of the first five, false for the last three — the open cap counts only `open` true, so set both fields together. Fill `first_seen_commit`, `culprit_commit` when found, `occurrences`, `last_seen_at`, `flake_rate` for flaky ones, `pr`, `owner`, `note` and `result`. Keep each record within the record budget (see Retention); shorten old notes first.",
-  "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Kinds investigate, fix, revert, quarantine, deflake, other. Keep each task within the record budget (see Retention); shorten old details first. A `blocked` task with no response asks the person how to unblock it (see Waiting on the person). Link one to its test record with `test_record_id` where it applies, and set `session_id` to the session doing the work so the person can open it.",
+  "- `checks`: at most one record (rule `one_check`); this is the watch. `workability` and `plan` as above; `feedback` (kinds feedback, go, context from the person, agent from you; at most 50, dropping the oldest or shortening the newest to fit the record budget (see Retention)), `evidence` (motivating sessions), `status_note` (the one-line live status by the controls), `owner_session_id`, `owner_space_id` and the two timer IDs (see Checking for stalls).",
+  "- `suggestions`: candidate CI targets from `scan_sessions` (title, description, evidence, draft scope). `open`, `picked`, `dismissed`, `not_feasible` (picked then discarded as not workable), or `saved` (not counted as open). At most 30 open and 100 total; before scanning, delete the oldest dismissed records, keeping the rest for deduplication.",
+  "- `tests`: one record per failing or flaky test (the queue); one per test per watch (rule `unique_test`): a duplicate is refused, so update the existing record. `test_id` identifies the test in its CI; `title` is a readable name. `kind` is `newly_broken`, `pre_existing`, `flaky` or `infra`. `status` runs `triaging`, `fixing`, `pr_open`, `awaiting_approval`, `quarantined`, then `fixed`, `wont_fix` or `dismissed`. `open` mirrors the status: true exactly while the status is one of the first five, false for the last three — the open cap counts only `open` true, so set both fields together. Fill `first_seen_commit`, `culprit_commit` when found, `occurrences`, `last_seen_at`, `flake_rate` for flaky ones, `pr`, `owner`, `note` and `result`, within the record budget (see Retention).",
+  "- `tasks`: concrete work items. Statuses and kinds match the schema (kinds investigate, fix, revert, quarantine, deflake, other). Keep each task within the record budget (see Retention); shorten old details first. A `blocked` task with no response asks the person how to unblock it (see Waiting on the person). Link one to its test record with `test_record_id`, and set `session_id` to the working session so the person can open it.",
   "- `series`: pass numbers in order. Exactly one with `role` `primary` — the flake rate (unit `%`, direction `lower`, `target` the plan's goal such as 2 for 2%) — with one point per pass: `{at, value, label, note}`. Optional `guardrail` series, such as the count of open failing tests.",
   "",
   "In `tests`, `tasks` and `series`, `check_id` is always the ID of the one `checks` record.",
@@ -1544,17 +1561,17 @@ export const CI_DOCTOR_GUIDE = [
     afterQuestionCheck: "After Go, the loop and worker repeat this check before acting. ",
     legacyAnswerQualifier: "after Go when",
     preStartAnswer:
-      "For a pre-start answer, require the matching `answer_id`, apply it to the workability check or plan directly (bump the plan revision if changed), and move the task on without a loop. Re-read the check first; if Go set an owner, follow the owner and loop rules. ",
+      "For a pre-start answer, require the matching `answer_id`, apply it to the workability check or plan directly (bumping a changed plan's revision), and move the task on without a loop; re-read first, and follow the owner and loop rules if Go set them. ",
   }),
   "## Running a pass",
   "",
   "Each scheduled pass (and each `run_pass`, the page's Check now) does, under the plan:",
   "",
-  "1. Collect the failing and flaky tests in the scope over the lookback window: read runs, per-test results and logs. One `tests` record per test, matched by `test_id`; update `occurrences` and `last_seen_at` on every sighting and set `first_seen_commit` the first time.",
-  "2. Classify: `newly_broken` (first failure inside the window, passing before it), `pre_existing` (failing before the window started), `flaky` (failed and passed on the same commit, or intermittent across runs of the same commit), `infra` (the failure traces to runners, tooling, timeouts or the network, not the code under test). Reclassify as evidence arrives; a record keeps its identity across passes.",
-  "3. Newly broken: find the culprit commit — compare with the record's base or bisect recent history — write `culprit_commit`, then open a fix pull request (allowed) or propose a revert (needs approval). Set status `fixing` then `pr_open`; describe the PR in `pr`.",
+  "1. Collect the failing and flaky tests in the scope over the lookback window: read runs, per-test results and logs. One `tests` record per test (matched by `test_id`); update `occurrences` and `last_seen_at` on every sighting, `first_seen_commit` the first time.",
+  "2. Classify: `newly_broken` (first failure inside the window, passing before it), `pre_existing` (failing before the window started), `flaky` (failed and passed on the same commit, or intermittent across its runs), `infra` (traces to runners, tooling, timeouts or the network, not the code under test). Reclassify as evidence arrives; a record keeps its identity across passes.",
+  "3. Newly broken: find the culprit commit (compare with the record's base, or bisect recent history), write `culprit_commit`, then open a fix pull request (allowed) or propose a revert (needs approval). Set status `fixing` then `pr_open`; describe the PR in `pr`.",
   "4. Flaky: try a deflake fix (allowed); propose a quarantine (needs approval). Keep `flake_rate` current.",
-  "5. Infra: report it in `note` and the pass summary; fix it only if it is in reach without touching shared systems without approval. With no quarantine mechanism, say so in the pass summary instead of pretending one exists.",
+  "5. Infra: report it in `note` and the pass summary; fix only what is in reach without approval. With no quarantine mechanism, say so in the pass summary instead of pretending one exists.",
   "6. Append one point to the primary series: the pass's flake rate — flaky failures over runs, per the plan's definition — labeled with the pass. Update guardrail series. Set `status_note` to one line: counts by kind and what waits on the person.",
   "7. Keep statuses and `updated_at` current, and drive opened pull requests through review and CI to merge-ready: watch checks, fix failures, address review comments, push, ask for another review. Ask with a `needs_input` task when a review question is the person's.",
   "",
@@ -1562,21 +1579,21 @@ export const CI_DOCTOR_GUIDE = [
   "",
   "## Approvals",
   "",
-  "Merging, reverting, quarantining, disabling a test or a job, and changing shared or production CI configuration need a `needs_approval` task and the person's explicit answer. Opening a fix, deflake or revert-proposal branch and pull request is allowed without asking. When a test's owner cannot be told from the repository, ask who owns it with a `needs_input` task and record the answer in `owner`; until then say it is unowned in the pass summary.",
+  "Merging, reverting, quarantining, disabling a test or a job, and changing shared or production CI configuration need a `needs_approval` task and the person's answer; opening a fix, deflake or revert-proposal branch and pull request is allowed without asking. When a test's owner cannot be told from the repository, ask with a `needs_input` task and record it in `owner`; until then say so in the pass summary.",
   "",
   "## Retention",
   "",
-  "Every record serializes within 16,384 UTF-8 bytes, not the kit's 26,624: the guard writes each pending record with the `unique_test` index (about 7,000 bytes at the 100-record cap) and operation metadata, within 30,720 bytes. The `open_tests` rule counts only records with `open` true: at most 25 open. Before creating records, reclassify or close what the evidence justifies; over the cap, ask which to defer rather than dropping failures. A test the person dismisses stays `dismissed`: never reopen or re-sight it. Close its open tasks first, with the person's answers: a waiting approval or question is answered or withdrawn; a later failure needs asking before tracking again. The `retained_tests` rule keeps at most 100 records in total: delete the oldest `fixed` and `wont_fix` records as needed; never delete a record with a task waiting on the person, and never a `dismissed` record — the only memory its test is off the table. If retained dismissals fill the cap, ask the person which to forget. Tasks: delete the oldest `done`, `failed` and `skipped` tasks as needed, keeping those waiting on the person or linked to an open test. Series points: at most 200; thin the oldest passes, keeping the first and newest.",
+  "Every record serializes within 16,384 UTF-8 bytes, not the kit's 26,624: the guard writes each pending record beside the `unique_test` index (about 7,000 bytes at the cap) and metadata, within 30,720 bytes. The `open_tests` rule counts only records with `open` true: at most 25 open. Before creating records, reclassify or close what the evidence justifies; over the cap, ask which to defer. A test the person dismisses stays `dismissed`: never reopen or re-sight it. The page refuses to dismiss while the test has an unanswered task and hides its questions once dismissed; the loop then stops its `todo` and `running` work and `respond_to_task` refuses its answers with no work done. A waiting approval or question is answered or withdrawn with the person; a later failure needs asking before tracking again. The `retained_tests` rule keeps at most 100 records: delete the oldest `fixed` and `wont_fix` records; never delete one with a task waiting on the person, and never a `dismissed` record — the only memory its test is off the table. If retained dismissals fill the cap, ask which to forget. Tasks: delete the oldest `done`, `failed` and `skipped` tasks, keeping those waiting on the person or linked to an open test.",
   "",
   ...workingInParallelGuide({
     coordinator: "loop",
     sharedRecords: "`tests` and `series`",
     workerIntro:
-      "Investigate independent tests at the same time, each in its own subagent or child session on its own branch, with its own task whose `session_id` is that session.",
+      "Investigate independent tests at the same time, each in its own subagent or child session on its own branch, with a task whose `session_id` is that session.",
     coordinationNote: ", so no record is lost to two writers",
     additionalBullets: [
-      "Reading runs and logs splits well: one worker per workflow or per suspected culprit range.",
-      "Bisecting several tests at once can thrash a shared machine; give each bisect its own checkout, or take them one at a time.",
+      "Reading runs and logs splits well: one worker per workflow or culprit range.",
+      "Bisecting several tests at once can thrash a shared machine; give each bisect its own checkout, or go one at a time.",
       "Never let two workers write the same test record: one classifies and updates it, the others report back.",
     ],
     explainDirectChildren: false,
@@ -1592,9 +1609,9 @@ export const CI_DOCTOR_GUIDE = [
   }),
   "## Conventions",
   "",
-  "- Write ISO 8601 UTC timestamps in `at` and `updated_at`.",
-  "- Read a record right before replacing it, and retry on a conflict.",
-  "- `series.points` holds at most 200 passes within the record budget (see Retention); shorten point notes or labels as needed.",
+  "- Write ISO 8601 UTC timestamps in `at` and `updated_at`; read a record right before replacing it and retry on a conflict.",
+  "",
+  "- `series.points` holds at most 200 passes within the record budget (see Retention).",
   '- The "See an example watch" view and the template preview show made-up data kept in the page; they never write records.',
   "- Write for a reader: short, specific summaries, no internal IDs in them.",
 ].join("\n");
@@ -1728,21 +1745,22 @@ export const CI_DOCTOR_REVISION: CreateSpaceRevisionRequest = {
         'pass plan or explain why not, as the guide\'s "Checking workability" section says. If ' +
         "params.check_id is present and does not match the current watch, leave it unchanged, append agent " +
         "feedback that the target changed since this context was written, and report `done` asking the person " +
-        "to review the current target and send the context again. If no watch exists, report `failed` with " +
+        "to review the current target and send the context again. Before changing anything, re-read the watch and " +
+        "require a pre-start stage (`new`, `evaluating`, `planned` or `not_feasible`); if it is already `watching`, " +
+        "`paused` or `done`, refuse without changing anything and report `done`: 'It is already running; pause or " +
+        "stop it first.' Re-check the stage after any conditional-write conflict, before retrying. If no watch exists, report `failed` with " +
         'the summary "No target picked yet." If check_id is absent, behave as before. Set stage ' +
-        "`evaluating` first using sys_space_records with `if_version` (SDK `ifVersion`); use conditional " +
+        "`evaluating` first using sys_space_records with `if_version`; use conditional " +
         "writes for the results too, re-read and re-check check_id after conflicts before applying changes. " +
-        "Investigate read-only: check through the connected tools that CI runs, test results and logs are " +
-        "readable (name them), that a test can run locally or a job re-run, which quarantine or skip " +
-        "mechanism the repository has or that it has none, and that recent default-branch history is " +
-        "available for culprit search. Do not change code, run jobs, or touch shared environments. Write " +
+        "Investigate read-only: check through the connected tools that CI runs, results and logs are readable " +
+        "(name them), that a test can run locally or a job re-run, which quarantine or skip mechanism the " +
+        "repository has or that it has none, and that recent history is available for culprit search. Do not change code, run jobs, or touch shared environments. Write " +
         "`workability` and `scope`; then either set stage `not_feasible` with `reasons` and `unblockers`, or " +
         "write `plan` (pass procedure, flake definition, lookback, cadence_s within 120 s to " +
         "1,000,000 s, budget) and set stage " +
-        "`planned`. params.context is extra information from the person: take it into account and add a " +
-        "`feedback` entry (kind `agent`) saying what it changed. Summary: the verdict in one sentence, plus " +
-        "the plan's summary or the main blocker. Split the investigation across subagents when that is " +
-        "faster. Ignore params.request_id; it identifies the request.",
+        "`planned`. params.context is extra information from the person: take it into account and add agent `feedback" +
+        "` saying what it changed. Summary: the verdict in one sentence, plus " +
+        "the plan's summary or main blocker. Split the investigation across subagents when faster. Ignore params.request_id; it identifies the request.",
       params: {
         type: "object",
         additionalProperties: false,
@@ -1756,7 +1774,11 @@ export const CI_DOCTOR_REVISION: CreateSpaceRevisionRequest = {
         "If params.check_id or params.plan_revision is given and does not match the current watch or plan, " +
         "leave the plan unchanged, append agent `feedback` that the plan changed since this feedback was " +
         "written, and report `done` asking the person to review the current plan and send the feedback again. " +
-        "Check each supplied binding; if both are missing, behave as before. Apply the revision via " +
+        "Check each supplied binding; if both are missing, behave as before. Before changing anything, re-read " +
+        "the watch and require a pre-start stage (`new`, `evaluating`, `planned` or `not_feasible`); if it is " +
+        "already `watching`, `paused` or `done`, refuse without changing anything and report `done`: 'It is " +
+        "already running; pause or stop it first.' Re-check the stage after any conditional-write conflict, " +
+        "before retrying. Apply the revision via " +
         "sys_space_records using `if_version` (SDK `ifVersion`); on conflict re-read and re-check the binding " +
         "before retrying. " +
         "Revise `plan` (increment its revision), and `workability` as needed. Keep stage `planned`, or set " +
@@ -1820,20 +1842,18 @@ export const CI_DOCTOR_REVISION: CreateSpaceRevisionRequest = {
         "to owner_session_id and follow the guide's owner and child-loop checks. If refused, do not act or " +
         "cancel timers; if nonempty response.answer_id equals params.answer_id, remove only " +
         "that response using `if_version`; re-read on conflict and leave other responses alone. Then report `done` that " +
-        "only the person who started the watch can answer. Otherwise reject if params has asked_at but the task does not, " +
-        "or the task has asked_at but params does not; also reject if both asked_at values differ or a supplied " +
-        "digest differs. When both timestamps are absent, require params.question to match the question " +
-        "digest in the guide. Leave the task waiting, add nothing to it and report `done`. For pre-start if " +
-        "params.answer_id is missing, do not act. Before forwarding or acting, if the task waits without a response, " +
-        "write decision, text and answer_id via sys_space_records with `if_version` (SDK `ifVersion`); re-read on " +
-        "conflict. Act only if nonempty response.answer_id equals params.answer_id, or after Go a legacy response " +
+        "only the person who started the watch can answer. Otherwise reject if params has asked_at but the task does not or vice versa; also reject if both asked_at " +
+        "values differ or a supplied digest differs. When both timestamps are absent, require params.question to match the question " +
+        "digest in the guide. Leave the task waiting, add nothing to it, and report `done`. For pre-start a missing " +
+        "params.answer_id means do not act. Before forwarding or acting, if the task waits without a response, " +
+        "write decision, text and answer_id with `if_version` (SDK `ifVersion`); re-read on conflict. Act only if nonempty response.answer_id equals params.answer_id, or after Go a legacy response " +
         "has no answer_id and its decision and text match. Otherwise report `done`: 'That question was already answered.' " +
-        "Re-read the watch; if Go set an owner, apply the owner checks and route through the loop. For pre-start " +
-        "apply the answer to the workability check or plan, bump its revision if changed, then move the task on; do not " +
-        "start watching. After Go send the task ID and answer to the loop session with sys_session_send with " +
-        "asked_at, question and answer_id; the loop relays it to the worker; both recheck. Do not " +
-        "send directly to the task's session. If sending says it is not this session's child, apply the same ID-only " +
-        "cleanup and report; see guide for blocked task.",
+        "Re-read the watch; if Go set an owner, follow the owner checks and loop. Refuse an answer whose " +
+        "task's test record is `dismissed`, with no work done. For pre-start apply the answer to the " +
+        "workability check or plan (bumping a changed revision), then move the task on; do not start watching. After Go send the task ID and answer to the loop with sys_session_send (asked_at, question, " +
+        "answer_id); the loop relays it to the worker; both recheck. Do not " +
+        "send directly to the task's session. If sending says it is not this session's child, apply the same ID-only cleanup " +
+        "and report; see guide for blocked task.",
       params: {
         type: "object",
         additionalProperties: false,

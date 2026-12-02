@@ -941,11 +941,9 @@ def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> No
 
 
 def test_ci_doctor_rule_guard_accepts_budgeted_records(spaces: Fixture) -> None:
-    # Mirrors the template's rules in ciDoctorTemplate.ts, including the unique_test rule:
-    # the guard serializes its space-wide index together with every pending write, so the
-    # template budgets records at 16,384 bytes instead of the kit's 26,624. A populated
-    # watch at the retained_tests cap, plus a boundary-sized task answer shaped by the
-    # task schema's own field limits, must fit MAX_GUARD_BYTES with operation metadata.
+    # Mirrors the template's rules in ciDoctorTemplate.ts: the guard serializes the
+    # unique_test index with every pending write, so the template budgets records at
+    # 16,384 bytes; a populated watch plus a boundary-sized task answer must fit.
     collections = {
         "checks": {"type": "object", "properties": {"title": {"type": "string"}}},
         "suggestions": {"type": "object", "properties": {"status": {"type": "string"}}},
@@ -1046,8 +1044,9 @@ def test_ci_doctor_rule_guard_accepts_budgeted_records(spaces: Fixture) -> None:
         value={"title": "service-web default-branch CI", "stage": "watching"},
         operation_id="c" * 128,
     )
-    # Fill the uniqueness index to the retained cap, with the record IDs the page's
-    # randomId("test") generates: "test-" plus 32 hexadecimal characters.
+    # Fill the uniqueness index to the retained cap. The IDs are conservative stand-ins
+    # for the server's: the page's randomId("test") is an idempotency key, not the
+    # resulting record ID, but matches its shape and length.
     tracked_id = "test-" + "0" * 32
     for index in range(100):
         rpc(

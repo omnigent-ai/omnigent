@@ -1748,9 +1748,16 @@ its discoverability.
   CI doctor's preview shows an example watch with controls off; **Use template**
   creates a space where a person picks a repository's CI, reviews the pass plan,
   starts the watch with **Go**, answers approvals and questions in **Waiting on
-  you**, and adds or dismisses a tracked test in the **Tests** card; **Check
-  now**, **Pause**, **Resume**, **Stop** and **Watch again** request state
-  changes and on-demand passes. Its template tests cover these actions.
+  you**, and adds or dismisses a tracked test in the **Tests** card (dismissal
+  asks for confirmation and is refused while the test has a waiting task).
+  **Revise plan with feedback** sends the plan feedback without starting the
+  watch; **Re-check** re-runs the workability check with new context on a
+  not-workable target. **Pick a different target** → **Discard** removes a
+  pre-start target and its plan and frees its suggestion to be picked again;
+  **Offer again** makes a previously picked suggestion available once more
+  without a target. **Check now**, **Pause**, **Resume**, **Stop** and **Watch
+  again** request state changes and on-demand passes. Its template tests cover
+  these actions.
   Once a story is built, Data story drops its "How this works" guide. Neither Data
   story nor Where was I has a way back to an earlier look on the page; the space session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly
