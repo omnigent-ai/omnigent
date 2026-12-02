@@ -134,7 +134,7 @@ struct TaskPlanView: View {
         entry.pickedSessionId == nil
           ? "No task plans right now" : "This session's plan isn't here"
       )
-        .font(family == .accessoryRectangular ? .headline : .subheadline.weight(.semibold))
+      .font(family == .accessoryRectangular ? .headline : .subheadline.weight(.semibold))
       Text(
         entry.pickedSessionId == nil
           ? "Plans from your recent sessions show here."

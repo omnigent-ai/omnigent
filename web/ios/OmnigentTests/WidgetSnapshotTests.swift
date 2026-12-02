@@ -73,7 +73,8 @@ final class WidgetSnapshotTests: XCTestCase {
   func testUnknownStatesFallBackInsteadOfDroppingTheSummary() throws {
     let json = payload()
       .replacingOccurrences(
-        of: "\"state\":\"needs_input\",", with: "\"state\":\"thinking\",")
+        of: "\"state\":\"needs_input\",", with: "\"state\":\"thinking\","
+      )
       .replacingOccurrences(of: "\"state\":\"done\"", with: "\"state\":\"skipped\"")
     let store = makeStore()
     XCTAssertTrue(store.accept(json: json, origin: "https://a.example.com", now: now))

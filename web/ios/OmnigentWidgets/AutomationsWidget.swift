@@ -11,7 +11,8 @@ struct AutomationsWidget: Widget {
     }
     .configurationDisplayName("Next Automation")
     .description(
-      "A countdown to your next scheduled run, and any automation whose last run failed.")
+      "A countdown to your next scheduled run, and any automation whose last run failed."
+    )
     .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular, .accessoryInline])
   }
 }
@@ -105,10 +106,12 @@ struct AutomationsView: View {
   @ViewBuilder
   private func failedLine(_ failed: Int) -> some View {
     if failed > 0 {
-      Label(failed == 1 ? "1 last run failed" : "\(failed) last runs failed",
-        systemImage: "xmark.octagon.fill")
-        .font(.caption2.weight(.medium))
-        .foregroundStyle(.red)
+      Label(
+        failed == 1 ? "1 last run failed" : "\(failed) last runs failed",
+        systemImage: "xmark.octagon.fill"
+      )
+      .font(.caption2.weight(.medium))
+      .foregroundStyle(.red)
     }
   }
 
