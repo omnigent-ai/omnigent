@@ -1,5 +1,6 @@
 """Factory role modes remain explicit across creation, reports and restarts."""
 
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -122,19 +123,22 @@ async def test_rejected_permission_reports_write_nothing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode,profile",
+    "mode,profile,reviewer",
     [
-        ("ask-for-approval", False),
-        ("approve-for-me", False),
-        ("read-only", False),
-        (None, False),
-        ("ask-for-approval", True),
-        ("approve-for-me", True),
-        (None, True),
+        ("ask-for-approval", False, "user"),
+        ("approve-for-me", False, "auto_review"),
+        ("read-only", False, None),
+        ("read-only", False, "user"),
+        (None, False, None),
+        ("ask-for-approval", True, "user"),
+        ("approve-for-me", True, "auto_review"),
+        ("read-only", True, None),
+        ("read-only", True, "user"),
+        (None, True, None),
     ],
 )
 async def test_codex_reports_persist_explicit_role_permissions(
-    mode: str | None, profile: bool
+    mode: str | None, profile: bool, reviewer: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.entities.conversation import Conversation
     from omnigent.harnesses.codex_native.forwarder import _codex_terminal_launch_args_from_settings
@@ -147,10 +151,13 @@ async def test_codex_reports_persist_explicit_role_permissions(
         "approvalPolicy": "on-request",
         "sandboxPolicy": {"type": "read-only" if mode == "read-only" else "workspace-write"},
     }
-    if mode in {"ask-for-approval", "approve-for-me"}:
-        settings["approvalsReviewer"] = "user" if mode == "ask-for-approval" else "auto_review"
+    if reviewer is not None:
+        settings["approvalsReviewer"] = reviewer
     if profile:
-        settings["activePermissionProfile"] = {"id": ":workspace", "extends": None}
+        settings["activePermissionProfile"] = {
+            "id": ":read-only" if mode == "read-only" else ":workspace",
+            "extends": None,
+        }
     report = _codex_terminal_launch_args_from_settings(settings)
     session = Conversation(
         id="role-session",
@@ -161,16 +168,29 @@ async def test_codex_reports_persist_explicit_role_permissions(
         labels=ROLE,
         terminal_launch_args=[],
     )
+    from omnigent.server.routes._sessions import helpers
+    from omnigent.server.routes._sessions.common import _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY
+
     store = Mock()
+    publish = Mock()
+    monkeypatch.setattr(helpers, "_publish_codex_approval_mode", publish)
+    data: dict[str, Any] = {"terminal_launch_args": report}
+    if mode is not None:
+        data["approval_mode"] = mode
     await _persist_external_codex_approval_mode_change(
         session.id,
         session,
-        SessionEventInput(
-            type="external_codex_approval_mode_change", data={"terminal_launch_args": report}
-        ),
+        SessionEventInput(type="external_codex_approval_mode_change", data=data),
         store,
     )
     store.update_conversation.assert_called_once_with(
         session.id, terminal_launch_args=role_permission_args("codex-native", mode)
     )
-    store.set_labels.assert_not_called()
+    if mode is None:
+        store.set_labels.assert_not_called()
+        publish.assert_not_called()
+    else:
+        store.set_labels.assert_called_once_with(
+            session.id, {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: mode}
+        )
+        publish.assert_called_once_with(session.id, mode)

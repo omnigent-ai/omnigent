@@ -5876,7 +5876,7 @@ def register_core_routes(
                     harness or "", source.labels, source.terminal_launch_args
                 )
                 mode = source.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-                if mode is not None:
+                if harness == "claude-native" and mode is not None:
                     override_launch_args = role_permission_args(harness, mode)
             launch_args_set = True
             extra_labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
