@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 from fastapi import (
     APIRouter,
@@ -285,7 +286,24 @@ def register_items_routes(
                 raise StaleCursorError(after)
             # Subtree totals need the whole tree, so an oversized one reports none.
             return AgentCostList()
-        costs = _agent_costs(tree.data, conv.id)
+        rows = tree.data
+        visible_ids: set[str] | None = None
+        if agent_scope_enabled(request):
+            conversations = await asyncio.to_thread(
+                conversation_store.get_conversations, [row.id for row in rows]
+            )
+            visible_ids = {
+                row.id for row in await visible_sessions(request, list(conversations.values()))
+            }
+            # Keep ancestry for visible grandchildren, but exclude hidden usage from totals.
+            rows = [
+                row if row.id in visible_ids else replace(row, session_usage={}) for row in rows
+            ]
+        costs = [
+            cost
+            for cost in _agent_costs(rows, conv.id)
+            if visible_ids is None or cost.id in visible_ids
+        ]
         start = 0
         if after is not None:
             position = next((i for i, cost in enumerate(costs) if cost.id == after), None)
