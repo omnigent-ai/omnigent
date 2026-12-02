@@ -1,4 +1,5 @@
-"""Server-written turns on sessions without a managed host: saved once, delivered in order."""
+"""Server-written turns on sessions without a managed host: saved once, delivered in order,
+with the session access projects confer."""
 
 from __future__ import annotations
 
@@ -9,7 +10,9 @@ from typing import Any
 
 import pytest
 
+from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.permissions import project_session_levels
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
     ManagedStartupInputs,
@@ -90,3 +93,49 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
     # A turn a person's words are in stays as undelivered; an automatic one goes.
     assert [item.status for item in left] == ([] if automatic else ["failed"])
     assert len(errors) == (0 if automatic else 1)
+
+
+class _Projects:
+    """Project session access that gives *member* Editor access to every session."""
+
+    def __init__(self, member: str) -> None:
+        self.member = member
+
+    def session_levels(self, user_id: str | None, sessions: Any) -> dict[str, int]:
+        return {session.id: LEVEL_EDIT for session in sessions} if user_id == self.member else {}
+
+    def shares_input(self, user_id: str, session: Any) -> bool:
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("projects", [False, True])
+async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
+    db_uri: str, projects: bool
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    if projects:
+        inputs.session_access = _Projects("editor@example.com")
+    seen: list[tuple[str | None, dict[str, int]]] = []
+
+    async def dispatch(
+        context: StartupInputContext, session_id: str, event: SessionEventInput
+    ) -> dict[str, bool | str]:
+        assert await context.claim(conversations, session_id)
+        seen.append((context.user_id, project_session_levels(context.user_id, [session])))
+        return {"queued": True}
+
+    inputs.dispatch = dispatch
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    try:
+        assert await deliver_turn(
+            app, inputs, session, "Hi", user_id="editor@example.com", stable_id="d" * 32
+        )
+        await _settled(inputs)
+    finally:
+        await inputs.shutdown()
+    # The turn is the member's own, with the session access their project gives them.
+    levels = {session.id: LEVEL_EDIT} if projects else {}
+    assert seen == [("editor@example.com", levels)]

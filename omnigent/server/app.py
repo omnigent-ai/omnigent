@@ -72,7 +72,7 @@ from omnigent.extensions.registry import plugin_state as load_extension_plugin_s
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.instructions import FactoryInstructionsProvider
-from omnigent.factory.notifications import FactoryNotifications
+from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
@@ -2835,18 +2835,23 @@ def create_app(
         session: "Conversation",
         text: str,
         *,
-        user_id: str | None,
+        actor: TurnActor,
         stable_id: str,
         automatic: str | None,
     ) -> bool:
+        """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
         if factory_inputs is None:
+            return False
+        if actor.level_cap is not None:
+            # A saved turn records only its user, whose own level the tools then use.
+            _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
             return False
         return await deliver_turn(
             app,
             factory_inputs,
             session,
             text,
-            user_id=user_id,
+            user_id=actor.user_id,
             stable_id=stable_id,
             automatic=automatic,
         )
@@ -3009,6 +3014,10 @@ def create_app(
         if project_store is not None
         else None
     )
+    # Saved inputs are delivered with the session access projects confer, as requests are.
+    queues = (startup_inputs, factory_inputs)
+    for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
+        inputs.session_access = app.state.factory
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 

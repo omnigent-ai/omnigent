@@ -10,7 +10,10 @@ events in pages across workspaces and settles each one:
 - Anything else waits for the router's digest (``DIGEST``).
 
 Each project's events are read in their workspace and as the project's owner, and only
-while Factory is on for that owner and the project has turned it on. Other projects'
+while Factory is on for that owner and the project has turned it on. Each turn acts as
+the event's author, at the level they hold when it's delivered: a comment never lets
+the agent that gets it do more than its author could. An author who has lost access
+gets the event ``SKIPPED``. Other projects'
 events are ``SKIPPED``, so they never fill a page. An event leaves ``PENDING`` only
 once, and a turn saved for it is keyed by the event and session, so a pass repeated
 after a crash, or on another server, delivers it once.
@@ -85,15 +88,39 @@ RELAY_WINDOW_SECONDS = 3600.0
 _RECENT_COMMENTS = 20
 
 
+@dataclass(frozen=True)
+class TurnActor:
+    """Whom a delivered turn acts as.
+
+    :param user_id: The person who wrote the event, or the user the agent that wrote
+        it runs as; ``None`` on a single-user server.
+    :param level_cap: The most the turn may do in the project, such as ``LEVEL_EDIT``
+        for a message from someone outside it; ``None`` leaves the user's own level.
+    """
+
+    user_id: str | None
+    level_cap: int | None = None
+
+
+def turn_level(runtime: FactoryRuntime, project: Project, actor: TurnActor) -> int | None:
+    """The level *actor*'s turn acts at in *project* now: the user's current level,
+    lowered to the cap when one is set. ``None`` once the user has no access."""
+    level = runtime.project_level(project, actor.user_id)
+    if level is None or actor.level_cap is None or actor.level_cap >= level:
+        return level
+    return actor.level_cap
+
+
 class DeliverTurn(Protocol):
-    """Save a user turn on a session and start delivering it; whether it will be."""
+    """Save a user turn on a session that acts as *actor*, and start delivering it;
+    whether it will be delivered."""
 
     async def __call__(
         self,
         session: Conversation,
         text: str,
         *,
-        user_id: str | None,
+        actor: TurnActor,
         stable_id: str,
         automatic: str | None,
     ) -> bool: ...
@@ -261,6 +288,15 @@ class FactoryNotifications:
         plan = await asyncio.to_thread(self._plan, project, event)
         if isinstance(plan, int):
             return plan
+        actor = TurnActor(event.actor.user_id)
+        if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
+            _logger.warning(
+                "Not delivering ticket event %s of project %s: its author no longer has "
+                "access to the project",
+                event.id,
+                project.id,
+            )
+            return NOTIFICATION_SKIPPED
         for tier in plan.tiers:
             taken = [
                 delivery
@@ -268,7 +304,7 @@ class FactoryNotifications:
                 if await self._deliver(
                     delivery.session,
                     delivery.text,
-                    user_id=project.user_id,
+                    actor=actor,
                     stable_id=delivery_id(event, delivery.session.id),
                     automatic=plan.automatic,
                 )
