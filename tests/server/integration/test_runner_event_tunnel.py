@@ -186,10 +186,12 @@ async def test_lost_ack_replays_without_duplicate_item(
     assert [item["content"][0]["text"] for item in items] == ["recovered after restart"]
 
 
+@pytest.mark.parametrize("factory", [False, True])
 async def test_events_from_a_runner_the_session_moved_off_are_dropped_and_acknowledged(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
+    factory: bool,
 ) -> None:
     """A superseded runner's late item is acknowledged, so its forwarder posts no failure."""
     agent = await create_test_agent(client)
@@ -199,8 +201,12 @@ async def test_events_from_a_runner_the_session_moved_off_are_dropped_and_acknow
     # The session now belongs to a replacement runner; the tunnel below is the old one.
     assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, "runner-replacement")
 
+    token = "superseded-runner" if factory else None
+    if factory:
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(session_id, "a" * 32)
     dispatcher = RunnerEventDispatcher()
-    comm = await _connect(app)
+    comm = await _connect(app, token)
     posting: asyncio.Task[httpx.Response] | None = None
     try:
 

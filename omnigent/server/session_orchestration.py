@@ -58,6 +58,7 @@ def require_owned_session(
     permissions: PermissionStore,
     *,
     private: bool = False,
+    allow_inactive: bool = False,
 ) -> Conversation:
     """Resolve actual ownership and inherited sharing, without administrator bypass."""
     session_id = normalize_uuid(identifier)
@@ -95,7 +96,7 @@ def require_owned_session(
                 current = conversations.get_conversation(source_id) if source_id else None
                 continue
         assert session is not None
-        if unusable is not None:
+        if unusable is not None and not allow_inactive:
             raise _unusable_session_error(identifier, session, unusable)
         return session
     raise OmnigentError("Session is not owned or available", code=ErrorCode.FORBIDDEN)

@@ -27,6 +27,8 @@ def policy():
         row = SimpleNamespace(
             id=f"{len(sessions) + 1:032x}",
             project_id=project,
+            archived=False,
+            title="Session",
             runner_id=token_bound_runner_id(runner) if runner else None,
             parent_conversation_id=parent,
             labels={CREATED_BY_SESSION_LABEL_KEY: started} if started else {},
@@ -349,3 +351,23 @@ def test_event_classification_uses_the_declared_report_set(policy, monkeypatch):
         [SessionEventInput(type="external_session_status", data={})] * 100,
     )
     checked.assert_called_once_with(caller, sessions["source"].id, "own")
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_bound_runner_can_report_after_archival_only_for_its_owner(policy, owned):
+    from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
+
+    _, sessions, store, connection, _ = policy
+    target = sessions["source"]
+    target.archived = True
+    target.title = "Archived session"
+    permissions = Mock()
+    permissions.get.return_value = SimpleNamespace(level=LEVEL_OWNER if owned else LEVEL_READ)
+    auth = Mock()
+    auth.get_user_id.return_value = "owner@example.test"
+    scope = AgentSessionScope(store, permission_store=permissions, auth_provider=auth)
+    if owned:
+        scope.require(connection("mixed"), target.id, "own")
+    else:
+        with pytest.raises(OmnigentError):
+            scope.require(connection("mixed"), target.id, "own")
