@@ -24,7 +24,11 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.agent_session_scope import agent_scope_enabled, visible_sessions
+from omnigent.server.agent_session_scope import (
+    SESSION_SCOPE_LABEL_KEYS,
+    agent_scope_enabled,
+    visible_sessions,
+)
 from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
@@ -290,7 +294,9 @@ def register_items_routes(
         visible_ids: set[str] | None = None
         if agent_scope_enabled(request):
             conversations = await asyncio.to_thread(
-                conversation_store.get_conversations, [row.id for row in rows]
+                conversation_store.get_conversations,
+                [row.id for row in rows],
+                label_keys=SESSION_SCOPE_LABEL_KEYS,
             )
             visible_ids = {
                 row.id for row in await visible_sessions(request, list(conversations.values()))
