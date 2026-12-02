@@ -139,6 +139,8 @@ def test_failed_items_back_off_then_become_dead_letters(
     clock: FakeClock,
     db_uri: str,
     counter_key: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     failing = store.enqueue("jobs", project, {"v": 1, "n": 1})
     for attempt, backoff in ((1, 10), (2, 20), (3, None)):
@@ -164,6 +166,54 @@ def test_failed_items_back_off_then_become_dead_letters(
         {"v": 1, "queue": "jobs", "attempts": 3, "item": {"v": 1, "n": 2}},
         expires,
     )
+    # A post-claim storage failure must still return neighbors on their final attempt.
+    recoverable_project = uuid.uuid4().hex
+    deferred = store.enqueue("jobs", recoverable_project, {"v": 1, "secret": "private payload"})
+    [first] = store.claim("jobs")
+    assert first.id == deferred
+    clock.now += 61
+    final_attempt = store.enqueue("jobs", recoverable_project, {"v": 1, "n": 6})
+    for _ in range(2):
+        assert {item.id for item in store.claim("jobs")} == {deferred, final_attempt}
+        clock.now += 61
+    fresh = store.enqueue("jobs", recoverable_project, {"v": 1, "n": 7})
+    before = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, recoverable_project)}
+    write = store._write
+
+    def fail_letter_storage(operation: str, callback: Any) -> Any:
+        if operation != "dead_letter_work":
+            return write(operation, callback)
+
+        def failed_transaction(session: Any) -> Any:
+            callback(session)
+            raise sa.exc.OperationalError("private statement", {}, RuntimeError("private payload"))
+
+        return write(operation, failed_transaction)
+
+    caplog.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_write", fail_letter_storage)
+        neighbors = store.claim("jobs")
+    assert {item.id: item.attempts for item in neighbors} == {final_attempt: 3, fresh: 1}
+    after = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, recoverable_project)}
+    assert after[deferred].payload == before[deferred].payload
+    assert after[deferred].attempts == before[deferred].attempts + 1
+    assert after[deferred].lease_until > clock.now
+    assert after[deferred].due_at == after[deferred].lease_until
+    assert _docs(db_uri, recoverable_project, DEAD_LETTER_KIND_CODE) == {}
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Deferred dead letter for beta work item {deferred} of queue jobs (OperationalError)"
+    ]
+    assert all(record.exc_info is None for record in caplog.records)
+    assert all(store.ack(item) for item in neighbors)
+    clock.now += 61
+    assert store.claim("jobs") == []
+    assert _raw_rows(store, SqlBetaFactoryQueue, recoverable_project) == []
+    recovered = _docs(db_uri, recoverable_project, DEAD_LETTER_KIND_CODE)
+    assert recovered[f"901:{deferred}".encode()][0]["item"] == {
+        "v": 1,
+        "secret": "private payload",
+    }
     # An unreadable dead-letter counter must not discard a healthy leased neighbor.
     exhausted = store.enqueue("jobs", project, {"v": 1, "n": 3})
     for _ in range(3):
