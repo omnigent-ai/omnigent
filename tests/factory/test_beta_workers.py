@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -50,19 +51,27 @@ def _no_sleep(_seconds: float) -> None:
 
 
 def _in_parallel(work: Any, count: int = 2) -> list[Any]:
-    barrier, results = threading.Barrier(count), []
+    barrier = threading.Barrier(count, timeout=10)
 
-    def run() -> None:
+    def run() -> Any:
         with workspace_scope(0):
             barrier.wait()
-            results.append(work())
+            return work()
 
-    threads = [threading.Thread(target=run) for _ in range(count)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    return results
+    pool = ThreadPoolExecutor(count)
+    try:
+        futures = [pool.submit(run) for _ in range(count)]
+        return [future.result(timeout=30) for future in futures]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def test_parallel_work_propagates_thread_errors() -> None:
+    def fail() -> None:
+        raise ValueError("worker failed")
+
+    with pytest.raises(ValueError, match="worker failed"):
+        _in_parallel(fail)
 
 
 def test_claims_hide_in_flight_items_until_their_lease_expires(
@@ -114,6 +123,52 @@ def test_concurrent_claims_never_share_an_item(
     queued = {store.enqueue("jobs", project, {"v": 1}) for _ in range(10)}
     first, second = _in_parallel(lambda: [item.id for item in store.claim("jobs")])
     assert set(first).isdisjoint(second) and set(first) | set(second) == queued
+
+
+def test_postgres_claim_skips_rows_before_the_first_claimer_commits(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if store._engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row locking")
+    queued = {store.enqueue("jobs", project, {"v": 1}) for _ in range(2)}
+    locked, release = threading.Event(), threading.Event()
+    first_store = SqlAlchemyBetaFactoryStore(db_uri, clock=clock, gate=lambda _: True)
+    write = first_store._write
+
+    def hold_claim(operation: str, callback: Any) -> Any:
+        def hold(session: Any) -> Any:
+            result = callback(session)
+            locked.set()
+            assert release.wait(timeout=10), "first claim was never released"
+            return result
+
+        return write(operation, hold)
+
+    def claim(source: SqlAlchemyBetaFactoryStore) -> Any:
+        with workspace_scope(0):
+            return source.claim("jobs", limit=1)
+
+    monkeypatch.setattr(first_store, "_write", hold_claim)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(claim, first_store)
+            try:
+                assert locked.wait(timeout=10), "first claim did not acquire its row"
+                # This must finish while the first transaction still owns its lock.
+                second = pool.submit(claim, store).result(timeout=5)
+                assert len(second) == 1
+            finally:
+                release.set()
+            first_items = first.result(timeout=10)
+        assert len(first_items) == 1
+        assert first_items[0].id != second[0].id
+        assert {first_items[0].id, second[0].id} == queued
+    finally:
+        first_store.close()
 
 
 def test_failed_items_back_off_then_become_dead_letters(
@@ -339,6 +394,76 @@ def test_the_events_purge_keeps_each_streams_ttl_in_bounded_batches(
     clock.now += 60 * 86_400
     assert run_purge(store, holder="worker", sleep=_no_sleep) == 4
     assert _event_counts(db_uri, project) == {903: 1}
+
+
+@pytest.mark.parametrize("missing_index", [False, True], ids=["indexed", "missing-index"])
+def test_sparse_stream_purge_uses_the_stream_led_index(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    missing_index: bool,
+) -> None:
+    dialect = store._engine.dialect.name
+    if dialect not in {"sqlite", "postgresql"}:
+        pytest.skip("SQLite and PostgreSQL execution plans")
+    events = SqlBetaFactoryEvent.__table__
+    index = next(i for i in events.indexes if i.name == "ix_beta_factory_events_purge_by_stream")
+    with store._engine.begin() as connection:
+        connection.execute(
+            events.insert(),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project,
+                    "stream": 902 if n < 4000 else 901,
+                    "day": day_of(clock.now) - 100,
+                    "id": f"{n:032x}",
+                    "payload": {"v": 1},
+                    "created_at": int(clock.now),
+                }
+                for n in range(4003)
+            ],
+        )
+        connection.exec_driver_sql("ANALYZE beta_factory_events")
+        if missing_index:
+            index.drop(connection)
+    plans: list[str] = []
+
+    def explain(conn: Any, cursor: Any, statement: str, parameters: Any, *args: Any) -> None:
+        if statement.startswith("SELECT") and "FROM beta_factory_events" in statement:
+            prefix = "EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN "
+            probe = conn.connection.cursor()
+            try:
+                probe.execute(prefix + statement, parameters)
+                plans.append("\n".join(str(row[-1]) for row in probe.fetchall()))
+            finally:
+                probe.close()
+
+    sa.event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        assert store._purge_events(901, 30) == 3
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", explain)
+        if missing_index:
+            with store._engine.begin() as connection:
+                index.create(connection)
+    assert len(plans) == 1
+
+    def assert_stream_seek() -> None:
+        plan = plans[0]
+        assert index.name in plan, f"purge needs the stream-led index: {plan}"
+        if dialect == "sqlite":
+            assert "SEARCH" in plan and "stream=? AND day<?" in plan, plan
+            assert "TEMP B-TREE" not in plan, plan
+        else:
+            assert "Index Cond:" in plan and "stream =" in plan and "day <" in plan, plan
+            assert "Sort" not in plan and "Seq Scan" not in plan, plan
+
+    if missing_index:
+        with pytest.raises(AssertionError, match="purge needs the stream-led index"):
+            assert_stream_seek()
+    else:
+        assert_stream_seek()
 
 
 def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
