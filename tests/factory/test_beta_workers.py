@@ -157,6 +157,36 @@ def test_claims_drop_items_of_gated_off_projects(
     assert [item.project_id for item in store.claim("jobs")] == [project]
 
 
+def test_claim_skips_a_corrupt_frame_without_losing_healthy_work(
+    store: SqlAlchemyBetaFactoryStore, project: str, db_uri: str
+) -> None:
+    corrupt = store.enqueue("jobs", project, {"v": 1})
+    healthy = store.enqueue("jobs", project, {"v": 1, "message": "Ready"})
+    queue = SqlBetaFactoryQueue
+    key = (
+        queue.workspace_id == 0,
+        queue.queue == beta_store.QUEUES["jobs"].code,
+        queue.id == corrupt,
+    )
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(queue)
+            .where(*key)
+            .values(
+                payload=sa.literal(
+                    bytes([1, 0, 0, 1]) + b"invalid compressed frame", type_=sa.LargeBinary
+                )
+            )
+        )
+    [claimed] = store.claim("jobs")
+    assert claimed.id == healthy and claimed.payload["message"] == "Ready"
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert connection.execute(sa.select(queue.id).where(*key)).first() is None
+    assert store.ack(claimed)
+    later = store.enqueue("jobs", project, {"v": 1})
+    assert [item.id for item in store.claim("jobs")] == [later]
+
+
 @pytest.mark.parametrize(
     "invalid_lease",
     [
