@@ -5928,9 +5928,12 @@ async def _maybe_relaunch_managed_sandbox(
     the first message kicks the background relaunch, concurrent and
     later messages rendezvous on the same entry (the check-then-begin
     below has no ``await`` between check and begin, so it is atomic on
-    the event loop). A previously FAILED attempt's retained entry is
-    replaced — every new message retries. Unattended callers instead
-    back off after failures (:meth:`ManagedLaunchTracker.unattended_backoff`).
+    the event loop). A message that was already deciding when a launch
+    began joins it too, even after it succeeded
+    (:meth:`ManagedLaunchTracker.watch`). A previously FAILED attempt's
+    retained entry is replaced — every new message retries. Unattended
+    callers instead back off after failures
+    (:meth:`ManagedLaunchTracker.unattended_backoff`).
 
     :param session_id: Session/conversation identifier.
     :param conv: The session row (``host_id`` set; caller guards).
@@ -5958,34 +5961,37 @@ async def _maybe_relaunch_managed_sandbox(
         return False
     if conv.host_id is None:
         return False
-    host = await asyncio.to_thread(host_store.get_host, conv.host_id)
-    if host is None or host.sandbox_provider is None:
-        return False
-    if host_is_live(host):
-        host_registry = getattr(app_state, "host_registry", None)
-        host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
-        if not (host_resume_supported(host, sandbox_config) and host_conn is None):
-            # The host row still reads live (status online with a fresh
-            # heartbeat). For non-resumable providers or a live local tunnel,
-            # avoid replacing a healthy workspace and let normal unavailable
-            # handling surface the transient. Resumable managed hosts are the
-            # exception: an idle-paused VM can leave a fresh DB row while this
-            # process has no usable tunnel, so the first post-idle message must
-            # attempt a wake immediately.
+    # Opened before the first await: a launch that succeeds leaves the tracker, so
+    # only the watch tells "no launch" from "one finished while this request waited".
+    with tracker.watch(session_id) as watch:
+        host = await asyncio.to_thread(host_store.get_host, conv.host_id)
+        if host is None or host.sandbox_provider is None:
             return False
-    launch = tracker.get(session_id)
-    if launch is None or launch.settled.is_set():
-        if unattended:
-            _raise_if_unattended_relaunch_backing_off(tracker, session_id)
-        await _raise_if_managed_wake_misses_host_tunnel(
-            conv=conv, host=host, request=request, app_state=app_state
-        )
-        if keyed_wake is None:
-            keyed_wake = _managed_wake_is_keyed(conv, request)
-        # The guard can wait on the provider, so another request may have kicked a
-        # wake meanwhile; join it rather than replace its tracker entry.
-        launch = tracker.get(session_id)
-    if launch is None or launch.settled.is_set():
+        if host_is_live(host):
+            host_registry = getattr(app_state, "host_registry", None)
+            host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
+            if not (host_resume_supported(host, sandbox_config) and host_conn is None):
+                # The host row still reads live (status online with a fresh
+                # heartbeat). For non-resumable providers or a live local tunnel,
+                # avoid replacing a healthy workspace and let normal unavailable
+                # handling surface the transient. Resumable managed hosts are the
+                # exception: an idle-paused VM can leave a fresh DB row while this
+                # process has no usable tunnel, so the first post-idle message must
+                # attempt a wake immediately.
+                return False
+        launch = watch.joinable()
+        if launch is None:
+            if unattended:
+                _raise_if_unattended_relaunch_backing_off(tracker, session_id)
+            await _raise_if_managed_wake_misses_host_tunnel(
+                conv=conv, host=host, request=request, app_state=app_state
+            )
+            if keyed_wake is None:
+                keyed_wake = _managed_wake_is_keyed(conv, request)
+            # The guard can wait on the provider, so another request may have kicked a
+            # wake meanwhile; join it, even once it has finished, rather than start another.
+            launch = watch.joinable()
+    if launch is None:
         # A resumable managed host whose sandbox merely idle-stopped is WOKEN
         # in place (resume: same sandbox + workspace volume) rather than
         # relaunched onto a fresh empty sandbox — same gate the wake itself
