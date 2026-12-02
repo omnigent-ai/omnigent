@@ -1,0 +1,951 @@
+import { createHash } from "node:crypto";
+
+import { waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  KPI_KEEPER_CHANGES_COLLECTION,
+  KPI_KEEPER_CHANGE_SCHEMA,
+  KPI_KEEPER_HTML,
+  KPI_KEEPER_REVISION,
+  KPI_KEEPER_TASK_SCHEMA,
+  KPI_KEEPER_WATCH_SCHEMA,
+} from "./kpiKeeperTemplate";
+import { spaceTemplate } from "./spaceTemplates";
+import {
+  SERVER_SCHEMA_KEYWORDS,
+  bootTemplatePage,
+  jsonBytes,
+  recordingCollections,
+  schemaKeywords,
+  type TemplateListener,
+  type TemplateDoc,
+} from "./templateTestKit";
+
+const COLLECTIONS = ["watches", "suggestions", "changes", "tasks", "series"] as const;
+type Records = Partial<Record<(typeof COLLECTIONS)[number], Record<string, unknown>>>;
+interface WriteOptions {
+  ifVersion?: string;
+  idempotencyKey?: string;
+}
+
+const SUGGESTION = {
+  title: "Checkout error rate (rolling 1 day)",
+  status: "open",
+  description: "Sessions keep chasing checkout failures; the objective is 1.5% with a 0.3% band.",
+  metric: { name: "Error rate", unit: "%", direction: "lower" },
+  evidence: [{ session_id: "s1", title: "Debug checkout failures", note: "Rate reached 2.4%" }],
+};
+
+const PLANNED = {
+  title: "Checkout error rate (rolling 1 day)",
+  stage: "planned",
+  source: "user",
+  metric: { name: "Error rate", unit: "%", direction: "lower", target: 1.5, tolerance: 0.3 },
+  feasibility: { verdict: "feasible", clear_metric: "yes" },
+  plan: {
+    revision: 1,
+    summary: "Read the daily error rate and investigate any day outside 1.2–1.8%.",
+    interval_s: 86400,
+  },
+};
+
+const WATCHING = {
+  ...PLANNED,
+  stage: "watching",
+  status_note: "Last pass ran 2 h ago.",
+};
+
+const WAITING_TASK = {
+  watch_id: "w1",
+  title: "Roll back the checkout deploy",
+  kind: "rollback",
+  status: "needs_approval",
+  ask: "Roll back yesterday's checkout deploy?",
+};
+
+const SERIES = {
+  watch_id: "w1",
+  name: "Error rate",
+  unit: "%",
+  direction: "lower",
+  target: 1.5,
+  tolerance: 0.3,
+  points: [
+    { at: "2026-11-30T10:00:00Z", value: 1.4, label: "Daily pass", env: "prod" },
+    { at: "2026-12-01T10:00:00Z", value: 2.4, label: "Daily pass", env: "prod" },
+  ],
+};
+
+const NEW_CHANGE = {
+  watch_id: "w1",
+  title: "Error rate reached 2.4%, above the 1.8% band edge",
+  status: "new",
+  detected_at: "2026-12-01T10:05:00Z",
+  value: 2.4,
+  previous: 1.4,
+  delta: 1.0,
+  causes: [
+    {
+      kind: "deploy",
+      title: "Checkout service deploy",
+      evidence: "Deploy finished 5 hours before",
+    },
+  ],
+};
+
+/** The host's refusal of an action that comes too long after a click. */
+function gateRefusal() {
+  return Object.assign(
+    new Error("Omnigent runs an action only right after a click in the space."),
+    {
+      code: "PERMISSION_DENIED",
+      operationId: "gate-operation",
+    },
+  );
+}
+
+function startKeeper({
+  preview = false,
+  refuseRequests = false,
+  request,
+  htmlOverride,
+  createHook,
+  replaceHook,
+}: {
+  preview?: boolean;
+  /** Every action request is refused, as when the click that sent it was too long ago. */
+  refuseRequests?: boolean;
+  htmlOverride?: string;
+  createHook?: (
+    name: string,
+    value: unknown,
+    options: { id?: string; idempotencyKey?: string },
+    create: (value: unknown, options: { id?: string }) => Promise<TemplateDoc>,
+  ) => Promise<TemplateDoc>;
+  replaceHook?: (
+    name: string,
+    id: string,
+    value: unknown,
+    replace: (id: string, value: unknown, options?: WriteOptions) => Promise<TemplateDoc>,
+    options?: WriteOptions,
+  ) => Promise<TemplateDoc>;
+  request?: (
+    action: string,
+    options: { idempotencyKey?: string } | undefined,
+  ) => Promise<{ actionId: string }>;
+} = {}) {
+  const { listeners, writes, pages, failing, collection: rawCollection } = recordingCollections();
+  const deletions: { collection: string; id: string }[] = [];
+  const deleteOptions: (WriteOptions | undefined)[] = [];
+  const deleted = new Set<string>();
+  const conflicts: { collection: string; id: string }[] = [];
+  let revision = 1;
+  const collection = (name: string) => {
+    const inner = rawCollection(name);
+    const checkVersion = async (id: string, options?: WriteOptions) => {
+      const current = deleted.has(name + "/" + id) ? null : await inner.get(id);
+      if (options?.ifVersion && current?.version !== options.ifVersion) {
+        conflicts.push({ collection: name, id });
+        throw Object.assign(new Error("version conflict"), { code: "CONFLICT" });
+      }
+    };
+    const checkedReplace = async (id: string, value: unknown, options?: WriteOptions) => {
+      await checkVersion(id, options);
+      const result = await inner.replace(id, value);
+      result.version = `v${++revision}`;
+      return result;
+    };
+    return {
+      ...inner,
+      create: (value: unknown, options: { id?: string; idempotencyKey?: string } = {}) =>
+        createHook ? createHook(name, value, options, inner.create) : inner.create(value, options),
+      replace: (id: string, value: unknown, options?: WriteOptions) =>
+        replaceHook
+          ? replaceHook(name, id, value, checkedReplace, options)
+          : checkedReplace(id, value, options),
+      get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
+      delete: async (id: string, options?: WriteOptions) => {
+        deleteOptions.push(options);
+        await checkVersion(id, options);
+        const result = await inner.delete();
+        deletions.push({ collection: name, id });
+        deleted.add(name + "/" + id);
+        return result;
+      },
+    };
+  };
+  const watchOptions: { actionIds?: string[]; intervalMs?: number }[] = [];
+  let actionListener: TemplateListener | null = null;
+  /** Each request, with how many records the page had written before it. */
+  const requests: { action: string; params: unknown; writesBefore: number }[] = [];
+  const client = {
+    context: {
+      app: { id: "app1", name: "KPI keeper" },
+      revisionId: "r1",
+      viewer: { id: "1001", displayName: "viewer@example.com" },
+      permissions: { writeData: true, publish: true },
+      preview,
+    },
+    hasCapability: () => true,
+    can: () => true,
+    ui: { colorScheme: "light" },
+    data: { collection },
+    navigation: { openSession: () => Promise.resolve({ opened: true }) },
+    agent: {
+      request: (action: string, params: unknown, options?: { idempotencyKey?: string }) => {
+        requests.push({ action, params, writesBefore: writes.length });
+        if (request) return request(action, options);
+        if (refuseRequests) return Promise.reject(gateRefusal());
+        return Promise.resolve({ actionId: `a${requests.length}`, delivery: "sent" });
+      },
+      watch: (
+        listener: TemplateListener,
+        options: { actionIds?: string[]; intervalMs?: number },
+      ) => {
+        watchOptions.push(options);
+        actionListener = listener;
+        return {
+          dispose: () => undefined,
+          refresh: () => undefined,
+        };
+      },
+    },
+  };
+  bootTemplatePage(htmlOverride ?? KPI_KEEPER_HTML, client);
+
+  /** Stores the records so the page can read them back, then sends its first snapshots. */
+  const load = async (records: Records = {}) => {
+    const seeded = await Promise.all(
+      COLLECTIONS.map((name) =>
+        Promise.all(
+          Object.entries(records[name] ?? {}).map(([docId, value]) =>
+            collection(name).create(value, { id: docId }),
+          ),
+        ),
+      ),
+    );
+    // Seeding is not the page's doing.
+    writes.splice(0);
+    COLLECTIONS.forEach((name, index) =>
+      listeners[name]?.({ status: "live", items: seeded[index], nextCursor: null } as never),
+    );
+  };
+  const finishActions = () =>
+    actionListener?.({
+      status: "live",
+      items: requests
+        .map((entry, index) => ({
+          id: `a${index + 1}`,
+          action: entry.action,
+          params: entry.params,
+          status: "done",
+        }))
+        .filter((action) => watchOptions.at(-1)?.actionIds?.includes(action.id)),
+    });
+  return {
+    load,
+    writes,
+    requests,
+    deletions,
+    deleteOptions,
+    conflicts,
+    pages,
+    failing,
+    listeners,
+    collection,
+    watchOptions,
+    finishActions,
+    ready: () => COLLECTIONS.every((name) => listeners[name] !== undefined),
+  };
+}
+
+const button = (label: string) =>
+  [...document.querySelectorAll("button")].find(
+    (candidate) => candidate.textContent?.trim() === label,
+  ) as HTMLButtonElement | undefined;
+
+function typeInto(selector: string, value: string) {
+  const field = document.querySelector(selector) as HTMLTextAreaElement;
+  field.value = value;
+  field.dispatchEvent(new Event("input"));
+}
+
+afterEach(async () => {
+  document.body.replaceChildren();
+  // Lets a render the last page queued find its document gone.
+  await new Promise((resolve) => {
+    setTimeout(resolve, 30);
+  });
+});
+
+describe("kpi keeper template", () => {
+  it("asks which KPI to watch, writes nothing, and scans sessions when asked", async () => {
+    const { load, writes, requests, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Which KPI should be watched?"),
+    );
+    expect(document.querySelectorAll("form")).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+    button("Scan recent sessions")?.click();
+    expect(requests).toEqual([{ action: "scan_kpis", params: {}, writesBefore: 0 }]);
+  });
+
+  it("watches a picked suggestion: creates the one watch, then requests its evaluation", async () => {
+    const attempts: { value: unknown; key: string | undefined }[] = [];
+    let saved: TemplateDoc | undefined;
+    const htmlOverride = KPI_KEEPER_HTML.replace(
+      "const nowIso = () => new Date().toISOString();",
+      "let testClock = 0; const nowIso = () => new Date(1700000000000 + testClock++ * 1000).toISOString();",
+    );
+    const { load, writes, requests, ready } = startKeeper({
+      htmlOverride,
+      createHook: async (name, value, options, create) => {
+        if (name !== "watches") return create(value, options);
+        attempts.push({ value: JSON.parse(JSON.stringify(value)), key: options.idempotencyKey });
+        if (!saved) {
+          saved = await create(value, options);
+          throw Object.assign(new Error("lost receipt"), {
+            code: "DEADLINE_EXCEEDED",
+            operationId: options.idempotencyKey,
+          });
+        }
+        return saved;
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ suggestions: { g1: SUGGESTION } });
+
+    await waitFor(() => expect(button("Watch this")).toBeDefined());
+    button("Watch this")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    button("Retry")?.click();
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0].key).toBeTruthy();
+    expect(attempts[1]).toEqual(attempts[0]);
+    expect(writes[0]).toMatchObject({
+      collection: "watches",
+      op: "create",
+      value: {
+        title: SUGGESTION.title,
+        stage: "new",
+        source: "suggested",
+        metric: SUGGESTION.metric,
+      },
+    });
+    // Requested right after the create, before the suggestion is marked picked.
+    expect(requests).toEqual([
+      {
+        action: "evaluate_watch",
+        params: { watch_id: writes[0].id, request_id: expect.any(String) },
+        writesBefore: 1,
+      },
+    ]);
+    expect(writes[1]).toMatchObject({
+      collection: "suggestions",
+      op: "replace",
+      id: "g1",
+      value: { status: "picked" },
+    });
+  });
+
+  it("retires a lost watch create once its record is observed and permits a fresh one", async () => {
+    const attempts: { id?: string; key?: string; title: string }[] = [];
+    let committed: TemplateDoc | undefined;
+    const { load, listeners, requests, ready } = startKeeper({
+      createHook: async (name, value, options, create) => {
+        if (name !== "watches") return create(value, options);
+        attempts.push({
+          id: options.id,
+          key: options.idempotencyKey,
+          title: (value as { title: string }).title,
+        });
+        const result = await create(value, options);
+        if (!committed) {
+          committed = result;
+          throw Object.assign(new Error("receipt lost"), {
+            code: "DEADLINE_EXCEEDED",
+            operationId: options.idempotencyKey,
+          });
+        }
+        return result;
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ suggestions: { g1: SUGGESTION } });
+    await waitFor(() => expect(button("Watch this")).toBeDefined());
+    button("Watch this")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(committed).toBeDefined();
+    listeners.watches?.({ status: "live", items: [committed!], nextCursor: null } as never);
+    await waitFor(() => expect(button("Pick a different KPI")).toBeDefined());
+    button("Pick a different KPI")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Discard")?.click();
+    await waitFor(() => expect(document.querySelector("#own-title")).not.toBeNull());
+    typeInto("#own-title", "A fresh KPI");
+    expect(button("Watch this KPI")?.disabled).toBe(false);
+    expect(attempts[0].id).toBe(attempts[0].key);
+    expect(attempts[0].id).toBeTruthy();
+    button("Watch this KPI")?.click();
+    await waitFor(() => expect(attempts).toHaveLength(2));
+    expect(attempts[1].title).toBe("A fresh KPI");
+    expect(attempts[1].key).not.toBe(attempts[0].key);
+    expect(attempts[1].id).not.toBe(attempts[0].id);
+    await waitFor(() => expect(requests).toHaveLength(1));
+  });
+
+  it("sends Go before it saves the Go note", async () => {
+    const { load, writes, requests, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: PLANNED } });
+
+    await waitFor(() => expect(button("Go: start watching")).toBeDefined());
+    expect(document.querySelectorAll("form")).toHaveLength(0);
+    button("Go: start watching")?.click();
+
+    expect(requests).toEqual([
+      {
+        action: "start_watch",
+        params: { watch_id: "w1", plan_revision: 1, request_id: expect.any(String) },
+        writesBefore: 0,
+      },
+    ]);
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      collection: "watches",
+      op: "replace",
+      value: { feedback: [{ kind: "go", text: "Go", by: "viewer@example.com" }] },
+    });
+  });
+
+  it("saves nothing when the host refuses a request, and asks for a fresh click", async () => {
+    const { load, writes, requests, deletions, ready } = startKeeper({ refuseRequests: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: PLANNED } });
+
+    await waitFor(() => expect(button("Go: start watching")).toBeDefined());
+    button("Go: start watching")?.click();
+
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "That needs a fresh click. Press the button again.",
+      ),
+    );
+    expect(requests).toHaveLength(1);
+    expect(writes).toHaveLength(0);
+    expect(button("Pick a different KPI")?.disabled).toBe(false);
+    button("Pick a different KPI")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Discard")?.click();
+    await waitFor(() => expect(deletions).toHaveLength(1));
+  });
+
+  it("revises the plan with the person's feedback and does not save a repeat of it", async () => {
+    const { load, writes, requests, finishActions, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: PLANNED } });
+
+    await waitFor(() => expect(document.querySelector("#fb-plan")).not.toBeNull());
+    typeInto("#fb-plan", "Repeat every 6 hours instead");
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    finishActions();
+    await waitFor(() => expect(button("Revise plan with feedback")?.disabled).toBe(false));
+    typeInto("#fb-plan", "Repeat every 6 hours instead");
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(requests).toHaveLength(2));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    expect((requests[0].params as { request_id: string }).request_id).not.toBe(
+      (requests[1].params as { request_id: string }).request_id,
+    );
+    // The second, identical note was not appended.
+    expect(writes).toHaveLength(1);
+  });
+
+  it("does not send an oversized feedback draft", async () => {
+    const { load, requests, writes, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: PLANNED } });
+    await waitFor(() => expect(button("Revise plan with feedback")).toBeDefined());
+    const draft = "a".repeat(4001);
+    typeInto("#fb-plan", draft);
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("This is too long to send"));
+    expect(requests).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+    expect((document.querySelector("#fb-plan") as HTMLTextAreaElement).value).toHaveLength(4001);
+  });
+
+  it("sends the SHA-256 digest of the exact question content and saves the first answer", async () => {
+    const { load, writes, requests, ready } = startKeeper();
+    const task = {
+      ...WAITING_TASK,
+      ask: "Roll back **café**?",
+      options: ["yes", "no"],
+      asked_at: "2026-12-01T10:00:00Z",
+    };
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: WATCHING }, tasks: { t1: task } });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    typeInto("#resp-t1", "Roll it back");
+    button("Approve")?.click();
+    expect(requests).toHaveLength(1);
+    const params = requests[0].params as {
+      answer_id: string;
+      question: string;
+      asked_at: string;
+    };
+    const fingerprint = JSON.stringify([
+      task.status,
+      task.title,
+      task.kind,
+      task.ask,
+      "",
+      task.options,
+      task.asked_at,
+    ]);
+    expect(params.question).toBe(createHash("sha256").update(fingerprint).digest("hex"));
+    expect(params.asked_at).toBe(task.asked_at);
+    expect(requests[0].writesBefore).toBe(0);
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      collection: "tasks",
+      id: "t1",
+      value: {
+        response: { decision: "approve", answer_id: params.answer_id, text: "Roll it back" },
+      },
+    });
+  });
+
+  it("keeps the first response when a conflicting answer wins", async () => {
+    let injected = false;
+    const firstResponse = { decision: "reject", text: "No", answer_id: "first-answer" };
+    const { load, requests, writes, conflicts, ready } = startKeeper({
+      replaceHook: async (name, id, value, replace, options) => {
+        if (!injected && name === "tasks" && (value as { response?: unknown }).response) {
+          injected = true;
+          await replace(id, {
+            ...WAITING_TASK,
+            asked_at: "2026-12-01T10:00:00Z",
+            response: firstResponse,
+          });
+        }
+        return replace(id, value, options);
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      tasks: { t1: { ...WAITING_TASK, asked_at: "2026-12-01T10:00:00Z" } },
+    });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    button("Approve")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Someone already answered this"),
+    );
+    expect(requests).toHaveLength(1);
+    const second = requests[0].params as { answer_id: string };
+    expect(second.answer_id).toBeTruthy();
+    expect(second.answer_id).not.toBe(firstResponse.answer_id);
+    expect(conflicts).toEqual([{ collection: "tasks", id: "t1" }]);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ value: { response: firstResponse } });
+    expect(document.body.textContent).not.toContain("You approved");
+    expect(document.body.textContent).toContain("You rejected: No");
+  });
+
+  it("requests an investigation from a new change, without writing first", async () => {
+    const { load, writes, requests, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: WATCHING }, changes: { r1: NEW_CHANGE } });
+    await waitFor(() => expect(button("Investigate")).toBeDefined());
+    button("Investigate")?.click();
+    expect(requests).toEqual([
+      { action: "investigate_change", params: { change_id: "r1" }, writesBefore: 0 },
+    ]);
+    expect(writes).toHaveLength(0);
+  });
+
+  it("writes ignore and dismiss straight to the change record", async () => {
+    const { load, writes, requests, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      changes: {
+        r1: NEW_CHANGE,
+        r2: { ...NEW_CHANGE, title: "Error rate dipped below the band", delta: -0.4, value: 0.9 },
+      },
+    });
+    await waitFor(() => expect(button("Ignore")).toBeDefined());
+    button("Ignore")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      collection: "changes",
+      id: "r1",
+      value: { status: "ignored" },
+    });
+    expect(requests).toHaveLength(0);
+    const dismiss = [...document.querySelectorAll("button")].find(
+      (candidate) => candidate.textContent?.trim() === "Dismiss",
+    ) as HTMLButtonElement;
+    dismiss.click();
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1]).toMatchObject({
+      collection: "changes",
+      id: "r2",
+      value: { status: "dismissed" },
+    });
+  });
+
+  it("keeps triage off while an answer to the change's triage task is in flight", async () => {
+    const { load, writes, requests, ready } = startKeeper({
+      request: () => new Promise(() => {}),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      changes: { r1: NEW_CHANGE },
+      tasks: {
+        t1: {
+          watch_id: "w1",
+          change_id: "r1",
+          title: "How should this change be triaged?",
+          kind: "investigate",
+          status: "needs_input",
+          ask: "Investigate this change, a known cause, or ignore it?",
+          options: ["Investigate", "Ignore it"],
+        },
+      },
+    });
+    await waitFor(() => expect(button("Investigate")).toBeDefined());
+    // The needs-panel option comes before the change card's own Investigate button.
+    button("Investigate")?.click();
+    await waitFor(() => expect(requests).toHaveLength(1));
+    await waitFor(() => expect(button("Ignore")?.disabled).toBe(true));
+    const ignore = button("Ignore") as HTMLButtonElement;
+    const dismiss = button("Dismiss") as HTMLButtonElement;
+    expect(dismiss.disabled).toBe(true);
+    ignore.click();
+    dismiss.click();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    expect(writes).toHaveLength(0);
+  });
+
+  it("offers no triage controls on an investigating change", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      changes: { r1: { ...NEW_CHANGE, status: "investigating", session_id: "s-inv" } },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Investigating"));
+    expect(button("Investigate")).toBeUndefined();
+    expect(button("Ignore")).toBeUndefined();
+    expect(document.body.textContent).toContain("An investigation session is running");
+    expect(button("Open investigation")).toBeDefined();
+  });
+
+  it("requests one pass now from the watch controls", async () => {
+    const { load, requests, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: WATCHING } });
+    await waitFor(() => expect(button("Measure now")).toBeDefined());
+    button("Measure now")?.click();
+    expect(requests).toEqual([{ action: "measure_now", params: {}, writesBefore: 0 }]);
+  });
+
+  it("puts a discarded KPI's suggestion back on the list", async () => {
+    const { load, writes, deletions, deleteOptions, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: PLANNED },
+      suggestions: { g1: { ...SUGGESTION, status: "picked" } },
+    });
+
+    await waitFor(() => expect(button("Pick a different KPI")).toBeDefined());
+    button("Pick a different KPI")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Discard")?.click();
+    await waitFor(() => expect(deletions).toHaveLength(1));
+    expect(deleteOptions).toEqual([{ ifVersion: "v1" }]);
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      collection: "suggestions",
+      id: "g1",
+      value: { status: "saved" },
+    });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Which KPI should be watched?"),
+    );
+  });
+
+  it("shows an example watch in a template preview, with its controls off", async () => {
+    const { load, writes, ready } = startKeeper({ preview: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+
+    await waitFor(() => expect(document.body.textContent).toContain("Example watch."));
+    expect(document.body.textContent).toContain("Error rate reached 2.4%");
+    expect(document.body.textContent).toContain("Waiting on you (2)");
+    expect(document.body.textContent).toContain(
+      "Proposed next step: Roll back while a fix is prepared?",
+    );
+    expect(button("Approve")?.disabled).toBe(true);
+    expect(button("Pause")?.disabled).toBe(true);
+    expect(button("Measure now")?.disabled).toBe(true);
+    // The example's spike is already being investigated, so triage is off for it.
+    expect(button("Investigate")).toBeUndefined();
+    expect(button("Ignore")).toBeUndefined();
+    expect(document.body.textContent).toContain("An investigation session is running");
+    expect(writes).toHaveLength(0);
+  });
+
+  it.each([60, 60 + 1e-12])(
+    "draws bounded ticks for constant and near-equal readings",
+    async (value) => {
+      const { load, ready } = startKeeper();
+      await waitFor(() => expect(ready()).toBe(true));
+      await load({
+        watches: { w1: WATCHING },
+        series: {
+          s1: {
+            ...SERIES,
+            target: value,
+            tolerance: 0,
+            points: [
+              { at: "2026-11-30T10:00:00Z", value },
+              { at: "2026-12-01T10:00:00Z", value },
+            ],
+          },
+        },
+      });
+      await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+      const chart = document.querySelector("[data-chart] svg") as SVGElement;
+      expect(chart.innerHTML).not.toMatch(/NaN|Infinity/);
+      expect(chart.textContent).toContain("Target");
+      expect(chart.textContent).toContain("Threshold");
+      const legend = document.querySelector(".legend");
+      expect(legend?.textContent).toContain("Target (objective)");
+      expect(legend?.textContent).toContain("Threshold (band edge)");
+      expect(legend?.textContent).not.toContain("Objective");
+    },
+  );
+});
+
+describe("kpi keeper revision", () => {
+  it("registers in the template gallery", () => {
+    expect(spaceTemplate("kpi-keeper")?.revision).toBe(KPI_KEEPER_REVISION);
+    expect(spaceTemplate("kpi-keeper")?.name).toBe("KPI keeper");
+  });
+
+  it("uses only schema keywords the server accepts", () => {
+    const schemas = [
+      ...Object.values(KPI_KEEPER_REVISION.collections),
+      ...(KPI_KEEPER_REVISION.actions ?? []).map((action) => action.params),
+    ];
+    for (const schema of schemas) {
+      for (const keyword of schemaKeywords(schema)) {
+        expect(SERVER_SCHEMA_KEYWORDS).toContain(keyword);
+      }
+    }
+  });
+
+  it("fits the server's limits", () => {
+    expect(new TextEncoder().encode(KPI_KEEPER_HTML).length).toBeLessThanOrEqual(1024 * 1024);
+    expect(new TextEncoder().encode(KPI_KEEPER_REVISION.guide ?? "").length).toBeLessThanOrEqual(
+      16 * 1024,
+    );
+    expect(Object.keys(KPI_KEEPER_REVISION.collections).length).toBeLessThanOrEqual(16);
+    expect(jsonBytes(KPI_KEEPER_REVISION.collections)).toBeLessThanOrEqual(16 * 1024);
+    expect(KPI_KEEPER_REVISION.actions?.length).toBeLessThanOrEqual(16);
+    expect(KPI_KEEPER_REVISION.actions?.length ?? 0).toBeGreaterThan(0);
+    for (const action of KPI_KEEPER_REVISION.actions ?? []) {
+      expect(action.description.length).toBeLessThanOrEqual(2000);
+    }
+  });
+
+  it("declares every action the page requests", () => {
+    const requested = new Set(
+      [...KPI_KEEPER_HTML.matchAll(/\bact\([^,]+, "([a-z_]+)"/g)].map((match) => match[1]),
+    );
+    expect([...requested].sort()).toEqual(
+      KPI_KEEPER_REVISION.actions?.map((action) => action.name).sort(),
+    );
+  });
+
+  it("caps untriaged and investigating changes, and counts only those statuses", () => {
+    expect(KPI_KEEPER_REVISION.constraints).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: "one_watch",
+          kind: "max_records",
+          collection: "watches",
+          max: 1,
+        }),
+        expect.objectContaining({
+          name: "new_changes",
+          kind: "max_records",
+          collection: KPI_KEEPER_CHANGES_COLLECTION,
+          max: 12,
+          where: { status: "new" },
+        }),
+        expect.objectContaining({
+          name: "active_investigations",
+          kind: "max_records",
+          collection: KPI_KEEPER_CHANGES_COLLECTION,
+          max: 3,
+          where: { status: "investigating" },
+        }),
+        expect.objectContaining({
+          name: "retained_changes",
+          kind: "max_records",
+          collection: KPI_KEEPER_CHANGES_COLLECTION,
+          max: 50,
+        }),
+        expect.objectContaining({
+          name: "open_suggestions",
+          kind: "max_records",
+          collection: "suggestions",
+          max: 30,
+          where: { status: "open" },
+        }),
+        expect.objectContaining({
+          kind: "reference",
+          collection: "tasks",
+          target: "watches",
+          on_delete: "cascade",
+        }),
+      ]),
+    );
+  });
+
+  it("binds start approval to the watch and plan revision", () => {
+    const action = KPI_KEEPER_REVISION.actions?.find((item) => item.name === "start_watch");
+    const params = action?.params;
+    expect((params?.properties as Record<string, unknown> | undefined)?.watch_id).toEqual({
+      type: "string",
+      minLength: 1,
+      maxLength: 100,
+    });
+    expect((params?.properties as Record<string, unknown> | undefined)?.plan_revision).toEqual({
+      type: "number",
+      minimum: 1,
+    });
+    expect(params?.required ?? []).not.toContain("request_id");
+    expect(params?.required ?? []).not.toContain("watch_id");
+    expect(params?.required ?? []).not.toContain("plan_revision");
+    expect(action?.description).toMatch(
+      /params\.watch_id\s+and params\.plan_revision are present and either does not match/,
+    );
+    expect(action?.description).toMatch(/plan changed[^.]*review it and press Go again/);
+    expect(action?.description).toMatch(/ifVersion/);
+    expect(action?.description).toMatch(/hourly stall check/);
+  });
+
+  it("keeps the pass timer and stall timer in the owning space session", () => {
+    const guide = KPI_KEEPER_REVISION.guide ?? "";
+    const actionText = (name: string) =>
+      KPI_KEEPER_REVISION.actions?.find((action) => action.name === name)?.description ?? "";
+    expect(KPI_KEEPER_WATCH_SCHEMA.properties.series_timer_id).toEqual({
+      type: "string",
+      minLength: 1,
+      maxLength: 100,
+    });
+    expect(KPI_KEEPER_WATCH_SCHEMA.properties.stall_timer_id).toEqual({
+      type: "string",
+      minLength: 1,
+      maxLength: 100,
+    });
+    expect(guide).toMatch(/sys_timer_set \(`seconds` = the plan's/);
+    expect(guide).toMatch(/intervals under 120 seconds[^.]*report that instead of pretending/);
+    expect(actionText("start_watch")).toMatch(/in this session and not the loop session/);
+    const action = actionText("control_watch");
+    expect(action).toMatch(/owner_session_id/);
+    expect(action).toMatch(/must not start[^.]*loop/i);
+    expect(action).toMatch(/not this session's child[^.]*do not change state or cancel timers/);
+    expect(action).toMatch(
+      /`pause`[^.]*cancel both timers[^.]*clearing `series_timer_id` and `stall_timer_id`/,
+    );
+    expect(action).toMatch(/`resume`[^.]*setting the pass timer and stall check again/);
+    expect(action).toMatch(/`stop`[^.]*cancel both timers/);
+    const measure = KPI_KEEPER_REVISION.actions?.find(
+      (item) => item.name === "measure_now",
+    )?.description;
+    expect(measure).toMatch(/Reading the metric under the approved\s+plan is covered by Go/);
+    expect(measure).toMatch(/changing shared or production systems/);
+    const stallSection = guide.slice(
+      guide.indexOf("## Checking for stalls"),
+      guide.indexOf("## Conventions"),
+    );
+    expect(stallSection).toMatch(/sys_timer_set with `seconds` 3600, `repeat` true/);
+    expect(stallSection).toMatch(/the loop session must not own it/);
+  });
+
+  it("describes a bounded change record and read-only investigations with approved fixes", () => {
+    expect(KPI_KEEPER_CHANGE_SCHEMA.properties.status.enum).toEqual([
+      "new",
+      "investigating",
+      "explained",
+      "ignored",
+      "dismissed",
+    ]);
+    expect(KPI_KEEPER_CHANGE_SCHEMA.properties.causes.maxItems).toBe(10);
+    expect(KPI_KEEPER_TASK_SCHEMA.properties.kind.enum).toContain("rollback");
+    expect(KPI_KEEPER_TASK_SCHEMA.properties.kind.enum).toContain("flag_change");
+    const guide = KPI_KEEPER_REVISION.guide ?? "";
+    const investigating = guide.slice(
+      guide.indexOf("## Investigating a change"),
+      guide.indexOf("## Working in parallel"),
+    );
+    expect(investigating).toMatch(/worker session/);
+    expect(investigating).toMatch(/investigate read-only/);
+    expect(investigating).toMatch(/A fix may be implemented and its pull request opened/);
+    expect(investigating).toMatch(
+      /Merging, deploying, rolling back, changing a feature flag[^.]*`needs_approval`/,
+    );
+    expect(investigating).toMatch(/never mark a change `ignored` or `dismissed` yourself/i);
+    expect(guide).toMatch(/never fabricate or estimate a point/);
+    expect(guide).toMatch(/candidate causes found in the correlation window/);
+    const investigate = KPI_KEEPER_REVISION.actions?.find(
+      (action) => action.name === "investigate_change",
+    );
+    expect(investigate?.description).toMatch(/investigates\s+read-only/);
+    expect(investigate?.description).toMatch(/fix pull request is allowed/);
+    expect(investigate?.description).toMatch(/need a `needs_approval` task/);
+  });
+
+  it("routes task answers through the loop with question identity", () => {
+    const action =
+      KPI_KEEPER_REVISION.actions?.find((item) => item.name === "respond_to_task")?.description ??
+      "";
+    expect(action).toMatch(/stage is `new`, `evaluating`, `planned` or `not_feasible`/);
+    expect(action).toMatch(/no owner or loop is required/i);
+    expect(action).toMatch(/params has asked_at but the task does not/i);
+    expect(action).toMatch(/both[^.]*asked_at[^.]*differ/i);
+    expect(action).toMatch(/task ID and answer to the loop session/);
+    expect(action).toMatch(/Do not send directly to the task's session/);
+    expect(action).toMatch(/ifVersion/);
+    expect(action).toMatch(/That question was already answered/);
+    expect(KPI_KEEPER_TASK_SCHEMA.properties.response.properties.answer_id).toEqual({
+      type: "string",
+      minLength: 1,
+      maxLength: 100,
+    });
+    expect(KPI_KEEPER_TASK_SCHEMA.properties.asked_at).toEqual({ type: "string", maxLength: 40 });
+    const guide = KPI_KEEPER_REVISION.guide ?? "";
+    expect(guide).toMatch(/response\.answer_id[^.]*params\.answer_id/);
+    expect(guide).toMatch(/Set `asked_at` to a new ISO 8601 UTC timestamp/);
+    expect(guide).toMatch(/owner_session_id[^.]*owner_space_id[^.]*using `if_version`/i);
+    expect(guide).toMatch(/never message the source loop/i);
+    expect(guide).toMatch(/not server-enforced/i);
+  });
+});
