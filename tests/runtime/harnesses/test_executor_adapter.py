@@ -28,7 +28,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from omnigent.inner.executor import Executor
+from omnigent.inner.executor import Executor, ExecutorRuntimeConnection
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 
@@ -3534,6 +3534,9 @@ class _KeptSessionExecutor(Executor):
 
         super().__init__()
         self.stop_outcome = stop_outcome
+        self.runtime_connection = ExecutorRuntimeConnection(
+            id="interrupted-connection", harness="test", session_key="sk"
+        )
         self.turn_started = asyncio.Event()
         self.stop_requested = asyncio.Event()
         self.turn_unwound = False
@@ -3568,16 +3571,28 @@ class _KeptSessionExecutor(Executor):
             elif self.stop_outcome == "errors":
                 yield ExecutorError(message="native session crashed")
             elif self.stop_outcome == "cancels_with_usage":
-                yield TurnCancelled(usage=dict(_INTERRUPTED_TURN_USAGE))
+                yield TurnCancelled(
+                    usage=dict(_INTERRUPTED_TURN_USAGE),
+                    runtime_connection=self.runtime_connection,
+                )
             elif self.stop_outcome == "completes_with_usage":
-                yield TurnComplete(response="partial", usage=dict(_INTERRUPTED_TURN_USAGE))
+                yield TurnComplete(
+                    response="partial",
+                    usage=dict(_INTERRUPTED_TURN_USAGE),
+                    runtime_connection=self.runtime_connection,
+                )
             elif self.stop_outcome == "errors_with_usage":
                 yield ExecutorError(
-                    message="native session crashed", usage=dict(_INTERRUPTED_TURN_USAGE)
+                    message="native session crashed",
+                    usage=dict(_INTERRUPTED_TURN_USAGE),
+                    runtime_connection=self.runtime_connection,
                 )
             elif self.stop_outcome == "streams_then_cancels_with_usage":
                 yield TextChunk(text=" more")
-                yield TurnCancelled(usage=dict(_INTERRUPTED_TURN_USAGE))
+                yield TurnCancelled(
+                    usage=dict(_INTERRUPTED_TURN_USAGE),
+                    runtime_connection=self.runtime_connection,
+                )
             elif self.stop_outcome == "keeps_streaming":
                 yield TextChunk(text=" more")
                 await asyncio.Event().wait()
@@ -3623,6 +3638,7 @@ async def _interrupt_kept_session_turn(
     blocking_close: bool = False,
     blocking_interrupt: bool = False,
     executor_type: type[_KeptSessionExecutor] = _KeptSessionExecutor,
+    initial_runtime_connection: ExecutorRuntimeConnection | None = None,
 ):
     """Start a turn on a :class:`_KeptSessionExecutor`, interrupt it, and return the pieces."""
     import asyncio
@@ -3636,6 +3652,7 @@ async def _interrupt_kept_session_turn(
     )
     adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
     ctx = TurnContext(response_id="resp_1", event_queue=asyncio.Queue(), cancelled=asyncio.Event())
+    ctx.runtime_connection = initial_runtime_connection
     adapter._in_flight["resp_1"] = ctx
     run_task = asyncio.create_task(
         adapter.run_turn(CreateResponseRequest(model="test-agent", input="hello"), ctx)
@@ -3667,14 +3684,21 @@ async def test_interrupted_turn_keeps_the_usage_it_reports_as_it_ends(
     Those calls were spent, so ``response.cancelled`` carries it, whether or not the
     executor keeps its session.
     """
-    adapter, _, run_task, response = await _interrupt_kept_session_turn(
-        stop_outcome, executor_type=executor_type
+    previous_connection = ExecutorRuntimeConnection(
+        id="previous-connection", harness="test", session_key="sk"
+    )
+    adapter, executor, run_task, response = await _interrupt_kept_session_turn(
+        stop_outcome,
+        executor_type=executor_type,
+        initial_runtime_connection=previous_connection,
     )
     ctx = adapter._in_flight["resp_1"]
 
     assert response.status_code == 204
     await run_task
     assert ctx.provider_usage == _INTERRUPTED_TURN_USAGE
+    assert ctx.runtime_connection is executor.runtime_connection
+    assert ctx.runtime_connection is not previous_connection
 
 
 @pytest.mark.asyncio

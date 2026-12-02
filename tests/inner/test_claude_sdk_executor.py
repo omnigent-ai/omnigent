@@ -6123,7 +6123,9 @@ if __name__ == "__main__":
 @pytest.mark.parametrize(
     "replacement", ["none", "policy", "stream", "model", "request-denied", "response-denied"]
 )
-async def test_result_message_usage_populates_turn_complete_usage(replacement: str) -> None:
+async def test_result_message_usage_populates_turn_complete_usage(
+    replacement: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """``ResultMessage.usage`` flows through to ``TurnComplete.usage``.
 
     The claude-sdk executor must extract the provider-reported token counts
@@ -6144,6 +6146,7 @@ async def test_result_message_usage_populates_turn_complete_usage(replacement: s
     )
     from claude_agent_sdk.types import ResultMessage as SDKResultMessage
     from claude_agent_sdk.types import StreamEvent as SDKStreamEvent
+    from claude_agent_sdk.types import SystemMessage as SDKSystemMessage
 
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.inner.executor import ExecutorError
@@ -6173,7 +6176,7 @@ async def test_result_message_usage_populates_turn_complete_usage(replacement: s
     class _FakeSDK(_sdk_types()):
         AssistantMessage = _Sentinel
         UserMessage = _Sentinel
-        SystemMessage = _Sentinel
+        SystemMessage = SDKSystemMessage
         StreamEvent = SDKStreamEvent
         ResultMessage = SDKResultMessage
         ClaudeAgentOptions = SDKClaudeAgentOptions
@@ -6187,11 +6190,14 @@ async def test_result_message_usage_populates_turn_complete_usage(replacement: s
             async def receive_response(self):
                 if replacement == "stream":
                     await replace_client()
+                if replacement == "policy":
+                    yield SDKSystemMessage(subtype="compact_boundary", data={})
                 for message in _FakeSDK.messages:
                     yield message
 
     executor = ClaudeSDKExecutor()
     retired = []
+    checkpoint_reads: list[Mock] = []
     turn_task = None
 
     async def replace_client():
@@ -6201,6 +6207,15 @@ async def test_result_message_usage_populates_turn_complete_usage(replacement: s
         await executor._get_or_create_client(
             _FakeSDK, session_key=session_key, options=original.client.options, model=None
         )
+        if replacement == "policy":
+            successor = executor._clients[session_key]
+            for state, generation in [(original, 3), (successor, 11)]:
+                state.transcript.generation = generation
+                state.transcript.token_count = generation * 100
+                state.interrupted = True
+                checkpoint = Mock(wraps=state.transcript.checkpoint_since)
+                monkeypatch.setattr(state.transcript, "checkpoint_since", checkpoint)
+                checkpoint_reads.append(checkpoint)
 
     async def evaluate_policy(phase, _data):
         denied_phase = {
@@ -6241,8 +6256,16 @@ async def test_result_message_usage_populates_turn_complete_usage(replacement: s
                     await replace_client()
                     model_released.set()
                 events = await turn_task
-        current = next(iter(executor._clients.values())).runtime_connection
+        current_state = next(iter(executor._clients.values()))
+        current = current_state.runtime_connection
         assert current is not None
+        if replacement == "policy":
+            checkpoint_reads[0].assert_called_once_with(3)
+            checkpoint_reads[1].assert_not_called()
+            assert not retired[0].interrupted
+            assert current_state.interrupted
+            assert current_state.transcript.generation == 11
+            assert current_state.transcript.token_count == 1100
     finally:
         model_released.set()
         if turn_task is not None and not turn_task.done():
