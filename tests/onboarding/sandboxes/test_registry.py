@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import Any
 
 import click
 import pytest
 
+import omnigent.onboarding.sandboxes as sandboxes_package
 from omnigent.onboarding.sandboxes import get_launcher
 from omnigent.onboarding.sandboxes.registry import (
     COMMUNITY_MODULE_PREFIX,
@@ -137,8 +139,12 @@ def test_instantiate_loads_built_in_provider() -> None:
     assert launcher.provider == "modal"
 
 
-def test_instantiate_loads_baseten_without_optional_sdk() -> None:
+def test_instantiate_loads_baseten_without_optional_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
     """The lazy Baseten module imports before the optional SDK is installed."""
+    for module_name in ("baseten", "baseten.sandbox"):
+        monkeypatch.setitem(sys.modules, module_name, None)
+    monkeypatch.delitem(sys.modules, "omnigent.onboarding.sandboxes.baseten", raising=False)
+    monkeypatch.delattr(sandboxes_package, "baseten", raising=False)
     reset_plugin_state_for_tests()
     launcher = instantiate("baseten")
     assert launcher.provider == "baseten"

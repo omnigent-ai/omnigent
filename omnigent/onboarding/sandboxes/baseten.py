@@ -313,6 +313,14 @@ def _timeout_message(timeout_s: int) -> str:
     return f"Remote command timed out after {timeout_s} seconds and was killed."
 
 
+def _kill_failure_detail(failure: str | None) -> str:
+    return f" Remote kill also failed: {failure}." if failure else ""
+
+
+def _utf8_bytes(text: str | None) -> int:
+    return len(text.encode("utf-8")) if text else 0
+
+
 def _exit_code(process: object) -> int:
     """A finished process's exit code; a missing one counts as failure unless it completed."""
     status = str(getattr(process, "status", "") or "").lower()
@@ -349,11 +357,14 @@ class _ExecStream:
         # The output Baseten recorded for the process, from its exit event.
         self.exit_stdout: str | None = None
         self.exit_stderr: str | None = None
+        self.early_end_kill_failure: str | None = None
 
     def chunks(self) -> Iterator[tuple[str, str]]:
         """Yield ``(stream, text)`` pairs until the process exits, then set :attr:`exit_code`."""
         from baseten.sandbox import SandboxProcessExecEventExit
 
+        held: list[tuple[str, str]] | None = []
+        held_chars = 0
         try:
             for event in self._stream:
                 if isinstance(event, SandboxProcessExecEventExit):
@@ -361,17 +372,28 @@ class _ExecStream:
                     self.status = str(getattr(event.process, "status", "") or "").lower()
                     self.exit_stdout = getattr(event.process, "stdout", None)
                     self.exit_stderr = getattr(event.process, "stderr", None)
+                    self._check_output_limit(
+                        _utf8_bytes(self.exit_stdout) + _utf8_bytes(self.exit_stderr)
+                    )
+                    if held is not None:
+                        yield from self._settle(held)
                     return
                 text = event.text
-                self._output_bytes += len(text.encode("utf-8"))
-                if self._output_bytes > self._max_output_bytes:
-                    raise _OutputLimitExceeded(
-                        f"remote process output exceeded {self._max_output_bytes} bytes"
-                    )
-                yield event.stream, text
+                self._output_bytes += _utf8_bytes(text)
+                self._check_output_limit(self._output_bytes)
+                if held is None:
+                    yield event.stream, text
+                    continue
+                held.append((event.stream, text))
+                held_chars += len(text)
+                if "\n" in text or held_chars >= _MAX_PARTIAL_LINE_CHARS:
+                    yield from held
+                    held = None
+            yield from held or []
+            self.early_end_kill_failure = self.kill()
         except Exception as exc:
             failure = self.kill()
-            detail = f" Remote kill also failed: {failure}." if failure else ""
+            detail = _kill_failure_detail(failure)
             raise click.ClickException(
                 f"Baseten process output stream failed on sandbox '{self._sandbox_id}'; "
                 "the remote process was killed: "
@@ -379,6 +401,26 @@ class _ExecStream:
             ) from exc
         finally:
             self.close()
+
+    def _check_output_limit(self, output_bytes: int) -> None:
+        if output_bytes > self._max_output_bytes:
+            raise _OutputLimitExceeded(
+                f"remote process output exceeded {self._max_output_bytes} bytes"
+            )
+
+    def _settle(self, held: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        recorded = {"stdout": self.exit_stdout, "stderr": self.exit_stderr}
+        streamed = {
+            stream_name: "".join(text for held_stream, text in held if held_stream == stream_name)
+            for stream_name in recorded
+        }
+        fuller = {
+            stream_name: _fuller(streamed[stream_name], recorded[stream_name])
+            for stream_name in recorded
+        }
+        if fuller == streamed:
+            return held
+        return [(stream_name, text) for stream_name, text in fuller.items() if text]
 
     def kill(self) -> str | None:
         """Kill the process by name; return a sanitized failure, if any."""
@@ -833,21 +875,28 @@ class BasetenSandboxLauncher(ExecModelHostLauncher):
                     return
                 if item is _DEADLINE and timeout_s is not None:
                     failure = exec_stream.kill()
-                    detail = f" Remote kill also failed: {failure}." if failure else ""
-                    raise click.ClickException(_timeout_message(timeout_s) + detail)
+                    raise click.ClickException(
+                        _timeout_message(timeout_s) + _kill_failure_detail(failure)
+                    )
                 if isinstance(item, BaseException):
                     raise item
                 if isinstance(item, tuple):
-                    on_output(*item)
+                    try:
+                        on_output(*item)
+                    except Exception:
+                        exec_stream.kill()
+                        raise
 
         try:
             # In its own frame: CPython 3.12 can raise a Ctrl-C at this loop's
             # backward jump past a handler in the same function.
             _pump()
         except KeyboardInterrupt:
-            click.echo("\n  → interrupted; stopping the remote process")
-            if failure := exec_stream.kill():
-                click.echo(f"  ! remote process cleanup failed: {failure}", err=True)
+            failure = exec_stream.kill()
+            with contextlib.suppress(Exception):
+                click.echo("\n  → interrupted; stopping the remote process")
+                if failure:
+                    click.echo(f"  ! remote process cleanup failed: {failure}", err=True)
             raise
         finally:
             if watchdog is not None:
@@ -857,7 +906,11 @@ class BasetenSandboxLauncher(ExecModelHostLauncher):
         if timeout_s is not None and exec_stream.status == "killed":
             raise click.ClickException(_timeout_message(timeout_s))
         if exec_stream.exit_code is None:
-            raise click.ClickException("Baseten process output ended before the command exited.")
+            raise click.ClickException(
+                "Baseten process output ended before the command exited; "
+                "the remote process was killed."
+                + _kill_failure_detail(exec_stream.early_end_kill_failure)
+            )
         return exec_stream.exit_code
 
     def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:

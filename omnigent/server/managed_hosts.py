@@ -318,11 +318,8 @@ MODAL_MANAGED_TOKEN_TTL_S = 25 * 3600
 # credentials while authenticated heartbeats keep active sandboxes usable.
 DAYTONA_MANAGED_TOKEN_TTL_S = 7 * 24 * 3600
 
-# The baseten launch-token TTL is NOT a constant: Baseten deletes a sandbox at
-# its configured max age (sandbox.baseten.ttl, 24h by default), so the TTL is
-# derived from that age at parse time via baseten.managed_token_ttl_s(). It
-# always sits above the age, so a live sandbox can re-authenticate its tunnel across
-# reconnects while a token leaked from a reaped sandbox cannot.
+# Baseten's launch-token TTL is derived from sandbox.baseten.ttl at parse time
+# (baseten.managed_token_ttl_s()), always just above the sandbox's max age.
 
 # Launch-token lifetime for the YAML boxlite path. Boxlite boxes have no
 # platform lifetime cap and persist across restarts, so the bound is policy,

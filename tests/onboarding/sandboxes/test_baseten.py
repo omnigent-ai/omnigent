@@ -808,11 +808,14 @@ def test_run_reads_exit_code_from_exit_event(
     assert result.returncode == expected
 
 
-def test_run_reports_stream_that_ends_before_exit(sandbox: _FakeSandbox) -> None:
+@pytest.mark.parametrize("call", ["run", "exec_foreground"])
+def test_stream_that_ends_before_exit_kills_process(sandbox: _FakeSandbox, call: str) -> None:
     sandbox.process.events = [_out("partial\n")]
 
     with pytest.raises(click.ClickException, match="ended before the command exited"):
-        BasetenSandboxLauncher(image=IMAGE).run("sb", "true")
+        getattr(BasetenSandboxLauncher(image=IMAGE), call)("sb", "true")
+
+    assert sandbox.process.kills == [sandbox.process.stream_calls[0]["name"]]
 
 
 def test_run_accepts_output_up_to_cap(sandbox: _FakeSandbox) -> None:
@@ -969,6 +972,32 @@ def test_run_output_is_the_fuller_of_stream_and_record(
     assert BasetenSandboxLauncher(image=IMAGE).run("sb", "printf 'a\\nb\\n'").stdout == expected
 
 
+def test_streaming_consumers_rebuild_replayed_lines_from_exit_record(
+    sandbox: _FakeSandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exit_event = SandboxProcessExecEventExit(
+        process=_process_info(status="completed", exit_code=0, stdout="a\nb\n")
+    )
+    sandbox.process.events = [_out("a"), _out("b"), exit_event]
+    launcher = BasetenSandboxLauncher(image=IMAGE)
+
+    assert list(launcher.stream_exec("sb", "printf 'a\\nb\\n'").lines) == ["a\n", "b\n"]
+    assert launcher.exec_foreground("sb", "printf 'a\\nb\\n'") == 0
+    assert capsys.readouterr().out == "a\nb\n"
+
+
+def test_run_rejects_exit_record_over_output_cap(sandbox: _FakeSandbox) -> None:
+    exit_event = SandboxProcessExecEventExit(
+        process=_process_info(
+            status="completed", exit_code=0, stdout="x" * MAX_OUTPUT_BYTES, stderr="y"
+        )
+    )
+    sandbox.process.events = [exit_event]
+
+    with pytest.raises(click.ClickException, match=f"exceeded {MAX_OUTPUT_BYTES} bytes"):
+        BasetenSandboxLauncher(image=IMAGE).run("sb", "cat big")
+
+
 def test_run_retries_gateway_error_under_new_process_name(
     sandbox: _FakeSandbox, clock: _FakeClock
 ) -> None:
@@ -1104,6 +1133,25 @@ def test_exec_foreground_echoes_output_and_returns_exit_code(
         True,
         {"TERM": "xterm-256color"},
     )
+
+
+def test_exec_foreground_kills_process_when_output_cannot_be_written(
+    sandbox: _FakeSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sandbox.process.events = [_out("hello\n"), _AWAIT_KILL, _exit(-1, "killed")]
+    echo = click.echo
+
+    def _echo_to_closed_pipe(message: object = None, **kwargs: Any) -> None:
+        if message == "hello\n":
+            raise BrokenPipeError
+        echo(message, **kwargs)
+
+    monkeypatch.setattr(launcher_module.click, "echo", _echo_to_closed_pipe)
+
+    with pytest.raises(BrokenPipeError):
+        BasetenSandboxLauncher(image=IMAGE).exec_foreground("sb", "omnigent setup")
+
+    assert sandbox.process.kills == [sandbox.process.stream_calls[0]["name"]]
 
 
 def test_run_background_moves_env_prefix_out_of_command(sandbox: _FakeSandbox) -> None:

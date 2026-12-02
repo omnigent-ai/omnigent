@@ -95,11 +95,11 @@ def main() -> None:
             streamed_process.close()
         assert "stream-out" in streamed and "stream-err" in streamed
 
-        running_process = launcher.stream_exec(sandbox_id, "sleep 600 # omnigent-smoke-sleep")
+        running_process = launcher.stream_exec(sandbox_id, "sleep 6173")
         running_process.close()
         # The bracket keeps grep from matching its own command line.
         leftover = launcher.run(
-            sandbox_id, "ps -eo args | grep '[o]mnigent-smoke-sleep' || true", check=False
+            sandbox_id, "ps -eo args | grep '[s]leep 6173' || true", check=False
         )
         assert not leftover.stdout.strip(), leftover.stdout
 
