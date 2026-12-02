@@ -17,15 +17,7 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor
-from omnigent.server.auth import (
-    LEVEL_COMMENT,
-    LEVEL_EDIT,
-    LEVEL_MANAGE,
-    LEVEL_OWNER,
-    LEVEL_READ,
-    AuthProvider,
-    level_satisfies,
-)
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -34,10 +26,8 @@ from omnigent.stores import ConversationStore, PermissionStore
 #: How each level is shown to people.
 LEVEL_NAMES = {
     LEVEL_READ: "Viewer",
-    LEVEL_COMMENT: "Commenter",
     LEVEL_EDIT: "Editor",
     LEVEL_MANAGE: "Manager",
-    LEVEL_OWNER: "Owner",
 }
 
 
@@ -47,7 +37,8 @@ class FactoryCaller:
 
     :param user_id: The caller, or ``None`` on a single-user server.
     :param project: The project, read whoever owns it.
-    :param level: The caller's ``LEVEL_*`` on it; ``LEVEL_OWNER`` for its owner.
+    :param level: The caller's level on it, READ, EDIT or MANAGE; MANAGE for its owner,
+        which a Manager holds too, so :attr:`is_owner` never reads it.
     :param source_session_id: The verified agent session the request came from, or
         ``None`` for a person.
     """
@@ -59,7 +50,8 @@ class FactoryCaller:
 
     @property
     def is_owner(self) -> bool:
-        return self.level == LEVEL_OWNER
+        """Whether the caller owns the project, by ``projects.user_id``, never a level."""
+        return self.project.user_id == self.user_id
 
     @property
     def actor(self) -> EventActor:
@@ -105,7 +97,8 @@ async def require_project(
 
     :param min_level: The least level the route needs.
     :param human_only: Refuse requests a runner makes for an agent.
-    :param owner_only: Only the project's owner may call.
+    :param owner_only: Only the project's owner, by ``projects.user_id``, may call; a
+        Manager can't.
     :param active: Require the project to have turned Factory on; only the opt-in
         itself is reachable without it.
     :raises OmnigentError: ``NOT_FOUND`` while Factory is off for the caller or the
@@ -120,12 +113,12 @@ async def require_project(
         if project is None or (active and not factory.project_active(project)):
             raise not_found()
         if owner_only:
-            level = LEVEL_OWNER if project.user_id == user_id else None
+            level = LEVEL_MANAGE if project.user_id == user_id else None
         else:
             level = factory.project_level(project, user_id)
         if level is None:
             raise not_found()
-        if not level_satisfies(level, min_level):
+        if level < min_level:
             raise OmnigentError(
                 f"This needs {LEVEL_NAMES[min_level]} access to the project",
                 code=ErrorCode.FORBIDDEN,
