@@ -399,7 +399,10 @@ from omnigent.server.routes._sessions.helpers import (
     cost_display_hidden,
     reconcile_orphaned_running_status,
 )
-from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.runner_session_init import (
+    RunnerSessionInitializer,
+    attach_launch_pricing_admission,
+)
 from omnigent.server.sandbox_profile_launch import (
     default_profile_for_unrecorded_host,
     prepare_profile,
@@ -7403,13 +7406,15 @@ async def _ensure_runner_session_initialized(
         else:
             from omnigent.version import VERSION
 
+            init_body = build_runner_session_init_payload(
+                conv,
+                server_version=VERSION,
+                suppress_recovery_turn=suppress_recovery_turn,
+            )
+            await attach_launch_pricing_admission(init_body, conv, conversation_store)
             resp = await runner_client.post(
                 "/v1/sessions",
-                json=build_runner_session_init_payload(
-                    conv,
-                    server_version=VERSION,
-                    suppress_recovery_turn=suppress_recovery_turn,
-                ),
+                json=init_body,
                 timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
             )
         from omnigent.server.runner_session_init import (

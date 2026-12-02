@@ -14,7 +14,11 @@ import httpx
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
-from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.runner.session_init_protocol import (
+    SESSION_INIT_PAYLOAD_KEY,
+    SESSION_INIT_PROTOCOL_VERSION,
+    build_runner_session_init_payload,
+)
 from omnigent.update_check import _read_build_info
 
 if TYPE_CHECKING:
@@ -82,6 +86,31 @@ def is_session_agent_removed(response: httpx.Response) -> bool:
 
 
 _logger = logging.getLogger(__name__)
+
+
+async def attach_launch_pricing_admission(
+    payload: dict[str, object],
+    conversation: Conversation,
+    conversation_store: ConversationStore | None,
+) -> None:
+    """Fence pricing reports to this initialization of the bound runner."""
+    from omnigent.launch_pricing import launch_pricing_enabled
+
+    envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
+    if (
+        not launch_pricing_enabled()
+        or conversation_store is None
+        or conversation_store.launch_pricing is None
+        or conversation.runner_id is None
+        or not isinstance(envelope, dict)
+        or envelope.get("protocol_version") != SESSION_INIT_PROTOCOL_VERSION
+    ):
+        return
+    envelope["launch_pricing_admission_id"] = await asyncio.to_thread(
+        conversation_store.launch_pricing.begin_admission,
+        conversation.id,
+        conversation.runner_id,
+    )
 
 
 class RunnerSessionInitializer:
@@ -272,21 +301,9 @@ class RunnerSessionInitializer:
             )
 
             async def post_session_init() -> httpx.Response:
-                from omnigent.launch_pricing import launch_pricing_enabled
-
-                if (
-                    launch_pricing_enabled()
-                    and self._conversation_store is not None
-                    and self._conversation_store.launch_pricing is not None
-                ):
-                    admission_id = await asyncio.to_thread(
-                        self._conversation_store.launch_pricing.begin_admission,
-                        conversation.id,
-                        runner_id,
-                    )
-                    envelope = payload.get("session_init")
-                    if isinstance(envelope, dict):
-                        envelope["launch_pricing_admission_id"] = admission_id
+                await attach_launch_pricing_admission(
+                    payload, conversation, self._conversation_store
+                )
                 if self._conversation_store is not None and self._file_store is not None:
                     from omnigent.server.routes._sessions.helpers import (
                         _filesystem_attachment_in_history,

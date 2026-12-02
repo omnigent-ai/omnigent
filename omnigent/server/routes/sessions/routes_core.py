@@ -256,6 +256,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _validate_session_model_selection,
     ensure_runner_connected,
 )
+from omnigent.server.runner_session_init import attach_launch_pricing_admission
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
 from omnigent.server.schemas import (
     AutomaticSessionRenameRequest,
@@ -1921,6 +1922,7 @@ def register_core_routes(
                         exc_info=True,
                     )
             try:
+                await attach_launch_pricing_admission(init_body, conv, conversation_store)
                 await _rc.post("/v1/sessions", json=init_body, timeout=10.0)
             except (httpx.HTTPError, ConnectionError):
                 _logger.warning(
@@ -4360,16 +4362,18 @@ def register_core_routes(
                     # The versioned snapshot keeps harness_override on rebind.
                     # Recovery runs the pending kickoff, except a side chat's copied turn.
                     try:
+                        init_body = build_runner_session_init_payload(
+                            conv,
+                            server_version=VERSION,
+                            suppress_recovery_turn=(
+                                suppress_recovery_turn
+                                or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                            ),
+                        )
+                        await attach_launch_pricing_admission(init_body, conv, conversation_store)
                         runner_init_resp = await _runner_client.post(
                             "/v1/sessions",
-                            json=build_runner_session_init_payload(
-                                conv,
-                                server_version=VERSION,
-                                suppress_recovery_turn=(
-                                    suppress_recovery_turn
-                                    or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
-                                ),
-                            ),
+                            json=init_body,
                             timeout=10.0,
                         )
                     except (httpx.HTTPError, ConnectionError):
