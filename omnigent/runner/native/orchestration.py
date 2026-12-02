@@ -347,7 +347,9 @@ async def teardown_codex_native_app_server(session_id: str) -> None:
         await app_server.close()
 
 
-async def publish_codex_initial_pricing(session_id: str, bridge_dir: Path) -> None:
+async def publish_codex_initial_pricing(
+    session_id: str, bridge_dir: Path, *, prepare_only: bool = False
+) -> None:
     """A hook may request an observation, but cannot choose its source or counters."""
     from omnigent.harnesses.codex_native.bridge import read_bridge_state
 
@@ -380,7 +382,10 @@ async def publish_codex_initial_pricing(session_id: str, bridge_dir: Path) -> No
             or not owner.activate_rotated_session(target_session_id, state.thread_id)
         ):
             return
-        await app_server.initial_pricing_client.publish_initial_pricing()
+        if prepare_only:
+            await app_server.initial_pricing_client.prepare_initial_pricing()
+        else:
+            await app_server.initial_pricing_client.publish_initial_pricing()
 
 
 async def teardown_all_codex_native_app_servers() -> None:

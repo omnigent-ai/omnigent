@@ -335,7 +335,10 @@ class NativeCodexFreshStartHook:
         return cls(path, hashlib.sha256(data).digest(), order)
 
     def thread_from_event(self, message: Mapping[str, object]) -> str | None:
-        if message.get("method") != "hook/started":
+        status = {"hook/started": "running", "hook/completed": "completed"}.get(
+            str(message.get("method"))
+        )
+        if status is None:
             return None
         params = message.get("params")
         run = params.get("run") if isinstance(params, dict) else None
@@ -354,7 +357,7 @@ class NativeCodexFreshStartHook:
             or run.get("source") != "user"
             or type(run.get("displayOrder")) is not int
             or run.get("displayOrder") != self.order
-            or run.get("status") != "running"
+            or run.get("status") != status
         ):
             return None
         try:

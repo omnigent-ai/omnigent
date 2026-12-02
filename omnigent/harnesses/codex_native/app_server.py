@@ -1465,6 +1465,21 @@ class CodexAppServerClient:
             if capture is not None:
                 owner.end_initial_usage(capture)
 
+    async def prepare_initial_pricing(self) -> None:
+        """Subscribe before the native creation hook completes, without choosing a baseline."""
+        owner = self._pricing_owner
+        if not isinstance(owner, NativeCodexPricingOwner) or self._ws is None:
+            return
+        try:
+            async with asyncio.timeout(3.0), self._initial_pricing_lock:
+                thread_id = owner._primary_thread_id
+                if thread_id is not None and owner._publisher_live():
+                    await self.request(
+                        "thread/resume", {"threadId": thread_id, "excludeTurns": False}
+                    )
+        except Exception:  # noqa: BLE001 - optional accounting cannot block a turn
+            _logger.warning("Native pricing subscription unavailable; retaining legacy accounting")
+
     async def connect(self) -> None:
         """
         Connect to the app-server and run the initialize handshake.
@@ -3329,7 +3344,9 @@ class CodexNativeAppServer:
             )
             command = cast(
                 str,
-                _codex_initial_pricing_hook(self.bridge_dir, self.python_executable)["command"],
+                _codex_initial_pricing_hook(
+                    self.bridge_dir, self.python_executable, prepare_only=True
+                )["command"],
             )
             matches = [
                 witness
@@ -3735,7 +3752,9 @@ def _turn_router_advertised(bridge_dir: Path) -> bool:
     return read_router_endpoint(bridge_dir, filename=ADVERTISEMENT_FILE) is not None
 
 
-def _codex_initial_pricing_hook(bridge_dir: Path, python_executable: str | None) -> _JsonObject:
+def _codex_initial_pricing_hook(
+    bridge_dir: Path, python_executable: str | None, *, prepare_only: bool = False
+) -> _JsonObject:
     return {
         "type": "command",
         "command": shlex.join(
@@ -3747,6 +3766,7 @@ def _codex_initial_pricing_hook(bridge_dir: Path, python_executable: str | None)
                 "initial-pricing",
                 "--bridge-dir",
                 str(bridge_dir),
+                *(["--prepare-only"] if prepare_only else []),
             ]
         ),
         "timeout": 5,
@@ -3801,7 +3821,14 @@ def _codex_policy_hooks_settings(
     if initial_pricing:
         initial = _codex_initial_pricing_hook(bridge_dir, python_executable)
         hooks["PreModelRequest"] = [{"hooks": [initial]}]
-        hooks["SessionStart"] = [{"matcher": NATIVE_CODEX_FRESH_START_MATCHER, "hooks": [initial]}]
+        hooks["SessionStart"] = [
+            {
+                "matcher": NATIVE_CODEX_FRESH_START_MATCHER,
+                "hooks": [
+                    _codex_initial_pricing_hook(bridge_dir, python_executable, prepare_only=True)
+                ],
+            }
+        ]
     return {"hooks": hooks}
 
 

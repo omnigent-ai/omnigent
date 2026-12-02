@@ -832,9 +832,9 @@ def _clear_hook_registration(server) -> dict:
         "key": f"{path}:session_start:0:0",
         "eventName": "sessionStart",
         "handlerType": "command",
-        "command": native._codex_initial_pricing_hook(server.bridge_dir, server.python_executable)[
-            "command"
-        ],
+        "command": native._codex_initial_pricing_hook(
+            server.bridge_dir, server.python_executable, prepare_only=True
+        )["command"],
         "async": False,
         "matcher": "^(startup|clear)$",
         "sourcePath": str(path),
@@ -940,6 +940,10 @@ async def test_clear_pricing_requires_the_exact_trusted_native_registration(
         "other-source",
         "other-order",
         "completed",
+        "completed-witness",
+        "completed-failed",
+        "completed-unknown",
+        "prepare-completed",
         "hook-payload",
         "changed-file",
         "retired",
@@ -992,6 +996,14 @@ async def test_clear_lifecycle_witness_reaches_the_owned_reader_before_model_pri
     if fault in changes:
         key, value = changes[fault]
         event["params"]["run"][key] = value
+    if fault in {
+        "completed-witness",
+        "completed-failed",
+        "completed-unknown",
+        "prepare-completed",
+    }:
+        event["method"] = "hook/completed"
+        event["params"]["run"]["status"] = "failed" if fault == "completed-failed" else "completed"
     if fault == "hook-payload":
         event = {"hook_event_name": "SessionStart", "source": "clear", "session_id": thread_id}
     elif fault == "changed-file":
@@ -1007,27 +1019,9 @@ async def test_clear_lifecycle_witness_reaches_the_owned_reader_before_model_pri
         resumed_owner.observe_usage(_usage_event(thread_id, (1, 0, 1), (1, 0, 1)))
     elif fault == "zero-before-witness":
         resumed_owner.observe_usage(_usage_event(thread_id, (0, 0, 0), (0, 0, 0)))
-    elif fault == "unknown-baseline":
+    elif fault in {"unknown-baseline", "completed-unknown"}:
         capture = resumed_owner.begin_resume_usage(thread_id)
         resumed_owner.finish_resume_usage(capture, None)
-    await websocket.responses.put(json.dumps(event))
-    async with asyncio.timeout(1):
-        assert await anext(client.iter_events()) == event
-    if fault == "before-rotation":
-        assert resumed_owner.activate_rotated_session(session_id, thread_id)
-    if fault not in {
-        None,
-        "before-rotation",
-        "after-rotation",
-        "provider",
-        "zero-before-witness",
-        "lifetime",
-    }:
-        assert resumed_owner._baselines.get(thread_id) is None
-        server.post.assert_not_awaited()
-        return
-    assert resumed_owner._baselines[thread_id] == NativeCodexUsageBaseline(0, 0, 0)
-    server.post.assert_not_awaited()
 
     async def reply(raw: str) -> None:
         await _send_resume_reply(
@@ -1041,6 +1035,36 @@ async def test_clear_lifecycle_witness_reaches_the_owned_reader_before_model_pri
         )
 
     websocket.send = reply
+    if fault == "prepare-completed":
+        await client.prepare_initial_pricing()
+        assert json.loads(websocket.sent[-1])["params"] == {
+            "threadId": thread_id,
+            "excludeTurns": False,
+        }
+        assert thread_id not in resumed_owner._baselines
+        assert not resumed_owner._resume_captures
+        server.post.assert_not_awaited()
+    await websocket.responses.put(json.dumps(event))
+    async with asyncio.timeout(1):
+        assert await anext(client.iter_events()) == event
+    if fault == "before-rotation":
+        assert resumed_owner.activate_rotated_session(session_id, thread_id)
+    if fault not in {
+        None,
+        "before-rotation",
+        "after-rotation",
+        "provider",
+        "zero-before-witness",
+        "lifetime",
+        "completed-witness",
+        "prepare-completed",
+    }:
+        assert resumed_owner._baselines.get(thread_id) is None
+        server.post.assert_not_awaited()
+        return
+    assert resumed_owner._baselines[thread_id] == NativeCodexUsageBaseline(0, 0, 0)
+    server.post.assert_not_awaited()
+
     await client.publish_initial_pricing()
     if fault in {"provider", "legacy", "lifetime"}:
         server.post.assert_not_awaited()
@@ -1058,6 +1082,28 @@ async def test_clear_lifecycle_witness_reaches_the_owned_reader_before_model_pri
         resumed_owner.usage_context_for_frame(session_id, thread_id, frame).context_id
         == context_id
     )
+
+
+async def test_cancelled_pricing_preparation_keeps_the_boundary_unobserved(
+    resumed_owner, native_connection
+) -> None:
+    client, websocket = native_connection
+    _, server, _ = _admit_initial_pricing(resumed_owner, client)
+    requested = asyncio.Event()
+
+    async def pending(raw: str) -> None:
+        requested.set()
+        await asyncio.Event().wait()
+
+    websocket.send = pending
+    task = asyncio.create_task(client.prepare_initial_pricing())
+    await requested.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not resumed_owner._baselines and not resumed_owner._resume_captures
+    assert not client._pending_requests and not client._event_observers
+    server.post.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

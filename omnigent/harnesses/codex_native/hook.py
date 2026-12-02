@@ -81,6 +81,7 @@ def _main_initial_pricing(argv: list[str]) -> int:
         prog="python -m omnigent.harnesses.codex_native.hook initial-pricing"
     )
     parser.add_argument("--bridge-dir", required=True)
+    parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args(argv)
     # The session user can forge hook input; only the parent's native socket
     # can establish the original thread, provider and complete raw counters.
@@ -88,7 +89,10 @@ def _main_initial_pricing(argv: list[str]) -> int:
     relay = read_relay_policy_config(Path(args.bridge_dir))
     if relay is not None:
         url, token, _session_id = relay
-        _post_json(url.rstrip("/") + "/hook/codex/initial-pricing", token, {}, 4.0)
+        path = "/hook/codex/initial-pricing"
+        if args.prepare_only:
+            path += "/prepare"
+        _post_json(url.rstrip("/") + path, token, {}, 4.0)
     return 0
 
 

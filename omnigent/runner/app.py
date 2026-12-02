@@ -6223,6 +6223,11 @@ def create_runner_app(
 
             await publish_codex_initial_pricing(session_id, bridge_dir)
 
+        async def _prepare_initial_codex_pricing() -> None:
+            from omnigent.runner.native.orchestration import publish_codex_initial_pricing
+
+            await publish_codex_initial_pricing(session_id, bridge_dir, prepare_only=True)
+
         try:
             if current is not None and current.bridge_dir == bridge_dir:
                 # Native policy hooks can cache the relay URL/token at startup.
@@ -6239,6 +6244,7 @@ def create_runner_app(
                         session_id=session_id,
                         file_change_observer=_observe_native_file_changes,
                         initial_codex_pricing=_observe_initial_codex_pricing,
+                        prepare_codex_pricing=_prepare_initial_codex_pricing,
                     )
         except (OSError, RuntimeError):
             _logger.warning(

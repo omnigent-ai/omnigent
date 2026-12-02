@@ -1172,7 +1172,9 @@ Cross-harness journeys:
   the exact trusted startup/clear lifecycle handler, with its declaration unchanged;
   a reset ID or HTTP hook payload alone cannot supply it. Resumes, forks,
   missing witnesses and previously reported legacy usage cannot acquire that
-  boundary. The model
+  boundary. The creation hook first establishes the owned native subscription,
+  so its start or completion notification arrives before the model-pricing
+  hook; subscription alone cannot choose counters or publish a context. The model
   endpoint is local and the ledger is real. Standalone CLI admission, child/fork
   delegation, other transfer paths,
   durable recovery, live providers and other platforms remain separate gates.

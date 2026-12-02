@@ -1010,6 +1010,7 @@ async def test_rotated_native_pricing_hook_resolves_only_its_original_owned_back
     observer = SimpleNamespace(
         _pricing_owner=object() if boundary == "wrong-client" else owner,
         publish_initial_pricing=AsyncMock(),
+        prepare_initial_pricing=AsyncMock(),
     )
     app_server = SimpleNamespace(
         listen_url="ws://127.0.0.1:9999" if boundary == "wrong-socket" else "ws://127.0.0.1:8765",
@@ -1037,6 +1038,14 @@ async def test_rotated_native_pricing_hook_resolves_only_its_original_owned_back
     else:
         observer.publish_initial_pricing.assert_not_awaited()
         assert owner._publisher_session == "session"
+    await orchestration.publish_codex_initial_pricing(
+        callback_session, bridge_dir, prepare_only=True
+    )
+    if boundary in {"current", "launch-relay"}:
+        observer.prepare_initial_pricing.assert_awaited_once_with()
+    else:
+        observer.prepare_initial_pricing.assert_not_awaited()
+    assert "new-thread" not in owner._baselines
 
 
 @pytest.mark.parametrize("sequence", [None, 0, True, 1, 2**32 + 1, 2**63])
