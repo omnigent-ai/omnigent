@@ -25,7 +25,7 @@ import { useAutomationsEnabled, type Conversation } from "@/hooks/useConversatio
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame } from "@/lib/host";
-import type { InboxItem } from "@/lib/inbox";
+import { collectInboxItems, type InboxItem } from "@/lib/inbox";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate, useRebasePath } from "@/lib/routing";
@@ -209,7 +209,12 @@ const NO_ROWS: Conversation[] = [];
 
 /** The waiting prompts behind the frame's sessions waiting for input, as their snapshots hold them. */
 interface PendingApprovalsState {
+  /** Every waiting prompt once, across sessions (a mirrored prompt under one of them). */
   items: InboxItem[];
+  /** Each session's own waiting prompts, from its snapshot alone, for its answer UI. */
+  bySession: Record<string, InboxItem[]>;
+  /** Sessions whose snapshot failed to load. */
+  failed: string[];
   /** Whether a snapshot is still loading, so a session's kind may not be known yet. */
   loading: boolean;
   /** Changes when the snapshots refetch. */
@@ -220,6 +225,8 @@ interface PendingApprovalsState {
 
 const NO_PENDING_APPROVALS: PendingApprovalsState = {
   items: [],
+  bySession: {},
+  failed: [],
   loading: false,
   versionKey: "",
   reported: false,
@@ -236,19 +243,41 @@ function PendingApprovalsSource({
   rows: Conversation[];
   onChange: (state: PendingApprovalsState) => void;
 }) {
-  const { items, snapshotQueries } = usePendingApprovalItems(rows);
+  const { items, sources, snapshotQueries } = usePendingApprovalItems(rows);
   // A snapshot with no data yet, neither loaded nor failed.
   const loading = snapshotQueries.some((query) => query.isPending);
   const versionKey = snapshotQueries.map((query) => query.dataUpdatedAt ?? 0).join(",");
-  const itemsKey = items.map((item) => item.elicitation.elicitationId).join(",");
-  const latest = useRef(items);
-  latest.current = items;
+  const pendingRows = rows.filter((row) => (row.pending_elicitations_count ?? 0) > 0);
+  const failed = pendingRows.filter((_row, index) => snapshotQueries[index]?.isError);
+  const itemsKey = [
+    ...sources.map(
+      (source) => `${source.row.id}:${source.pendingElicitations.map(elicitationKey).join("|")}`,
+    ),
+    ...failed.map((row) => `!${row.id}`),
+  ].join(",");
+  const latest = useRef({ items, sources, failed });
+  latest.current = { items, sources, failed };
   useEffect(() => {
-    onChange({ items: latest.current, loading, versionKey, reported: true });
+    const current = latest.current;
+    onChange({
+      items: current.items,
+      // A prompt mirrored into a parent's snapshot shows under both sessions' answer UIs.
+      bySession: Object.fromEntries(
+        current.sources.map((source) => [source.row.id, collectInboxItems([source])]),
+      ),
+      failed: current.failed.map((row) => row.id),
+      loading,
+      versionKey,
+      reported: true,
+    });
   }, [itemsKey, loading, onChange, versionKey]);
   useEffect(() => () => onChange(NO_PENDING_APPROVALS), [onChange]);
   return null;
 }
+function elicitationKey(raw: Record<string, unknown>): string {
+  return typeof raw.elicitation_id === "string" ? raw.elicitation_id : "";
+}
+
 // How long a read of the sessions waiting for input waits for their prompts' kinds to load.
 const PENDING_INPUT_KINDS_WAIT_MS = 5_000;
 
@@ -493,8 +522,17 @@ export function SpaceFrame({
   const pendingInputKey = JSON.stringify(pendingInputItems);
   const pendingKindsLoading = !pendingApprovals.reported || pendingApprovals.loading;
   const snapshotVersionKey = pendingApprovals.versionKey;
-  const pendingLatestRef = useRef({ items: pendingInputItems, rows: pendingRows, sidebar });
-  pendingLatestRef.current = { items: pendingInputItems, rows: pendingRows, sidebar };
+  // The server's counts, before answers in flight are subtracted: a confirmed answer.
+  const serverPendingRows = sidebar?.serverInboxRows ?? NO_ROWS;
+  const pendingLatest = {
+    items: pendingInputItems,
+    rows: pendingRows,
+    serverRows: serverPendingRows,
+    sidebar,
+    kindsReady: pendingInputActive && !pendingKindsLoading,
+  };
+  const pendingLatestRef = useRef(pendingLatest);
+  pendingLatestRef.current = pendingLatest;
   const kindsWaitersRef = useRef<(() => void)[]>([]);
   useEffect(() => {
     if (!pendingInputActive || pendingKindsLoading) return;
@@ -506,9 +544,10 @@ export function SpaceFrame({
     if (pendingInputActive) bridgeRef.current?.setPendingInput(pendingLatestRef.current.items);
   }, [pendingInputActive, pendingInputKey]);
 
+  // Whether a session waits: with answers in flight subtracted, or (`confirmed`) by the server.
   const sessionWaits = useCallback(
-    (waitingSessionId: string) =>
-      pendingLatestRef.current.rows.some(
+    (waitingSessionId: string, { confirmed = false } = {}) =>
+      (confirmed ? pendingLatestRef.current.serverRows : pendingLatestRef.current.rows).some(
         (row) => row.id === waitingSessionId && (row.pending_elicitations_count ?? 0) > 0,
       ),
     [],
@@ -524,6 +563,7 @@ export function SpaceFrame({
       }
       setPendingInputActive(true);
       // Wait briefly for the prompts' kinds; a slow snapshot leaves its session's kind "other".
+      if (pendingLatestRef.current.kindsReady) return pendingLatestRef.current.items;
       await new Promise<void>((resolve) => {
         const timer = window.setTimeout(resolve, PENDING_INPUT_KINDS_WAIT_MS);
         const done = () => {
@@ -545,7 +585,11 @@ export function SpaceFrame({
     if (!shown) return;
     shownPendingInputRef.current = null;
     setShownPendingInput(null);
-    bridgeRef.current?.pendingInputClosed(shown.token, !sessionWaits(shown.sessionId));
+    // Answered only once the server no longer counts the prompt: a failed answer still waits.
+    bridgeRef.current?.pendingInputClosed(
+      shown.token,
+      !sessionWaits(shown.sessionId, { confirmed: true }),
+    );
   }, [sessionWaits]);
 
   const showPendingInput = useCallback(
@@ -579,8 +623,10 @@ export function SpaceFrame({
     [askSessionsAccess, claimGesture, closePendingInput, sessionWaits],
   );
 
-  // Answered here or anywhere else, the session stops waiting and its answer UI closes.
-  const shownSessionWaits = shownPendingInput !== null && sessionWaits(shownPendingInput.sessionId);
+  // Answered here or anywhere else, the session stops waiting and its answer UI closes. It waits
+  // for the server: until then an answer's card shows it sending, and a failed one comes back.
+  const shownSessionWaits =
+    shownPendingInput !== null && sessionWaits(shownPendingInput.sessionId, { confirmed: true });
   useEffect(() => {
     if (shownPendingInput !== null && !shownSessionWaits) closePendingInput();
   }, [closePendingInput, shownPendingInput, shownSessionWaits]);
@@ -796,7 +842,8 @@ export function SpaceFrame({
         <ShownPendingInputPopover
           shown={shownPendingInput}
           rows={pendingRows}
-          items={pendingApprovals.items}
+          items={pendingApprovals.bySession[shownPendingInput.sessionId] ?? []}
+          failed={pendingApprovals.failed.includes(shownPendingInput.sessionId)}
           snapshotVersionKey={snapshotVersionKey}
           areaRef={frameHostRef}
           onClose={closePendingInput}
@@ -889,9 +936,10 @@ export function SpaceFrame({
             <DialogTitle>Let this space see your sessions?</DialogTitle>
             <DialogDescription>
               {app.name} wants to see the titles, status and activity details (agent, times, whether
-              they are working) of your Omnigent sessions while this page is open. Its code could
-              save them where other people with access to this space can see them, or send them out
-              of Omnigent.
+              they are working) of your Omnigent sessions while this page is open, and which
+              sessions your Inbox lists as waiting for your answer, including any shared with you
+              there. Its code could save them where other people with access to this space can see
+              them, or send them out of Omnigent.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -911,13 +959,17 @@ function ShownPendingInputPopover({
   shown,
   rows,
   items,
+  failed,
   snapshotVersionKey,
   areaRef,
   onClose,
 }: {
   shown: ShownPendingInput;
   rows: Conversation[];
+  /** The session's own waiting prompts. */
   items: InboxItem[];
+  /** Whether the session's snapshot failed to load. */
+  failed: boolean;
   snapshotVersionKey: string;
   areaRef: RefObject<HTMLElement | null>;
   onClose: () => void;
@@ -927,7 +979,8 @@ function ShownPendingInputPopover({
     <SpacePendingInputPopover
       key={shown.token}
       title={row ? conversationDisplayLabel(row) : "Session"}
-      items={items.filter((item) => item.row.id === shown.sessionId)}
+      items={items}
+      failed={failed}
       snapshotVersionKey={snapshotVersionKey}
       anchor={shown.rect}
       areaRef={areaRef}

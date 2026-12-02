@@ -47,13 +47,22 @@ function items(row: Conversation, ...messages: [string, string][]): InboxItem[] 
   ]);
 }
 
-function Harness({ list, onClose }: { list: InboxItem[]; onClose: () => void }) {
+function Harness({
+  list,
+  onClose,
+  failed = false,
+}: {
+  list: InboxItem[];
+  onClose: () => void;
+  failed?: boolean;
+}) {
   const areaRef = useRef<HTMLDivElement>(null);
   return (
     <div ref={areaRef}>
       <SpacePendingInputPopover
         title="Deploy check"
         items={list}
+        failed={failed}
         snapshotVersionKey="1"
         anchor={{ x: 10, y: 10, width: 40, height: 20 }}
         areaRef={areaRef}
@@ -68,11 +77,11 @@ function AnsweredIds() {
   return <output data-testid="answered">{[...answeredElicitationIds].join(",")}</output>;
 }
 
-function renderPopover(list: InboxItem[], onClose = vi.fn()) {
+function renderPopover(list: InboxItem[], onClose = vi.fn(), failed = false) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={queryClient}>
-      <Harness list={list} onClose={onClose} />
+      <Harness list={list} onClose={onClose} failed={failed} />
       <AnsweredIds />
     </QueryClientProvider>,
   );
@@ -125,6 +134,15 @@ describe("SpacePendingInputPopover", () => {
     fireEvent.pointerDown(document.body);
 
     expect(onClose).toHaveBeenCalledTimes(3);
+  });
+
+  it("says so when the session's prompts couldn't be loaded, instead of loading forever", () => {
+    renderPopover([], vi.fn(), true);
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn’t load what this session is waiting for",
+    );
+    expect(screen.queryByText("Loading…")).toBeNull();
   });
 
   it("is a sheet along the bottom on a phone", () => {

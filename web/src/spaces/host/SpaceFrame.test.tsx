@@ -1,4 +1,12 @@
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -31,6 +39,7 @@ import * as sessionsApi from "@/lib/sessionsApi";
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
   getSession: vi.fn(),
+  approve: vi.fn(),
 }));
 
 // The New automation form needs the server's agents and hosts; here it only shows its draft.
@@ -693,6 +702,10 @@ describe("SpaceFrame", () => {
   });
 
   describe("the viewer's sessions waiting for input", () => {
+    const PROMPT = {
+      elicitation_id: "eli_1",
+      params: { message: "Deploy to staging?", mode: "form", requested_schema: {} },
+    };
     beforeEach(() => {
       // The page has transient activation, as after any click in Omnigent.
       Object.defineProperty(navigator, "userActivation", {
@@ -700,47 +713,59 @@ describe("SpaceFrame", () => {
         configurable: true,
       });
       vi.mocked(sessionsApi.getSession).mockResolvedValue({
-        pendingElicitations: [
-          {
-            elicitation_id: "eli_1",
-            params: { message: "Deploy to staging?", mode: "form", requested_schema: {} },
-          },
-        ],
+        pendingElicitations: [PROMPT],
       } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      vi.mocked(sessionsApi.approve).mockResolvedValue(
+        {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
+      );
     });
     afterEach(() => {
       Reflect.deleteProperty(navigator, "userActivation");
     });
 
-    const waitingRow = (count: number) =>
+    const row = (id: string, count: number, updatedAt = 1_700_000_000) =>
       ({
-        id: "sess_1",
+        id,
         title: "Deploy check",
-        updated_at: 1_700_000_000,
+        updated_at: updatedAt,
         created_at: 1_700_000_000,
         pending_elicitations_count: count,
       }) as Conversation;
 
-    function connectWithPendingInput() {
+    /**
+     * The Inbox's rows: `local` with answers in flight subtracted, `server` as the server counts.
+     * Each is one row per session ID.
+     */
+    interface Counts {
+      local: Record<string, number>;
+      server: Record<string, number>;
+    }
+    const sidebarFor = ({ local, server }: Counts) =>
+      ({
+        inboxRows: Object.entries(local).map(([id, count]) => row(id, count)),
+        serverInboxRows: Object.entries(server).map(([id, count], index) =>
+          row(id, count, 1_700_000_000 + index),
+        ),
+      }) as never;
+
+    function connectWithPendingInput(initial: Counts) {
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      // The Inbox's rows: the server still counts the prompt while an answer is in flight.
-      const sidebars = [0, 1].map(
-        (count) => ({ inboxRows: [waitingRow(count)], serverInboxRows: [waitingRow(1)] }) as never,
-      );
-      const tree = (count: 0 | 1) => (
-        <QueryClientProvider client={queryClient}>
-          <SidebarDataContext.Provider value={sidebars[count]}>
-            <MemoryRouter>
-              <SpaceFrame
-                app={APP}
-                content={{ ...CONTENT, capabilities: ["data.read", "sessions.read"] }}
-                onRevisionChanged={() => {}}
-              />
-            </MemoryRouter>
-          </SidebarDataContext.Provider>
-        </QueryClientProvider>
-      );
-      const view = render(tree(1));
+      function Tree({ sidebar }: { sidebar: never }) {
+        return (
+          <QueryClientProvider client={queryClient}>
+            <SidebarDataContext.Provider value={sidebar}>
+              <MemoryRouter>
+                <SpaceFrame
+                  app={APP}
+                  content={{ ...CONTENT, capabilities: ["data.read", "sessions.read"] }}
+                  onRevisionChanged={() => {}}
+                />
+              </MemoryRouter>
+            </SidebarDataContext.Provider>
+          </QueryClientProvider>
+        );
+      }
+      const view = render(<Tree sidebar={sidebarFor(initial)} />);
       const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
       const frameWindow = frame.contentWindow as Window;
       vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
@@ -762,44 +787,57 @@ describe("SpaceFrame", () => {
       const responseFor = (id: string) =>
         posted().find((message) => message.kind === "response" && message.id === id);
       const eventsOf = (event: string) => posted().filter((message) => message.event === event);
+      const allow = async (id: string, params: Record<string, unknown> = { subscribe: true }) => {
+        call(id, "sessions.v1.pendingInput", params);
+        fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+        await waitFor(() => expect(responseFor(id)).toMatchObject({ ok: true }));
+      };
+      const show = async (id: string, sessionId: string) => {
+        // A click inside the space: focus moving into its frame.
+        act(() => {
+          (document.activeElement as HTMLElement | null)?.blur();
+          frame.focus();
+        });
+        call(id, "sessions.v1.showPendingInput", {
+          sessionId,
+          rect: { x: 10, y: 10, width: 40, height: 20 },
+        });
+        await waitFor(() => expect(responseFor(id)).toBeDefined());
+        return (responseFor(id) as unknown as { result?: { token: string } }).result?.token;
+      };
       return {
         frame,
         call,
         responseFor,
         eventsOf,
-        setWaiting: (count: 0 | 1) => view.rerender(tree(count)),
+        allow,
+        show,
+        setCounts: (counts: Counts) => view.rerender(<Tree sidebar={sidebarFor(counts)} />),
       };
     }
 
     it("says which sessions wait once the viewer allows it, and shows one's own card after a click", async () => {
-      const { frame, call, responseFor, eventsOf, setWaiting } = connectWithPendingInput();
+      const { responseFor, eventsOf, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
 
-      call("p1", "sessions.v1.pendingInput", { subscribe: true });
-      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
-      await waitFor(() =>
-        expect(responseFor("p1")).toMatchObject({
-          ok: true,
-          result: {
-            items: [{ sessionId: "sess_1", kind: "permission", count: 1, since: 1_700_000_000 }],
-          },
-        }),
-      );
+      await allow("p1");
+      expect(responseFor("p1")).toMatchObject({
+        result: {
+          items: [{ sessionId: "sess_1", kind: "permission", count: 1, since: 1_700_000_000 }],
+        },
+      });
       // Only which session and what kind: nothing of the prompt reaches the frame.
       expect(JSON.stringify(responseFor("p1"))).not.toContain("Deploy to staging?");
 
-      act(() => frame.focus());
-      call("s1", "sessions.v1.showPendingInput", {
-        sessionId: "sess_1",
-        rect: { x: 10, y: 10, width: 40, height: 20 },
-      });
-      await waitFor(() => expect(responseFor("s1")).toMatchObject({ ok: true }));
+      const token = await show("s1", "sess_1");
       const popover = await screen.findByTestId("space-pending-input-popover");
       expect(popover).toHaveTextContent("Deploy to staging?");
       expect(JSON.stringify(responseFor("s1"))).not.toContain("Deploy to staging?");
-      const token = (responseFor("s1") as unknown as { result: { token: string } }).result.token;
 
-      // Answered anywhere (its count drops): the card closes and the frame hears both.
-      setWaiting(0);
+      // Answered elsewhere: the server stops counting it, the card closes, the frame hears both.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
       await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([
         expect.objectContaining({ token, answered: true }),
@@ -807,14 +845,106 @@ describe("SpaceFrame", () => {
       expect(eventsOf("sessions.pendingInput")).toEqual([expect.objectContaining({ items: [] })]);
     });
 
-    it("refuses to show a session that isn't waiting, or without a click in the space", async () => {
-      const { frame, call, responseFor, setWaiting } = connectWithPendingInput();
-      call("p1", "sessions.v1.pendingInput", {});
-      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
-      await waitFor(() => expect(responseFor("p1")).toMatchObject({ ok: true }));
-      const rect = { x: 0, y: 0, width: 1, height: 1 };
+    it("shows a prompt mirrored into a parent under either session it is listed for", async () => {
+      const { allow, show } = connectWithPendingInput({
+        local: { parent: 1, child: 1 },
+        server: { parent: 1, child: 1 },
+      });
+      await allow("p1");
+      // The Inbox lists the shared prompt once; each session's own card still shows it.
+      const showsThePrompt = async (requestId: string, sessionId: string) => {
+        await show(requestId, sessionId);
+        const popover = await screen.findByTestId("space-pending-input-popover");
+        await waitFor(() => expect(popover).toHaveTextContent("Deploy to staging?"));
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      };
+      await showsThePrompt("s0", "parent");
+      // Calls that act for the viewer are a second apart at least.
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 1_100);
+        });
+      });
+      await showsThePrompt("s1", "child");
+    });
 
-      call("s1", "sessions.v1.showPendingInput", { sessionId: "sess_1", rect });
+    it("keeps the card open until the server confirms, and brings it back when the answer fails", async () => {
+      let rejectAnswer: (error: Error) => void = () => undefined;
+      vi.mocked(sessionsApi.approve).mockReturnValue(
+        new Promise((_resolve, reject) => {
+          rejectAnswer = reject;
+        }),
+      );
+      const { eventsOf, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      const popover = await screen.findByTestId("space-pending-input-popover");
+
+      fireEvent.click(
+        await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
+      );
+      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
+      // The answer in flight drops the local count; the server still counts it.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 1 } });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+
+      await act(async () => {
+        rejectAnswer(new Error("offline"));
+        await Promise.resolve();
+      });
+      setCounts({ local: { sess_1: 1 }, server: { sess_1: 1 } });
+      // The card comes back to be answered again, and the frame heard nothing closed.
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId("space-pending-input-popover")).getByRole("button", {
+            name: /^(Accept|Approve|Allow)/,
+          }),
+        ).toBeEnabled(),
+      );
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+
+      // Closed by the viewer before any answer landed: not answered.
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: false }),
+      ]);
+    });
+
+    it("answers a second read at once when the kinds already loaded", async () => {
+      const { call, responseFor, allow } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1");
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        call("p2", "sessions.v1.pendingInput", {});
+        await vi.advanceTimersByTimeAsync(100);
+        expect(responseFor("p2")).toMatchObject({ ok: true });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("refuses to show a session that isn't waiting, or without a click in the space", async () => {
+      const { call, responseFor, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1", {});
+
+      call("s1", "sessions.v1.showPendingInput", {
+        sessionId: "sess_1",
+        rect: { x: 0, y: 0, width: 1, height: 1 },
+      });
       await waitFor(() =>
         expect(responseFor("s1")).toMatchObject({
           ok: false,
@@ -822,12 +952,9 @@ describe("SpaceFrame", () => {
         }),
       );
 
-      setWaiting(0);
-      act(() => frame.focus());
-      call("s2", "sessions.v1.showPendingInput", { sessionId: "sess_1", rect });
-      await waitFor(() =>
-        expect(responseFor("s2")).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } }),
-      );
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await show("s2", "sess_1");
+      expect(responseFor("s2")).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
       expect(screen.queryByTestId("space-pending-input-popover")).toBeNull();
     });
   });

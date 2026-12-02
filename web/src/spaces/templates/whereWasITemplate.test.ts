@@ -1183,6 +1183,35 @@ describe("where was I tasks", () => {
     await waitFor(() => expect(pendingListenerCount()).toBe(0));
   });
 
+  it("keeps a waiting session the poll found even when Omnigent's report leaves it out", async () => {
+    // Omnigent reports only the sessions it has loaded; the poll reads further.
+    const { emit, ready, setPendingInput, pendingListenerCount } = startRadar({
+      pendingInput: true,
+      listSessions: () =>
+        Promise.resolve({
+          items: [
+            { id: "s1", status: "idle", needsInput: true },
+            { id: "s2", status: "idle", needsInput: true },
+          ],
+        }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    const quiet = { id: "s2", title: "Ramp notes", task: "rollout", status: "idle" };
+    emit("radar", [
+      { id: "current", version: "v1", value: { ...RADAR, sessions: [...RADAR.sessions, quiet] } },
+    ]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+    const link = () => document.querySelector('.session-link[data-omnigent-label="Ramp notes"]');
+    const card = () => document.querySelector('.session[data-omnigent-label="Ramp checkout flag"]');
+
+    button("Show live status")?.click();
+    await waitFor(() => expect(pendingListenerCount()).toBe(1));
+    setPendingInput([{ sessionId: "s1", kind: "permission", count: 1, since: 1 }]);
+
+    await waitFor(() => expect(card()?.querySelector("button.answer")).not.toBeNull());
+    await waitFor(() => expect(link()?.getAttribute("title")).toBe("Awaiting response"));
+  });
+
   it("names where a next step sits on its task's track", async () => {
     const { emit, requests, ready } = startRadar();
     await waitFor(() => expect(ready()).toBe(true));

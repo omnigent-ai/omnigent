@@ -23,6 +23,7 @@ const CARD_LAYERS =
 export function SpacePendingInputPopover({
   title,
   items,
+  failed = false,
   snapshotVersionKey,
   anchor,
   areaRef,
@@ -32,6 +33,8 @@ export function SpacePendingInputPopover({
   title: string;
   /** The session's waiting prompts. */
   items: InboxItem[];
+  /** Whether loading them failed. */
+  failed?: boolean;
   /** Changes when the snapshots behind `items` refetch. */
   snapshotVersionKey: string;
   /** The element the space named, in the space's area. */
@@ -129,7 +132,13 @@ export function SpacePendingInputPopover({
       </div>
       <div className="flex flex-col gap-3 p-3">
         {items.length === 0 ? (
-          <p className="text-sm text-muted-foreground">Loading…</p>
+          failed ? (
+            <p role="alert" className="text-sm text-destructive">
+              Couldn’t load what this session is waiting for. Open the session to answer it.
+            </p>
+          ) : (
+            <p className="text-sm text-muted-foreground">Loading…</p>
+          )
         ) : (
           items.map((item) => (
             <PendingApprovalCard

@@ -543,8 +543,10 @@ ${SPACE_KIT_HELPERS}
   // progress, last the previous complete walk; a session in neither is not checked yet.
   var LIVE_PAGES_PER_POLL = 3;
   // pending: the sessions waiting for the viewer's answer, kept current by Omnigent while live
-  // status is on (null until it first reports); stopPending ends that.
-  var live = { on: false, timer: null, seen: dict(), last: dict(), cursor: null, polling: false, error: '', pending: null, stopPending: null };
+  // status is on (null until it first reports); stopPending ends that. Omnigent knows only the
+  // sessions it has loaded, so its report adds to the polls; answered says when a session it
+  // reported stopped waiting, which overrides a poll read before then.
+  var live = { on: false, timer: null, seen: dict(), last: dict(), cursor: null, polling: false, error: '', pending: null, answered: dict(), stopPending: null };
   var renderQueued = false;
   var viewDirty = true;
   var previewSeeded = false;
@@ -998,6 +1000,7 @@ ${SPACE_KIT_HELPERS}
     live.walk = (live.walk || 0) + 1;
     if (live.stopPending) { live.stopPending(); live.stopPending = null; }
     live.pending = null;
+    live.answered = dict();
     if (on) {
       pollLive();
       live.timer = setInterval(pollLive, 20000);
@@ -1051,6 +1054,11 @@ ${SPACE_KIT_HELPERS}
     live.stopPending = client.sessions.onPendingInputChange(function (items) {
       var pending = dict();
       (items || []).forEach(function (item) { if (item && typeof item.sessionId === 'string') pending[item.sessionId] = item; });
+      var now = Date.now();
+      Object.keys(live.pending || {}).forEach(function (sessionId) {
+        if (!owns(pending, sessionId)) live.answered[sessionId] = now;
+      });
+      Object.keys(pending).forEach(function (sessionId) { delete live.answered[sessionId]; });
       live.pending = pending;
       schedule();
     }, function () {
@@ -1073,8 +1081,9 @@ ${SPACE_KIT_HELPERS}
     var seen = liveSeen(sessionId);
     if (!seen) return 'unchecked';
     var session = seen.session;
-    // Once Omnigent reports what waits for the viewer, a poll's older reading doesn't override it.
-    if (session.needsInput && !live.pending) return 'needs_input';
+    // A poll read before Omnigent saw the session answered is out of date.
+    var answeredAt = owns(live.answered, sessionId) ? live.answered[sessionId] : 0;
+    if (session.needsInput && seen.at > answeredAt) return 'needs_input';
     if (session.status === 'running' || session.backgroundWork) return 'running';
     return session.status;
   }
@@ -1273,7 +1282,8 @@ ${SPACE_KIT_HELPERS}
   // Answer, for a session waiting for the viewer: Omnigent shows the session's own question or
   // approval beside the button and takes the answer there. Empty when there's nothing to answer.
   function answerButton(sessionId) {
-    if (preview || liveState(sessionId) !== 'needs_input' || !client.sessions.showPendingInput) return document.createDocumentFragment();
+    // Only for a session Omnigent reports waiting: it shows the answer UI of those alone.
+    if (preview || !live.pending || !owns(live.pending, sessionId) || !client.sessions.showPendingInput) return document.createDocumentFragment();
     return el('button', { type: 'button', class: 'link-button answer', text: 'Answer', on: { click: function (event) {
       client.sessions.showPendingInput(sessionId, { anchor: event.currentTarget }).then(function () { schedule(); }, function (error) {
         notice('Could not show what it asks: ' + message(error), 'error');

@@ -55,7 +55,7 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
     const snapshot = snapshotQueries[i]?.data;
     if (snapshot) sources.push({ row, pendingElicitations: snapshot.pendingElicitations ?? [] });
   });
-  return { items: collectInboxItems(sources), snapshotQueries };
+  return { items: collectInboxItems(sources), sources, snapshotQueries };
 }
 
 /**
