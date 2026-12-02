@@ -909,6 +909,7 @@ async def test_owned_empty_creation_can_publish_before_any_native_counter_exists
     assert json.loads(websocket.sent[0])["params"] == {
         "cwd": str(tmp_path),
         "model": "fixture-model",
+        "historyMode": "paginated",
     }
     server.post.assert_awaited_once()
     assert server.post.await_args.kwargs["json"]["baseline"] == {

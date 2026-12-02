@@ -122,6 +122,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
     )
 
     request_contexts = []
+    request_details = []
     session_id = None
     store = None
     stack = None
@@ -137,9 +138,22 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
             )
 
     class ObserveBeforeResponse(_FakeGatewayHandler):
-        def do_POST(self) -> None:
-            request_contexts.append(current_context())
-            super().do_POST()
+        def _observe_request(self, body: bytes) -> None:
+            payload = json.loads(body)
+            context_id = current_context()
+            request_contexts.append(context_id)
+            request_details.append(
+                {
+                    "context_id": context_id,
+                    "path": self.path,
+                    "generate": payload.get("generate"),
+                    "model": payload.get("model"),
+                    "keys": sorted(payload),
+                    "has_turn_prompt": (
+                        f"Reply with a greeting for {first_entrypoint} turn" in body.decode()
+                    ),
+                }
+            )
 
     gateway = _FakeGateway()
     gateway.RequestHandlerClass = ObserveBeforeResponse
@@ -343,6 +357,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                 record_property("native_fresh_tui_ledger_verified", "true")
                 record_property("native_first_entrypoint", first_entrypoint)
                 record_property("native_first_request_contexts", json.dumps(request_contexts))
+                record_property("native_first_request_details", json.dumps(request_details))
                 record_property("native_fresh_tui_observations", json.dumps(observations))
     except Exception:
         if stack is not None:
@@ -370,6 +385,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                         "\n".join(selected[-160:]),
                     )
         record_property("native_first_request_contexts", json.dumps(request_contexts))
+        record_property("native_first_request_details", json.dumps(request_details))
         raise
     finally:
         gateway.shutdown()

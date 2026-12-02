@@ -1367,7 +1367,7 @@ class CodexAppServerClient:
             async with asyncio.timeout(10.0), self._initial_pricing_lock:
                 if not owner._publisher_live() or owner._primary_thread_id is not None:
                     return None
-                params: CodexParams = {"cwd": str(cwd)}
+                params: CodexParams = {"cwd": str(cwd), "historyMode": "paginated"}
                 if model is not None:
                     params["model"] = model
                 response = await self.request("thread/start", params)
