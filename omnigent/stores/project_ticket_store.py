@@ -3137,9 +3137,16 @@ class ProjectTicketStore:
         *,
         user_id: str | None,
         after: int = -1,
+        before: int | None = None,
         limit: int = 50,
         kind: str | None = None,
     ) -> dict[str, Any]:
+        """A page of the ticket's activity, oldest first.
+
+        With *before*, the page holds the newest *limit* events before that position,
+        and ``has_more`` says older ones remain. A position past the end reads the
+        latest page.
+        """
         limit = max(1, min(limit, TICKET_PAGE_MAX))
         with self._session("list_ticket_events") as session:
             project = self._project(session, project_id, user_id)
@@ -3151,16 +3158,28 @@ class ProjectTicketStore:
                 SqlProjectTicketEvent.ticket_id == _identifier(ticket_id),
                 SqlProjectTicketEvent.position > after,
             )
+            if before is not None:
+                stmt = stmt.where(SqlProjectTicketEvent.position < before)
             if kind is not None:
                 stmt = stmt.where(SqlProjectTicketEvent.kind == EVENT_CODES[kind])
             index = (
                 "ix_project_ticket_events_kind" if kind else "ix_project_ticket_events_position"
             )
-            rows = session.scalars(
-                stmt.with_hint(SqlProjectTicketEvent, f"FORCE INDEX ({index})", "mysql")
-                .order_by(SqlProjectTicketEvent.position, SqlProjectTicketEvent.id)
-                .limit(limit + 1)
-            ).all()
+            order = [SqlProjectTicketEvent.position, SqlProjectTicketEvent.id]
+            if before is not None:
+                # The same index read backwards: the newest events before the cursor.
+                order = [column.desc() for column in order]
+            rows = list(
+                session.scalars(
+                    stmt.with_hint(SqlProjectTicketEvent, f"FORCE INDEX ({index})", "mysql")
+                    .order_by(*order)
+                    .limit(limit + 1)
+                ).all()
+            )
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            if before is not None:
+                rows.reverse()
             asks = self._human_asks(session, ticket)
             latest_ask = self._latest_ask_position(session, ticket, asks)
 
@@ -3172,10 +3191,10 @@ class ProjectTicketStore:
             return {
                 "data": [
                     _labeled_event(row, orchestrator_session_id, asks_human=asks_human(row))
-                    for row in rows[:limit]
+                    for row in rows
                 ],
-                "has_more": len(rows) > limit,
-                "last_position": rows[min(limit, len(rows)) - 1].position if rows else after,
+                "has_more": has_more,
+                "last_position": rows[-1].position if rows else after,
             }
 
     def link_session(

@@ -20,6 +20,7 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.entities.project_routing import LEAD_NAME
 from omnigent.entities.project_ticket import (
+    TICKET_EVENT_POSITION_MAX,
     TICKET_PAGE_MAX,
     CommentOnTicket,
     CreateTicket,
@@ -1957,6 +1958,15 @@ def create_project_tickets_router(
         project_id: str,
         ticket_id: str,
         after: int = Query(-1, ge=-1),
+        before: int | None = Query(
+            None,
+            ge=0,
+            le=TICKET_EVENT_POSITION_MAX,
+            description=(
+                "Read backwards: the newest events before this position, oldest first, with "
+                "has_more saying older ones remain. Pass the maximum to read the latest page."
+            ),
+        ),
         limit: int = Query(50, ge=1, le=100),
         kind: TicketEventKind | None = None,
     ) -> dict[str, Any]:
@@ -1967,6 +1977,7 @@ def create_project_tickets_router(
             ticket_id,
             user_id=who.user_id,
             after=after,
+            before=before,
             limit=limit,
             kind=kind,
         )

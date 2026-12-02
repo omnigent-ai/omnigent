@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import {
   DEFAULT_TICKET_STAGES,
+  activityCovers,
   createTicket,
   getTicket,
   getTicketSummary,
@@ -14,7 +15,6 @@ import {
   updateTicket,
   updateTicketStages,
   type TicketEvent,
-  type EventPage,
 } from "./projectTicketsApi";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -206,60 +206,66 @@ it("attributes an unresolved response request without letting unrelated edits st
     session_id: "worker",
     payload: { changes: { labels } },
   };
-  const pages: EventPage[] = [
+  const events: TicketEvent[] = [
+    created,
+    request,
     {
-      data: [
-        created,
-        request,
-        {
-          ...event,
-          position: 2,
-          session_id: "coordinator",
-          payload: { changes: { labels: [...labels, { key: "area", value: "mobile" }] } },
-        },
-        { ...event, position: 3, payload: { changes: { stage_id: "review" } } },
-        { ...event, position: 4, kind: "comment", payload: { text: "I approve" } },
-      ],
-      has_more: false,
-      last_position: 4,
+      ...event,
+      position: 2,
+      session_id: "coordinator",
+      payload: { changes: { labels: [...labels, { key: "area", value: "mobile" }] } },
     },
+    { ...event, position: 3, payload: { changes: { stage_id: "review" } } },
+    { ...event, position: 4, kind: "comment", payload: { text: "I approve" } },
   ];
-  expect(ticketResponseSession(ticket, pages)).toBe("worker");
-  expect(ticketResponseSession({ ...ticket, labels: [] }, pages)).toBeNull();
+  expect(ticketResponseSession(ticket, events, true)).toBe("worker");
+  expect(ticketResponseSession({ ...ticket, labels: [] }, events, true)).toBeNull();
 
   const resolution: TicketEvent = {
     ...event,
     position: 5,
     payload: { changes: { labels: [] } },
   };
-  pages[0].data.push(resolution);
-  expect(ticketResponseSession(ticket, pages)).toBeNull();
-  pages[0].data.push({ ...request, position: 6, session_id: "reviewer" });
-  expect(ticketResponseSession(ticket, pages)).toBe("reviewer");
-  pages[0].data.push({ ...resolution, position: 7 }, { ...request, position: 8, session_id: null });
-  expect(ticketResponseSession(ticket, pages)).toBeNull();
+  events.push(resolution);
+  expect(ticketResponseSession(ticket, events, true)).toBeNull();
+  events.push({ ...request, position: 6, session_id: "reviewer" });
+  expect(ticketResponseSession(ticket, events, true)).toBe("reviewer");
+  events.push({ ...resolution, position: 7 }, { ...request, position: 8, session_id: null });
+  expect(ticketResponseSession(ticket, events, true)).toBeNull();
 });
 
 it("does not attribute a response from incomplete, failed-to-catch-up or mismatched history", () => {
   const labels = [{ key: "needs-human" }];
   const ticket = { labels, updated_at: 1000 };
-  const page: EventPage = {
-    data: [{ ...event, kind: "created", session_id: "worker", payload: { labels } }],
-    has_more: false,
-    last_position: 0,
-  };
-  expect(ticketResponseSession(ticket, [page])).toBe("worker");
-  expect(ticketResponseSession(ticket, [])).toBeNull();
-  expect(ticketResponseSession(ticket, [{ ...page, has_more: true }])).toBeNull();
+  const events: TicketEvent[] = [
+    { ...event, kind: "created", session_id: "worker", payload: { labels } },
+  ];
+  expect(ticketResponseSession(ticket, events, true)).toBe("worker");
+  expect(ticketResponseSession(ticket, [], true)).toBeNull();
+  // Older pages haven't loaded yet.
+  expect(ticketResponseSession(ticket, events, false)).toBeNull();
+  expect(ticketResponseSession(ticket, [{ ...events[0], position: 10 }], true)).toBeNull();
+  expect(ticketResponseSession({ ...ticket, updated_at: 1001 }, events, true)).toBeNull();
   expect(
-    ticketResponseSession(ticket, [{ ...page, data: [{ ...page.data[0], position: 10 }] }]),
+    ticketResponseSession(
+      { ...ticket, labels: [{ key: "needs-human", value: "New question" }] },
+      events,
+      true,
+    ),
   ).toBeNull();
-  expect(ticketResponseSession({ ...ticket, updated_at: 1001 }, [page])).toBeNull();
-  expect(
-    ticketResponseSession({ ...ticket, labels: [{ key: "needs-human", value: "New question" }] }, [
-      page,
-    ]),
-  ).toBeNull();
+});
+
+it("knows when activity loaded newest first reaches back to a position", () => {
+  const loaded: TicketEvent[] = [
+    { ...event, position: 40 },
+    { ...event, position: 41 },
+  ];
+  expect(activityCovers(loaded, false, 40)).toBe(true);
+  expect(activityCovers(loaded, false, 45)).toBe(true);
+  expect(activityCovers(loaded, false, 39)).toBe(false);
+  // Once the whole history is loaded, any position is covered.
+  expect(activityCovers(loaded, true, 3)).toBe(true);
+  expect(activityCovers([], false, 0)).toBe(false);
 });
 
 it("turns a label editor's new list into adds and removes against the old one", () => {

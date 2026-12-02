@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { markTicketSeen, type ProjectTicket, type TicketEvent } from "@/lib/projectTicketsApi";
+import {
+  activityCovers,
+  markTicketSeen,
+  type ProjectTicket,
+  type TicketEvent,
+} from "@/lib/projectTicketsApi";
 
 /**
  * Tracks what the viewer had not seen when they opened a ticket: the first new
@@ -33,13 +38,17 @@ export function useTicketSeen({
   // Agents' ticket reads omit seen state; only a viewer-aware server records it.
   const tracked = ticket.viewer_seen_position !== undefined;
 
-  // Load the rest of the history so the first new item and everything after it is visible.
+  // Activity loads newest first; load older pages until the first new item is in view.
+  const reached =
+    firstNewPosition !== null && activityCovers(events, !hasNextPage, firstNewPosition);
   useEffect(() => {
-    if (firstNewPosition !== null && hasNextPage && !isFetching) void fetchNextPage();
-  }, [firstNewPosition, hasNextPage, isFetching, fetchNextPage]);
+    if (firstNewPosition !== null && !reached && hasNextPage && !isFetching) {
+      void fetchNextPage();
+    }
+  }, [firstNewPosition, reached, hasNextPage, isFetching, fetchNextPage]);
 
   const dividerPosition =
-    firstNewPosition === null
+    firstNewPosition === null || !reached
       ? null
       : (events.find((event) => event.position >= firstNewPosition)?.position ?? null);
 

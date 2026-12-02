@@ -469,6 +469,47 @@ def test_activity_sessions_are_scoped_bounded_indexed_reads(board, db_uri, monke
         tickets.activity_sessions(project.id, [first["id"]], user_id="alice")
 
 
+def test_activity_pages_backwards_from_the_newest_with_an_indexed_read(board, db_uri):
+    """The newest page, then each earlier one, reads the position index backwards."""
+    tickets, _projects, project = board
+    actor = TicketActor("alice")
+    ticket_id = tickets.create(project.id, CreateTicket(title="Long thread"), actor)["id"]
+    for text in ("One", "Two", "Three", "Four"):
+        tickets.comment(project.id, ticket_id, CommentOnTicket(text=text), actor)
+    engine = get_or_create_engine(db_uri)
+    queries = []
+
+    def capture(_connection, _cursor, statement, parameters, _context, _many):
+        # The page query: its cursor bounds the position from above.
+        if "project_ticket_events" in statement and "position <" in statement:
+            queries.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        newest = tickets.events(project.id, ticket_id, user_id="alice", before=2**31 - 1, limit=2)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    # Each page stays oldest first, and has_more says earlier events remain.
+    assert [e["position"] for e in newest["data"]] == [3, 4] and newest["has_more"]
+    earlier = tickets.events(project.id, ticket_id, user_id="alice", before=3, limit=2)
+    assert [e["position"] for e in earlier["data"]] == [1, 2] and earlier["has_more"]
+    oldest = tickets.events(project.id, ticket_id, user_id="alice", before=1, limit=2)
+    assert [e["position"] for e in oldest["data"]] == [0] and not oldest["has_more"]
+    comments = tickets.events(
+        project.id, ticket_id, user_id="alice", before=2**31 - 1, kind="comment", limit=3
+    )
+    assert [e["payload"]["text"] for e in comments["data"]] == ["Two", "Three", "Four"]
+    assert len(queries) == 1
+    with engine.connect() as connection:
+        plan = connection.exec_driver_sql(
+            "EXPLAIN QUERY PLAN " + queries[0][0], queries[0][1]
+        ).all()
+    assert any(
+        "SEARCH" in row[3] and "ix_project_ticket_events_position" in row[3] for row in plan
+    )
+    assert not any("TEMP B-TREE" in row[3] for row in plan)
+
+
 def test_pagination_and_outbox_order(board):
     tickets, projects, project = board
     actor = TicketActor("alice")

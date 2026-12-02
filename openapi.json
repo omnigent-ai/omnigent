@@ -30720,6 +30720,26 @@
             }
           },
           {
+            "description": "Read backwards: the newest events before this position, oldest first, with has_more saying older ones remain. Pass the maximum to read the latest page.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Read backwards: the newest events before this position, oldest first, with has_more saying older ones remain. Pass the maximum to read the latest page.",
+              "title": "Before"
+            }
+          },
+          {
             "in": "query",
             "name": "limit",
             "required": false,

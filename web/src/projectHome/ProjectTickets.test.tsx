@@ -1765,8 +1765,8 @@ describe("Project ticket board", () => {
   });
 
   it.each([false, true])(
-    "keeps manual activity paging without a response request (empty first page=%s)",
-    async (emptyFirstPage) => {
+    "opens activity on its newest page and loads earlier items above it (earlier page fails first=%s)",
+    async (failEarlierPage) => {
       ticket.labels = [];
       const event: TicketEvent = {
         id: "comment",
@@ -1779,34 +1779,26 @@ describe("Project ticket board", () => {
         payload: { text: "First update" },
         created_at: 1000,
       };
-      let failNextPage = emptyFirstPage;
-      vi.mocked(api.listTicketEvents).mockImplementation(async (_project, _ticket, after, kind) => {
-        const position = (after ?? -1) + 1;
-        const firstCommentPosition = emptyFirstPage ? 1 : 0;
-        if (!kind && position === 1 && failNextPage) {
-          failNextPage = false;
-          throw new Error("Activity unavailable");
-        }
-        return {
-          data: kind
-            ? []
-            : emptyFirstPage && position === 0
-              ? []
-              : [
-                  {
-                    ...event,
-                    id: `comment-${position}`,
-                    position,
-                    kind: "comment",
-                    payload: {
-                      text: position === firstCommentPosition ? "First update" : "Second update",
-                    },
-                  },
-                ],
-          has_more: !kind && position <= firstCommentPosition,
-          last_position: position,
-        };
-      });
+      let failNext = failEarlierPage;
+      vi.mocked(api.listTicketEvents).mockImplementation(
+        async (_project, _ticket, _after, kind, before) => {
+          if (kind || before === undefined) return { data: [], has_more: false, last_position: -1 };
+          if (before === api.TICKET_LATEST_POSITION) {
+            return {
+              data: [
+                { ...event, id: "comment-1", position: 1, payload: { text: "Second update" } },
+              ],
+              has_more: true,
+              last_position: 1,
+            };
+          }
+          if (failNext) {
+            failNext = false;
+            throw new Error("Activity unavailable");
+          }
+          return { data: [event], has_more: false, last_position: 0 };
+        },
+      );
       const { client } = renderBoard(
         <ProjectTicketPanel
           projectName="Shipping"
@@ -1815,40 +1807,89 @@ describe("Project ticket board", () => {
           onCreated={vi.fn()}
         />,
       );
-      if (emptyFirstPage) {
-        const activity = await screen.findByRole("region", { name: "Ticket activity" });
-        expect(within(activity).queryAllByRole("listitem")).toHaveLength(0);
-        fireEvent.click(await within(activity).findByRole("button", { name: "More activity" }));
-        expect(await within(activity).findByRole("alert")).toHaveTextContent(
-          "Activity unavailable",
-        );
-        fireEvent.click(within(activity).getByRole("button", { name: "More activity" }));
-      }
-      expect(await screen.findByText("First update")).toBeInTheDocument();
+      const activity = await screen.findByRole("region", { name: "Ticket activity" });
+      // The newest item shows first; the earlier one waits behind "Show earlier".
+      expect(await within(activity).findByText("Second update")).toBeInTheDocument();
+      expect(within(activity).queryByText("First update")).toBeNull();
+      const showEarlier = within(activity).getByRole("button", { name: "Show earlier" });
+      const list = within(activity).getByRole("list");
+      expect(
+        showEarlier.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(within(activity).queryByRole("button", { name: "More activity" })).toBeNull();
       // A person's comment shows their initials circle, not the generic person icon.
-      const personAvatar = screen
-        .getByText("First update")
+      const personAvatar = within(activity)
+        .getByText("Second update")
         .closest("li")!
         .querySelector('[data-testid="ticket-person-avatar"]');
       expect(personAvatar).toHaveTextContent("L");
-      fireEvent.click(screen.getByRole("button", { name: "More activity" }));
-      expect(await screen.findByText("Second update")).toBeInTheDocument();
-      expect(screen.getByText("First update")).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "More activity" })).toBeNull();
-      expect(screen.queryByRole("alert")).toBeNull();
-      if (emptyFirstPage) {
-        act(() =>
-          client.setQueryData(["project-tickets", "project", "ticket", "events", undefined], {
-            pages: [{ data: [], has_more: false, last_position: -1 }],
-            pageParams: [-1],
-          }),
+      fireEvent.click(showEarlier);
+      if (failEarlierPage) {
+        expect(await within(activity).findByRole("alert")).toHaveTextContent(
+          "Activity unavailable",
         );
-        await waitFor(() =>
-          expect(screen.queryByRole("region", { name: "Ticket activity" })).toBeNull(),
-        );
+        fireEvent.click(within(activity).getByRole("button", { name: "Show earlier" }));
       }
+      const first = await within(activity).findByText("First update");
+      const second = within(activity).getByText("Second update");
+      // Time order: the earlier item loads above the newer one.
+      expect(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(within(activity).queryByRole("button", { name: "Show earlier" })).toBeNull();
+      expect(within(activity).queryByRole("alert")).toBeNull();
+      act(() =>
+        client.setQueryData(["project-tickets", "project", "ticket", "activity"], {
+          pages: [{ data: [], has_more: false, last_position: -1 }],
+          pageParams: [api.TICKET_LATEST_POSITION],
+        }),
+      );
+      await waitFor(() =>
+        expect(screen.queryByRole("region", { name: "Ticket activity" })).toBeNull(),
+      );
     },
   );
+
+  it("loads earlier activity until an Inbox link's older question is there, then highlights it", async () => {
+    ticket.labels = [];
+    const event: TicketEvent = {
+      id: "question",
+      ticket_id: ticket.id,
+      position: 0,
+      kind: "comment",
+      user_id: "local",
+      session_id: null,
+      agent_id: null,
+      payload: { text: "The question" },
+      created_at: 1000,
+    };
+    vi.mocked(api.listTicketEvents).mockImplementation(
+      async (_project, _ticket, _after, kind, before) =>
+        kind || before === undefined
+          ? { data: [], has_more: false, last_position: -1 }
+          : before === api.TICKET_LATEST_POSITION
+            ? {
+                data: [
+                  { ...event, id: "newer", position: 1, payload: { text: "Newer note" } },
+                  { ...event, id: "newest", position: 2, payload: { text: "Newest note" } },
+                ],
+                has_more: true,
+                last_position: 2,
+              }
+            : { data: [event], has_more: false, last_position: 0 },
+    );
+    renderBoard(
+      <ProjectTicketPanel
+        projectName="Shipping"
+        ticketId="ticket"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+      "/?ask=0",
+    );
+    const question = await screen.findByText("The question");
+    expect(question.closest("li")).toHaveAttribute("data-ask-highlight", "true");
+    expect(screen.getByText("Newer note").closest("li")).not.toHaveAttribute("data-ask-highlight");
+    expect(api.listTicketEvents).toHaveBeenCalledWith("project", "ticket", -1, undefined, 1);
+  });
 
   it("surfaces load failures instead of showing an empty board", async () => {
     vi.mocked(api.listTickets).mockRejectedValue(new Error("Board unavailable"));
@@ -2366,6 +2407,64 @@ describe("Project ticket board", () => {
     );
   });
 
+  it("names whoever raised the ask from the server, without loading earlier activity", async () => {
+    ticket.labels = [{ key: "needs-human", value: "Approve the plan" }];
+    ticket.waiting_on = {
+      reason: "owner",
+      responders: ["local"],
+      raised_by_user_id: null,
+      raised_by_session_id: "worker",
+      raised_at: 1000,
+      ask_position: 7,
+      question: "Approve the plan?",
+    };
+    vi.mocked(api.listTicketSessions).mockResolvedValue({
+      data: [{ session_id: "worker", created_at: 1000, involvement: "Awaiting plan approval" }],
+      has_more: false,
+      last_id: "worker",
+    });
+    vi.mocked(fetchConversationById).mockImplementation(async (id) =>
+      conversation(id, { title: id === "worker" ? "Plan the work" : "Shipping orchestrator" }),
+    );
+    vi.mocked(api.listTicketEvents).mockImplementation(
+      async (_project, _ticket, _after, kind, before) =>
+        kind || before !== api.TICKET_LATEST_POSITION
+          ? { data: [], has_more: false, last_position: -1 }
+          : {
+              data: [
+                {
+                  id: "latest",
+                  ticket_id: ticket.id,
+                  position: 7,
+                  kind: "comment",
+                  user_id: null,
+                  session_id: "worker",
+                  agent_id: null,
+                  payload: { text: "Approve the plan?" },
+                  created_at: 1000,
+                },
+              ],
+              has_more: true,
+              last_position: 7,
+            },
+    );
+    renderBoard(
+      <ProjectTicketPanel
+        projectName="Shipping"
+        ticketId="ticket"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+    const agents = await screen.findByRole("region", { name: "Team members and sessions" });
+    expect(
+      await within(agents).findByRole("link", { name: "Respond to: Plan the work" }),
+    ).toHaveClass("bg-tag-pink");
+    // Only the newest page loaded; older activity waits for "Show earlier".
+    expect(api.listTicketEvents).not.toHaveBeenCalledWith("project", "ticket", -1, undefined, 7);
+    expect(screen.getByRole("button", { name: "Show earlier" })).toBeInTheDocument();
+  });
+
   it.each(["prompt", "ticket request"])(
     "routes responses to the %s owner without resolving it from a comment or running status",
     async (source) => {
@@ -2394,27 +2493,27 @@ describe("Project ticket board", () => {
           payload: { labels: [] },
           created_at: 1000,
         };
+        // Newest first: the latest page holds the request, the earlier page the creation.
         vi.mocked(api.listTicketEvents).mockImplementation(
-          async (_project, _ticket, after, kind) =>
-            kind
+          async (_project, _ticket, _after, kind, before) =>
+            kind || before === undefined
               ? { data: [], has_more: false, last_position: -1 }
-              : {
-                  data:
-                    after === -1
-                      ? [event]
-                      : [
-                          {
-                            ...event,
-                            id: "response-request",
-                            position: 1,
-                            kind: "updated",
-                            session_id: "worker",
-                            payload: { changes: { labels: ticket.labels } },
-                          },
-                        ],
-                  has_more: after === -1,
-                  last_position: after === -1 ? 0 : 1,
-                },
+              : before === api.TICKET_LATEST_POSITION
+                ? {
+                    data: [
+                      {
+                        ...event,
+                        id: "response-request",
+                        position: 1,
+                        kind: "updated",
+                        session_id: "worker",
+                        payload: { changes: { labels: ticket.labels } },
+                      },
+                    ],
+                    has_more: true,
+                    last_position: 1,
+                  }
+                : { data: [event], has_more: false, last_position: 0 },
         );
       }
       const user = userEvent.setup();
@@ -2435,7 +2534,7 @@ describe("Project ticket board", () => {
       expect(respond).not.toHaveTextContent("Needs response");
       if (!prompt) {
         expect(respond).toHaveTextContent("Running");
-        expect(api.listTicketEvents).toHaveBeenCalledWith("project", "ticket", 0, undefined);
+        expect(api.listTicketEvents).toHaveBeenCalledWith("project", "ticket", -1, undefined, 1);
       }
       expect(within(agents).getByRole("link", { name: "Open chat with: Lead" })).not.toHaveClass(
         "bg-tag-pink",

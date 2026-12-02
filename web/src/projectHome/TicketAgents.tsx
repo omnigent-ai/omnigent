@@ -11,7 +11,7 @@ import { TicketError } from "./TicketControls";
 import { TicketSessionLink } from "./TicketSessionLink";
 import { ticketPersonaAgents } from "./ticketPersonaAgents";
 import { useProjectIdentities } from "./useProjectIdentities";
-import { useTicketEvents, useTicketSessions } from "./useProjectTickets";
+import { useTicketActivity, useTicketSessions } from "./useProjectTickets";
 
 export function TicketAgents({
   projectId,
@@ -25,16 +25,24 @@ export function TicketAgents({
 }) {
   const project = useProjectAgentSession(projectId);
   const query = useTicketSessions(projectId, ticket.id);
-  const activity = useTicketEvents(projectId, ticket.id);
+  const activity = useTicketActivity(projectId, ticket.id);
   const needsResponse = ticket.labels.some((label) => label.key === "needs-human");
   const { hasNextPage, isFetching, isError, fetchNextPage } = activity;
+  // The server names the session that raised the open ask. Older servers don't, so
+  // there the whole history loads to find it.
+  const serverNamesAsker = ticket.waiting_on !== undefined;
   useEffect(() => {
-    // Reuse this open ticket's activity; partial history can point to an old request.
-    if (needsResponse && hasNextPage && !isFetching && !isError) void fetchNextPage();
-  }, [needsResponse, hasNextPage, isFetching, isError, fetchNextPage]);
-  const responseSession = activity.isError
+    if (!serverNamesAsker && needsResponse && hasNextPage && !isFetching && !isError) {
+      void fetchNextPage();
+    }
+  }, [serverNamesAsker, needsResponse, hasNextPage, isFetching, isError, fetchNextPage]);
+  const responseSession = !needsResponse
     ? null
-    : ticketResponseSession(ticket, activity.data?.pages ?? []);
+    : serverNamesAsker
+      ? (ticket.waiting_on?.raised_by_session_id ?? null)
+      : activity.isError
+        ? null
+        : ticketResponseSession(ticket, activity.events, activity.complete);
   const sessions = query.data?.pages.flatMap((page) => page.data) ?? [];
   const orchestratorId = project.sessionId;
   const orchestrator = sessions.find((session) => session.session_id === orchestratorId);
@@ -54,9 +62,7 @@ export function TicketAgents({
     identities: identities ?? [],
     labels: ticket.labels,
     eventSessionIds: new Set(
-      (activity.data?.pages ?? []).flatMap((page) =>
-        page.data.flatMap((event) => (event.session_id ? [event.session_id] : [])),
-      ),
+      activity.events.flatMap((event) => (event.session_id ? [event.session_id] : [])),
     ),
     excludeSessionIds: new Set([
       ...(orchestratorId ? [orchestratorId] : []),

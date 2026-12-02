@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import {
   useInfiniteQuery,
   useMutation,
@@ -22,6 +23,7 @@ import {
   setTicketOwner,
   setTicketSessionInvolvement,
   DEFAULT_TICKET_STAGES,
+  TICKET_LATEST_POSITION,
   updateTicket,
   type TicketChanges,
   type TicketComment,
@@ -147,6 +149,28 @@ export function useTicketEvents(projectId: string, ticketId: string, kind?: Tick
     getNextPageParam: (page) => (page.has_more ? page.last_position : undefined),
     refetchInterval: 5000,
   });
+}
+
+/**
+ * A ticket's activity, newest page first: each further page loads older events. Events
+ * come back in time order, and `complete` says the whole history is loaded.
+ */
+export function useTicketActivity(projectId: string, ticketId: string) {
+  const query = useInfiniteQuery({
+    queryKey: ["project-tickets", projectId, ticketId, "activity"],
+    queryFn: ({ pageParam }) => listTicketEvents(projectId, ticketId, -1, undefined, pageParam),
+    initialPageParam: TICKET_LATEST_POSITION,
+    // The next page holds the events before this page's oldest one.
+    getNextPageParam: (page) =>
+      page.has_more && page.data.length > 0 ? page.data[0].position : undefined,
+    refetchInterval: 5000,
+  });
+  const pages = query.data?.pages;
+  const events = useMemo(
+    () => (pages ? [...pages].reverse().flatMap((page) => page.data) : []),
+    [pages],
+  );
+  return { ...query, events, complete: query.isSuccess && !query.hasNextPage };
 }
 
 export function useTicketSessions(projectId: string, ticketId: string) {

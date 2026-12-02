@@ -45,6 +45,8 @@ NOTIFICATION_AWAITING_WORKER = 4
 # A person's comment no worker answered in time; urgent for the orchestrator only.
 NOTIFICATION_ESCALATED = 5
 TICKET_PAGE_MAX = 100
+# Event positions are 32-bit; reading backwards from this returns the latest page.
+TICKET_EVENT_POSITION_MAX = 2**31 - 1
 STAGE_EDIT_TICKET_MAX = 500
 
 

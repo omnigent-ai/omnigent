@@ -2527,3 +2527,32 @@ async def test_a_roles_scheduled_run_acts_as_the_role_on_the_board(
     scheduled.update_run(run_id, status="succeeded", finished_at=int(time.time()))
     refused = await project_client.post(base, json={"title": "After"}, headers=as_run)
     assert refused.status_code == 403 and "side chat of the project's Comms" in refused.text
+
+
+async def test_activity_reads_backwards_from_the_newest_page(project_client):
+    """A ticket's activity can open on its newest events and page back to the oldest."""
+    project = (await project_client.post("/v1/projects", json={"name": "Newest first"})).json()
+    base = f"/v1/projects/{project['id']}/tickets"
+    ticket = (await project_client.post(base, json={"title": "Long thread"})).json()
+    path = f"{base}/{ticket['id']}/events"
+    for number in range(1, 6):
+        posted = await project_client.post(
+            f"{base}/{ticket['id']}/comments", json={"text": f"Comment {number}"}
+        )
+        assert posted.status_code == 201, posted.text
+
+    async def page(**params):
+        response = await project_client.get(path, params={"limit": 2, **params})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        return [event["position"] for event in body["data"]], body["has_more"]
+
+    assert await page(before=2**31 - 1) == ([4, 5], True)
+    assert await page(before=4) == ([2, 3], True)
+    assert await page(before=2) == ([0, 1], False)
+    assert await page(before=0) == ([], False)
+    assert await page(before=4, kind="comment") == ([2, 3], True)
+    assert await page(before=2, kind="comment") == ([1], False)
+    # Reading forwards is unchanged.
+    assert await page() == ([0, 1], True)
+    assert (await project_client.get(path, params={"before": 2**31})).status_code == 422

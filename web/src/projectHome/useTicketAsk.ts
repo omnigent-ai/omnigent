@@ -1,10 +1,11 @@
 import { useEffect, useRef, type RefObject } from "react";
-import type { TicketEvent } from "@/lib/projectTicketsApi";
+import { activityCovers, type TicketEvent } from "@/lib/projectTicketsApi";
 
 /**
  * Scroll a ticket's activity to the question it was opened for (the Inbox's
  * `ask` link), loading older pages until it's there, and report its position so
  * the item can be highlighted. Returns `null` without a target or until it loads.
+ * Activity loads newest first, so `hasNextPage` means older events remain.
  */
 export function useTicketAsk({
   askPosition,
@@ -22,16 +23,17 @@ export function useTicketAsk({
   containerRef: RefObject<HTMLElement | null>;
 }): number | null {
   const scrolled = useRef(false);
+  const reached = askPosition !== null && activityCovers(events, !hasNextPage, askPosition);
   const target =
-    askPosition === null
+    askPosition === null || !reached
       ? null
       : (events.find((event) => event.position >= askPosition)?.position ?? null);
 
   useEffect(() => {
-    if (askPosition !== null && target === null && hasNextPage && !isFetching) {
+    if (askPosition !== null && !reached && hasNextPage && !isFetching) {
       void fetchNextPage();
     }
-  }, [askPosition, target, hasNextPage, isFetching, fetchNextPage]);
+  }, [askPosition, reached, hasNextPage, isFetching, fetchNextPage]);
 
   useEffect(() => {
     if (scrolled.current || target === null) return;

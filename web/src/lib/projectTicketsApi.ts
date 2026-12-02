@@ -457,14 +457,24 @@ export function markTicketSeen(projectId: string, ticketId: string, seenPosition
     { seen_position: seenPosition },
   );
 }
+/** Reading activity backwards from this position returns its latest page. */
+export const TICKET_LATEST_POSITION = 2 ** 31 - 1;
+
+/**
+ * A page of a ticket's activity, oldest first. Forwards it starts after *after*; with
+ * *before* it holds the newest events before that position, and `has_more` says older
+ * ones remain.
+ */
 export function listTicketEvents(
   projectId: string,
   ticketId: string,
   after = -1,
   kind?: TicketEvent["kind"],
+  before?: number,
 ) {
   const params = new URLSearchParams({ after: String(after), limit: "50" });
   if (kind) params.set("kind", kind);
+  if (before !== undefined) params.set("before", String(before));
   return request<EventPage>(`${path(projectId, ticketId)}/events?${params}`);
 }
 /** A summary of a ticket's history, shown only to the person who asked for it. */
@@ -545,16 +555,26 @@ export function ticketOutputs(events: TicketEvent[]): TicketOutput[] {
   return [...outputs.values()];
 }
 
+/**
+ * Whether activity loaded newest first reaches back to *position*: the whole history
+ * is loaded, or the oldest loaded event is at or before it.
+ */
+export function activityCovers(
+  events: readonly TicketEvent[],
+  complete: boolean,
+  position: number,
+): boolean {
+  return complete || (events.length > 0 && events[0].position <= position);
+}
+
 /** The current response contact is the session that raised the unresolved label. */
 export function ticketResponseSession(
   ticket: Pick<ProjectTicket, "labels" | "updated_at">,
-  pages: readonly EventPage[],
+  events: readonly TicketEvent[],
+  complete: boolean,
 ): string | null {
   const current = ticket.labels.find((label) => label.key === "needs-human");
-  const lastPage = pages.at(-1);
-  if (!current || !lastPage || lastPage.has_more) return null;
-  const events = pages.flatMap((page) => page.data);
-  if (events[0]?.position !== 0) return null;
+  if (!current || !complete || events[0]?.position !== 0) return null;
   if ((events.at(-1)?.created_at ?? 0) < ticket.updated_at) return null;
   let active: TicketLabel | undefined;
   let requester: string | null = null;
