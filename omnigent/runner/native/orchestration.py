@@ -6108,6 +6108,7 @@ async def _auto_create_codex_terminal(
             *mcp_overrides,
             *_codex_memory_overrides,
         ],
+        pricing_candidate=_codex_launch.pricing_candidate,
         bridge_dir=bridge_dir,
         ap_server_url=launch_config.policy_server_url,
         ap_auth_headers=policy_headers,

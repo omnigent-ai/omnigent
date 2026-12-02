@@ -74,6 +74,7 @@ from omnigent.harnesses.codex_native.launch_args import (
     without_codex_config_profile,
     without_codex_positional_prompt,
 )
+from omnigent.harnesses.codex_native.pricing import NativeCodexPricingCandidate
 from omnigent.harnesses.codex_native.process_registry import (
     CodexNativeProcessOwnerLock,
     acquire_codex_native_process_owner_lock,
@@ -119,6 +120,7 @@ from omnigent.inner.databricks_executor import (
     _databricks_gateway_host,
     _read_databrickscfg_host,
 )
+from omnigent.launch_pricing import LaunchPricingIdentity
 from omnigent.models.codex_model_vocabulary import codex_spawn_model
 from omnigent.native import native_bridge_common, policy_allow_cache
 from omnigent.process_logging import (
@@ -2521,6 +2523,8 @@ class CodexNativeAppServer:
     :param config_overrides: Codex ``-c`` config override values. After
         :meth:`start`, a ``model_provider`` pin names the provider Codex
         actually runs, which a managed config layer can force.
+    :param pricing_candidate: Frozen parent selection, checked against startup
+        config. A native thread and its cumulative baseline still need confirmation.
     :param developer_instructions: Optional raw ``AgentSpec.instructions``
         (author-supplied, not framework-composed) appended to the private
         session config before app-server startup.
@@ -2590,6 +2594,12 @@ class CodexNativeAppServer:
     config_overrides: list[str]
     cwd: Path
     bridge_dir: Path
+    pricing_candidate: NativeCodexPricingCandidate | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
+    connected_pricing_candidate: LaunchPricingIdentity | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     developer_instructions: str | None = None
     ap_server_url: str | None = None
     ap_auth_headers: dict[str, str] | None = None
@@ -3085,6 +3095,7 @@ class CodexNativeAppServer:
         :param client: Initialized startup client.
         :returns: None.
         """
+        self.connected_pricing_candidate = None
         if (
             self.codex_cli_version is not None
             and self.codex_cli_version < _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
@@ -3103,6 +3114,8 @@ class CodexNativeAppServer:
             return
         result = response.get("result")
         config = result.get("config") if isinstance(result, dict) else None
+        if self.pricing_candidate is not None and isinstance(config, dict):
+            self.connected_pricing_candidate = self.pricing_candidate.matching_config(config)
         effective = config.get("model_provider") if isinstance(config, dict) else None
         if not isinstance(effective, str) or not effective:
             return
@@ -4289,6 +4302,7 @@ def build_codex_native_server(
     reconcile_process_registry: bool = True,
     terminal_launch_args: Sequence[str] = (),
     active_harnesses: Collection[str] | None = None,
+    pricing_candidate: NativeCodexPricingCandidate | None = None,
 ) -> CodexNativeAppServer:
     """
     Build a configured native Codex app-server process wrapper.
@@ -4314,6 +4328,8 @@ def build_codex_native_server(
     :param extra_config_overrides: Additional ``-c`` config overrides
         appended after Databricks routing overrides, e.g. MCP server
         registration for the Omnigent tool relay.
+    :param pricing_candidate: Frozen selection from the real launch resolver;
+        omitted by discovery clients and older callers.
     :param developer_instructions: Optional raw ``AgentSpec.instructions``
         (author-supplied, not framework-composed) appended to Codex's
         private per-session config.
@@ -4411,6 +4427,7 @@ def build_codex_native_server(
         config_profile=codex_config_profile(terminal_launch_args),
         cwd=cwd,
         bridge_dir=bridge_dir,
+        pricing_candidate=pricing_candidate,
         session_id=session_id,
         developer_instructions=developer_instructions,
         ap_server_url=ap_server_url,
@@ -4450,6 +4467,8 @@ class NativeCodexLaunch:
         on the sign-in screen and never start a thread on its own. Lets a
         headless caller fail the turn fast with an actionable error instead
         of burning the thread-start timeout.
+    :param pricing_candidate: Optional static provider metadata owned by this
+        launch, separate from process configuration and reuse comparisons.
     """
 
     config_overrides: list[str]
@@ -4457,6 +4476,9 @@ class NativeCodexLaunch:
     profile: str | None
     summary: str = ""
     login_required: bool = False
+    pricing_candidate: NativeCodexPricingCandidate | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
 
 _MODEL_PROVIDER_OVERRIDE_PREFIX = "model_provider="
@@ -4718,6 +4740,7 @@ def _codex_provider_launch(entry: ProviderEntry, model: str | None) -> NativeCod
         model=pinned,
         profile=None,
         summary=f"provider {entry.name!r} (model={pinned})",
+        pricing_candidate=NativeCodexPricingCandidate.capture(entry, overrides),
     )
 
 
