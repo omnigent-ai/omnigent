@@ -5915,7 +5915,8 @@ async def _auto_create_codex_terminal(
         # app-servers. A targeted same-session reap remains synchronous only
         # for the resume path where an old writer can block correctness.
         reconcile_process_registry=False,
-        env_template=declared_env_template(_agent_os_env_from_spec(agent_spec)),
+        # Empty, not None: the runner's own environment never supplies a template.
+        env_template=declared_env_template(_agent_os_env_from_spec(agent_spec)) or {},
     )
     # Generate routing hooks.json (and bypass codex's hook-trust prompt): the
     # app-server reads the endpoint out of its own process env at start, and

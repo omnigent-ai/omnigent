@@ -34,6 +34,7 @@ from omnigent.inner.env_template import (
     SESSION_WORKSPACE_TEMPLATE_VAR,
     declared_env_template,
     inherited_env_template,
+    launch_template_context,
     overlay_env_template,
     resolve_env_template,
     workspace_template_context,
@@ -132,12 +133,23 @@ def agent_env_name_filter(
         | operator_names
         | forwarded_session_env_names(env_source)
     )
-    denied = set(deny_exact) | RUNNER_AUTH_SECRET_ENV_VARS | (DESKTOP_SESSION_ENV_VARS - extra)
+    denied = agent_env_denied_names(deny_exact=deny_exact, extra_allowed=extra)
 
     def is_allowed(name: str) -> bool:
         return name not in denied and (name in exact or name.startswith(prefixes))
 
     return is_allowed
+
+
+def agent_env_denied_names(
+    *, deny_exact: Iterable[str] = (), extra_allowed: Iterable[str] = ()
+) -> frozenset[str]:
+    """Names :func:`agent_env_name_filter` rejects even when an allow rule matches."""
+    return (
+        frozenset(deny_exact)
+        | RUNNER_AUTH_SECRET_ENV_VARS
+        | (DESKTOP_SESSION_ENV_VARS - frozenset(extra_allowed))
+    )
 
 
 def clean_agent_env(
@@ -188,11 +200,8 @@ def clean_agent_env(
         env_template if env_template is not None else inherited_env_template(env_source),
         source_env=env_source,
         is_allowed=is_allowed,
-        context=workspace_template_context(
-            session_workspace=env_source.get(SESSION_WORKSPACE_TEMPLATE_VAR) or session_workspace,
-            runner_workspace=env_source.get(RUNNER_WORKSPACE_ENV_VAR),
-        ),
-        excluded_targets=denied | RUNNER_AUTH_SECRET_ENV_VARS | DESKTOP_SESSION_ENV_VARS,
+        context=launch_template_context(env_source, session_workspace=session_workspace),
+        excluded_targets=agent_env_denied_names(deny_exact=denied, extra_allowed=extra_allowed),
     )
     # The CI context is synthesized, not inherited, so only an explicit deny drops it.
     if CI_CONTEXT_ENV not in denied and (tags := ci_request_tags(env_source)):

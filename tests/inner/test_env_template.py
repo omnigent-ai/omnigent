@@ -169,6 +169,18 @@ def test_clean_agent_env_resolves_template_with_its_own_filter() -> None:
     assert "sk-fake-denied" not in env.values()
 
 
+def test_clean_agent_env_ignores_malformed_inherited_template(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    source = {ENV_TEMPLATE_ENV_VAR: "{not-json", "PATH": "/usr/bin"}
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.env_template"):
+        env = clean_agent_env(source=source)
+
+    assert env == {"PATH": "/usr/bin"}
+    assert any(ENV_TEMPLATE_ENV_VAR in record.message for record in caplog.records)
+
+
 def test_resolve_env_template_warns_once_per_dropped_entry(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
