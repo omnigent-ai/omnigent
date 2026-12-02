@@ -330,7 +330,11 @@ class AgentSessionScope:
                 and isinstance(connection, Request)
             ):
                 body = await connection.json()
-                if isinstance(body, dict) and body.get("action") in {"snapshot", "screenshot"}:
+                if (
+                    isinstance(body, dict)
+                    and isinstance(body.get("action"), str)
+                    and body["action"] in {"snapshot", "screenshot"}
+                ):
                     operation = "read"
             await asyncio.to_thread(self.require, connection, session_id, operation)
 

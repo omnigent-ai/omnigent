@@ -246,6 +246,8 @@ def test_factory_off_never_reads_storage(policy):
         ("/browser/action_request", "POST", {"action": "snapshot"}, "read"),
         ("/browser/action_request", "POST", {"action": "screenshot"}, "read"),
         ("/browser/action_request", "POST", {"action": "click"}, "change"),
+        ("/browser/action_request", "POST", {"action": []}, "change"),
+        ("/browser/action_request", "POST", {"action": {}}, "change"),
         ("/workspace/service/ReadFile", "POST", {}, "read"),
         ("/workspace/service/UnknownMethod", "POST", {}, "change"),
         ("/terminal", "WEBSOCKET", {"read_only": "true"}, "read"),
