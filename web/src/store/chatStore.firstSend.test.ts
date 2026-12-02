@@ -1722,33 +1722,58 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
     expect(posts).toHaveLength(1);
   });
 
-  it("binds an accepted managed first input without posting or retaining an unsent draft", async () => {
-    seedSession("conv_real");
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation("saved on server", undefined)!;
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_real",
-      "agent_xyz",
-      "saved on server",
-      undefined,
-      pendingMsgTempId,
-      null,
-      noopNavigate,
-      undefined,
-      undefined,
-      true,
-    );
-    await settle();
+  it.each<[string | null, string]>([
+    ["pending_first", "review"],
+    [null, "review"],
+    ["pending_first", "tools:review"],
+    [null, "tools:review"],
+  ])(
+    "binds an accepted managed first input (%s, %s) without posting or retaining an unsent draft",
+    async (clearedPendingId, name) => {
+      seedSession("conv_real");
+      const { tempConvId, pendingMsgTempId } = beginLocalConversation(
+        "/review the parser",
+        undefined,
+      )!;
+      hydrateLocalConversation(
+        tempConvId,
+        "conv_real",
+        "agent_xyz",
+        "/review the parser",
+        undefined,
+        pendingMsgTempId,
+        null,
+        noopNavigate,
+        undefined,
+        undefined,
+        true,
+      );
+      await settle();
 
-    const posts = fetchMock.mock.calls.filter(
-      ([u, init]) => String(u).endsWith("/events") && init?.method === "POST",
-    );
-    expect(posts).toHaveLength(0);
-    expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/conv_real/stream"))).toBe(true);
-    expect(useChatStore.getState().pendingUserMessages).toEqual([
-      expect.objectContaining({ posted: true, initialDraft: undefined }),
-    ]);
-  });
+      const posts = fetchMock.mock.calls.filter(
+        ([u, init]) => String(u).endsWith("/events") && init?.method === "POST",
+      );
+      expect(posts).toHaveLength(0);
+      expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/conv_real/stream"))).toBe(
+        true,
+      );
+      expect(useChatStore.getState().pendingUserMessages).toEqual([
+        expect.objectContaining({ posted: true, initialDraft: undefined }),
+      ]);
+      handleSessionEvent({
+        type: "slash_command",
+        kind: "skill",
+        name,
+        arguments: "the parser",
+        output: null,
+        agentName: "claude-native-ui",
+        itemId: "managed_command",
+        responseId: "managed_response",
+        clearedPendingId,
+      });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    },
+  );
 
   it("B1: a failed first message settles to idle (not stuck streaming)", async () => {
     seedSession("conv_real");

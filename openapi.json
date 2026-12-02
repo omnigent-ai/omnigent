@@ -2545,6 +2545,20 @@
             ],
             "title": "Max Cost Usd"
           },
+          "max_retries": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 5.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Retries"
+          },
           "mcp_services": {
             "items": {
               "type": "string"
@@ -2572,6 +2586,15 @@
             "default": true,
             "title": "Notifications",
             "type": "boolean"
+          },
+          "overlap_mode": {
+            "default": "allow",
+            "enum": [
+              "allow",
+              "skip"
+            ],
+            "title": "Overlap Mode",
+            "type": "string"
           },
           "permission_mode": {
             "anyOf": [
@@ -5633,6 +5656,18 @@
             ],
             "title": "Model"
           },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What sent a user message no human typed, e.g. `\"loop\"` for a recurring prompt. Client-settable presentation and acknowledgement metadata, never an authorization signal; `None` for ordinary input.",
+            "title": "Origin"
+          },
           "phase": {
             "anyOf": [
               {
@@ -8304,9 +8339,21 @@
             "title": "Scheduled Task One Time",
             "type": "boolean"
           },
+          "scheduled_task_overlap_modes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Scheduled Task Overlap Modes",
+            "type": "array"
+          },
           "scheduled_task_projects": {
             "default": false,
             "title": "Scheduled Task Projects",
+            "type": "boolean"
+          },
+          "scheduled_task_retries": {
+            "default": false,
+            "title": "Scheduled Task Retries",
             "type": "boolean"
           },
           "scheduled_task_run_pull_requests": {
@@ -11827,6 +11874,18 @@
             ],
             "description": "Agent name; present on assistant messages, absent on user messages.",
             "title": "Model"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What sent a user message no human typed, e.g. `\"loop\"` for a recurring prompt; omitted when unset.",
+            "title": "Origin"
           },
           "phase": {
             "anyOf": [
@@ -16168,6 +16227,20 @@
             ],
             "title": "Max Cost Usd"
           },
+          "max_retries": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 5.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Retries"
+          },
           "mcp_services": {
             "anyOf": [
               {
@@ -16215,6 +16288,21 @@
               }
             ],
             "title": "Notifications"
+          },
+          "overlap_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "allow",
+                  "skip"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overlap Mode"
           },
           "permission_mode": {
             "anyOf": [

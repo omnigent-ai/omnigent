@@ -671,6 +671,9 @@ class ManagedLaunch:
     # The sandbox host this launch bound the session to, once it has.
     host_id: str | None = None
     host_online_failure_hint: Callable[[], str | None] | None = None
+    # The scheduled-task run that began this launch, if one did. The tracker keeps one
+    # entry per session, so that run tells its own launch from a later one by this.
+    scheduled_run_id: str | None = None
 
 
 # An unattended caller (an automation run) does not wake a session's sandbox again
