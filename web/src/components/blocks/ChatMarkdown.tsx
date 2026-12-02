@@ -69,6 +69,10 @@ import {
 } from "@/shell/FileViewerContext";
 import { resolveChatFilePath, useWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
 import { usePullRequestInfoSnapshot } from "@/hooks/usePullRequests";
+import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { isTempConvId } from "@/lib/tempConversationId";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { ChatPullRequestLinkMenu } from "@/shell/pullRequestLinks/ChatPullRequestLinkMenu";
 import { showToast } from "@/components/ui/toast";
 import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
 import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
@@ -436,7 +440,7 @@ function WorkspaceFileLink({
         )}
       </a>
     );
-    if (!video) return link;
+    if (!video) return <WithChatPullRequestMenu href={rebased}>{link}</WithChatPullRequestMenu>;
     return (
       <>
         {link}
@@ -588,21 +592,48 @@ function PullRequestRefLink({
   const url = data ? pullRequestRefUrl(pullRequestRef, data) : null;
   if (!url) return <span className={className}>{children}</span>;
   return (
-    <a
-      {...props}
-      href={url}
-      target="_blank"
-      rel="noopener noreferrer"
-      className={cn(STREAMDOWN_LINK_CLASS, className)}
-      title={title ?? url}
-      data-streamdown="link"
-      onClick={(event) => {
-        props.onClick?.(event);
-        followLinkWithPopupFallback(event, url, fileViewerConversationId);
-      }}
-    >
-      <PullRequestLinkLabel>{children}</PullRequestLinkLabel>
-    </a>
+    <WithChatPullRequestMenu href={url}>
+      <a
+        {...props}
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={cn(STREAMDOWN_LINK_CLASS, className)}
+        title={title ?? url}
+        data-streamdown="link"
+        onClick={(event) => {
+          props.onClick?.(event);
+          followLinkWithPopupFallback(event, url, fileViewerConversationId);
+        }}
+      >
+        <PullRequestLinkLabel>{children}</PullRequestLinkLabel>
+      </a>
+    </WithChatPullRequestMenu>
+  );
+}
+
+/**
+ * With Pull Requests v2, a pull request link in a session's chat opens the chat's PR menu: link it
+ * to the session, open it, or copy it. A side chat's links act for the side chat's own session.
+ */
+function WithChatPullRequestMenu({
+  href,
+  children,
+}: {
+  href: string | undefined;
+  children: React.ReactElement;
+}) {
+  const scopedConversationId = useContext(ConversationScopeContext);
+  const viewerConversationId = useFileViewerConversationId();
+  const pullRequestsV2 = usePullRequestsV2();
+  const sessionId = scopedConversationId ?? viewerConversationId;
+  const pullRequest =
+    pullRequestsV2 && typeof href === "string" ? parseCodeHostPullRequestUrl(href) : null;
+  if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
+  return (
+    <ChatPullRequestLinkMenu sessionId={sessionId} url={pullRequest.url} pullRequest={pullRequest}>
+      {children}
+    </ChatPullRequestLinkMenu>
   );
 }
 
