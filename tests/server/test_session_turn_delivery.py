@@ -35,10 +35,12 @@ async def _settled(inputs: ManagedStartupInputs) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True], ids=["reconnect", "restart"])
 @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
 async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
     db_uri: str,
     host_id: str | None,
+    restart: bool,
 ) -> None:
     conversations = SqlAlchemyConversationStore(db_uri)
     session = conversations.create_conversation(
@@ -129,9 +131,55 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             ],
         )
         await _settled(inputs)
+        submitted.clear()
+        inputs.dispatch = delay_receipt
+        assert await deliver_turn(
+            here, inputs, session, "Before disconnect", user_id=None, stable_id="3" * 32
+        )
+        await asyncio.wait_for(submitted.wait(), timeout=5)
+        assert await deliver_turn(
+            here, inputs, session, "After reconnect", user_id=None, stable_id="4" * 32
+        )
+        here.state.tunnel_registry.pop(RUNNER)
+        await _settled(inputs)
+        if restart:
+            await inputs.shutdown()
+            inputs = ManagedStartupInputs(conversations, HostRegistry())
+        inputs.dispatch = dispatch
+        # A replica without the runner cannot resume either accepted turn.
+        inputs.runner_changed(here, RUNNER)
+        assert not inputs._runner_workers
+        here.state.tunnel_registry[RUNNER] = object()
+        inputs.runner_changed(here, RUNNER)
+        await poll_until_async(lambda: bool(inputs._drains), timeout_s=5)
+        assert sent[-1] == "Before disconnect"
+        conversations.append(
+            session.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="received-again",
+                    stable_id="3" * 32,
+                    replaces_pending_id="3" * 32,
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "Before disconnect"}]
+                    ),
+                )
+            ],
+        )
+        await poll_until_async(lambda: sent[-1] == "After reconnect", timeout_s=5)
+        await _settled(inputs)
     finally:
         await inputs.shutdown()
-    assert sent == ["One", "Two", "After Stop", "Submitted", "After receipt"]
+    assert sent == [
+        "One",
+        "Two",
+        "After Stop",
+        "Submitted",
+        "After receipt",
+        "Before disconnect",
+        "After reconnect",
+    ]
     assert conversations.list_pending_inputs(session.id) == []
 
 

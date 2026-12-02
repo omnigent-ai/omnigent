@@ -6283,6 +6283,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         runner_id: str,
         *,
         limit: int | None = None,
+        after: str | None = None,
         label_keys: tuple[str, ...] | None = None,
     ) -> list[Conversation]:
         """
@@ -6292,6 +6293,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``"runner_token_a1b2c3d4..."``.
         :param limit: The maximum number of conversations to return, taking the first
             ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
+        :param after: Exclusive session-id cursor for bounded recovery scans.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities.
         """
@@ -6299,6 +6301,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversationMetadata.workspace_id == current_workspace_id(),
             SqlConversationMetadata.runner_id == runner_id,
         )
+        if after is not None:
+            query = query.where(SqlConversationMetadata.id > after)
         if limit is not None:
             query = query.order_by(SqlConversationMetadata.id).limit(limit)
         with self._session("list_conversations_by_runner_id") as session:

@@ -249,6 +249,7 @@ class ManagedStartupInputs:
         self._workers: dict[
             tuple[int, str], tuple[HostConnection, asyncio.Task[None], asyncio.Event]
         ] = {}
+        self._runner_workers: dict[tuple[int, str], tuple[Any, asyncio.Task[None]]] = {}
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
         self._receipt_watches: set[asyncio.Task[None]] = set()
         # Sessions without a managed host, each drained by its own task while it has inputs.
@@ -570,6 +571,52 @@ class ManagedStartupInputs:
         def remove_worker(done: asyncio.Task[None]) -> None:
             if self._workers.get(key, (None, None, None))[1] is done:
                 self._workers.pop(key, None)
+
+        task.add_done_callback(remove_worker)
+
+    def runner_changed(self, app: Any, runner_id: str) -> None:
+        """Recover saved turns in bounded pages while this replica owns the runner tunnel."""
+        key = (current_workspace_id(), runner_id)
+        tunnels = app.state.tunnel_registry
+        connection = tunnels.get(runner_id)
+        existing = self._runner_workers.get(key)
+        if existing is not None:
+            if existing[0] is connection and not existing[1].done():
+                return
+            existing[1].cancel()
+        if connection is None:
+            return
+
+        async def serve() -> None:
+            after = None
+            while tunnels.get(runner_id) is connection:
+                try:
+                    conversations = await asyncio.to_thread(
+                        self.conversations.list_conversations_by_runner_id,
+                        runner_id,
+                        limit=32,
+                        after=after,
+                    )
+                    for conv in conversations:
+                        if tunnels.get(runner_id) is not connection:
+                            return
+                        if not self.drains_here(app, conv):
+                            continue
+                        await restore_pending_inputs(self.conversations, conv.id)
+                        if await self.has_undelivered(conv.id):
+                            await self.deliver_pending(app, conv.id, conv)
+                    after = conversations[-1].id if len(conversations) == 32 else None
+                except Exception:
+                    _logger.exception("Unable to recover saved inputs on runner %s", runner_id)
+                    after = None
+                await asyncio.sleep(0.25 if after else 5.0)
+
+        task = asyncio.create_task(serve(), name=f"runner-inputs-{runner_id}")
+        self._runner_workers[key] = (connection, task)
+
+        def remove_worker(done: asyncio.Task[None]) -> None:
+            if self._runner_workers.get(key, (None, None))[1] is done:
+                self._runner_workers.pop(key, None)
 
         task.add_done_callback(remove_worker)
 
@@ -1025,6 +1072,7 @@ class ManagedStartupInputs:
     async def shutdown(self) -> None:
         tasks = [
             *(task for _, task, _ in self._workers.values()),
+            *(task for _, task in self._runner_workers.values()),
             *(task for task, _ in self._drains.values()),
             *self._deliveries.values(),
             *self._receipt_watches,
@@ -1033,3 +1081,4 @@ class ManagedStartupInputs:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._workers.clear()
+        self._runner_workers.clear()

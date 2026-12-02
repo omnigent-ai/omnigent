@@ -2355,6 +2355,7 @@ class ConversationStore(ABC):
         runner_id: str,
         *,
         limit: int | None = None,
+        after: str | None = None,
         label_keys: tuple[str, ...] | None = None,
     ) -> list[Conversation]:
         """
@@ -2372,6 +2373,7 @@ class ConversationStore(ABC):
             ``"runner_token_a1b2c3d4..."``.
         :param limit: The maximum number of conversations to return, taking the first
             ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
+        :param after: Exclusive session-id cursor for bounded recovery scans.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities with
             ``runner_id`` matching the given value.
