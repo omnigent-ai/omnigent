@@ -323,16 +323,30 @@ describe("hostFetch upload progress", () => {
   it("leaves an embedding's fetcher in charge, with no XMLHttpRequest and no progress", async () => {
     vi.resetModules();
     const fresh = await import("./host");
-    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
-    fresh.setOmnigentHostConfig({ fetcher });
-    const sentBefore = sentXhrs.length;
-    const onUploadProgress = vi.fn();
+    const activity = await import("./activity");
+    activity.recordActivity();
+    try {
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValue(new Response(null, { status: 200 }));
+      await fresh.hostFetch("/v1/sessions");
+      expect(new Headers(fetchSpy.mock.calls[0][1]?.headers).get(ACTIVITY_AGE_HEADER)).toMatch(
+        /^\d+$/,
+      );
 
-    await fresh.hostFetch("/v1/upload", { method: "POST", body: "x" }, { onUploadProgress });
+      const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+      fresh.setOmnigentHostConfig({ fetcher });
+      const sentBefore = sentXhrs.length;
+      const onUploadProgress = vi.fn();
 
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(new Headers(fetcher.mock.calls[0][1].headers).has(ACTIVITY_AGE_HEADER)).toBe(false);
-    expect(sentXhrs.length).toBe(sentBefore);
-    expect(onUploadProgress).not.toHaveBeenCalled();
+      await fresh.hostFetch("/v1/upload", { method: "POST", body: "x" }, { onUploadProgress });
+
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(new Headers(fetcher.mock.calls[0][1].headers).has(ACTIVITY_AGE_HEADER)).toBe(false);
+      expect(sentXhrs.length).toBe(sentBefore);
+      expect(onUploadProgress).not.toHaveBeenCalled();
+    } finally {
+      activity.resetActivityForTests();
+    }
   });
 });
