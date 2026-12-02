@@ -11,11 +11,19 @@
 
 import type { GitProviderDisplay } from "./gitProviders";
 import { authenticatedFetch } from "./identity";
+import { resolvedLocalTimezone } from "./timezones";
 import type { JournalEntry, JournalPlanStep } from "./sessionJournal";
 import { startTimedInteraction } from "./analyticsEmit";
 import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentTools/preferences";
 
 export const RANDOM_WORKTREE_BASE_REF = "HEAD";
+
+/** The most retries an automation can have, and how many a new one starts with, as on the server. */
+export const MAX_SCHEDULED_TASK_RETRIES = 5;
+export const DEFAULT_SCHEDULED_TASK_RETRIES = 2;
+
+/** What a due run does while the previous run is still going. */
+export type ScheduledTaskOverlapMode = "allow" | "skip" | "queue";
 
 /** Lifecycle state of a scheduled task. `paused` tasks don't fire. */
 export type ScheduledTaskState = "active" | "paused";
@@ -46,8 +54,11 @@ export interface ScheduledTask {
   id: string;
   name: string;
   prompt: string;
-  /** RFC-5545 recurrence rule, e.g. `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0`. */
-  rrule: string;
+  /**
+   * RFC-5545 recurrence rule, e.g. `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0`.
+   * Null for a trigger automation when the server decides when it polls (automations v2).
+   */
+  rrule: string | null;
   /** Owning user, or `null` in single-user / auth-disabled deployments. */
   ownerUserId: string | null;
   agentId: string;
@@ -65,6 +76,12 @@ export interface ScheduledTask {
   permissionMode: string | null;
   /** Per-run cost limit in USD; null/absent adds no automation-specific cap. */
   maxCostUsd?: number | null;
+  /** Whether new run sessions, and sessions runs launch, notify the owner; false mutes them. */
+  notifications?: boolean;
+  /** Retries of a run whose startup failed before its prompt reached the agent; 0 never retries. */
+  maxRetries?: number;
+  /** What a due run does while the previous run is still going; absent means `"allow"`. */
+  overlapMode?: ScheduledTaskOverlapMode;
   /** MCP services every session the automation creates starts with. */
   mcpServices: string[];
   /** `"continue"` sends every run's prompt into `sessionId` instead of a new session. */
@@ -87,6 +104,13 @@ export interface ScheduledTask {
    * with this session's history. `null`/absent for ordinary automations.
    */
   sourceSessionId?: string | null;
+  /**
+   * The saved workflow every run starts as a run of, whose run message `prompt` holds.
+   * `null` for other automations, and from servers that don't store it.
+   */
+  workflowId?: string | null;
+  /** The specifics each run of `workflowId` carries; `null` without a workflow. */
+  workflowDetails?: string | null;
   state: ScheduledTaskState;
   /** Epoch seconds of the last fire, or `null` if it has never fired. */
   lastRunAt: number | null;
@@ -109,6 +133,11 @@ export interface ScheduledTask {
   viewerRole?: ScheduledTaskViewerRole;
   /** The owner's display name, sent to a viewer; `null` for the owner. */
   ownerDisplayName?: string | null;
+  /**
+   * `false` when the server can't keep grants for this automation, e.g. a legacy
+   * one. Absent counts as shareable.
+   */
+  shareable?: boolean;
 }
 
 /** One run of a scheduled task, camelCased from `_run_to_response`. */
@@ -126,6 +155,8 @@ export interface ScheduledTaskRun {
   finishedAt: number | null;
   /** Queryable failure classification, e.g. `no_online_host`; `null` on success. */
   errorCode: string | null;
+  /** 0 for an occurrence's first try, then 1, 2, ... for its automatic retries. */
+  retryAttempt?: number;
   /**
    * The server's description of the failure, e.g. a sandbox provider's recovery
    * steps, capped server-side; `null` when the run recorded none.
@@ -170,7 +201,15 @@ export interface CreateScheduledTaskInput {
   /** Diagnostic creation attribution, sent as headers for older-server compatibility. */
   templateId?: AutomationTemplateId;
   name: string;
-  prompt: string;
+  /** Required unless `workflowId` names the saved workflow to run. */
+  prompt?: string;
+  /**
+   * A saved workflow every run starts as a run of, on a server that advertises
+   * `scheduled_task_workflow_id`; the server writes the prompt that runs it. `null` names none.
+   */
+  workflowId?: string | null;
+  /** This run's specifics for `workflowId`. */
+  workflowDetails?: string;
   rrule: string;
   agentId: string;
   timezone?: string;
@@ -180,6 +219,15 @@ export interface CreateScheduledTaskInput {
   permissionMode?: string | null;
   /** Optional per-run cost limit in USD; omit for no automation-specific cap. */
   maxCostUsd?: number | null;
+  /** False mutes the sessions runs start for the owner; omit to keep notifications on. */
+  notifications?: boolean;
+  /**
+   * Retries of a failed startup. Leave out for a server without retries, which
+   * rejects the field; one with them then picks its own default.
+   */
+  maxRetries?: number;
+  /** Omit to start every run (`"allow"`). */
+  overlapMode?: ScheduledTaskOverlapMode;
   /** MCP services every run starts with; omit for none. */
   mcpServices?: string[];
   /** `"continue"` keeps one session across runs; omit for a new session per run. */
@@ -228,6 +276,10 @@ export interface UpdateScheduledTaskInput {
   permissionMode?: string | null;
   /** Omit to preserve the cost limit; null removes it for future runs. */
   maxCostUsd?: number | null;
+  /** Applies to sessions started afterward; existing sessions keep their mute preference. */
+  notifications?: boolean;
+  maxRetries?: number;
+  overlapMode?: ScheduledTaskOverlapMode;
   /** Replaces the MCP services; `[]` clears them. */
   mcpServices?: string[];
   sessionMode?: ScheduledTaskSessionMode;
@@ -244,6 +296,10 @@ export interface UpdateScheduledTaskInput {
    */
   executionTarget?: ScheduledTaskExecutionTarget;
   state?: ScheduledTaskState;
+  /** Run this saved workflow from now on; `null` stops running one and needs a `prompt`. */
+  workflowId?: string | null;
+  /** New specifics for each run of the task's saved workflow; `null` clears them. */
+  workflowDetails?: string | null;
   /** File future fired sessions into this existing project; `null` unfiles them. */
   projectId?: string | null;
 }
@@ -253,7 +309,7 @@ interface ScheduledTaskWire {
   id: string;
   name: string;
   prompt: string;
-  rrule: string;
+  rrule: string | null;
   owner_user_id: string | null;
   agent_id: string;
   timezone: string;
@@ -263,6 +319,11 @@ interface ScheduledTaskWire {
   reasoning_effort: string | null;
   permission_mode: string | null;
   max_cost_usd?: number | null;
+  // Absent on servers that predate the automation notifications setting.
+  notifications?: boolean;
+  // Absent on servers that predate retries.
+  max_retries?: number;
+  overlap_mode?: ScheduledTaskOverlapMode;
   mcp_services?: string[];
   session_mode?: ScheduledTaskSessionMode;
   session_id?: string | null;
@@ -273,6 +334,9 @@ interface ScheduledTaskWire {
   // Absent on servers that predate task projects.
   project_id?: string | null;
   source_session_id?: string | null;
+  // Absent on servers that don't store the saved workflow a task runs.
+  workflow_id?: string | null;
+  workflow_details?: string | null;
   state: ScheduledTaskState;
   last_run_at: number | null;
   last_run_status: ScheduledTaskRunStatus | null;
@@ -281,6 +345,8 @@ interface ScheduledTaskWire {
   // Absent on servers that predate sharing automations.
   viewer_role?: ScheduledTaskViewerRole;
   owner_display_name?: string | null;
+  // Absent on servers that predate it.
+  shareable?: boolean;
 }
 
 /** Wire shape of a run row (snake_case), matching `_run_to_response`. */
@@ -295,6 +361,8 @@ interface ScheduledTaskRunWire {
   fired_at: number | null;
   finished_at: number | null;
   error_code: string | null;
+  // Absent on servers that predate retries.
+  retry_attempt?: number;
   error_detail?: string | null;
   conversation_updated_at: number | null;
   conversation_status: string | null;
@@ -357,6 +425,9 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     reasoningEffort: wire.reasoning_effort,
     permissionMode: wire.permission_mode,
     maxCostUsd: wire.max_cost_usd ?? null,
+    notifications: wire.notifications !== false,
+    maxRetries: wire.max_retries ?? 0,
+    overlapMode: wire.overlap_mode ?? "allow",
     mcpServices: wire.mcp_services ?? [],
     sessionMode: wire.session_mode ?? "new",
     sessionId: wire.session_id ?? null,
@@ -366,6 +437,8 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     executionTarget: wire.execution_target,
     projectId: wire.project_id ?? null,
     sourceSessionId: wire.source_session_id ?? null,
+    workflowId: wire.workflow_id ?? null,
+    workflowDetails: wire.workflow_details ?? null,
     state: wire.state,
     lastRunAt: wire.last_run_at,
     lastRunStatus: wire.last_run_status,
@@ -373,6 +446,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     nextRunAt: wire.next_run_at,
     viewerRole: wire.viewer_role ?? "owner",
     ownerDisplayName: wire.owner_display_name ?? null,
+    shareable: wire.shareable ?? true,
   };
 }
 
@@ -388,6 +462,7 @@ function runFromWire(wire: ScheduledTaskRunWire): ScheduledTaskRun {
     firedAt: wire.fired_at,
     finishedAt: wire.finished_at,
     errorCode: wire.error_code,
+    retryAttempt: wire.retry_attempt ?? 0,
     errorDetail: wire.error_detail ?? null,
     conversationUpdatedAt: wire.conversation_updated_at ?? null,
     conversationStatus: wire.conversation_status ?? null,
@@ -446,6 +521,80 @@ export async function listScheduledTaskRuns(id: string): Promise<ScheduledTaskRu
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}/runs`);
   const body = await readJsonOrThrow<{ runs: ScheduledTaskRunWire[] }>(res);
   return (body.runs ?? []).map(runFromWire);
+}
+
+/** The outcomes a task's run counts are split by, in the order its chart stacks them. */
+export const RUN_OUTCOMES = ["succeeded", "failed", "skipped", "inProgress"] as const;
+
+/** How a run ended; `inProgress` covers a run that is queued, starting or running. */
+export type ScheduledTaskRunOutcome = (typeof RUN_OUTCOMES)[number];
+
+/** How many of a task's runs were scheduled on one day, by outcome. */
+export type ScheduledTaskRunStatsDay = Record<ScheduledTaskRunOutcome, number> & {
+  /** The day as an ISO date, e.g. `2026-11-04`, in the stats' timezone. */
+  date: string;
+};
+
+/** A task's runs per day over a range of days ending today, oldest day first. */
+export interface ScheduledTaskRunStats {
+  /** The IANA timezone the days are in. */
+  timezone: string;
+  /** One entry per day in the range, including days without runs. */
+  days: ScheduledTaskRunStatsDay[];
+  /**
+   * The range holds more runs than the server counts in one read. `days` then
+   * starts at the oldest run counted, and that day is counted in part.
+   */
+  truncated: boolean;
+}
+
+interface ScheduledTaskRunStatsWire {
+  timezone: string;
+  days: {
+    date: string;
+    succeeded: number;
+    failed: number;
+    skipped: number;
+    in_progress: number;
+  }[];
+  truncated?: boolean;
+}
+
+/**
+ * Count a task's runs per day and outcome (404 unless owned or shared).
+ *
+ * @param days - How many calendar days to cover, today included.
+ * @param timezone - The IANA timezone whose calendar days to count in.
+ */
+export async function getScheduledTaskRunStats(
+  id: string,
+  { days, timezone }: { days: number; timezone: string },
+): Promise<ScheduledTaskRunStats> {
+  const params = new URLSearchParams({ days: String(days), timezone });
+  const res = await authenticatedFetch(
+    `/v1/scheduled-tasks/${encodeURIComponent(id)}/run-stats?${params}`,
+  );
+  const body = await readJsonOrThrow<ScheduledTaskRunStatsWire>(res);
+  return {
+    timezone: body.timezone,
+    days: (body.days ?? []).map((day) => ({
+      date: day.date,
+      succeeded: day.succeeded,
+      failed: day.failed,
+      skipped: day.skipped,
+      inProgress: day.in_progress,
+    })),
+    truncated: body.truncated === true,
+  };
+}
+
+/**
+ * Whether a failed {@link getScheduledTaskRunStats} means the server doesn't
+ * count runs: a server from before the route answers 404, and one whose store
+ * can't count them answers 501.
+ */
+export function isRunStatsUnsupported(error: unknown): boolean {
+  return error instanceof ScheduledTaskApiError && (error.status === 404 || error.status === 501);
 }
 
 /** The latest plan within a run: its steps and each step's newest status. */
@@ -569,15 +718,24 @@ export async function listScheduledTaskRunPullRequests(
 export async function createScheduledTask(input: CreateScheduledTaskInput): Promise<ScheduledTask> {
   const body: Record<string, unknown> = {
     name: input.name,
-    prompt: input.prompt,
     rrule: input.rrule,
     agent_id: input.agentId,
   };
+  if (input.prompt !== undefined) body.prompt = input.prompt;
+  if (input.workflowId) body.workflow_id = input.workflowId;
+  if (input.workflowDetails) body.workflow_details = input.workflowDetails;
   if (input.timezone !== undefined) body.timezone = input.timezone;
   if (input.modelOverride != null) body.model_override = input.modelOverride;
   if (input.reasoningEffort != null) body.reasoning_effort = input.reasoningEffort;
   if (input.permissionMode != null) body.permission_mode = input.permissionMode;
   if (input.maxCostUsd != null) body.max_cost_usd = input.maxCostUsd;
+  if (input.notifications === false) body.notifications = false;
+  // Sent whenever it is given, 0 included, so the server doesn't pick its own default.
+  if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
+  // Only sent when not the default, so a server without the field still accepts the create.
+  if (input.overlapMode !== undefined && input.overlapMode !== "allow") {
+    body.overlap_mode = input.overlapMode;
+  }
   if (input.mcpServices?.length) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
@@ -610,6 +768,25 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
 }
 
 /**
+ * Record the browser's IANA zone as the caller's default for tasks created
+ * with an explicit default-zone request. Skipped when the zone is unknown, so a
+ * UTC fallback never replaces another device's zone. Failures are ignored.
+ */
+export async function reportLocalTimezone(): Promise<void> {
+  const timezone = resolvedLocalTimezone();
+  if (timezone === null) return;
+  try {
+    await authenticatedFetch("/v1/scheduled-tasks/default-timezone", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ timezone }),
+    });
+  } catch {
+    // The next app load retries.
+  }
+}
+
+/**
  * Update mutable fields of a task (pause/reactivate/rename/reschedule). Only
  * the keys present in `input` are sent, matching the server's
  * `exclude_unset` semantics.
@@ -628,6 +805,9 @@ export async function updateScheduledTask(
   if (input.reasoningEffort !== undefined) body.reasoning_effort = input.reasoningEffort;
   if (input.permissionMode !== undefined) body.permission_mode = input.permissionMode;
   if (input.maxCostUsd !== undefined) body.max_cost_usd = input.maxCostUsd;
+  if (input.notifications !== undefined) body.notifications = input.notifications;
+  if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
+  if (input.overlapMode !== undefined) body.overlap_mode = input.overlapMode;
   if (input.mcpServices !== undefined) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
@@ -636,6 +816,8 @@ export async function updateScheduledTask(
   if (input.hostId !== undefined) body.host_id = input.hostId;
   if (input.executionTarget !== undefined) body.execution_target = input.executionTarget;
   if (input.state !== undefined) body.state = input.state;
+  if (input.workflowId !== undefined) body.workflow_id = input.workflowId;
+  if (input.workflowDetails !== undefined) body.workflow_details = input.workflowDetails;
   if (input.projectId !== undefined) body.project_id = input.projectId;
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
@@ -643,6 +825,43 @@ export async function updateScheduledTask(
     body: JSON.stringify(body),
   });
   return taskFromWire(await readJsonOrThrow<ScheduledTaskWire>(res));
+}
+
+/**
+ * Create a copy of an automation, under a new ID, with its settings and schedule but
+ * none of its runs. The copy is paused when the original is; otherwise both run.
+ */
+export async function cloneScheduledTask(
+  task: Pick<ScheduledTask, "id" | "hostId">,
+): Promise<ScheduledTask> {
+  const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(task.id)}/clone`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-omnigent-automation-source": "ui",
+      // A copied source session takes its browser tools mode from this request.
+      ...browserAgentToolsRequestHeaders(),
+    },
+    // The create checks the original's host over its tunnel, so the request
+    // routes to that host's replica by this host_id.
+    body: JSON.stringify(task.hostId ? { host_id: task.hostId } : {}),
+  });
+  return taskFromWire(await readJsonOrThrow<ScheduledTaskWire>(res));
+}
+
+/** The toast after a clone: what the copy is, and what's left to do. */
+export function cloneCreatedMessage(clone: Pick<ScheduledTask, "state" | "nextRunAt">): string {
+  if (clone.state === "paused") return "Automation cloned. The copy is paused like the original.";
+  // An active copy is always armed, so no next run means a finite schedule ran out.
+  if (clone.nextRunAt === null) return "Automation cloned. Its schedule has no runs left.";
+  return "Automation cloned. Pause or delete the original so they don't both run.";
+}
+
+/** The toast when a clone fails, with the server's reason when it gave one. */
+export function cloneFailedMessage(err: unknown): string {
+  return err instanceof ScheduledTaskApiError && err.status < 500
+    ? `Couldn't clone the automation: ${err.message}`
+    : "Couldn't clone the automation";
 }
 
 /** Delete a task so it no longer fires. */

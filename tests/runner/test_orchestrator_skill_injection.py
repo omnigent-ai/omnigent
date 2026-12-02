@@ -72,12 +72,17 @@ def test_native_workflow_skills_require_server_flag_and_journal_tools(
     """Native workflow instructions must agree with the tools advertised by the server."""
     from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 
+    # Memory is off so that only the workflow skills vary; the memory skill has its own test.
     with_journal, without = tmp_path / "with", tmp_path / "without"
-    spec = AgentSpec(spec_version=1)
+    # Without the space and memory tools, so only the workflow skills depend on these settings.
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(spaces=False, memory=False))
     _ensure_orchestrator_skills_in_bundle(with_journal, spec, workflows_enabled=workflows_enabled)
     _ensure_orchestrator_skills_in_bundle(
         without,
-        AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(journal=False)),
+        AgentSpec(
+            spec_version=1,
+            tool_groups=ToolGroupsConfig(journal=False, spaces=False, memory=False),
+        ),
         workflows_enabled=workflows_enabled,
     )
 
@@ -91,7 +96,10 @@ def test_native_workflow_skills_require_server_flag_and_journal_tools(
     disabled_spec = (
         None
         if disabled_by == "missing_spec"
-        else AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(journal=False))
+        else AgentSpec(
+            spec_version=1,
+            tool_groups=ToolGroupsConfig(journal=False, spaces=False, memory=False),
+        )
         if disabled_by == "journal"
         else spec
     )
@@ -106,3 +114,42 @@ def test_native_workflow_skills_require_server_flag_and_journal_tools(
         with_journal, disabled_spec, workflows_enabled=disabled_by != "server"
     )
     assert user_skill.read_text() == "User-authored workflow instructions"
+
+
+@pytest.mark.parametrize("workflows_enabled", [False, True])
+def test_native_space_skill_follows_the_space_tools(
+    tmp_path: Path, workflows_enabled: bool
+) -> None:
+    """The space skill comes with the space tools, whatever the workflow flag says."""
+    from omnigent.automations_availability import without_space_tools
+    from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+
+    with_spaces, without = tmp_path / "with", tmp_path / "without"
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(journal=False, memory=False))
+    _ensure_orchestrator_skills_in_bundle(with_spaces, spec, workflows_enabled=workflows_enabled)
+    assert (with_spaces / "skills" / "space" / "SKILL.md").is_file()
+
+    # A server without spaces: the runner turns the tool group off, and a reused bundle
+    # loses the link.
+    stripped = without_space_tools(spec)
+    _ensure_orchestrator_skills_in_bundle(without, stripped, workflows_enabled=workflows_enabled)
+    _ensure_orchestrator_skills_in_bundle(
+        with_spaces, stripped, workflows_enabled=workflows_enabled
+    )
+    for bundle in (with_spaces, without):
+        assert [p.name for p in (bundle / "skills").iterdir()] == [SKILL_NAME]
+
+
+@pytest.mark.parametrize("workflows_enabled", [False, True])
+@pytest.mark.parametrize("memory_on", [False, True])
+def test_native_memory_skill_follows_only_the_memory_tool_group(
+    tmp_path: Path, workflows_enabled: bool, memory_on: bool
+) -> None:
+    """``import-memory`` is linked only when the memory group is on, never by workflows."""
+    from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(journal=False, memory=memory_on))
+    _ensure_orchestrator_skills_in_bundle(tmp_path, spec, workflows_enabled=workflows_enabled)
+
+    assert (tmp_path / "skills" / "import-memory" / "SKILL.md").is_file() is memory_on
+    assert not (tmp_path / "skills" / "workflow").exists()

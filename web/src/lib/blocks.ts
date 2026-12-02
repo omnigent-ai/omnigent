@@ -1,4 +1,4 @@
-import type { AssistantMessagePhase } from "./conversationItems";
+import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Mirrors sdks/python-client/omnigent_client/_blocks.py.
 //
@@ -254,6 +254,8 @@ export interface UserMessageBlock {
    * Absent on blocks hydrated from history (`items`), which mount fresh.
    */
   stableKey?: string;
+  /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
+  origin?: string;
 }
 
 // ── Tool calls ───────────────────────────────────────────
@@ -364,6 +366,7 @@ export interface RoutingDecisionBlock {
 
 export interface TerminalCommandBlock {
   type: "terminal_command";
+  submission?: TerminalCommandSubmission;
   ctx: BlockContext;
   /** `"input"` for the command line; `"output"` for stdout/stderr. */
   kind: "input" | "output";
@@ -417,6 +420,11 @@ export interface TextDone {
 export interface ReasoningStartBlock {
   type: "reasoning_start";
   ctx: BlockContext;
+  /**
+   * The persisted item a delta-streamed section turned out to be. Kept out of
+   * `ctx.itemId` so reconnect and dedupe still treat the streamed section as in flight.
+   */
+  streamedItemId?: string;
 }
 
 /**
@@ -544,6 +552,7 @@ const AGENT_TURN_ERROR_CODES = new Set([
 const SPECIFIC_ERROR_CODES = new Set([
   "connection_error",
   "context_length_exceeded",
+  "output_limit_exceeded",
   "rate_limit_exceeded",
   "codex_thread_reset",
   "session_agent_missing",
@@ -777,6 +786,22 @@ export type AnyBlock =
   | ElicitationBlock
   | PolicyDeniedBlock
   | ResponseEndBlock;
+
+/** The transcript items a block shows: its own, or the one its streamed reasoning became. */
+export function itemIdsShownBy(block: AnyBlock): string[] {
+  const ids = block.ctx.itemId === null ? [] : [block.ctx.itemId];
+  if (block.type === "reasoning_start" && block.streamedItemId) ids.push(block.streamedItemId);
+  return ids;
+}
+
+// Snapshot item ids include entries the renderer drops; live blocks extend that order.
+export function orderedTranscriptItemIds(loadedItemIds: string[], blocks: AnyBlock[]): string[] {
+  const ids = new Set(loadedItemIds);
+  for (const block of blocks) {
+    for (const id of itemIdsShownBy(block)) ids.add(id);
+  }
+  return [...ids];
+}
 
 /** Whether a block is a pending card that parks the agent's turn until it is answered. */
 export function isPendingBlockingElicitation(block: AnyBlock): boolean {

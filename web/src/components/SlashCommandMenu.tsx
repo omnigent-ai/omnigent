@@ -128,8 +128,8 @@ export function skillMenuDescription(skill: {
  * Filter `commands` to those matching `query`, then rank them for display:
  * built-in commands before skills (so the "Commands" section stays above
  * "Skills" and the flat keyboard index walks the same order that's
- * rendered), and within each group, name-prefix matches before mid-string
- * matches, then matches on only the display `labels`. The sort is stable, so
+ * rendered), and within each group, an exact name before name-prefix matches,
+ * then mid-string matches, then matches on only the display `labels`. The sort is stable, so
  * commands that tie keep their insertion order. Returns the ranked,
  * slash-prefixed names.
  *
@@ -149,12 +149,11 @@ export function rankedSlashCommandNames(
   labels: Readonly<Record<string, string>> = {},
 ): string[] {
   const q = query.toLowerCase();
-  // Built-ins rank before skills; within each, name prefix, then name
-  // substring, then label-only matches, so Tab never prefers a label hit.
+  // Built-ins first; within each group: exact name, prefix, substring, label-only.
   const rank = (name: string): number => {
-    const group = builtinNames.has(name) ? 0 : 3;
+    const group = builtinNames.has(name) ? 0 : 4;
     const body = name.slice(1).toLowerCase();
-    return group + (body.startsWith(q) ? 0 : body.includes(q) ? 1 : 2);
+    return group + (body === q ? 0 : body.startsWith(q) ? 1 : body.includes(q) ? 2 : 3);
   };
   return Object.keys(commands)
     .filter((name) => slashCommandMatches(name, query, labels[name]))
@@ -237,6 +236,8 @@ interface SlashCommandMenuProps {
   query: string;
   /** Index of the currently highlighted suggestion (-1 = none). */
   activeIndex: number;
+  /** Opens below the prompt's first line when the composer sits at the window top. */
+  placement?: "above" | "below";
   /** Called when the user selects a command (click or keyboard). */
   onSelect: (cmd: string) => void;
   /**
@@ -736,11 +737,13 @@ function MenuRowButton({
  * Only commands whose name (sans ``/``) contains the current query as a
  * case-insensitive substring are shown.
  * Positioned via ``absolute bottom-full`` relative to the rounded
- * composer container. Exported for direct unit testing.
+ * composer container, or below its first line when ``placement`` is
+ * ``below``. Exported for direct unit testing.
  */
 export function SlashCommandMenu({
   query,
   activeIndex,
+  placement = "above",
   onSelect,
   commands,
   builtinNames = DEFAULT_BUILTIN_NAMES,
@@ -815,10 +818,16 @@ export function SlashCommandMenu({
     <TooltipProvider>
       <div
         data-testid="slash-command-menu"
-        className="menu-surface mobile-menu-glass absolute right-0 bottom-full left-0 z-30 mb-2 w-full overflow-hidden rounded-[16px] border border-border bg-popover p-2 shadow-menu"
+        className={cn(
+          "menu-surface mobile-menu-glass absolute right-0 left-0 z-30 w-full rounded-[16px] border border-border bg-popover p-2 shadow-menu",
+          placement === "above"
+            ? "bottom-full mb-2 overflow-hidden"
+            : "top-11 flex max-h-[calc(100%-2.75rem)] flex-col overflow-hidden",
+        )}
       >
         <MobileMenuGlassSurface />
-        <div ref={listRef} className="max-h-[22rem] overflow-y-auto">
+        {/* The list is the only scroller, also when the menu is capped below the prompt. */}
+        <div ref={listRef} className="max-h-[22rem] min-h-0 overflow-y-auto">
           {builtinRows.length > 0 && sectionHeader("Commands")}
           {builtinRows.map((row) => (
             <MenuRowButton
