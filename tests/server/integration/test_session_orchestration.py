@@ -2430,6 +2430,39 @@ async def test_cancelled_child_create_is_removed_after_its_grant_lands(
     assert grants == []
 
 
+async def test_child_create_cancelled_inside_its_insert_is_removed(
+    auth_client, peers, db_uri, monkeypatch
+):
+    """A child create cancelled between its insert and its first response is undone."""
+    import asyncio
+
+    from omnigent.server.routes._sessions import orchestration
+
+    source, _, _ = peers
+    inserted: list[str] = []
+    recording = asyncio.Event()
+
+    async def held_profile(_request, session_id, *_args):
+        inserted.append(session_id)
+        recording.set()
+        await asyncio.Event().wait()
+
+    # The profile record is one of the awaits inside the insert's own error handling.
+    monkeypatch.setattr(orchestration, "record_profile", held_profile)
+    request = asyncio.create_task(
+        auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+        )
+    )
+    await asyncio.wait_for(recording.wait(), timeout=5)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    [child_id] = inserted
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(child_id) is None
+
+
 class _ListLabelSelection:
     """A deployment that records the whole selection in one JSON label."""
 

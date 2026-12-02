@@ -13193,9 +13193,10 @@ async def _create_session_from_existing_agent(
         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
     :param mute_launched_session: Whether that automation's notifications are off, so
         the worker starts muted for ``user_id``.
-    :param on_persisted: Told the persisted session's id, its conversation and a
-        coroutine function removing a worktree made for it, so the caller can undo
-        a create that fails after persistence.
+    :param on_persisted: Told the inserted session's id, its conversation and a
+        coroutine function removing a worktree made for it, right after the insert.
+        The caller then undoes a create that fails or is cancelled, so this
+        function leaves that cleanup to it.
     :returns: The newly created session snapshot, its conversation row, and
         the request body after project defaults were applied.
     :raises OmnigentError: 404 if no agent matches ``body.agent_id``;
@@ -13971,6 +13972,26 @@ async def _create_session_from_existing_agent(
             agent_for_user, agent_store, artifact_store, agent, user_id
         )
 
+    async def remove_created_worktree() -> None:
+        # Gate on created_worktree_path, NOT git_branch: only a worktree Omnigent
+        # created here may be force-removed. An existing worktree bound via
+        # workspace_branch also sets git_branch but is the user's — never destroy it.
+        if (
+            created_worktree_path is not None
+            and body.host_id is not None
+            and git_branch is not None
+        ):
+            await _remove_session_worktree_best_effort(
+                host_id=body.host_id,
+                worktree_path=created_worktree_path,
+                branch=git_branch,
+                # A recreated worktree checked out a pre-existing branch — remove
+                # the directory but keep the user's branch (and its unpushed commits).
+                delete_branch=body.git is None or not body.git.existing_branch,
+                host_registry=getattr(request.app.state, "host_registry", None),
+                reason="create-rollback",
+            )
+
     persisted: Conversation | None = None
     try:
         # Include spec-seeded defaults before create; overflow must not leave a session.
@@ -14005,6 +14026,8 @@ async def _create_session_from_existing_agent(
                 **snapshot_kwargs,
             )
             persisted = conv
+            if on_persisted is not None:
+                on_persisted(conv.id, conv, remove_created_worktree)
             if workflow is not None:
                 await initialize_workflow_plan(conversation_store, conv, workflow, user_id=user_id)
             if body.sibling_source_id is not None:
@@ -14021,24 +14044,12 @@ async def _create_session_from_existing_agent(
                 ) or conv
             await record_profile(request, conv.id, sandbox_profile, conversation_store)
     except NameAlreadyExistsError as exc:
-        if (
-            created_worktree_path is not None
-            and body.host_id is not None
-            and git_branch is not None
-        ):
-            await _remove_session_worktree_best_effort(
-                host_id=body.host_id,
-                worktree_path=created_worktree_path,
-                branch=git_branch,
-                # A recreated worktree checked out a pre-existing branch —
-                # remove the directory but keep the user's branch (and its
-                # unpushed commits).
-                delete_branch=body.git is None or not body.git.existing_branch,
-                host_registry=getattr(request.app.state, "host_registry", None),
-                reason="create-rollback",
-            )
+        await remove_created_worktree()
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
     except Exception:
+        if persisted is not None and on_persisted is not None:
+            # The caller's undo removes the session and its worktree.
+            raise
         # A step after the insert failed, so leave no session behind for a retry to
         # duplicate.
         if persisted is not None:
@@ -14053,25 +14064,8 @@ async def _create_session_from_existing_agent(
         # Broad catch is intentional: ANY create_conversation failure
         # (integrity error, name clash, ...) must trigger orphan-worktree
         # cleanup before the error propagates. We re-raise unchanged
-        # below, so nothing is swallowed. Gate on created_worktree_path,
-        # NOT git_branch: only a worktree Omnigent created here may be
-        # force-removed. An existing worktree bound via workspace_branch
-        # also sets git_branch but is the user's — never destroy it.
-        if (
-            created_worktree_path is not None
-            and body.host_id is not None
-            and git_branch is not None
-        ):
-            await _remove_session_worktree_best_effort(
-                host_id=body.host_id,
-                worktree_path=created_worktree_path,
-                branch=git_branch,
-                # Same branch-preservation rule as the NameAlreadyExists
-                # rollback above: never -D a pre-existing branch.
-                delete_branch=body.git is None or not body.git.existing_branch,
-                host_registry=getattr(request.app.state, "host_registry", None),
-                reason="create-rollback",
-            )
+        # below, so nothing is swallowed.
+        await remove_created_worktree()
         raise
 
     # The create request has no conv id in its URL, so the path-based
@@ -14088,26 +14082,6 @@ async def _create_session_from_existing_agent(
         created_by_session_id=created_by_session_id,
     )
     telemetry.set_session_id(conv.id)
-    if on_persisted is not None:
-        # The caller undoes a create that fails from here on, including the
-        # worktree made for it.
-
-        async def remove_created_worktree() -> None:
-            if (
-                created_worktree_path is not None
-                and body.host_id is not None
-                and git_branch is not None
-            ):
-                await _remove_session_worktree_best_effort(
-                    host_id=body.host_id,
-                    worktree_path=created_worktree_path,
-                    branch=git_branch,
-                    delete_branch=body.git is None or not body.git.existing_branch,
-                    host_registry=getattr(request.app.state, "host_registry", None),
-                    reason="create-rollback",
-                )
-
-        on_persisted(conv.id, conv, remove_created_worktree)
 
     if _native_smart_routing:
         # Surface the create-time pick as a transcript card, so the user sees

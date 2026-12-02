@@ -697,6 +697,8 @@ class _UnreturnedCreate:
     # The session as its runner knows it, or None when it was created on no runner.
     runner_routing: Conversation | None = None
     remove_worktree: Callable[[], Awaitable[None]] | None = None
+    # Whether the create set the session's terminal spin-up flag.
+    terminal_pending: bool = False
 
     def persisted(
         self,
@@ -878,6 +880,9 @@ def register_core_routes(
         assert session_id is not None
         # Writes the stopped create left running land before the undo.
         await asyncio.gather(*_move_writes.get(session_id, ()), return_exceptions=True)
+        if unreturned.terminal_pending:
+            # Otherwise the flag stays set for a session that no longer exists.
+            _publish_terminal_pending(session_id, False)
         if unreturned.runner_routing is not None:
             await _release_unreturned_runner_session(session_id, unreturned.runner_routing)
         try:
@@ -1957,6 +1962,7 @@ def register_core_routes(
             )
             if _terminal_first_create:
                 _publish_terminal_pending(resp.id, True)
+                unreturned.terminal_pending = True
             _rc = await _get_runner_client(
                 resp.id,
                 runner_router,

@@ -563,6 +563,59 @@ async def test_create_failure_rolls_back_omnigent_created_worktree(
     assert [store.get_conversation(session_id) for session_id in stored] == [None] * len(stored)
 
 
+async def test_failed_create_clears_its_terminal_pending_flag(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A terminal-first create that fails after flagging its spin-up leaves no flag.
+
+    The undo deletes the session, so a flag left set would stay cached for a session
+    that no longer exists.
+    """
+    from omnigent._wrapper_labels import (
+        CLAUDE_NATIVE_WRAPPER_VALUE,
+        UI_MODE_LABEL_KEY,
+        UI_MODE_TERMINAL_VALUE,
+        WRAPPER_LABEL_KEY,
+    )
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+
+    register_worktree_host()
+    agent = await create_test_agent(client, name="claude-native-ui")
+    flagged: list[str] = []
+
+    async def _failing_runner_lookup(session_id: str, *_: Any, **__: Any) -> Any:
+        # The runner lookup runs just after the create flags the terminal spin-up.
+        if sessions_module._session_terminal_pending_cache.get(session_id):
+            flagged.append(session_id)
+        raise RuntimeError("simulated runner lookup failure")
+
+    monkeypatch.setattr(sessions_module, "_get_runner_client", _failing_runner_lookup)
+
+    with pytest.raises(RuntimeError, match="simulated runner lookup failure"):
+        await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "host_id": _HOST_ID,
+                "workspace": _SOURCE_REPO,
+                "labels": {
+                    UI_MODE_LABEL_KEY: UI_MODE_TERMINAL_VALUE,
+                    WRAPPER_LABEL_KEY: CLAUDE_NATIVE_WRAPPER_VALUE,
+                },
+            },
+        )
+
+    [session_id] = flagged
+    assert sessions_module._session_terminal_pending_cache.get(session_id) is None
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(session_id) is None
+
+
 @pytest.mark.parametrize("bundled", [False, True])
 async def test_create_failure_rollback_preserves_existing_branch(
     register_worktree_host: RegisterHost,
