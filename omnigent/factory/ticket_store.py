@@ -33,7 +33,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
-from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 #: Stored event kind codes. Codes are stable; add new kinds at the end.
 EVENT_KINDS: dict[str, int] = {
@@ -826,7 +826,9 @@ class SqlAlchemyProjectTicketStore:
             session_id=(
                 _require_id(actor.session_id, "session") if actor.session_id is not None else None
             ),
-            agent_id=normalize_uuid(actor.agent_id) if actor.agent_id else None,
+            agent_id=(
+                _require_id(actor.agent_id, "agent") if actor.agent_id is not None else None
+            ),
             payload=payload,
             created_at=now,
             notification_state=notification_state,

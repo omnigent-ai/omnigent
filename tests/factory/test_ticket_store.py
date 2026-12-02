@@ -354,21 +354,22 @@ def test_oversized_values_are_refused(store: SqlAlchemyProjectTicketStore, proje
     assert [event.ticket_id for event in outbox] == [ticket.id]
 
 
+@pytest.mark.parametrize("field", ["session", "agent"])
 @pytest.mark.parametrize("bad_id", ["abcd", "ab" * 15 + "  ", ""])
-def test_malformed_actor_session_is_an_id_error(
-    store: SqlAlchemyProjectTicketStore, project: str, bad_id: str
+def test_malformed_actor_id_is_an_id_error(
+    store: SqlAlchemyProjectTicketStore, project: str, bad_id: str, field: str
 ) -> None:
-    actor = EventActor(session_id=bad_id)
-    with pytest.raises(TicketStoreError, match=r"^session is not an id$") as error:
+    actor = EventActor(**{f"{field}_id": bad_id})
+    with pytest.raises(TicketStoreError, match=rf"^{field} is not an id$") as error:
         store.create_ticket(
             project, title="Bad actor", description="", stage_id="open", actor=actor
         )
     assert not isinstance(error.value, TicketValueTooLargeError)
     assert store.list_tickets(project).items == []
     ticket = _create(store, project, "Valid actor")
-    with pytest.raises(TicketStoreError, match=r"^session is not an id$"):
+    with pytest.raises(TicketStoreError, match=rf"^{field} is not an id$"):
         store.append_event(project, ticket.id, kind="comment", payload={}, actor=actor)
-    with pytest.raises(TicketStoreError, match=r"^session is not an id$"):
+    with pytest.raises(TicketStoreError, match=rf"^{field} is not an id$"):
         store.update_ticket(project, ticket.id, title="Changed", actor=actor)
     assert store.get_ticket(project, ticket.id) == ticket
     assert len(store.list_events(project, ticket.id).items) == 1
@@ -419,6 +420,23 @@ def test_cursor_positions_must_fit_a_signed_32_bit_integer(
                 (NOTIFICATION_PENDING,), after=f"0:{project}:{ticket.id}:{position}:{ticket.id}"
             )
     assert statements == []
+
+
+def test_cursor_maximum_values_are_accepted(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    ticket = _create(store, project, "Cursor boundaries")
+    max_timestamp = (1 << 63) - 1
+    max_position = (1 << 31) - 1
+    assert store.list_tickets(project, after=f"{max_timestamp}:{ticket.id}").items == [ticket]
+    assert store.list_events(project, ticket.id, after=f"{max_position}:{ticket.id}").items == []
+    assert (
+        store.pending_notifications(
+            (NOTIFICATION_PENDING,),
+            after=f"0:{project}:{ticket.id}:{max_position}:{ticket.id}",
+        ).items
+        == []
+    )
 
 
 def test_tickets_are_scoped_to_their_workspace(
