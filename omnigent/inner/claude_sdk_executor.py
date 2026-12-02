@@ -3048,6 +3048,7 @@ class ClaudeSDKExecutor(Executor):
                 mcp_auth=mcp_auth,
             )
             self._clients[session_key] = state
+            self._crashed_sessions.pop(session_key, None)
             return client
 
         if state.model != model:
@@ -3194,12 +3195,31 @@ class ClaudeSDKExecutor(Executor):
         state.mcp_auth = {name: status for name, status in current.items() if name not in retry}
         return True
 
-    async def close_session(self, session_key: str) -> None:
-        self._crashed_sessions.pop(session_key, None)
-        await self._close_live_client(session_key)
+    async def close_session(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        current = self._clients.get(session_key)
+        if expected_client is None or (current is not None and current.client is expected_client):
+            self._crashed_sessions.pop(session_key, None)
+        await self._close_live_client(session_key, expected_client=expected_client)
 
-    async def _close_live_client(self, session_key: str) -> None:
-        state = self._clients.pop(session_key, None)
+    def _detach_client_state(
+        self, session_key: str, expected_client: _ClaudeClient | None
+    ) -> _ClaudeClientState | None:
+        """Detach only the captured client when retiring a particular turn."""
+        state = self._clients.get(session_key)
+        if state is None or (expected_client is not None and state.client is not expected_client):
+            return None
+        return self._clients.pop(session_key)
+
+    def _has_replacement_client(self, session_key: str, client: _ClaudeClient) -> bool:
+        state = self._clients.get(session_key)
+        return state is not None and state.client is not client
+
+    async def _close_live_client(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        state = self._detach_client_state(session_key, expected_client)
         if state is None:
             return
         try:
@@ -3259,8 +3279,10 @@ class ClaudeSDKExecutor(Executor):
             return f"Check your selected ~/.databrickscfg profile; re-authenticate with `{login}`."
         return _claude_auth_remediation(databricks_profile=False, gateway=bool(self._gateway))
 
-    def _evict_client_on_cancel(self, session_key: str) -> None:
-        state = self._clients.pop(session_key, None)
+    def _evict_client_on_cancel(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        state = self._detach_client_state(session_key, expected_client)
         if state is None:
             return
         # Close in the background: an await here runs under an in-flight
@@ -3294,7 +3316,7 @@ class ClaudeSDKExecutor(Executor):
             session_key,
             returncode,
         )
-        await self._close_live_client(session_key)
+        await self._close_live_client(session_key, expected_client=state.client)
 
     async def close(self) -> None:
         async def release_owned_resources() -> None:
@@ -3355,7 +3377,7 @@ class ClaudeSDKExecutor(Executor):
         # The turn may still be running, so drop the session; the next turn
         # replays history, including the interruption marker, in a fresh one.
         try:
-            await self.close_session(session_key)
+            await self.close_session(session_key, expected_client=state.client)
             return True
         except Exception as exc:  # noqa: BLE001 — close failures surface via False return
             logger.warning(
@@ -4114,10 +4136,10 @@ class ClaudeSDKExecutor(Executor):
                 try:
                     rebuild = not await self._reconnect_signed_in_mcp_servers(state)
                 except asyncio.CancelledError:
-                    self._evict_client_on_cancel(session_key)
+                    self._evict_client_on_cancel(session_key, expected_client=state.client)
                     raise
             if rebuild:
-                await self._close_live_client(session_key)
+                await self._close_live_client(session_key, expected_client=state.client)
                 resume_session = False
                 prompt = await self._fresh_session_prompt(messages, cfg)
 
@@ -4510,7 +4532,10 @@ class ClaudeSDKExecutor(Executor):
             _req_verdict = await _policy_eval("PHASE_LLM_REQUEST", _req_data)
             if _req_verdict.action == "POLICY_ACTION_DENY":
                 _deny_reason = _req_verdict.reason or "no reason given"
-                yield ExecutorError(message=f"LLM call denied by policy: {_deny_reason}")
+                yield ExecutorError(
+                    message=f"LLM call denied by policy: {_deny_reason}",
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
                 return
 
         transcript = (
@@ -4930,12 +4955,13 @@ class ClaudeSDKExecutor(Executor):
             # skips the boundary below. Evict the wedged client (no crash
             # mark) so the next turn rebuilds a fresh one and replays history
             # instead of reusing it and re-tripping the watchdog (#2109).
-            self._evict_client_on_cancel(session_key)
+            self._evict_client_on_cancel(session_key, expected_client=client)
             raise
         except Exception as exc:  # noqa: BLE001 — top-level executor error boundary; records crash and surfaces to caller
             self._pending_framework_context.pop(session_key, None)
-            self._crashed_sessions[session_key] = str(exc)
-            await self._close_live_client(session_key)
+            if client_state is not None and self._clients.get(session_key) is client_state:
+                self._crashed_sessions[session_key] = str(exc)
+            await self._close_live_client(session_key, expected_client=client)
             stderr_text = "\n".join(stderr_lines) if stderr_lines else "(no stderr captured)"
             diagnostics_text = (
                 "\n".join(system_diagnostics)
@@ -4962,6 +4988,7 @@ class ClaudeSDKExecutor(Executor):
                 if turn_usage is not None
                 else _usage_from_observed_call(last_call_usage, observed_model or model),
                 runtime_connection=runtime_connection,
+                preserve_session=self._has_replacement_client(session_key, client),
             )
             return
         finally:
@@ -4985,7 +5012,7 @@ class ClaudeSDKExecutor(Executor):
             # The CLI's result for an interrupted query is not a turn outcome. Its compaction
             # never reaches the server, so drop the compacted client and replay history next turn.
             if compaction_occurred:
-                self._evict_client_on_cancel(session_key)
+                self._evict_client_on_cancel(session_key, expected_client=client)
             yield TurnCancelled(usage=turn_usage, runtime_connection=runtime_connection)
             return
 
@@ -5002,12 +5029,14 @@ class ClaudeSDKExecutor(Executor):
                     title=CLAUDE_AUTH_FAILED_TITLE,
                     remediation=auth_remediation,
                     runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
                 )
             else:
                 yield ExecutorError(
                     message=terminal_error,
                     usage=turn_usage,
                     runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
                 )
             return
 
@@ -5029,7 +5058,10 @@ class ClaudeSDKExecutor(Executor):
                     compaction_event = _build_compaction_complete_event()
                     if compaction_event is not None:
                         yield compaction_event
-                yield ExecutorError(message=(f"LLM response denied by policy: {_deny_reason}"))
+                yield ExecutorError(
+                    message=f"LLM response denied by policy: {_deny_reason}",
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
                 return
 
         _notify_usage_from_dict(model=model, usage=turn_usage)

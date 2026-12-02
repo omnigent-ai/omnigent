@@ -3374,6 +3374,7 @@ class TestStreamEventStreaming(unittest.TestCase):
 
         _run(_t())
 
+    @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_crashed_session_refuses_future_turns(self):
         from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
@@ -3402,6 +3403,7 @@ class TestStreamEventStreaming(unittest.TestCase):
 
         _run(_t())
 
+    @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_cancelled_turn_evicts_wedged_client(self):
         """A cancelled turn evicts the cached client so resume can recover (#2109).
 
@@ -3610,6 +3612,7 @@ class TestStreamEventStreaming(unittest.TestCase):
         self.assertNotIn(INTERRUPTION_MARKER_TEXT, queries[2])
         self.assertIsInstance(follow_up_events[-1][-1], TurnComplete)
 
+    @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_interrupt_session_closes_when_interrupt_fails(self):
         """A failed interrupt drops the session so a still-running query cannot be resumed."""
         from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _ClaudeClientState
@@ -3626,7 +3629,7 @@ class TestStreamEventStreaming(unittest.TestCase):
                 interrupted = await executor.interrupt_session("session-a")
 
             self.assertTrue(interrupted)
-            close_session.assert_awaited_once_with("session-a")
+            close_session.assert_awaited_once_with("session-a", expected_client=client)
 
         _run(_t())
 
@@ -4290,6 +4293,184 @@ async def test_anthropic_api_key_stripped_during_connect(
         else:
             assert connect_env[name] == value
         assert os.environ[name] == value
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    "handover,outcome",
+    [
+        pytest.param("current", "error", id="current-error"),
+        pytest.param("current", "cancel", id="current-cancel"),
+        pytest.param("ready", "error", id="replaced-error"),
+        pytest.param("ready", "cancel", id="replaced-cancel"),
+        pytest.param("ready", "terminal", id="replaced-terminal-error"),
+        pytest.param("ready", "auth", id="replaced-auth-error"),
+        pytest.param("closing", "error", id="replaced-during-close"),
+    ],
+)
+async def test_retired_turn_cannot_close_or_crash_its_replacement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, handover: str, outcome: str
+) -> None:
+    from claude_agent_sdk.types import ResultMessage, StreamEvent
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    reached, finish = asyncio.Event(), asyncio.Event()
+    closing, release_close = asyncio.Event(), asyncio.Event()
+
+    class SDK(_sdk_types()):
+        class ClaudeSDKClient(_SDKClient):
+            async def receive_response(self):
+                yield StreamEvent(
+                    uuid="call",
+                    session_id="cli-session",
+                    event={"type": "message_start", "message": {"usage": {"input_tokens": 7}}},
+                )
+                reached.set()
+                await finish.wait()
+                if outcome == "error":
+                    raise RuntimeError("origin runtime failed")
+                yield ResultMessage(
+                    subtype="error",
+                    session_id="cli-session",
+                    result="Not logged in. Please run /login"
+                    if outcome == "auth"
+                    else "Tool failed",
+                    total_cost_usd=0,
+                    duration_ms=1,
+                    duration_api_ms=1,
+                    is_error=True,
+                    num_turns=1,
+                    usage={"input_tokens": 7},
+                )
+
+    SDK.StreamEvent = StreamEvent
+    SDK.ResultMessage = ResultMessage
+    executor = ClaudeSDKExecutor()
+    forced = []
+    force_close = executor._force_close_client
+    original = None
+    successor = None
+    turn = None
+
+    async def observe_close(client):
+        forced.append(client)
+        if handover == "closing" and original is not None and client is original.client:
+            closing.set()
+            await release_close.wait()
+        await force_close(client)
+
+    def resources(state, name):
+        relay = Mock()
+        path = tmp_path / f"{name}.json"
+        path.write_text("{}")
+        state.mcp_relay, state.settings_file = relay, path
+        return relay, path
+
+    async def replace_client():
+        nonlocal successor
+        await executor._get_or_create_client(
+            SDK, session_key="session", options=original.client.options, model=None
+        )
+        successor = executor._clients["session"]
+        return resources(successor, "replacement")
+
+    async def consume():
+        return [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "hello", "session_id": "session"}], [], ""
+            )
+        ]
+
+    monkeypatch.setattr(executor, "_force_close_client", observe_close)
+    try:
+        async with asyncio.timeout(5):
+            with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=SDK):
+                turn = asyncio.create_task(consume())
+                await reached.wait()
+                original = executor._clients["session"]
+                original_relay, original_path = resources(original, "original")
+                if handover == "ready":
+                    await executor.close_session("session")
+                    successor_relay, successor_path = await replace_client()
+                if outcome == "cancel":
+                    turn.cancel()
+                else:
+                    finish.set()
+                if handover == "closing":
+                    await closing.wait()
+                    successor_relay, successor_path = await replace_client()
+                    release_close.set()
+                if outcome == "cancel":
+                    with pytest.raises(asyncio.CancelledError):
+                        await turn
+                else:
+                    events = await turn
+                    error = next(event for event in events if isinstance(event, ExecutorError))
+                    assert error.usage["input_tokens"] == 7
+                    assert error.runtime_connection is original.runtime_connection
+                    assert error.preserve_session == (handover != "current")
+                await asyncio.gather(*executor._cancel_close_tasks)
+                original_relay.close.assert_called_once_with()
+                assert not original_path.exists() and forced.count(original.client) == 1
+                if handover == "current":
+                    assert not executor._clients
+                    assert ("session" in executor._crashed_sessions) == (outcome == "error")
+                else:
+                    assert executor._clients.get("session") is successor
+                    assert "session" not in executor._crashed_sessions
+                    assert successor.runtime_connection.id != original.runtime_connection.id
+                    successor_relay.close.assert_not_called()
+                    assert successor_path.exists() and successor.client not in forced
+    finally:
+        release_close.set()
+        if turn is not None and not turn.done():
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+        await asyncio.gather(*executor._cancel_close_tasks)
+        await executor.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_late_interrupt_failure_preserves_a_connected_replacement() -> None:
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SDK(_sdk_types()):
+        class ClaudeSDKClient(_SDKClient):
+            async def interrupt(self):
+                entered.set()
+                await release.wait()
+                raise RuntimeError("old interrupt failed")
+
+    executor = ClaudeSDKExecutor()
+    interrupt = None
+    try:
+        async with asyncio.timeout(5):
+            await executor._get_or_create_client(
+                SDK, session_key="session", options=SDK.ClaudeAgentOptions(), model=None
+            )
+            original = executor._clients["session"].runtime_connection
+            interrupt = asyncio.create_task(executor.interrupt_session("session"))
+            await entered.wait()
+            await executor.close_session("session")
+            await executor._get_or_create_client(
+                SDK, session_key="session", options=SDK.ClaudeAgentOptions(), model=None
+            )
+            successor = executor._clients["session"]
+            release.set()
+            assert await interrupt is True
+            assert executor._clients.get("session") is successor
+            assert successor.runtime_connection is not original
+    finally:
+        release.set()
+        if interrupt is not None:
+            await asyncio.gather(interrupt, return_exceptions=True)
+        await executor.close()
 
 
 @pytest.mark.asyncio
