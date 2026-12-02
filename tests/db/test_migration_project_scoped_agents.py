@@ -12,13 +12,16 @@ import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
 from alembic import command
+from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.dialects import mysql
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 
 from omnigent.db.db_models import SqlAgent, Uuid16
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache, get_or_create_engine
@@ -253,3 +256,37 @@ def test_downgrade_keeps_project_agents_as_ordinary_agents(
 
     _migrate(engine, command.upgrade, _REVISION)
     assert _INDEX in {i["name"] for i in sa.inspect(engine).get_indexes("agents")}
+
+
+def test_downgrade_retries_after_failed_version_stamp(
+    previous_revision_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = previous_revision_engine
+    _migrate(engine, command.upgrade, _REVISION)
+    _insert_agent(engine, b"\x03" * 16, project_id=b"\x04" * 16)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            HeadMaintainer,
+            "update_to_step",
+            Mock(side_effect=OperationalError("stamp", {}, RuntimeError("lost connection"))),
+        )
+        with pytest.raises(OperationalError):
+            _migrate(engine, command.downgrade, _PREVIOUS)
+    assert "_alembic_tmp_agents" not in sa.inspect(engine).get_table_names()
+    with engine.connect() as connection:
+        assert (
+            connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+            == _REVISION
+        )
+        assert connection.execute(sa.text("SELECT name FROM agents")).scalar_one() == "reviewer"
+    _migrate(engine, command.downgrade, _PREVIOUS)
+    assert "project_id" not in {
+        column["name"] for column in sa.inspect(engine).get_columns("agents")
+    }
+    assert not sa.inspect(engine).has_index("agents", _INDEX)
+    with engine.connect() as connection:
+        assert (
+            connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+            == _PREVIOUS
+        )
+        assert connection.execute(sa.text("SELECT name FROM agents")).scalar_one() == "reviewer"
