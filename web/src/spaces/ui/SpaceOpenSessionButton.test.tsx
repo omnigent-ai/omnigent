@@ -319,6 +319,24 @@ describe("SpaceOpenSessionButton", () => {
     );
   });
 
+  it("says a message Reply built came from a selection, not from the space", () => {
+    renderButton({ sessionId: null, spaceId: "g1" });
+    act(() => {
+      requestSpaceCreateSessionMenu({
+        prompt: "> Signups climbed",
+        spaceId: "g1",
+        spaceName: "Synthetic board",
+        fromSelection: true,
+      });
+    });
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    const review = screen.getByTestId("space-open-session-review");
+    expect(review).toHaveTextContent("Message based on a selection from “Synthetic board”");
+    expect(review).not.toHaveTextContent("Written by the space");
+  });
+
   it("doesn't show another space's message", () => {
     renderButton({ sessionId: null, spaceId: "g2" });
     act(() => {

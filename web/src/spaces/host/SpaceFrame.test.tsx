@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,6 +16,8 @@ import type { ServerInfo } from "@/lib/capabilities";
 import { SPACES_INFO } from "../ui/testUtils";
 import { resetSpaceRailRequests, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { forgetSpaceSessionStarts, setSpaceSessionStarting } from "./spaceSession";
+import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
+import { useSpaceComposerQuotes, type SpaceComposerQuote } from "@/lib/spaceComposerQuotes";
 
 // The New automation form needs the server's agents and hosts; here it only shows its draft.
 vi.mock("../ui/CreateSpaceAutomationDialog", () => ({
@@ -624,5 +626,87 @@ describe("SpaceFrame", () => {
     // The old document's hello can't take over the new mount.
     greet(frame().contentWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...first });
     expect(posted).not.toHaveBeenCalled();
+  });
+
+  describe("Reply on a selection", () => {
+    afterEach(() => resetSpaceComposerDock());
+
+    function selectInFrame(sessionId: string) {
+      const view = render(
+        <MemoryRouter>
+          <SpaceFrame
+            app={APP}
+            content={CONTENT}
+            onRevisionChanged={() => {}}
+            sessionId={sessionId}
+          />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      const port = FakeMessageChannel.created.at(-1)!.port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      let selections = 0;
+      const select = (
+        text: string,
+        rect: { x: number; y: number; width: number; height: number },
+      ) => {
+        act(() => frame.focus());
+        act(() =>
+          onMessage(
+            new MessageEvent("message", {
+              data: {
+                v: 1,
+                kind: "request",
+                id: `s${(selections += 1)}`,
+                method: "ui.v1.selection",
+                params: { selection: { text, rect, occurrence: 1 } },
+                deadlineMs: 5_000,
+              },
+            }),
+          ),
+        );
+      };
+      select("Signups climbed", { x: 10, y: 10, width: 40, height: 12 });
+      return { ...view, select };
+    }
+
+    it("opens the session's composer by the selection while the space fills the screen", async () => {
+      useSpaceRailRequest.setState({ fullScreenSpaceId: APP.id });
+      const { select } = selectInFrame("conv_story");
+
+      fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
+
+      await waitFor(() =>
+        expect(useSpaceComposerDock.getState()).toMatchObject({
+          sessionId: "conv_story",
+          spaceId: APP.id,
+          open: true,
+          anchor: { x: 10, y: 10, width: 40, height: 12 },
+        }),
+      );
+      expect(useSpaceRailRequest.getState().exitFullScreen).toBeNull();
+      expect(screen.getByTestId("space-composer-popover")).toBeInTheDocument();
+
+      // A second Reply moves the composer to the new selection and adds its quote.
+      select("702 weekly signups", { x: 300, y: 200, width: 60, height: 12 });
+      fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
+      await waitFor(() =>
+        expect(useSpaceComposerDock.getState().anchor).toEqual({
+          x: 300,
+          y: 200,
+          width: 60,
+          height: 12,
+        }),
+      );
+      const apply = vi.fn((_quote: SpaceComposerQuote) => true);
+      renderHook(() => useSpaceComposerQuotes("conv_story", apply));
+      expect(apply.mock.calls.map(([quote]) => quote.text)).toEqual([
+        expect.stringContaining("Signups climbed"),
+        expect.stringContaining("702 weekly signups"),
+      ]);
+    });
   });
 });

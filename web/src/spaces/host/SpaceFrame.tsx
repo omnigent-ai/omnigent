@@ -38,6 +38,7 @@ import {
   spaceSessionUrl,
 } from "./spacePages";
 import { createPreviewRpc } from "./previewRpc";
+import { SpaceComposerPopover } from "./SpaceComposerPopover";
 import {
   CreateSpaceAutomationDialog,
   type SpaceAutomationDraft,
@@ -374,6 +375,7 @@ export function SpaceFrame({
         spaceSelectionQuote(current, selection),
         goTo,
         latestRef.current.sessionId,
+        selection.rect,
       ).catch(() => undefined);
     },
     [goTo, selection],
@@ -582,6 +584,9 @@ export function SpaceFrame({
   const title = `Space: ${app.name}`;
   return (
     <div className="relative flex min-h-[480px] flex-1 flex-col">
+      {sessionId !== undefined && !preview && (
+        <SpaceComposerPopover spaceId={app.id} sessionId={sessionId} areaRef={frameHostRef} />
+      )}
       {popupPosition && (
         <SelectionPopupActions
           position={popupPosition}

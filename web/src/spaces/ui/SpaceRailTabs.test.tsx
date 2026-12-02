@@ -41,6 +41,9 @@ import { spaceKey } from "./spaceQueries";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { resetSpaceDrafts } from "./spaceDrafts";
+import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
+import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import { resetSpaceStarts } from "./useAdoptStartedSpaceSession";
 import type * as SpaceSessionModule from "@/spaces/host/spaceSession";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
@@ -306,6 +309,40 @@ describe("space tabs in a session's side panel", () => {
 
     fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
     expect(drawer).toHaveAttribute("data-state", "closed");
+  });
+
+  it("reopens the session composer's sheet from a badge in the phone's space header", async () => {
+    renderWithSpaces(<Rail conversationId="conv_1" mobile />);
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    act(() => useSpaceRailRequest.setState({ fullScreenSpaceId: "1" }));
+    const header = within(drawer).getByRole("banner");
+    expect(within(header).queryByRole("button", { name: /Draft|Couldn’t send/ })).toBeNull();
+
+    // Reply opened the sheet and the viewer folded it away, leaving a draft.
+    act(() => setSessionDraft("conv_1", { text: "Make it bars", files: [] }));
+    fireEvent.click(within(header).getByRole("button", { name: "Draft" }));
+    expect(useSpaceComposerDock.getState()).toMatchObject({
+      sessionId: "conv_1",
+      spaceId: "1",
+      open: true,
+    });
+
+    // A send whose upload is parked shows there too, once the sheet is closed.
+    act(() => useSpaceComposerDock.setState({ open: false }));
+    act(() =>
+      conversationRegistry.acquire("conv_1").setState({
+        failedUploads: [{ tempId: "t1", content: [] }],
+      }),
+    );
+    expect(within(header).getByRole("button", { name: "Couldn’t send" })).toBeInTheDocument();
+    act(() => {
+      conversationRegistry.acquire("conv_1").setState({ failedUploads: [] });
+      clearSessionDrafts();
+      resetSpaceComposerDock();
+    });
   });
 
   it("offers viewers who can't edit the session no New space, but lets them close their own tabs", async () => {

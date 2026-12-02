@@ -1,5 +1,6 @@
 import { waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
 
 import type * as IdentityModule from "@/lib/identity";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
@@ -37,7 +38,7 @@ const exitSpaceRailFullScreen = vi.fn((_sessionId: string | null) => {});
 const setSpaceNewSessionTabMaximized = vi.fn((_maximized: boolean) => {});
 // Whether the space fills the screen; a test sets it.
 let fillsScreen = false;
-const requestSpaceCreateSessionMenu = vi.fn(() => {});
+const requestSpaceCreateSessionMenu = vi.fn((_review?: unknown) => {});
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApiModule>()),
   sendUserMessage: (sessionId: string, text: string) => sendUserMessage(sessionId, text),
@@ -54,7 +55,7 @@ vi.mock("@/lib/spaceRailTabs", () => ({
   exitSpaceRailFullScreen: (sessionId: string | null) => exitSpaceRailFullScreen(sessionId),
   setSpaceNewSessionTabMaximized: (maximized: boolean) => setSpaceNewSessionTabMaximized(maximized),
   spaceFillsScreen: () => fillsScreen,
-  requestSpaceCreateSessionMenu: () => requestSpaceCreateSessionMenu(),
+  requestSpaceCreateSessionMenu: (review?: unknown) => requestSpaceCreateSessionMenu(review),
 }));
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
@@ -198,6 +199,7 @@ describe("space session", () => {
     requestSpaceCreateSessionMenu.mockClear();
     fillsScreen = false;
     forgetSpaceSessionStarts();
+    resetSpaceComposerDock();
     navigate.mockClear();
   });
 
@@ -289,6 +291,51 @@ describe("space session", () => {
 
     expect(queueSpaceComposerQuote).toHaveBeenCalledWith("s_rail", "reply", "Card A");
     expect(exitSpaceRailFullScreen).toHaveBeenCalledWith("s_rail");
+  });
+
+  it("keeps full screen and opens the session's composer next to the selection", async () => {
+    fillsScreen = true;
+    const rect = { x: 10, y: 20, width: 30, height: 12 };
+    await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate, "s_rail", rect);
+
+    expect(queueSpaceComposerQuote).toHaveBeenCalledWith("s_rail", "reply", "Card A");
+    expect(exitSpaceRailFullScreen).not.toHaveBeenCalled();
+    expect(useSpaceComposerDock.getState()).toMatchObject({
+      sessionId: "s_rail",
+      spaceId: "app-1",
+      open: true,
+      anchor: rect,
+    });
+  });
+
+  it("leaves full screen for Ask in side chat, as before", async () => {
+    fillsScreen = true;
+    await quoteInSpaceSession(EDITOR, "side_chat", "Card A", navigate, "s_rail");
+    expect(exitSpaceRailFullScreen).toHaveBeenCalledWith("s_rail");
+    expect(useSpaceComposerDock.getState().open).toBe(false);
+  });
+
+  it("opens the space full screen beside its session, with the composer by the selection", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
+        res(ctx.json({ items: [] })),
+      ),
+    );
+    const rect = { x: 10, y: 20, width: 30, height: 12 };
+    await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate, undefined, rect);
+
+    expect(queueSpaceComposerQuote).toHaveBeenCalledWith("s_1", "reply", "Card A");
+    expect(requestSpaceRailTab).toHaveBeenCalledWith("s_1", "space:app-1", { maximize: true });
+    expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
+    expect(useSpaceComposerDock.getState()).toMatchObject({
+      sessionId: "s_1",
+      spaceId: "app-1",
+      open: true,
+      anchor: rect,
+    });
   });
 
   it("queues the action and posts it to the viewer's space session, without opening the pane", async () => {
@@ -1020,6 +1067,60 @@ describe("space session", () => {
     expect(opened.searchParams.get("prompt")).toContain(
       '> Fix login\n> — "Team board" (space_id app-1)',
     );
+  });
+
+  describe("with no space session, while the space fills the screen", () => {
+    beforeEach(() => {
+      fillsScreen = true;
+      server.use(
+        rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+          res(ctx.json({ session_id: null, version: null })),
+        ),
+      );
+    });
+
+    it("keeps full screen and shows each Reply in the Create session menu's message", async () => {
+      await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+      await quoteInSpaceSession(EDITOR, "reply", "Card B", navigate);
+
+      const opened = parse(navigate.mock.calls[1][0]);
+      expect(opened.searchParams.get("space")).toBe("app-1");
+      const prompt = opened.searchParams.get("prompt") ?? "";
+      expect(prompt).toContain("> Card A\n\n> Card B");
+      expect(requestSpaceCreateSessionMenu).toHaveBeenLastCalledWith({
+        prompt,
+        spaceId: "app-1",
+        spaceName: EDITOR.name,
+        fromSelection: true,
+      });
+      expect(exitSpaceRailFullScreen).not.toHaveBeenCalled();
+    });
+
+    it("adds the same quote once, as it does a repeated action request", async () => {
+      await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+      await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+
+      const prompt = parse(navigate.mock.calls[1][0]).searchParams.get("prompt") ?? "";
+      expect(prompt.split("> Card A")).toHaveLength(2);
+    });
+
+    it("keeps earlier Replies when Ask in side chat leaves full screen", async () => {
+      await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+      await quoteInSpaceSession(EDITOR, "side_chat", "Card B", navigate);
+
+      const opened = parse(navigate.mock.calls[1][0]);
+      expect(opened.searchParams.get("space")).toBeNull();
+      expect(opened.searchParams.get("prompt")).toContain("> Card A\n\n> Card B");
+      expect(requestSpaceCreateSessionMenu).toHaveBeenCalledOnce();
+    });
+
+    it("keeps a quote with an action requested before it", async () => {
+      await openSpaceSession(EDITOR, "Space action\n{}", navigate, { deliver: true });
+      await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+
+      const prompt = parse(navigate.mock.calls[1][0]).searchParams.get("prompt") ?? "";
+      expect(prompt).toContain("Space action\n{}\n\n> Card A");
+    });
   });
 
   it("links the space to the session it opens, so its side panel shows the space", async () => {
