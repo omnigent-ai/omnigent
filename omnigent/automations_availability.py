@@ -13,12 +13,14 @@ AUTOMATIONS_HEADER = "X-Omnigent-Automations"
 USER_INBOX_HEADER = "X-Omnigent-User-Inbox"
 # Same, for the space tools; runners keep them only when it is "1".
 SPACES_HEADER = "X-Omnigent-Spaces"
+# Same, for the A2UI surface tools; runners keep them only when it is "1".
+A2UI_HEADER = "X-Omnigent-A2ui"
 # Sent by the runner on its bundle download: the tool groups added after older runners
 # that it accepts in a spec's ``tool_groups``. The server takes the others out of the
 # bundle, because an older runner's parser refuses a group it doesn't know.
 ACCEPTED_TOOL_GROUPS_HEADER = "X-Omnigent-Accepted-Tool-Groups"
 # Tool groups a runner may not know; ones it doesn't list in that header are taken out.
-NEGOTIATED_TOOL_GROUPS: frozenset[str] = frozenset({"spaces"})
+NEGOTIATED_TOOL_GROUPS: frozenset[str] = frozenset({"spaces", "a2ui"})
 
 
 def without_scheduled_task_tools(spec: AgentSpec) -> AgentSpec:
@@ -45,4 +47,13 @@ def without_space_tools(spec: AgentSpec) -> AgentSpec:
         spec,
         tool_groups=replace(spec.tool_groups, spaces=False),
         sub_agents=[without_space_tools(child) for child in spec.sub_agents],
+    )
+
+
+def without_a2ui_tools(spec: AgentSpec) -> AgentSpec:
+    """Return *spec* and its sub-agents with the A2UI surface tool group off."""
+    return replace(
+        spec,
+        tool_groups=replace(spec.tool_groups, a2ui=False),
+        sub_agents=[without_a2ui_tools(child) for child in spec.sub_agents],
     )

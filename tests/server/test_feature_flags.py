@@ -77,6 +77,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
         "factory": False,
+        "a2ui": False,
     }
 
 

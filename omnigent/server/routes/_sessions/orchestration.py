@@ -420,6 +420,7 @@ from omnigent.server.schemas import (
     ErrorDetail,
     NativeModelOption,
     NativeUsageBaseline,
+    OpenSurface,
     SessionCreateInput,
     SessionCreateMetadata,
     SessionEventInput,
@@ -15770,6 +15771,25 @@ async def _run_runner_status_probe(
         _runner_status_probe_inflight.pop(session_id, None)
 
 
+async def _open_a2ui_surfaces(
+    request: Request | None, session_id: str
+) -> list[OpenSurface] | None:
+    """The session's live A2UI surfaces: none while ``a2ui`` is off, ``None`` if unreadable."""
+    from omnigent import a2ui_integration
+
+    a2ui = a2ui_integration.integration()
+    if request is None or a2ui is None or not a2ui_integration.enabled(request.app.state):
+        return []
+    try:
+        surfaces = await asyncio.to_thread(
+            a2ui.open_surfaces, request.app.state.a2ui_service, session_id
+        )
+    except Exception:  # noqa: BLE001 - a registry outage must not fail the snapshot
+        _logger.warning("Could not read the A2UI surfaces of %s", session_id, exc_info=True)
+        return None  # unknown, so clients keep the surfaces they already show
+    return [OpenSurface.model_validate(surface) for surface in surfaces]
+
+
 async def _get_session_snapshot(
     conv_store: ConversationStore,
     session_id: str,
@@ -16188,6 +16208,7 @@ async def _get_session_snapshot(
     response.inference_configured = inference_configured
     response.inference_error = inference_error
     response.usage_included = include_usage
+    response.open_surfaces = await _open_a2ui_surfaces(request, session_id)
     startup = session_inputs(request.app) if request is not None else None
     if startup is not None and STARTUP_LABEL in conv.labels:
         queued, response.failed_inputs = await startup.snapshot(session_id)

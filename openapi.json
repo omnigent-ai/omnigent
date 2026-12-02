@@ -1,6 +1,344 @@
 {
   "components": {
     "schemas": {
+      "A2uiAcceptedSurface": {
+        "description": "One surface a render changed, and the transcript item that records it.",
+        "properties": {
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "title": "Revision",
+            "type": "integer"
+          },
+          "surface_id": {
+            "title": "Surface Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface_id",
+          "instance_id",
+          "revision",
+          "item_id"
+        ],
+        "title": "A2uiAcceptedSurface",
+        "type": "object"
+      },
+      "A2uiCloseRequest": {
+        "description": "Body of `POST /v1/sessions/{id}/a2ui/surfaces/close`.",
+        "properties": {
+          "op_id": {
+            "title": "Op Id",
+            "type": "string"
+          },
+          "surface_id": {
+            "title": "Surface Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface_id",
+          "op_id"
+        ],
+        "title": "A2uiCloseRequest",
+        "type": "object"
+      },
+      "A2uiCloseResponse": {
+        "description": "The closed instance and the `closed` mutation item that records it.",
+        "properties": {
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instance_id",
+          "revision",
+          "item_id"
+        ],
+        "title": "A2uiCloseResponse",
+        "type": "object"
+      },
+      "A2uiError": {
+        "description": "A rejected A2UI request, e.g. code `\"VALIDATION_FAILED\"` at a JSON Pointer `path`.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "path": {
+            "default": "",
+            "title": "Path",
+            "type": "string"
+          },
+          "surface_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Surface Id"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "A2uiError",
+        "type": "object"
+      },
+      "A2uiErrorResponse": {
+        "description": "`422` body of the A2UI routes.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/A2uiError"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "A2uiErrorResponse",
+        "type": "object"
+      },
+      "A2uiMutationsResponse": {
+        "description": "An instance's `a2ui_surface_mutation` items, in revision order.",
+        "properties": {
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "instance_id",
+          "items"
+        ],
+        "title": "A2uiMutationsResponse",
+        "type": "object"
+      },
+      "A2uiProducerData": {
+        "description": "Who produced an A2UI surface.",
+        "properties": {
+          "kind": {
+            "description": "`\"tool\"` for the `sys_a2ui_render` tool (interactive), `\"mcp\"` for a managed-MCP tool result (display-only).",
+            "enum": [
+              "tool",
+              "mcp"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "description": "Agent name for `tool`, MCP server name for `mcp`.",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "title": "A2uiProducerData",
+        "type": "object"
+      },
+      "A2uiRenderRequest": {
+        "description": "Body of `POST /v1/sessions/{id}/a2ui/render`.",
+        "properties": {
+          "messages": {
+            "description": "A2UI v1.0 `createSurface` / `updateComponents` / `updateDataModel` messages.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "op_id": {
+            "description": "Operation id shared by the batch, e.g. the tool call id; a retry with the same id returns the original result.",
+            "title": "Op Id",
+            "type": "string"
+          },
+          "owner_invocation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The invocation rendering it, when known.",
+            "title": "Owner Invocation Id"
+          },
+          "producer": {
+            "$ref": "#/components/schemas/A2uiProducerData",
+            "description": "Who produces the batch; this route accepts `tool` only."
+          },
+          "wait": {
+            "default": false,
+            "description": "Whether to wait for the user's first action.",
+            "title": "Wait",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "op_id",
+          "messages",
+          "producer"
+        ],
+        "title": "A2uiRenderRequest",
+        "type": "object"
+      },
+      "A2uiRenderResponse": {
+        "description": "Result of `POST /v1/sessions/{id}/a2ui/render`.",
+        "properties": {
+          "surfaces": {
+            "items": {
+              "$ref": "#/components/schemas/A2uiAcceptedSurface"
+            },
+            "title": "Surfaces",
+            "type": "array"
+          },
+          "waiter_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waiter Id"
+          }
+        },
+        "required": [
+          "surfaces"
+        ],
+        "title": "A2uiRenderResponse",
+        "type": "object"
+      },
+      "A2uiSurfaceMutationData": {
+        "description": "One accepted change to an A2UI surface instance.\n\nClients fold these per `instance_id` in `revision` order to draw the\nsurface; the creating item (revision 1) anchors it in the transcript.\nListed in `NON_CONTENT_ITEM_TYPES`, so it never reaches the model.",
+        "properties": {
+          "catalog_id": {
+            "description": "The catalog the surface uses.",
+            "title": "Catalog Id",
+            "type": "string"
+          },
+          "closed": {
+            "default": false,
+            "description": "`True` on the item that closes the instance.",
+            "title": "Closed",
+            "type": "boolean"
+          },
+          "instance_id": {
+            "description": "Server-assigned instance id (32 hex chars).",
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "interactive": {
+            "description": "`False` for display-only (MCP) surfaces.",
+            "title": "Interactive",
+            "type": "boolean"
+          },
+          "messages": {
+            "description": "The A2UI v1.0 messages addressed to this instance.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "op_id": {
+            "description": "Producer operation id shared by one batch, e.g. a tool `call_id`; survives transport retries.",
+            "title": "Op Id",
+            "type": "string"
+          },
+          "owner_invocation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Invocation that rendered it, when known.",
+            "title": "Owner Invocation Id"
+          },
+          "producer": {
+            "$ref": "#/components/schemas/A2uiProducerData",
+            "description": "Who produced the surface."
+          },
+          "revision": {
+            "description": "1 for the creating item, then +1 per mutation.",
+            "format": "int64",
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "surface_id": {
+            "description": "The producer's `surfaceId`, e.g. `\"booking\"`.",
+            "title": "Surface Id",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Display title from the `createSurface` extension `metadata.extensions.omnigent_title`, else the `surface_id`.",
+            "title": "Title"
+          }
+        },
+        "required": [
+          "instance_id",
+          "surface_id",
+          "revision",
+          "op_id",
+          "producer",
+          "catalog_id",
+          "interactive",
+          "messages"
+        ],
+        "title": "A2uiSurfaceMutationData",
+        "type": "object"
+      },
       "AddCommentRequest": {
         "description": "Request body for `POST /sessions/{id}/comments`.",
         "properties": {
@@ -2236,6 +2574,9 @@
               },
               {
                 "$ref": "#/components/schemas/TerminalCommandData"
+              },
+              {
+                "$ref": "#/components/schemas/A2uiSurfaceMutationData"
               }
             ],
             "description": "The typed data payload (MessageData, etc.).",
@@ -6005,6 +6346,92 @@
         "title": "OpenFileResponse",
         "type": "object"
       },
+      "OpenSurface": {
+        "description": "A live A2UI surface instance in a session snapshot.\n\nA surface instance missing from `open_surfaces` renders read-only.",
+        "properties": {
+          "action_cursor": {
+            "default": 0,
+            "description": "Number of actions accepted on the instance.",
+            "format": "int64",
+            "title": "Action Cursor",
+            "type": "integer"
+          },
+          "anchor_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Id of the creating `a2ui_surface_mutation` item.",
+            "title": "Anchor Item Id"
+          },
+          "consumed_component_ids": {
+            "description": "One-shot components already used at this revision.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Consumed Component Ids",
+            "type": "array"
+          },
+          "instance_id": {
+            "description": "Server-assigned instance id.",
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "interactive": {
+            "description": "`False` for display-only (MCP) surfaces.",
+            "title": "Interactive",
+            "type": "boolean"
+          },
+          "producer": {
+            "$ref": "#/components/schemas/A2uiProducerData",
+            "description": "Who produced the surface."
+          },
+          "revision": {
+            "description": "Latest revision in the transcript.",
+            "format": "int64",
+            "title": "Revision",
+            "type": "integer"
+          },
+          "surface_id": {
+            "description": "The producer's `surfaceId`, e.g. `\"booking\"`.",
+            "title": "Surface Id",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Display title.",
+            "title": "Title"
+          },
+          "waiter_open": {
+            "default": false,
+            "description": "Whether a `wait=true` render is waiting on an action.",
+            "title": "Waiter Open",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "instance_id",
+          "surface_id",
+          "anchor_item_id",
+          "revision",
+          "title",
+          "producer",
+          "interactive"
+        ],
+        "title": "OpenSurface",
+        "type": "object"
+      },
       "OutputFileDoneEvent": {
         "description": "A streamed file output completed materializing.\n\nEmitted by `_emit_file_annotation_events` in\n`omnigent/runtime/workflow.py` once per file annotation in\nthe assistant's output. `filename` and `content_type` are\nonly populated when the originating annotation carried them.",
         "properties": {
@@ -9103,6 +9530,130 @@
           }
         ]
       },
+      "SessionA2uiSurfaceMutationItem": {
+        "description": "`a2ui_surface_mutation` item: common fields plus `A2uiSurfaceMutationData`.",
+        "properties": {
+          "catalog_id": {
+            "title": "Catalog Id",
+            "type": "string"
+          },
+          "closed": {
+            "default": false,
+            "title": "Closed",
+            "type": "boolean"
+          },
+          "created_at": {
+            "description": "Unix epoch seconds of creation.",
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Identity of the human author; omitted for agent, tool, and system items.",
+            "title": "Created By"
+          },
+          "id": {
+            "description": "Store-assigned item ID, e.g. `\"msg_abc123\"`.",
+            "title": "Id",
+            "type": "string"
+          },
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "interactive": {
+            "title": "Interactive",
+            "type": "boolean"
+          },
+          "messages": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "op_id": {
+            "title": "Op Id",
+            "type": "string"
+          },
+          "owner_invocation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Invocation Id"
+          },
+          "producer": {
+            "$ref": "#/components/schemas/A2uiProducerData"
+          },
+          "response_id": {
+            "description": "ID of the task/response that produced this item.",
+            "title": "Response Id",
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "status": {
+            "description": "Item status, e.g. `\"completed\"`.",
+            "title": "Status",
+            "type": "string"
+          },
+          "surface_id": {
+            "title": "Surface Id",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "type": {
+            "const": "a2ui_surface_mutation",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance_id",
+          "surface_id",
+          "revision",
+          "op_id",
+          "producer",
+          "catalog_id",
+          "interactive",
+          "messages",
+          "id",
+          "response_id",
+          "status",
+          "created_at",
+          "type"
+        ],
+        "title": "SessionA2uiSurfaceMutationItem",
+        "type": "object"
+      },
       "SessionAgentChangedEvent": {
         "description": "The session's bound agent changed.\n\nEmitted after a session's MCP servers are edited (the agent's bundle\nis rewritten). Connected clients re-derive their cached session state\n(bound agent, harness presentation labels) from a fresh snapshot.",
         "properties": {
@@ -11044,6 +11595,7 @@
         "description": "One record of `GET /v1/sessions/{id}/items`; `type` selects the variant.",
         "discriminator": {
           "mapping": {
+            "a2ui_surface_mutation": "#/components/schemas/SessionA2uiSurfaceMutationItem",
             "compaction": "#/components/schemas/SessionCompactionItem",
             "error": "#/components/schemas/SessionErrorItem",
             "function_call": "#/components/schemas/SessionFunctionCallItem",
@@ -11091,6 +11643,9 @@
           },
           {
             "$ref": "#/components/schemas/SessionTerminalCommandItem"
+          },
+          {
+            "$ref": "#/components/schemas/SessionA2uiSurfaceMutationItem"
           }
         ],
         "title": "SessionItem"
@@ -13573,6 +14128,21 @@
               }
             ],
             "description": "Own cumulative usage baseline for Pi, Claude native and Codex side chats, excluding descendants. Available even when display usage aggregation is skipped; `None` for other harnesses or older servers."
+          },
+          "open_surfaces": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/OpenSurface"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The session's live A2UI surface instances, so a client can make them interactive on cold load; an instance missing here renders read-only. Empty while the `a2ui` feature is off, and `None` when they weren't read, or couldn't be, so a client keeps its own list. Only the session snapshot reads them.",
+            "title": "Open Surfaces"
           },
           "parent_session_id": {
             "anyOf": [
@@ -23812,6 +24382,184 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/a2ui/render": {
+      "post": {
+        "description": "Validate and record a batch of A2UI messages from an agent's tool call.\n\nRequires session edit access and the `a2ui` feature. A retry with the\nsame `op_id` returns the original result without new items.",
+        "operationId": "render_surfaces_v1_sessions__session_id__a2ui_render_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2uiRenderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiRenderResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiErrorResponse"
+                }
+              }
+            },
+            "description": "The A2UI request was rejected."
+          }
+        },
+        "summary": "Render Surfaces",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/a2ui/surfaces/close": {
+      "post": {
+        "description": "Close a session's live surface; it stays in the transcript, read-only.\n\nRequires session edit access and the `a2ui` feature.",
+        "operationId": "close_surface_v1_sessions__session_id__a2ui_surfaces_close_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2uiCloseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiCloseResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiErrorResponse"
+                }
+              }
+            },
+            "description": "The A2UI request was rejected."
+          }
+        },
+        "summary": "Close Surface",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/a2ui/surfaces/{instance_id}/mutations": {
+      "get": {
+        "description": "An instance's mutation items in revision order, for clients to fold.\n\nRequires session read access and the `a2ui` feature. At most 201 items:\nthe per-instance limit of 200 changes, then the closing item.",
+        "operationId": "list_surface_mutations_v1_sessions__session_id__a2ui_surfaces__instance_id__mutations_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "instance_id",
+            "required": true,
+            "schema": {
+              "title": "Instance Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiMutationsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Surface Mutations",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/agent": {
       "get": {
         "description": "Return the `AgentObject` for the session's bound agent.\n\nReplaces the standalone `GET /api/agents/{id}` endpoint by\nresolving the agent through the session's `agent_id` foreign\nkey. The caller only needs to know the session id.\n\n**Returns:** The bound agent's `AgentObject`.\n\n**Raises**\n\n- `OmnigentError` \u2014 If the session or agent is not found.",
@@ -25140,7 +25888,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "pattern": "^(message|function_call|function_call_output|error|reasoning|compaction|native_tool|resource_event|routing_decision|slash_command|terminal_command)$",
+                  "pattern": "^(message|function_call|function_call_output|error|reasoning|compaction|native_tool|resource_event|routing_decision|slash_command|terminal_command|a2ui_surface_mutation)$",
                   "type": "string"
                 },
                 {

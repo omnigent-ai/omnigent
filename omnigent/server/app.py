@@ -34,6 +34,7 @@ from starlette.responses import Response
 from starlette.routing import Match, Mount, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from omnigent import a2ui_integration
 from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
@@ -1974,6 +1975,23 @@ def _ensure_default_polly_agent(
     return owned
 
 
+def _open_a2ui_service(conversation_store: ConversationStore) -> Any:
+    """The A2UI service beside the session metadata, or ``None`` when A2UI can't run.
+
+    That is without the package, and with a split conversation database:
+    migrations never touch one, so a rollback couldn't remove its A2UI items.
+    """
+    a2ui = a2ui_integration.integration()
+    location = getattr(conversation_store, "storage_location", None)
+    if a2ui is None or not isinstance(location, str) or not location:
+        return None
+    split = getattr(conversation_store, "conversation_storage_location", None)
+    if split and split != location:
+        _logger.warning("A2UI is off: it does not support a separate conversation database")
+        return None
+    return a2ui.create_service(conversation_store=conversation_store, db_uri=location)
+
+
 def create_app(
     agent_store: AgentStore,
     file_store: FileStore,
@@ -2940,6 +2958,7 @@ def create_app(
 
     host_registry.launch_authorizer = _admit_host_launch
     app.state.agent_store = agent_store
+    app.state.a2ui_service = _open_a2ui_service(conversation_store)
     app.state.sandbox_config = sandbox_config
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
@@ -3063,6 +3082,9 @@ def create_app(
 
     app.state.spaces_available = lambda: (
         space_store is not None and app.state.feature_flags.enabled(Feature.SPACES)
+    )
+    app.state.a2ui_available = lambda: (
+        app.state.a2ui_service is not None and a2ui_integration.active(app.state.feature_flags)
     )
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
@@ -4446,6 +4468,8 @@ def create_app(
         frontend_features[Feature.HARNESS_INSTALL.value] = current_harness_install_enabled
         # The flag alone doesn't mount the space routes; the web reads this to show spaces.
         frontend_features[Feature.SPACES.value] = app.state.spaces_available()
+        # A2UI needs its optional package installed as well as the flag.
+        frontend_features[Feature.A2UI.value] = app.state.a2ui_available()
         # installable_harnesses: the exact harness ids the install route accepts
         # (bare ids + native spellings resolving to an npm-installable family),
         # so the SPA offers setup only where it will succeed and never has to

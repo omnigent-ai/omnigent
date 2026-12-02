@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
 import httpx
 
+from omnigent import a2ui_integration
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.harness_aliases import (
     canonicalize_harness,
@@ -505,6 +506,8 @@ _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
 # Spaces: the runner proxies the server's /v1/spaces routes
 # (see omnigent/runner/space_tools.py). Registered when the server enables spaces.
 _SPACE_TOOLS = SPACE_TOOL_NAMES
+# A2UI surfaces come from the optional omnigent-a2ui package, which proxies
+# /v1/sessions/{id}/a2ui; ``a2ui_integration.tool_names()`` is empty without it.
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
@@ -704,7 +707,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             name = function.get("name")
             if (
                 isinstance(name, str)
-                and name in _NATIVE_RELAY_BUILTIN_TOOLS
+                and (name in _NATIVE_RELAY_BUILTIN_TOOLS or name in a2ui_integration.tool_names())
                 and (name not in _MEMORY_TOOLS or _memory_tool_on(spec, name))
             ):
                 _append(function)
@@ -1167,7 +1170,7 @@ def should_dispatch_locally(tool_name: str, agent_spec: object = None) -> bool:
     """
     if tool_name in _MEMORY_TOOLS:
         return _memory_tool_on(agent_spec, tool_name)
-    return tool_name in _ALL_LOCAL_TOOLS
+    return tool_name in _ALL_LOCAL_TOOLS or tool_name in a2ui_integration.tool_names()
 
 
 # Granted tool names per live AgentSpec, effective harness, and routing answer,
@@ -8897,6 +8900,18 @@ async def execute_tool(
                 conversation_id=conversation_id,
                 call_id=call_id,
                 publish_event=publish_event,
+            )
+        elif tool_name in a2ui_integration.tool_names() and (
+            a2ui := a2ui_integration.integration()
+        ):
+            output = await a2ui.execute_tool(
+                tool_name,
+                arguments,
+                server_client=server_client,
+                conversation_id=conversation_id,
+                call_id=call_id,
+                invocation_id=invocation_id,
+                agent_name=agent_name,
             )
         elif tool_name in _SPACE_TOOLS:
             output = await execute_space_tool(
