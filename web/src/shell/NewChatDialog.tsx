@@ -2770,7 +2770,12 @@ function NewChatLandingContent({
       (siblingSourceId && draftState.nestedProvisional !== nestedProvisionalRef.current)
     )
       return;
-    writeLandingDraft(draftState, { ...draftRef.current, fromLink: true });
+    // The render's snapshot can predate the link that just set the draft's space.
+    writeLandingDraft(draftState, {
+      ...draftRef.current,
+      fromLink: true,
+      spaceId: linkSpaceRef.current,
+    });
   }, [message, draftState, siblingSourceId]);
   const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   // Composer text captured when voice dictation starts, so Esc can revert to it.
@@ -3288,7 +3293,7 @@ function NewChatLandingContent({
       onScreenRef.current = false;
       if (!submittedRef.current) {
         if (!siblingSourceId || draftState.nestedProvisional === nestedProvisionalRef.current) {
-          writeLandingDraft(draftState, draftRef.current);
+          writeLandingDraft(draftState, { ...draftRef.current, spaceId: linkSpaceRef.current });
         }
       } else if (submittedDraftRevisionRef.current === draftState.revision) {
         writeLandingDraft(draftState, null);

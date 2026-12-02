@@ -1670,6 +1670,13 @@ describe("prompt URL handoff", () => {
 
   it("remembers which space's link its draft came from, through edits, until another link replaces it", () => {
     renderLanding({}, "/?prompt=Start+note&space_start=app-1");
+    // Right away, before any edit: a second Reply then adds to this draft.
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Start note\n\n> Card B");
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
     fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
       target: { value: "Start note\n\nMy comment" },
     });

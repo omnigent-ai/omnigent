@@ -304,6 +304,7 @@ describe("SpaceOpenSessionButton", () => {
 
     act(() => requestSpaceSessionMenu("conv_1"));
     expect(screen.getByTestId("space-open-session-popover")).toBeInTheDocument();
+    fireEvent.pointerLeave(screen.getByTestId("space-open-session-popover"));
     act(() => {
       vi.advanceTimersByTime(1000);
     });
