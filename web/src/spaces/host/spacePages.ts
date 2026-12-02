@@ -70,14 +70,21 @@ function withQuery(path: string, params: Record<string, string | undefined>): st
 export function spaceBoardNewSessionUrl(
   appId: string,
   prompt: string,
-  { fullScreen = false }: { fullScreen?: boolean } = {},
+  { fullScreen = false, append }: { fullScreen?: boolean; append?: string } = {},
 ): string {
   return withQuery("/", {
     prompt,
+    [PROMPT_APPEND_PARAM]: append,
     [SPACE_START_PARAM]: appId,
     [SPACE_FULL_SCREEN_PARAM]: fullScreen ? appId : undefined,
   });
 }
+
+/**
+ * Text New session adds after the message it already holds; with none, it takes `prompt`. A
+ * space's later Reply uses it so the viewer's edits to the message stay.
+ */
+export const PROMPT_APPEND_PARAM = "prompt_append";
 
 /** New session with the composer prefilled; the viewer still chooses where it runs and starts it. */
 export function spaceNewSessionUrl(prompt: string): string {
