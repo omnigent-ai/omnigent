@@ -1,4 +1,4 @@
-// How the ticket board splits into swim lanes: one row per requester, assignee or kind,
+// How the ticket board splits into swim lanes: one row per owner, assignee or kind,
 // across the usual stage columns. Remembered per person and project, and carried in the link.
 
 import { useEffect, useState } from "react";
@@ -7,12 +7,15 @@ import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { needsWhom } from "./ticketWaitingOn";
 import { personFirstName } from "./TicketActor";
 
-export const BOARD_GROUPINGS = ["none", "requester", "assignee", "kind"] as const;
+export const BOARD_GROUPINGS = ["none", "owner", "assignee", "kind"] as const;
 export type BoardGrouping = (typeof BOARD_GROUPINGS)[number];
+
+/** Saved choices and links from before Owner replaced Requester. They now mean Owner. */
+const RENAMED_GROUPINGS = new Map<string, BoardGrouping>([["requester", "owner"]]);
 
 export const GROUPING_LABELS: Record<BoardGrouping, string> = {
   none: "None",
-  requester: "Requester",
+  owner: "Owner",
   assignee: "Assignee",
   kind: "Kind",
 };
@@ -24,7 +27,7 @@ export const GROUP_PARAM = "group";
 export const OPEN_LANE_LIMIT = 8;
 
 const NO_VALUE_LABELS: Record<Exclude<BoardGrouping, "none">, string> = {
-  requester: "No requester",
+  owner: "No owner",
   assignee: "Unassigned",
   kind: "No kind",
 };
@@ -53,14 +56,18 @@ export function ticketLane(
   grouping: Exclude<BoardGrouping, "none">,
   viewerId: string | null,
 ): Omit<BoardLane, "tickets" | "needsViewer"> {
-  if (grouping === "requester") {
-    const requester = ticket.requested_by?.trim();
-    if (requester?.startsWith("github:")) {
-      return { key: requester, label: `GitHub: ${requester.slice(7)}`, userId: null, empty: false };
+  if (grouping === "owner") {
+    // The person the ticket was handed to, or else its requester. This matches the server's
+    // `owner_id`.
+    const owner = (ticket.owner_id ?? ticket.requested_by)?.trim();
+    if (owner?.startsWith("github:")) {
+      return { key: owner, label: `GitHub: ${owner.slice(7)}`, userId: null, empty: false };
     }
-    if (requester) {
-      const label = requester === viewerId ? "You" : personFirstName(requester);
-      return { key: requester, label, userId: requester, empty: false };
+    if (owner) {
+      // Sign-in IDs match in any letter case, as on the server.
+      const key = owner.toLowerCase();
+      const label = key === viewerId?.toLowerCase() ? "You" : personFirstName(owner);
+      return { key, label, userId: owner, empty: false };
     }
   } else {
     const value = labelValue(ticket, grouping);
@@ -101,6 +108,8 @@ function groupingKey(projectId: string) {
 }
 
 function parseGrouping(value: string | null | undefined): BoardGrouping | null {
+  const renamed = value ? RENAMED_GROUPINGS.get(value) : undefined;
+  if (renamed) return renamed;
   return BOARD_GROUPINGS.includes(value as BoardGrouping) ? (value as BoardGrouping) : null;
 }
 

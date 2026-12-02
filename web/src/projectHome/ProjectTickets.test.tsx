@@ -588,7 +588,7 @@ describe("Project ticket board", () => {
     }));
     renderBoard(
       <ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />,
-      "/?group=requester",
+      "/?group=owner",
     );
     // The completed column starts collapsed, as on the ungrouped board.
     const expand = await screen.findByRole("button", { name: "Expand Done" });
@@ -613,7 +613,7 @@ describe("Project ticket board", () => {
     expect(screen.getByRole("button", { name: "Expand Open" })).toBeInTheDocument();
   });
 
-  it("groups the board into swim lanes by requester, and remembers the choice", async () => {
+  it("groups the board into swim lanes by owner, and remembers the choice", async () => {
     const user = userEvent.setup();
     const other: ProjectTicket = {
       ...ticket,
@@ -634,19 +634,57 @@ describe("Project ticket board", () => {
     expect(screen.queryByTestId("ticket-board-lanes")).toBeNull();
 
     await user.click(screen.getByTestId("ticket-board-group"));
-    await user.click(await screen.findByRole("menuitemradio", { name: "Requester" }));
+    expect(screen.queryByRole("menuitemradio", { name: "Requester" })).toBeNull();
+    await user.click(await screen.findByRole("menuitemradio", { name: "Owner" }));
 
     const lanes = await screen.findAllByTestId("ticket-board-lane");
     expect(lanes.map((lane) => lane.getAttribute("aria-label"))).toEqual(["Ann lane", "Bob lane"]);
     expect(
       within(lanes[0]!).getByRole("link", { name: "Open ticket: Fix the lane counts" }),
     ).toBeInTheDocument();
-    expect(screen.getByTestId("ticket-board-group")).toHaveAccessibleName("Group: Requester");
-    expect(localStorage.getItem("omnigent.ticketBoard.group.project")).toBe("requester");
+    expect(screen.getByTestId("ticket-board-group")).toHaveAccessibleName("Group: Owner");
+    expect(localStorage.getItem("omnigent.ticketBoard.group.project")).toBe("owner");
 
     // A lane folds to its heading.
     await user.click(within(lanes[0]!).getByRole("button", { name: /Ann/ }));
     expect(within(lanes[0]!).queryByRole("link")).toBeNull();
+  });
+
+  it("moves a handed-over ticket to its owner's lane", async () => {
+    const other: ProjectTicket = {
+      ...ticket,
+      id: "other",
+      title: "Fix the lane counts",
+      labels: [],
+      requested_by: "ann.lee@example.com",
+      owner_id: "bob.ray@example.com",
+    };
+    ticket = { ...ticket, labels: [], requested_by: "ann.lee@example.com" };
+    vi.mocked(api.listTickets).mockImplementation(async (_projectId, options) => ({
+      data: [ticket, other].filter((item) => item.stage_id === options?.stage_id),
+      has_more: false,
+      last_id: null,
+    }));
+    renderBoard(
+      <ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />,
+      "/?group=owner",
+    );
+    const lanes = await screen.findAllByTestId("ticket-board-lane");
+    expect(lanes.map((lane) => lane.getAttribute("aria-label"))).toEqual(["Ann lane", "Bob lane"]);
+    expect(
+      within(lanes[1]!).getByRole("link", { name: "Open ticket: Fix the lane counts" }),
+    ).toBeInTheDocument();
+  });
+
+  it.each([
+    ["a saved choice", "/"],
+    ["a link", "/?group=requester"],
+  ])("reads %s to group by requester as grouping by owner", async (_name, entry) => {
+    if (entry === "/") localStorage.setItem("omnigent.ticketBoard.group.project", "requester");
+    ticket = { ...ticket, labels: [], requested_by: "ann.lee@example.com" };
+    renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />, entry);
+    expect(await screen.findByTestId("ticket-board-lane")).toHaveAccessibleName("Ann lane");
+    expect(screen.getByTestId("ticket-board-group")).toHaveAccessibleName("Group: Owner");
   });
 
   it("marks lane counts with + while a stage has more to load", async () => {

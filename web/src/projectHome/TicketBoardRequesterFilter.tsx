@@ -81,7 +81,7 @@ export function TicketBoardRequesterFilter({
       <RequesterFilterChips mine={mine} onChange={onChange} needsYou={needsYou} stalled={stalled} />
     );
   return (
-    <ButtonGroup aria-label="Filter tickets by requester" data-testid="ticket-requester-filter">
+    <ButtonGroup aria-label="Filter tickets by owner" data-testid="ticket-requester-filter">
       {options.map((option) => (
         <Button
           key={option.label}
@@ -125,7 +125,7 @@ function RequesterFilterChips({
   return (
     <div
       role="group"
-      aria-label="Filter tickets by requester"
+      aria-label="Filter tickets by owner"
       data-testid="ticket-requester-filter"
       className="flex items-center gap-1.5"
     >

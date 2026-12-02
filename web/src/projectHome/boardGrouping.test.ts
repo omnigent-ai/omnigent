@@ -19,24 +19,43 @@ function ticket(id: string, fields: Partial<ProjectTicket> = {}): ProjectTicket 
 }
 
 describe("ticketLane", () => {
-  it("names requesters, GitHub imports and missing values", () => {
+  it("names owners, GitHub imports and missing values", () => {
     expect(
-      ticketLane(ticket("a", { requested_by: "ann.lee@example.com" }), "requester", null),
+      ticketLane(ticket("a", { requested_by: "ann.lee@example.com" }), "owner", null),
     ).toMatchObject({ key: "ann.lee@example.com", label: "Ann", userId: "ann.lee@example.com" });
     expect(
       ticketLane(
         ticket("b", { requested_by: "ann.lee@example.com" }),
-        "requester",
+        "owner",
         "ann.lee@example.com",
       ).label,
     ).toBe("You");
-    expect(ticketLane(ticket("c", { requested_by: "github:octo" }), "requester", null).label).toBe(
+    expect(ticketLane(ticket("c", { requested_by: "github:octo" }), "owner", null).label).toBe(
       "GitHub: octo",
     );
-    expect(ticketLane(ticket("d"), "requester", null)).toMatchObject({
-      label: "No requester",
+    expect(ticketLane(ticket("d"), "owner", null)).toMatchObject({
+      label: "No owner",
       empty: true,
     });
+  });
+
+  it("puts a handed-over ticket in its owner's lane, matching IDs in any letter case", () => {
+    const handed = ticket("a", {
+      requested_by: "ann.lee@example.com",
+      owner_id: "Bob.Ray@example.com",
+    });
+    expect(ticketLane(handed, "owner", null)).toMatchObject({
+      key: "bob.ray@example.com",
+      label: "Bob",
+      userId: "Bob.Ray@example.com",
+    });
+    expect(ticketLane(handed, "owner", "bob.ray@example.com").label).toBe("You");
+    const lanes = boardLanes(
+      [handed, ticket("b", { requested_by: "bob.ray@example.com" })],
+      "owner",
+      null,
+    );
+    expect(lanes.map((lane) => [lane.label, lane.tickets.length])).toEqual([["Bob", 2]]);
   });
 
   it("reads assignee and kind labels, case-insensitively", () => {

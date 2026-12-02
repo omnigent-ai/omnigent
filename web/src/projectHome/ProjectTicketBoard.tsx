@@ -430,7 +430,7 @@ function StageTicketsLoader({
 }
 
 /**
- * Swim lanes: one row per requester, assignee or kind, across the stage columns. Lanes cover
+ * Swim lanes: one row per owner, assignee or kind, across the stage columns. Lanes cover
  * the tickets loaded so far; each stage keeps its own "Load more".
  */
 function GroupedTicketBoard({
@@ -499,7 +499,7 @@ function GroupedTicketBoard({
     }
   });
   // Lanes form from the open columns only, so finished work in a collapsed column doesn't
-  // add a lane for everyone who once asked for something.
+  // add a lane for everyone who ever owned something.
   const isStrip = (stage: TicketStage) => !phoneStageId && collapsedStageIds.has(stage.id);
   const openStages = shownStages.filter((stage) => !isStrip(stage));
   const stripStages = shownStages.filter(isStrip);
