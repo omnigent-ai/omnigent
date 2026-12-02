@@ -1017,12 +1017,11 @@ def test_reply_pagination_cap_and_fingerprint(store: SqlAlchemyCommentStore) -> 
 
 
 @pytest.mark.parametrize("body", ["", " \n", "é" * 6001], ids=["empty", "blank", "oversized"])
-def test_reply_body_bounds(store: SqlAlchemyCommentStore, body: str) -> None:
+def test_reply_body_bounds(body: str) -> None:
     from omnigent.stores.comment_store import validate_reply_body
 
     with pytest.raises(ValueError, match="12,000"):
         validate_reply_body(body)
-    assert store.list_replies("1" * 32, "2" * 32) == ([], None)
 
 
 def test_reply_scoping_and_cleanup(store: SqlAlchemyCommentStore) -> None:

@@ -393,7 +393,7 @@ async def test_send_comments_includes_thread(
     assert response.status_code == 200
     message = response.json()["formatted_message"]
     assert f"reply_to_comment(comment_id='{parent.id}'" in message
-    assert "(1 earlier replies omitted; call list_comments)" in message
+    assert "(1 earlier replies omitted; only the latest 20 are available)" in message
     assert "Old reply 0\n" not in message
     assert "User (a@example.test): Could you explain?\n    Second line" in message
     assert "Agent: It preserves order" in message

@@ -25,7 +25,7 @@ READER = "reader@example.test"
 
 
 async def test_reply_routes_permissions_and_pagination(
-    auth_client: httpx.AsyncClient, db_uri: str
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session_id = _seed_session_with_grants(
         db_uri, {OWNER: LEVEL_OWNER, EDITOR: LEVEL_EDIT, READER: LEVEL_READ}
@@ -52,32 +52,34 @@ async def test_reply_routes_permissions_and_pagination(
     assert (await auth_client.post(base, headers=reader, json={"body": "No"})).status_code == 403
     assert (await auth_client.delete(f"{base}/{reply['id']}", headers=reader)).status_code == 403
     assert (await auth_client.delete(f"{base}/{reply['id']}", headers=editor)).status_code == 403
-    for body in ("", " ", "é" * 6001):
-        response = await auth_client.post(base, headers=owner, json={"body": body})
-        assert response.status_code == 400
-        assert "12,000" in response.text
+    # Store tests own the body matrix and the real cap; this checks their HTTP mapping.
+    response = await auth_client.post(base, headers=owner, json={"body": "é" * 6001})
+    assert response.status_code == 400 and "12,000" in response.text
     assert (await auth_client.get(base + "?after_created_at=1", headers=owner)).status_code == 400
-    for index in range(199):
+    for index in range(3):
         store.add_reply(comment.id, session_id, f"Answer {index}")
+    monkeypatch.setattr(
+        "omnigent.stores.comment_store.sqlalchemy_store.MAX_REPLIES_PER_COMMENT", 4
+    )
     response = await auth_client.post(base, headers=owner, json={"body": "Full"})
     assert response.status_code == 409
-    response = await auth_client.get(base + "?limit=100", headers=reader)
-    assert len(response.json()["replies"]) == 100
+    response = await auth_client.get(base + "?limit=2", headers=reader)
+    assert len(response.json()["replies"]) == 2
     cursor = response.json()["next_cursor"]
     response = await auth_client.get(
         base,
         headers=reader,
-        params={"after_created_at": cursor["created_at"], "after_id": cursor["id"], "limit": 100},
+        params={"after_created_at": cursor["created_at"], "after_id": cursor["id"], "limit": 2},
     )
-    assert len(response.json()["replies"]) == 100 and response.json()["next_cursor"] is None
+    assert len(response.json()["replies"]) == 2 and response.json()["next_cursor"] is None
     listed = (await auth_client.get(f"/v1/sessions/{session_id}/comments", headers=reader)).json()
-    assert listed[0]["reply_count"] == 200
+    assert listed[0]["reply_count"] == 4
     patched = await auth_client.patch(
         f"/v1/sessions/{session_id}/comments/{comment.id}",
         headers=editor,
         json={"status": "addressed"},
     )
-    assert patched.json()["reply_count"] == 200
+    assert patched.json()["reply_count"] == 4
     assert patched.json()["last_reply"] == listed[0]["last_reply"]
     descending = await auth_client.get(base, headers=reader, params={"order": "desc", "limit": 1})
     assert descending.json()["replies"][0]["id"] == response.json()["replies"][-1]["id"]
@@ -89,13 +91,15 @@ async def test_reply_routes_permissions_and_pagination(
     assert (await auth_client.delete(f"{base}/{reply['id']}", headers=owner)).json() == {
         "deleted": True
     }
+    survivor = response.json()["replies"][-1]["id"]
     other = _seed_session_with_grants(db_uri, {OWNER: LEVEL_OWNER})
     wrong = f"/v1/sessions/{other}/comments/{comment.id}/replies"
     assert (await auth_client.get(wrong, headers=owner)).status_code == 404
     assert (
         await auth_client.post(wrong, headers=owner, json={"body": "Wrong"})
     ).status_code == 404
-    assert (await auth_client.delete(f"{wrong}/{reply['id']}", headers=owner)).status_code == 404
+    assert (await auth_client.delete(f"{wrong}/{survivor}", headers=owner)).status_code == 404
+    assert store.get_reply(comment.id, session_id, survivor) is not None
 
 
 async def test_agent_reply_requires_matching_runner_origin(

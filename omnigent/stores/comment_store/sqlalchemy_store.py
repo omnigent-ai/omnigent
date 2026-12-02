@@ -565,7 +565,6 @@ def delete_conversation_replies(
     conversation_id: str,
 ) -> None:
     """Remove a conversation's replies in bounded primary-key prefix transactions."""
-    # Each transaction deletes at most one bounded primary-key prefix page.
     while True:
 
         def remove_batch(session: Session) -> int:
@@ -589,6 +588,7 @@ def delete_conversation_replies(
                         )
                     ),
                 )
+                # A concurrent drain removed these rows first; stop rather than spin.
                 if result.rowcount == 0:
                     return 0
             return len(keys)

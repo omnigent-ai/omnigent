@@ -70,7 +70,11 @@ def _format_message(
                 )
                 omitted = c.reply_count - len(thread)
                 if omitted > 0:
-                    lines.append(f"  ({omitted} earlier replies omitted; call list_comments)")
+                    # list_comments returns this same window, so no tool reaches older replies.
+                    lines.append(
+                        f"  ({omitted} earlier replies omitted; only the latest "
+                        f"{len(thread)} are available)"
+                    )
                 for reply in thread:
                     label = "Agent" if reply.author_kind == "agent" else "User"
                     if reply.created_by is not None:
