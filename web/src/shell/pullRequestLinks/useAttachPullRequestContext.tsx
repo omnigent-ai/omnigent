@@ -47,6 +47,8 @@ export interface AttachPullRequestContextOptions {
   conversations?: readonly Conversation[];
   /** Offer GitHub's suggestions; on by default. */
   suggestions?: boolean;
+  /** Look up a typed link's PR before linking it, to show it; on by default. */
+  preview?: boolean;
 }
 
 export interface AttachPullRequestContextResult {
@@ -73,6 +75,7 @@ export function useAttachPullRequestContext(
     draft,
     conversations,
     suggestions: offerSuggestions = true,
+    preview: offerPreview = true,
   }: AttachPullRequestContextOptions,
 ): AttachPullRequestContextResult {
   const attempt = usePullRequestAttachStore((state) => state.attempts[sessionId]);
@@ -133,7 +136,7 @@ export function useAttachPullRequestContext(
   );
   const loadedSuggestions = suggestions.status === "ready" ? suggestions.suggestions : null;
   // A typed link the host looks up shows the PR before linking.
-  const preview = usePullRequestPreview(draft, open, sessionId);
+  const preview = usePullRequestPreview(draft, open && offerPreview, sessionId);
   const previewed = preview.status === "ready" ? preview.preview : null;
 
   const intents = useSessionPullRequestIntentStore((store) => store.bySession[sessionId]);

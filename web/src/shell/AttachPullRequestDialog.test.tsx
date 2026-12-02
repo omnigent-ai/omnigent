@@ -907,6 +907,12 @@ describe("the empty Pull Requests list's inline Link a PR", () => {
   }
 
   it("links a typed number in place, in one step, as the picker does", async () => {
+    // A host account with GitHub suggestions on offer, which the field doesn't show or read.
+    signInHost();
+    const githubQuery = installFastTrackShell({
+      ok: true,
+      data: { repository: [suggestion(30, "Speed up search")] },
+    });
     state.attach.mockResolvedValue({
       ...state.info,
       selected_pr_url: "https://github.com/acme/app/pull/42",
@@ -928,6 +934,9 @@ describe("the empty Pull Requests list's inline Link a PR", () => {
     });
     expect(state.toast).toHaveBeenCalledWith("Linked acme/app#42");
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(githubQuery.mock.calls.map(([operation]) => operation)).not.toContain(
+      "pull_request_suggestions",
+    );
   });
 
   it("links a pasted link with the Link button, and ignores a repeat while it's pending", async () => {

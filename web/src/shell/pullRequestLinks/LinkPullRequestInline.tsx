@@ -41,7 +41,9 @@ function LinkPullRequestForm({ sessionId, onDone }: { sessionId: string; onDone:
   const { copy, context, resolveInput } = useAttachPullRequestContext(sessionId, {
     open: true,
     draft,
+    // The field shows neither, so it reads neither: a pasted link links without a lookup first.
     suggestions: false,
+    preview: false,
   });
   // A typed number waiting on the workspace's remotes offers nothing, not even a fuzzy match.
   const waitingForRemote = attachPullRequestWaitsForRemote(draft, context);

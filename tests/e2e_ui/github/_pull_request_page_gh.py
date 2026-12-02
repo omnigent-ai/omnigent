@@ -61,8 +61,8 @@ if args[:2] == ["auth", "status"]:
 # A write runs as the active account, so the host reads its token first.
 if args[:2] == ["auth", "token"]:
     finish(0, text="gho_example_token\n")
-# Without a number, ``gh pr view`` reads the branch's PR, and fails as gh does without one.
-branch_view = args[:2] == ["pr", "view"] and (args[2:3] == [] or args[2].startswith("-"))
+# The host reads the branch's PR as ``gh pr view --json <fields>``; gh fails it without one.
+branch_view = args[:3] == ["pr", "view", "--json"] and len(args) == 4
 if branch_view and not on_branch():
     finish(1, err="no pull requests found for branch")
 if args[:2] == ["pr", "view"]:
@@ -71,10 +71,11 @@ if args[:2] == ["pr", "view"]:
     answer({name: pr[name] for name in fields if name in pr})
 # With no PR on the branch, the host looks for one by the checkout's commit, and checks it
 # can reach the repository at all.
-commit_lookup = any(re.fullmatch(rf"repos/{repo}/commits/\w+/pulls", a) for a in args)
+commit_pulls = rf"repos/{repo}/commits/[0-9a-f]{{40}}/pulls"
+commit_lookup = len(args) == 2 and re.fullmatch(commit_pulls, args[1])
 if args[:1] == ["api"] and commit_lookup and not on_branch():
     answer([])
-if args[:2] == ["repo", "view"] and not on_branch():
+if args == ["repo", "view", "--json", "nameWithOwner,url"] and not on_branch():
     answer({"nameWithOwner": repo, "url": f"https://github.com/{repo}"})
 if args[:2] == ["pr", "ready"]:
     state["draft"] = "--undo" in args
