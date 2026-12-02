@@ -1139,6 +1139,37 @@ describe("Regression sentinel", () => {
     expect(writes).toHaveLength(0);
   });
 
+  it.each([
+    ["Measure now", "guarding", "measure_now", {}, false],
+    ["Guard again", "done", "control_guard", { command: "resume" }, false],
+    ["Pause", "guarding", "control_guard", { command: "pause" }, false],
+    ["Resume", "paused", "control_guard", { command: "resume" }, false],
+    ["Stop", "guarding", "control_guard", { command: "stop" }, true],
+  ])("wires %s to its action", async (label, stage, action, params, confirm) => {
+    const { ready, load, requests } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage } } });
+    await waitFor(() => expect(button(label)).toBeDefined());
+    button(label)?.click();
+    if (confirm) {
+      expect(requests).toHaveLength(0);
+      await waitFor(() =>
+        expect(document.body.textContent).toContain("Stop guarding this metric?"),
+      );
+      expect(requests).toHaveLength(0);
+      button("Stop")?.click();
+    }
+    expect(
+      requests.map(({ action: name, params: sent }) => ({ action: name, params: sent })),
+    ).toEqual([{ action, params }]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        action === "measure_now" ? "Measure now (pending)" : "Update guard (pending)",
+      ),
+    );
+    expect(requests).toHaveLength(1);
+  });
+
   it("shows a copied sentinel's resume control and blocks Stop while Pause is pending", async () => {
     const { ready, load } = startSentinel({ request: () => new Promise(() => {}) });
     await waitFor(() => expect(ready()).toBe(true));
