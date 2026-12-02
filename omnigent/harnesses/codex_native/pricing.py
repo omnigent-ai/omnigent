@@ -9,6 +9,7 @@ import shlex
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from omnigent.launch_pricing import LaunchPricingIdentity
@@ -24,8 +25,17 @@ def _provider_authority(value: object) -> bytes | None:
     if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
         return None
     try:
+        definition = {
+            key: item for key, item in value.items() if key != "name" and item is not None
+        }
+        for key in (
+            "requires_openai_auth",
+            "supports_websockets",
+            "supports_standalone_web_search",
+        ):
+            definition.setdefault(key, False)
         return json.dumps(
-            {key: item for key, item in value.items() if key != "name" and item is not None},
+            definition,
             allow_nan=False,
             sort_keys=True,
             separators=(",", ":"),
@@ -82,7 +92,9 @@ class NativeCodexPricingCandidate:
             _logger.warning("Native launch pricing candidate is unavailable")
             return None
 
-    def matching_config(self, config: Mapping[str, object]) -> LaunchPricingIdentity | None:
+    def matching_config(
+        self, config: Mapping[str, object], *, launch_cwd: Path | None = None
+    ) -> LaunchPricingIdentity | None:
         """Match the owned app-server's startup config; this does not attest a thread."""
         if config.get("model_provider") != self.provider_id:
             return None
@@ -90,9 +102,33 @@ class NativeCodexPricingCandidate:
         if not isinstance(definitions, dict):
             return None
         authority = _provider_authority(definitions.get(self.provider_id))
-        if authority is None or not hmac.compare_digest(authority, self._authority):
+        if authority is None:
             return None
-        return self.identity
+        if hmac.compare_digest(authority, self._authority):
+            return self.identity
+        if launch_cwd is None:
+            return None
+        from omnigent.spec.types import RetryPolicy
+
+        expected = json.loads(self._authority)
+        policy = RetryPolicy()
+        expected["request_max_retries"] = policy.max_retries
+        expected["stream_max_retries"] = policy.max_retries
+        if policy.timeout_per_request_s is not None:
+            expected["stream_idle_timeout_ms"] = int(policy.timeout_per_request_s * 1000)
+        auth = expected.get("auth")
+        if not isinstance(auth, dict):
+            return None
+        try:
+            auth.setdefault("cwd", str(launch_cwd.resolve()))
+        except (OSError, RuntimeError):
+            return None
+        materialized = _provider_authority(expected)
+        return (
+            self.identity
+            if materialized is not None and hmac.compare_digest(authority, materialized)
+            else None
+        )
 
 
 class _OwnedProcess(Protocol):

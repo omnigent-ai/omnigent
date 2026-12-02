@@ -3133,7 +3133,9 @@ class CodexNativeAppServer:
         result = response.get("result")
         config = result.get("config") if isinstance(result, dict) else None
         if candidate is not None and isinstance(config, dict):
-            self.connected_pricing_candidate = candidate.matching_config(config)
+            self.connected_pricing_candidate = candidate.matching_config(
+                config, launch_cwd=self.cwd
+            )
             if (
                 self.connected_pricing_candidate is not None
                 and self.proc is not None
