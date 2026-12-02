@@ -17,6 +17,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.db_models import SqlProjectShare, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -274,13 +275,35 @@ def test_a_factory_project_needs_the_flag_and_the_opt_in(db_uri: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("residual_shares", [0, 200, 201])
 async def test_a_large_board_is_removed_over_retries_before_its_project(
-    client_for: Any, db_uri: str, beta_doc_kind: str, monkeypatch: pytest.MonkeyPatch
+    client_for: Any,
+    db_uri: str,
+    beta_doc_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    residual_shares: int,
 ) -> None:
     monkeypatch.setattr(runtime_module, "PROJECT_DELETE_MAX_BATCHES", 1)
-    _, client = client_for("factory")
+    app, client = client_for("factory")
     project_id = await _create_project(client)
     _seed(db_uri, project_id, namespace="on")
+    if residual_shares:
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.insert(SqlProjectShare),
+                [
+                    {
+                        "workspace_id": current_workspace_id(),
+                        "project_id": project_id,
+                        "user_id": f"member-{index}@example.com",
+                        "level": LEVEL_EDIT,
+                        "created_at": 0,
+                    }
+                    for index in range(residual_shares - 1)
+                ],
+            )
+        # A supported provider change leaves grants from the former SQL provider.
+        monkeypatch.setattr(app.state.factory, "_access_provider", DefaultProjectAccessProvider())
     tickets = SqlAlchemyProjectTicketStore(db_uri)
     for index in range(150):
         tickets.create_ticket(
@@ -292,7 +315,14 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
     assert first.status_code == 409
     assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
     second = await client.delete(f"/v1/projects/{project_id}")
-    assert second.status_code == 200
+    if residual_shares:
+        assert second.status_code == 409, second.text
+        assert _factory_rows(db_uri, project_id)["project_shares"] == residual_shares - 200
+        assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
+        final = await client.delete(f"/v1/projects/{project_id}")
+        assert final.status_code == 200, final.text
+    else:
+        assert second.status_code == 200, second.text
     assert all(
         count == 0
         for table, count in _factory_rows(db_uri, project_id).items()
