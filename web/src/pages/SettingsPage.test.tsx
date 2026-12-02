@@ -2685,9 +2685,8 @@ describe("SettingsPage", () => {
     expect(screen.queryByTestId("archived-row")).toBeNull();
 
     // The search narrows within a picked project, and the message says so.
-    fireEvent.change(screen.getByTestId("archived-project-filter"), {
-      target: { value: "project:Alpha" },
-    });
+    fireEvent.click(screen.getByTestId("archived-project-filter"));
+    fireEvent.click(screen.getByTestId("archived-project-option-Alpha"));
     expect(
       screen.getByText("No archived sessions in this project match “zebra”."),
     ).toBeInTheDocument();
@@ -2701,7 +2700,8 @@ describe("SettingsPage", () => {
     expect(screen.getAllByTestId("archived-row")).toHaveLength(1);
 
     // Clearing applies at once, without waiting on the debounce.
-    fireEvent.change(screen.getByTestId("archived-project-filter"), { target: { value: "all" } });
+    fireEvent.click(screen.getByTestId("archived-project-filter"));
+    fireEvent.click(screen.getByRole("option", { name: "All projects" }));
     fireEvent.change(search, { target: { value: "" } });
     expect(mocks.conversationSearch).toHaveBeenLastCalledWith("");
     expect(screen.getAllByTestId("archived-row")).toHaveLength(2);
