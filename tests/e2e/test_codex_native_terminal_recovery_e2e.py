@@ -120,6 +120,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
     request_contexts = []
     session_id = None
     store = None
+    stack = None
 
     def current_context():
         assert store is not None and session_id is not None
@@ -214,7 +215,12 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                     },
                 )
                 assert terminal.status_code == 200, terminal.text
-                bridge_dir = stack.runner_home / ".omnigent" / "codex-native" / session_id
+                bridge_dir = (
+                    stack.runner_home
+                    / ".omnigent"
+                    / "codex-native"
+                    / bridge_dir_for_bridge_id(session_id).name
+                )
                 state = _wait_for(lambda: read_bridge_state(bridge_dir), "fresh TUI thread")
                 assert current_context() is None, "a thread ID must not fabricate a zero baseline"
                 original_pid = _app_server_pid(state.socket_path)
@@ -293,6 +299,11 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                 record_property("native_first_entrypoint", first_entrypoint)
                 record_property("native_first_request_contexts", json.dumps(request_contexts))
                 record_property("native_fresh_tui_observations", json.dumps(observations))
+    except AssertionError:
+        if stack is not None:
+            record_property("native_first_stack_logs", stack.log_tail())
+        record_property("native_first_request_contexts", json.dumps(request_contexts))
+        raise
     finally:
         gateway.shutdown()
         gateway.server_close()
