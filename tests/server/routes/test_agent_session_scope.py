@@ -186,6 +186,20 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled
             )
         ) == set(children.values())
 
+    conversations.set_session_usage(parent.id, {"total_cost_usd": 1.0})
+    conversations.set_session_usage(children[parent.project_id], {"total_cost_usd": 2.0})
+    conversations.set_session_usage(hidden_child, {"total_cost_usd": 4.0})
+    cost_path = f"/v1/sessions/{parent.id}/agent_costs"
+    for headers, expected_ids, total in (
+        (agent, {parent.id, children[parent.project_id]}, 3.0),
+        (_as_user(ALICE), {parent.id, *children.values()}, 7.0),
+    ):
+        response = await client.get(cost_path, headers=headers)
+        assert response.status_code == 200, response.text
+        costs = {row["id"]: row["cost_usd"] for row in response.json()["data"]}
+        assert set(costs) == expected_ids
+        assert costs[parent.id] == total
+
     from omnigent.runtime import session_stream
     from omnigent.server.routes.sessions import routes_events
     from tests.server.integration.test_sessions_permissions import _end_stream_via_close
