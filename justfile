@@ -44,6 +44,7 @@ _ensure-omnidev:
     #!/usr/bin/env bash
     set -euo pipefail
     untracked() { git ls-files --others --exclude-standard -- dev/omnidev; }
+    reported_id() { omnidev --source-id 2>/dev/null | sed -n "s/^omnidev-source-id //p"; }
     if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         # Outside a git checkout there is nothing to compare, so keep an installed binary.
         if command -v omnidev >/dev/null 2>&1; then exit 0; fi
@@ -55,14 +56,14 @@ _ensure-omnidev:
         source_id=""
     fi
     if [ -n "$source_id" ] && command -v omnidev >/dev/null 2>&1 \
-        && [ "$(omnidev --source-id 2>/dev/null)" = "$source_id" ]; then exit 0; fi
+        && [ "$(reported_id)" = "$source_id" ]; then exit 0; fi
     echo "omnidev is missing or was built from other source (an older version or another checkout); reinstalling…"
     OMNIDEV_SOURCE_ID=$source_id just _install-omnidev
     hash -r  # the check above may have cached the path of an older omnidev
-    if [ -n "$source_id" ] && [ "$(omnidev --source-id 2>/dev/null)" != "$source_id" ]; then
+    if [ -n "$source_id" ] && [ "$(reported_id)" != "$source_id" ]; then
         if binary=$(command -v omnidev); then
-            echo "error: $binary on PATH shadows the omnidev that cargo just installed;" \
-                "remove it or put cargo's bin dir first" >&2
+            echo "error: $binary still isn't this checkout's build after reinstalling (another omnidev" \
+                "earlier on PATH, or the new build fails to start); check with: omnidev --source-id" >&2
         else
             echo "error: cargo installed omnidev, but cargo's bin dir is not on PATH" >&2
         fi

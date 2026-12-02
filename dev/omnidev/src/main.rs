@@ -166,7 +166,11 @@ struct RunArgs {
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.source_id {
-        println!("{}", option_env!("OMNIDEV_SOURCE_ID").unwrap_or_default());
+        // Marked so the justfile can pick it out of any other output a dev build prints.
+        println!(
+            "omnidev-source-id {}",
+            option_env!("OMNIDEV_SOURCE_ID").unwrap_or_default()
+        );
         return Ok(());
     }
 
