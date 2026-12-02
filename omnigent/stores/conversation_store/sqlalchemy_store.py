@@ -3243,6 +3243,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         before: str | None = None,
         order: str = "asc",
         type: str | None = None,
+        *,
+        before_position: int | None = None,
     ) -> PagedList[ConversationItem]:
         """
         List items in a conversation with cursor-based pagination.
@@ -3260,6 +3262,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param type: Optional item type filter. When provided, only items
             with this type are returned, e.g. ``"compaction"``. ``None``
             means return all types.
+        :param before_position: Exclusive transcript position bound captured by a turn event.
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
         """
@@ -3293,6 +3296,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
                 )
             )
+            if before_position is not None:
+                stmt = stmt.where(SqlConversationItem.position < before_position)
             if type is not None:
                 stmt = stmt.where(SqlConversationItem.type == encode_item_type(type))
             if after:

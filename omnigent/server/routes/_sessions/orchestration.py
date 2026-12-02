@@ -11359,7 +11359,7 @@ async def _relay_runner_stream_once(
 
                         router = get_runner_router()
                         owner_id = router.runner_owner(runner_id) if router and runner_id else None
-                        notify_stored_turn_end(
+                        await notify_stored_turn_end(
                             session_id, _turn_status, conversation_store, owner_id=owner_id
                         )
                         _latency_ms: float | None = None

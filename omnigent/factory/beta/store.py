@@ -521,12 +521,15 @@ class SqlAlchemyBetaFactoryStore:
         session_id: str,
         message_id: str,
         status: str,
+        *,
+        generation: int,
     ) -> bool:
         """Mark a session once per latest user message, evicting the oldest at 500.
 
         The caller checks the event owner's flag first. This operation asks the
         project's gate, so the hook does not depend on the account of the thread it runs on.
         The kind counter serializes eviction and insertion across workers.
+        ``generation`` is the captured exclusive transcript position; older events are ignored.
         """
         project = _project(project_id)
         if not self._gate(project):
@@ -551,7 +554,10 @@ class SqlAlchemyBetaFactoryStore:
                 select(type_coerce(table.payload, LargeBinary)).where(*pk).with_for_update()
             ).first()
             previous = _opened(found[0]) if found is not None else None
-            if previous is not None and previous.get("message_id") == message_id:
+            if previous is not None and (
+                previous.get("message_id") == message_id
+                or previous.get("generation", -1) >= generation
+            ):
                 return False
             bucket = ("doc", workspace, scope, spec.code)
             if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
@@ -576,7 +582,13 @@ class SqlAlchemyBetaFactoryStore:
                         delete(table).where(*_doc_pk(workspace, scope, spec.code, oldest.doc_key))
                     )
                     self._count(session, workspace, scope, spec, -1, now)
-            payload = {"v": 1, "project_id": project, "message_id": message_id, "status": status}
+            payload = {
+                "v": 1,
+                "project_id": project,
+                "message_id": message_id,
+                "status": status,
+                "generation": generation,
+            }
             self._upsert(session, workspace, scope, spec, key, now, lambda _: payload)
             return True
 

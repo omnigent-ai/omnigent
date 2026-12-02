@@ -3115,7 +3115,7 @@ def register_events_routes(
             # means the turn completed normally; "failed" means it errored.
             # No latency or token deltas are available on this path.
             if status in {"idle", "failed"}:
-                notify_stored_turn_end(
+                await notify_stored_turn_end(
                     session_id,
                     "completed" if status == "idle" else "failed",
                     conversation_store,

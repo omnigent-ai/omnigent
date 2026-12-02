@@ -2,7 +2,8 @@
 
 A feature that reacts to these events registers :class:`SessionHooks`. Until one
 does, the ``notify_*`` call sites return at once and nothing else runs. Once one
-does, each event goes onto a bounded queue that one worker thread drains, so a
+does, turn ends first capture a bounded transcript snapshot off the event loop,
+then each event goes onto a bounded queue that one worker thread drains, so a
 hook can never block or fail the session path: a full queue drops the event, and
 a hook's errors and slow calls are logged, never raised. Each event carries a copy
 of its submitter's context variables, such as the workspace and the acting
@@ -11,6 +12,7 @@ identity, and its hooks run inside that copy.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import logging
 import queue
@@ -48,10 +50,20 @@ class SessionHooks(Protocol):
         """A turn ended, as ``completed``, ``failed``, ``cancelled`` or ``incomplete``."""
         ...
 
+    def capture_turn_end(
+        self, session_id: str, owner_id: str | None, store: ConversationStore
+    ) -> Conversation | None:
+        """Capture the transcript boundary, after checking the owner's feature gate."""
+        ...
+
     def stored_turn_end(
-        self, session_id: str, owner_id: str | None, status: str, store: ConversationStore
+        self,
+        conversation: Conversation,
+        owner_id: str | None,
+        status: str,
+        store: ConversationStore,
     ) -> None:
-        """Check the owner's flag, then load the session on the hook worker."""
+        """Resolve the owner and dispatch a captured turn end on the hook worker."""
         ...
 
 
@@ -110,12 +122,32 @@ def notify_turn_end(conversation: Conversation, owner_id: str | None, status: st
         _submit(lambda hooks: hooks.turn_end(conversation, owner_id, status))
 
 
-def notify_stored_turn_end(
+async def notify_stored_turn_end(
     session_id: str, status: str, store: ConversationStore, *, owner_id: str | None = None
 ) -> None:
-    """Queue a turn end. The worker checks the owner's flag before looking up the session."""
-    if _hooks:
-        _submit(lambda hooks: hooks.stored_turn_end(session_id, owner_id, status, store))
+    """Capture the transcript boundary before queueing callbacks; skip closed gates."""
+    for registered in tuple(_hooks):
+        try:
+            conversation = await asyncio.wait_for(
+                asyncio.to_thread(
+                    thread_handoff_context().run,
+                    registered.capture_turn_end,
+                    session_id,
+                    owner_id,
+                    store,
+                ),
+                timeout=1.0,
+            )
+        except Exception:
+            _logger.exception("Unable to capture turn-end boundary for session %s", session_id)
+            continue
+        if conversation is not None:
+
+            def dispatch(hooks: SessionHooks, target=registered, snapshot=conversation) -> None:
+                if hooks is target:
+                    hooks.stored_turn_end(snapshot, owner_id, status, store)
+
+            _submit(dispatch)
 
 
 def flush_session_hooks(timeout: float = 5.0) -> bool:

@@ -18,14 +18,20 @@ def turn_end(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
     if not runtime.beta_open(project_id):
         return
     sessions = runtime.conversation_store
-    if sessions is None:
+    boundary = event.conversation.next_position
+    if sessions is None or boundary is None:
         return
     after = None
     # The hook reads at most ten pages. If it finds no user message in them,
     # the next turn end tries again.
     for _ in range(10):
         page = sessions.list_items(
-            event.conversation.id, type="message", order="desc", limit=100, after=after
+            event.conversation.id,
+            type="message",
+            order="desc",
+            limit=100,
+            after=after,
+            before_position=boundary,
         )
         for item in page.data:
             if (
@@ -34,7 +40,12 @@ def turn_end(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
                 and (not item.data.is_meta or item.data.user_authored)
             ):
                 runtime.beta.put_attention(
-                    project_id, event.owner_id, event.conversation.id, item.id, event.status
+                    project_id,
+                    event.owner_id,
+                    event.conversation.id,
+                    item.id,
+                    event.status,
+                    generation=boundary,
                 )
                 return
         if not page.has_more or not page.data:

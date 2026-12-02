@@ -186,6 +186,17 @@ async def test_attention_uses_latest_user_message_and_repeated_events_are_noops(
     )
     assert first is not None and first.payload["message_id"] == user.id
     assert first.payload["project_id"] == project
+    # A queued completion retains its transcript boundary even after the next input arrives.
+    next_user = store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="next",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "Next"}]),
+            )
+        ],
+    )[0]
     session_hooks.notify_turn_end(conversation, None, "completed")
     assert session_hooks.flush_session_hooks()
     assert (
@@ -193,6 +204,23 @@ async def test_attention_uses_latest_user_message_and_repeated_events_are_noops(
             app.state.factory.beta.get_user_scope(None), "attention", session_id
         )
         == first
+    )
+    latest = store.get_conversation(session_id)
+    assert latest is not None
+    session_hooks.notify_turn_end(latest, None, "failed")
+    assert session_hooks.flush_session_hooks()
+    second = app.state.factory.beta.get_doc(
+        app.state.factory.beta.get_user_scope(None), "attention", session_id
+    )
+    assert second is not None
+    assert second.payload["message_id"] == next_user.id and second.payload["status"] == "failed"
+    session_hooks.notify_turn_end(conversation, None, "completed")
+    assert session_hooks.flush_session_hooks()
+    assert (
+        app.state.factory.beta.get_doc(
+            app.state.factory.beta.get_user_scope(None), "attention", session_id
+        )
+        == second
     )
 
 
@@ -288,7 +316,7 @@ async def test_stored_turn_end_flag_off_makes_zero_request_path_statements(
     runtime.start_beta_hooks()
     store = SqlAlchemyConversationStore(db_uri)
     with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
-        session_hooks.notify_stored_turn_end(session_id, "completed", store, owner_id=ALICE)
+        await session_hooks.notify_stored_turn_end(session_id, "completed", store, owner_id=ALICE)
         assert session_hooks.flush_session_hooks()
     assert statements == []
     assert asked == [ALICE]
@@ -339,7 +367,9 @@ async def test_stored_turn_end_reads_on_worker_in_owner_account_scope(
     event.listen(engine, "before_cursor_execute", record)
     try:
         with account_authority_scope(None, None):
-            session_hooks.notify_stored_turn_end(session_id, "completed", store, owner_id=ALICE)
+            await session_hooks.notify_stored_turn_end(
+                session_id, "completed", store, owner_id=ALICE
+            )
             assert session_hooks.flush_session_hooks()
     finally:
         event.remove(engine, "before_cursor_execute", record)

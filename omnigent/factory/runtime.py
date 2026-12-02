@@ -426,18 +426,28 @@ class FactoryRuntime:
                 self._cost_callbacks, SessionCostDelta(conversation, owner_id, delta_usd)
             )
 
-    def stored_turn_end(
-        self, session_id: str, owner_id: str | None, status: str, store: ConversationStore
-    ) -> None:
-        """Check the supplied owner's flag before loading the session and its owner."""
+    def capture_turn_end(
+        self, session_id: str, owner_id: str | None, store: ConversationStore
+    ) -> Conversation | None:
+        """Capture the current transcript boundary without entering a callback."""
         if not self._turn_callbacks:
-            return
+            return None
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             if not self._enabled_for(owner_id):
-                return
-            conversation = store.get_conversation(session_id)
-            if conversation is None or conversation.project_id is None:
-                return
+                return None
+            return store.get_conversation(session_id)
+
+    def stored_turn_end(
+        self,
+        conversation: Conversation,
+        owner_id: str | None,
+        status: str,
+        store: ConversationStore,
+    ) -> None:
+        """Resolve the current owner while retaining the captured transcript boundary."""
+        if not self._turn_callbacks or conversation.project_id is None:
+            return
+        with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             owner = store.get_session_owner_authority(
                 conversation.root_conversation_id, owner_only=True
             )

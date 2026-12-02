@@ -232,7 +232,7 @@ async def test_session_hooks_stay_idle_until_a_callback_registers(make: Any, db_
     _, _, session_id = await make("factory", opted_in=True)
     conversation = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     _record_daily_cost(conversation, 0.25, SqlAlchemyConversationStore(db_uri))
-    session_hooks.notify_stored_turn_end(
+    await session_hooks.notify_stored_turn_end(
         session_id, "completed", SqlAlchemyConversationStore(db_uri)
     )
     assert session_hooks._hooks == [] and session_hooks._worker is None
@@ -250,7 +250,7 @@ async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
     conversation = conversations.get_conversation(session_id)
     with recorded_statements(db_uri) as statements:
         _record_daily_cost(conversation, 0.25, conversations)
-        session_hooks.notify_stored_turn_end(
+        await session_hooks.notify_stored_turn_end(
             session_id, "completed", SqlAlchemyConversationStore(db_uri)
         )
         assert session_hooks.flush_session_hooks()
@@ -279,7 +279,7 @@ async def test_failing_slow_or_overflowing_hooks_never_reach_the_caller(
     monkeypatch.setattr(session_hooks, "SLOW_HOOK_SECONDS", 0.0)
     caplog.set_level(logging.WARNING)
     for _ in range(5):
-        session_hooks.notify_stored_turn_end(
+        await session_hooks.notify_stored_turn_end(
             session_id, "failed", SqlAlchemyConversationStore(db_uri)
         )
     release.set()
@@ -401,7 +401,7 @@ async def test_a_hook_event_from_a_shared_read_scope_opens_its_own_session(
         conversation = conversations.get_conversation(session_id)
         assert db_utils._shared_read_sessions.get()
         _record_daily_cost(conversation, 0.25, conversations)
-        session_hooks.notify_stored_turn_end(
+        await session_hooks.notify_stored_turn_end(
             session_id, "completed", SqlAlchemyConversationStore(db_uri)
         )
     assert session_hooks.flush_session_hooks()
@@ -430,7 +430,7 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
             session_id = (await create_test_session(client))["id"]
             SqlAlchemyConversationStore(db_uri).set_conversation_project(session_id, project)
             with recorded_statements(db_uri) as statements:
-                session_hooks.notify_stored_turn_end(
+                await session_hooks.notify_stored_turn_end(
                     session_id, "completed", SqlAlchemyConversationStore(db_uri)
                 )
                 assert session_hooks.flush_session_hooks()

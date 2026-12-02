@@ -27,16 +27,20 @@ def writes(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_repeated_turn_end_keeps_timestamp_and_expiry(
     store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
-    assert store.put_attention(project, "alice", "session", "message1", "completed")
+    assert store.put_attention(project, "alice", "session", "message1", "completed", generation=1)
     first = store.get_doc(_scope(store, "alice"), "attention", "session")
     assert first is not None and first.expires_day == day_of(clock.now) + 30
     clock.now += 86400
-    assert not store.put_attention(project, "alice", "session", "message1", "failed")
+    assert not store.put_attention(project, "alice", "session", "message1", "failed", generation=1)
     assert store.get_doc(_scope(store, "alice"), "attention", "session") == first
-    assert store.put_attention(project, "alice", "session", "message2", "failed")
+    assert store.put_attention(project, "alice", "session", "message2", "failed", generation=2)
     changed = store.get_doc(_scope(store, "alice"), "attention", "session")
     assert changed is not None and changed.payload["message_id"] == "message2"
     assert changed.expires_day == day_of(clock.now) + 30
+    assert not store.put_attention(
+        project, "alice", "session", "message1", "completed", generation=1
+    )
+    assert store.get_doc(_scope(store, "alice"), "attention", "session") == changed
 
 
 def test_cap_evicts_oldest_across_projects_but_not_other_users(
@@ -44,17 +48,17 @@ def test_cap_evicts_oldest_across_projects_but_not_other_users(
 ) -> None:
     other_project = "a" * 32
     for n in range(500):
-        assert store.put_attention(project, "alice", f"session{n}", "m", "completed")
+        assert store.put_attention(project, "alice", f"session{n}", "m", "completed", generation=1)
         if n >= 2:
             clock.now += 1
-    assert store.put_attention(project, "bob", "session0", "m", "completed")
+    assert store.put_attention(project, "bob", "session0", "m", "completed", generation=1)
     # An existing session can be refreshed while the inbox is full.
-    assert store.put_attention(project, "alice", "session0", "new", "completed")
+    assert store.put_attention(project, "alice", "session0", "new", "completed", generation=2)
     clock.now += 1
-    assert store.put_attention(other_project, "alice", "extra", "m", "completed")
+    assert store.put_attention(other_project, "alice", "extra", "m", "completed", generation=1)
     assert store.get_doc(_scope(store, "alice"), "attention", "session1") is None
     assert store.get_doc(_scope(store, "alice"), "attention", "session2") is not None
-    assert store.put_attention(other_project, "alice", "extra2", "m", "completed")
+    assert store.put_attention(other_project, "alice", "extra2", "m", "completed", generation=1)
     assert store.get_doc(_scope(store, "alice"), "attention", "session2") is None
     assert store.get_doc(_scope(store, "alice"), "attention", "session0") is not None
     assert store.get_doc(_scope(store, "bob"), "attention", "session0") is not None
@@ -72,11 +76,11 @@ def test_cap_evicts_oldest_across_projects_but_not_other_users(
 def test_ttl_purge_frees_the_entry(
     store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
-    assert store.put_attention(project, None, "session", "message", "completed")
+    assert store.put_attention(project, None, "session", "message", "completed", generation=1)
     clock.now += 31 * 86400
     assert store._purge_documents() == 1
     assert store.get_doc(_scope(store, None), "attention", "session") is None
-    assert store.put_attention(project, None, "session", "message", "completed")
+    assert store.put_attention(project, None, "session", "message", "completed", generation=1)
 
 
 def test_closed_project_makes_no_attention_statement(
@@ -84,5 +88,7 @@ def test_closed_project_makes_no_attention_statement(
 ) -> None:
     closed.add(project)
     with recorded_statements(engines=[get_or_create_engine(db_uri), store._engine]) as statements:
-        assert not store.put_attention(project, "alice", "session", "message", "completed")
+        assert not store.put_attention(
+            project, "alice", "session", "message", "completed", generation=1
+        )
     assert statements == []
