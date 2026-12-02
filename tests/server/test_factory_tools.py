@@ -199,7 +199,7 @@ async def test_each_tool_takes_the_level_its_service_requires(
         "ticket_get": {"ticket_id": ticket["id"]},
         "ticket_events": {"ticket_id": ticket["id"]},
         "ticket_sessions": {"ticket_id": ticket["id"]},
-        "ticket_related": {"ticket_id": ticket["id"]},
+        "ticket_related": {"ticket_id": ticket["id"], "limit": 1},
         "identity_list": {},
     }
     edits = {
@@ -275,7 +275,7 @@ async def test_the_identity_start_tool_works_like_its_route(
     )
     assert bare.status_code >= 400, bare.text
     stranger = {**agent, RUNNER_TUNNEL_TOKEN_HEADER: f"runner-{uuid.uuid4().hex}"}
-    assert (await _rpc(client, stranger, "tools/list")).status_code == 403
+    assert (await _rpc(client, stranger, "tools/list")).status_code == 404
     assert session_id != started["session_id"]
 
 

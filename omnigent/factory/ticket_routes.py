@@ -272,11 +272,17 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.get(ticket_path + "/related")
     async def related_tickets(
-        request: Request, ticket_id: TicketId, caller: reader
+        request: Request,
+        ticket_id: TicketId,
+        caller: reader,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
     ) -> dict[str, Any]:
-        """The tickets a ticket lists as related that still exist."""
-        related = await run(request, caller, tickets.related_tickets, ticket_id)
-        return {"object": "list", "data": related, "next_cursor": None}
+        """One page of the existing tickets a ticket lists as related."""
+        page = await run(
+            request, caller, tickets.related_tickets, ticket_id, after=after, limit=limit
+        )
+        return _listing(page)
 
     @router.post(ticket_path + "/seen")
     async def mark_seen(

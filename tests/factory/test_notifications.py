@@ -405,7 +405,11 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
     ids=["default-stages", "code-review", "setting"],
 )
 async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
-    board: _Board, review: str, stage_ids: list[str] | None, chosen: str | None
+    board: _Board,
+    review: str,
+    stage_ids: list[str] | None,
+    chosen: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project = board.project()
     board.lead(project)
@@ -448,6 +452,23 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     assert "Ready: commit abc1234." in to_reviewer.text
     assert to_worker.session_id == worker and "One blocking finding." in to_worker.text
     assert [turn.user_id for turn in board.sent.turns] == [EDITOR, EDITOR, OWNER]
+
+    if stage_ids is None:
+        from omnigent.factory import notifications
+
+        monkeypatch.setattr(notifications, "RELAY_LIMIT", 3)
+        board.sent.refused.add(reviewing)
+        board.comment(project, ticket, "Retry after reconnect", by=worker)
+        for _ in range(4):
+            assert await board.worker.run_pass()
+        assert board.states(project, ticket)[-1] == NOTIFICATION_PENDING
+        board.sent.refused.clear()
+        await board.worker.run_pass()
+        assert board.states(project, ticket)[-1] == NOTIFICATION_QUEUED
+        assert "Retry after reconnect" in board.sent.turns[-1].text
+        board.comment(project, ticket, "Budget reached", by=worker)
+        await board.worker.run_pass()
+        assert board.states(project, ticket)[-1] == NOTIFICATION_DIGEST
 
 
 @pytest.mark.asyncio

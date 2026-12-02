@@ -209,7 +209,24 @@ def test_related_tickets_are_bounded_and_read_by_key(
     ticket, other = _file(factory, project), _file(factory, project, "Other")
     gone = uuid.uuid4().hex
     tickets.update_ticket(factory, owner, ticket, related_ids=[other, gone, other])
-    assert [item["id"] for item in tickets.related_tickets(factory, owner, ticket)] == [other]
+    assert [item["id"] for item in tickets.related_tickets(factory, owner, ticket)["data"]] == [
+        other
+    ]
+    more = _file(factory, project, "More")
+    tickets.update_ticket(factory, owner, ticket, related_ids=[other, gone, more])
+    found, cursor, pages = [], None, 0
+    while True:
+        page = tickets.related_tickets(factory, owner, ticket, after=cursor, limit=1)
+        found.extend(item["id"] for item in page["data"])
+        pages += 1
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert pages == 3 and found == sorted([other, more])
+    _refused(
+        lambda: tickets.related_tickets(factory, owner, ticket, after="invalid"),
+        ErrorCode.INVALID_INPUT,
+    )
     for related in ([ticket], ["not-an-id"], [uuid.uuid4().hex for _ in range(33)]):
         _refused(
             lambda related=related: tickets.update_ticket(

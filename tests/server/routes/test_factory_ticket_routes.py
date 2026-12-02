@@ -120,6 +120,18 @@ async def test_the_board_works_through_its_routes(board: Any, db_uri: str) -> No
     await client.patch(ticket, json={"related_ids": [other["id"]]}, headers=AS_ALICE)
     related = _ok(await client.get(f"{ticket}/related", headers=AS_ALICE))["data"]
     assert [item["id"] for item in related] == [other["id"]]
+    await client.patch(ticket, json={"related_ids": [other["id"], "f" * 32]}, headers=AS_ALICE)
+    page = _ok(await client.get(f"{ticket}/related", params={"limit": 1}, headers=AS_ALICE))
+    assert [item["id"] for item in page["data"]] == [other["id"]]
+    assert page["next_cursor"] == other["id"]
+    last = _ok(
+        await client.get(
+            f"{ticket}/related",
+            params={"after": page["next_cursor"], "limit": 1},
+            headers=AS_ALICE,
+        )
+    )
+    assert last["data"] == [] and last["next_cursor"] is None
     found = _ok(await client.get(f"{board}/search", params={"q": "LOGIN"}, headers=AS_ALICE))
     assert [item["id"] for item in found["data"]] == [created["id"]]
     summary = _ok(await client.get(f"{board}/summary", headers=AS_ALICE))["stages"]

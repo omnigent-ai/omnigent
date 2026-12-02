@@ -963,18 +963,33 @@ def list_sessions(
 
 
 def related_tickets(
-    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str
-) -> list[dict[str, Any]]:
-    """The tickets *ticket_id* lists as related that still exist, by primary key."""
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket_id: str,
+    *,
+    after: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """One ID-ordered page of related tickets, skipping missing rows."""
     require_level(caller, LEVEL_READ)
     ticket = _found(factory, caller, ticket_id)
+    if after is not None:
+        after = parse_id(after)
+        if after is None:
+            raise _invalid("malformed cursor")
+    limit = _page(limit)
+    candidates = sorted(value for value in ticket.related_ids if after is None or value > after)
+    page_ids = candidates[:limit]
     related = [
         found
-        for related_id in ticket.related_ids
+        for related_id in page_ids
         if (found := factory.tickets.get_ticket(caller.project.id, related_id)) is not None
     ]
     roles = _roles_for(factory, caller.project, [item.labels for item in related])
-    return [ticket_view(item, roles) for item in related]
+    return {
+        "data": [ticket_view(item, roles) for item in related],
+        "next_cursor": page_ids[-1] if len(candidates) > limit else None,
+    }
 
 
 def ticket_summary(factory: FactoryRuntime, caller: FactoryCaller) -> dict[str, Any]:

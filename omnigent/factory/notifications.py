@@ -151,6 +151,7 @@ class _Plan:
 
     tiers: list[list[_Delivery]] = field(default_factory=list)
     automatic: str | None = None
+    relay: bool = False
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -181,7 +182,7 @@ class FactoryNotifications:
         self._owner_scope = owner_scope
         self._clock = clock
         self._cursor: str | None = None
-        self._relays: dict[tuple[int, str, str], deque[float]] = {}
+        self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -314,6 +315,8 @@ class FactoryNotifications:
                     pending = True
                 elif accepted:
                     taken.append(delivery)
+                    if plan.relay:
+                        self._record_relay(event)
             # Another replica may own a preferred responder or a mentioned role.
             # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
             if pending:
@@ -456,7 +459,7 @@ class FactoryNotifications:
         text = str(event.payload.get("text") or "")
         if reviewer is None or author != reviewer.id:
             turn = relay_turn(ticket, author, text, to_reviewer=True)
-            return _Plan([[_Delivery(reviewer, turn)]] if reviewer is not None else [])
+            return _Plan([[_Delivery(reviewer, turn)]] if reviewer is not None else [], relay=True)
         comments = self._runtime.tickets.recent_events(
             project.id, ticket.id, "comment", before=event.position, limit=_RECENT_COMMENTS
         )
@@ -466,16 +469,21 @@ class FactoryNotifications:
             session = self._runtime.project_session(project, session_id)
             if session is not None:
                 tiers.append([_Delivery(session, turn)])
-        return _Plan(tiers)
+        return _Plan(tiers, relay=True)
 
     def _relay_allowed(self, event: TicketEvent) -> bool:
         now = self._clock()
         relays = self._relays.setdefault(
             (event.workspace_id, event.project_id, event.ticket_id), deque()
         )
-        while relays and now - relays[0] >= RELAY_WINDOW_SECONDS:
+        while relays and now - relays[0][1] >= RELAY_WINDOW_SECONDS:
             relays.popleft()
-        if len(relays) >= RELAY_LIMIT:
-            return False
-        relays.append(now)
-        return True
+        return any(event_id == event.id for event_id, _ in relays) or len(relays) < RELAY_LIMIT
+
+    def _record_relay(self, event: TicketEvent) -> None:
+        """Charge one accepted event, including retries after a failed outbox update."""
+        relays = self._relays.setdefault(
+            (event.workspace_id, event.project_id, event.ticket_id), deque()
+        )
+        if not any(event_id == event.id for event_id, _ in relays):
+            relays.append((event.id, self._clock()))

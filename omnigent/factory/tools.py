@@ -246,14 +246,6 @@ async def _start(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     )
 
 
-async def _related(call: _Call, arguments: BaseModel) -> dict[str, Any]:
-    assert isinstance(arguments, _TicketRef)
-    related = await asyncio.to_thread(
-        tickets.related_tickets, call.factory, call.caller, arguments.ticket_id
-    )
-    return {"data": related}
-
-
 TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "project_get",
@@ -304,9 +296,9 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "ticket_related",
-        "List the tickets a ticket names as related that still exist." + _SCOPE,
-        _TicketRef,
-        _related,
+        "List one page of existing related tickets, in ID order." + _SCOPE,
+        _TicketSessions,
+        _in_thread(tickets.related_tickets, "ticket_id"),
     ),
     _Tool(
         "ticket_create",
