@@ -144,8 +144,8 @@ def run_sweep(
     state = run.renew()
     if state is None:
         return 0
-    cursor = state.get("cursor")
     try:
+        cursor = state.get("cursor")
         while not run.out_of_time():
             missing, cursor = store.deleted_projects(cursor)
             for workspace, project in missing:

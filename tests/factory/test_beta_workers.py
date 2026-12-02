@@ -5,13 +5,18 @@ from __future__ import annotations
 import itertools
 import threading
 import uuid
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
+from omnigent.db.beta_factory_models import (
+    SqlBetaFactoryDoc,
+    SqlBetaFactoryEvent,
+    SqlBetaFactoryQueue,
+)
 from omnigent.db.db_models import SqlProject, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import store as beta_store
@@ -62,6 +67,7 @@ def test_claims_hide_in_flight_items_until_their_lease_expires(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
     clock: FakeClock,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     first = store.enqueue("jobs", project, {"v": 1, "n": 1})
@@ -77,7 +83,18 @@ def test_claims_hide_in_flight_items_until_their_lease_expires(
     clock.now += 61
     [again] = store.claim("jobs")
     assert (again.id, again.attempts) == (second, 2)
-    store.ack(again)
+    store.retry(claimed[1])
+    clock.now += 10
+    assert store.claim("jobs") == []
+    assert store.ack(claimed[1]) is False
+    # Even a late failure at the attempt limit cannot delete the newer claim.
+    with monkeypatch.context() as patch:
+        patch.setitem(
+            beta_store.QUEUES, "jobs", replace(beta_store.QUEUES["jobs"], max_attempts=1)
+        )
+        store.retry(claimed[1])
+    assert _docs(db_uri, project, DEAD_LETTER_KIND_CODE) == {}
+    assert store.ack(again) is True
     clock.now += 300
     assert [item.id for item in store.claim("jobs")] == [later]
 
@@ -140,8 +157,16 @@ def test_claims_drop_items_of_gated_off_projects(
     assert [item.project_id for item in store.claim("jobs")] == [project]
 
 
+@pytest.mark.parametrize(
+    "invalid_lease",
+    [
+        {"v": 2, "holder": "worker", "state": {}},
+        {"v": 1, "holder": "worker", "state": []},
+        {"v": 1, "holder": 42, "state": {}},
+    ],
+)
 def test_worker_leases_are_exclusive_and_keep_their_state(
-    store: SqlAlchemyBetaFactoryStore, clock: FakeClock
+    store: SqlAlchemyBetaFactoryStore, clock: FakeClock, db_uri: str, invalid_lease: dict[str, Any]
 ) -> None:
     assert store.acquire_lease("worker", "a", 60) == {}
     assert store.acquire_lease("worker", "b", 60) is None
@@ -158,6 +183,26 @@ def test_worker_leases_are_exclusive_and_keep_their_state(
     store.acquire_lease("purge", "elsewhere", 60)
     with workspace_scope(5):
         assert run_purge(store, holder="here") == 0
+
+    assert store.acquire_lease("sweep", "worker", 60) == {}
+    table = SqlBetaFactoryQueue
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(table).where(*beta_store._lease_pk("sweep")).values(payload=invalid_lease)
+        )
+    clock.now += 61
+    assert store.acquire_lease("sweep", "worker", 60, state={}) is None
+    assert run_sweep(store, holder="worker", sleep=_no_sleep) == 0
+    store.release_lease("sweep", "worker")
+    with get_or_create_engine(db_uri).connect() as connection:
+        row = connection.execute(
+            sa.select(table.payload, table.lease_until).where(*beta_store._lease_pk("sweep"))
+        ).one()
+    assert row.payload == invalid_lease
+    assert row.lease_until == clock.now - 1
+    invalid_state: Any = []
+    with pytest.raises(beta_store.BetaStoreError, match="state must be a dict"):
+        store.acquire_lease("new-worker", "worker", 60, state=invalid_state)
 
 
 def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
