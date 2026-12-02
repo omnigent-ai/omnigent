@@ -230,25 +230,25 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
     )
     assert existing.session_overrides == safe
     # Keep persistence checks here; the full invalid-value matrix is tested without a DB.
-    for args in NONEMPTY_LAUNCH_ARGS:
-        overrides = {"permission_mode": "plan", "terminal_launch_args": args}
-        _refused(
-            ErrorCode.INVALID_INPUT,
-            store.create_identity,
-            project,
-            actor_user_id=OWNER,
-            name="Nonempty arguments",
-            session_overrides=overrides,
-        )
-        _refused(
-            ErrorCode.INVALID_INPUT,
-            store.update_identity,
-            project,
-            existing.id,
-            actor_user_id=OWNER,
-            session_overrides=overrides,
-        )
-        assert store.get_identity(project, existing.id) == existing
+    overrides = {"permission_mode": "plan", "terminal_launch_args": ["--verbose"]}
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.create_identity,
+        project,
+        actor_user_id=OWNER,
+        name="Nonempty arguments",
+        session_overrides=overrides,
+    )
+    assert store.list_identities(project).items == [existing]
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.update_identity,
+        project,
+        existing.id,
+        actor_user_id=OWNER,
+        session_overrides=overrides,
+    )
+    assert store.get_identity(project, existing.id) == existing
     replaced = store.update_identity(
         project, existing.id, actor_user_id=OWNER, session_overrides={"terminal_launch_args": []}
     )

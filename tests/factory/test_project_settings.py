@@ -86,6 +86,32 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     assert settings.update("not-an-id", actor_user_id=OWNER, changes={}) is None
 
 
+def test_first_enable_rolls_back_when_inserting_the_lead_fails(
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = uuid.uuid4().hex
+    before = projects.create(project_id, "Board", OWNER, config={"model": "m1"})
+    insert_lead = project_settings.insert_lead_if_missing
+
+    def fail_after_insert(session: Session, project_id: str) -> None:
+        insert_lead(session, project_id)
+        raise RuntimeError("Lead insertion failed")
+
+    monkeypatch.setattr(project_settings, "insert_lead_if_missing", fail_after_insert)
+    with pytest.raises(RuntimeError, match="Lead insertion failed"):
+        settings.update(
+            project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "Ship it"}
+        )
+
+    unchanged = projects.get(project_id, user_id=OWNER)
+    assert unchanged == before
+    assert unchanged is not None and unchanged.config == {"model": "m1"}
+    assert settings._identities.get_identity(project_id, LEAD_IDENTITY_UUID) is None
+    assert not factory_turned_on(settings.snapshot(unchanged))
+
+
 def test_writes_change_only_the_keys_they_name(
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,
