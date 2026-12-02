@@ -2102,6 +2102,9 @@ def create_scheduled_tasks_router(
         runs, next_cursor = store.list_runs(scheduled_task_id, limit=limit, after_id=after)
         journal = open_store(conversation_store)
         served = [run for run in runs if run.conversation_id is not None]
+        for session_id in dict.fromkeys(run.conversation_id for run in served):
+            assert session_id is not None
+            await require_session_scope(request, session_id, "read")
         if journal is None or not served:
             return {"runs": [], "next_cursor": next_cursor}
         plans = await asyncio.to_thread(
@@ -2163,6 +2166,9 @@ def create_scheduled_tasks_router(
         runs, next_cursor = store.list_runs(scheduled_task_id, limit=limit, after_id=after)
         pull_request_store = server_prs.open_store(conversation_store)
         served = [run for run in runs if run.conversation_id is not None]
+        for session_id in dict.fromkeys(run.conversation_id for run in served):
+            assert session_id is not None
+            await require_session_scope(request, session_id, "read")
         if pull_request_store is None or not served:
             return {**empty, "next_cursor": next_cursor}
         conversation_ids = list(dict.fromkeys(run.conversation_id or "" for run in served))
@@ -2601,6 +2607,7 @@ def create_scheduled_tasks_router(
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
+        await require_automation_scope(request, task.session_id, task.project_id)
         from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
 
         copy_id = task.source_session_id
