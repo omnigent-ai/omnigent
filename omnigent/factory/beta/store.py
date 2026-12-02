@@ -655,8 +655,9 @@ class SqlAlchemyBetaFactoryStore:
 
         A claim extends an item's ``due_at`` to the end of its lease, so it comes back
         if it isn't acked or retried in time. Claims run per workspace, through the due
-        index. Items for projects whose gate is closed, or whose payload can't be
-        read, are dropped; items past their attempts become dead letters.
+        index. Items for projects whose gate is closed, or whose payload is corrupt,
+        are dropped; items past their attempts become dead letters. If the cipher is
+        unavailable, the item stays unchanged and the claim stops there.
         """
         spec, workspace, now = _queue(queue), current_workspace_id(), int(self._clock())
         table, until = SqlBetaFactoryQueue, now + spec.lease_seconds
@@ -675,19 +676,34 @@ class SqlAlchemyBetaFactoryStore:
             .with_for_update(skip_locked=True)
         )
 
-        def write(session: Session) -> list[Any]:
-            rows = list(session.execute(due))
-            if rows:
+        def write(session: Session) -> list[tuple[Any, dict[str, Any] | None]]:
+            opened: list[tuple[Any, dict[str, Any] | None]] = []
+            for row in session.execute(due):
+                try:
+                    payload = _payload(row[3])
+                except EnvelopeCipherUnavailableError as error:
+                    _logger.warning(
+                        "Left a beta row in place while the cipher is unavailable "
+                        "in workspace %d, project %s: %s (%s)",
+                        current_workspace_id(),
+                        row.project_id,
+                        f"{queue} queue item {row.id}",
+                        type(error).__name__,
+                    )
+                    break
+                except _UNREADABLE:
+                    payload = None
+                opened.append((row, payload))
+            if opened:
                 session.execute(
                     update(table)
-                    .where(*scope, table.id.in_([row.id for row in rows]))
+                    .where(*scope, table.id.in_([row.id for row, _ in opened]))
                     .values(lease_until=until, due_at=until, attempts=table.attempts + 1)
                 )
-            return rows
+            return opened
 
         items, dropped = [], []
-        for row in self._write("claim_work", write):
-            payload = _opened(row[3])
+        for row, payload in self._write("claim_work", write):
             item = QueueItem(
                 queue, row.id, row.project_id, payload or {}, row.attempts + 1, row.created_at
             )

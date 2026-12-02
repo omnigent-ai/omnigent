@@ -12,8 +12,10 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
+from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryQueue
 from omnigent.db.db_models import SqlProject, workspace_scope
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DEAD_LETTER_KIND_CODE
@@ -25,6 +27,7 @@ from omnigent.factory.beta.store import (
 )
 from omnigent.factory.beta.workers import Pacing, run_purge, run_sweep
 from tests._helpers.statements import recorded_statements
+from tests.db.test_envelope import _XorCipher
 from tests.factory.conftest import FakeClock
 
 
@@ -42,6 +45,22 @@ def _docs(db_uri: str, project: str, kind: int, workspace: int = 0) -> dict[byte
 
 def _no_sleep(_seconds: float) -> None:
     pass
+
+
+def _raw_rows(store: SqlAlchemyBetaFactoryStore, model: Any, project: str) -> list[Any]:
+    table = model.__table__
+    columns = [
+        sa.type_coerce(column, sa.LargeBinary) if column.name == "payload" else column
+        for column in table.columns
+    ]
+    with store._engine.connect() as connection:
+        return list(
+            connection.execute(
+                sa.select(*columns)
+                .where(table.c.project_id == project)
+                .order_by(*table.primary_key.columns)
+            )
+        )
 
 
 def _in_parallel(work: Any, count: int = 2) -> list[Any]:
@@ -182,6 +201,56 @@ def test_claim_skips_a_corrupt_frame_without_losing_healthy_work(
     assert store.ack(claimed)
     later = store.enqueue("jobs", project, {"v": 1})
     assert [item.id for item in store.claim("jobs")] == [later]
+
+
+@pytest.mark.parametrize("readable_count", [0, 1])
+def test_claims_keep_items_while_the_cipher_is_unavailable(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    readable_count: int,
+) -> None:
+    cipher = _XorCipher()
+    monkeypatch.setattr(envelope, "_cipher", cipher)
+    queued = []
+    for n in range(3):
+        queued.append(store.enqueue("jobs", project, {"v": 1, "n": n, "secret": "private"}))
+        clock.now += 1
+    before = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
+    decrypt = cipher.decrypt
+    calls = 0
+
+    def unavailable(metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        nonlocal calls
+        calls += 1
+        if calls > readable_count:
+            raise EnvelopeCipherUnavailableError("private payload and key-service details")
+        return decrypt(metadata, ciphertext)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cipher, "decrypt", unavailable)
+        claimed = store.claim("jobs")
+    assert [item.id for item in claimed] == queued[:readable_count]
+    assert calls == readable_count + 1
+    after = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
+    assert after.keys() == before.keys()
+    for item_id in queued[readable_count:]:
+        assert after[item_id] == before[item_id]
+    assert [record.getMessage() for record in caplog.records] == [
+        "Left a beta row in place while the cipher is unavailable "
+        f"in workspace 0, project {project}: "
+        f"jobs queue item {queued[readable_count]} (EnvelopeCipherUnavailableError)"
+    ]
+    assert all(record.exc_info is None for record in caplog.records)
+
+    recovered = store.claim("jobs")
+    assert [item.id for item in recovered] == queued[readable_count:]
+    assert [item.attempts for item in recovered] == [1] * len(recovered)
+    assert [item.payload["n"] for item in recovered] == list(range(readable_count, 3))
+    assert all(store.ack(item) for item in claimed + recovered)
+    assert _raw_rows(store, SqlBetaFactoryQueue, project) == []
 
 
 @pytest.mark.parametrize(
