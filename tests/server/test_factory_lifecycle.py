@@ -260,7 +260,7 @@ def test_the_beta_cleanup_runs_in_the_deleting_workspace(db_uri: str, beta_doc_k
     project_id = uuid.uuid4().hex
     beta = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
     runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=OwnerOnlyProjectAccessProvider()
+        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
     try:
         for workspace in (0, 7):
