@@ -814,21 +814,15 @@ def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> No
     )
     app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
 
-    def call(collection: str, method: str, **params):
-        return service.rpc(
-            app["id"],
-            app["published_revision"],
-            "data.v1." + method,
-            {"collection": collection, **params},
-        )
-
     def size(value: object) -> int:
         return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
     climb_id = "c" * 64
-    climb = call(
-        "climbs",
+    climb = rpc(
+        service,
+        app,
         "create",
+        collection="climbs",
         id=climb_id,
         value={"title": "Metric", "stage": "planned"},
         operation_id="c" * 128,
@@ -841,9 +835,11 @@ def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> No
     value["feedback"][-1]["text"] = "x" * (26624 - size(value))
     assert size(value) == 26624
     assert len(value["feedback"][-1]["text"]) <= 4000
-    updated = call(
-        "climbs",
+    updated = rpc(
+        service,
+        app,
         "replace",
+        collection="climbs",
         id=climb_id,
         value=value,
         if_version=climb["version"],
@@ -859,9 +855,17 @@ def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> No
     series["points"][-1]["note"] = "n" * max(0, remaining - 200)
     assert size(series) == 26624
     assert len(series["points"]) <= 200 and len(series["points"][-1]["note"]) <= 300
-    saved = call("series", "create", id="s" * 64, value=series, operation_id="s" * 128)
+    saved = rpc(
+        service,
+        app,
+        "create",
+        collection="series",
+        id="s" * 64,
+        value=series,
+        operation_id="s" * 128,
+    )
     assert saved["value"] == series
-    assert call("series", "get", id="s" * 64)["value"] == series
+    assert rpc(service, app, "get", collection="series", id="s" * 64)["value"] == series
     oversized = {
         **series,
         "points": [
@@ -871,7 +875,15 @@ def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> No
     }
     assert 30720 < size(oversized) < 32768
     with pytest.raises(CapacityExceeded, match="too large"):
-        call("series", "create", id="z" * 64, value=oversized, operation_id="z" * 128)
+        rpc(
+            service,
+            app,
+            "create",
+            collection="series",
+            id="z" * 64,
+            value=oversized,
+            operation_id="z" * 128,
+        )
 
 
 def test_rule_state_is_bounded_by_its_bytes_not_a_record_count(

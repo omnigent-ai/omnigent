@@ -19,6 +19,10 @@ import {
 
 const COLLECTIONS = ["climbs", "suggestions", "hypotheses", "tasks", "series"] as const;
 type Records = Partial<Record<(typeof COLLECTIONS)[number], Record<string, unknown>>>;
+interface WriteOptions {
+  ifVersion?: string;
+  idempotencyKey?: string;
+}
 
 const SUGGESTION = {
   title: "Wall time of the unit tests",
@@ -103,7 +107,8 @@ function startClimber({
     name: string,
     id: string,
     value: unknown,
-    replace: (id: string, value: unknown) => Promise<TemplateDoc>,
+    replace: (id: string, value: unknown, options?: WriteOptions) => Promise<TemplateDoc>,
+    options?: WriteOptions,
   ) => Promise<TemplateDoc>;
   request?: (
     action: string,
@@ -112,18 +117,38 @@ function startClimber({
 } = {}) {
   const { listeners, writes, pages, failing, collection: rawCollection } = recordingCollections();
   const deletions: { collection: string; id: string }[] = [];
+  const deleteOptions: (WriteOptions | undefined)[] = [];
   const deleted = new Set<string>();
+  const conflicts: { collection: string; id: string }[] = [];
+  let revision = 1;
   let dropDeleteReceipt = loseDeleteReceipt;
   const collection = (name: string) => {
     const inner = rawCollection(name);
+    const checkVersion = async (id: string, options?: WriteOptions) => {
+      const current = deleted.has(name + "/" + id) ? null : await inner.get(id);
+      if (options?.ifVersion && current?.version !== options.ifVersion) {
+        conflicts.push({ collection: name, id });
+        throw Object.assign(new Error("version conflict"), { code: "CONFLICT" });
+      }
+    };
+    const checkedReplace = async (id: string, value: unknown, options?: WriteOptions) => {
+      await checkVersion(id, options);
+      const result = await inner.replace(id, value);
+      result.version = `v${++revision}`;
+      return result;
+    };
     return {
       ...inner,
       create: (value: unknown, options: { id?: string; idempotencyKey?: string } = {}) =>
         createHook ? createHook(name, value, options, inner.create) : inner.create(value, options),
-      replace: (id: string, value: unknown) =>
-        replaceHook ? replaceHook(name, id, value, inner.replace) : inner.replace(id, value),
+      replace: (id: string, value: unknown, options?: WriteOptions) =>
+        replaceHook
+          ? replaceHook(name, id, value, checkedReplace, options)
+          : checkedReplace(id, value, options),
       get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
-      delete: async (id: string) => {
+      delete: async (id: string, options?: WriteOptions) => {
+        deleteOptions.push(options);
+        await checkVersion(id, options);
         const result = await inner.delete();
         deletions.push({ collection: name, id });
         deleted.add(name + "/" + id);
@@ -224,6 +249,8 @@ function startClimber({
     writes,
     requests,
     deletions,
+    deleteOptions,
+    conflicts,
     pages,
     failing,
     listeners,
@@ -657,10 +684,30 @@ describe("hill climber template", () => {
   it.each([false, true])(
     "retries saving an accepted task answer without sending another action (question changed: %s)",
     async (changed) => {
-      const { load, writes, requests, failing, collection, ready } = startClimber();
-      await waitFor(() => expect(ready()).toBe(true));
+      let armConflict = false;
+      let injected = false;
       const firstAskedAt = "2026-11-01T10:00:00Z";
       const secondAskedAt = "2026-11-01T11:00:00Z";
+      const { load, writes, requests, failing, collection, conflicts, ready } = startClimber({
+        replaceHook: async (name, id, value, replace, options) => {
+          if (
+            changed &&
+            armConflict &&
+            !injected &&
+            name === "tasks" &&
+            (value as { response?: unknown }).response
+          ) {
+            injected = true;
+            await replace(id, {
+              ...WAITING_TASK,
+              ask: "Approve the new plan?",
+              asked_at: secondAskedAt,
+            });
+          }
+          return replace(id, value, options);
+        },
+      });
+      await waitFor(() => expect(ready()).toBe(true));
       await load({
         climbs: { c1: CLIMBING },
         tasks: { t1: { ...WAITING_TASK, asked_at: firstAskedAt } },
@@ -670,20 +717,15 @@ describe("hill climber template", () => {
       button("Approve")?.click();
       await waitFor(() => expect(button("Retry")).toBeDefined());
       expect(requests).toHaveLength(1);
-      if (changed) {
-        await collection("tasks").replace("t1", {
-          ...WAITING_TASK,
-          ask: "Approve the new plan?",
-          asked_at: secondAskedAt,
-        });
-        writes.splice(0);
-      }
+      if (changed) armConflict = true;
       button("Retry")?.click();
       if (changed) {
         await waitFor(() => expect(document.body.textContent).toContain("The question changed"));
         expect(document.body.textContent).toContain("Approve the new plan?");
         expect(button("Approve")?.disabled).toBe(false);
-        expect(writes).toHaveLength(0);
+        expect(conflicts).toEqual([{ collection: "tasks", id: "t1" }]);
+        expect(writes).toHaveLength(1);
+        expect(writes[0].value).not.toHaveProperty("response");
         expect((await collection("tasks").get("t1"))?.value).not.toHaveProperty("response");
         button("Approve")?.click();
         await waitFor(() => expect(requests).toHaveLength(2));
@@ -706,7 +748,27 @@ describe("hill climber template", () => {
   );
 
   it("retains the accepted answer when unrelated task metadata changes", async () => {
-    const { load, writes, failing, collection, ready } = startClimber();
+    let armConflict = false;
+    let injected = false;
+    const { load, writes, failing, conflicts, ready } = startClimber({
+      replaceHook: async (name, id, value, replace, options) => {
+        if (
+          armConflict &&
+          !injected &&
+          name === "tasks" &&
+          (value as { response?: unknown }).response
+        ) {
+          injected = true;
+          await replace(id, {
+            ...WAITING_TASK,
+            asked_at: "2026-11-01T10:00:00Z",
+            updated_at: "2026-11-01T11:00:00Z",
+            result: "A status update",
+          });
+        }
+        return replace(id, value, options);
+      },
+    });
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       climbs: { c1: CLIMBING },
@@ -716,16 +778,11 @@ describe("hill climber template", () => {
     failing.tasks = 1;
     button("Approve")?.click();
     await waitFor(() => expect(button("Retry")).toBeDefined());
-    await collection("tasks").replace("t1", {
-      ...WAITING_TASK,
-      asked_at: "2026-11-01T10:00:00Z",
-      updated_at: "2026-11-01T11:00:00Z",
-      result: "A status update",
-    });
-    writes.splice(0);
+    armConflict = true;
     button("Retry")?.click();
-    await waitFor(() => expect(writes).toHaveLength(1));
-    expect(writes[0]).toMatchObject({
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(conflicts).toEqual([{ collection: "tasks", id: "t1" }]);
+    expect(writes[1]).toMatchObject({
       value: { response: { decision: "approve" }, result: "A status update" },
     });
   });
@@ -828,16 +885,16 @@ describe("hill climber template", () => {
     let rejectOld: ((error: Error) => void) | undefined;
     let answerWrites = 0;
     const { load, listeners, collection, writes, ready } = startClimber({
-      replaceHook: (name, id, value, replace) => {
+      replaceHook: (name, id, value, replace, options) => {
         if (name !== "tasks" || !(value as { response?: unknown }).response)
-          return replace(id, value);
+          return replace(id, value, options);
         answerWrites += 1;
         if (answerWrites === 1)
           return new Promise((_resolve, reject) => {
             rejectOld = reject;
           });
         if (answerWrites === 2) return Promise.reject(new Error("new answer write failed"));
-        return replace(id, value);
+        return replace(id, value, options);
       },
     });
     await waitFor(() => expect(ready()).toBe(true));
@@ -1151,14 +1208,6 @@ describe("hill climber template", () => {
     });
   });
 
-  it("shows a blocked task in the waiting panel before a climb starts", async () => {
-    const { load, ready } = startClimber();
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({ climbs: { c1: PLANNED }, tasks: { t1: { ...WAITING_TASK, status: "blocked" } } });
-    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
-    expect(byId("needs-top").textContent).toContain("2 waiting on you");
-  });
-
   it("retries saving a blocked answer before the climb starts without resending it", async () => {
     const { load, requests, writes, failing, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
@@ -1167,6 +1216,8 @@ describe("hill climber template", () => {
       tasks: { t1: { ...WAITING_TASK, status: "blocked", options: ["Wait"] } },
     });
     await waitFor(() => expect(button("Wait")).toBeDefined());
+    expect(document.body.textContent).toContain("Waiting on you (1)");
+    expect(byId("needs-top").textContent).toContain("2 waiting on you");
     failing.tasks = 1;
     button("Wait")?.click();
     await waitFor(() => expect(button("Retry")).toBeDefined());
@@ -1665,6 +1716,123 @@ describe("hill climber template", () => {
     }
   });
 
+  it.each([
+    {
+      form: "target",
+      collection: "climbs",
+      stage: "planned",
+      selector: "#own-title",
+      label: "Climb this target",
+    },
+    {
+      form: "hypothesis",
+      collection: "hypotheses",
+      stage: "climbing",
+      selector: "#hyp-new",
+      label: "Add",
+    },
+  ])(
+    "uses the edited $form draft and a new key after a definite create rejection",
+    async (scenario) => {
+      const attempts: { value: { title: string; description?: string }; key?: string }[] = [];
+      const { load, writes, requests, ready } = startClimber({
+        createHook: (name, value, options, create) => {
+          if (name !== scenario.collection) return create(value, options);
+          attempts.push({ value: JSON.parse(JSON.stringify(value)), key: options.idempotencyKey });
+          return attempts.length === 1
+            ? Promise.reject(Object.assign(new Error("invalid"), { code: "INVALID_ARGUMENT" }))
+            : create(value, options);
+        },
+      });
+      await waitFor(() => expect(ready()).toBe(true));
+      await load(scenario.form === "target" ? {} : { climbs: { c1: CLIMBING } });
+      await waitFor(() => expect(document.querySelector(scenario.selector)).not.toBeNull());
+      typeInto(scenario.selector, "Idea A");
+      if (scenario.form === "target") typeInto("#own-desc", "Context A");
+      button(scenario.label)?.click();
+      await waitFor(() => expect(button("Retry")).toBeDefined());
+      typeInto(scenario.selector, "Idea B");
+      if (scenario.form === "target") typeInto("#own-desc", "Context B");
+      button(scenario.label)?.click();
+      await waitFor(() => expect(attempts).toHaveLength(2));
+      expect(attempts[0].value.title).toBe("Idea A");
+      expect(attempts[1].value.title).toBe("Idea B");
+      expect(attempts[0].key).toBeTruthy();
+      expect(attempts[1].key).toBeTruthy();
+      expect(attempts[1].key).not.toBe(attempts[0].key);
+      await waitFor(() => expect(writes).toHaveLength(1));
+      expect(writes[0]).toMatchObject({
+        collection: scenario.collection,
+        value: { title: "Idea B" },
+      });
+      if (scenario.form === "target") {
+        expect(attempts[1].value.description).toBe("Context B");
+        await waitFor(() =>
+          expect(requests).toEqual([{ action: "evaluate_climb", params: {}, writesBefore: 1 }]),
+        );
+      }
+    },
+  );
+
+  it.each([
+    { form: "target", collection: "climbs", selector: "#own-title", label: "Climb this target" },
+    { form: "hypothesis", collection: "hypotheses", selector: "#hyp-new", label: "Add" },
+  ])(
+    "locks normal $form submission after an uncertain create until same-key Retry",
+    async (scenario) => {
+      const attempts: { value: { title: string }; key?: string }[] = [];
+      const { load, requests, ready } = startClimber({
+        createHook: (name, value, options, create) => {
+          if (name !== scenario.collection) return create(value, options);
+          attempts.push({ value: JSON.parse(JSON.stringify(value)), key: options.idempotencyKey });
+          if (attempts.length === 1)
+            return Promise.reject(
+              Object.assign(new Error("timeout"), { code: "DEADLINE_EXCEEDED" }),
+            );
+          if (attempts.length === 2)
+            return Promise.reject(
+              Object.assign(new Error("refused"), { code: "PERMISSION_DENIED" }),
+            );
+          return create(value, options);
+        },
+      });
+      await waitFor(() => expect(ready()).toBe(true));
+      await load(scenario.form === "target" ? {} : { climbs: { c1: CLIMBING } });
+      await waitFor(() => expect(document.querySelector(scenario.selector)).not.toBeNull());
+      typeInto(scenario.selector, "Idea A");
+      button(scenario.label)?.click();
+      await waitFor(() => expect(button("Retry")).toBeDefined());
+      typeInto(scenario.selector, "Idea B");
+      expect(button(scenario.label)?.disabled).toBe(true);
+      expect(document.body.textContent).toContain("Retry to check the earlier request first");
+      button(scenario.label)?.click();
+      document
+        .querySelector(scenario.selector)
+        ?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+      expect(attempts).toHaveLength(1);
+      expect(requests).toHaveLength(0);
+      button("Retry")?.click();
+      await waitFor(() => expect(attempts).toHaveLength(2));
+      await waitFor(() => expect(button("Retry")).toBeDefined());
+      expect(button(scenario.label)?.disabled).toBe(true);
+      expect(requests).toHaveLength(0);
+      button("Retry")?.click();
+      await waitFor(() => expect(attempts).toHaveLength(3));
+      expect(attempts[1]).toEqual(attempts[0]);
+      expect(attempts[2]).toEqual(attempts[0]);
+      if (scenario.form === "target") await waitFor(() => expect(requests).toHaveLength(1));
+    },
+  );
+
+  it("requests suggested hypotheses from the climb", async () => {
+    const { load, requests, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING } });
+    await waitFor(() => expect(button("Suggest more")).toBeDefined());
+    button("Suggest more")?.click();
+    expect(requests).toEqual([{ action: "suggest_hypotheses", params: {}, writesBefore: 0 }]);
+  });
+
   it("retries a lost hypothesis-create receipt with identical payload and key", async () => {
     const attempts: { value: unknown; key: string | undefined }[] = [];
     let saved: TemplateDoc | undefined;
@@ -1700,7 +1868,7 @@ describe("hill climber template", () => {
   });
 
   it("puts a discarded target's suggestion back on the list", async () => {
-    const { load, writes, deletions, collection, failing, ready } = startClimber({
+    const { load, writes, deletions, deleteOptions, collection, failing, ready } = startClimber({
       loseDeleteReceipt: true,
     });
     await waitFor(() => expect(ready()).toBe(true));
@@ -1715,6 +1883,7 @@ describe("hill climber template", () => {
     button("Discard")?.click();
     await waitFor(() => expect(button("Retry")).toBeDefined());
     expect(deletions).toEqual([{ collection: "climbs", id: "c1" }]);
+    expect(deleteOptions).toEqual([{ ifVersion: "v1" }]);
     failing.suggestions = 1;
     button("Retry")?.click();
     await waitFor(() => expect(document.body.textContent).toContain("What should get better?"));

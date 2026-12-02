@@ -544,6 +544,7 @@ const PAGE_SCRIPT = `
   const cols = Object.fromEntries(COLLS.map((n) => [n, client.data.collection(n)]));
 
   const isGate = (error) => !!error && error.code === "PERMISSION_DENIED" && /click/i.test(error.message || "");
+  const definitelyRejected = (error) => !!error && ["PERMISSION_DENIED", "UNAUTHENTICATED", "INVALID_ARGUMENT", "UNSUPPORTED", "REVISION_CHANGED", "CONSTRAINT_VIOLATION", "CONFLICT", "NOT_FOUND"].includes(error.code);
   function msg(error) {
     if (!error) return "Something went wrong.";
     if (error.code === "PERMISSION_DENIED") return isGate(error) ? "That needs a fresh click. Press the button again." : (error.message || "You don't have access to do that.");
@@ -721,7 +722,7 @@ const PAGE_SCRIPT = `
       const current = answer && live.tasks.get(params.task_id);
       if (answer && (!current || taskQuestion(current.value) !== question)) { questionChanged(params.task_id, question); return null; }
       // These failures reject before accepting this request; transport and unknown failures may not.
-      const definite = error && ["PERMISSION_DENIED", "UNAUTHENTICATED", "INVALID_ARGUMENT", "UNSUPPORTED", "REVISION_CHANGED", "CONSTRAINT_VIOLATION", "CONFLICT", "NOT_FOUND"].includes(error.code);
+      const definite = definitelyRejected(error);
       const prior = pending && pending.get(key);
       const same = prior && (!answer || prior.question === question);
       const uncertain = pending && (same || !definite);
@@ -753,6 +754,23 @@ const PAGE_SCRIPT = `
     }
     finally { busy.delete(lock); scheduleRender(); }
   }
+  // A retry must reuse the exact request if the earlier create might have landed.
+  async function createPending(name, key) {
+    const pending = pendingCreates[key];
+    try {
+      const doc = await cols[name].create(pending.value, { idempotencyKey: pending.id });
+      delete pendingCreates[key];
+      return doc;
+    } catch (error) {
+      if (!pending.uncertain && definitelyRejected(error)) delete pendingCreates[key];
+      else {
+        pending.uncertain = true;
+        throw new Error("The earlier create may have succeeded. Retry to check the earlier request first. " + msg(error));
+      }
+      throw error;
+    }
+  }
+  function targetCreatePending() { return Object.keys(pendingCreates).some((key) => key === "own" || key.startsWith("pick:")); }
   async function mutate(name, id, change) {
     for (let i = 0; i < 4; i++) {
       const cur = await cols[name].get(id);
@@ -993,10 +1011,11 @@ const PAGE_SCRIPT = `
       h("p", { class: "sub small-text" }, "Say what should get better. The agent checks whether it can be climbed and drafts a plan."),
       field("own-title", { placeholder: "e.g. p95 latency of the search API", maxlength: 200, "data-omnigent-requires": "write", onEnter: () => pick(null) }),
       field("own-desc", { multiline: true, rows: 3, maxlength: 4000, placeholder: "Context (optional): where it's measured, why it matters, constraints, dashboards or commands you already use", "data-omnigent-requires": "write" }),
-      h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "write", disabled: busy.has("own") || [...busy].some((k) => k.startsWith("pick:")), onclick: () => pick(null) }, busy.has("own") ? "Starting…" : "Climb this target")),
+      h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "write", disabled: busy.has("own") || [...busy].some((k) => k.startsWith("pick:")) || targetCreatePending(), onclick: () => pick(null) }, busy.has("own") ? "Starting…" : "Climb this target")),
       errLine("own"));
   }
   function pick(sugg) {
+    if (targetCreatePending()) return;
     const key = sugg ? "pick:" + sugg.id : "own";
     return run(key, async () => {
       let value = pendingCreates[key] && pendingCreates[key].value;
@@ -1015,8 +1034,7 @@ const PAGE_SCRIPT = `
       }
       if (!pendingCreates[key]) pendingCreates[key] = { value: JSON.parse(JSON.stringify(value)), id: "pick-" + Math.random().toString(36).slice(2) };
       value = pendingCreates[key].value;
-      const doc = await cols.climbs.create(value, { idempotencyKey: pendingCreates[key].id });
-      delete pendingCreates[key];
+      const doc = await createPending("climbs", key);
       setLocal("climbs", doc);
       if (!sugg) {
         if ((drafts["own-title"] || "").trim() === value.title) drafts["own-title"] = "";
@@ -1043,7 +1061,7 @@ const PAGE_SCRIPT = `
   }
   function suggestionCard(s) {
     const v = s.value, key = "pick:" + s.id, dkey = "dis:" + s.id;
-    const picking = busy.has("own") || [...busy].some((k) => k.startsWith("pick:"));
+    const picking = busy.has("own") || [...busy].some((k) => k.startsWith("pick:")) || targetCreatePending();
     const m = v.metric || {};
     const tried = v.status === "not_feasible";
     return h("div", Object.assign({ class: "card sugg" + (tried ? " tried" : "") }, refAttrs("suggestions", s, v.title)),
@@ -1604,19 +1622,21 @@ const PAGE_SCRIPT = `
         v.expected ? h("div", { class: "muted small-text" }, "Expected: " + v.expected) : null,
         v.result ? h("div", { class: "small-text", style: "margin-top:2px" }, "Result: " + v.result) : null);
     };
-    const add = () => run("hyp", async () => {
-      const createKey = "hyp:" + c.id;
-      if (!pendingCreates[createKey]) {
-        const title = (drafts["hyp-new"] || "").trim();
-        if (!title) throw new Error("Describe the idea first.");
-        pendingCreates[createKey] = { value: { climb_id: c.id, title, status: "proposed", source: "user", order: Date.now(), updated_at: nowIso() }, id: "hyp-" + Math.random().toString(36).slice(2) };
-      }
-      const pending = pendingCreates[createKey];
-      const doc = await cols.hypotheses.create(pending.value, { idempotencyKey: pending.id });
-      delete pendingCreates[createKey];
-      setLocal("hypotheses", doc);
-      if ((drafts["hyp-new"] || "").trim() === pending.value.title) drafts["hyp-new"] = "";
-    });
+    const createKey = "hyp:" + c.id;
+    const add = () => {
+      if (pendingCreates[createKey]) return;
+      return run("hyp", async () => {
+        if (!pendingCreates[createKey]) {
+          const title = (drafts["hyp-new"] || "").trim();
+          if (!title) throw new Error("Describe the idea first.");
+          pendingCreates[createKey] = { value: { climb_id: c.id, title, status: "proposed", source: "user", order: Date.now(), updated_at: nowIso() }, id: "hyp-" + Math.random().toString(36).slice(2) };
+        }
+        const pending = pendingCreates[createKey];
+        const doc = await createPending("hypotheses", createKey);
+        setLocal("hypotheses", doc);
+        if ((drafts["hyp-new"] || "").trim() === pending.value.title) drafts["hyp-new"] = "";
+      });
+    };
     return h("div", { class: "card" },
       h("div", { class: "row", style: "justify-content:space-between" }, h("h3", { style: "margin:0" }, "Hypotheses"),
         h("button", { type: "button", class: "small", "data-omnigent-requires": "action", disabled: !!sugg || busy.has("sugg"), onclick: () => act("sugg", "suggest_hypotheses", {}) }, sugg ? "Thinking…" : "Suggest more")),
@@ -1625,7 +1645,7 @@ const PAGE_SCRIPT = `
       [h("h4", {}, "Up next"), next.length ? next.map(row) : h("p", { class: "muted small-text" }, "Nothing queued.")],
       h("div", { class: "row", style: "margin-top:8px;flex-wrap:nowrap" },
         field("hyp-new", { placeholder: "Your idea to try next", maxlength: 300, "data-omnigent-requires": "write", onEnter: add }),
-        h("button", { type: "button", "data-omnigent-requires": "write", disabled: busy.has("hyp"), onclick: add }, busy.has("hyp") ? "Adding…" : "Add")),
+        h("button", { type: "button", "data-omnigent-requires": "write", disabled: busy.has("hyp") || !!pendingCreates[createKey], onclick: add }, busy.has("hyp") ? "Adding…" : "Add")),
       errLine("hyp"),
       done.length ? [h("h4", {}, "Results"), done.map(row)] : null);
   }
