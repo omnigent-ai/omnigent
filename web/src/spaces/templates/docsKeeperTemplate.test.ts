@@ -120,6 +120,7 @@ const DRIFT = {
   finding: "Names the removed `--watch` flag.",
   status: "flagged",
   open: true,
+  pr_open: false,
 };
 
 /** The host's refusal of an action that comes too long after a click. */
@@ -150,11 +151,21 @@ function startKeeper({
     options: { idempotencyKey?: string } | undefined,
   ) => Promise<{ actionId: string }>;
 } = {}) {
-  const { listeners, writes, collection: rawCollection } = recordingCollections();
+  const { listeners, writes, pages, collection: rawCollection } = recordingCollections();
   const deleted = new Set<string>();
+  const known: Record<string, string[]> = {};
   let revision = 1;
   const collection = (name: string) => {
     const inner = rawCollection(name);
+    // The page's dismissal re-reads linked tasks with list(); serve the stored records when a
+    // test has not scripted continuation pages for the collection.
+    const list = async (page: { cursor?: string }) => {
+      const scripted = pages[name]?.[page?.cursor ?? ""];
+      if (scripted !== undefined || pages[name] !== undefined) return inner.list(page);
+      const ids = known[name] ?? [];
+      const items = (await Promise.all(ids.map((id) => inner.get(id)))).filter(Boolean);
+      return { items, nextCursor: null };
+    };
     const checkVersion = async (id: string, options?: WriteOptions) => {
       const current = deleted.has(name + "/" + id) ? null : await inner.get(id);
       if (options?.ifVersion && current?.version !== options.ifVersion) {
@@ -169,8 +180,14 @@ function startKeeper({
     };
     return {
       ...inner,
-      create: (value: unknown, options: { id?: string; idempotencyKey?: string } = {}) =>
-        createHook ? createHook(name, value, options, inner.create) : inner.create(value, options),
+      list,
+      create: (value: unknown, options: { id?: string; idempotencyKey?: string } = {}) => {
+        const result = createHook
+          ? createHook(name, value, options, inner.create)
+          : inner.create(value, options);
+        (known[name] ??= []).push(options.id ?? "x");
+        return result;
+      },
       replace: checkedReplace,
       get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
       delete: async (id: string, options?: WriteOptions) => {
@@ -518,6 +535,35 @@ describe("docs keeper template", () => {
       id: "t9",
       value: { response: { decision: "answer", text: "Keep 20" } },
     });
+    // A question created after the last task poll is still refused: the dismissal re-reads
+    // the linked tasks from storage, not the page's snapshot.
+    await collection("tasks").create(
+      { ...question, title: "Decide the export defaults", ask: "Which export defaults?" },
+      { id: "t10" },
+    );
+    button("Dismiss")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("Dismiss this item?"));
+    const refusedRace = writes.length;
+    button("Dismiss")?.click(); // confirm
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("It still has an open question"),
+    );
+    expect(writes.length).toBe(refusedRace);
+    // Publishing the snapshot shows the racing question; it was not hidden or lost.
+    listeners.tasks?.({
+      status: "live",
+      items: [await collection("tasks").get("t9"), await collection("tasks").get("t10")],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    expect(byId("needs-t10")).not.toBeNull();
+    // Answering it unblocks the dismissal.
+    expect(byId("resp-t10")).not.toBeNull();
+    typeInto("#resp-t10", "Keep the current defaults");
+    button("Send answer")?.click();
+    await waitFor(() =>
+      expect(writes.some((w) => w.collection === "tasks" && w.id === "t10")).toBe(true),
+    );
     button("Dismiss")?.click();
     await waitFor(() => expect(document.body.textContent).toContain("Dismiss this item?"));
     const allowed = writes.length;
@@ -708,6 +754,29 @@ describe("docs keeper template", () => {
     expect(gone.feedback.at(-1)).toMatchObject({ text: "Go", kind: "go" });
   });
 
+  it.each([
+    ["Pause", "active", "pause"],
+    ["Resume", "paused", "resume"],
+    ["Stop", "active", "stop"],
+    ["Keep going", "done", "resume"],
+  ])("wires the %s control to control_keeper", async (label, stage, command) => {
+    const { load, requests, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ keepers: { k1: { ...ACTIVE, stage } } });
+    await waitFor(() => expect(button(label as string)).toBeDefined());
+    if (label === "Stop") {
+      button("Stop")?.click();
+      await waitFor(() =>
+        expect(document.body.textContent).toContain("Stop keeping these docs current"),
+      );
+      button("Stop")?.click(); // confirm
+    } else {
+      button(label as string)?.click();
+    }
+    await waitFor(() => expect(requests.length).toBe(1));
+    expect(requests[0]).toMatchObject({ action: "control_keeper", params: { command } });
+  });
+
   // The planned card's cadence and doc PR wording, over one input matrix. Schema bounds are
   // asserted at the revision layer (see the caps test).
   it.each([
@@ -797,24 +866,27 @@ describe("docs keeper revision", () => {
     );
     expect(Object.keys(DOCS_KEEPER_REVISION.collections).length).toBeLessThanOrEqual(16);
     expect(DOCS_KEEPER_REVISION.actions?.length).toBeLessThanOrEqual(16);
+    expect(DOCS_KEEPER_REVISION.constraints?.length).toBeLessThanOrEqual(16);
     expect(jsonBytes(DOCS_KEEPER_REVISION.collections)).toBeLessThanOrEqual(16 * 1024);
     for (const action of DOCS_KEEPER_REVISION.actions ?? []) {
       expect(action.description.length).toBeLessThanOrEqual(2000);
     }
   });
 
-  it("keeps page polling within the bridge's request budget", () => {
+  // A steady-state configuration guard, not a rolling-window maximum: it omits the poll a
+  // recreated watch fires at once and continuation bursts that cross a minute boundary.
+  it("keeps its steady-state polling within the space bridge's request budget", () => {
     const P = DOCS_KEEPER_POLLING;
     const perMinute = (ms: number) => Math.ceil(60000 / ms);
     // Five collections: the keeper record on the fast poll, three steady, one rare.
     const firstPages =
       perMinute(P.fastPollMs) + 3 * perMinute(P.steadyPollMs) + perMinute(P.rarePollMs);
-    // Each collection walks its continuation pages at most once per walkEveryMs.
-    const walkPages = 5 * P.maxExtraPages;
-    // Action-progress watches: one global plus one full batch of tracked IDs.
-    const progress =
-      perMinute(P.progressPollMs) +
-      (P.trackIdsPerWatch / P.trackIdsPerWatch) * perMinute(P.trackPollMs);
+    // Walks derive from walkEveryMs; each walk reads at most maxExtraPages continuation pages.
+    const walkPages = 5 * P.maxExtraPages * (60000 / P.walkEveryMs);
+    // The server allows MAX_OPEN_ACTIONS (10) open actions; the kit watches them in batches of
+    // trackIdsPerWatch at trackPollMs, plus its general progress watch.
+    const trackWatches = Math.ceil(10 / P.trackIdsPerWatch);
+    const progress = perMinute(P.progressPollMs) + trackWatches * perMinute(P.trackPollMs);
     const worstCase = firstPages + walkPages + progress;
     expect(worstCase).toBeLessThanOrEqual(P.budgetPerMinute);
     // The page must actually run these options, not just the constants.
@@ -870,13 +942,20 @@ describe("docs keeper revision", () => {
       minimum: 1,
       maximum: 8,
     });
-    for (const name of [
-      "open_items",
-      "open_doc_prs",
-      "open_drifts",
-      "retained_items",
-      "retained_drifts",
-    ]) {
+    const maxOf = (name: string) =>
+      (constraints.find((rule) => rule.name === name) as { max?: number } | undefined)?.max;
+    const limits: [string, number][] = [
+      ["open_suggestions", 30],
+      ["retained_suggestions", 100],
+      ["open_items", 30],
+      ["open_doc_prs", 8],
+      ["open_drift_prs", 8],
+      ["open_drifts", 30],
+      ["retained_items", 150],
+      ["retained_drifts", 100],
+    ];
+    for (const [name, max] of limits) {
+      expect(maxOf(name)).toBe(max);
       expect(constraints.find((rule) => rule.name === name)).toEqual(
         expect.objectContaining({ kind: "max_records" }),
       );

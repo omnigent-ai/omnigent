@@ -529,7 +529,8 @@ const PAGE_SCRIPT = `
       ["d1", "docs/quickstart.md", "Names the removed " + TICK + "--watch" + TICK + " flag; the command now watches by default.", "flagged"],
       ["d2", "runbooks/oncall.md", "Points at a metrics dashboard that was retired last month.", "fixing"],
     ].map(([id2, page, finding, status], i) => ({ id: id2, value: {
-      keeper_id: "x", page, finding, status, open: status === "flagged" || status === "fixing", updated_at: demoAt(8 + i),
+      keeper_id: "x", page, finding, status, open: status === "flagged" || status === "fixing",
+      pr_open: false, updated_at: demoAt(8 + i),
     } })),
     tasks: [
       ["t1", "Merge doc PR #61 (export docs for #482)", "merge", "needs_approval", null, { ask: "Merge doc PR **#61**? It updates the export docs for #482. Review is approved and checks are green." }],
@@ -713,7 +714,7 @@ const PAGE_SCRIPT = `
     for (let i = 0; i < 4; i++) {
       const cur = await cols[name].get(id);
       if (!cur) throw new Error("It was deleted meanwhile.");
-      const value = change(JSON.parse(JSON.stringify(cur.value)), cur);
+      const value = await change(JSON.parse(JSON.stringify(cur.value)), cur);
       if (value === null) return cur; // nothing to change
       try {
         const doc = await cols[name].replace(id, value, { ifVersion: cur.version });
@@ -1346,26 +1347,33 @@ const PAGE_SCRIPT = `
       (busy.has(answerLock("resp:" + t.id + ":a", taskQuestion(t.value))) ||
         unresolvedAnswers.has("resp:" + t.id + ":a")));
   }
-  // The page refuses to dismiss a record whose questions are still open (see the guide).
-  function hasOpenQuestion(kind, x) {
-    return mine("tasks", theKeeper()).some((t) => t.value[kind] === x.id && waiting(t));
+  // The page refuses dismissal while an open question exists (see the guide). The cached task
+  // list can be stale — a question may have been created after the last poll — so the
+  // dismissal mutation re-reads the linked tasks from storage before its conditional write.
+  async function freshOpenQuestion(kind, x) {
+    const page = await cols.tasks.list({ limit: 100 });
+    return (page.items || []).some((t) => t.value[kind] === x.id && waiting(t));
   }
   function dismissItem(x) {
-    return run("dis:" + x.id, () => mutate("items", x.id, (v) => {
+    return run("dis:" + x.id, () => mutate("items", x.id, async (v) => {
       if (!v.open) return null;
       // The displayed item may be stale: the loop may have opened its doc PR meanwhile.
       if (v.pr_open) throw new Error("Its doc pull request is now open, so it cannot be dismissed.");
-      if (hasOpenQuestion("item_id", x)) throw new Error("It still has an open question. Answer it first.");
+      if ((await freshOpenQuestion("item_id", x)) || approvalInFlight("item_id", x)) {
+        throw new Error("It still has an open question. Answer it first.");
+      }
       v.status = "dismissed"; v.open = false; v.pr_open = false; v.updated_at = nowIso();
       return v;
     }));
   }
   function dismissDrift(x) {
-    return run("disd:" + x.id, () => mutate("drifts", x.id, (v) => {
+    return run("disd:" + x.id, () => mutate("drifts", x.id, async (v) => {
       if (!v.open) return null;
       // The displayed drift may be stale: its fix may have opened a doc PR meanwhile.
       if (v.pr_open) throw new Error("Its doc pull request is now open, so it cannot be dismissed.");
-      if (hasOpenQuestion("drift_id", x)) throw new Error("It still has an open question. Answer it first.");
+      if ((await freshOpenQuestion("drift_id", x)) || approvalInFlight("drift_id", x)) {
+        throw new Error("It still has an open question. Answer it first.");
+      }
       v.status = "dismissed"; v.open = false; v.updated_at = nowIso();
       return v;
     }));
@@ -1487,7 +1495,7 @@ export const DOCS_KEEPER_GUIDE = [
   "## Running a pass",
   "",
   "1. Read the keeper's `checkpoint`. List the pull requests merged since it (read-only) through the connected tools, newest first. Create an `items` record (`checking`) for each unrecorded one, up to the open-item slots; first delete the oldest finished items.",
-  "2. For each `checking` item, read the change's diff against the docs set. Set `no_change` with a note, or move to `drafting` and update the stale pages on a branch, listing them in `affected_pages` and summarizing the change in `change_summary`.",
+  "2. For each `checking` item, read the change against the docs set. Set `no_change` with a note, or move to `drafting`, updating the stale pages on a branch and listing them in `affected_pages` with a `change_summary`.",
   "3. Open doc pull requests as the plan says — one per source PR, or batched per pass — putting the link in each item's `doc_pr` and setting `doc_pr_open` and `pr_open`. Opening doc pull requests is allowed without asking; stay inside the plan's `open_pr_cap`, counting the items and drifts whose `pr_open` is true — in batched mode the batch's items all carry the PR, so keep the batch within it.",
   "4. Drive each doc pull request through review and CI: watch checks and reviews, fix failures, address review comments, push, and ask for another review, until it is approved and green, then set that item `merge_ready`. A doc pull request is not done when it is opened.",
   "5. Merging waits for the person: create a `needs_approval` task of kind `merge` asking to merge the doc pull request. On approve, merge it, set the item `merged` with `pr_open` and `open` false, and mark the task done. A review question for the person to decide is a `needs_input` task. Deleting or retiring a page needs approval too.",
@@ -1590,7 +1598,7 @@ export const DOCS_KEEPER_REVISION: CreateSpaceRevisionRequest = {
       max: 8,
       where: { pr_open: true },
       message:
-        "There are already 8 items with an open doc pull request. Drive some to merge-ready before recording more.",
+        "There are already 8 items with an open doc pull request. Resolve merge approvals or wait for merges before opening another.",
     },
     {
       name: "retained_items",
@@ -1607,7 +1615,7 @@ export const DOCS_KEEPER_REVISION: CreateSpaceRevisionRequest = {
       max: 8,
       where: { pr_open: true },
       message:
-        "There are already 8 open doc pull requests. Drive some to merge-ready before opening more.",
+        "There are already 8 open doc pull requests. Resolve merge approvals or wait for merges before opening another.",
     },
     {
       name: "open_drifts",
