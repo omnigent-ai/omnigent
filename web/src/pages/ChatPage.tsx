@@ -163,7 +163,12 @@ import {
 import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
-import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
+import {
+  getSessionDraft,
+  promoteSessionDraft,
+  sessionDraftFilesLoaded,
+  setSessionDraft,
+} from "@/lib/sessionDrafts";
 import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
 import {
   appendReplyDraft,
@@ -3065,8 +3070,8 @@ function ComposerImpl(
   // The restore effects below key off conversation state and reach the
   // attachment actions through a ref rather than widening their dependency
   // lists.
-  const attachmentsRef = useRef({ restoreFiles, replaceFiles });
-  attachmentsRef.current = { restoreFiles, replaceFiles };
+  const attachmentsRef = useRef({ addFiles, restoreFiles, replaceFiles });
+  attachmentsRef.current = { addFiles, restoreFiles, replaceFiles };
 
   useEffect(() => {
     const previousConversationId = draftConversationIdRef.current;
@@ -3102,6 +3107,23 @@ function ComposerImpl(
       });
     };
   }, [conversationId, replaceText]);
+
+  // Attachments saved with a draft can load after the page does; add any the composer lacks.
+  useEffect(() => {
+    if (!conversationId || settledConversationId !== conversationId) return;
+    let current = true;
+    void sessionDraftFilesLoaded().then(() => {
+      const saved = getSessionDraft(conversationId)?.files ?? [];
+      if (!current || saved.length === 0) return;
+      attachmentsRef.current.restoreFiles((held) => {
+        const missing = saved.filter((file) => !held.includes(file));
+        return missing.length > 0 ? [...held, ...missing] : held;
+      });
+    });
+    return () => {
+      current = false;
+    };
+  }, [conversationId, settledConversationId]);
 
   // A rewind can land here before its response brings the prompt back, and its
   // attachments can follow the text; take each unless the user has started
@@ -3527,6 +3549,7 @@ function ComposerImpl(
       const joined = appendReplyDraft(draft, restoreReplyDraft(merged.text, merged.replyDraft));
       replaceText(serializeReplyDraft(joined), snapshotReplyDraft(joined));
       restoreTaggedMentionsRef.current(merged.mentions);
+      if (failed.files.length > 0) attachmentsRef.current.addFiles(failed.files);
       dirtyRef.current = true;
       return;
     }

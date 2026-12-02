@@ -401,7 +401,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   untouched draft; user edits remain. The "Something went wrong" card from the
   failed POST clears once the delivered message appears, live or on reconnect.
   A reload while the server still holds a main-composer send (for example during
-  a sandbox wake) gives its text back unless the session already has that message.
+  a sandbox wake) gives its text and attachments back unless the session already
+  has that message. Queued messages come back the same way, after any such send.
 - `managed-first-input`: submitting a new managed session saves its first input
   and attachments before provisioning. Follow-ups sent during startup are saved
   in order too. They run even if the creating browser closes; reopening shows
@@ -1233,6 +1234,8 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   relaunch, then checks the failure card clears when the reconnect shows the
   delivered turn.
   A send cut off by a reload is covered in `web/src/store/chatStore.test.ts`.
+  `tests/e2e_ui/chat/test_queued_message_lifecycle.py::test_queued_message_returns_to_the_composer_after_a_reload`
+  reloads with a queued text and image message, before and after editing it.
 - **`managed-first-input`, new-session composer (own environments):**
   `tests/e2e_ui/start_session/test_managed_first_input_tab_close.py::test_managed_first_input_runs_after_browser_closes`
   closes the entire browser during provisioning, on both the creating replica

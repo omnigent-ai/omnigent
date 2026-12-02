@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { browserViewId } from "@/hooks/useBrowserTabs";
 import { useChatStore, type SendOptions } from "@/store/chatStore";
 import type * as Identity from "@/lib/identity";
+import { installWebLocks } from "@/test/webLocks";
 
 const identity = vi.hoisted(() => ({
   user: "alice" as string | null,
@@ -112,37 +113,9 @@ const unloadAsks = () => {
   return event.defaultPrevented;
 };
 
-type LockTask = (lock: { name: string } | null) => unknown;
-
-/** Web Locks as windows share them: exclusive per name; `ifAvailable` doesn't wait. */
+/** Web Locks with the page locks of `openTabs` (on `server`) held. */
 function installLocks(openTabs: string[] = [], server = thisServer()) {
-  const held = new Set(openTabs.map((tab) => `omnigent-design-outbox-page:${server}#${tab}`));
-  const tails = new Map<string, Promise<unknown>>();
-  Object.defineProperty(navigator, "locks", {
-    configurable: true,
-    value: {
-      request: (name: string, options: { ifAvailable?: boolean } | LockTask, task?: LockTask) => {
-        const run = (typeof options === "function" ? options : task)!;
-        if (typeof options === "object" && options.ifAvailable && held.has(name)) {
-          return Promise.resolve(run(null));
-        }
-        const result = (tails.get(name) ?? Promise.resolve()).then(() => {
-          held.add(name);
-          return run({ name });
-        });
-        tails.set(
-          name,
-          result.then(
-            () => held.delete(name),
-            () => held.delete(name),
-          ),
-        );
-        return result;
-      },
-      query: async () => ({ held: [...held].map((name) => ({ name })) }),
-    },
-  });
-  return held;
+  return installWebLocks(openTabs.map((tab) => `omnigent-design-outbox-page:${server}#${tab}`));
 }
 
 beforeEach(async () => {
