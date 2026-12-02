@@ -36,6 +36,7 @@ from omnigent.runner.tool_dispatch import (
     should_dispatch_locally,
 )
 from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
+from tests.inner.test_os_env_office import pptx_slide, write_pptx
 
 # The session file tools are off by default; these tests exercise them, so opt in.
 _FILE_TOOLS_ON = ToolGroupsConfig(files=True)
@@ -1199,3 +1200,26 @@ async def test_send_message_failure_surfaces_child_delete_http_error(
     assert len(copies) == 1
     assert len(events) == 1
     assert deletes == [_CHILD_ID, _CHILD_ID]
+
+
+@pytest.mark.asyncio
+async def test_runner_read_returns_document_text(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The runner's ``sys_os_read`` reads a workspace deck as slide text, a window at a time."""
+    temp_root = _default_temp_root(monkeypatch, tmp_path)
+    tools_dir = temp_root / "omnigent-runner-os-envs" / _CONVERSATION_ID / "workspace"
+    tools_dir.mkdir(parents=True)
+    write_pptx(tools_dir / "deck.pptx", [pptx_slide("Intro"), pptx_slide("Results")])
+
+    output = await execute_tool(
+        tool_name="sys_os_read",
+        arguments=json.dumps({"path": "deck.pptx", "offset": 2, "limit": 1}),
+        agent_spec=_placeholder_cwd_spec(),
+        conversation_id=_CONVERSATION_ID,
+    )
+
+    result = json.loads(output)
+    assert result["content"] == "--- slide 2 of 2 ---\nResults", result
+    assert (result["format"], result["total"]) == ("pptx", 2)
