@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import shutil
 import stat
 import subprocess
@@ -41,6 +40,7 @@ from typing import Any, Protocol, TypeAlias, cast
 from packaging.version import InvalidVersion, Version
 
 from omnigent._platform import resolve_cli_binary
+from omnigent.command_text import join_command
 from omnigent.databricks_ai_gateway import (
     CLIENT_SURFACES_HEADER,
     CODEX_AGENT,
@@ -1668,7 +1668,7 @@ def _codex_router_hook_command(
     if session_id:
         argv.extend(["--session-id", session_id])
     argv.extend(extra_args)
-    return shlex.join(argv)
+    return join_command(argv)
 
 
 def codex_router_hooks_settings(

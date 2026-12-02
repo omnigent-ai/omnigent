@@ -24,7 +24,6 @@ import ipaddress
 import json
 import os
 import secrets
-import shlex
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -33,6 +32,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from omnigent.command_text import quote_argument
 from omnigent.util.http_retry import bounded_retry_after_seconds
 
 # How long to keep retrying transient 429 / 5xx / connect errors on the
@@ -192,10 +192,10 @@ def policy_hook_wrapper_script(server_url: str, session_id: str, hook_script_pat
     auth_headers = databricks_request_headers(server_url, bearer_token=token)
     return (
         "#!/bin/sh\n"
-        f"export _OMNIGENT_SERVER_URL={shlex.quote(server_url)}\n"
-        f"export _OMNIGENT_SESSION_ID={shlex.quote(session_id)}\n"
-        f"export {_AUTH_HEADERS_ENV}={shlex.quote(json.dumps(auth_headers))}\n"
-        f"exec {shlex.quote(sys.executable)} {shlex.quote(hook_script_path)}\n"
+        f"export _OMNIGENT_SERVER_URL={quote_argument(server_url)}\n"
+        f"export _OMNIGENT_SESSION_ID={quote_argument(session_id)}\n"
+        f"export {_AUTH_HEADERS_ENV}={quote_argument(json.dumps(auth_headers))}\n"
+        f"exec {quote_argument(sys.executable)} {quote_argument(hook_script_path)}\n"
     )
 
 

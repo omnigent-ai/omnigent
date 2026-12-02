@@ -36,6 +36,7 @@ from cachetools import TTLCache
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
+from omnigent.command_text import join_command
 from omnigent.models import model_catalog
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -3468,7 +3469,7 @@ def _codex_policy_hook_command(bridge_dir: Path, python_executable: str | None) 
         /home/u/.omnigent/codex-native/abc"``.
     """
     python = python_executable or sys.executable
-    command = shlex.join(
+    command = join_command(
         [
             python,
             "-I",
@@ -3564,7 +3565,7 @@ def _codex_route_turn_hook(bridge_dir: Path, python_executable: str | None) -> _
 
     return {
         "type": "command",
-        "command": shlex.join(
+        "command": join_command(
             [
                 python_executable or sys.executable,
                 "-I",
