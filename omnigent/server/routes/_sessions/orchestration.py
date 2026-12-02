@@ -13231,7 +13231,6 @@ async def _create_session_from_existing_agent(
         )
 
     factory = getattr(request.app.state, "factory", None)
-    requested_fields = set(body.model_fields_set)
     project_resolution = await resolve_project_session_create(
         body=body,
         user_id=user_id,
@@ -13934,10 +13933,10 @@ async def _create_session_from_existing_agent(
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
 
-    # An identity's session never skips approval unless its owner chose that in person.
-    if project_identity_id is not None and not (
-        owner_in_person and {"permission_mode", "terminal_launch_args"} & requested_fields
-    ):
+    # No Factory role's session, the Lead's included, runs in a mode that skips
+    # approval, even when the owner asks for it in person. Auto is as hands-off as a
+    # role's session gets.
+    if project_identity_id is not None:
         from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
         from omnigent.server.scheduled.fire import launch_args_skip_approval
 

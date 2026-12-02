@@ -37,7 +37,10 @@ from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
@@ -912,7 +915,7 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
 
 
-async def test_an_identity_session_skips_approval_only_when_its_owner_chooses_so(
+async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_person(
     client_for: Any, db_uri: str
 ) -> None:
     client = client_for("factory")
@@ -926,17 +929,39 @@ async def test_an_identity_session_skips_approval_only_when_its_owner_chooses_so
         )
         assert named.status_code == 400, (agent_id, named.text)
         assert "skipping approval" in named.text, named.text
-    # Launch args the owner sets in person are their own choice.
-    chosen = ["--permission-mode", "bypassPermissions"]
+    # Nor do launch args or a mode the owner asks for in person.
+    for chosen in (
+        {"terminal_launch_args": ["--permission-mode", "bypassPermissions"]},
+        {"terminal_launch_args": ["--dangerously-skip-permissions"]},
+        {"permission_mode": "bypassPermissions"},
+    ):
+        refused = await client.post(
+            "/v1/sessions",
+            json={**as_identity, "agent_id": NATIVE_AGENT_ID, **chosen},
+            headers=HEADERS,
+        )
+        assert refused.status_code == 400, (chosen, refused.text)
+        assert "skips approval" in refused.text, refused.text
+    lead_bypass = await client.post(
+        "/v1/sessions",
+        json={
+            "project_id": project_id,
+            "project_identity_id": "orchestrator",
+            "agent_id": NATIVE_AGENT_ID,
+            "permission_mode": "bypassPermissions",
+        },
+        headers=HEADERS,
+    )
+    assert lead_bypass.status_code == 400, lead_bypass.text
+    assert "skips approval" in lead_bypass.text, lead_bypass.text
+    # A role's session in a mode that keeps approval still starts as the owner asks.
     owned = await client.post(
         "/v1/sessions",
-        json={**as_identity, "agent_id": NATIVE_AGENT_ID, "terminal_launch_args": chosen},
+        json={**as_identity, "agent_id": NATIVE_AGENT_ID, "permission_mode": "auto"},
         headers=HEADERS,
     )
     assert owned.status_code == 201, owned.text
-    session = SqlAlchemyConversationStore(db_uri).get_conversation(owned.json()["id"])
-    assert session is not None and session.terminal_launch_args == chosen
-    # The Lead started in person on session create takes no such mode either.
+    # The Lead started in person on session create takes no approval-skipping mode.
     lead = await client.post(
         "/v1/sessions",
         json={"project_id": project_id, "project_identity_id": "orchestrator"},
@@ -945,3 +970,70 @@ async def test_an_identity_session_skips_approval_only_when_its_owner_chooses_so
     assert lead.status_code == 201, lead.text
     started = SqlAlchemyConversationStore(db_uri).get_conversation(lead.json()["id"])
     assert started is not None and started.terminal_launch_args is None
+
+
+#: Session edits that would skip approval, one per way to ask.
+APPROVAL_SKIPPING_EDITS: list[dict[str, Any]] = [
+    {"permission_mode": "bypassPermissions"},
+    {"permission_mode": "dangerous"},
+    {"permission_mode": "bypass"},
+    {"approval_mode": "full-access"},
+    {"terminal_launch_args": ["--dangerously-skip-permissions"]},
+    {"terminal_launch_args": ["--permission-mode", "bypassPermissions"]},
+    {"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}},
+]
+
+
+async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    started = await client.post(
+        "/v1/sessions",
+        json={"project_id": project_id, "project_identity_id": identity_id},
+        headers=HEADERS,
+    )
+    assert started.status_code == 201, started.text
+    role = f"/v1/sessions/{started.json()['id']}"
+    # Refused for the owner too: a role's session runs with the owner's credentials.
+    for edit in APPROVAL_SKIPPING_EDITS:
+        refused = await client.patch(role, json=edit, headers=HEADERS)
+        assert refused.status_code == 400, (edit, refused.text)
+        assert "skips approval" in refused.text, (edit, refused.text)
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
+    assert session is not None and not session.terminal_launch_args
+    assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in session.labels
+    # Launch args that keep approval are still the owner's to set.
+    kept = await client.patch(role, json={"terminal_launch_args": ["--verbose"]}, headers=HEADERS)
+    assert kept.status_code == 200, kept.text
+
+
+@pytest.mark.parametrize("features", ["factory", ""], ids=["factory-on", "factory-off"])
+async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
+    client_for: Any, db_uri: str, features: str
+) -> None:
+    client = client_for(features)
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": NATIVE_AGENT_ID}, headers=HEADERS
+    )
+    assert created.status_code == 201, created.text
+    url = f"/v1/sessions/{created.json()['id']}"
+    statements, stop = _capture(db_uri)
+    try:
+        responses = [
+            await client.patch(url, json=edit, headers=HEADERS) for edit in APPROVAL_SKIPPING_EDITS
+        ]
+    finally:
+        stop()
+    # Whatever each edit answers, it isn't the role refusal, and no Factory table is read.
+    assert all("Factory role" not in response.text for response in responses)
+    assert not [s for s in statements if "project_identit" in s or "project_ticket" in s]
+    assert not [s for s in statements if "project_shares" in s or "beta_factory" in s]
+    flagged = await client.patch(
+        url, json={"terminal_launch_args": ["--dangerously-skip-permissions"]}, headers=HEADERS
+    )
+    assert flagged.status_code == 200, flagged.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
+    assert session is not None
+    assert session.terminal_launch_args == ["--dangerously-skip-permissions"]

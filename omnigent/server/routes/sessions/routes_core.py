@@ -72,6 +72,7 @@ from omnigent.harnesses.codex_native.timeouts import (
 from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -303,6 +304,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store import (
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -380,6 +382,39 @@ def _project_levels(
         < LEVEL_MANAGE
     ]
     return project_session_levels(user_id, below)
+
+
+def _update_skips_approval(body: UpdateSessionRequest) -> bool:
+    """Whether a session edit asks for a mode or launch args that skip approval, or turns
+    on Codex's sandbox bypass."""
+    from omnigent.server.scheduled.fire import launch_args_skip_approval
+
+    return (
+        body.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+        or body.approval_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+        or launch_args_skip_approval(body.terminal_launch_args or [])
+        or (body.labels or {}).get(_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
+    )
+
+
+async def _require_not_a_factory_role(
+    session_id: str, conversation_store: ConversationStore
+) -> None:
+    """Refuse when *session_id* is a Factory role's session.
+
+    A role's session runs with the project owner's credentials, so it never switches to
+    a mode that skips approval, even at the owner's request. The server sets the role
+    label itself, so this reads only the session row, never a Factory table, and an
+    ordinary session is unaffected.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a role's session.
+    """
+    session = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if session is not None and PROJECT_IDENTITY_LABEL_KEY in (session.labels or {}):
+        raise OmnigentError(
+            "A Factory role's session can't use a mode that skips approval",
+            code=ErrorCode.INVALID_INPUT,
+        )
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
@@ -3974,6 +4009,8 @@ def register_core_routes(
         await _require_access(
             user_id, session_id, required_level, permission_store, conversation_store
         )
+        if set_launch_args and _update_skips_approval(body):
+            await _require_not_a_factory_role(session_id, conversation_store)
         # A session shared with edit access must not let collaborators refile,
         # rename, pin or archive the owner's other sessions through agent tools.
         # Only those tools name a calling session, so other PATCHes are unaffected.
