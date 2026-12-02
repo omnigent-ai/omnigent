@@ -232,11 +232,11 @@ import {
   useIsWideViewport,
 } from "./SessionOverview";
 import type { RightRailTab } from "./railTabs";
-import { requestGadgetRailTab, useGadgetRailRequest } from "@/lib/gadgetRailTabs";
-import { gadgetRailKey } from "@/gadgets/host/gadgetSession";
-import { GadgetNewSessionPanel } from "@/gadgets/ui/GadgetRailTabs";
-import { useSessionGadgets } from "@/gadgets/ui/gadgetQueries";
-import { useAdoptStartedGadgetSession } from "@/gadgets/ui/useAdoptStartedGadgetSession";
+import { requestSpaceRailTab, useSpaceRailRequest } from "@/lib/spaceRailTabs";
+import { spaceRailKey } from "@/spaces/host/spaceSession";
+import { SpaceNewSessionPanel } from "@/spaces/ui/SpaceRailTabs";
+import { useSessionSpaces } from "@/spaces/ui/spaceQueries";
+import { useAdoptStartedSpaceSession } from "@/spaces/ui/useAdoptStartedSpaceSession";
 
 /**
  * Top-level layout. The sidebar and right panels are responsive:
@@ -1838,8 +1838,8 @@ function AppShellImpl() {
       // "sidechat" is a dynamic mode (a side-chat tab is selected), not a
       // gated nav tab — always valid, and never a fallback target.
       if (tab === null) return fallbackTab;
-      // A gadget tab is a dynamic mode too; the rail falls back itself when it goes away.
-      if (tab === "sidechat" || tab === "gadget") return tab;
+      // A space tab is a dynamic mode too; the rail falls back itself when it goes away.
+      if (tab === "sidechat" || tab === "space") return tab;
       if (tab === "content-search" && serverInfo === "loading") return tab;
       if (railTabsAvailable[tab]) return tab;
       return fallbackTab;
@@ -2344,8 +2344,8 @@ function AppShellImpl() {
     }
     setSidebarOpen(sidebarOpenBeforeMaximizeRef.current);
   }, [setSidebarOpen]);
-  // A gadget opened from inside Omnigent fills the screen and leaves the sidebar as it was, open
-  // or closed, and leaving full screen leaves it as the viewer then has it. A gadget tab never
+  // A space opened from inside Omnigent fills the screen and leaves the sidebar as it was, open
+  // or closed, and leaving full screen leaves it as the viewer then has it. A space tab never
   // has a file selected, so the file URL is left alone.
   const maximizeRightPanelKeepingSidebar = useCallback(() => {
     if (rightPanelMaximized) return;
@@ -2651,30 +2651,30 @@ function AppShellImpl() {
     setRightPanelOpenAnimated,
     revealTabsSidebar,
   ]);
-  // A gadget tab requested for this session shows the rail too.
-  const gadgetRailRequest = useGadgetRailRequest((state) => state.requested);
+  // A space tab requested for this session shows the rail too.
+  const spaceRailRequest = useSpaceRailRequest((state) => state.requested);
   useEffect(() => {
-    if (gadgetRailRequest !== null && gadgetRailRequest.conversationId === conversationId)
+    if (spaceRailRequest !== null && spaceRailRequest.conversationId === conversationId)
       setRightPanelOpenAnimated(true);
-  }, [gadgetRailRequest, conversationId, setRightPanelOpenAnimated]);
-  // A session started beside a gadget shows that gadget once it is created.
-  useAdoptStartedGadgetSession();
-  // Phones list the session's gadgets in its menu, which opens one over the session.
-  const sessionGadgets = useSessionGadgets(
+  }, [spaceRailRequest, conversationId, setRightPanelOpenAnimated]);
+  // A session started beside a space shows that space once it is created.
+  useAdoptStartedSpaceSession();
+  // Phones list the session's spaces in its menu, which opens one over the session.
+  const sessionSpaces = useSessionSpaces(
     serverConversationId ?? "",
     serverConversationId !== undefined,
   );
-  const mobileGadgetItems = useMemo(
+  const mobileSpaceItems = useMemo(
     () =>
       conversationId
-        ? (sessionGadgets ?? []).map((gadget) => ({
-            key: gadgetRailKey(gadget.id),
-            label: gadget.name,
+        ? (sessionSpaces ?? []).map((space) => ({
+            key: spaceRailKey(space.id),
+            label: space.name,
             onSelect: () =>
-              requestGadgetRailTab(conversationId, gadgetRailKey(gadget.id), { maximize: true }),
+              requestSpaceRailTab(conversationId, spaceRailKey(space.id), { maximize: true }),
           }))
         : [],
-    [conversationId, sessionGadgets],
+    [conversationId, sessionSpaces],
   );
   // A click on the task preview or a task's marker, the agent's first plan, or opening a
   // session with tasks asks for its Tasks tab; clear the one-shot request, then show it.
@@ -3816,7 +3816,7 @@ function AppShellImpl() {
                       onOpenSideChats: tabsSidebar
                         ? () => showTabsTabOf("chat")
                         : openSideChatsPanel,
-                      gadgets: mobileGadgetItems,
+                      spaces: mobileSpaceItems,
                       onOpenMainExecutionLog: openMainExecutionLog,
                     }}
                   />
@@ -4016,8 +4016,8 @@ function AppShellImpl() {
                     subagentPanelOpener={openSubagentInPanel}
                   />
                 )}
-                {/* The gadget a New session starts from, beside its composer. */}
-                <GadgetNewSessionPanel
+                {/* The space a New session starts from, beside its composer. */}
+                <SpaceNewSessionPanel
                   active={!conversationId}
                   sidebarOpen={sidebarOpen}
                   onOpenSidebar={handleSidebarOpen}

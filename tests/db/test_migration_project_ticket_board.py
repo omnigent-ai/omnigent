@@ -101,6 +101,7 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("created_by_session_id", "BINARY(16)", True),
         ("created_at", "BIGINT", False),
         ("updated_at", "BIGINT", True),
+        ("agent_id", "BINARY(16)", True),
     ],
     "project_shares": [
         ("workspace_id", "BIGINT", False),
@@ -149,7 +150,15 @@ _INDEXES = {
             "id",
         ],
     },
-    "project_ticket_sessions": {},
+    "project_ticket_sessions": {
+        "ix_project_ticket_sessions_created": [
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "created_at",
+            "session_id",
+        ],
+    },
     "project_identities": {
         "ix_project_identities_created": ["workspace_id", "project_id", "created_at", "id"],
     },

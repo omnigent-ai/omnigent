@@ -113,6 +113,8 @@ CASES = [
     _refused("token-runner-source-without-token", _BOUND, token=None, loopback=True),
     _refused("source-without-token", _TOKEN_REFUSED, token=None),
     _refused("empty-token", _TOKEN_REFUSED, token=""),
+    # Ownership is checked before the token, so when both fail, the refusal names ownership.
+    _refused("unowned-source-and-empty-token", _OWNED, grant=None, token=""),
     _refused("token-off-allow-list", _TOKEN_REFUSED, bound="stable", allowed=frozenset({"x"})),
     _refused(
         "allow-list-without-token",
@@ -307,9 +309,19 @@ def test_a_runner_token_with_more_sessions_than_are_checked_overflows_instead_of
     )
 
     bound.add(bind_owned_session())
+    for session_id in sorted(bound)[:3]:
+        conversations.set_labels(
+            session_id, {"example.retained": "yes", "example.unrelated": "no"}
+        )
     # The runner lookup is bounded, in a stable order.
     listed = conversations.list_conversations_by_runner_id(_RUNNERS["token"], limit=3)
     assert [session.id for session in listed] == sorted(bound)[:3]
+    assert all(session.labels["example.unrelated"] == "no" for session in listed)
+    projected = conversations.list_conversations_by_runner_id(
+        _RUNNERS["token"], limit=3, label_keys=("example.retained",)
+    )
+    assert [session.id for session in projected] == sorted(bound)[:3]
+    assert all(session.labels == {"example.retained": "yes"} for session in projected)
     assert resolve() == AgentOrigin(is_agent=True, overflow=True)
 
 

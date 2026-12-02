@@ -83,7 +83,7 @@ the header menu), and each place is a separate entry point.
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
   The QuickPick palette (`quick_pick_palette`) always lists them; the default
   palette lists them where `workspace_sidebar_v2` shows feature commands (with the
-  `gadgets` feature on, sessions keep the classic sidebar, so it doesn't). They're
+  `spaces` feature on, sessions keep the classic sidebar, so it doesn't). They're
   offered to the session's owner, as the header menu is; one that can't run
   stays listed with the reason, and a dialog such as Rename opens with focus in
   it. With `quick_pick_palette`, **Go to Session…** turns the open palette into
@@ -409,49 +409,59 @@ the header menu), and each place is a separate entry point.
   with its cost, including its own sub-agents; an unpriced one shows no cost.
   A Claude sub-agent shows its Claude session's transcript estimate as `~$x.xx`. The
   Agents list and graph show the same costs beside each agent.
-- `gadgets`: with the server's `gadgets` feature on, a session's side panel
-  shows the gadgets linked to it as tabs, and **New → Gadget** adds one; with it
-  off none of this appears. A tab can fill the screen, leaving only the gadget
-  and its **Open session** button. Opening a gadget from inside the app (the
-  Gadget page, its pin under **Gadget** in the sidebar, an in-app link) fills the
-  screen and leaves the sidebar as it was; loading a gadget's link fresh fills
-  the screen with the sidebar collapsed. A gadget action that needs a session
-  keeps the gadget full screen: it goes to the linked session, or opens the
+- `spaces`: with the server's `spaces` feature on, a session's side panel
+  shows the spaces linked to it as tabs, and **New → Space** adds one; with it
+  off none of this appears. A tab can fill the screen, leaving only the space
+  and its **Open session** button. Opening a space from inside the app (the
+  Space page, its pin under **Space** in the sidebar, an in-app link) fills the
+  screen and leaves the sidebar as it was; loading a space's link fresh fills
+  the screen with the sidebar collapsed. A space action that needs a session
+  keeps the space full screen: it goes to the linked session, or opens the
   **Create session** menu over a dimmed page, and the session created there is
-  linked to the gadget and gets the action. On a phone, the session header's menu
-  lists each linked gadget by name; choosing one opens it in a drawer over the
-  session, and **Close** shows the session again. New gadgets start on the
-  Gadget page's **New** button (also at `/gadget/new`): describe one and press
+  linked to the space and gets the action. On a phone, the session header's menu
+  lists each linked space by name; choosing one opens it in a drawer over the
+  session, and **Close** shows the session again. New spaces start on the
+  Space page's **New** button (also at `/space/new`): describe one and press
   **Build**, or open a template's **Preview** and press **Use template**; Blank
-  is made in one click. With gadgets on, sessions keep this side panel even when
-  `workspace_sidebar_v2` is on, because gadget tabs and full screen live only in
-  it. A gadget's toolbar renames it in place from its name, and has **Comments**
+  is made in one click. Hill climber starts with a target chosen from scanned
+  sessions or entered directly, evaluates feasibility and proposes a plan. The
+  person can revise the plan or approve it with **Go**, then follow the climb,
+  hypotheses and metric series and answer approvals, questions, or blocked tasks
+  in **Waiting on you**. Task-list badges and **Review and approve**, **Answer**,
+  and **Unblock** take the person to the matching controls. A separate
+  **Conversation** card shows the latest three notes or all notes. **See an example climb** shows a read-only example;
+  **Suggest more** and the hypothesis **Add** box propose further ideas. **Pause**
+  stops after the current step; **Resume** continues, **Stop** wraps up with the
+  best result, and **Climb further** continues a finished climb. With spaces on,
+  sessions keep this side panel even when
+  `workspace_sidebar_v2` is on, because space tabs and full screen live only in
+  it. A space's toolbar renames it in place from its name, and has **Comments**
   (where **Address all** sends the open comments to its session), **Share** (only where
-  the server offers gadget sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
-  **Gadget details**, **Create automation** (for viewers who can edit it: New automation
-  opens over the gadget, filled in from the revision's `automation`, or a generic refresh,
-  with the gadget's name and ID added to the prompt), **Make a copy** (for a published
-  gadget: a copy the viewer owns, with its data if they check **Copy its data too**) and
-  **Delete gadget**. A gadget's own `navigation.newAutomation` opens the same dialog in
+  the server offers space sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
+  **Space details**, **Create automation** (for viewers who can edit it: New automation
+  opens over the space, filled in from the revision's `automation`, or a generic refresh,
+  with the space's name and ID added to the prompt), **Make a copy** (for a published
+  space: a copy the viewer owns, with its data if they check **Copy its data too**) and
+  **Delete space**. A space's own `navigation.newAutomation` opens the same dialog in
   place, whatever `display` it asks for.
-  A gadget's collections are shared, or per viewer (`collection_scopes`): in a
+  A space's collections are shared, or per viewer (`collection_scopes`): in a
   per-viewer collection each viewer, even one who can only view, keeps their own
   records, which no one else sees and a copy never takes.
-  A gadget is shared **as a gadget** (Can view, Can edit, Can manage) or **as a template**,
+  A space is shared **as a space** (Can view, Can edit, Can manage) or **as a template**,
   chosen at the top of its share dialog; switching is refused while it is shared with anyone.
   Under the read-only sharing modes (`read_only`, `restricted_read_only`) the dialog still
   offers **Share as** → Template and template invitations, while Can edit and Can manage stay
   unavailable.
-  A template's recipients get **Copy template link** (`/gadget/template/<id>`), whose page
-  offers **Use this template**, and find it under New gadget's **Shared with you**; either
-  makes their own gadget from its published code and the records its revision defines as
-  defaults, never the original's data. A gadget that asks to
-  read the viewer's sessions waits for **Allow** / **Don’t allow** first; a gadget
-  that navigated itself stops with **Reload gadget**, after which it asks again.
-  The Gadget page lists the viewer's gadgets and, with sharing, a **Shared with you** section
-  (where the server can't list shares, the shared gadgets the viewer has opened); each
+  A template's recipients get **Copy template link** (`/space/template/<id>`), whose page
+  offers **Use this template**, and find it under New space's **Shared with you**; either
+  makes their own space from its published code and the records its revision defines as
+  defaults, never the original's data. A space that asks to
+  read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
+  that navigated itself stops with **Reload space**, after which it asks again.
+  The Space page lists the viewer's spaces and, with sharing, a **Shared with you** section
+  (where the server can't list shares, the shared spaces the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
-  **Delete gadget**, as the viewer's access allows. Closing a gadget's tab takes it out
+  **Delete space**, as the viewer's access allows. Closing a space's tab takes it out
   of that session's side panel for the viewer who closed it only; it stays linked for
   others who show it there.
 
@@ -926,7 +936,7 @@ from the composer's add tray. Selecting assistant text also offers **Ask in side
 chat** unless the composer is read-only. Viewers and editors of a shared session
 see none of these. On mobile,
 side chats open in a drawer; the header's **Conversation actions → Side
-chats** reopens it. With `workspace_sidebar_v2` on and the `gadgets` feature off, in a desktop app or desktop browser (not a touch client), side chats open as
+chats** reopens it. With `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop browser (not a touch client), side chats open as
 tabs in the workspace sidebar, and **Side chats** shows the session's side chat
 tab, or a New tab to start one. A generic hosted parent can start a new side chat
 after stopping; this relaunches the parent and both use one runner. Sending to
@@ -1706,22 +1716,33 @@ outside the checkout to retain recordings.
 The component tests in `web/src/shell/HeaderConversationMenu.test.tsx` and
 `web/src/components/KeyboardShortcutsDialog.test.tsx` cover Cmd/Ctrl+Alt+A and
 its discoverability.
-- **`gadgets`:** no browser test drives it. `web/src/shell/AppShell.test.tsx`
-  ("gadget full screen contract") renders the real shell: an in-app open keeps the
-  sidebar as it was, a fresh link collapses it. `web/src/gadgets/host/gadgetSession.test.ts`
+
+- **`spaces`:** no browser test drives it. `web/src/shell/AppShell.test.tsx`
+  ("space full screen contract") renders the real shell: an in-app open keeps the
+  sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
   (same name) covers actions staying full screen and the Create session menu;
-  `web/src/gadgets/ui/GadgetRailTabs.test.tsx` covers the tabs, New → Gadget and
-  full screen, and `web/src/gadgets/ui/GadgetOpenSessionButton.test.tsx` the menu.
-  By hand: start a local server with `OMNIGENT_FEATURES=gadgets`, create a gadget
-  from the Gadget page, open it from the sidebar pin (sidebar stays) and from its
+  `web/src/spaces/ui/SpaceRailTabs.test.tsx` covers the tabs, New → Space and
+  full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
+  By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
+  from the Space page, open it from the sidebar pin (sidebar stays) and from its
   copied link in a new tab (sidebar collapses). The templates' own buttons send
-  actions to the gadget's session the same way: Data story's **Find stories in my
-  work** (before a story exists) and **Refresh data**; `web/src/gadgets/templates/*.test.ts`
-  drive them. Once a story is built, Data story drops its "How this works" guide. Neither
-  template has a way back to an earlier look on the page; the gadget session restores one
+  actions to the space's session the same way: Data story's **Find stories in my
+  work** (before a story exists) and **Refresh data**; `web/src/spaces/templates/*.test.ts`
+  drive them. Hill climber's preview shows an example with controls off; **Use
+  template** creates a space where a person picks a target, reviews the plan,
+  starts the climb with **Go**, and responds to approvals, questions or blocked
+  tasks with a suggested option or free text. Before starting, **Pick a different
+  target** → **Discard** removes the target and its plan; a not-climbable target
+  can take more context via **Re-evaluate**. When a previously picked suggestion
+  is left without a target, **Offer again** makes it available. **See an example climb** opens sample
+  data; **Suggest more** requests hypotheses and the **Add** box adds the person's
+  idea. **Pause**, **Resume**, **Stop**, and **Climb further** request state changes,
+  including continuing a finished climb. Its template tests cover these actions.
+  Once a story is built, Data story drops its "How this works" guide. Neither Data
+  story nor Where was I has a way back to an earlier look on the page; the space session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly
-  on Monday, Where was I daily) come from the gadget's **⋯** → **Create automation**;
-  `web/src/gadgets/ui/GadgetToolbar.test.tsx` covers it.
+  on Monday, Where was I daily) come from the space's **⋯** → **Create automation**;
+  `web/src/spaces/ui/SpaceToolbar.test.tsx` covers it.
 
 ## Gotchas
 

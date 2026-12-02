@@ -43,18 +43,18 @@ import type * as UseConversationsModule from "@/hooks/useConversations";
 import type * as UseWorkspaceModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as RunnerHealthModule from "@/hooks/RunnerHealthProvider";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
-import type * as GadgetApiModule from "@/gadgets/api/gadgetApi";
-import { getGadgetShelf, getSessionGadgets, listGadgets } from "@/gadgets/api/gadgetApi";
+import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+import { getSpaceShelf, getSessionSpaces, listSpaces } from "@/spaces/api/spaceApi";
 import {
-  GADGET_FULL_SCREEN_PARAM,
-  gadgetCoversConversation,
-  resetGadgetRailRequests,
-  useGadgetRailRequest,
-} from "@/lib/gadgetRailTabs";
+  SPACE_FULL_SCREEN_PARAM,
+  spaceCoversConversation,
+  resetSpaceRailRequests,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
-import { gadgetFixture } from "@/gadgets/ui/testUtils";
-import { IN_APP_GADGET_OPEN } from "@/gadgets/ui/gadgetNavigation";
-import { resetGadgetTabOrders } from "@/gadgets/ui/GadgetRailTabs";
+import { spaceFixture } from "@/spaces/ui/testUtils";
+import { IN_APP_SPACE_OPEN } from "@/spaces/ui/spaceNavigation";
+import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
 
 import { lazy, useCallback, useContext, useLayoutEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -185,16 +185,16 @@ vi.mock("@/hooks/useAgents", () => ({
   useDeleteMcpServer: () => ({ mutate: vi.fn(), isPending: false, error: null }),
 }));
 
-// Gadgets render only in the gadget full screen contract below, where the feature is on. The
-// gadget itself (frame, SDK) has its own tests; here it names itself.
-vi.mock("@/gadgets/api/gadgetApi", async (importOriginal) => ({
-  ...(await importOriginal<typeof GadgetApiModule>()),
-  getSessionGadgets: vi.fn(),
-  getGadgetShelf: vi.fn(),
-  listGadgets: vi.fn(),
+// Spaces render only in the space full screen contract below, where the feature is on. The
+// space itself (frame, SDK) has its own tests; here it names itself.
+vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SpaceApiModule>()),
+  getSessionSpaces: vi.fn(),
+  getSpaceShelf: vi.fn(),
+  listSpaces: vi.fn(),
 }));
-vi.mock("@/gadgets/ui/GadgetView", () => ({
-  GadgetView: ({ gadget }: { gadget: { name: string } }) => <p>shows {gadget.name}</p>,
+vi.mock("@/spaces/ui/SpaceView", () => ({
+  SpaceView: ({ space }: { space: { name: string } }) => <p>shows {space.name}</p>,
 }));
 vi.mock("./Sidebar", () => ({
   isMobileViewport: () => !window.matchMedia("(min-width: 1181px)").matches,
@@ -2883,29 +2883,29 @@ describe("Workspace rail maximize", () => {
   });
 });
 
-/** Pins intended behavior: in-app gadget opens preserve sidebar state; fresh links collapse it. */
-describe("gadget full screen contract", () => {
-  const BOARD = gadgetFixture({ id: "board", name: "Board" });
-  const GADGETS_ON = serverInfo({ features: { gadgets: true } });
+/** Pins intended behavior: in-app space opens preserve sidebar state; fresh links collapse it. */
+describe("space full screen contract", () => {
+  const BOARD = spaceFixture({ id: "board", name: "Board" });
+  const SPACES_ON = serverInfo({ features: { spaces: true } });
 
   beforeEach(() => {
     mockConversations([{ id: "conv_abc", permission_level: null }]);
-    vi.mocked(getSessionGadgets).mockResolvedValue([BOARD]);
-    vi.mocked(getGadgetShelf).mockResolvedValue({ pinned: [], hasOwned: true });
-    vi.mocked(listGadgets).mockResolvedValue([BOARD]);
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: true });
+    vi.mocked(listSpaces).mockResolvedValue([BOARD]);
   });
   afterEach(() => {
-    resetGadgetRailRequests();
-    resetGadgetTabOrders();
-    vi.mocked(getSessionGadgets).mockReset();
+    resetSpaceRailRequests();
+    resetSpaceTabOrders();
+    vi.mocked(getSessionSpaces).mockReset();
   });
 
-  /** Opens the gadget from inside the app, as the gadget link page does for an in-app open. */
-  function OpenGadget({ state }: { state?: unknown }) {
+  /** Opens the space from inside the app, as the space link page does for an in-app open. */
+  function OpenSpace({ state }: { state?: unknown }) {
     const navigate = useNavigate();
     return (
-      <button type="button" onClick={() => navigate("/c/conv_abc?gadget=board", { state })}>
-        open gadget
+      <button type="button" onClick={() => navigate("/c/conv_abc?space=board", { state })}>
+        open space
       </button>
     );
   }
@@ -2913,7 +2913,7 @@ describe("gadget full screen contract", () => {
   function renderSession(entry: string, content: ReactNode = null) {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
-      <CapabilitiesProvider info={GADGETS_ON}>
+      <CapabilitiesProvider info={SPACES_ON}>
         {shellTree(
           qc,
           entry,
@@ -2933,7 +2933,7 @@ describe("gadget full screen contract", () => {
 
   const rail = () => screen.getByRole("complementary", { name: "Workspace" });
   const sidebar = () => screen.getByTestId("sidebar");
-  async function expectGadgetFullScreen() {
+  async function expectSpaceFullScreen() {
     await waitFor(() => expect(rail()).toHaveClass("md:absolute"));
     expect(within(rail()).getByText("shows Board")).toBeInTheDocument();
   }
@@ -2942,15 +2942,15 @@ describe("gadget full screen contract", () => {
     ["with the sidebar open", true],
     ["with the sidebar collapsed", false],
   ])(
-    "leaves the sidebar as it was for a gadget opened from inside Omnigent, %s",
+    "leaves the sidebar as it was for a space opened from inside Omnigent, %s",
     async (_case, open) => {
-      renderSession("/c/conv_abc", <OpenGadget state={IN_APP_GADGET_OPEN} />);
+      renderSession("/c/conv_abc", <OpenSpace state={IN_APP_SPACE_OPEN} />);
       if (open) fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
       expect(sidebar()).toHaveAttribute("data-open", String(open));
 
-      fireEvent.click(screen.getByRole("button", { name: "open gadget" }));
+      fireEvent.click(screen.getByRole("button", { name: "open space" }));
 
-      await expectGadgetFullScreen();
+      await expectSpaceFullScreen();
       expect(sidebar()).toHaveAttribute("data-open", String(open));
       // Open session leaves full screen for the session, and the sidebar stays as it is.
       fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
@@ -2961,59 +2961,59 @@ describe("gadget full screen contract", () => {
 
   it("leaves the sidebar as it was for an in-app navigation that carries no state", async () => {
     // A host's router may drop link state; an in-app entry still has its own key.
-    renderSession("/c/conv_abc", <OpenGadget />);
+    renderSession("/c/conv_abc", <OpenSpace />);
     fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
 
-    fireEvent.click(screen.getByRole("button", { name: "open gadget" }));
+    fireEvent.click(screen.getByRole("button", { name: "open space" }));
 
-    await expectGadgetFullScreen();
+    await expectSpaceFullScreen();
     expect(sidebar()).toHaveAttribute("data-open", "true");
   });
 
-  /** What the session page asks: whether a gadget covers conv_abc, so it leaves it unread. */
+  /** What the session page asks: whether a space covers conv_abc, so it leaves it unread. */
   function CoverProbe() {
     const { search } = useLocation();
-    const urlGadget = new URLSearchParams(search).get(GADGET_FULL_SCREEN_PARAM);
-    const covers = useGadgetRailRequest((state) =>
-      gadgetCoversConversation(state, "conv_abc", urlGadget),
+    const urlSpace = new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM);
+    const covers = useSpaceRailRequest((state) =>
+      spaceCoversConversation(state, "conv_abc", urlSpace),
     );
     return <span data-testid="covers-chat">{String(covers)}</span>;
   }
   const covers = () => screen.getByTestId("covers-chat").textContent;
 
-  it("keeps the session unread from the start of a gadget link until Open session", async () => {
-    // The session's gadgets are still loading when the page first shows.
-    let listed: (gadgets: (typeof BOARD)[]) => void = () => {};
-    vi.mocked(getSessionGadgets).mockReturnValue(
+  it("keeps the session unread from the start of a space link until Open session", async () => {
+    // The session's spaces are still loading when the page first shows.
+    let listed: (spaces: (typeof BOARD)[]) => void = () => {};
+    vi.mocked(getSessionSpaces).mockReturnValue(
       new Promise((resolve) => {
         listed = resolve;
       }),
     );
-    renderSession("/c/conv_abc?gadget=board", <CoverProbe />);
+    renderSession("/c/conv_abc?space=board", <CoverProbe />);
     expect(covers()).toBe("true");
 
     await act(async () => listed([BOARD]));
-    await expectGadgetFullScreen();
+    await expectSpaceFullScreen();
     expect(covers()).toBe("true");
 
     fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
     await waitFor(() => expect(covers()).toBe("false"));
   });
 
-  it("reads the session when the gadget its link names isn't linked there", async () => {
-    let listed: (gadgets: (typeof BOARD)[]) => void = () => {};
-    vi.mocked(getSessionGadgets).mockReturnValue(
+  it("reads the session when the space its link names isn't linked there", async () => {
+    let listed: (spaces: (typeof BOARD)[]) => void = () => {};
+    vi.mocked(getSessionSpaces).mockReturnValue(
       new Promise((resolve) => {
         listed = resolve;
       }),
     );
-    renderSession("/c/conv_abc?gadget=elsewhere", <CoverProbe />);
+    renderSession("/c/conv_abc?space=elsewhere", <CoverProbe />);
     expect(covers()).toBe("true");
 
     await act(async () => listed([BOARD]));
     await waitFor(() => expect(covers()).toBe("false"));
     // Nothing was asked of the rail for it, so no later visit can open it for nothing.
-    expect(useGadgetRailRequest.getState().requested).toBeNull();
+    expect(useSpaceRailRequest.getState().requested).toBeNull();
   });
 
   describe("opened from a fresh link", () => {
@@ -3027,20 +3027,20 @@ describe("gadget full screen contract", () => {
       onTestFinished(() => matchMedia.mockRestore());
     });
 
-    it("fills the screen with the sidebar collapsed for a page load of the gadget's URL", async () => {
-      renderSession("/c/conv_abc?gadget=board");
+    it("fills the screen with the sidebar collapsed for a page load of the space's URL", async () => {
+      renderSession("/c/conv_abc?space=board");
 
-      await expectGadgetFullScreen();
+      await expectSpaceFullScreen();
       expect(sidebar()).toHaveAttribute("data-open", "false");
     });
 
-    it("fills the screen with the sidebar collapsed when the gadget link page hands a fresh load on", async () => {
-      renderSession("/c/conv_abc", <OpenGadget state={{ keepSidebar: false }} />);
+    it("fills the screen with the sidebar collapsed when the space link page hands a fresh load on", async () => {
+      renderSession("/c/conv_abc", <OpenSpace state={{ keepSidebar: false }} />);
       expect(sidebar()).toHaveAttribute("data-open", "true");
 
-      fireEvent.click(screen.getByRole("button", { name: "open gadget" }));
+      fireEvent.click(screen.getByRole("button", { name: "open space" }));
 
-      await expectGadgetFullScreen();
+      await expectSpaceFullScreen();
       expect(sidebar()).toHaveAttribute("data-open", "false");
     });
   });
