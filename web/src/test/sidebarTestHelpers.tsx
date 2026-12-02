@@ -7,6 +7,7 @@ import { getBasePath } from "@/lib/basePath";
 import { RoutingProvider, type RoutingApi } from "@/lib/routing";
 import { vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import type { SidebarConfig } from "@/appConfig";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
@@ -28,6 +29,7 @@ export function renderSidebar(
     dragProgress?: number | null;
     features?: Record<string, boolean>;
     info?: ServerInfo;
+    config?: SidebarConfig;
     /** Rendered inside the router after the sidebar, e.g. a location probe. */
     children?: ReactNode;
   } = {},
@@ -44,7 +46,7 @@ export function renderSidebar(
   const tree = (open: boolean) => (
     <QueryClientProvider client={qc}>
       <CapabilitiesProvider info={info}>
-        <SidebarDataProvider>
+        <SidebarDataProvider config={props.config}>
           <TooltipProvider>
             <Router {...routerProps}>
               {props.routePattern ? (

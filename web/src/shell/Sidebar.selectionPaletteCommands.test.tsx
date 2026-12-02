@@ -9,6 +9,7 @@ import {
   usePaletteCommandsStore,
 } from "@/store/paletteCommands";
 import { useRecentSessionSwitchStore } from "@/hooks/useRecentSessionSwitch";
+import { sidebarConfig } from "@/lib/sidebarConfig";
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import { renderSidebar } from "@/test/sidebarTestHelpers";
 import { resetArchiveNavigationForTests } from "./sessionCommands/archiveNavigation";
@@ -219,17 +220,21 @@ describe("Sidebar selection in ⌘K", () => {
     expect(writes.pin.mock.calls).toEqual([[["conv_a", "conv_c"]]]);
   });
 
-  it("leaves a nested session out of Pin selected, as its row offers no Pin", async () => {
+  it("leaves nested sessions and, with pins owner-only, others' sessions out of Pin selected", async () => {
     const family = { id: "family", representative_id: "conv_a", pinned: false };
-    const page = conversationPage([{ ...ROWS[0], family }, { ...ROWS[1], family }, ROWS[2]]);
+    const page = conversationPage([
+      { ...ROWS[0], family },
+      { ...ROWS[1], family },
+      ROWS[2],
+      { ...row("conv_shared", "Shared", 1_700_000_000), permission_level: 2 },
+    ]);
     vi.mocked(useConversations).mockImplementation(() => page);
-    renderSidebar({ features: QUICK_PICK });
+    renderSidebar({ features: QUICK_PICK, config: { ...sidebarConfig, pinsIncludeShared: false } });
     await screen.findByRole("link", { name: /Alpha/ });
     startSelecting();
     act(() => command("Select all sessions").run());
-    expect(selectedCount()).toBe("3 selected");
+    expect(selectedCount()).toBe("4 selected");
     fireEvent.click(screen.getByTestId("bulk-pin"));
-
     expect(writes.pin.mock.calls).toEqual([[["conv_a", "conv_c"]]]);
   });
 
