@@ -197,7 +197,11 @@ struct TaskPlanView: View {
   /// The steps around the current one, so a long plan shows what's happening now.
   private func visibleSteps(_ plan: WidgetPlan, limit: Int) -> [WidgetPlanStep] {
     guard plan.steps.count > limit else { return plan.steps }
-    let current = plan.steps.firstIndex { $0.state != .done && $0.state != .failed } ?? 0
+    // A step waiting for the user, else a running one, else the first open one.
+    let current =
+      plan.steps.firstIndex { $0.state == .needsInput }
+      ?? plan.steps.firstIndex { $0.state == .running }
+      ?? plan.steps.firstIndex { $0.state != .done && $0.state != .failed } ?? 0
     let start = max(0, min(current - 1, plan.steps.count - limit))
     return Array(plan.steps[start..<(start + limit)])
   }

@@ -155,15 +155,18 @@ export function widgetPlan(
 ): WidgetPlan | null {
   const { plan, progress } = sessionTaskList(entries, [], sessionWorking, awaitingUser);
   if (progress.length === 0) return null;
-  // A long plan keeps the steps around its first unfinished one, so the widget can
-  // still name what's happening now.
-  const firstOpen = progress.findIndex((item) => item.state !== "done" && item.state !== "failed");
+  // A long plan keeps the steps around the one that matters now, so the widget can
+  // still name it: a step waiting for the user, else a running one, else the first open.
+  const focus = [
+    (state: StepState) => state === "needs_input",
+    (state: StepState) => state === "running",
+    (state: StepState) => state !== "done" && state !== "failed",
+  ]
+    .map((matches) => progress.findIndex((item) => matches(item.state)))
+    .find((index) => index !== -1);
   const start = Math.max(
     0,
-    Math.min(
-      (firstOpen === -1 ? progress.length : firstOpen) - 1,
-      progress.length - WIDGET_STEP_LIMIT,
-    ),
+    Math.min((focus ?? progress.length) - 1, progress.length - WIDGET_STEP_LIMIT),
   );
   return {
     name: planName(plan) ? clip(planName(plan) as string) : null,

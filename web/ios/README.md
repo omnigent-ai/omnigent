@@ -215,7 +215,9 @@ when it was updated, asks you to open the app after 6 hours, and moves its
 automation countdown on by itself when a run time passes. Signing out, from the
 web app or the native menu, and switching to another server clear it. Widgets
 can't approve prompts or run automations yet; both need the server to push to
-the device.
+the device. A plan's progress comes from up to 500 of the session's
+newest journal entries, so a step finished before a much later replan can show as
+open.
 
 **Widget links** use an `omnigent-widget://open/<page>` URL that the app does not
 register, so only its own widgets can produce one. It names a page and an id but

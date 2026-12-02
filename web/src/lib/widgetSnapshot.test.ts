@@ -121,6 +121,23 @@ describe("widgetPlan", () => {
     expect(summary?.steps.find((step) => step.state === "running")?.name).toBe("Step 13");
   });
 
+  it("centers a long plan on its running step even when an earlier one is open", () => {
+    const steps = Array.from({ length: 20 }, (_, index) => ({
+      id: `p${index}`,
+      name: `Par ${index}`,
+      depends_on: [],
+    }));
+    const entries = [
+      entry("plan", { name: "Parallel", steps }),
+      entry("status", { status: "started" }, "p13"),
+    ];
+    const summary = widgetPlan(entries, true, false);
+    expect(summary?.steps[0].state).not.toBe("running");
+    expect(summary?.steps.some((step) => step.name === "Par 13" && step.state === "running")).toBe(
+      true,
+    );
+  });
+
   it("is null for a session without tasks", () => {
     expect(widgetPlan([entry("note", { text: "hi" })], false, false)).toBeNull();
   });
