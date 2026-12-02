@@ -17,12 +17,38 @@ vi.mock("@/gadgets/api/gadgetApi", async (importOriginal) => ({
   renameGadget: vi.fn(),
 }));
 // The share dialog has its own tests; here it only says it opened.
-vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }),
+}));
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(() => Promise.resolve()) }));
 
 vi.mock("@/components/PermissionsModal", () => ({
   PermissionsModal: ({ open, gadget }: { open: boolean; gadget: { name: string } }) =>
     open ? <div role="dialog" aria-label={`Share ${gadget.name}`} /> : null,
+}));
+
+// The New automation form has its own tests; here it shows what it was filled in with.
+vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
+  CreateScheduledTaskDialog: ({
+    initialName,
+    initialPrompt,
+    initialSchedule,
+    onCreated,
+  }: {
+    initialName?: string;
+    initialPrompt?: string;
+    initialSchedule?: string;
+    onCreated?: (task: { id: string }) => void;
+  }) => (
+    <div role="dialog" aria-label="New automation">
+      <span data-testid="automation-name">{initialName}</span>
+      <span data-testid="automation-prompt">{initialPrompt}</span>
+      <span data-testid="automation-schedule">{initialSchedule ?? ""}</span>
+      <button type="button" onClick={() => onCreated?.({ id: "task-1" })}>
+        Create
+      </button>
+    </div>
+  ),
 }));
 
 const BOARD = gadgetFixture({ id: "board", name: "Launch board" });
@@ -249,5 +275,109 @@ describe("Make a copy", () => {
     openMenu();
     expect(await screen.findByRole("menuitem", { name: "Gadget details" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Make a copy" })).toBeNull();
+  });
+});
+
+describe("Create automation", () => {
+  function openMenu() {
+    fireEvent.pointerDown(screen.getByRole("button", { name: "More gadget actions" }), {
+      button: 0,
+    });
+  }
+  const CONTENT = {
+    revision_id: "rev-1",
+    html: "<main></main>",
+    sdk_version: 1,
+    capabilities: [],
+  };
+  const EDITOR = gadgetFixture({
+    id: "board",
+    name: "Launch board",
+    permissions: { read: true, write_data: true, publish: true, manage: false },
+  });
+
+  it("opens New automation over the gadget with the automation it suggests", async () => {
+    renderWithGadgets(
+      <GadgetActions
+        gadget={EDITOR}
+        content={{
+          ...CONTENT,
+          automation: {
+            name: "Refresh the story",
+            prompt: "Refresh the data as the guide describes under Refreshing.",
+            schedule: "FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0",
+          },
+        }}
+        onDeleted={vi.fn()}
+        shareInMenu={false}
+      />,
+    );
+
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Create automation" }));
+    const dialog = await screen.findByRole("dialog", { name: "New automation" });
+    expect(within(dialog).getByTestId("automation-name")).toHaveTextContent("Refresh the story");
+    // The gadget's name and ID are added, so the run reaches this gadget.
+    expect(within(dialog).getByTestId("automation-prompt")).toHaveTextContent(
+      /^Refresh the data as the guide describes under Refreshing\..*"Launch board" \(gadget_id board\)/,
+    );
+    expect(within(dialog).getByTestId("automation-schedule")).toHaveTextContent(
+      "FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0",
+    );
+
+    // Once created, it opens the new automation.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status", { name: "location", hidden: true })).toHaveTextContent(
+        /^\/tasks/,
+      ),
+    );
+  });
+
+  it("starts from a generic refresh when the gadget suggests none", async () => {
+    renderWithGadgets(
+      <GadgetActions gadget={EDITOR} content={CONTENT} onDeleted={vi.fn()} shareInMenu={false} />,
+    );
+
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Create automation" }));
+    const dialog = await screen.findByRole("dialog", { name: "New automation" });
+    expect(within(dialog).getByTestId("automation-name")).toHaveTextContent("Refresh Launch board");
+    expect(within(dialog).getByTestId("automation-prompt")).toHaveTextContent(
+      /^Refresh this gadget as its guide describes\./,
+    );
+    expect(within(dialog).getByTestId("automation-schedule")).toHaveTextContent(/^$/);
+  });
+
+  it("isn't offered to viewers who can't ask for its actions, before it loads, or with automations off", async () => {
+    const { unmount } = renderWithGadgets(
+      <GadgetActions
+        gadget={VIEW_ONLY}
+        content={CONTENT}
+        onDeleted={vi.fn()}
+        shareInMenu={false}
+      />,
+    );
+    openMenu();
+    expect(await screen.findByRole("menuitem", { name: "Gadget details" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Create automation" })).toBeNull();
+    unmount();
+
+    // Not before the published revision, and the automation it suggests, has loaded.
+    const loading = renderWithGadgets(
+      <GadgetActions gadget={EDITOR} onDeleted={vi.fn()} shareInMenu={false} />,
+    );
+    openMenu();
+    expect(await screen.findByRole("menuitem", { name: "Gadget details" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Create automation" })).toBeNull();
+    loading.unmount();
+
+    renderWithGadgets(
+      <GadgetActions gadget={EDITOR} content={CONTENT} onDeleted={vi.fn()} shareInMenu={false} />,
+      { info: { ...GADGETS_INFO, automations_enabled: false } },
+    );
+    openMenu();
+    expect(await screen.findByRole("menuitem", { name: "Gadget details" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Create automation" })).toBeNull();
   });
 });

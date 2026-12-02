@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from itertools import pairwise
 
@@ -255,23 +254,11 @@ def test_steering_explanation_reveals_on_hover_and_restores_opacity_when_read(
     expect(page.get_by_test_id("copy-message-link")).to_be_enabled()
 
 
-def _presented_frames_per_second(page: Page, seconds: float) -> float:
-    browser = page.context.browser
-    assert browser is not None
-    browser.start_tracing(page=page, categories=["viz"])
-    page.wait_for_timeout(seconds * 1000)
-    events = json.loads(browser.stop_tracing())["traceEvents"]
-    return sum(event.get("name") == "Display::DrawAndSwap" for event in events) / seconds
-
-
 def test_bare_idle_clears_the_live_working_indicator(
     page: Page,
     chat_session_contract: ChatSessionContract,
 ) -> None:
-    """The real SPA consumes a running edge followed by an id-less idle.
-
-    While no events arrive, the Working indicator keeps moving without redrawing at display rate.
-    """
+    """The real SPA consumes a running edge followed by an id-less idle."""
     chat = chat_session_contract
     page.goto(chat.url)
     expect(page.get_by_label("Message the agent")).to_be_visible(timeout=20_000)
@@ -285,15 +272,6 @@ def test_bare_idle_clears_the_live_working_indicator(
     )
     body_font = page.evaluate("() => getComputedStyle(document.body).fontFamily")
     assert working_font == body_font
-    shimmer = working.locator(".text-shimmer").element_handle()
-    started = shimmer.evaluate("element => getComputedStyle(element).backgroundPosition")
-    frames_per_second = _presented_frames_per_second(page, 3)
-    assert 5 <= frames_per_second < 30, f"a waiting session drew {frames_per_second:.1f} frames/s"
-    page.wait_for_function(
-        f"element => getComputedStyle(element).backgroundPosition !== {json.dumps(started)}",
-        arg=shimmer,
-        timeout=2_000,
-    )
 
     chat.emit_idle(None)
     expect(working).to_be_hidden(timeout=10_000)

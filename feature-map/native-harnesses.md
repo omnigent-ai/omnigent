@@ -921,6 +921,11 @@ Cross-harness journeys:
   Known budget models override native Pi's existing adaptive default; unlisted
   models keep that default. Run `tests/e2e/test_pi_native_model_scope_e2e.py`
   for real TUI picker and effort/tool-turn regression checks with a mock provider.
+  Native Pi routes `system.ai.gemini-*` through Gemini when the model-service
+  listing advertises its Gemini wire, using per-model overrides under
+  `omnigent-mlflow`. If discovery is unavailable, workspace and profile providers
+  fall back to native Gemini, or MLflow chat without a native surface; inline chat
+  gateways and inference-bound sessions keep their configured route.
   These prove process behavior, not browser controls or live serving compatibility.
 - **`model-and-effort`:**
   `tests/e2e_ui/start_session/test_native_picker_cli_parity.py::test_claude_picker_omits_aliases_the_cli_picker_does_not_offer`,
@@ -1569,8 +1574,8 @@ approval expiry, and uncertain completion after a write. Execution-budget
 accounting is covered by `tests/runtime/test_tool_call_deadline.py`.
 
 For a human check in an isolated instance, use a native session in Chat, in a mode
-that asks for approval (in a session you started, auto and modes that skip approval
-create it unreviewed), to ask
+that asks for approval (in a session you started, automatic modes, modes that skip
+approval and Pi create it unreviewed), to ask
 for an automation named "Approval deadline check" with harmless instructions
 and a first run well after the test. Leave its create approval pending for
 more than five minutes:

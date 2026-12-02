@@ -2,7 +2,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { BrowserRouter, MemoryRouter, Route, Routes } from "react-router-dom";
+import { getBasePath } from "@/lib/basePath";
+import { RoutingProvider, type RoutingApi } from "@/lib/routing";
 import { vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
@@ -19,6 +21,8 @@ export function renderSidebar(
     open?: boolean;
     onClose?: () => void;
     route?: string;
+    browserHistory?: boolean;
+    routing?: RoutingApi;
     /** Match `route` against this path, as the app's routes do, so the sidebar reads its params. */
     routePattern?: string;
     dragProgress?: number | null;
@@ -33,12 +37,16 @@ export function renderSidebar(
     props.info ??
     (props.features ? { ...FALLBACK_SERVER_INFO, features: props.features } : "loading");
   const onClose = props.onClose ?? vi.fn();
+  const Router = props.browserHistory ? BrowserRouter : MemoryRouter;
+  const routerProps = props.browserHistory
+    ? { basename: getBasePath() || undefined }
+    : { initialEntries: [props.route ?? "/"] };
   const tree = (open: boolean) => (
     <QueryClientProvider client={qc}>
       <CapabilitiesProvider info={info}>
         <SidebarDataProvider>
           <TooltipProvider>
-            <MemoryRouter initialEntries={[props.route ?? "/"]}>
+            <Router {...routerProps}>
               {props.routePattern ? (
                 <Routes>
                   <Route
@@ -52,12 +60,16 @@ export function renderSidebar(
                 <Sidebar open={open} onClose={onClose} dragProgress={props.dragProgress} />
               )}
               {props.children}
-            </MemoryRouter>
+            </Router>
           </TooltipProvider>
         </SidebarDataProvider>
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const view = render(tree(props.open ?? true));
+  const view = render(tree(props.open ?? true), {
+    wrapper: props.routing
+      ? ({ children }) => <RoutingProvider value={props.routing!}>{children}</RoutingProvider>
+      : undefined,
+  });
   return { ...view, setOpen: (open: boolean) => view.rerender(tree(open)) };
 }

@@ -4,7 +4,6 @@ import {
   composeGadgetContextPrompt,
   gadgetBoardNewSessionUrl,
   gadgetBoardPath,
-  gadgetNewAutomationUrl,
   gadgetNewSessionUrl,
   gadgetSessionUrl,
 } from "./gadgetPages";
@@ -35,20 +34,6 @@ describe("gadget pages", () => {
 
   it("opens New session without a prompt parameter for an empty prompt", () => {
     expect(gadgetNewSessionUrl("")).toBe("/");
-  });
-
-  it("opens Automations with the create dialog prefilled", () => {
-    const url = parse(
-      gadgetNewAutomationUrl({ name: "Daily", prompt: "Refresh", schedule: "FREQ=DAILY;BYHOUR=9" }),
-    );
-
-    expect(url.pathname).toBe("/tasks");
-    expect(Object.fromEntries(url.searchParams)).toMatchObject({
-      new: "1",
-      name: "Daily",
-      prompt: "Refresh",
-      schedule: "FREQ=DAILY;BYHOUR=9",
-    });
   });
 
   it("opens a session at its conversation path", () => {

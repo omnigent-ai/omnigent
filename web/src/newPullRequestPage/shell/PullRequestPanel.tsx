@@ -72,6 +72,7 @@ import {
 } from "../../shell/PullRequestNewConversation";
 import { PullRequestReviewThread, type ReviewThreadContext } from "./PullRequestReviewThread";
 import { usePullRequestReviewThreads } from "@/newPullRequestPage/hooks/usePullRequestReviewThreads";
+import { holdPullRequestReads } from "@/newPullRequestPage/hooks/holdPullRequestReads";
 import {
   reviewThreadAnnotations,
   reviewSelection,
@@ -393,6 +394,7 @@ import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestReadSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
+import { headerAccountFor } from "@/pullRequestPage/PullRequestAccountTrigger";
 import { SessionFreePullRequestState } from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
 
@@ -2629,6 +2631,9 @@ export function PullRequestPanel({
             {...(pageV2 ? { focusHandle: listFocus } : {})}
             {...(pageV2 && inMobileDrawer ? { showHeading: false } : {})}
             onSelect={(prUrl: string, intent: PullRequestOpenIntent) => {
+              // The new list's reads of the PR for this session carry over to the page that opens
+              // in the row's place, or in a new tab.
+              if (pageV2) holdPullRequestReads(queryClient, conversationId, prUrl);
               if (tabsMode?.kind === "overview") {
                 tabsMode.onOpenPullRequest(prUrl, {
                   background: intent === "background",
@@ -4167,6 +4172,14 @@ export function PullRequestPanelDetails({
       baseRef: pr.base_ref ?? baseRef,
     },
     hostAccount: viewerLogin(data.auth),
+    // Changes go through the session the PR reads through, so its host's account is the one used.
+    account: headerAccountFor({
+      conversationId,
+      sessionFree,
+      prUrl: pr.url,
+      repository,
+      info: data,
+    }),
     selectedPrUrl: data.selected_pr_url ?? null,
     titleEditable: canEdit && editCapabilities.details,
     files: completeFiles,

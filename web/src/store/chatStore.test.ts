@@ -1513,12 +1513,12 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         conversationId: "conv_abc",
         stage: "cloning",
         error: null,
-        provider: "arclet",
+        provider: "example-provider",
       });
       expect(useChatStore.getState().sandboxStatus).toEqual({
         stage: "cloning",
         error: null,
-        provider: "arclet",
+        provider: "example-provider",
       });
       expect(useChatStore.getState().runnerLaunchedAt).toBeNull();
     });

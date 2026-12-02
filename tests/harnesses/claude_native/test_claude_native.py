@@ -2439,7 +2439,7 @@ async def test_prepare_daemon_terminal_reports_progress_steps(
         headers={},
         session_id=None,
         session_bundle=b"bundle",
-        claude_args=("--resume", "abc", "--print", "hi"),
+        claude_args=("--resume", "-r", "--resume", "-r", "abc", "--print", "hi"),
         host_id="host_progress",
         workspace="/workspace",
         startup_progress=progress,
@@ -5848,6 +5848,12 @@ async def _noop_async() -> None:
         # only the ``--resume`` token itself is stripped.
         (("--resume", "--print"), ("--print",)),
         (("-r", "--dangerously-skip-permissions"), ("--dangerously-skip-permissions",)),
+        # An adjacent resume flag is still an option, not the preceding
+        # optional value. Strip each occurrence before interpreting a value.
+        (("--resume", "--resume", "conv_x", "--verbose"), ("--verbose",)),
+        (("--resume", "-r=conv_x", "--model", "sonnet"), ("--model", "sonnet")),
+        (("-r", "--resume=conv_x"), ()),
+        (("--resume", "-r", "--resume", "-r", "conv_x"), ()),
         # Empty input is a no-op.
         ((), ()),
     ],
