@@ -131,6 +131,7 @@ from omnigent.server.scheduled.harness_settings import (
     launch_args_contain,
     note_unrecorded_legacy_run_session,
     permission_mode_launch_options,
+    role_source_launch_options,
     scheduled_agent_harness,
     validate_scheduled_permission_mode,
 )
@@ -1981,6 +1982,22 @@ async def _permission_mode_launch_options(
     deps: FireDeps, task: ScheduledTask
 ) -> tuple[list[str] | None, dict[str, str]]:
     """Translate a saved mode, failing if its harness or launch options cannot be resolved."""
+    if task.source_session_id is not None:
+        source = await asyncio.to_thread(
+            deps.conversation_store.get_conversation, task.source_session_id
+        )
+        if source is not None:
+            agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+            try:
+                role_options = await role_source_launch_options(
+                    source, agent, task.permission_mode, deps.agent_cache
+                )
+            except OmnigentError as exc:
+                raise _CannotLaunchScheduledFire(
+                    exc.message, error_code="permission_mode_not_allowed"
+                ) from exc
+            if role_options is not None:
+                return role_options
     if task.permission_mode is None:
         return None, {}
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
