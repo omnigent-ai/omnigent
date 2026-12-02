@@ -26,6 +26,7 @@ from omnigent.automations_availability import (
 )
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentError
+from omnigent.factory.role_launch import role_requires_approval
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.mcp_selection import (
     FACTORY_MCP_SELECTION,
@@ -112,7 +113,6 @@ from omnigent.server.schemas import (
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.permission_store import PermissionStore
 
 # User-Agent products of Omnigent clients that read bundles as written (see agent/contents).
@@ -312,7 +312,7 @@ def register_agent_routes(
                 "Agent bundle not found in artifact store",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        if conv.labels.get(PROJECT_IDENTITY_LABEL_KEY):
+        if role_requires_approval(conv.labels):
             from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
 
             await asyncio.to_thread(
@@ -522,7 +522,7 @@ def register_agent_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
 
-        if conv.labels.get(PROJECT_IDENTITY_LABEL_KEY):
+        if role_requires_approval(conv.labels):
             from omnigent.factory.agent_rules import require_spec_keeps_approval
 
             require_spec_keeps_approval(spec, "This identity", sub_agent_name=conv.sub_agent_name)

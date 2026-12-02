@@ -422,7 +422,9 @@ async def _validate_factory_role_edit(
     :raises OmnigentError: ``INVALID_INPUT`` for a role's session.
     """
     session = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-    if session is not None and PROJECT_IDENTITY_LABEL_KEY in (session.labels or {}):
+    from omnigent.factory.role_launch import role_requires_approval
+
+    if session is not None and role_requires_approval(session.labels or {}):
         from omnigent.factory.role_launch import require_role_launch_flags, role_permission_args
 
         require_role_launch_flags(body.terminal_launch_args)

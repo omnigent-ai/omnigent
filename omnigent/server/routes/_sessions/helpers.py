@@ -3136,10 +3136,13 @@ async def _persist_external_permission_mode_change(
             f"{sorted(_CLAUDE_NATIVE_READABLE_PERMISSION_MODES)}; got {mode!r}",
             code=ErrorCode.INVALID_INPUT,
         )
-    from omnigent.factory.role_launch import role_permission_args, role_relaunch_args
-    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.factory.role_launch import (
+        role_permission_args,
+        role_relaunch_args,
+        role_requires_approval,
+    )
 
-    if PROJECT_IDENTITY_LABEL_KEY in conv.labels:
+    if role_requires_approval(conv.labels):
         role_permission_args("claude-native", mode)
         role_relaunch_args("claude-native", conv.labels, conv.terminal_launch_args)
 
@@ -3198,10 +3201,10 @@ async def _persist_external_codex_approval_mode_change(
         role_codex_report_args,
         role_permission_args,
         role_relaunch_args,
+        role_requires_approval,
     )
-    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
-    is_role = PROJECT_IDENTITY_LABEL_KEY in conv.labels
+    is_role = role_requires_approval(conv.labels)
     if is_role and raw_mode is not None:
         role_permission_args("codex-native", raw_mode)
 
@@ -11837,9 +11840,17 @@ def _reject_server_reserved_label_seed(
     from omnigent.stores.conversation_store import (
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )
 
-    if PROJECT_IDENTITY_LABEL_KEY in labels or PROJECT_IDENTITY_PENDING_LABEL_KEY in labels:
+    if any(
+        key in labels
+        for key in (
+            PROJECT_IDENTITY_LABEL_KEY,
+            PROJECT_IDENTITY_PENDING_LABEL_KEY,
+            ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        )
+    ):
         raise OmnigentError(
             "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
         )
