@@ -1,8 +1,10 @@
+import AppIntents
 import SwiftUI
 import WidgetKit
 
 /// One-tap ways into Omnigent, like other assistant apps' launchers, but each button
-/// also says what's waiting behind it.
+/// also says what's waiting behind it. The buttons run `OpenOmnigentIntent`: a small
+/// widget opens only one link, but it can hold several intent buttons.
 struct QuickActionsWidget: Widget {
   static let kind = "ai.omnigent.ios.widget.quick-actions"
 
@@ -22,28 +24,28 @@ struct QuickActionsView: View {
 
   private var counts: WidgetCounts { entry.snapshot?.content.counts ?? .zero }
 
-  /// "Tasks" opens the session whose plan needs attention most; without one, a new session.
-  private var tasksRoute: WidgetRoute {
-    entry.snapshot?.content.focusedPlanSession.map { WidgetRoute.forSession($0.id) } ?? .newSession
-  }
-
   private var actions: [QuickAction] {
     [
-      QuickAction(title: "New", symbol: "plus.bubble.fill", color: .accentColor, badge: 0,
-        route: .newSession),
-      QuickAction(title: "Inbox", symbol: "tray.fill", color: .pink,
-        badge: counts.needsInput + counts.unread, route: .inbox),
-      QuickAction(title: "Tasks", symbol: "checklist", color: .blue, badge: counts.running,
-        route: tasksRoute),
-      QuickAction(title: "Automations", symbol: "clock.arrow.circlepath", color: .orange,
-        badge: counts.failedAutomations, route: .automations),
+      QuickAction(
+        title: "New", symbol: "plus.bubble.fill", color: .accentColor, badge: 0,
+        destination: .newSession),
+      QuickAction(
+        title: "Inbox", symbol: "tray.fill", color: .pink,
+        badge: counts.needsInput + counts.unread, destination: .inbox),
+      // Opens the session whose plan needs attention most; without one, a new session.
+      QuickAction(
+        title: "Tasks", symbol: "checklist", color: .blue, badge: counts.running,
+        destination: .activeTasks),
+      QuickAction(
+        title: "Automations", symbol: "clock.arrow.circlepath", color: .orange,
+        badge: counts.failedAutomations, destination: .automations),
     ]
   }
 
   var body: some View {
     if family == .systemMedium {
       VStack(spacing: 10) {
-        Link(destination: WidgetRoute.newSession.url) {
+        Button(intent: OpenOmnigentIntent(destination: .newSession)) {
           HStack {
             Image(systemName: "sparkles")
             Text("Ask Omnigent…").foregroundStyle(.secondary)
@@ -55,6 +57,7 @@ struct QuickActionsView: View {
           .padding(.vertical, 10)
           .background(.fill.secondary, in: Capsule())
         }
+        .buttonStyle(.plain)
         HStack(spacing: 8) {
           ForEach(actions.dropFirst()) { action in
             QuickActionButton(action: action)
@@ -83,14 +86,14 @@ struct QuickAction: Identifiable {
   let color: Color
   /// What waits behind the button; 0 shows none.
   let badge: Int
-  let route: WidgetRoute
+  let destination: OmnigentDestination
 }
 
 struct QuickActionButton: View {
   let action: QuickAction
 
   var body: some View {
-    Link(destination: action.route.url) {
+    Button(intent: OpenOmnigentIntent(destination: action.destination)) {
       VStack(spacing: 4) {
         Image(systemName: action.symbol)
           .font(.title3)
@@ -114,5 +117,6 @@ struct QuickActionButton: View {
         }
       }
     }
+    .buttonStyle(.plain)
   }
 }

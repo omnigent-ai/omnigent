@@ -25,6 +25,8 @@ struct WidgetSnapshot: Codable, Equatable {
 
   var server: WidgetServer
   var content: WidgetSnapshotContent
+  /// When the widgets last reloaded for this summary; unchanged writes keep it.
+  var reloadedAt: Date?
 
   /// A snapshot this old says so, since its sessions have likely moved on.
   static let staleInterval: TimeInterval = 6 * 60 * 60
@@ -207,10 +209,12 @@ final class WidgetSnapshotStore {
       content.version == WidgetSnapshot.supportedVersion
     else { return false }
     content = Self.sanitized(content, now: now)
-    let snapshot = WidgetSnapshot(server: WidgetServer(origin: origin), content: content)
+    var snapshot = WidgetSnapshot(server: WidgetServer(origin: origin), content: content)
     let previous = load()
+    let reload = Self.shouldReload(previous: previous, next: snapshot)
+    snapshot.reloadedAt = reload ? content.generatedAt : previous?.reloadedAt
     guard write(snapshot) else { return false }
-    if Self.shouldReload(previous: previous, next: snapshot) { reloadTimelines() }
+    if reload { reloadTimelines() }
     return true
   }
 
@@ -241,12 +245,12 @@ final class WidgetSnapshotStore {
   }
 
   static func shouldReload(previous: WidgetSnapshot?, next: WidgetSnapshot) -> Bool {
-    guard let previous else { return true }
-    var unchanged = previous
-    unchanged.content.generatedAt = next.content.generatedAt
-    if unchanged != next { return true }
-    return next.content.generatedAt.timeIntervalSince(previous.content.generatedAt)
-      >= unchangedReloadInterval
+    guard let previous, let lastReload = previous.reloadedAt else { return true }
+    if previous.server != next.server { return true }
+    var unchanged = previous.content
+    unchanged.generatedAt = next.content.generatedAt
+    if unchanged != next.content { return true }
+    return next.content.generatedAt.timeIntervalSince(lastReload) >= unchangedReloadInterval
   }
 
   static func sanitized(_ content: WidgetSnapshotContent, now: Date) -> WidgetSnapshotContent {

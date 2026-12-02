@@ -1310,6 +1310,11 @@ export function applyMacElectronShellAttribute(): void {
   if (isMacElectronShell()) document.documentElement.dataset.electronMac = "true";
 }
 
+/** Lets tests start each case with summaries allowed again. */
+export function resetWidgetSnapshotsForTests(): void {
+  widgetSnapshotsStopped = false;
+}
+
 /** True when the shell shows home-screen widgets fed by {@link publishWidgetSnapshot}. */
 export function supportsWidgetSnapshot(): boolean {
   return typeof nativeApi()?.setWidgetSnapshot === "function";
@@ -1321,7 +1326,7 @@ export function supportsWidgetSnapshot(): boolean {
  */
 export function publishWidgetSnapshot(snapshotJson: string): void {
   const native = nativeApi();
-  if (!native?.setWidgetSnapshot) return;
+  if (widgetSnapshotsStopped || !native?.setWidgetSnapshot) return;
   try {
     native.setWidgetSnapshot(snapshotJson);
   } catch (err) {
@@ -1329,8 +1334,16 @@ export function publishWidgetSnapshot(snapshotJson: string): void {
   }
 }
 
-/** Tell the shell to stop showing this account in its widgets. No-op elsewhere. */
+/** Set by {@link clearWidgetSnapshot}; a sign-out reloads the page, which resets it. */
+let widgetSnapshotsStopped = false;
+
+/**
+ * Tell the shell to stop showing this account in its widgets, and stop sending
+ * summaries from this page, which may still hold the account's data while it signs
+ * out. No-op outside a shell with widgets.
+ */
 export function clearWidgetSnapshot(): void {
+  widgetSnapshotsStopped = true;
   try {
     nativeApi()?.clearWidgetSnapshot?.();
   } catch (err) {

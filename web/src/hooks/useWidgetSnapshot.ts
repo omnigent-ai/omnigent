@@ -28,7 +28,29 @@ const REFRESH_UNCHANGED_MS = 5 * 60_000;
 const AUTOMATIONS_POLL_MS = 5 * 60_000;
 const JOURNAL_POLL_MS = 60_000;
 const JOURNAL_PAGE_LIMIT = "100";
+/** Pages read back to find a long session's current plan; older ones are left out. */
+export const WIDGET_JOURNAL_MAX_PAGES = 5;
 const NO_AUTOMATIONS: ScheduledTask[] = [];
+
+/**
+ * A session's newest journal entries, in position order, reaching back to its
+ * current plan when that is within {@link WIDGET_JOURNAL_MAX_PAGES} pages.
+ */
+export async function loadWidgetJournal(conversationId: string): Promise<JournalEntry[]> {
+  const entries: JournalEntry[] = [];
+  let after: string | null = null;
+  /* oxlint-disable no-await-in-loop -- each page needs the previous page's last entry */
+  for (let page = 0; page < WIDGET_JOURNAL_MAX_PAGES; page += 1) {
+    const query: Record<string, string> = { order: "desc", limit: JOURNAL_PAGE_LIMIT };
+    if (after) query.after = after;
+    const next = await fetchJournalPage(conversationId, query);
+    entries.push(...next.data);
+    if (next.data.some((entry) => entry.kind === "plan") || !next.has_more || !next.last_id) break;
+    after = next.last_id;
+  }
+  /* oxlint-enable no-await-in-loop */
+  return entries.sort((left, right) => left.position - right.position);
+}
 
 function isUnread(conversation: Conversation): boolean {
   return showsUnreadFor(
@@ -74,10 +96,7 @@ export function useWidgetSnapshot(): void {
   const journalResults = useQueries({
     queries: planSessionIds.map((id) => ({
       queryKey: ["widget-session-journal", id] as const,
-      queryFn: async (): Promise<JournalEntry[]> => {
-        const page = await fetchJournalPage(id, { order: "desc", limit: JOURNAL_PAGE_LIMIT });
-        return [...page.data].sort((left, right) => left.position - right.position);
-      },
+      queryFn: () => loadWidgetJournal(id),
       enabled: journalsEnabled,
       staleTime: JOURNAL_POLL_MS / 2,
       refetchInterval: JOURNAL_POLL_MS,

@@ -5,6 +5,8 @@ enum OmnigentDestination: String, AppEnum {
   case newSession
   case inbox
   case automations
+  /// The session whose task plan needs you most, as the widgets last saw it.
+  case activeTasks
 
   static let typeDisplayRepresentation: TypeDisplayRepresentation = "Omnigent Page"
   static let caseDisplayRepresentations: [OmnigentDestination: DisplayRepresentation] = [
@@ -13,6 +15,8 @@ enum OmnigentDestination: String, AppEnum {
     .inbox: DisplayRepresentation(title: "Inbox", image: .init(systemName: "tray")),
     .automations: DisplayRepresentation(
       title: "Automations", image: .init(systemName: "clock.arrow.circlepath")),
+    .activeTasks: DisplayRepresentation(
+      title: "Active Task Plan", image: .init(systemName: "checklist")),
   ]
 
   var route: WidgetRoute {
@@ -20,6 +24,9 @@ enum OmnigentDestination: String, AppEnum {
     case .newSession: return .newSession
     case .inbox: return .inbox
     case .automations: return .automations
+    case .activeTasks:
+      return WidgetSnapshotStore.shared.load()?.content.focusedPlanSession
+        .map { WidgetRoute.forSession($0.id) } ?? .newSession
     }
   }
 }

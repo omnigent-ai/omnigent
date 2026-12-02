@@ -119,18 +119,28 @@ final class WidgetSnapshotTests: XCTestCase {
   func testReloadsTimelinesOnlyWhenTheSummaryChangesOrAgesOut() {
     let store = makeStore()
     let origin = "https://a.example.com"
-    store.accept(json: payload(generatedAt: 1_764_700_000), origin: origin, now: now)
-    store.accept(json: payload(generatedAt: 1_764_700_060), origin: origin, now: now)
-    XCTAssertEqual(reloads, 1, "an unchanged summary a minute later doesn't reload")
+    let start = 1_764_700_000
+    func send(after seconds: Int, title: String = "Fix the build") {
+      let at = start + seconds
+      store.accept(
+        json: payload(generatedAt: at, title: title), origin: origin,
+        now: Date(timeIntervalSince1970: TimeInterval(at)))
+    }
+    send(after: 0)
+    XCTAssertEqual(reloads, 1)
+    // The web app resends an unchanged summary every 5 minutes.
+    send(after: 300)
+    XCTAssertEqual(reloads, 1, "an unchanged summary 5 minutes later doesn't reload")
+    send(after: 600)
+    XCTAssertEqual(reloads, 2, "10 minutes after the last reload, an unchanged one does")
+    send(after: 660, title: "Renamed")
+    XCTAssertEqual(reloads, 3, "a change reloads at once")
+    send(after: 720, title: "Renamed")
+    XCTAssertEqual(reloads, 3)
     store.accept(
-      json: payload(generatedAt: 1_764_700_060, title: "Renamed"), origin: "https://a.example.com",
-      now: now)
-    XCTAssertEqual(reloads, 2)
-    let later = 1_764_700_060 + Int(WidgetSnapshotStore.unchangedReloadInterval)
-    store.accept(
-      json: payload(generatedAt: later, title: "Renamed"), origin: "https://a.example.com",
-      now: Date(timeIntervalSince1970: TimeInterval(later)))
-    XCTAssertEqual(reloads, 3, "an unchanged summary reloads once it is old enough to matter")
+      json: payload(generatedAt: start + 780, title: "Renamed"), origin: "https://b.example.com",
+      now: Date(timeIntervalSince1970: TimeInterval(start + 780)))
+    XCTAssertEqual(reloads, 4, "another server reloads")
   }
 
   func testClearsForAnotherServerButKeepsTheSameOne() {

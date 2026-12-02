@@ -204,7 +204,7 @@ so the web app builds a small summary (`web/src/lib/widgetSnapshot.ts`) from the
 session list, automations and the journals of its four most urgent sessions, and
 sends it over the bridge (`omnigentNative.setWidgetSnapshot`). It sends after
 changes settle (5 s), at least every 5 minutes while open, and right away when the
-app leaves the foreground. The app stamps it with the page's pinned origin, caps
+app leaves the foreground. The app accepts it only from the saved server's page, stamps it with that page's pinned origin, caps
 its size and text, and writes it to the `group.ai.omnigent.ios` App Group
 (readable after first unlock); the widgets read only that file. Session, plan and
 automation names are marked privacy-sensitive, so the system can redact them on a
@@ -222,7 +222,8 @@ register, so only its own widgets can produce one. It names a page and an id but
 never a server: the app opens the page on the server the summary came from, and
 only if that server is still the current one or a recent one. The public
 `omnigent://` deep links below are unchanged. Controls and App Shortcuts run
-`OpenOmnigentIntent` in the app's process instead of using a link.
+`OpenOmnigentIntent` in the app's process instead of using a link, and so do the
+Omnigent Shortcuts widget's buttons, since a small widget can open only one link.
 
 ### Manual verification
 
