@@ -285,45 +285,98 @@ def _registered(runtime: FactoryRuntime) -> tuple[int, int, bool]:
 
 
 @pytest.mark.asyncio
-async def test_beta_hooks_join_only_where_factory_is_on_deployment_wide_and_once(
+async def test_beta_hooks_join_whatever_the_gates_and_only_once(
     make: Any, turn_ends: list[SessionTurnEnd]
 ) -> None:
-    app, _, _, _ = await make("factory", opted_in=True)
+    app, _, _, _ = await make("", opted_in=False)
     runtime = app.state.factory
-    runtime.start_beta_hooks(enabled=lambda: False)
-    assert _registered(runtime) == (0, 0, False) and session_hooks._worker is None
-    runtime.close()
-    runtime.start_beta_hooks(enabled=lambda: True)
-    runtime.start_beta_hooks(enabled=lambda: True)
+    runtime.start_beta_hooks()
+    runtime.start_beta_hooks()
     assert _registered(runtime) == (1, 1, True)
     # Closing stops them, and a restarted server joins them again, once.
     runtime.close()
     assert _registered(runtime) == (0, 0, False)
-    runtime.start_beta_hooks(enabled=lambda: True)
+    runtime.start_beta_hooks()
     assert _registered(runtime) == (1, 1, True)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("features", "joined"), [("", False), ("factory", True)])
-async def test_the_server_starts_and_stops_beta_hooks_with_the_flag(
+@pytest.mark.parametrize("features", ["", "factory"])
+async def test_the_server_starts_and_stops_beta_hooks_whatever_the_flag(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     turn_ends: list[SessionTurnEnd],
     features: str,
-    joined: bool,
 ) -> None:
     app = beta_app(db_uri, tmp_path, features)
     async with app.router.lifespan_context(app):
-        assert _registered(app.state.factory)[2] is joined
+        assert _registered(app.state.factory)[2]
     assert session_hooks._hooks == [] and session_hooks._worker is None
 
 
 @pytest.mark.asyncio
 async def test_with_no_listed_callbacks_nothing_joins(make: Any) -> None:
     app, _, _, _ = await make("factory", opted_in=True)
-    app.state.factory.start_beta_hooks(enabled=lambda: True)
+    app.state.factory.start_beta_hooks()
     assert session_hooks._hooks == [] and session_hooks._worker is None
+
+
+@pytest.fixture
+def marks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Sessions a turn-end callback marked, writing each one's attention document."""
+    marked: list[str] = []
+
+    def mark(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
+        marked.append(event.conversation.id)
+        scope = user_scope(event.owner_id)
+        runtime.beta.put_doc(scope, "attention", event.conversation.id, {"v": 1})
+
+    monkeypatch.setattr(hooks, "TURN_END", [mark])
+    monkeypatch.setattr(hooks, "COST_DELTA", [])
+    return marked
+
+
+def _turn_end(session_id: str) -> None:
+    session_hooks.notify_turn_end(session_id, "completed")
+    assert session_hooks.flush_session_hooks()
+
+
+@pytest.mark.asyncio
+async def test_hooks_joined_with_factory_off_write_once_it_turns_on(
+    make: Any, marks: list[str]
+) -> None:
+    app, _, _, session_id = await make("", opted_in=True)
+    # Booted with Factory off, so the background gate is closed too.
+    assert app.state.factory_background_gate() is False
+    async with app.router.lifespan_context(app):
+        _turn_end(session_id)
+        assert marks == []
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        _turn_end(session_id)
+        assert marks == [session_id]
+        assert app.state.factory.beta.get_doc(user_scope(None), "attention", session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closing", ["kill-switch", "beta-storage-not-ready"])
+async def test_closing_the_scoped_gate_at_runtime_stops_every_beta_path(
+    make: Any, db_uri: str, attempts: list[str], marks: list[str], closing: str
+) -> None:
+    app, client, project, session_id = await make("factory", opted_in=True)
+    async with app.router.lifespan_context(app):
+        _turn_end(session_id)
+        assert marks == [session_id]
+        if closing == "kill-switch":
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+        else:
+            app.state.factory_beta_ready = lambda: False
+        with _statements([get_or_create_engine(db_uri), app.state.factory.beta._engine]) as run:
+            _turn_end(session_id)
+            assert (await client.get(f"/v1/projects/{project}/beta-sample")).status_code == 404
+            assert app.state.factory.beta_open(project) is False
+        assert marks == [session_id] and attempts == []
+        assert not any("beta_factory_" in statement for statement in run)
 
 
 @pytest.mark.asyncio
@@ -341,7 +394,7 @@ async def test_a_refused_hook_write_is_logged_counted_and_dropped(
     monkeypatch.setattr(hooks, "TURN_END", [refuse, mark])
     monkeypatch.setattr(hooks, "REFUSED", Counter())
     app, _, _, session_id = await make("factory", opted_in=True)
-    app.state.factory.start_beta_hooks(enabled=lambda: True)
+    app.state.factory.start_beta_hooks()
     caplog.set_level(logging.WARNING)
     for _ in range(2):
         session_hooks.notify_turn_end(session_id, "completed")
@@ -378,8 +431,8 @@ async def test_gated_off_no_beta_route_tool_or_hook_queries_or_acts(
     monkeypatch.setattr(hooks, "TURN_END", [*hooks.TURN_END, lambda *_: acted.append("turn")])
     monkeypatch.setattr(hooks, "COST_DELTA", [*hooks.COST_DELTA, lambda *_: acted.append("cost")])
     app, client, project, session_id = await make(features, opted_in=opted_in)
-    # Joined even so, to show each event's own gate holds.
-    app.state.factory.start_beta_hooks(enabled=lambda: True)
+    # Joined, as every server's startup does; each event's own gate holds.
+    app.state.factory.start_beta_hooks()
     engine = get_or_create_engine(db_uri)
 
     calls = [
@@ -439,7 +492,7 @@ def test_the_default_background_gate_follows_the_deployment_wide_flag(
 
 
 @pytest.mark.asyncio
-async def test_a_closed_background_gate_stops_the_purge_the_sweep_and_the_hooks(
+async def test_a_closed_background_gate_stops_the_purge_and_the_sweep(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
@@ -458,12 +511,13 @@ async def test_a_closed_background_gate_stops_the_purge_the_sweep_and_the_hooks(
 
     monkeypatch.setattr(FactoryRuntime, "start_beta_retention", recording_start)
 
-    # A deployment that closes the gate: retention never starts and the hooks never join.
+    # A deployment that closes the gate: retention never starts. Hooks join anyway, since
+    # each of their events passes its own scoped gate.
     closed = beta_app(db_uri, tmp_path / "closed", "factory")
     closed.state.factory_background_gate = lambda: False
     async with closed.router.lifespan_context(closed):
         assert closed.state.factory_retention_task is None
-        assert _registered(closed.state.factory) == (0, 0, False)
+        assert _registered(closed.state.factory)[2]
 
     app = beta_app(db_uri, tmp_path / "open", "factory")
     async with app.router.lifespan_context(app):
@@ -509,21 +563,22 @@ def _names(node: ast.AST) -> set[str]:
 
 
 def test_background_beta_work_reads_only_the_background_gate() -> None:
-    """The purge, the sweep and the hooks' registration never read the factory flag."""
+    """The purge and the sweep ask only the background gate, and the hooks' registration
+    reads no gate; nothing in Factory reads the factory flag without a scope."""
     package = Path(omnigent.__file__).parent
     for path in (package / "factory" / "runtime.py", *(package / "factory" / "beta").glob("*.py")):
         assert not _FLAG_READS & _names(ast.parse(path.read_text(encoding="utf-8"))), path
     server = ast.parse((package / "server" / "app.py").read_text(encoding="utf-8"))
     functions = {node.name: node for node in ast.walk(server) if isinstance(node, ast.FunctionDef)}
-    starts = [
-        node
+    starts = {
+        node.func.attr: node
         for node in ast.walk(server)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr in {"start_beta_hooks", "start_beta_retention"}
-    ]
-    assert len(starts) == 2
-    for call in starts:
-        (gate,) = (keyword.value for keyword in call.keywords if keyword.arg == "enabled")
-        read = _names(functions[gate.id] if isinstance(gate, ast.Name) else gate)
-        assert "factory_background_gate" in read and not _FLAG_READS & read
+    }
+    hooks_start, retention_start = starts["start_beta_hooks"], starts["start_beta_retention"]
+    assert not hooks_start.args and not hooks_start.keywords
+    (gate,) = (keyword.value for keyword in retention_start.keywords if keyword.arg == "enabled")
+    read = _names(functions[gate.id] if isinstance(gate, ast.Name) else gate)
+    assert "factory_background_gate" in read and not _FLAG_READS & read

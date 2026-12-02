@@ -2527,15 +2527,15 @@ def create_app(
             except Exception:
                 _logger.exception("Gadget cleanup of deleted accounts deferred at startup")
 
-        # Beta hooks join, and beta retention runs, only while the background gate is
-        # open; retention asks it again before each run.
+        # Beta hooks always join; each event passes its own scoped gate. Beta retention
+        # runs only while the background gate is open, asked again before each run.
         def factory_background_open() -> bool:
             return deployment_gate_enabled(
                 app.state.factory_background_gate, "factory_background_gate"
             )
 
         if app.state.factory is not None:
-            app.state.factory.start_beta_hooks(enabled=factory_background_open)
+            app.state.factory.start_beta_hooks()
         app.state.factory_retention_task = (
             app.state.factory.start_beta_retention(enabled=factory_background_open)
             if app.state.factory is not None
@@ -2902,6 +2902,9 @@ def create_app(
             access_provider=app.state.project_access_provider,
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
+            beta_ready=lambda: deployment_gate_enabled(
+                app.state.factory_beta_ready, "factory_beta_ready"
+            ),
         )
         if project_store is not None
         else None
@@ -4825,10 +4828,14 @@ def create_app(
     # Each beta route answers 404 while Factory is off for the caller or the project.
     if app.state.factory is not None:
         app.state.factory.mount_beta(app, auth_provider=auth_provider)
-    # Background beta work (session hooks, the purge and the deleted-project sweep) has
-    # no caller to scope a flag read to, so it asks this zero-argument gate instead. It
-    # defaults to the deployment-wide factory setting; deployments can replace it.
+    # Beta retention (the purge and the deleted-project sweep) has no caller to scope a
+    # flag read to, so it asks this zero-argument gate instead. It defaults to the
+    # deployment-wide factory setting; deployments can replace it.
     app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
+    # Whether beta storage is ready, asked by every beta path on top of the caller's flag
+    # and the project's opt-in. Always, by default; deployments can replace it, for
+    # example while their beta tables roll out.
+    app.state.factory_beta_ready = lambda: True
 
     if user_settings_store is not None:
         app.include_router(

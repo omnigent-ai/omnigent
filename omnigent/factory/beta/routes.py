@@ -62,8 +62,9 @@ class BetaGate:
         """A dependency that lets a person through to the path's ``project_id``.
 
         It checks, each only after the last passed: the ``factory`` flag for the
-        caller, with no query; that a person, not a runner for an agent, sent the
-        request; the project, by primary key; its opt-in; and the caller's access.
+        caller and beta storage's readiness, with no query of its own; that a person,
+        not a runner for an agent, sent the request; the project, by primary key; its
+        opt-in; and the caller's access.
 
         :param min_level: The least level the route needs: ``LEVEL_READ``,
             ``LEVEL_EDIT`` or ``LEVEL_MANAGE``.
@@ -76,7 +77,7 @@ class BetaGate:
         async def caller(request: Request, project_id: str) -> BetaCaller:
             user_id = require_user(request, self.auth_provider)
             factory = getattr(request.app.state, "factory", None)
-            if factory is None or not factory.enabled_for(user_id):
+            if factory is None or not factory.enabled_for(user_id) or not factory.beta_ready():
                 raise _not_found()
             if request_from_agent(request):
                 raise OmnigentError(

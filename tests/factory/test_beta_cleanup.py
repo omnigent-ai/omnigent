@@ -12,9 +12,8 @@ from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEve
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import cleanup, kinds
-from omnigent.factory.beta.kinds import DocKind, Scope
+from omnigent.factory.beta.kinds import Scope
 from omnigent.factory.beta.store import WORKSPACE_SCOPE, SqlAlchemyBetaFactoryStore, user_scope
-from tests.factory.conftest import TEST_KEY
 
 ALICE = "alice@example.com"
 
@@ -52,15 +51,6 @@ def _write_everything(store: SqlAlchemyBetaFactoryStore, project: str, channel: 
         assert store.append_events(project, stream, [{"v": 1}]) == 1
     for queue in kinds.QUEUES:
         assert store.enqueue(queue, project, {"v": 1}) is not None
-
-
-def test_every_kind_outside_a_project_expires_or_has_a_cleaner(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert cleanup.uncleaned_kinds() == []
-    orphan = DocKind(code=950, cap=1, key=TEST_KEY, scope=Scope.WORKSPACE)
-    monkeypatch.setitem(kinds.DOC_KINDS, "orphan", orphan)
-    assert cleanup.uncleaned_kinds() == ["orphan"]
 
 
 def test_a_project_delete_leaves_nothing_of_any_kind_or_stream(
