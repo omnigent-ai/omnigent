@@ -30,7 +30,7 @@ import contextlib
 import hashlib
 import logging
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -89,6 +89,9 @@ PENDING_MAX_AGE_SECONDS = 24 * 3600
 RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
 _RECENT_COMMENTS = 20
+# Linked candidates examined for one event per pass; cursors are bounded per worker.
+CANDIDATES_PER_PASS = 100
+CANDIDATE_CURSORS_MAX = 1000
 
 
 @dataclass(frozen=True)
@@ -152,7 +155,7 @@ class _Plan:
     """Who gets an event: each tier goes to all its sessions, stopping at the first
     tier one of them takes."""
 
-    tiers: Iterable[list[_Delivery]] = field(default_factory=list)
+    tiers: Iterable[list[_Delivery] | None] = field(default_factory=list)
     automatic: str | None = None
     relay: bool = False
 
@@ -185,6 +188,7 @@ class FactoryNotifications:
         self._owner_scope = owner_scope
         self._clock = clock
         self._cursor: str | None = None
+        self._candidate_cursors: OrderedDict[tuple[int, str], str] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake = asyncio.Event()
@@ -282,6 +286,7 @@ class FactoryNotifications:
 
     async def _settle_all(self, events: Sequence[TicketEvent], state: int) -> None:
         for event in events:
+            self._candidate_cursors.pop((event.workspace_id, event.id), None)
             await asyncio.to_thread(
                 self._runtime.tickets.set_notification_state,
                 event,
@@ -416,7 +421,7 @@ class FactoryNotifications:
                 tiers.append([delivery(session, why)])
         excluded = {router_id, reviewer_id, *(session_id for session_id, _ in order)}
         workers = self._worker_tiers(
-            project, ticket, commenters, excluded, lambda session: delivery(session, WORKER)
+            project, ticket, event, commenters, excluded, lambda session: delivery(session, WORKER)
         )
         fallback = [[delivery(router, ROUTER)]] if router is not None else []
         return _Plan(chain(tiers, workers, fallback))
@@ -444,11 +449,12 @@ class FactoryNotifications:
         self,
         project: Project,
         ticket: Ticket,
+        event: TicketEvent,
         commenters: list[str],
         excluded: set[str | None],
         delivery: Callable[[Conversation], _Delivery],
-    ) -> Iterator[list[_Delivery]]:
-        """Stream recent linked commenters, then newest links, in bounded pages."""
+    ) -> Iterator[list[_Delivery] | None]:
+        """Stream bounded candidates; a None tier defers fallback until the next pass."""
         recent = self._runtime.tickets.linked_ticket_sessions(project.id, ticket.id, commenters)
         preferred = list(
             dict.fromkeys(session_id for session_id in commenters if session_id in recent)
@@ -458,10 +464,12 @@ class FactoryNotifications:
                 session = self._runtime.project_session(project, session_id)
                 if session is not None:
                     yield [delivery(session)]
-        after = None
-        while True:
+        cursor_key = (event.workspace_id, event.id)
+        after = self._candidate_cursors.get(cursor_key)
+        remaining = CANDIDATES_PER_PASS
+        while remaining > 0:
             page = self._runtime.tickets.ticket_sessions(
-                project.id, ticket.id, after=after, newest_first=True
+                project.id, ticket.id, after=after, newest_first=True, limit=min(50, remaining)
             )
             for link in page.items:
                 if link.session_id not in excluded and link.session_id not in recent:
@@ -472,7 +480,14 @@ class FactoryNotifications:
             yield []
             after = page.next_cursor
             if after is None:
+                self._candidate_cursors.pop(cursor_key, None)
                 return
+            remaining -= len(page.items)
+            self._candidate_cursors[cursor_key] = after
+            self._candidate_cursors.move_to_end(cursor_key)
+            while len(self._candidate_cursors) > CANDIDATE_CURSORS_MAX:
+                self._candidate_cursors.popitem(last=False)
+        yield None
 
     def _review(self, project: Project, ticket: Ticket, event: TicketEvent) -> _Plan | int:
         """Hand a ticket moving into review to the Reviewer, or pass an agent's comment
@@ -515,6 +530,7 @@ class FactoryNotifications:
         tiers = self._worker_tiers(
             project,
             ticket,
+            event,
             _commenters(comments),
             excluded,
             lambda session: _Delivery(session, turn),

@@ -278,6 +278,33 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
     [(to, _)] = await delivered()
     assert to == many[1]
 
+    # Unavailable links cannot monopolize a pass or let the router skip older workers.
+    monkeypatch.setattr(notifications, "CANDIDATES_PER_PASS", 10)
+    lookup = board.factory.project_session
+    checked = []
+
+    def unavailable(project, session_id):
+        if session_id in many:
+            checked.append(session_id)
+            return None
+        return lookup(project, session_id)
+
+    monkeypatch.setattr(board.factory, "project_session", unavailable)
+    board.comment(project, paged, "Anyone still working?")
+    board.comment(project, alone, "Independent question")
+    turns = await delivered()
+    assert len(turns) == 1 and alone in turns[0][1]
+    assert len(checked) <= 10 + notifications._RECENT_COMMENTS + 3
+    assert board.worker._candidate_cursors
+    for _ in range(5):
+        checked.clear()
+        turns = await delivered()
+        assert len(checked) <= 10 + notifications._RECENT_COMMENTS + 3
+        if turns:
+            break
+    assert len(turns) == 1 and turns[0][0] == lead and paged in turns[0][1]
+    assert not board.worker._candidate_cursors
+
 
 @pytest.mark.asyncio
 async def test_mentions_go_to_each_named_role_or_else_the_router(board: _Board) -> None:
