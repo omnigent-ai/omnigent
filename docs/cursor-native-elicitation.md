@@ -34,7 +34,8 @@ cursor chat store.db (~/.cursor/chats/<md5(cwd)>/<chat-id>/store.db)
    │  providerOptions.cursor.pendingToolCallStartedAtMs and no matching tool-result
    ▼
 [runner] supervise_cursor_transcript_elicitations  (tails the SAME store the forwarder mirrors)
-   │  read_cursor_pending_tool_calls → settle-debounce → POST /hooks/cursor-permission-request
+   │  read_cursor_pending_tool_calls → settle-debounce → accept hint on screen?
+   │  → POST /hooks/cursor-permission-request
    ▼
 [server] publish response.elicitation_request → PARK   (_publish_and_wait_for_harness_elicitation)
    ▼
@@ -70,6 +71,13 @@ appearances), while an auto-approved/committed call appears without it. The pend
 so the reader (`read_cursor_pending_tool_calls`) byte-scans each blob for embedded JSON objects
 rather than `json.loads`-ing the whole row.
 
+**The marker alone is not proof of a gate on newer builds.** From cursor-agent 2026.12.01, the
+marker stays on every in-flight call until it completes, including calls Cursor runs without
+asking. A tool-approval card therefore also requires Cursor's parenthesised accept hint
+(`→ Run (once) (y)`) in the visible pane. A pending call with no hint on screen, or with a dead
+pane, gets no card; Cursor runs it, or the user answers in the embedded terminal.
+`AskQuestion` keeps the marker-only path, because its picker has no `(y)` hint.
+
 ### Settle / debounce (small backstop)
 
 With the committed-exclusion above doing the real work, the settle window is just a short
@@ -81,8 +89,10 @@ discriminator is what let it shrink safely.)
 
 ### Keystroke delivery
 
-The pane is still used to *deliver* the verdict. Two gotchas, both handled in
-`_send_cursor_keys`:
+The pane is still used to *deliver* the verdict. An approval verdict is sent only while the
+accept hint is still on screen: if the gate closed while the card was open, no `y` or `Escape`
+is typed into Cursor's composer, and a blank capture is retried briefly before giving up. Two
+gotchas, both handled in `_send_cursor_keys`:
 
 - **Send keys one at a time** with a short gap and a longer settle before `Enter` — the cursor
   TUI re-renders between keys and **drops a back-to-back burst** sent in one `tmux send-keys`
@@ -185,13 +195,19 @@ in-memory. Byte-scanning the frames for embedded JSON reveals the pending tool c
   (`_chat_claimed_by_other`); the elicitation detector does not, so two same-cwd sessions could
   double-surface. Low likelihood; not yet addressed.
 - **Store schema is private and version-sensitive.** Confirmed against cursor-agent 2026.06.24
-  (and the marker present back to 2026.06.18). Failure stays benign (TUI gate authoritative).
+  (and the marker present back to 2026.06.18). 2026.12.01 keeps the marker on in-flight calls,
+  which is why cards now also require the on-screen accept hint. Failure stays benign (TUI gate
+  authoritative).
+- **The accept hint does not name its call.** While one call's gate is visible, another pending
+  call that settled in the same poll can also surface a card, and approving it answers the
+  visible gate. On 2026.12.01 a card answered in the TUI also stays open until the tool finishes,
+  because its marker remains; a later verdict is dropped unless another gate is on screen.
 - **Why a `--yolo` session gates at all is unconfirmed.** cursor documents `--force` as "force
   allow commands unless explicitly denied", so a surviving gate may be one cursor deliberately
   held back (a user deny rule, or a server-side classifier). The auto-accept above answers it
   anyway, which is what the flag asks for; the pane check is what keeps that from becoming a
   blind keystroke.
-- **Keystroke delivery assumes the pane still shows the prompt** and the picker's key bindings
+- **Keystroke delivery assumes** the picker's key bindings
   (`Down`/`Space`/`Enter`, highlight resets per question). Verified live; re-check on cursor
   upgrades.
 - **Workspace-trust modal** (first-run) is not a tool call, so it isn't surfaced — answerable

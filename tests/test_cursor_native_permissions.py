@@ -6,13 +6,15 @@ HTTP boundaries faked:
 * **Transcript detection** — reading pending tool calls out of the chat
   ``store.db`` (incl. binary checkpoint frames), suppressing resolved/auto-run
   calls, and the stable elicitation-id format.
-* **Supervisor** — surfacing a settled pending call, the debounce that drops
-  auto-approved calls, the TUI-resolved release, and the yolo auto-accept path
+* **Supervisor** — surfacing a settled pending call only while cursor shows
+  its gate, the debounce that drops auto-approved calls, the TUI-resolved
+  release, and the yolo auto-accept path
   that sends ``y`` without parking a web card — including every way that path
   refuses to type (no gate on screen, dead pane, undelivered keystroke, retry
   budget spent), suppressing stale markers and surfacing real failures.
 * **Verdict delivery** — ``_run_one_approval`` (park → verdict → keystroke,
-  incl. the reject → reason-prompt → Enter two-step) and ``_run_one_question``
+  incl. the reject → reason-prompt → Enter two-step, sent only to a visible
+  gate) and ``_run_one_question``
   (AskQuestion form → picker keystrokes).
 * **Bridge helpers** — ``capture_cursor_pane`` / ``send_cursor_pane_keys`` with
   the tmux primitives monkeypatched.
@@ -99,6 +101,7 @@ async def test_run_one_approval_posts_then_sends_verdict_keystroke(
     )
     sent: list[tuple[Path, tuple[str, ...]]] = []
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda d, *keys: sent.append((d, keys)))
+    monkeypatch.setattr(cnp, "capture_cursor_pane", lambda _bridge: _ACCEPT_PANE)
     client = _QueueClient([response])
 
     await cnp._run_one_approval(
@@ -373,6 +376,7 @@ async def test_supervise_transcript_parks_new_call_then_releases_on_resolve(
     monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", lambda _s: list(pending_now))
     # Keystroke + park boundaries faked.
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda *_a, **_k: None)
+    monkeypatch.setattr(cnp, "capture_cursor_pane", lambda _bridge: _ACCEPT_PANE)
 
     class _Resp:
         status_code = 200
@@ -451,6 +455,7 @@ async def test_supervise_transcript_parks_call_in_cold_resumed_chat(
     assert cnf.preseed_resume_state(bridge_dir, workspace, "chat_resumed", launch_epoch_ms)
     # Recency-filtered discovery alone cannot see the resumed chat.
     assert cnf._discover_store(workspace, launch_epoch_ms) is None
+    monkeypatch.setattr(cnp, "capture_cursor_pane", lambda _bridge: _ACCEPT_PANE)
 
     posts: list[tuple[str, dict]] = []
     parked = asyncio.Event()
@@ -510,6 +515,7 @@ async def test_supervise_transcript_debounces_autoapproved_call(
     (tmp_path / "store.db").write_bytes(b"")
     monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", lambda _s: list(pending_now))
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda *_a, **_k: None)
+    monkeypatch.setattr(cnp, "capture_cursor_pane", lambda _bridge: _ACCEPT_PANE)
 
     class _Resp:
         status_code = 200
@@ -837,22 +843,35 @@ async def test_yolo_auto_accept_capture_gap_preserves_retry_deadline(
     assert keys_sent == [("y",)] * (2 if expected is cnp._YoloAccept.SENT else 1)
 
 
-async def test_supervise_transcript_yolo_never_types_when_no_prompt_on_screen(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("auto_accept_approvals", "pane"),
+    [
+        pytest.param(True, _IDLE_PANE, id="yolo"),
+        pytest.param(False, _IDLE_PANE, id="interactive"),
+        pytest.param(False, None, id="interactive-dead-pane"),
+    ],
+)
+async def test_supervise_transcript_never_types_or_surfaces_without_prompt_on_screen(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    auto_accept_approvals: bool,
+    pane: str | None,
 ) -> None:
     """A pending marker with no gate rendered produces no keys or cards.
 
-    This is the stale-marker case the feature exists for. ``tmux send-keys y``
-    against an idle pane types a literal ``y`` into cursor's composer, which
-    then prepends itself to whatever the user types next — so the accept only
-    fires while cursor is actually advertising its accept key.
+    Stale markers, and every in-flight call on newer cursor-agent builds, look
+    gated in the store while cursor runs them without asking. A card there is a
+    false approval, and ``tmux send-keys y`` types a literal ``y`` into cursor's
+    composer — so both need cursor to be advertising its accept key.
     """
     monkeypatch.setattr(cnp, "_YOLO_ACCEPT_RETRY_S", 0.0)
     posts, keys_sent = _install_supervisor_fakes(
-        monkeypatch, tmp_path, pending=[_SHELL_CALL], pane=_IDLE_PANE
+        monkeypatch, tmp_path, pending=[_SHELL_CALL], pane=pane
     )
 
-    task = _start_supervisor(tmp_path, session_id="conv_yolo_idle", auto_accept_approvals=True)
+    task = _start_supervisor(
+        tmp_path, session_id="conv_idle", auto_accept_approvals=auto_accept_approvals
+    )
     await asyncio.sleep(0.1)
     await _stop(task)
 
@@ -910,14 +929,26 @@ async def test_supervise_transcript_without_yolo_never_auto_accepts(
 ) -> None:
     """Without the yolo stance a gate is only ever mirrored, never answered.
 
-    Even with cursor's accept prompt on screen, the default launch must not
-    send a verdict of its own initiative — the card is the only channel.
+    The card waits for cursor to render the gate. Even with cursor's accept
+    prompt on screen, the default launch must not send a verdict of its own
+    initiative — the card is the only channel.
     """
+    panes = [_IDLE_PANE]
+    captured: list[str] = []
     posts, keys_sent = _install_supervisor_fakes(
-        monkeypatch, tmp_path, pending=[_SHELL_CALL], pane=_ACCEPT_PANE
+        monkeypatch, tmp_path, pending=[_SHELL_CALL], pane=_IDLE_PANE
     )
 
+    def _capture(_bridge: Path) -> str:
+        captured.append(panes[-1])
+        return panes[-1]
+
+    monkeypatch.setattr(cnp, "capture_cursor_pane", _capture)
+
     task = _start_supervisor(tmp_path, session_id="conv_plain", auto_accept_approvals=False)
+    assert await _wait_for(lambda: len(captured) >= 2)
+    assert _hook_posts(posts) == []
+    panes.append(_ACCEPT_PANE)
     assert await _wait_for(lambda: bool(_hook_posts(posts)))
     await _stop(task)
 
@@ -968,6 +999,44 @@ async def test_supervise_transcript_yolo_still_parks_askquestion(
 def test_pane_shows_accept_prompt(pane: str, expected: bool) -> None:
     """Only cursor's parenthesised accept hint counts as a gate on screen."""
     assert cnp._pane_shows_accept_prompt(pane) is expected
+
+
+@pytest.mark.parametrize(
+    ("action", "panes", "expected_keys"),
+    [
+        pytest.param("accept", [_IDLE_PANE], [], id="accept-after-gate-closed"),
+        pytest.param("decline", [_IDLE_PANE], [], id="decline-after-gate-closed"),
+        pytest.param("accept", [None], [], id="accept-dead-pane"),
+        pytest.param("accept", ["", _ACCEPT_PANE], ["y"], id="accept-after-capture-gap"),
+    ],
+)
+async def test_run_one_approval_sends_verdict_only_to_visible_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    action: str,
+    panes: list[str | None],
+    expected_keys: list[str],
+) -> None:
+    """A web verdict is typed only while cursor still shows its accept hint.
+
+    Once the gate is gone, ``y`` lands in cursor's composer and ``Escape`` +
+    ``Enter`` can interrupt the running turn. A blank capture is retried.
+    """
+    sent: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda _d, *keys: sent.append(keys))
+    captures = iter(panes)
+    monkeypatch.setattr(cnp, "capture_cursor_pane", lambda _bridge: next(captures))
+    monkeypatch.setattr(cnp, "_POLL_INTERVAL_S", 0.0)
+
+    await cnp._run_one_approval(
+        _QueueClient([httpx.Response(200, json={"action": action})]),  # type: ignore[arg-type]
+        session_id="conv_gone",
+        bridge_dir=tmp_path,
+        prompt=cnp._prompt_from_pending(_SHELL_CALL),
+        elicitation_id="elic_gone",
+    )
+
+    assert sent == [(key,) for key in expected_keys]
 
 
 async def test_send_cursor_keys_reports_undelivered_keystroke(

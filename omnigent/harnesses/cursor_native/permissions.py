@@ -20,7 +20,9 @@ tails cursor's chat ``store.db`` — the SAME store the forwarder mirrors — fo
 
 Detection lives in the transcript (keyed on the stable ``toolCallId``), NOT in
 pane scraping — which silently missed any prompt whose wording fell outside a
-regex. The pane is still used only to *deliver* the keystroke verdict. This does
+regex. The pane delivers the keystroke verdict, and a tool gate surfaces (and
+receives a verdict) only while the pane shows cursor's accept hint: newer
+cursor-agent builds keep the pending marker on calls that run unprompted. This does
 NOT modify cursor's JS bundle and does NOT suppress cursor's native gate; the
 TUI prompt remains the source of truth and the benign fallback if store
 detection ever fails. Sessions launched with ``--yolo`` / ``--force`` / ``-f``
@@ -181,6 +183,17 @@ async def _run_one_approval(
     if result is None:
         return
     action = result.get("action")
+    if action in {"accept", "decline", "cancel"} and not await _accept_prompt_on_screen(
+        bridge_dir, attempts=_VERDICT_CAPTURE_ATTEMPTS
+    ):
+        _logger.warning(
+            "cursor approval verdict %r not delivered: no approval prompt on screen; "
+            "session=%s elicitation_id=%s",
+            action,
+            session_id,
+            elicitation_id,
+        )
+        return
     if action == "accept":
         await _send_cursor_keys(bridge_dir, session_id, prompt.accept_key)
     elif action in {"decline", "cancel"}:
@@ -290,11 +303,13 @@ async def _post_external_elicitation_resolved(
 # This captures EVERY gated tool (Delete, Write, shell, …) with structured
 # ``toolName`` + ``args``, with the ``toolCallId`` as a stable correlation key —
 # no prompt-wording allowlist. The pane is still used to DELIVER the verdict
-# (send-keys ``y`` / ``Escape``); only DETECTION moves to the transcript.
+# (send-keys ``y`` / ``Escape``) and to confirm that a gate is on screen.
 #
-# Verified against cursor-agent 2026.06.24; the store schema is private and
-# version-sensitive, so this remains a best-effort channel — cursor's own TUI
-# gate stays authoritative, exactly as the pane mirror's contract.
+# Verified against cursor-agent 2026.06.24. Later builds (2026.12.01) keep the
+# marker on every in-flight call until it completes, so an approval card and
+# its verdict key also require cursor's accept hint in the pane. The store
+# schema is private and version-sensitive; cursor's own TUI gate stays
+# authoritative, exactly as the pane mirror's contract.
 # ─────────────────────────────────────────────────────────────────────────────
 
 # tmux keys for the verdict. The transcript records WHAT cursor is asking but
@@ -332,12 +347,14 @@ _ELICITATION_SETTLE_S = 0.5
 _YOLO_ACCEPT_RETRY_S = 2.0
 _YOLO_ACCEPT_MAX_RETRY_S = 5.0
 _YOLO_ACCEPT_TIMEOUT_S = 30.0
+_VERDICT_CAPTURE_ATTEMPTS = 3
 
 # Cursor's approval block advertises its accept key as a parenthesised hint on
-# the chosen option line, e.g. ``→ Run (once) (y)``. Auto-accept requires that
-# hint to be on screen before it sends anything, so a stale pending marker with
-# no prompt rendered never types a literal ``y`` into cursor's composer. A
-# wording change leaves the native prompt available in the embedded terminal.
+# the chosen option line, e.g. ``→ Run (once) (y)``. Cards, verdicts and
+# auto-accept all require that hint on screen, so a pending marker with no
+# prompt rendered never surfaces a card or types a literal ``y`` into cursor's
+# composer. A wording change leaves the native prompt available in the
+# embedded terminal.
 _ACCEPT_KEY_HINT_RE = re.compile(
     rf"\(\s*{re.escape(_TRANSCRIPT_ACCEPT_KEY)}\s*(?:/[^)\n]*)?\)", re.IGNORECASE
 )
@@ -375,6 +392,23 @@ def cursor_launch_args_enable_yolo(args: list[str] | None) -> bool:
 def _pane_shows_accept_prompt(pane: str) -> bool:
     """Return whether *pane* is showing a prompt that ``y`` can answer."""
     return bool(_ACCEPT_KEY_HINT_RE.search(pane))
+
+
+async def _accept_prompt_on_screen(bridge_dir: Path, *, attempts: int = 1) -> bool:
+    """Return whether the cursor pane shows its accept hint.
+
+    A blank frame is a failed capture, not proof the gate closed, so it is
+    retried up to *attempts* times. A dead pane has no gate to answer.
+    """
+    for attempt in range(attempts):
+        pane = await asyncio.to_thread(capture_cursor_pane, bridge_dir)
+        if pane is None:
+            return False
+        if pane.strip():
+            return _pane_shows_accept_prompt(pane)
+        if attempt + 1 < attempts:
+            await asyncio.sleep(_POLL_INTERVAL_S)
+    return False
 
 
 @dataclass(frozen=True)
@@ -831,8 +865,10 @@ async def supervise_cursor_transcript_elicitations(
     :func:`read_cursor_pending_tool_calls`). A call is surfaced only once it has
     stayed continuously pending for ``settle_s`` — auto-approved calls resolve
     inside cursor's gate-decision window and so never produce a (flashing) card,
-    while a call that truly waits on a human persists well past it. A surfaced
-    call is parked on the server hook exactly as the pane mirror does; on the web
+    while a call that truly waits on a human persists well past it. A tool gate
+    also needs cursor's accept hint on screen: newer cursor-agent builds keep
+    the pending marker on calls that run without asking. A surfaced call is
+    parked on the server hook exactly as the pane mirror does; on the web
     verdict it sends the ``y`` / ``Escape`` keystroke into the pane, and when a
     surfaced call later vanishes from the store while still parked (answered in
     the TUI, or executed after approval) it releases the card via
@@ -898,13 +934,13 @@ async def supervise_cursor_transcript_elicitations(
                         await _post_external_elicitation_resolved(
                             client, session_id, str(entry["elicitation_id"])
                         )
-                # Calls that vanished before settling were auto-approved — drop
-                # their debounce timer silently (no card was ever shown).
+                # Calls that vanished before a card was surfaced ran without a
+                # human — drop their debounce timer silently.
                 for tool_call_id in [tcid for tcid in first_seen if tcid not in seen_ids]:
                     pending_for = now - first_seen.pop(tool_call_id, now)
                     _logger.debug(
-                        "cursor elicitation: pending call resolved within settle window "
-                        "(%.2fs) — no card; session=%s tool_call_id=%s",
+                        "cursor elicitation: pending call resolved before a card was "
+                        "surfaced (%.2fs); session=%s tool_call_id=%s",
                         pending_for,
                         session_id,
                         tool_call_id.splitlines()[0],
@@ -920,6 +956,7 @@ async def supervise_cursor_transcript_elicitations(
                     for entry in active.values()
                 )
                 auto_accept_available = not approval_waiting and now >= next_auto_accept_at
+                prompt_on_screen: bool | None = None
                 # Surface calls that have now stayed pending past the settle window.
                 for call in pending_calls:
                     if call.tool_call_id in active:
@@ -956,6 +993,11 @@ async def supervise_cursor_transcript_elicitations(
                                 loop.time() + auto_accept_attempts[call.tool_call_id].retry_s
                             )
                         if outcome is not _YoloAccept.SURFACE_CARD:
+                            continue
+                    elif not _is_question_call(call):
+                        if prompt_on_screen is None:
+                            prompt_on_screen = await _accept_prompt_on_screen(bridge_dir)
+                        if not prompt_on_screen:
                             continue
                     elicitation_id = cursor_tool_call_elicitation_id(session_id, call.tool_call_id)
                     _logger.debug(
