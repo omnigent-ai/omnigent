@@ -944,7 +944,7 @@ class TestConstructor(unittest.TestCase):
                 ),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1001,7 +1001,7 @@ class TestConstructor(unittest.TestCase):
                 ),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1047,7 +1047,7 @@ class TestConstructor(unittest.TestCase):
                 ),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1144,7 +1144,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -1205,7 +1205,7 @@ class TestConstructor(unittest.TestCase):
                 patch("omnigent.models.model_catalog.listing_for_provider", return_value=listing),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1271,7 +1271,7 @@ class TestConstructor(unittest.TestCase):
                 patch("omnigent.models.model_catalog.listing_for_provider", return_value=listing),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1337,7 +1337,7 @@ class TestConstructor(unittest.TestCase):
                 patch("omnigent.models.model_catalog.listing_for_provider", return_value=listing),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1389,7 +1389,7 @@ class TestConstructor(unittest.TestCase):
                 ) as http_client,
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1417,7 +1417,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -1451,7 +1451,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -1494,7 +1494,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -1531,7 +1531,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -1556,7 +1556,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -2686,7 +2686,7 @@ async def _turn_options(executor, config=None):
         captured["options"] = options
         raise RuntimeError("stop after options built")
 
-    with patch.object(executor, "_get_or_create_client", side_effect=capture_options):
+    with patch.object(executor, "_get_or_create_client_state", side_effect=capture_options):
         with pytest.raises(RuntimeError, match="stop after options built"):
             async for _ in executor.run_turn([{"role": "user", "content": "hi"}], [], "", config):
                 pass
@@ -2910,7 +2910,7 @@ class TestBundlePluginGating(unittest.TestCase):
         async def _t():
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -6134,7 +6134,9 @@ if __name__ == "__main__":
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("scripted_sdk_cli")
-@pytest.mark.parametrize("replacement", ["none", "policy", "stream"])
+@pytest.mark.parametrize(
+    "replacement", ["none", "policy", "stream", "model", "request-denied", "response-denied"]
+)
 async def test_result_message_usage_populates_turn_complete_usage(replacement: str) -> None:
     """``ResultMessage.usage`` flows through to ``TurnComplete.usage``.
 
@@ -6158,6 +6160,9 @@ async def test_result_message_usage_populates_turn_complete_usage(replacement: s
     from claude_agent_sdk.types import StreamEvent as SDKStreamEvent
 
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import ExecutorError
+
+    model_entered, model_released = asyncio.Event(), asyncio.Event()
 
     class _Sentinel:
         pass
@@ -6189,6 +6194,10 @@ async def test_result_message_usage_populates_turn_complete_usage(replacement: s
         messages = [sdk_result]
 
         class ClaudeSDKClient(_SDKClient):
+            async def set_model(self, _model):
+                model_entered.set()
+                await model_released.wait()
+
             async def receive_response(self):
                 if replacement == "stream":
                     await replace_client()
@@ -6197,6 +6206,7 @@ async def test_result_message_usage_populates_turn_complete_usage(replacement: s
 
     executor = ClaudeSDKExecutor()
     retired = []
+    turn_task = None
 
     async def replace_client():
         session_key = next(iter(executor._clients))
@@ -6207,30 +6217,57 @@ async def test_result_message_usage_populates_turn_complete_usage(replacement: s
         )
 
     async def evaluate_policy(phase, _data):
-        if phase == "PHASE_LLM_REQUEST":
+        denied_phase = {
+            "request-denied": "PHASE_LLM_REQUEST",
+            "response-denied": "PHASE_LLM_RESPONSE",
+        }.get(replacement)
+        if phase == denied_phase:
+            await replace_client()
+            return SimpleNamespace(action="POLICY_ACTION_DENY", reason="scripted refusal")
+        if phase == "PHASE_LLM_REQUEST" and replacement == "policy":
             await replace_client()
         return SimpleNamespace(action="POLICY_ACTION_ALLOW")
 
-    if replacement == "policy":
+    if replacement in {"policy", "request-denied", "response-denied"}:
         executor._policy_evaluator = evaluate_policy
     try:
         with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
-            events = [
-                e
-                async for e in executor.run_turn(
-                    [{"role": "user", "content": "hi"}],
-                    [],
-                    "",
+            if replacement == "model":
+                await executor._get_or_create_client(
+                    _FakeSDK,
+                    session_key="default",
+                    options=SDKClaudeAgentOptions(),
+                    model="before",
                 )
-            ]
+
+            async def consume_turn():
+                return [
+                    event
+                    async for event in executor.run_turn(
+                        [{"role": "user", "content": "hi"}], [], ""
+                    )
+                ]
+
+            async with asyncio.timeout(5):
+                turn_task = asyncio.create_task(consume_turn())
+                if replacement == "model":
+                    await model_entered.wait()
+                    await replace_client()
+                    model_released.set()
+                events = await turn_task
         current = next(iter(executor._clients.values())).runtime_connection
         assert current is not None
     finally:
+        model_released.set()
+        if turn_task is not None and not turn_task.done():
+            turn_task.cancel()
+            await asyncio.gather(turn_task, return_exceptions=True)
         for state in retired:
             await state.client.disconnect()
         await executor.close()
 
-    turn = next(e for e in events if isinstance(e, TurnComplete))
+    denied = replacement in {"request-denied", "response-denied"}
+    turn = next(e for e in events if isinstance(e, ExecutorError if denied else TurnComplete))
     assert turn.runtime_connection is not None
     if replacement == "none":
         assert turn.runtime_connection is current
@@ -6238,6 +6275,13 @@ async def test_result_message_usage_populates_turn_complete_usage(replacement: s
         assert len(retired) == 1
         assert turn.runtime_connection is retired[0].runtime_connection
         assert turn.runtime_connection.id != current.id
+    if denied:
+        assert isinstance(turn, ExecutorError) and turn.preserve_session
+        assert "scripted refusal" in turn.message
+        assert not any(isinstance(event, TurnComplete) for event in events)
+        if replacement == "request-denied":
+            assert turn.usage is None
+            return
 
     # Provider-reported counts must appear verbatim — if this is None the
     # REPL context ring will never update after the first turn for claude-sdk.
@@ -7594,7 +7638,7 @@ class TestToolCallPolicyGate(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -7622,7 +7666,7 @@ class TestToolCallPolicyGate(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):

@@ -2899,6 +2899,26 @@ class ClaudeSDKExecutor(Executor):
         static_api_key: str | None = None,
         runtime_connections: RuntimeConnectionIssuer | None = None,
     ) -> _ClaudeClient:
+        state = await self._get_or_create_client_state(
+            sdk,
+            session_key=session_key,
+            options=options,
+            model=model,
+            static_api_key=static_api_key,
+            runtime_connections=runtime_connections,
+        )
+        return state.client
+
+    async def _get_or_create_client_state(
+        self,
+        sdk: _ClaudeSDK,
+        *,
+        session_key: str,
+        options: SdkOptions,
+        model: str | None,
+        static_api_key: str | None = None,
+        runtime_connections: RuntimeConnectionIssuer | None = None,
+    ) -> _ClaudeClientState:
         state = self._clients.get(session_key)
         if state is None:
             mcp_auth = _claude_mcp_auth_statuses()
@@ -3056,12 +3076,12 @@ class ClaudeSDKExecutor(Executor):
             )
             self._clients[session_key] = state
             self._crashed_sessions.pop(session_key, None)
-            return client
+            return state
 
         if state.model != model:
             await state.client.set_model(model)
             state.model = model
-        return state.client
+        return state
 
     def _consented_relay_executor(
         self, tool_executor: ToolExecutor, consents: _RelayConsents
@@ -4499,7 +4519,7 @@ class ClaudeSDKExecutor(Executor):
         if cfg.runtime_connections is not None:
             connect_arguments["runtime_connections"] = cfg.runtime_connections
         try:
-            client = await self._get_or_create_client(
+            client_state = await self._get_or_create_client_state(
                 sdk,
                 session_key=session_key,
                 options=options,
@@ -4509,13 +4529,10 @@ class ClaudeSDKExecutor(Executor):
         except BaseException:
             await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)
             raise
-        client_state = self._clients.get(session_key)
-        if client_state is not None and client_state.client is not client:
-            client_state = None
-        runtime_connection = client_state.runtime_connection if client_state is not None else None
+        client = client_state.client
+        runtime_connection = client_state.runtime_connection
         if mcp_relay is not None or cli_launcher is not None:
-            state = self._clients[session_key]
-            state.mcp_relay, state.cli_launcher = mcp_relay, cli_launcher
+            client_state.mcp_relay, client_state.cli_launcher = mcp_relay, cli_launcher
 
         # ── LLM_REQUEST policy evaluation ────────────────────────
         # If the executor adapter installed a ``_policy_evaluator``
@@ -4546,15 +4563,12 @@ class ClaudeSDKExecutor(Executor):
                 _deny_reason = _req_verdict.reason or "no reason given"
                 yield ExecutorError(
                     message=f"LLM call denied by policy: {_deny_reason}",
+                    runtime_connection=runtime_connection,
                     preserve_session=self._has_replacement_client(session_key, client),
                 )
                 return
 
-        transcript = (
-            client_state.transcript
-            if client_state is not None
-            else self._clients[session_key].transcript
-        )
+        transcript = client_state.transcript
         compaction_generation = transcript.generation
 
         notice_messages = messages
@@ -5072,6 +5086,8 @@ class ClaudeSDKExecutor(Executor):
                         yield compaction_event
                 yield ExecutorError(
                     message=f"LLM response denied by policy: {_deny_reason}",
+                    usage=turn_usage,
+                    runtime_connection=runtime_connection,
                     preserve_session=self._has_replacement_client(session_key, client),
                 )
                 return
