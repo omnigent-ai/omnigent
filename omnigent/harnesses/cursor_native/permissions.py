@@ -305,11 +305,9 @@ async def _post_external_elicitation_resolved(
 # no prompt-wording allowlist. The pane is still used to DELIVER the verdict
 # (send-keys ``y`` / ``Escape``) and to confirm that a gate is on screen.
 #
-# Verified against cursor-agent 2026.06.24. Later builds (2026.12.01) keep the
-# marker on every in-flight call until it completes, so an approval card and
-# its verdict key also require cursor's accept hint in the pane. The store
-# schema is private and version-sensitive; cursor's own TUI gate stays
-# authoritative, exactly as the pane mirror's contract.
+# Verified against cursor-agent 2026.06.24; 2026.12.01 keeps the marker on every
+# in-flight call, so cards also need the accept hint below. The store schema is
+# private, so cursor's own TUI gate stays authoritative.
 # ─────────────────────────────────────────────────────────────────────────────
 
 # tmux keys for the verdict. The transcript records WHAT cursor is asking but
@@ -351,10 +349,8 @@ _VERDICT_CAPTURE_ATTEMPTS = 3
 
 # Cursor's approval block advertises its accept key as a parenthesised hint on
 # the chosen option line, e.g. ``→ Run (once) (y)``. Cards, verdicts and
-# auto-accept all require that hint on screen, so a pending marker with no
-# prompt rendered never surfaces a card or types a literal ``y`` into cursor's
-# composer. A wording change leaves the native prompt available in the
-# embedded terminal.
+# auto-accept require it, so a marker with no prompt never types a literal
+# ``y`` into cursor's composer.
 _ACCEPT_KEY_HINT_RE = re.compile(
     rf"\(\s*{re.escape(_TRANSCRIPT_ACCEPT_KEY)}\s*(?:/[^)\n]*)?\)", re.IGNORECASE
 )
@@ -395,11 +391,7 @@ def _pane_shows_accept_prompt(pane: str) -> bool:
 
 
 async def _accept_prompt_on_screen(bridge_dir: Path, *, attempts: int = 1) -> bool:
-    """Return whether the cursor pane shows its accept hint.
-
-    A blank frame is a failed capture, not proof the gate closed, so it is
-    retried up to *attempts* times. A dead pane has no gate to answer.
-    """
+    """Return whether the pane shows cursor's accept hint, retrying blank captures."""
     for attempt in range(attempts):
         pane = await asyncio.to_thread(capture_cursor_pane, bridge_dir)
         if pane is None:

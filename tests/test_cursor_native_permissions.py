@@ -1017,11 +1017,7 @@ async def test_run_one_approval_sends_verdict_only_to_visible_gate(
     panes: list[str | None],
     expected_keys: list[str],
 ) -> None:
-    """A web verdict is typed only while cursor still shows its accept hint.
-
-    Once the gate is gone, ``y`` lands in cursor's composer and ``Escape`` +
-    ``Enter`` can interrupt the running turn. A blank capture is retried.
-    """
+    """A web verdict is typed only while cursor still shows its accept hint."""
     sent: list[tuple[str, ...]] = []
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda _d, *keys: sent.append(keys))
     captures = iter(panes)
