@@ -601,6 +601,18 @@ describe("Project ticket board", () => {
       screen.getAllByTestId("ticket-board-lane").map((lane) => lane.getAttribute("aria-label")),
     ).toEqual(["Bob lane"]);
     expect(screen.queryByRole("link", { name: "Open ticket: Old work" })).toBeNull();
+    // The sticky stage headers are opaque and above the cards, whose icons stay inside them.
+    const header = screen.getByTestId("ticket-board-lane-header");
+    expect(header).toHaveClass("sticky", "z-20", "bg-background");
+    expect(header.className).not.toMatch(/bg-background\//);
+    expect(
+      screen.getByRole("link", { name: "Open ticket: Ship the board" }).parentElement,
+    ).toHaveClass("relative", "isolate");
+    // The collapsed column keeps the header one row tall; its name shows in each lane.
+    expect(within(header).getByRole("heading", { name: /Done/ })).toHaveTextContent(/^Done1$/);
+    expect(
+      within(screen.getByRole("region", { name: "Bob lane" })).getByLabelText("Done: 0 tickets"),
+    ).toHaveTextContent("Done");
 
     await user.click(expand);
     expect(await screen.findByRole("link", { name: "Open ticket: Old work" })).toBeInTheDocument();

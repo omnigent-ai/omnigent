@@ -534,7 +534,7 @@ function GroupedTicketBoard({
   return (
     <div
       data-testid="ticket-board-lanes"
-      className="min-h-0 flex-1 overflow-auto px-4 pt-1 pb-4"
+      className="min-h-0 flex-1 overflow-auto px-4 pb-4"
       style={{ paddingBottom: overlayClearance }}
     >
       {stages.map((stage) => (
@@ -548,15 +548,20 @@ function GroupedTicketBoard({
       ))}
       <div className="flex min-w-fit flex-col gap-2">
         <div
-          className="sticky top-0 z-10 grid items-end gap-3 bg-background/95 pb-1 backdrop-blur-sm"
+          // Opaque and above the cards, whose corner icons stack within their own card. Its top
+          // padding is here, not on the scroller, so no card shows above it while scrolled.
+          data-testid="ticket-board-lane-header"
+          className="sticky top-0 z-20 grid items-center gap-3 bg-background pt-1 pb-1"
           style={columns}
         >
           {shownStages.map((stage) =>
             isStrip(stage) ? (
+              // One row like the other headers; each lane's cell shows the column's name.
               <h2
                 key={stage.id}
-                className="flex flex-col items-center gap-2 py-1 text-sm font-medium text-muted-foreground"
+                className="flex items-center justify-center gap-0.5 py-0.5 text-sm font-medium text-muted-foreground"
               >
+                <span className="sr-only">{stage.name}</span>
                 <Button
                   variant="ghost"
                   size="icon"
@@ -568,14 +573,6 @@ function GroupedTicketBoard({
                   <ChevronLeftIcon />
                 </Button>
                 <span className="tabular-nums">{stageCount(stage)}</span>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={() => onCollapsedChange(stage.id, false)}
-                  className="[writing-mode:vertical-rl]"
-                >
-                  {stage.name}
-                </button>
               </h2>
             ) : (
               <h2
@@ -745,12 +742,15 @@ function LaneStripCell({
       ref={setNodeRef}
       aria-label={`${stage.name}: ${count} ${count === 1 ? "ticket" : "tickets"}`}
       className={cn(
-        "flex min-h-12 items-start justify-center rounded-xl border border-transparent pt-2 text-sm text-muted-foreground tabular-nums transition-colors",
+        "flex min-h-12 flex-col items-center gap-2 rounded-xl border border-transparent pt-2 text-sm text-muted-foreground tabular-nums transition-colors",
         dragging && "border-dashed border-muted-foreground/50",
         dragging && isOver && "border-primary bg-primary/10",
       )}
     >
-      {count > 0 ? count : null}
+      {count > 0 && <span>{count}</span>}
+      <span aria-hidden className="text-xs [writing-mode:vertical-rl]">
+        {stage.name}
+      </span>
     </div>
   );
 }
@@ -1126,7 +1126,8 @@ function TicketCard({
     disabled,
   });
   return (
-    <div className={cn("relative", isDragging && "opacity-40")}>
+    // Its own stacking context, so the corner icons can't paint over the sticky lane headers.
+    <div className={cn("relative isolate", isDragging && "opacity-40")}>
       <Link
         ref={setNodeRef}
         {...attributes}
