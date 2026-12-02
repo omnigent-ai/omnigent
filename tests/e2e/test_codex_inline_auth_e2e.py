@@ -12,7 +12,9 @@ import threading
 import tomllib
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
+import httpx
 import pytest
 
 from omnigent.harnesses.codex_native.app_server import (
@@ -25,6 +27,7 @@ from omnigent.harnesses.codex_native.app_server import (
 from omnigent.inner.codex_harness import _build_codex_executor
 from omnigent.inner.executor import ExecutorError, TurnComplete
 from omnigent.onboarding.provider_config import FamilyConfig, ModelPricingConfig, ProviderEntry
+from omnigent.runner.launch_pricing import RunnerLaunchPricing
 from omnigent.runtime.workflow import _build_codex_spawn_env
 from omnigent.spec.types import AgentSpec, ApiKeyAuth, ExecutorSpec
 from tests.e2e._codex_loopback_resume import clean_codex_env
@@ -182,6 +185,22 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
     thread_id: str | None = None
     original_identity = None
     observations = []
+    session_id, admission_id = uuid4().hex, uuid4().hex
+    publications = []
+    contexts = {}
+
+    def acknowledge(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/v1/sessions/{session_id}/launch-pricing"
+        report = json.loads(request.content)
+        publications.append(report)
+        context_id = contexts.setdefault(report["invocation_id"], uuid4().hex)
+        return httpx.Response(200, json={"context_id": context_id})
+
+    accounting_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(acknowledge), base_url="https://accounting.example.test"
+    )
+    pricing = RunnerLaunchPricing(accounting_client)
+    pricing.bind_admission(session_id, admission_id)
     try:
         for phase, expected_input_rate, expected_output_rate in (
             ("fresh", 7, 11),
@@ -299,6 +318,19 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                 assert binding.identity.rates is not None
                 assert binding.identity.rates.input_per_million == expected_input_rate
                 assert binding.identity.rates.output_per_million == expected_output_rate
+                process_sequence = (1 if phase == "fresh" else 2) * 2**32
+                context_id = await pricing.context_for_native(
+                    session_id, owner, binding, process_sequence=process_sequence
+                )
+                assert context_id is not None
+                publication = publications[-1]
+                assert publication == {
+                    "admission_id": admission_id,
+                    "invocation_id": binding.invocation_id,
+                    "sequence": process_sequence + binding.sequence,
+                    "identity": binding.identity.model_dump(mode="json"),
+                    "baseline": binding.usage_baseline.as_report(),
+                }
                 if original_identity is None:
                     original_identity = binding.identity
                 else:
@@ -332,6 +364,12 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                         "thread/resume", {"threadId": thread_id, "excludeTurns": True}
                     )
                     assert owner.confirm_thread(thread_id, resumed) == binding
+                    assert (
+                        await pricing.context_for_native(
+                            session_id, owner, binding, process_sequence=process_sequence
+                        )
+                        == context_id
+                    )
                     assert original_identity.rates.input_per_million == 7
                 assert phase_usage
                 observations.append(
@@ -340,6 +378,8 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                         "version": app_server.codex_cli_version,
                         "provider": binding.identity.model_dump(mode="json"),
                         "raw_usage_baseline": binding.usage_baseline.as_report(),
+                        "publication": publication,
+                        "acknowledged_context_id": context_id,
                         "usage_frames": phase_usage,
                     }
                 )
@@ -349,11 +389,19 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                         await client.close()
                 await app_server.close()
             assert owner.confirm_thread(thread_id, response) is None
+            assert (
+                await pricing.context_for_native(
+                    session_id, owner, binding, process_sequence=process_sequence
+                )
+                is None
+            )
         assert original_identity.rates.input_per_million == 7
         assert gateway.auth_headers_seen
         assert set(gateway.auth_headers_seen) == {f"Bearer {FRESH_TOKEN}"}
+        assert len(publications) == len(contexts) == 2
         record_property("native_provider_observations", json.dumps(observations))
     finally:
+        await accounting_client.aclose()
         gateway.shutdown()
         gateway.server_close()
         gateway_thread.join(timeout=5)

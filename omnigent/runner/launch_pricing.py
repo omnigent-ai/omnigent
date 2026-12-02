@@ -6,11 +6,19 @@ import asyncio
 import hashlib
 import hmac
 import logging
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid5
 
 import httpx
 
 from omnigent.launch_pricing import HarnessInvocation, RuntimePricingReceipt
+
+if TYPE_CHECKING:
+    from omnigent.harnesses.codex_native.pricing import (
+        NativeCodexPricingOwner,
+        NativeCodexThreadPricing,
+    )
 
 _logger = logging.getLogger(__name__)
 
@@ -26,6 +34,7 @@ class RunnerLaunchPricing:
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._history_before: dict[str, int] = {}
         self._worker_peers: dict[tuple[str, str], tuple[UUID, str]] = {}
+        self._native_process_sequences: dict[tuple[str, str], int] = {}
 
     def bind_admission(self, session_id: str, admission_id: str | None) -> None:
         """Older envelopes disable reporting; a reconnect retains prior acknowledgements."""
@@ -128,15 +137,69 @@ class RunnerLaunchPricing:
         )
         return await self._context_for_invocation(session_id, connected)
 
+    async def context_for_native(
+        self,
+        session_id: str,
+        owner: NativeCodexPricingOwner,
+        binding: NativeCodexThreadPricing,
+        *,
+        process_sequence: int,
+    ) -> str | None:
+        """Acknowledge a checked native receipt using its reserved process-order slot."""
+        from omnigent.harnesses.codex_native.pricing import (
+            NativeCodexPricingOwner,
+            NativeCodexThreadPricing,
+        )
+
+        if (
+            not isinstance(owner, NativeCodexPricingOwner)
+            or not isinstance(binding, NativeCodexThreadPricing)
+            or not owner.is_current(binding)
+            or binding.usage_baseline is None
+            or type(process_sequence) is not int
+            or not 0 < process_sequence < 2**63
+            or process_sequence % 2**32
+            or not 0 < binding.sequence < 2**32
+            or self._server_client is None
+            or self._admissions.get(session_id) is None
+            or session_id not in self._lifetimes
+            or not owner.claim_publication(binding, session_id, process_sequence)
+        ):
+            return None
+        key = (session_id, binding.invocation_id)
+        reserved = self._native_process_sequences.setdefault(key, process_sequence)
+        if reserved != process_sequence:
+            return None
+        invocation = HarnessInvocation(
+            binding.invocation_id, process_sequence + binding.sequence, binding.identity
+        )
+        return await self._context_for_invocation(
+            session_id,
+            invocation,
+            baseline=binding.usage_baseline.as_report(),
+            is_current=lambda: owner.is_current(binding),
+        )
+
     async def _context_for_invocation(
-        self, session_id: str, invocation: HarnessInvocation
+        self,
+        session_id: str,
+        invocation: HarnessInvocation,
+        *,
+        baseline: Mapping[str, int] | None = None,
+        is_current: Callable[[], bool] | None = None,
     ) -> str | None:
         lifetime = self._lifetimes.get(session_id)
-        if lifetime is None or self._server_client is None:
+        if (
+            lifetime is None
+            or self._server_client is None
+            or (is_current is not None and not is_current())
+        ):
             return None
         key = (session_id, invocation.id)
         async with self._locks.setdefault(key, asyncio.Lock()):
-            if self._lifetimes.get(session_id) is not lifetime:
+            if self._lifetimes.get(session_id) is not lifetime or (
+                is_current is not None and not is_current()
+            ):
                 return None
             admission = self._admissions.get(session_id)
             if admission is None:
@@ -148,7 +211,7 @@ class RunnerLaunchPricing:
                 "invocation_id": invocation.id,
                 "sequence": invocation.sequence,
                 "identity": invocation.identity.model_dump(mode="json"),
-                "baseline": {},
+                "baseline": dict(baseline) if baseline is not None else {},
             }
             boundary = self._history_before.get(session_id)
             if boundary is not None and invocation.sequence < boundary:
@@ -171,6 +234,7 @@ class RunnerLaunchPricing:
             if (
                 self._lifetimes.get(session_id) is not lifetime
                 or self._admissions.get(session_id) != admission
+                or (is_current is not None and not is_current())
             ):
                 return None
             self._accepted[key] = context_id
@@ -199,3 +263,5 @@ class RunnerLaunchPricing:
             self._locks.pop(key, None)
         for key in [key for key in self._worker_peers if key[0] == session_id]:
             self._worker_peers.pop(key, None)
+        for key in [key for key in self._native_process_sequences if key[0] == session_id]:
+            self._native_process_sequences.pop(key, None)

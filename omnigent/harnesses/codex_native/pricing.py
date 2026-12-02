@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
+from uuid import uuid4
 
 from omnigent.launch_pricing import LaunchPricingIdentity
 
@@ -216,6 +217,8 @@ class NativeCodexThreadPricing:
     thread_id: str
     identity: LaunchPricingIdentity = field(repr=False)
     usage_baseline: NativeCodexUsageBaseline | None = field(default=None, repr=False)
+    invocation_id: str = field(default_factory=lambda: uuid4().hex, repr=False, compare=False)
+    sequence: int = field(default=0, repr=False, compare=False)
 
 
 @dataclass
@@ -228,24 +231,41 @@ class NativeCodexPricingOwner:
     _baselines: dict[str, NativeCodexUsageBaseline | None] = field(
         default_factory=dict, init=False, repr=False
     )
+    _confirmations: dict[str, NativeCodexThreadPricing] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _confirmation_sequence: int = field(default=0, init=False, repr=False)
+    _publication_claims: dict[str, tuple[str, int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _initial_process: _OwnedProcess = field(init=False, repr=False)
+    _initial_candidate: NativeCodexPricingCandidate = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._initial_process = self.process
+        self._initial_candidate = self.candidate
+
+    def _live(self) -> bool:
+        return (
+            not self._retired
+            and self.process is self._initial_process
+            and self.candidate is self._initial_candidate
+            and self.process.returncode is None
+        )
 
     def retire(self) -> None:
         """Fence new confirmations before asynchronous process teardown begins."""
         self._retired = True
+        self._confirmations.clear()
 
     def note_fresh_thread(self, thread_id: str) -> None:
         """Only a controlled fresh launch proves zero, never an unrecognized resume."""
-        if not self._retired and self.process.returncode is None and thread_id:
+        if self._live() and thread_id:
             self._baselines.setdefault(thread_id, NativeCodexUsageBaseline(0, 0, 0))
 
     def begin_resume_usage(self, thread_id: str) -> NativeCodexResumeUsageCapture | None:
         """Retain the first boundary across later subscriptions to the same producer."""
-        if (
-            self._retired
-            or self.process.returncode is not None
-            or not thread_id
-            or thread_id in self._baselines
-        ):
+        if not self._live() or not thread_id or thread_id in self._baselines:
             return None
         return NativeCodexResumeUsageCapture(thread_id, self.process, self.candidate)
 
@@ -256,30 +276,59 @@ class NativeCodexPricingOwner:
     ) -> None:
         """Late replies from an old process cannot seed its replacement's counters."""
         if (
-            not self._retired
+            self._live()
             and self.process is capture.process
             and self.candidate is capture.candidate
             and self.process.returncode is None
         ):
             self._baselines.setdefault(capture.thread_id, baseline)
 
-    def confirm_thread(
-        self, thread_id: str, response: Mapping[str, object]
-    ) -> NativeCodexThreadPricing | None:
-        """Require the subscribed thread and every returned provider claim to match."""
-        if self._retired or self.process.returncode is not None or not thread_id:
-            return None
+    def _matches_thread(self, thread_id: str, response: Mapping[str, object]) -> bool:
+        if not self._live() or not thread_id:
+            return False
         result = response.get("result")
         if not isinstance(result, dict) or "error" in response:
-            return None
+            return False
         thread = result.get("thread")
         if not isinstance(thread, dict) or thread.get("id") != thread_id:
-            return None
+            return False
         providers = [
             value["modelProvider"] for value in (result, thread) if "modelProvider" in value
         ]
-        if not providers or any(value != self.candidate.provider_id for value in providers):
+        return bool(providers) and all(value == self.candidate.provider_id for value in providers)
+
+    def is_current(self, binding: NativeCodexThreadPricing) -> bool:
+        """A copied receipt or another producer cannot authorize publication."""
+        return self._live() and self._confirmations.get(binding.thread_id) is binding
+
+    def claim_publication(
+        self, binding: NativeCodexThreadPricing, session_id: str, process_sequence: int
+    ) -> bool:
+        """A surviving receipt cannot acquire another session or process-order slot."""
+        if not self.is_current(binding) or not session_id:
+            return False
+        claim = (session_id, process_sequence)
+        return self._publication_claims.setdefault(binding.invocation_id, claim) == claim
+
+    def confirm_thread(
+        self, thread_id: str, response: Mapping[str, object]
+    ) -> NativeCodexThreadPricing | None:
+        """Retain one receipt while the thread, producer and initial counters still match."""
+        if not self._matches_thread(thread_id, response):
+            previous = self._confirmations.pop(thread_id, None)
+            if previous is not None and previous.usage_baseline is not None:
+                self._baselines[thread_id] = None
             return None
-        return NativeCodexThreadPricing(
-            thread_id, self.candidate.identity, self._baselines.get(thread_id)
+        baseline = self._baselines.get(thread_id)
+        previous = self._confirmations.get(thread_id)
+        if previous is not None and previous.usage_baseline == baseline:
+            return previous
+        sequence = 0
+        if self._confirmation_sequence < 2**32 - 1:
+            self._confirmation_sequence += 1
+            sequence = self._confirmation_sequence
+        binding = NativeCodexThreadPricing(
+            thread_id, self.candidate.identity, baseline, sequence=sequence
         )
+        self._confirmations[thread_id] = binding
+        return binding

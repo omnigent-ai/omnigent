@@ -283,6 +283,133 @@ async def test_launch_pricing_history_negotiation_preserves_legacy_acknowledgeme
         assert await pricing.context_for(session_id, older) is None
 
 
+@pytest.mark.parametrize("replacement_first", [False, True])
+async def test_native_acknowledgements_price_only_each_producers_new_usage(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    replacement_first: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.harnesses.codex_native.app_server import _codex_provider_launch
+    from omnigent.harnesses.codex_native.pricing import (
+        NativeCodexPricingOwner,
+        NativeCodexUsageBaseline,
+    )
+    from omnigent.onboarding.provider_config import FamilyConfig, ModelPricingConfig, ProviderEntry
+    from omnigent.runner.launch_pricing import RunnerLaunchPricing
+
+    monkeypatch.setenv("OMNIGENT_LAUNCH_PRICING_CONTEXTS", "1")
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    session_id = session["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.set_runner_id(session_id, "runner-native-pricing")
+    ledger = store.launch_pricing
+    assert ledger is not None
+    admission = ledger.begin_admission(session_id, "runner-native-pricing")
+    pricing = RunnerLaunchPricing(client)
+    pricing.bind_admission(session_id, admission)
+
+    def producer(input_rate: float, output_rate: float, prior: int):
+        provider = ProviderEntry(
+            name="selected-native-provider",
+            kind="key",
+            families={
+                "openai": FamilyConfig(
+                    base_url="https://model.example.test/v1",
+                    api_key="fixture-key",
+                    pricing=ModelPricingConfig(
+                        input_per_million=input_rate, output_per_million=output_rate
+                    ),
+                )
+            },
+        )
+        launch = _codex_provider_launch(provider, "fixture-native-model")
+        assert launch is not None and launch.pricing_candidate is not None
+        owner = NativeCodexPricingOwner(launch.pricing_candidate, SimpleNamespace(returncode=None))
+        capture = owner.begin_resume_usage("owned")
+        assert capture is not None
+        owner.finish_resume_usage(capture, NativeCodexUsageBaseline(prior, 0, prior))
+        binding = owner.confirm_thread(
+            "owned", {"result": {"thread": {"id": "owned"}, "modelProvider": "omnigent_provider"}}
+        )
+        assert binding is not None and binding.usage_baseline is not None
+        return owner, binding
+
+    original, original_binding = producer(7, 11, 0)
+    replacement, replacement_binding = producer(70, 110, 2)
+    contexts = {}
+    publications = [
+        ("original", original, original_binding, 2**32),
+        ("replacement", replacement, replacement_binding, 2 * 2**32),
+    ]
+    if replacement_first:
+        publications.reverse()
+    for name, owner, binding, sequence in publications:
+        context = await pricing.context_for_native(
+            session_id, owner, binding, process_sequence=sequence
+        )
+        assert context is not None
+        contexts[name] = context
+    assert contexts["original"] != contexts["replacement"]
+    assert (
+        ledger.history_before(
+            session_id, runner_id="runner-native-pricing", admission_id=admission
+        )
+        == 2 * 2**32 + replacement_binding.sequence
+    )
+
+    async def report(name: str, tokens: int) -> None:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_session_usage",
+                "data": {
+                    "launch_pricing_context_id": contexts[name],
+                    "cumulative_input_tokens": tokens,
+                    "cumulative_cache_read_input_tokens": 0,
+                    "cumulative_output_tokens": tokens,
+                    "model": "fixture-native-model",
+                },
+            },
+        )
+        assert response.status_code == 200, response.text
+
+    await report("original", 2)
+    await report("replacement", 4)
+    await report("replacement", 4)
+    await report("original", 3)
+    conversation = store.get_conversation(session_id)
+    assert conversation is not None and conversation.session_usage is not None
+    usage = conversation.session_usage
+    assert usage["input_tokens"] == usage["output_tokens"] == 5
+    assert usage["total_cost_usd"] == pytest.approx(
+        (3 * 7 + 3 * 11 + 2 * 70 + 2 * 110) / 1_000_000
+    )
+    with store._session("test_native_current_launch_reference") as database:
+        current = database.scalar(
+            select(SqlConversationMetadata.launch_pricing_context_id).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == session_id,
+            )
+        )
+    assert current == contexts["replacement"]
+    for owner, binding, sequence in (
+        (original, original_binding, 2**32),
+        (replacement, replacement_binding, 2 * 2**32),
+    ):
+        owner.retire()
+        assert (
+            await pricing.context_for_native(session_id, owner, binding, process_sequence=sequence)
+            is None
+        )
+
+
 async def _wait_for_idle(
     client: httpx.AsyncClient,
     session_id: str,

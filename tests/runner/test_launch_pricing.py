@@ -5,12 +5,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from dataclasses import replace
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
 import pytest
 
+from omnigent.harnesses.codex_native.pricing import (
+    NativeCodexPricingCandidate,
+    NativeCodexPricingOwner,
+    NativeCodexUsageBaseline,
+)
 from omnigent.inner.executor import RuntimeConnectionIssuer
 from omnigent.launch_pricing import (
     HarnessInvocation,
@@ -722,3 +729,301 @@ async def test_pending_acknowledgements_cannot_restore_a_retired_admission(chang
         )
         if change.endswith("rebound"):
             assert reports[0]["invocation_id"] == reports[1]["invocation_id"] == invocation.id
+
+
+@pytest.fixture
+def native_producer():
+    identity = LaunchPricingIdentity(
+        harness="codex-native",
+        provider_name="native-original",
+        rates=LaunchPricingRates(input_per_million=7, output_per_million=11),
+    )
+    owner = NativeCodexPricingOwner(
+        NativeCodexPricingCandidate(identity, "native-provider", b"{}"),
+        SimpleNamespace(returncode=None),
+    )
+    capture = owner.begin_resume_usage("owned")
+    assert capture is not None
+    owner.finish_resume_usage(capture, NativeCodexUsageBaseline(23, 7, 5, 6))
+    response = {"result": {"thread": {"id": "owned"}, "modelProvider": "native-provider"}}
+    binding = owner.confirm_thread("owned", response)
+    assert binding is not None and binding.usage_baseline is not None
+    return owner, binding, response
+
+
+@pytest.mark.parametrize("first_result", ["accepted", "timeout", "unsupported", "malformed"])
+async def test_native_acknowledgement_retains_original_counters_and_reserved_order(
+    native_producer, first_result: str
+) -> None:
+    owner, binding, response = native_producer
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    pricing = RunnerLaunchPricing(server)
+    context_id, admission_id = uuid4().hex, uuid4().hex
+    request = httpx.Request("POST", "https://server.test/launch-pricing")
+    accepted = httpx.Response(200, json={"context_id": context_id}, request=request)
+    first = {
+        "accepted": accepted,
+        "timeout": httpx.ReadTimeout("reply lost"),
+        "unsupported": httpx.Response(404, request=request),
+        "malformed": httpx.Response(200, json={"context_id": "invalid"}, request=request),
+    }[first_result]
+    server.post.side_effect = [first, accepted]
+    assert (
+        await pricing.context_for_native("session", owner, binding, process_sequence=2**32) is None
+    )
+    assert not pricing._native_process_sequences
+    server.post.assert_not_awaited()
+    pricing.bind_admission("session", admission_id)
+    assert await pricing.context_for_native("session", owner, binding, process_sequence=2**32) == (
+        context_id if first_result == "accepted" else None
+    )
+    assert owner.confirm_thread("owned", response) is binding
+    assert (
+        await pricing.context_for_native("session", owner, binding, process_sequence=2**32)
+        == context_id
+    )
+    assert (
+        await pricing.context_for_native("session", owner, binding, process_sequence=2 * 2**32)
+        is None
+    )
+    assert server.post.await_count == (1 if first_result == "accepted" else 2)
+    for call in server.post.await_args_list:
+        assert call.args == ("/v1/sessions/session/launch-pricing",)
+        assert call.kwargs == {
+            "json": {
+                "admission_id": admission_id,
+                "invocation_id": binding.invocation_id,
+                "sequence": 2**32 + binding.sequence,
+                "identity": binding.identity.model_dump(mode="json"),
+                "baseline": {
+                    "input_tokens": 23,
+                    "cache_read_input_tokens": 7,
+                    "output_tokens": 5,
+                    "cache_creation_input_tokens": 6,
+                },
+            },
+            "timeout": 3.0,
+        }
+    owner.retire()
+    assert (
+        await pricing.context_for_native("session", owner, binding, process_sequence=2**32) is None
+    )
+
+
+async def test_native_receipt_keeps_its_session_and_slot_after_publisher_replacement(
+    native_producer,
+) -> None:
+    owner, binding, _ = native_producer
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    context = uuid4().hex
+    server.post.return_value = httpx.Response(
+        200,
+        json={"context_id": context},
+        request=httpx.Request("POST", "https://server.test/launch-pricing"),
+    )
+    pricing = RunnerLaunchPricing(server)
+    pricing.bind_admission("original", uuid4().hex)
+    assert (
+        await pricing.context_for_native("original", owner, binding, process_sequence=2**32)
+        == context
+    )
+    pricing.forget_session("original")
+    replacement = RunnerLaunchPricing(server)
+    replacement.bind_admission("another", uuid4().hex)
+    replacement.bind_admission("original", uuid4().hex)
+    assert (
+        await replacement.context_for_native("another", owner, binding, process_sequence=2**32)
+        is None
+    )
+    assert (
+        await replacement.context_for_native(
+            "original", owner, binding, process_sequence=2 * 2**32
+        )
+        is None
+    )
+    server.post.assert_awaited_once()
+    assert (
+        await replacement.context_for_native("original", owner, binding, process_sequence=2**32)
+        == context
+    )
+    assert server.post.await_count == 2
+    assert (
+        server.post.await_args_list[0].kwargs["json"]["invocation_id"]
+        == (server.post.await_args_list[1].kwargs["json"]["invocation_id"])
+    )
+
+
+@pytest.mark.parametrize("fault", ["copied", "other-owner", "unknown-baseline", "lost-authority"])
+async def test_native_publication_requires_the_exact_live_confirmation(
+    native_producer, fault: str
+) -> None:
+    owner, binding, response = native_producer
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    pricing = RunnerLaunchPricing(server)
+    pricing.bind_admission("session", uuid4().hex)
+    if fault == "copied":
+        copied = replace(binding)
+        assert copied == binding and copied.invocation_id == binding.invocation_id
+        binding = copied
+    elif fault == "other-owner":
+        owner = NativeCodexPricingOwner(owner.candidate, owner.process)
+    elif fault == "unknown-baseline":
+        binding = owner.confirm_thread(
+            "unknown",
+            {"result": {"thread": {"id": "unknown"}, "modelProvider": "native-provider"}},
+        )
+        assert binding.usage_baseline is None
+    else:
+        assert (
+            owner.confirm_thread(
+                "owned", {"result": {"thread": {"id": "owned"}, "modelProvider": "other"}}
+            )
+            is None
+        )
+        assert not owner.is_current(binding)
+        renewed = owner.confirm_thread("owned", response)
+        assert renewed.usage_baseline is None and renewed.invocation_id != binding.invocation_id
+        assert (
+            await pricing.context_for_native("session", owner, renewed, process_sequence=2**32)
+            is None
+        )
+    assert (
+        await pricing.context_for_native("session", owner, binding, process_sequence=2**32) is None
+    )
+    server.post.assert_not_awaited()
+    assert not pricing._accepted and not pricing._native_process_sequences
+
+
+@pytest.mark.parametrize("sequence", [True, 0, 1, -(2**32), 2**63, float(2**32)])
+async def test_native_process_slot_cannot_overlap_connection_bits_or_overflow(
+    native_producer, sequence: object
+) -> None:
+    owner, binding, _ = native_producer
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    pricing = RunnerLaunchPricing(server)
+    pricing.bind_admission("session", uuid4().hex)
+    assert (
+        await pricing.context_for_native(
+            "session", owner, binding, process_sequence=cast(int, sequence)
+        )
+        is None
+    )
+    server.post.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "exit",
+        "retire",
+        "process",
+        "candidate",
+        "authority",
+        "disabled",
+        "rebound",
+        "forgotten",
+        "forgotten-rebound",
+    ],
+)
+async def test_native_late_and_queued_acknowledgements_cannot_restore_old_ownership(
+    native_producer, change: str
+) -> None:
+    owner, binding, _ = native_producer
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    pricing = RunnerLaunchPricing(server)
+    first_admission, next_admission = uuid4().hex, uuid4().hex
+    first_context, next_context = uuid4().hex, uuid4().hex
+    entered, queued, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    reports = []
+
+    async def acknowledge(path: str, *, json: dict, timeout: float) -> httpx.Response:
+        reports.append(json)
+        if len(reports) == 1:
+            entered.set()
+            await release.wait()
+            context = first_context
+        else:
+            context = next_context
+        return httpx.Response(
+            200,
+            json={"context_id": context, "historical_before": "2"},
+            request=httpx.Request("POST", "https://server.test/launch-pricing"),
+        )
+
+    class ObservedLock(asyncio.Lock):
+        async def __aenter__(self) -> None:
+            if self.locked():
+                queued.set()
+            await super().__aenter__()
+
+    server.post.side_effect = acknowledge
+    pricing.bind_admission("session", first_admission)
+    pricing._locks[("session", binding.invocation_id)] = ObservedLock()
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        pending = tasks.create_task(
+            pricing.context_for_native("session", owner, binding, process_sequence=2**32)
+        )
+        await entered.wait()
+        waiting = tasks.create_task(
+            pricing.context_for_native("session", owner, binding, process_sequence=2**32)
+        )
+        await queued.wait()
+        if change == "exit":
+            owner.process.returncode = 0
+        elif change == "retire":
+            owner.retire()
+        elif change == "process":
+            owner.process = SimpleNamespace(returncode=None)
+        elif change == "candidate":
+            owner.candidate = replace(owner.candidate)
+        elif change == "authority":
+            owner.confirm_thread(
+                "owned", {"result": {"thread": {"id": "owned"}, "modelProvider": "other"}}
+            )
+        elif change.startswith("forgotten"):
+            pricing.forget_session("session")
+        if change.endswith("rebound"):
+            pricing.bind_admission("session", next_admission)
+        elif change == "disabled":
+            pricing.bind_admission("session", None)
+        release.set()
+    assert pending.result() is None
+    assert waiting.result() == (next_context if change == "rebound" else None)
+    assert first_context not in pricing._accepted.values()
+    if change.startswith("forgotten"):
+        assert not pricing._native_process_sequences
+    if change == "forgotten-rebound":
+        assert len(reports) == 1
+        assert (
+            await pricing.context_for_native("session", owner, binding, process_sequence=2**32)
+            == next_context
+        )
+    assert len(reports) == (2 if change in {"rebound", "forgotten-rebound"} else 1)
+
+
+async def test_native_confirmation_order_reaches_the_bound_without_wrapping(
+    native_producer,
+) -> None:
+    owner, _, _ = native_producer
+    owner._confirmation_sequence = 2**32 - 2
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    server.post.return_value = httpx.Response(
+        200,
+        json={"context_id": uuid4().hex},
+        request=httpx.Request("POST", "https://server.test/launch-pricing"),
+    )
+    pricing = RunnerLaunchPricing(server)
+    pricing.bind_admission("session", uuid4().hex)
+    process_sequence = (2**31 - 1) * 2**32
+    for thread_id in ("last", "exhausted"):
+        owner.note_fresh_thread(thread_id)
+        binding = owner.confirm_thread(
+            thread_id,
+            {"result": {"thread": {"id": thread_id}, "modelProvider": "native-provider"}},
+        )
+        context = await pricing.context_for_native(
+            "session", owner, binding, process_sequence=process_sequence
+        )
+        assert (context is not None) is (thread_id == "last")
+    server.post.assert_awaited_once()
+    assert server.post.await_args.kwargs["json"]["sequence"] == 2**63 - 1
