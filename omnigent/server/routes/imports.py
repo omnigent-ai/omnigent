@@ -376,6 +376,7 @@ def create_imports_router(
         user_id: str | None,
         native_title: str | None = None,
         project_id: str | None = None,
+        project_explicit: bool = True,
         host_id: str | None = None,
         archived: bool = False,
         replace_conversation_id: str | None = None,
@@ -430,8 +431,11 @@ def create_imports_router(
                 create_kwargs["host_id"] = host_id
         if project_id is not None:
             create_kwargs["project_id"] = project_id
+        create_body = SessionCreateRequest(**create_kwargs)
+        if not project_explicit:
+            create_body.model_fields_set.discard("project_id")
         resolved_create = await resolve_project_session_create(
-            body=SessionCreateRequest(**create_kwargs),
+            body=create_body,
             user_id=user_id,
             project_store=project_store,
         )
@@ -533,13 +537,14 @@ def create_imports_router(
                     code=ErrorCode.CONFLICT,
                 )
 
+        project_explicit = "project_id" in body.model_fields_set
         if agent_scope_enabled(request):
             body.project_id = await asyncio.to_thread(
                 request.app.state.agent_session_scope.project_for_create,
                 request,
                 existing.id if existing is not None else None,
                 body.project_id,
-                "project_id" in body.model_fields_set,
+                project_explicit,
             )
         session_id, _title = await _persist_import(
             source=body.source,
@@ -549,6 +554,7 @@ def create_imports_router(
             user_id=user_id,
             native_title=body.title,
             project_id=body.project_id,
+            project_explicit=project_explicit,
             host_id=body.host_id,
             archived=body.archived,
             replace_conversation_id=existing.id if existing is not None else None,
@@ -685,6 +691,7 @@ def create_imports_router(
                     user_id=user_id,
                     native_title=native_title if isinstance(native_title, str) else None,
                     project_id=project_id,
+                    project_explicit=False,
                     host_id=body.host_id,
                     archived=session.get("archived") is True,
                     request_headers=request_headers,
