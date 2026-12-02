@@ -1,11 +1,17 @@
-"""``@`` mentions of people in ticket text."""
+"""``@`` mentions of people and roles in ticket text."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Set
+from collections.abc import Iterable, Mapping, Set
 
 _NAME_SPLIT = re.compile(r"[._\-+]+")
+_CODE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
+
+
+def outside_code(text: str) -> str:
+    """*text* with code blocks and inline code blanked, so a quoted ``@name`` isn't a mention."""
+    return _CODE.sub(" ", text)
 
 
 def person_display_name(user_id: str) -> str:
@@ -42,12 +48,27 @@ def mentioned_people(text: str, people: Iterable[str], *, roles: Iterable[str] =
     """
     if "@" not in text:
         return []
-    taken = {role.casefold() for role in roles}
+    return _first_mentions(text, _aliases(people, {role.casefold() for role in roles}))
+
+
+def mentioned_roles(text: str, roles: Mapping[str, str]) -> list[str]:
+    """The roles ``@``-mentioned by name in *text*, outside code, in order of first mention.
+
+    *roles* maps each role's id to its name; names match as people's forms do.
+    """
+    if "@" not in text:
+        return []
+    return _first_mentions(
+        outside_code(text), {name.casefold(): role_id for role_id, name in roles.items()}
+    )
+
+
+def _first_mentions(text: str, forms: Mapping[str, str]) -> list[str]:
+    """What *forms* (casefolded form to what it names) ``@``-mention in *text*, in order."""
     spans: list[tuple[int, int, str]] = []
-    aliases = _aliases(people, taken)
-    for form, user_id in sorted(aliases.items(), key=lambda item: -len(item[0])):
+    for form, named in sorted(forms.items(), key=lambda item: -len(item[0])):
         pattern = re.compile(rf"(?<![\w@])@{re.escape(form)}(?![\w])", re.IGNORECASE)
         for match in pattern.finditer(text):
             if not any(start < match.end() and match.start() < end for start, end, _ in spans):
-                spans.append((match.start(), match.end(), user_id))
-    return list(dict.fromkeys(user_id for _, _, user_id in sorted(spans)))
+                spans.append((match.start(), match.end(), named))
+    return list(dict.fromkeys(named for _, _, named in sorted(spans)))

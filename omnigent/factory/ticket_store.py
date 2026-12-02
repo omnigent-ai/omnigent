@@ -666,6 +666,22 @@ class SqlAlchemyProjectTicketStore:
             row = session.execute(_latest_event_query(key, kind)).scalars().first()
             return _event(row) if row is not None else None
 
+    def recent_events(
+        self, project_id: str, ticket_id: str, kind: str, *, before: int, limit: int = 20
+    ) -> list[TicketEvent]:
+        """Up to *limit* of the ticket's latest events of *kind* at positions below
+        *before*, newest first, served by ``ix_project_ticket_events_kind``."""
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None or kind not in EVENT_KINDS:
+            return []
+        stmt = (
+            _latest_event_query(key, kind)
+            .where(SqlProjectTicketEvent.position < before)
+            .limit(_page_limit(limit, EVENT_PAGE_MAX))
+        )
+        with self._session("list_recent_ticket_events") as session:
+            return [_event(row) for row in session.execute(stmt).scalars()]
+
     def pending_notifications(
         self,
         states: Sequence[int],

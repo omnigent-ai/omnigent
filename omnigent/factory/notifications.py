@@ -1,0 +1,370 @@
+"""Deliver ticket activity from the notification outbox to the agents it's for.
+
+Every ticket event is written ``PENDING``. :class:`FactoryNotifications` reads pending
+events in pages across workspaces and settles each one:
+
+- A person's comment goes to the roles it ``@``-mentions, or else to one responder
+  (:func:`~omnigent.factory.responder.responder_order`), with the project's router last.
+- Anything else waits for the router's digest (``DIGEST``).
+
+Each project's events are read in their workspace and as the project's owner, and only
+while Factory is on for that owner and the project has turned it on. Other projects'
+events are ``SKIPPED``, so they never fill a page. An event leaves ``PENDING`` only
+once, and a turn saved for it is keyed by the event and session, so a pass repeated
+after a crash, or on another server, delivers it once.
+
+The worker waits until a ticket write or a Factory session's turn end wakes it, then
+runs again while events it may still deliver are waiting. With Factory off nothing
+wakes it, so it reads nothing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+import time
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
+from itertools import groupby
+from typing import TYPE_CHECKING, Protocol
+
+from omnigent.db.account_authority import account_authority_scope
+from omnigent.db.db_models import workspace_scope
+from omnigent.factory.asks import ASK_EVENT, needs_human
+from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
+from omnigent.factory.identity_store import (
+    IDENTITY_PAGE_MAX,
+    effective_router,
+    retired_identities,
+    reviewer_identity,
+)
+from omnigent.factory.mentions import mentioned_roles
+from omnigent.factory.project_settings import factory_settings, factory_turned_on
+from omnigent.factory.responder import (
+    MENTIONED,
+    MENTIONED_AWAY,
+    comment_turn,
+    responder_order,
+)
+from omnigent.factory.ticket_store import (
+    NOTIFICATION_AWAITING_WORKER,
+    NOTIFICATION_DIGEST,
+    NOTIFICATION_PENDING,
+    NOTIFICATION_QUEUED,
+    NOTIFICATION_SKIPPED,
+    Ticket,
+    TicketEvent,
+)
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+if TYPE_CHECKING:
+    from omnigent.entities import Conversation, Project
+    from omnigent.factory.identity_store import ProjectIdentity
+    from omnigent.factory.runtime import FactoryRuntime
+
+_logger = logging.getLogger(__name__)
+
+#: Most outbox pages one pass reads; the next pass continues where it stopped.
+PAGES_PER_PASS = 8
+#: Seconds before a pass retries events it couldn't deliver yet.
+RETRY_SECONDS = 30.0
+#: An event nobody could take for this long goes to the router's digest instead.
+PENDING_MAX_AGE_SECONDS = 24 * 3600
+_RECENT_COMMENTS = 20
+
+
+class DeliverTurn(Protocol):
+    """Save a user turn on a session and start delivering it; whether it will be."""
+
+    async def __call__(
+        self,
+        session: Conversation,
+        text: str,
+        *,
+        user_id: str | None,
+        stable_id: str,
+        automatic: str | None,
+    ) -> bool: ...
+
+
+def owner_account_scope(owner_id: str | None) -> AbstractContextManager[None]:
+    """The owner's account scope, without a saved generation."""
+    return account_authority_scope(owner_id, None)
+
+
+def delivery_id(event: TicketEvent, session_id: str) -> str:
+    """The 32 hex characters a delivery of *event* to *session_id* is saved under."""
+    key = f"factory-ticket:{event.workspace_id}:{event.id}:{session_id}"
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
+@dataclass(frozen=True)
+class _Delivery:
+    session: Conversation
+    text: str
+    worker: bool = True
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """Who gets an event: each tier goes to all its sessions, stopping at the first
+    tier one of them takes."""
+
+    tiers: list[list[_Delivery]] = field(default_factory=list)
+    automatic: str | None = None
+
+
+def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
+    """The agent sessions that wrote *comments*, in their order."""
+    return [comment.actor.session_id for comment in comments if comment.actor.session_id]
+
+
+class FactoryNotifications:
+    """The outbox delivery worker for one server.
+
+    :param runtime: The server's Factory runtime.
+    :param deliver: Hands a turn to a session.
+    :param owner_scope: Binds a project owner's account scope.
+    """
+
+    def __init__(
+        self,
+        runtime: FactoryRuntime,
+        deliver: DeliverTurn,
+        *,
+        owner_scope: Callable[[str | None], AbstractContextManager[object]] = (
+            owner_account_scope
+        ),
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._runtime = runtime
+        self._deliver = deliver
+        self._owner_scope = owner_scope
+        self._clock = clock
+        self._cursor: str | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._wake = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+        self._stops: list[Callable[[], None]] = []
+
+    def start(self, *, turn_end_enabled: Callable[[], bool]) -> None:
+        """Start waiting for wakes; *turn_end_enabled* is Factory's deployment-wide flag."""
+        self._loop = asyncio.get_running_loop()
+        self._stops = [
+            self._runtime.on_ticket_events(self.wake),
+            self._runtime.on_turn_end(lambda _end: self.wake(), enabled=turn_end_enabled),
+        ]
+        self._task = asyncio.create_task(self._run(), name="factory-notifications")
+
+    def wake(self) -> None:
+        """Ask for a pass soon. Safe from any thread; runs no query."""
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._wake.set)
+
+    async def stop(self) -> None:
+        for stop in self._stops:
+            stop()
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+
+    async def _run(self) -> None:
+        again = False
+        while True:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), RETRY_SECONDS if again else None)
+            self._wake.clear()
+            try:
+                again = await self.run_pass()
+            except Exception:
+                _logger.exception("Could not deliver Factory ticket activity")
+                again = True
+
+    async def run_pass(self) -> bool:
+        """Settle up to :data:`PAGES_PER_PASS` pages of pending events.
+
+        :returns: Whether events are left that a later pass may deliver.
+        """
+        again = False
+        for _ in range(PAGES_PER_PASS):
+            page = await asyncio.to_thread(
+                self._runtime.tickets.pending_notifications,
+                (NOTIFICATION_PENDING,),
+                after=self._cursor,
+            )
+            for (workspace_id, project_id), events in groupby(
+                page.items, key=lambda event: (event.workspace_id, event.project_id)
+            ):
+                again |= await self._project_events(workspace_id, project_id, list(events))
+            self._cursor = page.next_cursor
+            if self._cursor is None:
+                return again
+        return True
+
+    async def _project_events(
+        self, workspace_id: int, project_id: str, events: Sequence[TicketEvent]
+    ) -> bool:
+        with workspace_scope(workspace_id):
+            project = await asyncio.to_thread(self._runtime.project, project_id)
+            if project is None or not factory_turned_on(project.config):
+                await self._settle_all(events, NOTIFICATION_SKIPPED)
+                return False
+            # The scope may read the owner's account, so it's built off the event loop.
+            owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
+            with owner_scope:
+                if not await asyncio.to_thread(self._runtime.enabled_for, project.user_id):
+                    await self._settle_all(events, NOTIFICATION_SKIPPED)
+                    return False
+                again = False
+                for event in events:
+                    try:
+                        state = await self._event(project, event)
+                    except Exception:
+                        _logger.exception("Could not deliver ticket event %s", event.id)
+                        state = None
+                    if state is None and (
+                        self._clock() - event.created_at > PENDING_MAX_AGE_SECONDS
+                    ):
+                        state = NOTIFICATION_DIGEST
+                    if state is None:
+                        again = True
+                    else:
+                        await self._settle_all([event], state)
+                return again
+
+    async def _settle_all(self, events: Sequence[TicketEvent], state: int) -> None:
+        for event in events:
+            await asyncio.to_thread(
+                self._runtime.tickets.set_notification_state,
+                event,
+                state,
+                expected=NOTIFICATION_PENDING,
+            )
+
+    async def _event(self, project: Project, event: TicketEvent) -> int | None:
+        """Deliver *event*; its new state, or ``None`` while nobody could take it."""
+        plan = await asyncio.to_thread(self._plan, project, event)
+        if isinstance(plan, int):
+            return plan
+        for tier in plan.tiers:
+            taken = [
+                delivery
+                for delivery in tier
+                if await self._deliver(
+                    delivery.session,
+                    delivery.text,
+                    user_id=project.user_id,
+                    stable_id=delivery_id(event, delivery.session.id),
+                    automatic=plan.automatic,
+                )
+            ]
+            if taken:
+                person = event.kind == "comment" and event.actor.session_id is None
+                worker = person and any(delivery.worker for delivery in taken)
+                return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
+        return None
+
+    # ── Planning, on a worker thread ────────────────────────────────────────
+
+    def _plan(self, project: Project, event: TicketEvent) -> _Plan | int:
+        if event.kind != "comment" or event.actor.session_id is not None:
+            return NOTIFICATION_DIGEST
+        ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
+        if ticket is None:
+            return NOTIFICATION_SKIPPED
+        return self._person_comment(project, ticket, event)
+
+    def _roles(self, project: Project) -> dict[str, ProjectIdentity]:
+        retired = retired_identities(factory_settings(project.config))
+        page = self._runtime.identities.list_identities(project.id, limit=IDENTITY_PAGE_MAX)
+        return {role.id: role for role in page.items if role.id not in retired}
+
+    def _role_session(self, project: Project, role: ProjectIdentity | None) -> Conversation | None:
+        """The role's session while it still works as the role in this project."""
+        if role is None:
+            return None
+        session = self._runtime.project_session(project, role.active_session_id)
+        if session is None or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role.id:
+            return None
+        return session
+
+    def _person_comment(self, project: Project, ticket: Ticket, event: TicketEvent) -> _Plan:
+        roles = self._roles(project)
+        settings = factory_settings(project.config)
+        router_role = roles.get(effective_router(settings, list(roles)) or "")
+        router = self._role_session(project, router_role)
+        text = str(event.payload.get("text") or "")
+        author = event.actor.user_id
+
+        def delivery(session: Conversation, why: str) -> _Delivery:
+            worker = router is None or session.id != router.id
+            return _Delivery(session, comment_turn(ticket, author, text, why), worker)
+
+        mentioned = mentioned_roles(text, {role.id: role.name for role in roles.values()})
+        if mentioned:
+            sessions = [self._role_session(project, roles[role_id]) for role_id in mentioned]
+            tier = [delivery(session, MENTIONED) for session in sessions if session is not None]
+            away = [[delivery(router, MENTIONED_AWAY)]] if router is not None else []
+            return _Plan([tier, *away])
+        reviewer = self._role_session(project, roles.get(reviewer_identity(settings) or ""))
+        comments = self._runtime.tickets.recent_events(
+            project.id, ticket.id, "comment", before=event.position, limit=_RECENT_COMMENTS
+        )
+        commenters = _commenters(comments)
+        reviewer_id = reviewer.id if reviewer is not None else None
+        router_id = router.id if router is not None else None
+        order = responder_order(
+            asker=self._asker(project, ticket, event),
+            # The Reviewer's approval is rarely what a person answers.
+            latest=next((one for one in commenters if one != reviewer_id), None),
+            assignee=self._assignee_session(project, ticket, roles),
+            workers=self._workers(project, ticket, commenters, {router_id, reviewer_id}),
+            router=router_id,
+        )
+        tiers = []
+        for session_id, why in order:
+            session = router if router is not None and session_id == router.id else None
+            session = session or self._runtime.project_session(project, session_id)
+            if session is not None:
+                tiers.append([delivery(session, why)])
+        return _Plan(tiers)
+
+    def _asker(self, project: Project, ticket: Ticket, event: TicketEvent) -> str | None:
+        """The agent session whose ask the comment answers, while it's open or the
+        comment just answered it."""
+        if needs_human(ticket.labels) is None and not event.payload.get("cleared_needs_human"):
+            return None
+        asks = self._runtime.tickets.recent_events(
+            project.id, ticket.id, ASK_EVENT, before=event.position, limit=1
+        )
+        return asks[0].actor.session_id if asks else None
+
+    def _assignee_session(
+        self, project: Project, ticket: Ticket, roles: dict[str, ProjectIdentity]
+    ) -> str | None:
+        value = next(
+            (label["value"] for label in ticket.labels if label["key"] == ASSIGNEE_LABEL), None
+        )
+        session = self._role_session(project, roles.get(assigned_identity(value) or ""))
+        return session.id if session is not None else None
+
+    def _workers(
+        self, project: Project, ticket: Ticket, commenters: list[str], roles: set[str | None]
+    ) -> list[str]:
+        """The ticket's linked sessions but the router and Reviewer: the latest to
+        comment first, then the newest link."""
+        links = self._runtime.tickets.ticket_sessions(project.id, ticket.id).items
+        linked = sorted(
+            (link for link in links if link.session_id not in roles),
+            key=lambda link: -link.created_at,
+        )
+        recency: dict[str, int] = {}
+        for index, session_id in enumerate(commenters):
+            recency.setdefault(session_id, index)
+        ordered = sorted(linked, key=lambda link: recency.get(link.session_id, len(recency)))
+        return [link.session_id for link in ordered]

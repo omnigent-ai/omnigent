@@ -505,8 +505,9 @@ def _fan_out(
     cc_position: int | None = None,
     ask_position: int | None = None,
 ) -> None:
-    """After a write commits, put its cc's and raised ask in people's Inbox, and take
-    out the ask it answered or that lost its ``needs-human``."""
+    """After a write commits, tell Factory's listeners, put its cc's and raised ask in
+    people's Inbox, and take out the ask it answered or that lost its ``needs-human``."""
+    factory.ticket_events_written()
     if cc and cc_position is not None:
         inbox.fan_out_cc(factory, caller, ticket, cc_position, cc)
     if settled is None:

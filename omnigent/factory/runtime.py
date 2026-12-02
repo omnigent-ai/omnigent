@@ -221,6 +221,7 @@ class FactoryRuntime:
         self._tool_providers: list[FactoryToolProvider] = []
         self._cost_callbacks: list[Callable[[SessionCostDelta], None]] = []
         self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
+        self._ticket_listeners: list[Callable[[], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
 
     def enabled_for(self, owner_id: str | None) -> bool:
@@ -342,6 +343,25 @@ class FactoryRuntime:
         if self.session_active(conversation, owner_id):
             self._run_hooks(self._turn_callbacks, SessionTurnEnd(conversation, owner_id, status))
 
+    def on_ticket_events(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Call *listener* after each ticket write that records activity; returns a
+        function that stops it. It runs on the writer's thread, so it must be quick."""
+        self._ticket_listeners.append(listener)
+
+        def remove() -> None:
+            if listener in self._ticket_listeners:
+                self._ticket_listeners.remove(listener)
+
+        return remove
+
+    def ticket_events_written(self) -> None:
+        """Tell the listeners a ticket write recorded activity. Runs no query."""
+        for listener in tuple(self._ticket_listeners):
+            try:
+                listener()
+            except Exception:
+                _logger.exception("A Factory ticket listener failed")
+
     @staticmethod
     def _run_hooks(callbacks: list[Callable[[_EventT], None]], event: _EventT) -> None:
         for callback in tuple(callbacks):
@@ -365,6 +385,28 @@ class FactoryRuntime:
             or session.project_id != project.id
             or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
         ):
+            return None
+        return session
+
+    def project_session(self, project: Project, session_id: str | None) -> Conversation | None:
+        """*session_id* when it may receive *project*'s ticket deliveries: an open session
+        filed in the project and owned by the project's owner. Otherwise ``None``, and a
+        session outside the project or its owner's sessions is logged."""
+        if session_id is None or self._sessions is None:
+            return None
+        session = self._sessions.get_conversation(session_id)
+        if session is None or session.archived or is_session_closed(session.labels, session.title):
+            return None
+        owner = self._session_owner(session) if self._session_owner is not None else None
+        if parse_id(session.project_id) != parse_id(project.id) or (
+            self._session_owner is not None and owner != project.user_id
+        ):
+            _logger.warning(
+                "Not delivering project %s ticket activity to session %s, which is outside "
+                "the project or its owner's sessions",
+                project.id,
+                session_id,
+            )
             return None
         return session
 
