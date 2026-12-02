@@ -59,6 +59,7 @@ NOTIFICATION_ESCALATED = 5
 # A worker may answer during delivery; keep the handoff retryable until it settles.
 NOTIFICATION_HANDOFF_PENDING = 6
 HANDOFF_PAYLOAD_KEY = "notification_handoff"
+INBOX_SETTLED_PAYLOAD_KEY = "inbox_settled"
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
 NOTIFICATION_STATES = frozenset(
@@ -192,6 +193,7 @@ class TicketChange:
     comment: dict[str, Any] | None = None
     comment_with_move: bool = False
     events: Sequence[tuple[str, dict[str, Any]]] = ()
+    settled_ask_position: int | None = None
 
 
 #: Picks a new ticket's stage from its project, locked in the create's transaction
@@ -587,11 +589,21 @@ class SqlAlchemyProjectTicketStore:
             if row is None:
                 return None
             latest = (
-                session.execute(_latest_event_query(key, latest_kind)).scalars().first()
+                session.execute(_latest_event_query(key, latest_kind).with_for_update())
+                .scalars()
+                .first()
                 if latest_kind is not None
                 else None
             )
             change = edit(project, _ticket(row), _event(latest) if latest is not None else None)
+            if change.settled_ask_position is not None:
+                if (
+                    latest_kind != "ask"
+                    or latest is None
+                    or latest.position != change.settled_ask_position
+                ):
+                    raise TicketStoreError("settled ask does not match the locked generation")
+                latest.payload = {**latest.payload, INBOX_SETTLED_PAYLOAD_KEY: True}
             _check_kinds(kind for kind, _ in change.events)
             changed = _changed_fields(row, change)
             events: list[SqlProjectTicketEvent] = []

@@ -19,7 +19,11 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import inbox
 from omnigent.factory.seen import SeenState, SqlAlchemyFactorySeenStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
+from omnigent.factory.ticket_store import (
+    INBOX_SETTLED_PAYLOAD_KEY,
+    EventActor,
+    SqlAlchemyProjectTicketStore,
+)
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
@@ -173,6 +177,12 @@ async def test_an_ask_waits_on_its_responders_until_someone_answers(
     edited = _ok(await client.patch(f"{url}/{ticket}", json={"title": "Settled"}, headers=AS_BOB))
     assert edited["ask"] is not None
     assert await _inbox(client, AS_BOB) == []
+    settled = SqlAlchemyProjectTicketStore(db_uri).latest_event(project_id, ticket, "ask")
+    assert settled is not None and settled.payload[INBOX_SETTLED_PAYLOAD_KEY] is True
+    events = _ok(await client.get(f"{url}/{ticket}/events", headers=AS_ALICE))["data"]
+    assert all(INBOX_SETTLED_PAYLOAD_KEY not in event["payload"] for event in events)
+    # Settlement survives eviction of the responder's entire preference row.
+    assert SqlAlchemyFactorySeenStore(db_uri).delete_project(project_id, [BOB]) == 1
     for args, kwargs in pending:
         assert update_each(*args, **kwargs) == 0
     assert await _inbox(client, AS_BOB) == []
@@ -183,10 +193,8 @@ async def test_an_ask_waits_on_its_responders_until_someone_answers(
         delayed.setattr(inbox, "_update_each", delay)
         _ok(await client.patch(f"{url}/{ticket}", json=ask, headers=agent))
     _ok(await client.patch(f"{url}/{ticket}", json=to_alice, headers=agent))
-    # The authoritative generation also protects responders after marker eviction.
-    SqlAlchemyFactorySeenStore(db_uri).update(
-        BOB, project_id, lambda state, _now: state.withdrawn_asks.clear()
-    )
+    # The authoritative generation also protects responders after preference eviction.
+    assert SqlAlchemyFactorySeenStore(db_uri).delete_project(project_id, [BOB]) == 1
     for args, kwargs in pending:
         assert update_each(*args, **kwargs) == 0
     assert await _inbox(client, AS_BOB) == []

@@ -40,7 +40,12 @@ from omnigent.factory.seen import (
     SeenState,
     board_cursor_key,
 )
-from omnigent.factory.ticket_store import TICKET_PAGE_MAX, Ticket, parse_id
+from omnigent.factory.ticket_store import (
+    INBOX_SETTLED_PAYLOAD_KEY,
+    TICKET_PAGE_MAX,
+    Ticket,
+    parse_id,
+)
 from omnigent.runtime.telemetry import telemetry_enabled
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
 
@@ -175,10 +180,13 @@ def fan_out_ask(
     routed = list(dict.fromkeys(responders))
 
     def add_current(state: SeenState, _now: int) -> None:
-        # Read under the preference lock so an older callback cannot restore a
-        # responder removed by a newer committed ask, even after tombstone eviction.
+        # The locked projection must still match an unsettled committed ask.
         latest = factory.tickets.latest_event(ticket.project_id, ticket.id, ASK_EVENT)
-        if latest is not None and latest.position == position:
+        if (
+            latest is not None
+            and latest.position == position
+            and latest.payload.get(INBOX_SETTLED_PAYLOAD_KEY) is not True
+        ):
             state.add("asks", entry)
 
     failed = _update_each(
@@ -213,7 +221,7 @@ def withdraw_ask(
         ticket_id,
         responders,
         "withdraw",
-        lambda state, now: state.remove_ask(ticket_id, through_position, now),
+        lambda state, _now: state.remove_ask(ticket_id, through_position),
     )
 
 

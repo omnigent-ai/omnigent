@@ -63,6 +63,7 @@ from omnigent.factory.signoffs import (
 from omnigent.factory.stages import Stage, Stages, project_stages
 from omnigent.factory.ticket_store import (
     HANDOFF_PAYLOAD_KEY,
+    INBOX_SETTLED_PAYLOAD_KEY,
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
     Ticket,
@@ -355,7 +356,11 @@ def _event_labels(event: TicketEvent) -> list[Mapping[str, Any]]:
 
 def event_view(event: TicketEvent, roles: Roles) -> dict[str, Any]:
     """An activity entry as plain data; labels it records show roles by current name."""
-    payload = {key: value for key, value in event.payload.items() if key != HANDOFF_PAYLOAD_KEY}
+    payload = {
+        key: value
+        for key, value in event.payload.items()
+        if key not in (HANDOFF_PAYLOAD_KEY, INBOX_SETTLED_PAYLOAD_KEY)
+    }
     changes = payload.get("changes")
     if isinstance(changes, dict) and isinstance(changes.get("labels"), list):
         payload["changes"] = {**changes, "labels": shown_labels(changes["labels"], roles)}
@@ -470,6 +475,12 @@ class _Settled:
     cleared_by: str | None = None
     previous: Ask | None = None
     acted: bool = False
+
+    @property
+    def withdrawn_position(self) -> int | None:
+        if self.previous is not None and (self.acted or needs_human(self.labels) is None):
+            return self.previous.position
+        return None
 
 
 def _settle(
@@ -753,6 +764,7 @@ def update_ticket(
             comment=comment_payload,
             comment_with_move=final and moved_to is not None,
             events=_ask_events(settled),
+            settled_ask_position=settled.withdrawn_position,
         )
 
     with _store_errors():
@@ -827,12 +839,17 @@ def comment_on_ticket(
         outcome[:] = [settled]
         comment_payload = _with_cc(_marked(posted, settled, audience, caller), cc)
         if settled.cleared_by is None:
-            return TicketChange(latest_update=_summary(comment_payload), comment=comment_payload)
+            return TicketChange(
+                latest_update=_summary(comment_payload),
+                comment=comment_payload,
+                settled_ask_position=settled.withdrawn_position,
+            )
         return TicketChange(
             labels=settled.labels,
             payload={"changes": {"labels": settled.labels}, "cleared_by": settled.cleared_by},
             latest_update=_summary(comment_payload),
             comment=comment_payload,
+            settled_ask_position=settled.withdrawn_position,
         )
 
     hint = "; post the final update with the move into the completed stage" if final else ""
