@@ -67,7 +67,9 @@ if TYPE_CHECKING:
     from omnigent.factory.identity_store import ProjectIdentity
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.stores import AgentStore
+    from omnigent.stores.artifact_store import ArtifactStore
     from omnigent.stores.conversation_store import ConversationStore
+    from omnigent.stores.file_store import FileStore
 
 _logger = logging.getLogger(__name__)
 
@@ -194,6 +196,9 @@ class FactoryRuntime:
     :param agent_store: Reads the agents identities run; without one, identity
         sessions can't start.
     :param agent_cache: Reads those agents' specs.
+    :param file_store: Keeps project files' rows, under each project's files scope;
+        without one, projects keep no files.
+    :param artifact_store: Keeps those files' bytes.
     """
 
     def __init__(
@@ -207,10 +212,14 @@ class FactoryRuntime:
         project_store: ProjectStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
+        file_store: FileStore | None = None,
+        artifact_store: ArtifactStore | None = None,
     ) -> None:
         self._storage_location = storage_location
         self.agent_store = agent_store
         self.agent_cache = agent_cache
+        self.file_store = file_store
+        self.artifact_store = artifact_store
         self._enabled_for = enabled_for
         self._access_provider = access_provider
         self._sessions = conversation_store
@@ -749,7 +758,7 @@ class FactoryRuntime:
         leaves no rows behind. Each store is cleared in bounded batches; beta rows a
         call doesn't reach are left to the deleted-project sweep.
 
-        :returns: ``False`` when tickets remain after this call's batches, so the
+        :returns: ``False`` when tickets or files remain after this call's batches, so the
             caller must keep the project row and try again; otherwise ``True``.
         """
         if FACTORY_CONFIG_KEY not in project.config or not self._enabled_for(project.user_id):
@@ -760,6 +769,8 @@ class FactoryRuntime:
         else:
             if self.tickets.list_tickets(project.id, limit=1).items:
                 return False
+        if not self._delete_project_files(project.id):
+            return False
         self.identities.delete_project_identities(project.id)
         self.seen.delete_project(project.id, self._grantees(project))
         self._access_provider.on_project_deleted(project)
@@ -767,6 +778,27 @@ class FactoryRuntime:
             if not self.beta.delete_project(project.id):
                 break
         return True
+
+    def _delete_project_files(self, project_id: str) -> bool:
+        """Delete the project's files in bounded batches; ``False`` while some remain."""
+        if self.file_store is None or self.artifact_store is None:
+            return True
+        # Imported here because the files module builds on this one.
+        from omnigent.factory.files import delete_project_files
+
+        return delete_project_files(
+            self.file_store,
+            self.artifact_store,
+            project_id,
+            max_batches=PROJECT_DELETE_MAX_BATCHES,
+        )
+
+    def delete_ticket(self, project_id: str, ticket_id: str) -> bool:
+        """Delete a ticket with the files in its outputs; returns whether it existed."""
+        from omnigent.factory.files import delete_ticket_files
+
+        delete_ticket_files(self, project_id, ticket_id)
+        return self.tickets.delete_ticket(project_id, ticket_id)
 
     def _grantees(self, project: Project) -> list[str]:
         """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``

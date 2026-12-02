@@ -292,9 +292,9 @@ class SqlFile(OmnigentBase):
     source_metadata: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
-        # Files are only ever listed per session (WHERE session_id = ?),
-        # so a session-scoped composite is the only index needed. There is
-        # no session-less "all files" listing.
+        # Files are only ever listed per session, or a Factory project's files
+        # scope (WHERE session_id = ?), so a session-scoped composite is the only
+        # index needed. There is no session-less "all files" listing.
         Index(
             "ix_files_session_id_created_at",
             "workspace_id",
