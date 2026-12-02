@@ -23,7 +23,8 @@ from omnigent.stores import ConversationStore, PermissionStore
 from omnigent.stores.conversation_store import Conversation
 from omnigent.util.uuid import normalize_uuid
 
-# Most of a runner's sessions a request with only a runner token is checked against.
+# A request that carries only a runner token is checked against at most this many of the
+# runner's sessions.
 MAX_RUNNER_SESSIONS = 50
 
 
@@ -43,6 +44,9 @@ class AgentOrigin:
     runner_id: str | None = None
     #: What a named source session lacked, e.g. ``"an owned source session"``.
     missing: str | None = None
+    #: Whether the token's runner hosts more sessions than are checked. If it does, no
+    #: session is verified, rather than an arbitrary subset of them.
+    overflow: bool = False
 
 
 def is_agent_connection(connection: HTTPConnection) -> bool:
@@ -68,8 +72,15 @@ def resolve_agent_origin(
       runner. A loopback caller may omit the token, or send one off the allow-list,
       unless the session is bound to a token's runner.
     - Without a named session, a runner token speaks for the caller's sessions bound
-      to its runner, up to :data:`MAX_RUNNER_SESSIONS` of them.
+      to its runner. A runner with more than :data:`MAX_RUNNER_SESSIONS` sessions
+      reports an overflow instead.
     - Anything else verifies no session.
+
+    The token-only answer may name several sessions. A limit that restricts agents
+    may use it: it restricts the call if any of those sessions would be restricted,
+    or if the answer overflows. A limit that grants an agent more must require a
+    single verified source session (the header path) and never accept the
+    token-only answer.
 
     :param connection: The incoming request or websocket.
     :param owner: The calling user, e.g. ``"alice@example.com"``.
@@ -99,11 +110,13 @@ def resolve_agent_origin(
         if runner_id is None:
             # An allow-listed token authorizes any runner, so it names none of them.
             return AgentOrigin(is_agent=True)
-        bound = conversation_store.list_conversations_by_runner_id(runner_id)
+        bound = conversation_store.list_conversations_by_runner_id(
+            runner_id, limit=MAX_RUNNER_SESSIONS + 1
+        )
+        if len(bound) > MAX_RUNNER_SESSIONS:
+            return AgentOrigin(is_agent=True, overflow=True)
         session_ids = frozenset(
-            session.id
-            for session in bound[:MAX_RUNNER_SESSIONS]
-            if auth_off or owned(session.id) is not None
+            session.id for session in bound if auth_off or owned(session.id) is not None
         )
         return AgentOrigin(
             is_agent=True, session_ids=session_ids, runner_id=runner_id if session_ids else None

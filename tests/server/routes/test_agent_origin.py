@@ -281,28 +281,36 @@ def test_a_named_session_that_fails_verification_verifies_no_other_session(db_ur
     assert resolve_agent_origin(token_only, **arguments).session_ids == {sibling.id}
 
 
-def test_a_runner_token_speaks_for_at_most_the_capped_number_of_sessions(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+def test_a_runner_token_with_more_sessions_than_are_checked_overflows_instead_of_truncating(
+    db_uri: str,
 ) -> None:
-    monkeypatch.setattr(_agent_origin, "MAX_RUNNER_SESSIONS", 2)
     conversations = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
-    bound = set()
-    for _ in range(3):
+
+    def bind_owned_session() -> str:
         session = conversations.create_conversation(runner_id=_RUNNERS["token"])
         permissions.grant(_ALICE, session.id, LEVEL_OWNER)
-        bound.add(session.id)
+        return session.id
 
-    origin = resolve_agent_origin(
-        _connection({RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}),
-        owner=_ALICE,
-        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
-        conversation_store=conversations,
-        permission_store=permissions,
+    def resolve() -> AgentOrigin:
+        return resolve_agent_origin(
+            _connection({RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}),
+            owner=_ALICE,
+            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+            conversation_store=conversations,
+            permission_store=permissions,
+        )
+
+    bound = {bind_owned_session() for _ in range(_agent_origin.MAX_RUNNER_SESSIONS)}
+    assert resolve() == AgentOrigin(
+        is_agent=True, session_ids=frozenset(bound), runner_id=_RUNNERS["token"]
     )
 
-    assert len(origin.session_ids) == 2
-    assert origin.session_ids < bound
+    bound.add(bind_owned_session())
+    # The runner lookup is bounded, in a stable order.
+    listed = conversations.list_conversations_by_runner_id(_RUNNERS["token"], limit=3)
+    assert [session.id for session in listed] == sorted(bound)[:3]
+    assert resolve() == AgentOrigin(is_agent=True, overflow=True)
 
 
 def test_a_persons_request_reads_no_store() -> None:
