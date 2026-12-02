@@ -57,6 +57,8 @@ export interface SpacePromptReview {
   prompt: string;
   spaceId: string;
   spaceName: string;
+  /** Omnigent built it from the viewer's selections (Reply), rather than space code writing it. */
+  fromSelection?: boolean;
 }
 
 export const useSpaceRailRequest = create<SpaceRailState>(() => ({

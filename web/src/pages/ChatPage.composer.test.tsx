@@ -91,6 +91,7 @@ import { CHAT_COLUMN_WIDTH } from "./chatLayout";
 import {
   MobileHeaderControlsProvider,
   MobileHeaderControlsSlot,
+  useSessionControlSlotRef,
 } from "@/shell/MobileHeaderControlsSlot";
 
 // Composer reads workspace files via a TanStack query hook (for "@"-file
@@ -467,6 +468,194 @@ describe("Composer focus handle", () => {
   });
 });
 
+describe("Composer over a full screen space", () => {
+  beforeEach(() => {
+    clearSessionDrafts();
+    useChatStore.setState({
+      conversationId: "conv_dock",
+      sessionHarness: "claude-native",
+      claudePermissionMode: "default",
+      blocks: [],
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+    composerSessionSnapshot.hostId = null;
+  });
+
+  it("keeps its draft, quote cards included, moving into the popover and back", () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const props = composerProps();
+    const view = render(<Composer {...props} ref={ref} />);
+    try {
+      // A quote and a comment are in the draft before Reply moves it into the popover.
+      act(() => ref.current?.appendReplyQuote("Signups climbed"));
+      fireEvent.change(textarea(), { target: { value: "Make it bars" } });
+      view.rerender(<Composer {...props} ref={ref} portalTarget={popover} />);
+      expect(popover).toContainElement(textarea());
+      expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Signups climbed");
+      expect(textarea()).toHaveValue("Make it bars");
+      act(() => ref.current?.appendReplyQuote("702 weekly signups"));
+      expect(screen.getAllByTestId("composer-reply-quote")).toHaveLength(2);
+
+      // Leaving full screen puts it back in place with the same draft.
+      view.rerender(<Composer {...props} ref={ref} portalTarget={null} />);
+      expect(popover.querySelector("textarea")).toBeNull();
+      expect(screen.getAllByTestId("composer-reply-quote")).toHaveLength(2);
+    } finally {
+      popover.remove();
+    }
+  });
+
+  it("takes focus when it opens in the popover", () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    const props = composerProps();
+    const view = render(<Composer {...props} />);
+    try {
+      (document.activeElement as HTMLElement | null)?.blur();
+      view.rerender(<Composer {...props} portalTarget={popover} />);
+      expect(textarea()).toHaveFocus();
+    } finally {
+      popover.remove();
+    }
+  });
+
+  it("brings nothing back after sending from the popover and closing it", () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    // As the session page does: sending from the popover closes it.
+    let target: HTMLElement | null = popover;
+    const props = composerProps({
+      onSend: vi.fn(() => {
+        target = null;
+      }),
+    });
+    const view = render(<Composer {...props} ref={ref} portalTarget={target} />);
+    try {
+      act(() => ref.current?.appendReplyQuote("Signups climbed"));
+      fireEvent.change(textarea(), { target: { value: "Make it bars" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(props.onSend).toHaveBeenCalledOnce();
+      const [sentText, , sentReply] = vi.mocked(props.onSend).mock.calls[0]!;
+      expect(sentText).toBe("> Signups climbed\n\nMake it bars");
+      expect(sentReply?.quotes).toEqual([{ before: "", text: "Signups climbed" }]);
+      view.rerender(<Composer {...props} ref={ref} portalTarget={target} />);
+
+      expect(popover.querySelector("textarea")).toBeNull();
+      expect(textarea()).toHaveValue("");
+      expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
+      expect(getSessionDraft("conv_dock")?.text ?? "").toBe("");
+      // Opening it again shows the empty draft too.
+      view.rerender(<Composer {...props} ref={ref} portalTarget={popover} />);
+      expect(textarea()).toHaveValue("");
+      expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
+    } finally {
+      popover.remove();
+    }
+  });
+
+  it("closes its popover on Escape instead of stopping the turn, keeping the draft", () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    const onEscape = vi.fn();
+    const props = composerProps({ isWorking: true, onEscape });
+    render(<Composer {...props} portalTarget={popover} />);
+    try {
+      fireEvent.change(textarea(), { target: { value: "half a reply" } });
+
+      fireEvent.keyDown(textarea(), { key: "Escape" });
+      expect(onEscape).toHaveBeenCalledOnce();
+      expect(props.onStop).not.toHaveBeenCalled();
+      expect(textarea()).toHaveValue("half a reply");
+
+      // An Escape that cancels IME composition doesn't close it; one after it does.
+      fireEvent.compositionStart(textarea());
+      fireEvent.keyDown(textarea(), { key: "Escape" });
+      fireEvent.keyDown(textarea(), { key: "Escape", isComposing: true });
+      fireEvent.keyDown(textarea(), { key: "Escape", keyCode: 229 });
+      expect(onEscape).toHaveBeenCalledOnce();
+      fireEvent.compositionEnd(textarea());
+      fireEvent.keyDown(textarea(), { key: "Escape", keyCode: 229 });
+      expect(onEscape).toHaveBeenCalledOnce();
+      fireEvent.keyDown(textarea(), { key: "Escape" });
+      expect(onEscape).toHaveBeenCalledTimes(2);
+
+      // From one of the composer's buttons too.
+      const button = within(popover).getAllByRole("button")[0]!;
+      button.focus();
+      fireEvent.keyDown(button, { key: "Escape" });
+      expect(onEscape).toHaveBeenCalledTimes(3);
+      expect(props.onStop).not.toHaveBeenCalled();
+
+      // An Escape something in the composer already took doesn't close it.
+      const handled = new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      handled.preventDefault();
+      button.dispatchEvent(handled);
+      expect(onEscape).toHaveBeenCalledTimes(3);
+    } finally {
+      popover.remove();
+    }
+  });
+
+  it("shows its host, permission and harness controls only in the Open session menu", () => {
+    composerSessionSnapshot.hostId = "host-dock";
+    const { unmount } = renderWithTooltips(
+      <Composer {...composerProps({ showClaudePermissionMode: true })} />,
+    );
+    expect(screen.getByTestId("composer-permission-chip")).toBeInTheDocument();
+    expect(screen.getByTestId("composer-config-gear")).toBeInTheDocument();
+    expect(screen.getByTestId("composer-host-select")).toBeInTheDocument();
+    unmount();
+
+    renderWithTooltips(
+      <Composer {...composerProps({ showClaudePermissionMode: true, controlsElsewhere: true })} />,
+    );
+    expect(screen.queryByTestId("composer-permission-chip")).toBeNull();
+    expect(screen.queryByTestId("composer-config-gear")).toBeNull();
+    expect(screen.queryByTestId("composer-host-select")).toBeNull();
+    cleanup();
+
+    // With the menu's slots offered, the controls render there.
+    function MenuSlots() {
+      const hostSlot = useSessionControlSlotRef("conv_dock", "host");
+      const permission = useSessionControlSlotRef("conv_dock", "permission");
+      const harness = useSessionControlSlotRef("conv_dock", "harness");
+      return (
+        <>
+          <div ref={hostSlot} data-testid="menu-host" />
+          <div ref={permission} data-testid="menu-permission" />
+          <div ref={harness} data-testid="menu-harness" />
+        </>
+      );
+    }
+    renderWithTooltips(
+      <MobileHeaderControlsProvider>
+        <MenuSlots />
+        <Composer {...composerProps({ showClaudePermissionMode: true, controlsElsewhere: true })} />
+      </MobileHeaderControlsProvider>,
+    );
+    expect(
+      within(screen.getByTestId("menu-permission")).getByTestId("composer-permission-chip"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("menu-harness")).getByTestId("composer-config-gear"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("menu-host")).getByTestId("composer-host-select"),
+    ).toBeInTheDocument();
+  });
+});
+
 describe("Composer Escape interrupt", () => {
   beforeEach(() => {
     clearSessionDrafts();
@@ -834,6 +1023,29 @@ describe("Composer growth layout", () => {
     expect(onGrowth).toHaveBeenCalledOnce();
     act(notifyResize);
     expect(onGrowth).toHaveBeenCalledOnce();
+
+    // Shown over a full screen space and back, it measures the form it now renders.
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    onTestFinished(() => popover.remove());
+    const props = composerProps({ onViewportShrinkPinScroll: onGrowth });
+    view.rerender(
+      <div data-chat-surface data-testid="chat-surface">
+        <Composer {...props} portalTarget={popover} />
+      </div>,
+    );
+    expect(surface.style.getPropertyValue("--session-composer-height")).toBe("");
+    view.rerender(
+      <div data-chat-surface data-testid="chat-surface">
+        <Composer {...props} portalTarget={null} />
+      </div>,
+    );
+    expect(surface.style.getPropertyValue("--session-composer-height")).toBe("112px");
+    height = 160;
+    act(notifyResize);
+    expect(surface.style.getPropertyValue("--session-composer-height")).toBe("160px");
+
+    disconnect.mockClear();
     view.unmount();
     expect(disconnect).toHaveBeenCalledOnce();
     expect(surface.style.getPropertyValue("--session-composer-height")).toBe("");
@@ -10590,6 +10802,39 @@ describe("Composer with the CodeMirror release flag on", () => {
   const codeMirrorInfo = codeMirrorServerInfo;
   beforeEach(() => resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule));
   afterEach(() => resetCodeMirrorComposerLoadForTests());
+
+  it("keeps the CodeMirror draft and its quote card moving into a space's popover and back", async () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    onTestFinished(() => popover.remove());
+    const props = composerProps();
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const ui = (target: HTMLElement | null) => (
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <TooltipProvider>
+          <Composer {...props} ref={ref} portalTarget={target} />
+        </TooltipProvider>
+      </CapabilitiesProvider>
+    );
+    const view = render(ui(null));
+    let editor = await editorReady();
+    act(() => ref.current?.appendReplyQuote("Signups climbed"));
+    editor = await editorReady();
+    act(() => insertComposerText(composerTargetOf(editor)!, "Make it bars"));
+
+    view.rerender(ui(popover));
+    await waitFor(() => expect(popover.querySelector(".cm-content")).not.toBeNull());
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Signups climbed");
+    view.rerender(ui(null));
+    await waitFor(() => expect(popover.querySelector(".cm-content")).toBeNull());
+    editor = await editorReady();
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Signups climbed");
+
+    fireEvent.keyDown(editor, { key: "Enter" });
+    const [sentText, , sentReply] = vi.mocked(props.onSend).mock.calls[0]!;
+    expect(sentText).toBe("> Signups climbed\n\nMake it bars");
+    expect(sentReply?.quotes).toEqual([{ before: "", text: "Signups climbed" }]);
+  });
 
   it("renders the main composer on CodeMirror and sends a typed message", async () => {
     const props = composerProps();

@@ -62,6 +62,7 @@ import {
   useSpace,
 } from "./spaceQueries";
 import { leaveSpaceStart, noteSpaceStartFullScreen } from "./useAdoptStartedSpaceSession";
+import { SpaceDraftBadge } from "../host/SpaceComposerPopover";
 import { SpaceOpenSessionButton } from "./SpaceOpenSessionButton";
 
 export const SPACE_DRAFT_KEY = "space-draft";
@@ -107,6 +108,8 @@ export interface SpaceRailTabState {
   mobileOpen: boolean;
   /** On a phone: shows the session again. */
   closeMobile: () => void;
+  /** The session the panel belongs to; null for New session. */
+  sessionId?: string | null;
   render: (key: string, view: SpaceTabView) => ReactNode;
 }
 
@@ -660,6 +663,7 @@ export function useSpaceRailTabState(
     canClose: true,
     mobileOpen,
     closeMobile,
+    sessionId: isTempConvId(conversationId) ? null : conversationId,
     render: (key, view) => {
       if (key === SPACE_DRAFT_KEY)
         // Keyed by session: a draft's text and its unfinished build belong to one session.
@@ -759,11 +763,14 @@ function SpaceMobileBody({ state }: { state: SpaceRailTabState }) {
     <>
       {header?.title &&
         createPortal(
-          <div
-            ref={setSlot}
-            data-mobile-panel-title
-            className="flex min-w-0 max-w-[calc(100vw-5rem)] items-center gap-1"
-          />,
+          <div data-mobile-panel-title className="flex min-w-0 items-center gap-1">
+            <div
+              ref={setSlot}
+              className="flex min-w-0 max-w-[calc(100vw-5rem)] items-center gap-1"
+            />
+            {/* The session composer's draft, or a send that couldn't go, reopens its sheet. */}
+            {state.sessionId && <SpaceDraftBadge sessionId={state.sessionId} />}
+          </div>,
           header.title,
         )}
       {state.render(state.selected, { fullScreen: true, toolbar: slot })}

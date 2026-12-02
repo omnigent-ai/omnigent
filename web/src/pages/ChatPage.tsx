@@ -27,6 +27,8 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -263,6 +265,11 @@ import {
 } from "@/lib/sessionHost";
 import { HostBadge } from "@/components/HostBadge";
 import { MobileHeaderControlPortal, SessionControlPortal } from "@/shell/MobileHeaderControlsSlot";
+import {
+  closeSpaceComposerDock,
+  thenCloseSpaceComposerDock,
+  useSpaceComposerDockTarget,
+} from "@/lib/spaceComposerDock";
 import {
   type McpServerRow,
   BUILTIN_SLASH_COMMANDS,
@@ -1883,6 +1890,18 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   });
 
   const composerReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
+  // A space filling the screen over this session can show this composer next to its Reply; the
+  // composer then renders there, so the draft, sending and its controls stay this one's.
+  const dockTarget = useSpaceComposerDockTarget(conversationId ?? null);
+  useEffect(() => {
+    if (dockTarget !== null && showTerminal) terminalFirst?.setView("chat");
+  }, [dockTarget, showTerminal, terminalFirst]);
+  // Sending from the popover, or sending a skill from it, closes it.
+  const sendFromDock = useMemo(() => thenCloseSpaceComposerDock(handleSend), [handleSend]);
+  const sendSlashCommandFromDock = useMemo(
+    () => handleSendSlashCommand && thenCloseSpaceComposerDock(handleSendSlashCommand),
+    [handleSendSlashCommand],
+  );
   // A space's Reply and Ask in side chat land here like the transcript's own; the
   // terminal view switches to chat first.
   useSpaceComposerQuotes(conversationId ?? null, (quote) =>
@@ -1951,9 +1970,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             disabled={disabled}
             status={status}
             isWorking={isWorking}
-            onSend={handleSend}
+            onSend={dockTarget ? sendFromDock : handleSend}
             onNewSession={onNewSession}
-            onSendSlashCommand={handleSendSlashCommand}
+            onSendSlashCommand={dockTarget ? sendSlashCommandFromDock : handleSendSlashCommand}
             onStop={onStop}
             agents={agents}
             selectedAgentId={selectedAgentId}
@@ -1995,6 +2014,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             subAgentLabel={subAgentLabel}
             wrapperLabel={wrapperLabel}
             onViewportShrinkPinScroll={pinScrollOnComposerGrowth}
+            portalTarget={dockTarget}
+            controlsElsewhere={dockTarget !== null}
+            onEscape={dockTarget ? closeSpaceComposerDock : undefined}
           />
 
           {/* Reconnect-or-fork banner when unreachable, nothing otherwise.
@@ -2104,6 +2126,18 @@ interface ComposerHandle {
 }
 
 interface ComposerProps {
+  /**
+   * Where the composer shows instead of in place: a full screen space's popover. It stays the
+   * same mounted composer, so its draft and state go with it.
+   */
+  portalTarget?: HTMLElement | null;
+  /**
+   * The composer renders over a full screen space, whose Open session menu offers the host,
+   * permission and harness controls; they show only there.
+   */
+  controlsElsewhere?: boolean;
+  /** Escape closes the composer's popover (it doesn't stop the turn there). */
+  onEscape?: () => void;
   onNewSession: () => void;
   status: "idle" | "streaming";
   /** Local stream OR cross-client `session.status: running`. */
@@ -2494,6 +2528,9 @@ function ComposerImpl(
     subAgentLabel = null,
     wrapperLabel = null,
     onViewportShrinkPinScroll,
+    portalTarget = null,
+    controlsElsewhere = false,
+    onEscape,
   }: ComposerProps,
   ref: ForwardedRef<ComposerHandle>,
 ) {
@@ -3965,6 +4002,8 @@ function ComposerImpl(
 
   // Mobile reserves the overlay height in the transcript's trailing padding.
   const composerFormRef = useRef<HTMLFormElement>(null);
+  // Whether an input method is composing in the composer, for its popover's Escape.
+  const formComposingRef = useRef(false);
   const measureComposerOverlayRef = useRef<(() => boolean) | null>(null);
   // Auto-grow the textarea from 1 row up to 10 rows, then let it scroll.
   // The onGrowth pin re-locks the transcript bottom in the same task as the
@@ -3997,7 +4036,8 @@ function ComposerImpl(
       measureComposerOverlayRef.current = null;
       surface.style.removeProperty("--session-composer-height");
     };
-  }, [isMobile]);
+    // Showing over a full screen space moves the form to a new node; measure that one.
+  }, [isMobile, portalTarget]);
   // The hook measures on every keystroke, but growth only changes at line
   // wraps: skip the spacer re-measure and transcript pin while the box rests
   // at an unchanged height.
@@ -4060,6 +4100,12 @@ function ComposerImpl(
   useEffect(() => {
     if (canTakeQuoteNow) retrySpaceComposerQuotes();
   }, [canTakeQuoteNow]);
+  // Shown in a full screen space's popover (by Reply or its draft badge), it takes focus; not on
+  // phones, where that would raise the keyboard.
+  useEffect(() => {
+    if (portalTarget === null || isMobileRef.current) return;
+    textareaRef.current?.focus({ preventScroll: true });
+  }, [portalTarget]);
   useImperativeHandle(ref, () => ({
     focus() {
       if (isMobileRef.current || composerLockedByBtw) return;
@@ -4506,6 +4552,12 @@ function ComposerImpl(
       dismissBtwSidechat();
       return;
     }
+    // Over a full screen space, Esc closes the composer's popover; the draft stays.
+    if (e.key === "Escape" && onEscape) {
+      e.preventDefault();
+      onEscape();
+      return;
+    }
     // Esc cancels an in-flight turn. When idle it's a no-op — clearing on
     // Esc destroys typed prompts with no undo (common muscle memory after
     // dismissing autocomplete suggestions).
@@ -4583,10 +4635,34 @@ function ComposerImpl(
     dictation.noteFocus();
   };
 
-  return (
+  const form = (
     <form
       ref={composerFormRef}
       onSubmit={handleSubmit}
+      // Over a full screen space, Escape from any of the composer's own controls closes its
+      // popover; the editor and the composer's menus take Escape first.
+      onCompositionStart={() => {
+        formComposingRef.current = true;
+      }}
+      onCompositionEnd={() => {
+        formComposingRef.current = false;
+      }}
+      onKeyDown={
+        onEscape
+          ? (event) => {
+              if (event.key !== "Escape" || event.defaultPrevented) return;
+              // An Escape that cancels IME composition stays with the input method.
+              if (isImeCompositionKeyEvent(event, formComposingRef.current)) return;
+              if (
+                !(event.target instanceof Node) ||
+                !composerFormRef.current?.contains(event.target)
+              )
+                return;
+              event.preventDefault();
+              onEscape();
+            }
+          : undefined
+      }
       className={cn(
         "chat-composer-form relative px-6 pb-[max(20px,env(safe-area-inset-bottom))]",
         isMobile && "z-20 px-4 pb-[max(16px,env(safe-area-inset-bottom))]",
@@ -4969,7 +5045,11 @@ function ComposerImpl(
                 onOpen={savedWorkflows.refresh}
               />
               {!subAgentLabel && composerSessionId && (
-                <MobileHeaderControlPortal sessionId={composerSessionId} popoverSlot="host">
+                <MobileHeaderControlPortal
+                  sessionId={composerSessionId}
+                  popoverSlot="host"
+                  inPlace={!controlsElsewhere}
+                >
                   <HostBadge
                     sessionId={composerSessionId}
                     appearance={isMobile ? "header" : "composer"}
@@ -4988,6 +5068,7 @@ function ComposerImpl(
                 <SessionControlPortal
                   sessionId={composerSessionId}
                   slot="permission"
+                  inPlace={!controlsElsewhere}
                   offered={composerSessionId !== null}
                 >
                   <ComposerPermissionPicker
@@ -5018,6 +5099,7 @@ function ComposerImpl(
               <MobileHeaderControlPortal
                 sessionId={composerSessionId}
                 popoverSlot={composerSessionId === null ? undefined : "harness"}
+                inPlace={!controlsElsewhere}
               >
                 <div className="flex min-w-0 items-center rounded-lg">
                   <SessionHarnessPicker
@@ -5194,6 +5276,7 @@ function ComposerImpl(
       <ComposerStatusLine />
     </form>
   );
+  return portalTarget ? createPortal(form, portalTarget) : form;
 }
 
 export const Composer = memo(forwardRef(ComposerImpl));

@@ -24,6 +24,7 @@ import {
   useSessionControlSlotRef,
   type SessionControlSlot,
 } from "@/shell/MobileHeaderControlsSlot";
+import { SpaceDraftBadge } from "../host/SpaceComposerPopover";
 
 // Hover intent: a pointer passing over the button doesn't open the menu, and one moving from
 // the button to the menu doesn't close it.
@@ -86,15 +87,26 @@ function CreateSlot({ onFilled }: { onFilled: (element: HTMLElement | null) => v
   );
 }
 
-/** The message space code wrote for the session, shown before Create session sends it. */
-function PromptReview({ spaceName, prompt }: { spaceName: string; prompt: string }) {
+/** The message for the session (space code's, or one Reply built), shown before Create session sends it. */
+function PromptReview({
+  spaceName,
+  prompt,
+  fromSelection = false,
+}: {
+  spaceName: string;
+  prompt: string;
+  fromSelection?: boolean;
+}) {
   return (
     <div
       data-testid="space-open-session-review"
       className="mb-2 max-w-[min(36rem,calc(100vw-2rem))] rounded-md border bg-muted/50 p-2 text-sm"
     >
       <p className="mb-1 text-xs text-muted-foreground">
-        Written by the space “{spaceName}”. Create session sends it to your agent.
+        {fromSelection
+          ? `Message based on a selection from “${spaceName}”.`
+          : `Written by the space “${spaceName}”.`}{" "}
+        Create session sends it to your agent.
       </p>
       <p className="max-h-48 overflow-y-auto break-words whitespace-pre-wrap">{prompt}</p>
     </div>
@@ -299,6 +311,7 @@ export function SpaceOpenSessionButton({
       ) : (
         sessionId !== null && <SessionStatus sessionId={sessionId} />
       )}
+      {sessionId !== null && <SpaceDraftBadge sessionId={sessionId} />}
       {/* Below the menu (z-50), above the space and everything else, the sidebar included. A
       press on it is a press outside the menu, which closes it. */}
       {dimming &&
@@ -377,7 +390,13 @@ export function SpaceOpenSessionButton({
           if (nestedOpen()) event.preventDefault();
         }}
       >
-        {review !== null && <PromptReview spaceName={review.spaceName} prompt={review.prompt} />}
+        {review !== null && (
+          <PromptReview
+            spaceName={review.spaceName}
+            prompt={review.prompt}
+            fromSelection={review.fromSelection}
+          />
+        )}
         <div
           ref={setContentRef}
           data-testid="space-open-session-controls"

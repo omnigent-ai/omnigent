@@ -12,6 +12,7 @@ import {
   spaceFillsScreen,
 } from "@/lib/spaceRailTabs";
 
+import { openSpaceComposerDock, type SpaceSelectionRect } from "@/lib/spaceComposerDock";
 import type { SpaceActionRequest, SpaceSelection } from "./spaceBridge";
 import { BridgeError } from "./spaceBridge";
 import { SPACE_SKILL_INSTRUCTION, spacePromptLabel } from "./spaceBuild";
@@ -610,9 +611,16 @@ export async function quoteInSpaceSession(
   quote: string,
   navigate: SpaceNavigate,
   railSessionId?: string,
+  /** Where the selection was, so the session's composer can open next to it. */
+  anchor: SpaceSelectionRect | null = null,
 ): Promise<void> {
   if (railSessionId !== undefined) {
     queueSpaceComposerQuote(railSessionId, kind, quote);
+    if (kind === "reply" && spaceFillsScreen(app.id)) {
+      // The space stays full screen: the session's composer opens next to the selection.
+      openSpaceComposerDock(railSessionId, app.id, anchor);
+      return;
+    }
     // The quote goes to the composer, which the space hides while it fills the screen.
     exitSpaceRailFullScreen(railSessionId);
     return;
@@ -620,17 +628,39 @@ export async function quoteInSpaceSession(
   const sessionId = app.permissions.publish ? await getSpaceSession(app.id) : null;
   if (sessionId !== null) {
     queueSpaceComposerQuote(sessionId, kind, quote);
+    if (kind === "reply") {
+      // From the space's own page: it opens full screen beside its space session, with that
+      // session's composer next to where the selection was.
+      openSpaceComposerDock(sessionId, app.id, anchor);
+      await showSpaceInSession(app.id, sessionId).catch(() => undefined);
+      requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: true });
+      navigate(spaceSessionUrl(sessionId));
+      return;
+    }
     await openSpaceInSession(app.id, sessionId, navigate);
     return;
   }
-  const quoted = `${quote
+  const quoted = quote
     .split("\n")
     .map((line) => `> ${line}`)
-    .join("\n")}\n\n`;
+    .join("\n");
   if (app.permissions.publish) {
-    markPending(app.id);
-    navigate(spaceBoardNewSessionUrl(app.id, `${composeSpaceSessionPrompt(app)}\n\n${quoted}`));
+    // Quotes add up in the message that starts the space session, like requested actions.
+    const requests = addPendingRequest(app.id, quoted);
+    const prompt = `${[composeSpaceSessionPrompt(app), ...requests].join("\n\n")}\n\n`;
+    if (kind === "reply" && spaceFillsScreen(app.id)) {
+      // The space stays full screen; the Create session menu beside it shows the message.
+      navigate(spaceBoardNewSessionUrl(app.id, prompt, { fullScreen: true }));
+      requestSpaceCreateSessionMenu({
+        prompt,
+        spaceId: app.id,
+        spaceName: app.name,
+        fromSelection: true,
+      });
+      return;
+    }
+    navigate(spaceBoardNewSessionUrl(app.id, prompt));
     return;
   }
-  navigate(spaceBoardNewSessionUrl(app.id, composeSpaceContextPrompt(quoted, app)));
+  navigate(spaceBoardNewSessionUrl(app.id, composeSpaceContextPrompt(`${quoted}\n\n`, app)));
 }
