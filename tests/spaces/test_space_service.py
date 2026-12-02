@@ -374,6 +374,57 @@ def test_schema_validation_and_session_capability_fail_closed(spaces: Fixture) -
     with pytest.raises(SpaceError) as error:
         service.rpc(app["id"], app["published_revision"], "sessions.v1.create", {})
     assert error.value.code == "UNSUPPORTED"
+    # Numeric bounds fail closed too (the shape of CI doctor's plan.cadence_s; its
+    # template-specific values are asserted in the template's own TS contract tests).
+    bounded = {
+        "checks": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "plan": {
+                    "type": "object",
+                    "properties": {
+                        "cadence_s": {"type": "number", "minimum": 120, "maximum": 1000000},
+                    },
+                },
+            },
+        },
+    }
+    bounded_app = service.create("Bounded cadence")
+    revision = service.create_revision(
+        bounded_app["id"],
+        {
+            "html": "<main></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": bounded,
+        },
+    )
+    bounded_app = service.publish(
+        bounded_app["id"], {"revision_id": revision["id"], "if_version": None}
+    )
+    for index, cadence in enumerate((120, 86400, 1000000)):
+        saved = rpc(
+            service,
+            bounded_app,
+            "create",
+            collection="checks",
+            id=f"ok-{index}",
+            value={"title": "T", "plan": {"cadence_s": cadence}},
+            operation_id=f"ok-{cadence}",
+        )
+        assert saved["value"]["plan"]["cadence_s"] == cadence
+    for cadence in (119, 1000001):
+        with pytest.raises(InvalidInput, match="does not match the checks schema"):
+            rpc(
+                service,
+                bounded_app,
+                "create",
+                collection="checks",
+                id="bad",
+                value={"title": "T", "plan": {"cadence_s": cadence}},
+                operation_id=f"bad-{cadence}",
+            )
     # A capability no server knows is refused when the revision is uploaded.
     with pytest.raises(InvalidInput):
         service.create_revision(
@@ -1171,68 +1222,6 @@ def test_ci_doctor_rule_guard_accepts_budgeted_records(spaces: Fixture) -> None:
             id="test-" + "e" * 32,
             value={"check_id": check_id, "test_id": "pkg.module.TestCase0", "open": False},
             operation_id="dup",
-        )
-
-
-def test_ci_doctor_plan_cadence_bounds(spaces: Fixture) -> None:
-    # The template's plan.cadence_s matches the sys_timer_set range: the schema refuses
-    # a cadence the timer tool would refuse (omnigent/tools/builtins/timer.py).
-    collections = {
-        "checks": {
-            "type": "object",
-            "properties": {
-                "title": {"type": "string"},
-                "plan": {
-                    "type": "object",
-                    "properties": {
-                        "cadence_s": {"type": "number", "minimum": 120, "maximum": 1000000},
-                    },
-                },
-            },
-        },
-    }
-    service = spaces.service()
-    app = service.create("Synthetic cadence bounds")
-    revision = service.create_revision(
-        app["id"],
-        {
-            "html": "<main></main>",
-            "sdk_version": 1,
-            "capabilities": ["data.read", "data.write"],
-            "collections": collections,
-        },
-    )
-    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
-    for index, cadence in enumerate((120, 86400, 1000000)):
-        saved = rpc(
-            service,
-            app,
-            "create",
-            collection="checks",
-            id=f"ok-{index}",
-            value={"title": "service-web CI", "plan": {"cadence_s": cadence}},
-            operation_id=f"ok-{cadence}",
-        )
-        assert saved["value"]["plan"]["cadence_s"] == cadence
-    with pytest.raises(InvalidInput, match="does not match the checks schema"):
-        rpc(
-            service,
-            app,
-            "create",
-            collection="checks",
-            id="over",
-            value={"title": "service-web CI", "plan": {"cadence_s": 1000001}},
-            operation_id="over",
-        )
-    with pytest.raises(InvalidInput, match="does not match the checks schema"):
-        rpc(
-            service,
-            app,
-            "create",
-            collection="checks",
-            id="under",
-            value={"title": "service-web CI", "plan": {"cadence_s": 119}},
-            operation_id="under",
         )
 
 

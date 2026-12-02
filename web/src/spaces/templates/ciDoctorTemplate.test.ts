@@ -961,6 +961,50 @@ describe("ci doctor revision", () => {
     );
   });
 
+  it("keeps collection polling within the bridge's request budget", () => {
+    // The bridge allows 240 requests per rolling minute. Worst case: one first-page
+    // read per collection per interval, one walk per minute with up to 9 continuation
+    // pages each, the kit's always-on action watch, and at most two 20-ID progress
+    // watches (the kit batches tracked action IDs by 20 and polls them at 2500 ms;
+    // its always-on action watch polls at 4000 ms). Records on later pages stay known
+    // between walks, as watchEveryPage handles.
+    const pollMs = (/POLL_MS = \[([^\]]+)\]/.exec(CI_DOCTOR_HTML)![1] ?? "")
+      .split(",")
+      .map((value) => Number(value.trim()));
+    const walkEveryMs = Number(/walkEveryMs: (\d+)/.exec(CI_DOCTOR_HTML)![1]);
+    const perMinute = (ms: number) => 60000 / ms;
+    const firstPages = pollMs.reduce((sum, ms) => sum + perMinute(ms), 0);
+    const walkPages = pollMs.length * perMinute(walkEveryMs) * 9;
+    const actionWatches = perMinute(4000) + 2 * perMinute(2500);
+    expect(firstPages + walkPages + actionWatches).toBeLessThanOrEqual(180);
+    // The single main record stays on the fast first-page poll.
+    expect(pollMs[0]).toBe(3000);
+    // Quiet collections do not pay the fast poll.
+    expect(Math.max(...pollMs)).toBeGreaterThan(3000);
+  });
+
+  it("offers Resume for a copied watching check but not one owned by this space", async () => {
+    const { load, requests, ready } = startDoctor();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ checks: { c1: { ...WATCHING, owner_space_id: "original-space" } } });
+    await waitFor(() => expect(button("Resume")).toBeDefined());
+    expect(button("Resume")?.disabled).toBe(false);
+    expect(document.body.textContent).toContain(
+      "Copied from another space. Resume continues the watch here.",
+    );
+    button("Resume")?.click();
+    expect(requests).toMatchObject([{ action: "control_checks", params: { command: "resume" } }]);
+  });
+
+  it("does not show copy adoption controls for the same space", async () => {
+    const { load, ready } = startDoctor();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ checks: { c1: { ...WATCHING, owner_space_id: "app1" } } });
+    await waitFor(() => expect(button("Pause")).toBeDefined());
+    expect(button("Resume")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("Copied from another space");
+  });
+
   it("offers no planning controls once the watch is running", async () => {
     const { load, ready } = startDoctor();
     await waitFor(() => expect(ready()).toBe(true));
@@ -1079,13 +1123,13 @@ describe("ci doctor revision", () => {
     expect(actionText("start_doctoring")).toMatch(
       /`durable` false or refuses the interval[^.]*instead of claiming the schedule exists/,
     );
-    expect(actionText("start_doctoring")).toMatch(/the timer takes 120 to 1,000,000 s/);
+    expect(actionText("start_doctoring")).toMatch(/the tool refuses only over 1,000,000 s/);
     expect(CI_DOCTOR_CHECK_SCHEMA.properties.plan.properties.cadence_s).toEqual({
       type: "number",
       minimum: 120,
       maximum: 1000000,
     });
-    expect(guide).toMatch(/`cadence_s`[^.]*120 to 1,000,000/);
+    expect(guide).toMatch(/`cadence_s`[^.]*up to 1,000,000 s[^.]*durability threshold/);
     expect(CI_DOCTOR_CHECK_SCHEMA.properties.cadence_timer_id).toEqual({
       type: "string",
       minLength: 1,

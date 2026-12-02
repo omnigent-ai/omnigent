@@ -623,6 +623,9 @@ const PAGE_SCRIPT = `
     scheduleRender();
   }
 
+  // Per-collection first-page intervals: the main record, queue and tasks poll fast;
+  // suggestions and series change rarely. Walks space a minute apart, staggered.
+  const POLL_MS = [3000, 12000, 3000, 3000, 12000];
   COLLS.forEach((name, index) => {
     // Preserve connection status while the shared kit serializes and paces page walks.
     const collection = {
@@ -635,7 +638,7 @@ const PAGE_SCRIPT = `
     pagination.watchEveryPage(collection, (items, complete) => {
       applySnapshot(name, items, complete);
       if (!loaded.__first && COLLS.every((n) => loaded[n])) { loaded.__first = true; scheduleRender(); }
-    }, { intervalMs: 3000, limit: 100, walkEveryMs: 12000, walkDelayMs: index * 300 });
+    }, { intervalMs: POLL_MS[index], limit: 100, walkEveryMs: 60000, walkDelayMs: index * 1200 });
   });
 
   const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
@@ -1517,7 +1520,7 @@ export const CI_DOCTOR_GUIDE = [
   "",
   "This is agent-side guidance, not server-enforced: another editor's page records their answer briefly, and a page write after cleanup can remain. On refusal, remove only a response whose nonempty `response.answer_id` equals `params.answer_id` (`if_version`, re-read on conflict), and report `done` that only the person who started the watch can answer.",
   "",
-  "If `owner_space_id` is set and differs from this space's ID, the watch was copied; adopt it before handling an action. Never message the source's loop; clear `cadence_timer_id` and `stall_timer_id` without calling sys_timer_cancel (they are the source's). Repair copied tasks with `if_version`: clear their source `session_id`, return `running` tasks to `todo`, and make one waiting on a quarantine, revert, merge or rollout `blocked` with `ask` and options to drive it here or leave it to the original. Clear a stale response before a new question, with a new `asked_at`. Then claim it with `if_version`: set `owner_session_id` and `owner_space_id`, clear the timer IDs and, if it was `watching`, set `paused` with agent `feedback` and a `status_note` saying Resume continues here; on conflict re-read and stop if another session claimed it. In the same space a non-owner must still refuse; missing `owner_space_id` alone is not proof of a copy. Re-read the task after adoption. For an answer without a local loop, the owner starts a paused loop and relays it without resuming work.",
+  "If `owner_space_id` is set and differs from this space's ID, the watch was copied; adopt it before handling an action. Never message the source's loop; clear `cadence_timer_id` and `stall_timer_id` without calling sys_timer_cancel (they are the source's). Repair copied tasks with `if_version`: clear their source `session_id`, return `running` tasks to `todo`, and make one waiting on a quarantine, revert, merge or rollout `blocked` with options to drive it here or leave it to the original. Clear a stale response before a new question, with a new `asked_at`. Then claim it with `if_version`: set `owner_session_id` and `owner_space_id`, clear the timer IDs and, if it was `watching`, set `paused` with agent `feedback` and a `status_note` saying Resume continues here; on conflict re-read and stop if another session claimed it. In the same space a non-owner must still refuse; missing `owner_space_id` alone is not proof of a copy. Re-read the task after adoption. For an answer without a local loop, the owner starts a paused loop and relays it without resuming work.",
   "",
   "## Flow",
   "",
@@ -1535,23 +1538,23 @@ export const CI_DOCTOR_GUIDE = [
   "",
   "Judge, investigating read-only through the connected tools and the repository's recent history:",
   "",
-  "1. Scope: which repository, default branch (and optionally pull-request runs), which workflows and jobs. Write `workability.scope`.",
+  "1. Scope: which repository, default branch (and optionally pull-request runs), which workflows and jobs; write `workability.scope`.",
   "2. Readable data: CI runs, per-test results and failure logs must be readable through a connected tool (a CI CLI or MCP server); name the tools. Nothing readable, not workable.",
   "3. Reproducing: a failing test can run locally, or a job re-run; name the command.",
   "4. Quarantine: the repository's skip or known-flaky mechanism (a list, tag or build exclusion), or note that it has none.",
   "5. Culprit path: recent default-branch history is available, so a first-seen commit can be compared with its base or bisected.",
   "6. The flake definition, lookback, cadence and the open-records cap.",
   "",
-  "Write `workability` (verdict, checks with pass, warn or fail and notes, reasons). Without readable CI data or a culprit path, fill `unblockers` and set stage `not_feasible`. Otherwise write `plan`: summary; markdown with the pass procedure and what needs approval; `loop` (the pass steps); `flake_definition`; `lookback`; `cadence_s` (86400 for daily; 120 to 1,000,000, the timer's range); `budget` (the record budget); `risks`; revision (1 or previous + 1). Set stage `planned`.",
+  "Write `workability` (verdict, checks with pass, warn or fail and notes, reasons). Without readable CI data or a culprit path, fill `unblockers` and set stage `not_feasible`. Otherwise write `plan`: summary; markdown with the pass procedure and what needs approval; `loop` (the pass steps); `flake_definition`; `lookback`; `cadence_s` (86400 for daily; up to 1,000,000 s is the tool's ceiling — 120 is this template's floor, the durability threshold); `budget` (the record budget); `risks`; revision (1 or previous + 1). Set stage `planned`.",
   "",
-  'On the first evaluation, rename the space from "CI doctor" to "CI doctor: <repo>" with `sys_space_rename` (repo part under 60 characters); keep any other name.',
+  'On the first evaluation, rename the space to "CI doctor: <repo>" with `sys_space_rename` (repo part under 60 characters); keep any other name.',
   "",
   "## Collections",
   "",
   "- `checks`: at most one record (rule `one_check`); this is the watch. `workability` and `plan` as above; `feedback` (kinds feedback, go, context from the person, agent from you; at most 50, dropping the oldest or shortening the newest to fit the record budget (see Retention)), `evidence` (motivating sessions), `status_note` (the one-line live status by the controls), `owner_session_id`, `owner_space_id` and the two timer IDs (see Checking for stalls).",
   "- `suggestions`: candidate CI targets from `scan_sessions` (title, description, evidence, draft scope). `open`, `picked`, `dismissed`, `not_feasible` (picked then discarded as not workable), or `saved` (not counted as open). At most 30 open and 100 total; before scanning, delete the oldest dismissed records, keeping the rest for deduplication.",
   "- `tests`: one record per failing or flaky test (the queue); one per test per watch (rule `unique_test`): a duplicate is refused, so update the existing record. `test_id` identifies the test in its CI; `title` is a readable name. `kind` is `newly_broken`, `pre_existing`, `flaky` or `infra`. `status` runs `triaging`, `fixing`, `pr_open`, `awaiting_approval`, `quarantined`, then `fixed`, `wont_fix` or `dismissed`. `open` mirrors the status: true exactly while the status is one of the first five, false for the last three — the open cap counts only `open` true, so set both fields together. Fill `first_seen_commit`, `culprit_commit` when found, `occurrences`, `last_seen_at`, `flake_rate` for flaky ones, `pr`, `owner`, `note` and `result`, within the record budget (see Retention).",
-  "- `tasks`: concrete work items. Statuses and kinds match the schema (kinds investigate, fix, revert, quarantine, deflake, other). Keep each task within the record budget (see Retention); shorten old details first. A `blocked` task with no response asks the person how to unblock it (see Waiting on the person). Link one to its test record with `test_record_id`, and set `session_id` to the working session so the person can open it.",
+  "- `tasks`: concrete work items. Statuses and kinds match the schema. Keep each task within the record budget (see Retention); shorten old details first. A `blocked` task with no response asks the person how to unblock it (see Waiting on the person). Link one to its test record with `test_record_id`, and set `session_id` to the working session so the person can open it.",
   "- `series`: pass numbers in order. Exactly one with `role` `primary` — the flake rate (unit `%`, direction `lower`, `target` the plan's goal such as 2 for 2%) — with one point per pass: `{at, value, label, note}`. Optional `guardrail` series, such as the count of open failing tests.",
   "",
   "In `tests`, `tasks` and `series`, `check_id` is always the ID of the one `checks` record.",
@@ -1561,7 +1564,7 @@ export const CI_DOCTOR_GUIDE = [
     afterQuestionCheck: "After Go, the loop and worker repeat this check before acting. ",
     legacyAnswerQualifier: "after Go when",
     preStartAnswer:
-      "For a pre-start answer, require the matching `answer_id`, apply it to the workability check or plan directly (bumping a changed plan's revision), and move the task on without a loop; re-read first, and follow the owner and loop rules if Go set them. ",
+      "For a pre-start answer, require the matching `answer_id`, apply it to the workability check or plan (bumping a changed revision), and move the task on without a loop; re-read first, and follow the owner and loop rules if Go set them. ",
   }),
   "## Running a pass",
   "",
@@ -1572,18 +1575,18 @@ export const CI_DOCTOR_GUIDE = [
   "3. Newly broken: find the culprit commit (compare with the record's base, or bisect recent history), write `culprit_commit`, then open a fix pull request (allowed) or propose a revert (needs approval). Set status `fixing` then `pr_open`; describe the PR in `pr`.",
   "4. Flaky: try a deflake fix (allowed); propose a quarantine (needs approval). Keep `flake_rate` current.",
   "5. Infra: report it in `note` and the pass summary; fix only what is in reach without approval. With no quarantine mechanism, say so in the pass summary instead of pretending one exists.",
-  "6. Append one point to the primary series: the pass's flake rate — flaky failures over runs, per the plan's definition — labeled with the pass. Update guardrail series. Set `status_note` to one line: counts by kind and what waits on the person.",
+  "6. Append one point to the primary series: the pass's flake rate — flaky failures over runs, per the plan's definition — labeled with the pass. Update guardrails. Set `status_note` to one line: counts by kind and what waits on the person.",
   "7. Keep statuses and `updated_at` current, and drive opened pull requests through review and CI to merge-ready: watch checks, fix failures, address review comments, push, ask for another review. Ask with a `needs_input` task when a review question is the person's.",
   "",
   "Never mark a test `fixed` without a green run showing it, and never mark work done to end a turn.",
   "",
   "## Approvals",
   "",
-  "Merging, reverting, quarantining, disabling a test or a job, and changing shared or production CI configuration need a `needs_approval` task and the person's answer; opening a fix, deflake or revert-proposal branch and pull request is allowed without asking. When a test's owner cannot be told from the repository, ask with a `needs_input` task and record it in `owner`; until then say so in the pass summary.",
+  "Merging, reverting, quarantining, disabling a test or job, and changing shared or production CI configuration need a `needs_approval` task and the person's answer; opening a fix, deflake or revert-proposal branch and pull request is allowed without asking. When a test's owner cannot be told from the repository, ask with a `needs_input` task and record it in `owner`; until then say so in the pass summary.",
   "",
   "## Retention",
   "",
-  "Every record serializes within 16,384 UTF-8 bytes, not the kit's 26,624: the guard writes each pending record beside the `unique_test` index (about 7,000 bytes at the cap) and metadata, within 30,720 bytes. The `open_tests` rule counts only records with `open` true: at most 25 open. Before creating records, reclassify or close what the evidence justifies; over the cap, ask which to defer. A test the person dismisses stays `dismissed`: never reopen or re-sight it. The page refuses to dismiss while the test has an unanswered task and hides its questions once dismissed; the loop then stops its `todo` and `running` work and `respond_to_task` refuses its answers with no work done. A waiting approval or question is answered or withdrawn with the person; a later failure needs asking before tracking again. The `retained_tests` rule keeps at most 100 records: delete the oldest `fixed` and `wont_fix` records; never delete one with a task waiting on the person, and never a `dismissed` record — the only memory its test is off the table. If retained dismissals fill the cap, ask which to forget. Tasks: delete the oldest `done`, `failed` and `skipped` tasks, keeping those waiting on the person or linked to an open test.",
+  "Every record serializes within 16,384 UTF-8 bytes, not the kit's 26,624: the guard writes each pending record beside the `unique_test` index (about 7,000 bytes at the cap) and metadata, within 30,720 bytes. The `open_tests` rule counts only records with `open` true: at most 25 open; reclassify or close what the evidence justifies before creating records, and ask which to defer over the cap. A test the person dismisses stays `dismissed`: never reopen or re-sight it. The page refuses to dismiss while the test has an unanswered task and hides its questions once dismissed; the loop then stops its `todo` and `running` work and `respond_to_task` refuses its answers with no work done. A waiting approval or question is answered or withdrawn with the person; a later failure needs asking before tracking again. The `retained_tests` rule keeps at most 100 records: delete the oldest `fixed` and `wont_fix` records; never delete one with a task waiting on the person, and never a `dismissed` record — the only memory its test is off the table. If retained dismissals fill the cap, ask which to forget. Tasks: delete the oldest `done`, `failed` and `skipped` tasks, keeping those waiting on the person or linked to an open test. Series: before appending a pass, drop the oldest points until the 200-point cap and the record budget fit again, keeping the first and newest.",
   "",
   ...workingInParallelGuide({
     coordinator: "loop",
@@ -1612,7 +1615,7 @@ export const CI_DOCTOR_GUIDE = [
   "- Write ISO 8601 UTC timestamps in `at` and `updated_at`; read a record right before replacing it and retry on a conflict.",
   "",
   "- `series.points` holds at most 200 passes within the record budget (see Retention).",
-  '- The "See an example watch" view and the template preview show made-up data kept in the page; they never write records.',
+  '- The "See an example watch" view and the preview show made-up data kept in the page; they never write records.',
   "- Write for a reader: short, specific summaries, no internal IDs in them.",
 ].join("\n");
 
@@ -1756,8 +1759,8 @@ export const CI_DOCTOR_REVISION: CreateSpaceRevisionRequest = {
         "(name them), that a test can run locally or a job re-run, which quarantine or skip mechanism the " +
         "repository has or that it has none, and that recent history is available for culprit search. Do not change code, run jobs, or touch shared environments. Write " +
         "`workability` and `scope`; then either set stage `not_feasible` with `reasons` and `unblockers`, or " +
-        "write `plan` (pass procedure, flake definition, lookback, cadence_s within 120 s to " +
-        "1,000,000 s, budget) and set stage " +
+        "write `plan` (pass procedure, flake definition, lookback, cadence_s up to the timer's " +
+        "1,000,000 s ceiling, budget) and set stage " +
         "`planned`. params.context is extra information from the person: take it into account and add agent `feedback" +
         "` saying what it changed. Summary: the verdict in one sentence, plus " +
         "the plan's summary or main blocker. Split the investigation across subagents when faster. Ignore params.request_id; it identifies the request.",
@@ -1814,7 +1817,7 @@ export const CI_DOCTOR_REVISION: CreateSpaceRevisionRequest = {
         "session and not the loop session, set the pass-cadence timer (sys_timer_set, repeat true, the " +
         "plan's cadence_s (default 86400, daily) into `cadence_timer_id`, and the hourly " +
         'stall check as the guide\'s "Checking for stalls" section says. If sys_timer_set reports `durable` false or refuses the interval (timers are kept only ' +
-        "for top-level sessions; the timer takes 120 to 1,000,000 s), say so in `status_note` and the " +
+        "for top-level sessions; the tool refuses only over 1,000,000 s), say so in `status_note` and the " +
         "summary instead of claiming the schedule exists. The person approved the plan, not every step: quarantines, reverts, merges, disabling " +
         "tests or jobs, shared or production CI configuration, and anything else the plan lists need a " +
         "`needs_approval` task and respond_to_task. Opening fix, deflake or revert-proposal " +
