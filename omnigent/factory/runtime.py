@@ -51,6 +51,7 @@ from omnigent.factory.project_settings import (
     factory_settings,
     factory_turned_on,
 )
+from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
@@ -527,13 +528,17 @@ class FactoryRuntime:
         if identity.active_session_id is None or self._sessions is None:
             return None
         session = self._sessions.get_conversation(identity.active_session_id)
+        if session is None:
+            return None
         if (
-            session is None
-            or session.archived
+            session.archived
             or is_session_closed(session.labels, session.title)
             or session.project_id != project.id
             or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
         ):
+            self._sessions.replace_label_if(
+                session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
+            )
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
         if pending == "abandoned" or (
@@ -615,15 +620,14 @@ class FactoryRuntime:
             )
             if source_id:
                 source = self._sessions.get_conversation(source_id)
-                identity_id = source.labels.get(PROJECT_IDENTITY_LABEL_KEY) if source else None
-                if source is not None and source.project_id and identity_id:
-                    identity = self.identities.get_identity(source.project_id, identity_id)
-                    if identity is not None and identity.active_session_id == source.id:
-                        raise OmnigentError(
-                            f"{action} is for the role's own session, {source.id}; "
-                            "a side chat of it can read and comment. Ask that session instead",
-                            code=ErrorCode.FORBIDDEN,
-                        )
+                if role_requires_approval(current.labels) or (
+                    source is not None and role_requires_approval(source.labels)
+                ):
+                    raise OmnigentError(
+                        f"{action} is for the role's own session, {source_id}; "
+                        "a side chat of it can read and comment. Ask that session instead",
+                        code=ErrorCode.FORBIDDEN,
+                    )
             next_id = source_id or current.parent_conversation_id
             current = self._sessions.get_conversation(next_id) if next_id else None
 

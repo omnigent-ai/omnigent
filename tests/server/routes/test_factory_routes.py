@@ -276,9 +276,11 @@ async def test_an_editor_edits_stages_and_their_tickets_move_with_them(
     sessions.set_labels(role_id, {PROJECT_IDENTITY_LABEL_KEY: identity.id})
     identities.set_active_session(project_id, identity.id, role_id)
     ancestor = role_id
+    side_chats = []
     before = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
     for _ in range(2):
         side_chat = _from_agent(db_uri, BOB)
+        side_chats.append(side_chat)
         source_id = side_chat[ORCHESTRATION_SOURCE_HEADER]
         sessions.set_labels(source_id, {SIDE_CHAT_SOURCE_LABEL_KEY: ancestor})
         refused = await client.put(url, json=edit, headers=side_chat)
@@ -289,6 +291,19 @@ async def test_an_editor_edits_stages_and_their_tickets_move_with_them(
             await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
         ).json() == before
         ancestor = source_id
+
+    successor_id = _seed_session(db_uri, ALICE)
+    sessions.set_conversation_project(successor_id, project_id)
+    sessions.set_labels(successor_id, {PROJECT_IDENTITY_LABEL_KEY: identity.id})
+    assert identities.set_active_session(project_id, identity.id, successor_id)
+    for side_chat in side_chats:
+        refused = await client.put(url, json=edit, headers=side_chat)
+        assert refused.status_code == 403, refused.text
+        assert tickets.get_ticket(project_id, ticket.id) == ticket
+        assert tickets.latest_event(project_id, ticket.id, "updated") is None
+        assert (
+            await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
+        ).json() == before
 
     # A verified agent of an Editor may edit stages, and is recorded as the actor.
     from_agent = _from_agent(db_uri, BOB)
