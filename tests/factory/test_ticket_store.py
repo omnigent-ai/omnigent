@@ -921,11 +921,25 @@ def test_writes_racing_a_delete_leave_nothing_behind(
 def test_every_listing_query_is_limited(store: SqlAlchemyProjectTicketStore, project: str) -> None:
     """Each read either names a full primary key or carries a LIMIT."""
     ticket = _create(store, project, "Bounded")
+    session_id = uuid.uuid4().hex
+    store.link_session(project, ticket.id, session_id)
     with _statements(store) as statements:
         store.list_tickets(project, stage_id="open")
         store.list_events(project, ticket.id)
         store.latest_event(project, ticket.id, "created")
         store.ticket_sessions(project, ticket.id)
+        store.ticket_sessions(project, ticket.id, newest_first=True)
+        store.stage_counts(project, ["open"], cap=10)
+        store.recent_events(project, ticket.id, "created", before=1)
+        store.awaiting_worker(project, ticket.id)
+    with _statements(store) as linked:
+        assert store.linked_ticket_sessions(project, ticket.id, [session_id]) == {session_id}
+    [query] = _selects(linked)
+    assert all(
+        f"project_ticket_sessions.{field} =" in query
+        for field in ("workspace_id", "project_id", "ticket_id")
+    )
+    assert "project_ticket_sessions.session_id IN" in query
     with _statements(store) as outbox:
         store.pending_notifications((NOTIFICATION_PENDING, NOTIFICATION_QUEUED) * 10)
     selects = _selects(statements) + _selects(outbox)

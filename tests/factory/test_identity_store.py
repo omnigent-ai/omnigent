@@ -316,6 +316,26 @@ def test_a_manager_cant_set_placement_or_tool_overrides(
         project, actor_user_id=OWNER, name="Runner", session_overrides={key: value}
     )
     assert placed.session_overrides == {key: value}
+    # Launch args permit only [], so clearing below covers their only valid change.
+    if key != "terminal_launch_args":
+        replacement = {
+            "harness": "codex-native",
+            "permission_mode": "acceptEdits",
+            "host_id": "host-2",
+            "workspace": "/srv/other",
+            "base_branch": "main",
+            "use_worktree": False,
+            "mcp_services": ["files"],
+        }[key]
+        _refused(
+            ErrorCode.FORBIDDEN,
+            store.update_identity,
+            project,
+            placed.id,
+            actor_user_id=MANAGER,
+            session_overrides={key: replacement},
+        )
+        assert store.get_identity(project, placed.id) == placed
 
     plain = store.create_identity(project, actor_user_id=MANAGER, name="Plain")
     _refused(
