@@ -79,7 +79,7 @@ it("deletes the encoded reply and invalidates the comments prefix", async () => 
 });
 
 it.each(["add", "delete"])(
-  "keeps a successful %s after a stale initial GET completes",
+  "keeps unloaded data pending after %s until the replacement GET completes",
   async (operation) => {
     let releaseFirst!: (value: Response) => void;
     let releaseRefresh!: (value: Response) => void;
@@ -110,12 +110,13 @@ it.each(["add", "delete"])(
       if (operation === "add") await result.current.add.mutateAsync("New reply");
       else await result.current.remove.mutateAsync("saved");
     });
-    await waitFor(() => expect(result.current.query.data).toEqual(finalReplies));
+    expect(result.current.query.data).toBeUndefined();
+    expect(result.current.query.isPending).toBe(true);
     expect(fetchMock.mock.calls[0]![1].signal.aborted).toBe(true);
     await act(async () => {
       releaseFirst(response({ replies: operation === "add" ? [] : [saved], next_cursor: null }));
     });
-    expect(result.current.query.data).toEqual(finalReplies);
+    expect(result.current.query.data).toBeUndefined();
     await act(async () => {
       releaseRefresh(response({ replies: finalReplies, next_cursor: null }));
     });
@@ -176,4 +177,50 @@ it("refreshes a stale thread when a reply was already deleted elsewhere", async 
     await expect(result.current.mutateAsync("removed")).rejects.toThrow("Reply not found");
   });
   expect(invalidate).toHaveBeenCalledWith({ queryKey: ["comments", "s"] });
+});
+
+it.each(["repeated", "backward", "advancing"])("bounds %s pagination cursors", async (kind) => {
+  fetchMock.mockImplementation(() => {
+    const page = fetchMock.mock.calls.length;
+    let created_at = 1;
+    if (kind === "advancing") created_at = page;
+    if (kind === "backward") created_at = 3 - page;
+    return Promise.resolve(
+      response({ replies: [{ id: String(page) }], next_cursor: { created_at, id: "cursor" } }),
+    );
+  });
+  const { result } = renderHook(() => useCommentReplies("s", "c"), { wrapper: setup().wrapper });
+  await waitFor(() => expect(result.current.isSuccess).toBe(true));
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(result.current.data).toEqual(
+    kind === "advancing" ? [{ id: "1" }, { id: "2" }] : [{ id: "1" }],
+  );
+});
+it("reports a failed continuation and retries the entire thread", async () => {
+  fetchMock
+    .mockResolvedValueOnce(
+      response({ replies: [{ id: "first" }], next_cursor: { created_at: 1, id: "first" } }),
+    )
+    .mockRejectedValueOnce(new Error("Continuation unavailable"))
+    .mockResolvedValueOnce(response({ replies: [{ id: "complete" }], next_cursor: null }));
+  const { result } = renderHook(() => useCommentReplies("s", "c"), { wrapper: setup().wrapper });
+  await waitFor(() => expect(result.current.isError).toBe(true));
+  expect(result.current.error).toHaveProperty("message", "Continuation unavailable");
+  expect(result.current.data).toBeUndefined();
+  await act(async () => {
+    await result.current.refetch();
+  });
+  await waitFor(() => expect(result.current.data).toEqual([{ id: "complete" }]));
+  expect(fetchMock.mock.calls[2]![0]).toBe("/v1/sessions/s/comments/c/replies?limit=100");
+});
+it("adds a saved reply to populated cache immediately", async () => {
+  const { client, wrapper } = setup();
+  const key = ["comments", "s", "replies", "c", 1];
+  client.setQueryData(key, [{ id: "kept" }]);
+  fetchMock.mockResolvedValue(response({ id: "saved" }));
+  const { result } = renderHook(() => useAddCommentReply("s", "c"), { wrapper });
+  await act(async () => {
+    await result.current.mutateAsync("New reply");
+  });
+  expect(client.getQueryData(key)).toEqual([{ id: "kept" }, { id: "saved" }]);
 });

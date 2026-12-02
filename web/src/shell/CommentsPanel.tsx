@@ -3,6 +3,7 @@ import { CheckIcon, Link2Icon, WandSparklesIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useResizableCommentsPanel } from "@/hooks/useResizableCommentsPanel";
+import { isFileComment } from "@/lib/localReviewComments";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { cn } from "@/lib/utils";
@@ -23,6 +24,8 @@ import { avatarStyle, formatCommentTime } from "./commentPresentation";
 export type { ActiveSelection };
 
 export interface CommentsPanelProps {
+  /** Enable session-backed reply threads on file viewer panels. */
+  enableReplyThreads?: boolean;
   comments: Comment[];
   addressedComments: Comment[];
   activeSelection: ActiveSelection | null;
@@ -66,6 +69,7 @@ const TABS: Tab[] = ["open", "addressed"];
 
 export function CommentsPanel({
   comments,
+  enableReplyThreads = false,
   addressedComments,
   activeSelection,
   onAddComment,
@@ -84,7 +88,8 @@ export function CommentsPanel({
 }: CommentsPanelProps) {
   const currentTime = now ?? new Date();
   const serverInfo = useServerInfo();
-  const threadsEnabled = serverInfo !== "loading" && serverInfo.comment_replies === true;
+  const threadsEnabled =
+    enableReplyThreads && serverInfo !== "loading" && serverInfo.comment_replies === true;
   const [body, setBody] = useState("");
   const [tab, setTab] = useState<Tab>("open");
   const addCommentTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -604,7 +609,7 @@ function CommentCard({
           )}
         </div>
       )}
-      {threadsEnabled && !c.anchor_metadata && (
+      {threadsEnabled && isFileComment(c) && (
         <CommentThread
           comment={c}
           onSelect={onClick}
