@@ -3960,6 +3960,7 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
 async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
     tmp_path: Path,
     status_code: int | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Auth and server failures are not reported as missing agents.
 
@@ -3969,6 +3970,14 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
     :returns: None.
     """
 
+    attempts = 0
+    sleeps: list[float] = []
+
+    async def pause(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(http_retry, "_sleep", pause)
+
     def _handler(request: httpx.Request) -> httpx.Response:
         """
         Return the parametrized server failure.
@@ -3976,6 +3985,8 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
         :param request: Incoming mocked HTTP request.
         :returns: A response with ``status_code``.
         """
+        nonlocal attempts
+        attempts += 1
         assert request.url.path == "/v1/sessions/conv_test/agent/contents"
         if status_code is None:
             raise httpx.ConnectError("connection unavailable", request=request)
@@ -3991,9 +4002,10 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
             )
 
     message = str(exc_info.value)
-    assert isinstance(exc_info.value, AgentSpecFetchError) is (
-        status_code is None or status_code == 499 or status_code >= 500
-    )
+    transient = status_code is None or status_code == 499 or status_code >= 500
+    assert attempts == (4 if transient else 1)
+    assert sleeps == ([0.5, 1.0, 2.0] if transient else [])
+    assert isinstance(exc_info.value, AgentSpecFetchError) is transient
     if status_code is None:
         assert isinstance(exc_info.value.__cause__, httpx.ConnectError)
     else:
