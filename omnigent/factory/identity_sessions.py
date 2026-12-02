@@ -25,7 +25,6 @@ from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.identity_store import ProjectIdentity, api_identity_id
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import FactoryRuntime, IdentitySessionLive
-from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.schemas import ProjectSessionCreateRequest
 
 _ID_MAX_CHARS = 64
@@ -110,7 +109,9 @@ async def start_identity_session(
 
 def create_identity_session_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
-    owner = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_OWNER))]
+    # Starting is owner-only by projects.user_id, which the service checks, so a Manager
+    # is refused with 403 like anyone else who can see the project.
+    owner = Annotated[FactoryCaller, Depends(gate(access))]
 
     @router.post("/projects/{project_id}/identities/{identity_id}/session")
     async def start_session(
