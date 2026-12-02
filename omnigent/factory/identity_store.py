@@ -195,7 +195,11 @@ def _overrides(overrides: Mapping[str, Any]) -> str | None:
 
 def _owner_only_changes(before: str | None, after: str | None) -> list[str]:
     old, new = _stored_overrides(before), _stored_overrides(after)
-    return sorted(key for key in OWNER_ONLY_OVERRIDE_KEYS if old.get(key) != new.get(key))
+    return sorted(
+        key
+        for key in OWNER_ONLY_OVERRIDE_KEYS
+        if json.dumps(old.get(key), sort_keys=True) != json.dumps(new.get(key), sort_keys=True)
+    )
 
 
 def _require_owner_in_person(
