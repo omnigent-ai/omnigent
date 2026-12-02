@@ -1413,39 +1413,14 @@ const PAGE_SCRIPT = `
     );
     return busy.has("inv:" + changeId) || pending;
   }
-  // Re-reads the change's linked tasks from storage: the cached task snapshot can lag
-  // a question the loop just created, and the dismissal must not hide it.
-  async function storedWaitingLinked(changeId) {
-    let cursor;
-    const waiting = [];
-    for (let pages = 0; pages < 10; pages++) {
-      const page = await cols.tasks.list(cursor ? { limit: 100, cursor } : { limit: 100 });
-      for (const doc of page.items || []) {
-        const t = doc.value || {};
-        if (t.change_id !== changeId || !NEEDS.includes(t.status) || t.response) continue;
-        const sent = sentAnswers.get(doc.id);
-        if (sent && sent.question === taskQuestion(t)) continue;
-        waiting.push(doc);
-      }
-      if (!page.nextCursor) break;
-      cursor = page.nextCursor;
-    }
-    return waiting;
-  }
-  // Every triage precondition, re-checked inside each mutation attempt so a Retry
-  // cannot bypass what the buttons check.
+  // Triage preconditions, re-checked inside each mutation attempt so a Retry cannot
+  // bypass what the buttons check. Open questions are not a blocker: triaging a
+  // change withdraws them.
   function triageBlockReason(changeId) {
     const ch = store.changes.get(changeId);
     if (!ch || ch.value.status !== "new") return "This change was already triaged.";
-    if (linkedWaiting(changeId).length > 0) return "Answer or reject its open task first.";
     if (investigationBusy(changeId) || triageAnswerBusy(changeId)) return "An action for this change is still in flight.";
     return null;
-  }
-  // Runs inside each triage attempt, right before the conditional write.
-  async function assertTriageable(changeId) {
-    const reason = triageBlockReason(changeId);
-    if (reason) throw new Error(reason);
-    if ((await storedWaitingLinked(changeId)).length > 0) throw new Error("Answer or reject its open task first.");
   }
   // The person may have just answered one of the change's triage tasks; wait for that
   // answer to settle instead of triaging from the page under it.
@@ -1494,9 +1469,8 @@ const PAGE_SCRIPT = `
         // through its task, so a running worker is not contradicted from the page.
         v.status === "new" ? h("div", { class: "row", style: "margin-top:6px" },
           h("button", { type: "button", class: "primary small", "data-omnigent-requires": "action", disabled: !!triageBlockReason(ch.id) || busy.has("chg:" + ch.id) || w.value.stage !== "watching" || (!!w.value.owner_space_id && w.value.owner_space_id !== client.context.app.id), title: triageBlockReason(ch.id) || "", onclick: () => investigate(ch) }, investigationBusy(ch.id) || busy.has("inv:" + ch.id) ? "Starting…" : "Investigate"),
-          h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: !!triageBlockReason(ch.id) || busy.has("chg:" + ch.id), title: triageBlockReason(ch.id) || "", onclick: () => run("chg:" + ch.id, async () => { await assertTriageable(ch.id); await mutate("changes", ch.id, (x) => { if (x.status !== "new") return null; const reason = triageBlockReason(ch.id); if (reason) throw new Error(reason); x.status = "ignored"; x.updated_at = nowIso(); return x; }); }) }, busy.has("chg:" + ch.id) ? "Saving…" : "Ignore"),
-          h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: !!triageBlockReason(ch.id) || busy.has("chg:" + ch.id), title: triageBlockReason(ch.id) || "", onclick: () => run("chg:" + ch.id, async () => { await assertTriageable(ch.id); await mutate("changes", ch.id, (x) => { if (x.status !== "new") return null; const reason = triageBlockReason(ch.id); if (reason) throw new Error(reason); x.status = "dismissed"; x.updated_at = nowIso(); return x; }); }) }, "Dismiss"),
-          linkedWaiting(ch.id).length ? h("span", { class: "small-text sub", title: "Answer or reject its open task first" }, "Answer or reject its " + (linkedWaiting(ch.id).length === 1 ? "open task" : linkedWaiting(ch.id).length + " open tasks") + " first.") : null,
+          h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: !!triageBlockReason(ch.id) || busy.has("chg:" + ch.id), title: triageBlockReason(ch.id) || "", onclick: () => run("chg:" + ch.id, () => mutate("changes", ch.id, (x) => { if (x.status !== "new") return null; const reason = triageBlockReason(ch.id); if (reason) throw new Error(reason); x.status = "ignored"; x.updated_at = nowIso(); return x; })) }, busy.has("chg:" + ch.id) ? "Saving…" : "Ignore"),
+          ui.confirm === "dismiss:" + ch.id ? confirm("Dismiss this change? This also withdraws its " + (linkedWaiting(ch.id).length === 1 ? "1 open question" : linkedWaiting(ch.id).length + " open questions") + " and approvals.", "Dismiss", () => run("chg:" + ch.id, () => mutate("changes", ch.id, (x) => { if (x.status !== "new") return null; const reason = triageBlockReason(ch.id); if (reason) throw new Error(reason); x.status = "dismissed"; x.updated_at = nowIso(); return x; })), busy.has("chg:" + ch.id)) : h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: !!triageBlockReason(ch.id) || busy.has("chg:" + ch.id), title: triageBlockReason(ch.id) || "", onclick: () => { ui.confirm = "dismiss:" + ch.id; scheduleRender(); } }, "Dismiss"),
           (w.value.stage !== "watching" || (w.value.owner_space_id && w.value.owner_space_id !== client.context.app.id)) ? h("span", { class: "small-text sub", title: "Resume the watch to investigate" }, "Resume the watch to investigate.") : null) : null,
         errLine("inv:" + ch.id), errLine("chg:" + ch.id), errLine("chg:" + ch.id + ":d"));
     };
@@ -1525,7 +1499,7 @@ const PAGE_SCRIPT = `
   }
   async function respondTask(t, decision, text) {
     if (changeTriaged(t)) {
-      errs.set("resp:" + t.id, { message: "This change was already triaged; its question is closed." });
+      errs.set("resp:" + t.id, { message: "Its record was dismissed; the question was withdrawn." });
       scheduleRender();
       return;
     }
@@ -1615,7 +1589,7 @@ export const KPI_KEEPER_GUIDE = [
   "",
   "- `watches`: at most one record (rule `one_watch`); this is the watch. `metric`, `feasibility` and `plan` as above; `feedback` (kinds feedback, go and context from the person, agent from you; keep at most 50, trimming or shortening as needed to fit the whole serialized UTF-8 record within 26,624 bytes, leaving room in the 30,720-byte rule guard), `evidence` (sessions that motivated it), `status_note` (a one-line live status), `owner_session_id` and `owner_space_id`, `series_timer_id` (the pass timer) and `stall_timer_id` (the stall check's timer).",
   "- `suggestions`: candidate KPIs from `scan_kpis`. Set `status` explicitly: `open`, `picked`, `dismissed`, or `saved` (restored; does not count as open). At most 30 open and 100 total; delete the oldest dismissed before scanning, retaining the rest for deduplication.",
-  "- `changes`: one record per detected change (never a second for a shift an open or `investigating` record already covers). Required fields: `watch_id`, `title`, `status`, `detected_at` (when), `value` and `previous` with `delta` (size and direction; the sign gives it), `causes` (at most 10 candidates found in the correlation window: kind `deploy`, `flag`, `traffic` or `other`, title, when, and short evidence), `findings`, `proposed_fix`, `session_id` (the investigation session), `updated_at`. `status` is `new` until triaged, `investigating` while a worker runs, then `explained`; `ignored` and `dismissed` are set only by the person's answer or the page's buttons. The page refuses triage while it can see an open question, re-reading the linked tasks from storage right before writing; a question that races with a dismissal is retired with a reason, never left waiting invisibly. The page hides such a task once the change is triaged, and answering it does no work.",
+  "- `changes`: one record per detected change (never a second for a shift an open or `investigating` record already covers). Required fields: `watch_id`, `title`, `status`, `detected_at` (when), `value` and `previous` with `delta` (size and direction; the sign gives it), `causes` (at most 10 candidates found in the correlation window: kind `deploy`, `flag`, `traffic` or `other`, title, when, and short evidence), `findings`, `proposed_fix`, `session_id` (the investigation session), `updated_at`. `status` is `new` until triaged, `investigating` while a worker runs, then `explained`; `ignored` and `dismissed` are set only by the person's answer or the page's buttons. Triaging a change withdraws its open questions and approvals: the page hides them from Waiting on you and refuses to answer them, and nothing waits on a dismissed change. The Dismiss confirmation names the withdrawn count, informationally.",
   "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. A `needs_input` task with options such as investigate, a known cause, or ignore is how the person triages. Link one to its change with `change_id`, and set `session_id` to the session doing the work.",
   "- `series`: exactly one per watch. `points` are the passes in order: `{at, value, label, env, note, change_id}`, where `env` says where the reading came from and `change_id` links a point to its change.",
   "",
@@ -1633,7 +1607,7 @@ export const KPI_KEEPER_GUIDE = [
   "1. On Go or Resume, the owning space session starts a child loop session (sys_session_create) and sets, in this session and not the loop, the pass timer (sys_timer_set, `seconds` = the plan's interval_s, `repeat` true; save the ID in `series_timer_id`) and the hourly stall check.",
   "2. Each pass: read the metric where it lives and append a point with `at`, `value`, `env` and a short `label`. If the read fails, record that in `status_note`, leave the series alone, and try again next pass; never fabricate or estimate a point.",
   "3. Run the plan's detection rule against the new point: outside the noise band, or SLO burn. Confirm a detection against the rule's repeat requirement before recording it. On a confirmed change, create one `changes` record: `detected_at`, `value`, `previous`, `delta`, and the candidate causes found in the correlation window (deploys, flag ramps, traffic shifts), one line of evidence each.",
-  '4. Create a `needs_input` task for the new change with options such as investigate, a known cause, or ignore. After creating or reopening a task linked to a change, re-read the change: if it is now triaged, retire the new task (`skipped`, with a short reason such as "its change was triaged") instead of leaving it waiting — this closes the window between the page\'s own re-read and its write. When the loop sees an `ignored` or `dismissed` change, it stops the related `todo` or `running` work: mark the tasks `skipped` with a short reason.',
+  '4. Create a `needs_input` task for the new change with options such as investigate, a known cause, or ignore. Triaging a change withdraws its open questions and approvals: when the loop sees an `ignored` or `dismissed` change, it marks that change\'s unanswered, `todo` and `running` tasks `skipped` with the reason "withdrawn: its change was dismissed", stops their workers, and never acts on an approval for it — a rollback or flag change above all. After creating or reopening a task linked to a change, re-read the change: if it is now triaged, mark the task `skipped` with the same reason.',
   "5. Keep `status_note`, task statuses and `updated_at` current, so the page shows what is happening now.",
   "",
   "## Investigating a change",
@@ -1979,13 +1953,13 @@ export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         "`new`, `evaluating`, `planned` or `not_feasible` and no `owner_session_id`, the receiving space " +
         "session handles this answer itself; no owner or loop is required. Otherwise compare this session ID " +
         "to owner_session_id and follow the guide's owner and child-loop checks. If the task's change is " +
-        "`ignored` or `dismissed`, do no work: report `done` that the change was already triaged. If refused, do not " +
+        "`ignored` or `dismissed`, do no work: report `done` that it was triaged and its questions withdrawn. If refused, do not " +
         "act or cancel timers; remove only a response whose nonempty response.answer_id equals " +
-        "params.answer_id, using `if_version`; re-read on conflict and leave other responses alone. Then report `done` that " +
+        "params.answer_id (`if_version`; re-read on conflict), and leave other responses alone. Then report `done` that " +
         "only the person who started the watch can answer. Reject when one asked_at is present and the other is not, " +
         "when both differ, or when a supplied question digest differs; with both timestamps absent, require " +
-        "params.question to match the digest in the guide. Leave the task waiting and report `done`. For pre-start if " +
-        "params.answer_id is missing, do not act. Before forwarding or acting, if the task waits without a response, " +
+        "params.question to match the digest in the guide. Leave the task waiting and report `done`. For pre-start, a missing " +
+        "params.answer_id means do not act. Before forwarding or acting, if the task waits without a response, " +
         "write decision, text and answer_id via sys_space_records with `if_version` (SDK `ifVersion`); re-read on " +
         "conflict. Act only if nonempty response.answer_id equals params.answer_id, or after Go a legacy response " +
         "has no answer_id and its decision and text match. Otherwise report `done`: 'That question was already answered.' " +

@@ -1747,9 +1747,11 @@ its discoverability.
   creates a space where a person picks a KPI, reviews the watch plan, and starts
   the watch with **Go**. **Watch this** picks a suggestion, **Measure now**
   requests one pass, and a change card's **Investigate** opens an investigation
-  while **Ignore** and **Dismiss** triage it without one; a change being
-  investigated offers neither until it settles, and neither is offered while the
-  change still has an unanswered task. **See an example watch** opens made-up
+  (its **Open investigation** link returns to the worker session) while
+  **Ignore** and **Dismiss** triage it; **Dismiss** confirms that it withdraws
+  the change's open questions, and a triaged change's tasks leave **Waiting on
+  you** and cannot be answered. The chart's **Table**/**Chart** switch flips
+  between the plot and the pass list. **See an example watch** opens made-up
   data in the picker, and **Back to picking a KPI** returns from it. Before
   starting, **Pick a different KPI** → **Discard** removes the KPI and its plan
   and puts a picked suggestion back as **Saved** in the picker; a not-workable

@@ -470,6 +470,14 @@ describe("kpi keeper template", () => {
     expect((requests[0].params as { request_id: string }).request_id).not.toBe(
       (requests[1].params as { request_id: string }).request_id,
     );
+    for (const request of requests) {
+      expect(request.action).toBe("revise_plan");
+      expect(request.params).toMatchObject({
+        feedback: "Repeat every 6 hours instead",
+        watch_id: "w1",
+        plan_revision: 1,
+      });
+    }
     // The second, identical note was not appended.
     expect(writes).toHaveLength(1);
   });
@@ -583,25 +591,34 @@ describe("kpi keeper template", () => {
     const dismissGate = new Promise<void>((resolve) => {
       releaseDismiss = resolve;
     });
-    const { load, writes, requests, failing, ready, collection, listeners, deliverActions } =
-      startKeeper({
-        replaceHook: async (name, id, value, replace, options) => {
-          if (
-            name === "changes" &&
-            id === "r2" &&
-            (value as { status?: string }).status === "dismissed"
-          ) {
-            await dismissGate;
-          }
-          return replace(id, value, options);
-        },
-      });
+    const { load, writes, requests, failing, ready, deliverActions } = startKeeper({
+      replaceHook: async (name, id, value, replace, options) => {
+        if (
+          name === "changes" &&
+          id === "r2" &&
+          (value as { status?: string }).status === "dismissed"
+        ) {
+          await dismissGate;
+        }
+        return replace(id, value, options);
+      },
+    });
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       watches: { w1: WATCHING },
       changes: {
         r1: NEW_CHANGE,
         r2: { ...NEW_CHANGE, title: "Error rate dipped below the band", delta: -0.4, value: 0.9 },
+      },
+      tasks: {
+        t2: {
+          watch_id: "w1",
+          change_id: "r2",
+          title: "How should the dip be triaged?",
+          kind: "investigate",
+          status: "needs_input",
+          ask: "Investigate the dip, a known cause, or ignore it?",
+        },
       },
     });
     await waitFor(() => expect(button("Ignore")).toBeDefined());
@@ -638,43 +655,12 @@ describe("kpi keeper template", () => {
     deliverActions([{ id: "a2", action: "investigate_change", status: "done" }]);
     await waitFor(() => expectDisabled("r2", "Dismiss", false));
     expectDisabled("r1", "Ignore", false);
-    // The first triage write fails; Retry appears while nothing has been written.
+    // The first triage write fails; Retry appears while nothing has been written, and
+    // the retry re-checks that the change is still untriaged before writing.
     failing.changes = 1;
     button("Ignore")?.click();
     await waitFor(() => expect(button("Retry")).toBeDefined());
     expect(writes).toHaveLength(0);
-    // A linked, unanswered task arrives: Retry must re-check the triage guards too.
-    const linked = await collection("tasks").create(
-      {
-        watch_id: "w1",
-        change_id: "r1",
-        title: "How should this change be triaged?",
-        kind: "investigate",
-        status: "needs_input",
-        ask: "Investigate this change, a known cause, or ignore it?",
-      },
-      { id: "t1" },
-    );
-    listeners.tasks?.({ status: "live", items: [linked], nextCursor: null } as never);
-    writes.splice(0); // the test's own task write is not the page's doing
-    await waitFor(() => expectDisabled("r1", "Ignore", true));
-    expectDisabled("r1", "Dismiss", true);
-    button("Retry")?.click();
-    await waitFor(() =>
-      expect(document.body.textContent).toContain("Answer or reject its open task first."),
-    );
-    await new Promise((resolve) => {
-      setTimeout(resolve, 50);
-    });
-    expect(writes).toHaveLength(0);
-    // Resolving the task (not unlinking it) unblocks the retry, which then succeeds.
-    const skipped = await collection("tasks").replace("t1", {
-      ...(linked.value as Record<string, unknown>),
-      status: "skipped",
-    });
-    listeners.tasks?.({ status: "live", items: [skipped], nextCursor: null } as never);
-    writes.splice(0);
-    await waitFor(() => expectDisabled("r1", "Ignore", false));
     button("Retry")?.click();
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0]).toMatchObject({
@@ -683,18 +669,26 @@ describe("kpi keeper template", () => {
       value: { status: "ignored" },
     });
     expect(requests).toHaveLength(2); // only the two investigations were requested
-    // One triage write at a time: a pending dismissal keeps the sibling control off.
-    const dismiss = [...document.querySelectorAll("button")].find(
-      (candidate) => candidate.textContent?.trim() === "Dismiss",
-    ) as HTMLButtonElement;
-    dismiss.click();
-    // While the dismissal write is in flight the change's other control is locked.
+    // Dismissing withdraws the change's open questions, after a confirmation that
+    // says so; while its write is in flight the sibling control is locked.
+    const dismissCount = 1;
+    await waitFor(() => expect(changeButton("r2", "Dismiss")).toBeDefined());
+    changeButton("r2", "Dismiss")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "Dismiss this change? This also withdraws its " +
+          (dismissCount === 1 ? "1 open question" : dismissCount + " open questions") +
+          " and approvals.",
+      ),
+    );
+    expect(requests).toHaveLength(2); // opening the confirmation sends nothing
+    button("Dismiss")?.click();
     await waitFor(() => expect(changeButton("r2", "Saving…")).toBeDefined());
     expect(changeButton("r2", "Investigate")?.disabled).toBe(true);
     await new Promise((resolve) => {
       setTimeout(resolve, 50);
     });
-    expect(writes).toHaveLength(1);
+    expect(writes).toHaveLength(1); // the gated dismissal write is still pending
     releaseDismiss();
     await waitFor(() => expect(writes).toHaveLength(2));
     expect(writes[1]).toMatchObject({
@@ -767,48 +761,43 @@ describe("kpi keeper template", () => {
     expect(writes.slice(2)).toHaveLength(0);
   });
 
-  it("refuses triage while the change still has a linked waiting task", async () => {
-    const { load, writes, requests, ready, collection, listeners, pages } = startKeeper();
+  it("withdraws a triaged change's open questions and approvals", async () => {
+    const { load, writes, requests, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
-    await load({ watches: { w1: WATCHING }, changes: { r1: NEW_CHANGE } });
-    const linkedTask = {
-      watch_id: "w1",
-      change_id: "r1",
-      title: "Roll back the checkout deploy",
-      kind: "rollback",
-      status: "needs_approval",
-      ask: "Roll back yesterday's deploy?",
-    };
-    // A question is created in storage without a snapshot, so the page's cached task
-    // view does not know it when triage is confirmed.
-    const created = await collection("tasks").create(linkedTask, { id: "t1" });
-    pages.tasks = { "": { items: [created], nextCursor: null } };
-    writes.splice(0); // the test's own task write is not the page's doing
-    await waitFor(() => expect(button("Dismiss")).toBeDefined());
-    button("Dismiss")?.click();
-    // The mutation's storage re-read finds the question and refuses the dismissal.
-    await waitFor(() =>
-      expect(document.body.textContent).toContain("Answer or reject its open task first."),
-    );
-    await new Promise((resolve) => {
-      setTimeout(resolve, 50);
+    await load({
+      watches: { w1: WATCHING },
+      changes: { r1: NEW_CHANGE },
+      tasks: {
+        t1: {
+          watch_id: "w1",
+          change_id: "r1",
+          title: "How should this change be triaged?",
+          kind: "investigate",
+          status: "needs_input",
+          ask: "Investigate this change, a known cause, or ignore it?",
+          options: ["Investigate", "Ignore it"],
+        },
+        t2: {
+          watch_id: "w1",
+          change_id: "r1",
+          title: "Roll back the checkout deploy",
+          kind: "rollback",
+          status: "needs_approval",
+          ask: "Roll back yesterday's deploy?",
+        },
+      },
     });
-    expect(writes).toHaveLength(0);
-    // Once the question reaches the page it stays visible and answerable, never
-    // hidden by a triaged parent.
-    listeners.tasks?.({ status: "live", items: [created], nextCursor: null } as never);
+    await waitFor(() => expect(button("Dismiss")).toBeDefined());
+    expect(button("Approve")).toBeDefined();
+    expect(button("Investigate")).toBeDefined();
+    // The confirmation says what the dismissal withdraws; the count is informational.
+    button("Dismiss")?.click();
     await waitFor(() =>
-      expect(document.querySelector('section[aria-label="Waiting on you"]')).not.toBeNull(),
+      expect(document.body.textContent).toContain(
+        "Dismiss this change? This also withdraws its 2 open questions and approvals.",
+      ),
     );
-    expect(button("Approve")?.disabled).toBe(false);
-    // The pending approval is retired first; then the dismissal goes through and
-    // retires the question: it leaves Waiting on you and cannot be answered.
-    const skipped = await collection("tasks").replace("t1", { ...linkedTask, status: "skipped" });
-    expect(skipped.value).toMatchObject({ change_id: "r1", status: "skipped" });
-    pages.tasks = { "": { items: [skipped], nextCursor: null } };
-    listeners.tasks?.({ status: "live", items: [skipped], nextCursor: null } as never);
-    await waitFor(() => expect(button("Dismiss")?.disabled).toBe(false));
-    writes.splice(0); // the test's own skip write is not the page's doing
+    expect(requests).toHaveLength(0); // opening the confirmation sends nothing
     button("Dismiss")?.click();
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0]).toMatchObject({
@@ -816,10 +805,14 @@ describe("kpi keeper template", () => {
       id: "r1",
       value: { status: "dismissed" },
     });
+    // Both tasks leave Waiting on you with the change, and neither can be answered.
     await waitFor(() =>
       expect(document.querySelector('section[aria-label="Waiting on you"]')).toBeNull(),
     );
     expect(button("Approve")).toBeUndefined();
+    expect(button("Investigate")).toBeUndefined();
+    const answer = button("Ignore it") as HTMLButtonElement | undefined;
+    expect(answer).toBeUndefined();
     expect(requests).toHaveLength(0);
   });
 
@@ -971,10 +964,11 @@ describe("kpi keeper template", () => {
       await waitFor(() => expect(button(clicks[0])).toBeDefined());
       button(clicks[0])?.click();
       if (clicks.length > 1) {
-        // The first click only opened the confirmation.
+        // The first click only opened the confirmation, which sends no request.
         await waitFor(() =>
           expect(document.body.textContent).toContain("Stop the watch and wrap up?"),
         );
+        expect(requests).toHaveLength(0);
         button(clicks[1])?.click();
       }
       await waitFor(() => expect(requests).toHaveLength(1));
@@ -1313,7 +1307,7 @@ describe("kpi keeper revision", () => {
     expect(action).toMatch(/task ID and answer to the loop session/);
     expect(action).toMatch(/loop relays it to the worker/);
     expect(action).toMatch(/task's change is\s+`ignored` or `dismissed`[^.]*do no work/);
-    expect(action).toMatch(/already triaged/);
+    expect(action).toMatch(/triaged and its questions withdrawn/);
     expect(action).toMatch(/Do not send directly to the task's session/);
     expect(action).toMatch(/ifVersion/);
     expect(KPI_KEEPER_TASK_SCHEMA.properties.response.properties.answer_id).toEqual({
@@ -1326,14 +1320,10 @@ describe("kpi keeper revision", () => {
     expect(guide).toMatch(/owner_session_id[^.]*owner_space_id[^.]*using `if_version`/i);
     expect(guide).toMatch(/never message the source loop/i);
     expect(guide).toMatch(/not server-enforced/i);
-    expect(guide).toMatch(/stops the related `todo` or `running` work/);
-    expect(guide).toMatch(/answering it does no work/);
-    expect(guide).toMatch(/re-reading the linked tasks from storage right before writing/);
-    expect(guide).toMatch(
-      /a question that races with a dismissal is retired with a reason, never left waiting invisibly/,
-    );
-    expect(guide).toMatch(
-      /re-read the change: if it is now triaged, retire the new task[^.]*closes the window/,
-    );
+    expect(guide).toMatch(/marks that change's unanswered, `todo` and `running` tasks `skipped`/);
+    expect(guide).toMatch(/nothing waits on a dismissed change/);
+    expect(guide).toMatch(/Triaging a change withdraws its open questions and approvals/);
+    expect(guide).toMatch(/The Dismiss confirmation names the withdrawn count/);
+    expect(guide).toMatch(/if it is now triaged, mark the task `skipped` with the same reason/);
   });
 });
