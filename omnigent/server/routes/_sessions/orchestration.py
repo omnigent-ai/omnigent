@@ -148,6 +148,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -6584,6 +6585,7 @@ async def _may_edit_side_chat_source(
 async def _recover_side_chat_runner_via_source(
     side_chat: Conversation,
     *,
+    request: Any = None,
     app_state: Any,
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
@@ -6606,6 +6608,8 @@ async def _recover_side_chat_runner_via_source(
     source_id = _side_chat_source_id(side_chat)
     if source_id is None:
         return None, side_chat
+    if request is not None:
+        await require_session_scope(request, source_id)
     native_side_chat = _is_codex_native_subagent(side_chat)
     source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
     if source is None:

@@ -103,6 +103,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_events, require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -768,6 +769,7 @@ async def _resume_codex_side_chat(
             return conv
     runner_client, conv = await _recover_side_chat_runner_via_source(
         conv,
+        request=request,
         app_state=request.app.state,
         conversation_store=conversation_store,
         runner_router=runner_router,
@@ -793,6 +795,7 @@ async def _resume_codex_side_chat(
     # Parent initialization can advance its runner generation.
     runner_client, conv = await _recover_side_chat_runner_via_source(
         conv,
+        request=request,
         app_state=request.app.state,
         conversation_store=conversation_store,
         runner_router=runner_router,
@@ -857,6 +860,7 @@ async def _recover_retry_session(
     permission_store: PermissionStore | None,
 ) -> dict[str, bool | str]:
     """Recover runner/terminal readiness without creating transcript input."""
+    await require_session_scope(request, session_id)
     conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     if conv is None:
         raise _session_not_found()
@@ -880,6 +884,7 @@ async def _recover_retry_session(
         if runner_client is None:
             runner_client, conv = await _recover_side_chat_runner_via_source(
                 conv,
+                request=request,
                 app_state=request.app.state,
                 conversation_store=conversation_store,
                 runner_router=runner_router,
@@ -1221,6 +1226,9 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
+        await require_session_events(
+            request, session_id, body if isinstance(body, list) else [body]
+        )
         with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
                 if not body:
@@ -1411,7 +1419,11 @@ def register_events_routes(
         return sources
 
     async def _store_reported_pull_requests(
-        session_id: str, conv: Conversation, user_id: str | None, body: SessionEventInput
+        request: Any,
+        session_id: str,
+        conv: Conversation,
+        user_id: str | None,
+        body: SessionEventInput,
     ) -> None:
         """Merge the PRs a runner discovered; the runner retries until this succeeds.
 
@@ -1423,6 +1435,8 @@ def register_events_routes(
         if not reports:
             return
         targets = [session_id, *await _editable_side_chat_sources(user_id, conv)]
+        for target_id in targets:
+            await require_session_scope(request, target_id)
         for target_id in targets:
             try:
                 await asyncio.to_thread(pull_request_store.apply_report, target_id, reports)
@@ -1531,6 +1545,7 @@ def register_events_routes(
             control and internal transient events.
         :raises OmnigentError: 404 if no session exists.
         """
+        await require_session_events(request, session_id, [body])
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
         start_fire_stage("owner_authorization", session_id=session_id)
@@ -3274,7 +3289,7 @@ def register_events_routes(
             _publish_mcp_startup(session_id, mcp_servers)
             return {"queued": False}
         if body.type == _EXTERNAL_PULL_REQUESTS_TYPE:
-            await _store_reported_pull_requests(session_id, conv, user_id, body)
+            await _store_reported_pull_requests(request, session_id, conv, user_id, body)
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_USAGE_TYPE:
             # Persist the harness-reported cumulative usage so the
@@ -3529,6 +3544,7 @@ def register_events_routes(
             try:
                 runner_client, conv = await _recover_side_chat_runner_via_source(
                     conv,
+                    request=request,
                     app_state=request.app.state,
                     conversation_store=conversation_store,
                     runner_router=runner_router,

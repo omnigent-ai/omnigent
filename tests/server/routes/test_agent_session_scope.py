@@ -155,12 +155,10 @@ def _token_only(headers: dict[str, str]) -> dict[str, str]:
     return {key: value for key, value in headers.items() if key != ORCHESTRATION_SOURCE_HEADER}
 
 
-async def test_with_factory_on_a_token_for_a_runner_hosting_two_projects_reaches_neither(
+async def test_with_factory_on_a_multi_project_runner_reaches_its_hosted_sessions(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    """A runner token alone speaks for every session on its runner. Each of those sessions
-    refuses the other project's sessions, so both projects are refused. With the source
-    header, the agent still reaches its own project."""
+    """Infrastructure retains hosted access; other targets satisfy every origin."""
     _set_factory(multi_user_app, True)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
@@ -168,7 +166,7 @@ async def test_with_factory_on_a_token_for_a_runner_hosting_two_projects_reaches
     _bind_runner(db_uri, alice["other_session"])
     token_only = _token_only(alice["agent"])
 
-    filed = {alice["own_session"], alice["other_session"], alice["other_child"]}
+    filed = {alice["own_session"], alice["other_child"]}
     for session_id in filed:
         response = await client.get(f"/v1/sessions/{session_id}", headers=token_only)
         assert response.status_code == 404, (session_id, response.text)
@@ -177,6 +175,7 @@ async def test_with_factory_on_a_token_for_a_runner_hosting_two_projects_reaches
     seen = _listed(await client.get(_LIST, headers=token_only))
     assert alice["unfiled"] in seen
     assert not filed & seen
+    assert alice["other_session"] in seen
     own = await client.get(f"/v1/sessions/{alice['own_session']}", headers=alice["agent"])
     assert own.status_code == 200, own.text
 

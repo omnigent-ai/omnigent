@@ -22,6 +22,7 @@ from omnigent.entities import CompactionData, NewConversationItem, parse_item_da
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access, require_user
@@ -516,6 +517,7 @@ def create_imports_router(
             body.external_session_id,
         )
         if existing is not None:
+            await require_session_scope(request, existing.id)
             await require_access(
                 user_id,
                 existing.id,
@@ -531,6 +533,14 @@ def create_imports_router(
                     code=ErrorCode.CONFLICT,
                 )
 
+        if agent_scope_enabled(request):
+            body.project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                existing.id if existing is not None else None,
+                body.project_id,
+                "project_id" in body.model_fields_set,
+            )
         session_id, _title = await _persist_import(
             source=body.source,
             external_session_id=body.external_session_id,
@@ -585,6 +595,7 @@ def create_imports_router(
         counts: dict[str, int],
         failures: list[ImportFailureRef],
         request_headers: Mapping[str, str],
+        project_id: str | None = None,
     ) -> AsyncIterator[ImportedSessionRef]:
         """Import the host's requested sessions, one at a time.
 
@@ -673,6 +684,7 @@ def create_imports_router(
                     workspace=workspace if isinstance(workspace, str) else None,
                     user_id=user_id,
                     native_title=native_title if isinstance(native_title, str) else None,
+                    project_id=project_id,
                     host_id=body.host_id,
                     archived=session.get("archived") is True,
                     request_headers=request_headers,
@@ -737,13 +749,22 @@ def create_imports_router(
         mid-stream this raises after the sessions read so far are already
         committed; a retry is idempotent (they come back as already-imported).
         """
+        project_id = None
+        if agent_scope_enabled(request):
+            project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                None,
+                None,
+                False,
+            )
         user_id, host_conn = _resolve_import_target(request, body)
         counts: dict[str, int] = {}
         sessions: list[ImportedSessionRef] = []
         failures: list[ImportFailureRef] = []
         try:
             async for ref in _import_local_core(
-                body, user_id, host_conn, counts, failures, request.headers
+                body, user_id, host_conn, counts, failures, request.headers, project_id
             ):
                 sessions.append(ref)
         except OmnigentError as exc:
@@ -791,6 +812,15 @@ def create_imports_router(
         retry is idempotent). Request validation still fails ahead of the stream
         with the usual HTTP error.
         """
+        project_id = None
+        if agent_scope_enabled(request):
+            project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                None,
+                None,
+                False,
+            )
         user_id, host_conn = _resolve_import_target(request, body)
 
         async def _events() -> AsyncIterator[bytes]:
@@ -799,7 +829,7 @@ def create_imports_router(
             error: tuple[str, str] | None = None
             try:
                 async for ref in _import_local_core(
-                    body, user_id, host_conn, counts, failures, request.headers
+                    body, user_id, host_conn, counts, failures, request.headers, project_id
                 ):
                     yield _import_event_line(
                         {"event": "session", "session_id": ref.session_id, "title": ref.title}

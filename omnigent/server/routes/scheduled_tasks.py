@@ -44,6 +44,7 @@ from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runtime import pending_elicitations
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
@@ -1019,6 +1020,7 @@ def create_scheduled_tasks_router(
         from omnigent.server.scheduled.fire import continued_session_problem
 
         assert task.session_id is not None
+        await require_session_scope(request, task.session_id)
         conv = await asyncio.to_thread(conversation_store.get_conversation, task.session_id)
         problem = await continued_session_problem(
             task,
@@ -1612,6 +1614,7 @@ def create_scheduled_tasks_router(
                     host_id = picked.host_id
             else:
                 if body.source_session_id is not None:
+                    await require_session_scope(request, body.source_session_id, "read")
                     source, source_up_to = await _require_source_session(
                         body.source_session_id,
                         owner,
@@ -2192,6 +2195,8 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
+        if task.session_id:
+            await require_session_scope(request, task.session_id)
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
             scheduler = _scheduler(request)
             if scheduler is None:
