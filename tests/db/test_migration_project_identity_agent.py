@@ -4,13 +4,12 @@ from collections.abc import Iterator
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 
 from omnigent.db.db_models import SqlProjectIdentity, Uuid16
 from omnigent.db.utils import _get_current_db_revision, get_or_create_engine
-from tests.db.test_migration_beta_events_purge_index import _migrate
+from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "130b0e8d0e13"
 _REVISION = "84d572255c16"
@@ -21,7 +20,7 @@ _TABLE = "project_identities"
 def engine(db_uri: str) -> Iterator[sa.Engine]:
     database = get_or_create_engine(db_uri)
     yield database
-    _migrate(db_uri, database, command.upgrade, "head")
+    _migrate_on_one_connection(database, "head")
 
 
 def test_model_agent_reference_is_plain_nullable_uuid() -> None:
@@ -50,10 +49,10 @@ def test_upgrade_preserves_rows_and_appends_only_agent_id(db_uri: str, engine: s
                 "created_at": 1,
             },
         )
-    _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
+    _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
     before = sa.inspect(engine).get_columns(_TABLE)
     indexes = sa.inspect(engine).get_indexes(_TABLE)
-    _migrate(db_uri, engine, command.upgrade, _REVISION)
+    _migrate_on_one_connection(engine, _REVISION)
     inspector = sa.inspect(engine)
     after = inspector.get_columns(_TABLE)
     assert [column["name"] for column in after] == [column["name"] for column in before] + [
@@ -66,7 +65,7 @@ def test_upgrade_preserves_rows_and_appends_only_agent_id(db_uri: str, engine: s
         assert connection.execute(sa.select(table.c.agent_id)).scalar_one() is None
         connection.execute(table.update().values(agent_id="c" * 32))
         assert connection.execute(sa.select(table.c.agent_id)).scalar_one() == "c" * 32
-    _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
+    _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
     with engine.connect() as connection:
         assert connection.execute(sa.text(f"SELECT count(*) FROM {_TABLE}")).scalar_one() == 1
 
@@ -75,10 +74,22 @@ def test_upgrade_preserves_rows_and_appends_only_agent_id(db_uri: str, engine: s
 def test_retry_after_failed_version_stamp(
     db_uri: str, engine: sa.Engine, monkeypatch: pytest.MonkeyPatch, direction: str
 ) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            SqlProjectIdentity.__table__.insert(),
+            {
+                "workspace_id": 0,
+                "project_id": "a" * 32,
+                "id": "b" * 32,
+                "name": "Reviewer",
+                "instructions": "Keep these instructions",
+                "created_at": 1,
+            },
+        )
     upgrading = direction == "upgrade"
     start, target = (_PREVIOUS, _REVISION) if upgrading else (_REVISION, _PREVIOUS)
-    _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
-    _migrate(db_uri, engine, command.upgrade, start)
+    _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
+    _migrate_on_one_connection(engine, start)
 
     def fail_stamp(*args: object, **kwargs: object) -> None:
         raise RuntimeError("version stamp interrupted")
@@ -86,14 +97,35 @@ def test_retry_after_failed_version_stamp(
     with monkeypatch.context() as patch:
         patch.setattr(HeadMaintainer, "update_to_step", fail_stamp)
         with pytest.raises(RuntimeError, match="version stamp interrupted"):
-            _migrate(db_uri, engine, getattr(command, direction), target)
+            _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+    if not upgrading and engine.dialect.name == "sqlite":
+        inspector = sa.inspect(engine)
+        assert "agent_id" in {column["name"] for column in inspector.get_columns(_TABLE)}
+        assert f"_alembic_tmp_{_TABLE}" not in inspector.get_table_names()
     assert _get_current_db_revision(engine) == start
-    _migrate(db_uri, engine, getattr(command, direction), target)
+    _migrate_on_one_connection(engine, target, downgrade=not upgrading)
     assert _get_current_db_revision(engine) == target
     assert (
         any(column["name"] == "agent_id" for column in sa.inspect(engine).get_columns(_TABLE))
         == upgrading
     )
+
+    if not upgrading:
+        # Model a committed schema change whose version stamp was not saved.
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "UPDATE alembic_version SET version_num = :start WHERE version_num = :target"
+                ),
+                {"start": start, "target": target},
+            )
+        _migrate_on_one_connection(engine, target, downgrade=True)
+        assert _get_current_db_revision(engine) == target
+    columns = SqlProjectIdentity.__table__.c
+    with engine.connect() as connection:
+        assert connection.execute(
+            sa.select(columns.name, columns.instructions, columns.created_at)
+        ).one() == ("Reviewer", "Keep these instructions", 1)
 
 
 def test_sqlite_agent_reference_has_uuid_length_check(db_uri: str, engine: sa.Engine) -> None:
