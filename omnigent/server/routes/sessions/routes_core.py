@@ -5815,7 +5815,7 @@ def register_core_routes(
                 source,
                 agent_id=base_agent.id,
                 sub_agent_name=source.sub_agent_name if continue_source else None,
-                harness_override=source.harness_override if continue_source else None,
+                harness_override=source.harness_override if copy_model_settings else None,
             )
             harness = continuation_harness or await asyncio.to_thread(
                 _resolve_harness,
