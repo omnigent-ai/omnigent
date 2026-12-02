@@ -865,7 +865,11 @@ def prewarm_detect_providers() -> None:
         except BaseException as exc:  # the future must always complete
             future.set_exception(exc)
 
-    threading.Thread(target=_run, name="ambient-detect-prewarm", daemon=True).start()
+    try:
+        threading.Thread(target=_run, name="ambient-detect-prewarm", daemon=True).start()
+    except RuntimeError as exc:
+        # A missing worker must not abort startup or strand the detection consumer.
+        future.set_exception(exc)
 
 
 def detect_providers() -> list[DetectedProvider]:
