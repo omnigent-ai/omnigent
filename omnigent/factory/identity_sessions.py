@@ -70,6 +70,9 @@ async def start_identity_session(
         raise OmnigentError(
             "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN
         )
+    await asyncio.to_thread(
+        factory.require_coordination, caller.source_session_id, "Starting identity sessions"
+    )
     project = caller.project
     found, _ = await asyncio.to_thread(_identity_to_start, factory, caller, identity_id)
     key = (current_workspace_id(), project.id, found.id)

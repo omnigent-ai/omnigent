@@ -595,6 +595,7 @@ def create_ticket(
     Filing needs Editor, as do its labels, related tickets and another stage.
     """
     require_level(caller, LEVEL_EDIT)
+    factory.require_coordination(caller.source_session_id, "Filing tickets")
     title = _text(title, "title", TITLE_MAX_CHARS)
     description = _description(description)
     stored = _labels(factory, caller.project, labels)
@@ -660,6 +661,7 @@ def update_ticket(
     stage, which counts as part of the move.
     """
     require_level(caller, LEVEL_EDIT)
+    factory.require_coordination(caller.source_session_id, "Editing tickets")
     ticket_key = parse_id(ticket_id)
     if ticket_key is None:
         raise _ticket_not_found()
@@ -860,6 +862,7 @@ def link_session(
 ) -> dict[str, Any]:
     """Link a session to a ticket, or change what it did there."""
     require_level(caller, LEVEL_EDIT)
+    factory.require_coordination(caller.source_session_id, "Linking sessions to tickets")
     if involvement is not None and len(involvement) > INVOLVEMENT_MAX_CHARS:
         raise _invalid(f"involvement can be at most {INVOLVEMENT_MAX_CHARS} characters")
     with _store_errors():
@@ -876,6 +879,7 @@ def unlink_session(
 ) -> bool:
     """Remove a session's link; returns whether there was one."""
     require_level(caller, LEVEL_EDIT)
+    factory.require_coordination(caller.source_session_id, "Unlinking sessions from tickets")
     return factory.tickets.unlink_session(caller.project.id, ticket_id, session_id)
 
 

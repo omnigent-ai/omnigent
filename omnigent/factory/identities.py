@@ -152,6 +152,7 @@ def create_identity(
 ) -> dict[str, Any]:
     """Add an identity (Manager or more); an agent's is marked as agent-created."""
     _require_level(caller, LEVEL_MANAGE, "Adding an identity")
+    factory.require_coordination(caller.source_session_id, "Adding identities")
     # Anyone else is refused the key itself by the store.
     if isinstance(agent_id, str) and _owner_in_person(caller):
         require_identity_agent(factory, caller.project, agent_id, name)
@@ -183,6 +184,7 @@ def update_identity(
     A rename keeps the identity's id, so whatever refers to it by id follows.
     """
     _require_level(caller, LEVEL_MANAGE, "Editing an identity")
+    factory.require_coordination(caller.source_session_id, "Editing identities")
     if isinstance(agent_id, str) and _owner_in_person(caller):
         current = factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:

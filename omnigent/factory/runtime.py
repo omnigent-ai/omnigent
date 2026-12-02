@@ -59,6 +59,7 @@ from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectStore
 from omnigent.stores.project_store.access import (
@@ -86,6 +87,7 @@ if TYPE_CHECKING:
     from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
+_ROLE_LINEAGE_MAX = 32
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
 PROJECT_DELETE_MAX_BATCHES = 50
@@ -533,6 +535,38 @@ class FactoryRuntime:
             "The identity session has not finished starting; retry the request",
             code=ErrorCode.CONFLICT,
         )
+
+    def require_coordination(self, source_session_id: str | None, action: str) -> None:
+        """Keep role side chats and their descendants limited to reads and comments."""
+        if source_session_id is None:
+            return
+        if self._sessions is None:
+            raise OmnigentError("Session ancestry is unavailable", code=ErrorCode.FORBIDDEN)
+        current = self._sessions.get_conversation(source_session_id)
+        seen: set[str] = set()
+        while current is not None:
+            if current.id in seen or len(seen) >= _ROLE_LINEAGE_MAX:
+                raise OmnigentError(
+                    f"{action} isn't open to a session this far down its chain",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            seen.add(current.id)
+            source_id = current.side_chat_parent_id or current.labels.get(
+                SIDE_CHAT_SOURCE_LABEL_KEY
+            )
+            if source_id:
+                source = self._sessions.get_conversation(source_id)
+                identity_id = source.labels.get(PROJECT_IDENTITY_LABEL_KEY) if source else None
+                if source is not None and source.project_id and identity_id:
+                    identity = self.identities.get_identity(source.project_id, identity_id)
+                    if identity is not None and identity.active_session_id == source.id:
+                        raise OmnigentError(
+                            f"{action} is for the role's own session, {source.id}; "
+                            "a side chat of it can read and comment. Ask that session instead",
+                            code=ErrorCode.FORBIDDEN,
+                        )
+            next_id = source_id or current.parent_conversation_id
+            current = self._sessions.get_conversation(next_id) if next_id else None
 
     def check_identity_start(
         self,

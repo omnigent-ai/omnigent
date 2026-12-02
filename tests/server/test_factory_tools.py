@@ -46,7 +46,7 @@ OWNER_IN_PERSON = ("delete", "retire", "restore", "router", "reviewer")
 def _with_tools(client: httpx.AsyncClient, db_uri: str) -> None:
     """Register the tools as the server's startup does; these test apps skip it."""
     factory = client._transport.app.state.factory
-    factory.register_tool_provider(FactoryTools(factory, SqlAlchemyConversationStore(db_uri)))
+    factory.register_tool_provider(FactoryTools(factory))
 
 
 def _session_of(headers: dict[str, str]) -> tuple[str, str]:
@@ -332,6 +332,25 @@ async def test_a_side_chat_of_a_role_reads_and_comments_but_doesnt_coordinate(
         ):
             failed, output = await _call(client, chat, name, **arguments)
             assert failed and "role's own session" in output, (session.title, name, output)
+        base = f"/v1/projects/{project_id}"
+        ticket_url = f"{base}/tickets/{ticket['id']}"
+        for method, url, body in (
+            ("POST", f"{base}/tickets", {"title": "From a side chat"}),
+            ("PATCH", ticket_url, {"title": "Renamed"}),
+            ("PUT", f"{ticket_url}/sessions/{session.id}", {}),
+            ("DELETE", f"{ticket_url}/sessions/{session.id}", None),
+            ("POST", f"{base}/identities/{identity_id}/session", {}),
+            ("POST", f"{base}/identities", {"name": "Helper"}),
+            ("PATCH", f"{base}/identities/{identity_id}", {"instructions": "Coordinate"}),
+        ):
+            refused = await client.request(method, url, json=body, headers=chat)
+            assert refused.status_code == 403, (method, url, refused.text)
+            assert "role's own session" in refused.text
+        assert (await client.get(ticket_url, headers=chat)).status_code == 200
+        comment = await client.post(
+            f"{ticket_url}/comments", json={"text": "Looks good."}, headers=chat
+        )
+        assert comment.status_code == 200, comment.text
         failed, output = await _call(client, chat, "ticket_get", ticket_id=ticket["id"])
         assert not failed, output
         failed, output = await _call(

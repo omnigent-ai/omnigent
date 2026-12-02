@@ -2721,9 +2721,7 @@ def create_app(
         )
         # Offered only to Factory sessions; the gateway asks the gate on every call.
         unregister_factory_tools = (
-            app.state.factory.register_tool_provider(
-                FactoryTools(app.state.factory, conversation_store)
-            )
+            app.state.factory.register_tool_provider(FactoryTools(app.state.factory))
             if app.state.factory is not None
             else None
         )

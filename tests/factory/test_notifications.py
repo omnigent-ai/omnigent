@@ -563,7 +563,7 @@ async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
         (lead, OWNER),
     ]
     # The Lead's tools act for the turn's user, so the Editor's turn can't start a role.
-    tools = FactoryTools(board.factory, board.conversations)
+    tools = FactoryTools(board.factory)
     session = board.conversations.get_conversation(lead)
     assert session is not None
 

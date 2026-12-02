@@ -41,14 +41,12 @@ from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
 from omnigent.server.auth import LEVEL_READ
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
-    SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 
 if TYPE_CHECKING:
     from fastapi import Request
 
     from omnigent.factory.runtime import FactoryRuntime
-    from omnigent.stores import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -56,8 +54,6 @@ _ID_MAX_CHARS = 64
 _CURSOR_MAX_CHARS = 200
 _QUERY_MAX_CHARS = 500
 _PAGE = 50
-#: How far up a session's parents and side-chat sources the role check looks.
-_LINEAGE_MAX = 32
 _SCOPE = " Works on this session's project."
 #: Paging fields the services take as keywords whether or not a call sets them.
 _PAGING = ("after", "limit")
@@ -151,17 +147,12 @@ _Run = Callable[[_Call, Any], Awaitable[Any]]
 
 @dataclass(frozen=True)
 class _Tool:
-    """A Factory tool.
-
-    :param coordination: What it does, for the refusal, when a role's side chat may
-        not; ``None`` for reads and comments.
-    """
+    """A Factory tool backed by shared application actions."""
 
     name: str
     description: str
     arguments: type[_Arguments] | type[BaseModel]
     run: _Run
-    coordination: str | None = None
 
 
 def _in_thread(action: Callable[..., Any], *names: str, **fixed: Any) -> _Run:
@@ -307,7 +298,6 @@ TOOLS: tuple[_Tool, ...] = (
         "can't be deleted." + _SCOPE,
         TicketCreate,
         _in_thread(tickets.create_ticket),
-        coordination="Filing tickets",
     ),
     _Tool(
         "ticket_update",
@@ -316,7 +306,6 @@ TOOLS: tuple[_Tool, ...] = (
         "person, and approved the owner or the project's Reviewer." + _SCOPE,
         _TicketUpdate,
         _in_thread(tickets.update_ticket, "ticket_id"),
-        coordination="Editing tickets",
     ),
     _Tool(
         "ticket_comment",
@@ -331,14 +320,12 @@ TOOLS: tuple[_Tool, ...] = (
         "(Editor)." + _SCOPE,
         _SessionLink,
         _link,
-        coordination="Linking sessions to tickets",
     ),
     _Tool(
         "ticket_unlink_session",
         "Unlink a session from a ticket (Editor)." + _SCOPE,
         _SessionUnlink,
         _unlink,
-        coordination="Unlinking sessions from tickets",
     ),
     _Tool(
         "identity_list",
@@ -356,7 +343,6 @@ TOOLS: tuple[_Tool, ...] = (
         "choose what runs as the owner." + _SCOPE,
         IdentityCreate,
         _in_thread(identities.create_identity),
-        coordination="Adding identities",
     ),
     _Tool(
         "identity_update",
@@ -366,7 +352,6 @@ TOOLS: tuple[_Tool, ...] = (
         "updated." + _SCOPE,
         _IdentityUpdate,
         _in_thread(identities.update_identity, "identity_id"),
-        coordination="Editing identities",
     ),
     _Tool(
         "identity_session",
@@ -375,7 +360,6 @@ TOOLS: tuple[_Tool, ...] = (
         "the owner's sessions may, and never for the Lead." + _SCOPE,
         _IdentityStart,
         _start,
-        coordination="Starting identity sessions",
     ),
 )
 _BY_NAME = {tool.name: tool for tool in TOOLS}
@@ -399,12 +383,10 @@ class FactoryTools:
     """The board's ticket and identity tools, served to Factory sessions.
 
     :param factory: The server's Factory runtime.
-    :param conversations: The conversation store, read to place a calling side chat.
     """
 
-    def __init__(self, factory: FactoryRuntime, conversations: ConversationStore) -> None:
+    def __init__(self, factory: FactoryRuntime) -> None:
         self._factory = factory
-        self._conversations = conversations
         self._schemas = [
             {
                 "name": tool.name,
@@ -439,8 +421,6 @@ class FactoryTools:
             return _error(f"Invalid arguments: {problems}")
         try:
             caller = await asyncio.to_thread(self._caller, conversation, actor)
-            if tool.coordination is not None:
-                await asyncio.to_thread(self._refuse_role_side_chat, conversation, tool)
             payload = await tool.run(_Call(self._factory, caller, conversation, request), parsed)
         except OmnigentError as exc:
             return _error(exc.message)
@@ -462,40 +442,3 @@ class FactoryTools:
         if level is None:
             raise not_found()
         return FactoryCaller(user_id, project, level, source_session_id=conversation.id)
-
-    def _refuse_role_side_chat(self, conversation: Conversation, tool: _Tool) -> None:
-        """Refuse a coordination write from a side chat of a role's session, or from
-        anything started under one.
-
-        :raises OmnigentError: ``FORBIDDEN`` naming the role's session to ask instead.
-        """
-        current: Conversation | None = conversation
-        seen: set[str] = set()
-        while current is not None:
-            if current.id in seen or len(seen) >= _LINEAGE_MAX:
-                raise OmnigentError(
-                    f"{tool.coordination} isn't open to a session this far down its chain",
-                    code=ErrorCode.FORBIDDEN,
-                )
-            seen.add(current.id)
-            source_id = current.side_chat_parent_id or (current.labels or {}).get(
-                SIDE_CHAT_SOURCE_LABEL_KEY
-            )
-            if source_id:
-                source = self._conversations.get_conversation(source_id)
-                if source is not None and self._holds_role(source):
-                    raise OmnigentError(
-                        f"{tool.coordination} is for the role's own session, {source.id}; "
-                        "a side chat of it can read and comment. Ask that session instead",
-                        code=ErrorCode.FORBIDDEN,
-                    )
-            next_id = source_id or current.parent_conversation_id
-            current = self._conversations.get_conversation(next_id) if next_id else None
-
-    def _holds_role(self, session: Conversation) -> bool:
-        """Whether *session* is an identity's live session, the Lead's included."""
-        identity_id = (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
-        if not identity_id or not session.project_id:
-            return False
-        identity = self._factory.identities.get_identity(session.project_id, identity_id)
-        return identity is not None and identity.active_session_id == session.id
