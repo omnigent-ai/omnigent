@@ -2222,11 +2222,7 @@ def test_seed_isolated_agy_home_completes_unfinished_real_onboarding_marker(
     real_content: str,
     preserved: dict[str, object],
 ) -> None:
-    """A real marker without a completed flow cannot reopen the first-run wizard.
-
-    agy writes an all-false marker when it runs authenticated before onboarding
-    finishes; copied verbatim, every session stopped at the color-scheme picker.
-    """
+    """A real marker without a completed flow cannot reopen the first-run wizard."""
     fake_home = tmp_path / "real-home"
     real_marker = fake_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
     real_marker.parent.mkdir(parents=True)
