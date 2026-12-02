@@ -373,7 +373,7 @@ def test_connected_sdk_prices_survive_reuse_and_refresh_after_runner_restart(
                     SqlConversationMetadata.id == session_id,
                 )
             ).one()
-        context_id, usage = row[0], dict(row[1] or {})
+        context_id, usage = row[0], json.loads(row[1]) if row[1] else {}
         return (
             (context_id, usage)
             if context_id and usage.get("input_tokens", 0) > previous_usage.get("input_tokens", 0)
@@ -454,5 +454,7 @@ def test_connected_sdk_prices_survive_reuse_and_refresh_after_runner_restart(
         assert original is not None and service.read_identity(original) == identities[0]
         requests = get_mock_message_requests(mock_llm_server_url, key=model)
         assert len(requests) >= 3
+    except Exception as exc:
+        raise AssertionError(f"{exc}\n{stack.log_tail()}") from exc
     finally:
         client.delete(f"/v1/sessions/{session_id}")
