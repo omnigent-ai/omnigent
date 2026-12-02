@@ -10,15 +10,21 @@ import { setOmnigentHostConfig } from "./host";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ScheduledTaskApiError,
+  cloneCreatedMessage,
+  cloneFailedMessage,
+  cloneScheduledTask,
   createScheduledTask,
   deleteScheduledTask,
   getScheduledTask,
+  getScheduledTaskRunStats,
+  isRunStatsUnsupported,
   listScheduledTaskRunPullRequests,
   listScheduledTaskRuns,
   listScheduledTasks,
   listSharedScheduledTasks,
   listAutomationFailures,
   runScheduledTaskNow,
+  reportLocalTimezone,
   updateScheduledTask,
 } from "./scheduledTasksApi";
 
@@ -81,13 +87,13 @@ describe("runScheduledTaskNow", () => {
 });
 
 describe("listScheduledTasks", () => {
-  // Servers that predate task projects omit the key.
+  // Servers that predate task projects or shareable omit the keys; absent is shareable.
   it.each([
-    ["absent", {}, null],
-    ["present", { project_id: "proj_1" }, "proj_1"],
+    ["absent", {}, null, true],
+    ["present", { project_id: "proj_1", shareable: false }, "proj_1", false],
   ])(
-    "GETs /v1/scheduled-tasks and camelCases the rows (project %s)",
-    async (_, extra, projectId) => {
+    "GETs /v1/scheduled-tasks and camelCases the rows (project and shareable %s)",
+    async (_, extra, projectId, shareable) => {
       fetchMock.mockResolvedValueOnce(
         mockResponse({ scheduled_tasks: [{ ...TASK_WIRE, ...extra }] }),
       );
@@ -104,6 +110,7 @@ describe("listScheduledTasks", () => {
         hostId: null,
         workspace: null,
         projectId,
+        shareable,
       });
     },
   );
@@ -130,6 +137,17 @@ describe("getScheduledTask", () => {
   it.each([undefined, null, 2.5])("reads the saved cost limit (%s)", async (maxCostUsd) => {
     fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, max_cost_usd: maxCostUsd }));
     expect((await getScheduledTask("st_1")).maxCostUsd).toBe(maxCostUsd ?? null);
+  });
+
+  it("reads the retry count and overlap mode, defaulting to none on older servers", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ ...TASK_WIRE, max_retries: 2, overlap_mode: "skip" }),
+    );
+    const older = await getScheduledTask("st_1");
+    const current = await getScheduledTask("st_1");
+    expect([older.maxRetries, current.maxRetries]).toEqual([0, 2]);
+    expect([older.overlapMode, current.overlapMode]).toEqual(["allow", "skip"]);
   });
 
   it("GETs /v1/scheduled-tasks/{id} and encodes the id", async () => {
@@ -183,6 +201,62 @@ describe("listSharedScheduledTasks", () => {
   });
 });
 
+describe("getScheduledTaskRunStats", () => {
+  it("GETs the run-stats subpath for a range and timezone and camelCases each day", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({
+        timezone: "America/Los_Angeles",
+        days: [
+          { date: "2026-11-03", succeeded: 2, failed: 0, skipped: 1, in_progress: 0 },
+          { date: "2026-11-04", succeeded: 0, failed: 1, skipped: 0, in_progress: 3 },
+        ],
+        truncated: true,
+      }),
+    );
+
+    const stats = await getScheduledTaskRunStats("st_1", {
+      days: 28,
+      timezone: "America/Los_Angeles",
+    });
+
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/v1/scheduled-tasks/st_1/run-stats?days=28&timezone=America%2FLos_Angeles",
+    );
+    expect(stats).toEqual({
+      timezone: "America/Los_Angeles",
+      days: [
+        { date: "2026-11-03", succeeded: 2, failed: 0, skipped: 1, inProgress: 0 },
+        { date: "2026-11-04", succeeded: 0, failed: 1, skipped: 0, inProgress: 3 },
+      ],
+      truncated: true,
+    });
+  });
+
+  it.each([
+    [404, true],
+    [501, true],
+    [500, false],
+  ])(
+    "fails with a %i that says whether the server counts runs at all",
+    async (status, expected) => {
+      fetchMock.mockResolvedValueOnce(
+        mockResponse({ error: { message: "no counts" } }, { ok: false, status }),
+      );
+
+      const error = await getScheduledTaskRunStats("st_1", { days: 28, timezone: "UTC" }).catch(
+        (caught: unknown) => caught,
+      );
+
+      expect(error).toBeInstanceOf(ScheduledTaskApiError);
+      expect(isRunStatsUnsupported(error)).toBe(expected);
+    },
+  );
+
+  it("takes a request that got no answer for a failure, not an unsupported server", () => {
+    expect(isRunStatsUnsupported(new TypeError("Failed to fetch"))).toBe(false);
+  });
+});
+
 describe("listScheduledTaskRuns", () => {
   it("GETs the runs subpath and camelCases run rows", async () => {
     fetchMock.mockResolvedValueOnce(
@@ -211,7 +285,8 @@ describe("listScheduledTaskRuns", () => {
       firedAt: 1_700_000_005,
       finishedAt: 1_700_000_050,
       errorCode: null,
-      // An older server sends no failure detail or session read state.
+      // An older server sends no failure detail, retry attempt or session read state.
+      retryAttempt: 0,
       errorDetail: null,
       conversationUpdatedAt: null,
       conversationStatus: null,
@@ -235,6 +310,7 @@ describe("listScheduledTaskRuns", () => {
             fired_at: 1_700_000_005,
             finished_at: 1_700_000_050,
             error_code: "sandbox_registration_timeout",
+            retry_attempt: 2,
             error_detail: "the sandbox did not register within 720 seconds",
             conversation_updated_at: 1_700_000_060,
             conversation_status: "idle",
@@ -248,6 +324,7 @@ describe("listScheduledTaskRuns", () => {
     );
     const [run] = await listScheduledTaskRuns("st_1");
     expect(run).toMatchObject({
+      retryAttempt: 2,
       errorDetail: "the sandbox did not register within 720 seconds",
       conversationUpdatedAt: 1_700_000_060,
       conversationStatus: "idle",
@@ -272,6 +349,29 @@ describe("createScheduledTask", () => {
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
     if (maxCostUsd == null) expect(body).not.toHaveProperty("max_cost_usd");
     else expect(body.max_cost_usd).toBe(maxCostUsd);
+  });
+
+  it("sends the retry count whenever one is given, and only then", async () => {
+    const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    await createScheduledTask(base);
+    await createScheduledTask({ ...base, maxRetries: 0 });
+    await createScheduledTask({ ...base, maxRetries: 2 });
+    const [unsaid, off, on] = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
+    // A server without retries would refuse the field.
+    expect(unsaid).not.toHaveProperty("max_retries");
+    // An explicit 0 keeps a server with retries from picking its own default.
+    expect([off.max_retries, on.max_retries]).toEqual([0, 2]);
+  });
+
+  it("sends an overlap mode only when it isn't the default", async () => {
+    const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    await createScheduledTask({ ...base, overlapMode: "allow" });
+    await createScheduledTask({ ...base, overlapMode: "skip" });
+    const [allow, skip] = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
+    expect(allow).not.toHaveProperty("overlap_mode");
+    expect(skip.overlap_mode).toBe("skip");
   });
 
   it("POSTs required fields and omits unset optionals", async () => {
@@ -376,6 +476,34 @@ describe("createScheduledTask", () => {
     expect(bodies[1]).not.toHaveProperty("project_id");
   });
 
+  it("sends a saved workflow in place of a prompt, and reads it back", async () => {
+    const workflowId = "0123456789abcdef0123456789abcdef";
+    fetchMock.mockResolvedValue(
+      mockResponse({ ...TASK_WIRE, workflow_id: workflowId, workflow_details: "Only bugs" }),
+    );
+    const created = await createScheduledTask({
+      name: "n",
+      rrule: "FREQ=DAILY",
+      agentId: "ag_1",
+      workflowId,
+      workflowDetails: "Only bugs",
+    });
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body).not.toHaveProperty("prompt");
+    expect(body).toMatchObject({ workflow_id: workflowId, workflow_details: "Only bugs" });
+    expect(created).toMatchObject({ workflowId, workflowDetails: "Only bugs" });
+  });
+
+  it("sends notifications only when they are off", async () => {
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    await createScheduledTask({ ...base, notifications: false });
+    await createScheduledTask({ ...base, notifications: true });
+    const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(bodies[0].notifications).toBe(false);
+    expect(bodies[1]).not.toHaveProperty("notifications");
+  });
+
   it("sends picked MCP services and omits an empty pick", async () => {
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
     const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
@@ -388,6 +516,17 @@ describe("createScheduledTask", () => {
 });
 
 describe("updateScheduledTask", () => {
+  it("stops running a saved workflow with an explicit null, and leaves it when omitted", async () => {
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    await updateScheduledTask("st_1", { workflowId: null, prompt: "Summarize" });
+    await updateScheduledTask("st_1", { workflowDetails: "Only bugs" });
+    await updateScheduledTask("st_1", { workflowDetails: null });
+    const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(bodies[0]).toEqual({ workflow_id: null, prompt: "Summarize" });
+    expect(bodies[1]).toEqual({ workflow_details: "Only bugs" });
+    expect(bodies[2]).toEqual({ workflow_details: null });
+  });
+
   it.each([undefined, null, 2.5])(
     "preserves, clears, or sets the cost limit (%s)",
     async (maxCostUsd) => {
@@ -426,6 +565,95 @@ describe("updateScheduledTask", () => {
     await updateScheduledTask("st_1", { mcpServices });
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ mcp_services: mcpServices });
   });
+
+  it.each([
+    ["sends an explicit 0 to turn retries off", { maxRetries: 0 }, { max_retries: 0 }],
+    ["changes the retry count", { maxRetries: 2 }, { max_retries: 2 }],
+    [
+      "sends an explicit allow to stop skipping",
+      { overlapMode: "allow" as const },
+      { overlap_mode: "allow" },
+    ],
+  ])("%s", async (_, input, body) => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    await updateScheduledTask("st_1", input);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(body);
+  });
+});
+
+describe("cloneScheduledTask", () => {
+  it("POSTs /v1/scheduled-tasks/{id}/clone and returns the copy", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ ...TASK_WIRE, id: "st_2", name: "Nightly triage (copy)" }),
+    );
+    const clone = await cloneScheduledTask({ id: "st 1", hostId: "host_a" });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/v1/scheduled-tasks/st%201/clone");
+    expect(init.method).toBe("POST");
+    // The original's host routes the request to its replica.
+    expect(JSON.parse(init.body)).toEqual({ host_id: "host_a" });
+    expect(new Headers(init.headers).get("x-omnigent-automation-source")).toBe("ui");
+    expect(clone).toMatchObject({ id: "st_2", name: "Nightly triage (copy)" });
+  });
+
+  it("sends the browser tools mode header so the copy's source session keeps it", async () => {
+    const win = window as unknown as { omnigentDesktop?: unknown };
+    const before = win.omnigentDesktop;
+    win.omnigentDesktop = { browserTabs: () => undefined };
+    try {
+      fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, id: "st_2" }));
+      await cloneScheduledTask({ id: "st_1", hostId: null });
+      const [, init] = fetchMock.mock.calls[0];
+      // An unpinned automation names no host.
+      expect(JSON.parse(init.body)).toEqual({});
+      expect(new Headers(init.headers).get("X-Omnigent-Browser-Agent-Tools")).toBe("on");
+    } finally {
+      win.omnigentDesktop = before;
+    }
+  });
+
+  it("throws the server's reason", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse(
+        { error: { code: "invalid_input", message: "Only an automation can be cloned" } },
+        { ok: false, status: 400 },
+      ),
+    );
+    const error = await cloneScheduledTask({ id: "st_1", hostId: null }).catch(
+      (err: unknown) => err,
+    );
+    expect(error).toMatchObject({ status: 400, message: "Only an automation can be cloned" });
+    expect(cloneFailedMessage(error)).toBe(
+      "Couldn't clone the automation: Only an automation can be cloned",
+    );
+  });
+
+  it.each([
+    ["a server error", new ScheduledTaskApiError("boom", 500, null)],
+    ["a network failure", new Error("offline")],
+  ])("keeps the reason out of the toast for %s", (_label, error) => {
+    expect(cloneFailedMessage(error)).toBe("Couldn't clone the automation");
+  });
+
+  it.each([
+    [
+      "an armed copy",
+      { state: "active", nextRunAt: "2026-11-20T09:00:00Z" },
+      "Automation cloned. Pause or delete the original so they don't both run.",
+    ],
+    [
+      "a paused copy",
+      { state: "paused", nextRunAt: null },
+      "Automation cloned. The copy is paused like the original.",
+    ],
+    [
+      "a copy whose schedule ran out",
+      { state: "active", nextRunAt: null },
+      "Automation cloned. Its schedule has no runs left.",
+    ],
+  ] as const)("tells the owner what's left after %s", (_label, clone, text) => {
+    expect(cloneCreatedMessage(clone)).toBe(text);
+  });
 });
 
 describe("deleteScheduledTask", () => {
@@ -435,6 +663,52 @@ describe("deleteScheduledTask", () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/v1/scheduled-tasks/st_1");
     expect(init.method).toBe("DELETE");
+  });
+});
+
+describe("reportLocalTimezone", () => {
+  const mockBrowserZone = (timeZone: string) =>
+    vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockReturnValue({
+      timeZone,
+    } as Intl.ResolvedDateTimeFormatOptions);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("PUTs the browser's zone as the caller's default", async () => {
+    mockBrowserZone("America/Chicago");
+    fetchMock.mockResolvedValueOnce(mockResponse({ timezone: "America/Chicago" }));
+    await reportLocalTimezone();
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/v1/scheduled-tasks/default-timezone");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body)).toEqual({ timezone: "America/Chicago" });
+  });
+
+  it.each(["empty", "throws"])("does not report a zone when discovery %s", async (failure) => {
+    if (failure === "throws") {
+      vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockImplementationOnce(() => {
+        throw new Error("timezone discovery unavailable");
+      });
+    } else {
+      mockBrowserZone("");
+    }
+    await expect(reportLocalTimezone()).resolves.toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a failed request", () => fetchMock.mockRejectedValueOnce(new TypeError("offline"))],
+    [
+      "a server that predates the endpoint",
+      () => fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 405 })),
+    ],
+  ])("ignores %s", async (_case, respond) => {
+    mockBrowserZone("America/Chicago");
+    respond();
+    await expect(reportLocalTimezone()).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -523,6 +797,20 @@ describe("random worktree setting", () => {
     const task = await updateScheduledTask("st_1", { baseBranch });
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ base_branch: baseBranch });
     expect(task.baseBranch).toBe(baseBranch);
+  });
+});
+
+describe("notifications setting", () => {
+  it.each([false, true])("round trips an explicit %s update", async (notifications) => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, notifications }));
+    const task = await updateScheduledTask("st_1", { notifications });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ notifications });
+    expect(task.notifications).toBe(notifications);
+  });
+
+  it("reads a server that omits the field as notifications on", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    expect((await updateScheduledTask("st_1", {})).notifications).toBe(true);
   });
 });
 

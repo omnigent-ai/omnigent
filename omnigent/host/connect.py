@@ -122,6 +122,7 @@ from omnigent.host.frames import (
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
+    HostRecoverSessionsFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeFrame,
@@ -562,9 +563,10 @@ except ValueError:
 # full default timeout on each reconnect after an established tunnel drops.
 _INITIAL_CONNECT_OPEN_TIMEOUT_S = 10.0
 _RECONNECT_OPEN_TIMEOUT_S = 3.0
-# Each consecutive reconnect handshake timeout doubles the next one up to this
-# cap, so a replica that is slow to accept during a handoff is still reached.
-_RECONNECT_OPEN_TIMEOUT_CAP_S = 30.0
+# Each consecutive handshake timeout doubles the next one up to this cap, so a
+# server slow to accept (a replica handoff, or a fresh host's first connect
+# under load) is still reached.
+_OPEN_TIMEOUT_CAP_S = 30.0
 # Consecutive handshake recycle failures before the prompt cadence gives way
 # to normal backoff. An ingress cycle is brief; sustained 502 responses are an
 # outage and shouldn't hammer the endpoint twice a second.
@@ -1355,6 +1357,13 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        from omnigent.onboarding.provider_config import load_config
+
+        host_config = load_config().get("host", {})
+        self._recover_interrupted_sessions = (
+            isinstance(host_config, dict)
+            and host_config.get("recover_interrupted_sessions") is True
+        )
         from omnigent.host.skills import HostSkillDiscovery
 
         self._skill_discovery = HostSkillDiscovery(self._fetch_skill_bundle)
@@ -1424,8 +1433,9 @@ class HostProcess:
         # Past a bound the reconnect loop escalates instead of fast-recycling.
         self._recycle_streak = 0
         self._silent_connect_streak = 0
-        # Reset to the short default by an accepted upgrade.
-        self._reconnect_open_timeout_s = _RECONNECT_OPEN_TIMEOUT_S
+        # The next handshake's open timeout: tolerant until the first accepted
+        # upgrade, short after it, doubled by each handshake timeout.
+        self._open_timeout_s = _INITIAL_CONNECT_OPEN_TIMEOUT_S
         # Per-connection markers feeding the silent-connect streak.
         self._conn_upgrade_accepted = False
         self._conn_frame_received = False
@@ -2159,6 +2169,12 @@ class HostProcess:
 
         workspace = Path(frame.workspace).expanduser()
         workspace_recreated = False
+        if frame.recovery and not workspace.is_dir():
+            return self._launch_failed(
+                frame,
+                workspace_missing_message(workspace),
+                error_code=WORKSPACE_MISSING_ERROR_CODE,
+            )
         if not workspace.is_dir():
             # Recreate a vanished leaf (pruned worktree, an agent's rm -rf) so the
             # session keeps working; a missing *parent* signals a stale path or an
@@ -4268,10 +4284,19 @@ class HostProcess:
         """Read the bound session bundle using this host's existing credentials."""
         from urllib.parse import quote
 
+        from omnigent.automations_availability import (
+            ACCEPTED_TOOL_GROUPS_HEADER,
+            NEGOTIATED_TOOL_GROUPS,
+        )
+
         path = quote(frame.session_id or "", safe="")
         return httpx.get(
             f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            headers=self._build_connect_headers(),
+            # This host parses every tool group, so it reads the bundle as written.
+            headers={
+                **self._build_connect_headers(),
+                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+            },
             timeout=10.0,
             # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
             # deleted bundle; verify like the host tunnel does instead.
@@ -4563,7 +4588,12 @@ class HostProcess:
                 limit=_coerce_int(params.get("limit", 500)),
             )
         if op == "github_info":
-            return r.github_info(session_id, cast("str | None", params.get("pr_url")))
+            return r.github_info(
+                session_id,
+                cast("str | None", params.get("pr_url")),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
+            )
         if op == "github_review_threads":
             return r.github_review_threads(
                 session_id,
@@ -4571,6 +4601,8 @@ class HostProcess:
                 str(params.get("after", "")),
                 str(params.get("head_sha", "")),
                 str(params.get("base_sha", "")),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_review_thread_comments":
             return r.github_review_thread_comments(
@@ -4578,6 +4610,7 @@ class HostProcess:
                 str(params.get("pr_url", "")),
                 str(params.get("thread_id", "")),
                 str(params.get("after", "")),
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_changes":
             return r.github_changes(
@@ -5561,11 +5594,7 @@ class HostProcess:
         from omnigent.telemetry.request_headers import pop_client_user_agent
 
         user_agent = pop_client_user_agent(ws_headers)
-        open_timeout = (
-            self._reconnect_open_timeout_s
-            if self._ever_connected
-            else _INITIAL_CONNECT_OPEN_TIMEOUT_S
-        )
+        open_timeout = self._open_timeout_s
         try:
             ws_cm = websockets.asyncio.client.connect(
                 url,
@@ -5583,10 +5612,7 @@ class HostProcess:
             )
             ws = await ws_cm.__aenter__()
         except TimeoutError:
-            if self._ever_connected:
-                self._reconnect_open_timeout_s = min(
-                    open_timeout * 2, _RECONNECT_OPEN_TIMEOUT_CAP_S
-                )
+            self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
             raise
         except (InvalidURI, InvalidStatus) as exc:
             if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
@@ -5618,7 +5644,7 @@ class HostProcess:
         # A completed upgrade proves the endpoint healthy — the next drop's
         # prompt reconnect is wanted again.
         self._recycle_streak = 0
-        self._reconnect_open_timeout_s = _RECONNECT_OPEN_TIMEOUT_S
+        self._open_timeout_s = _RECONNECT_OPEN_TIMEOUT_S
         record_websocket_connected("host", reconnect=reconnect)
         connection_id = uuid.uuid4().hex
         connected_at = time.monotonic()
@@ -5902,6 +5928,7 @@ class HostProcess:
             connection_id=connection_id,
             workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
             workspace_token_key=listener.token_key if listener else None,
+            recover_interrupted_sessions=self._recover_interrupted_sessions,
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -5915,6 +5942,7 @@ class HostProcess:
         self._ensure_model_options_prewarm()
         self._ws = ws
         readiness_task = asyncio.create_task(self._harness_readiness_loop(ws))
+        recovery_task = asyncio.create_task(self._session_recovery_loop(ws))
         credential_probe_task = asyncio.create_task(self._credential_probe_loop())
         try:
             # Reports raised while disconnected must wait until registration;
@@ -5958,6 +5986,9 @@ class HostProcess:
         finally:
             if (diagnostics := self._diagnostics_for(ws)) is not None:
                 diagnostics.freeze()
+            recovery_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await recovery_task
             readiness_task.cancel()
             credential_probe_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -5965,6 +5996,23 @@ class HostProcess:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await credential_probe_task
             await self._cancel_all_harness_logins()
+
+    async def _session_recovery_loop(self, ws: websockets.asyncio.client.ClientConnection) -> None:
+        """Only opted-in hosts request recovery after their local state is ready."""
+        from omnigent.session_recovery import RECOVERY_RETRY_S
+
+        if not self._recover_interrupted_sessions:
+            return
+        while True:
+            await self._send_text(
+                ws,
+                encode_host_frame(
+                    HostRecoverSessionsFrame(
+                        runners=self._alive_runner_ids(),
+                    )
+                ),
+            )
+            await asyncio.sleep(RECOVERY_RETRY_S)
 
     async def _harness_readiness_loop(
         self,

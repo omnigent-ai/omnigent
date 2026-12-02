@@ -1,9 +1,14 @@
-import { useState, type ComponentProps } from "react";
+import { useState, type ComponentProps, type ComponentType } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { waitFor, within } from "storybook/test";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
 import { ChatComposer, ComposerSendButton } from "./ChatComposer";
 import { ReplyDraftBlocks } from "./ReplyDraftBlocks";
+
+// The stories render today's textarea composer, which chooses no engine.
+const TextareaChatComposer = ChatComposer as ComponentType<
+  Extract<ComponentProps<typeof ChatComposer>, { engine?: undefined }>
+>;
 
 const KEYBOARD = { submitWithModEnter: false, preventsKeyboardSubmit: false } as const;
 
@@ -12,7 +17,7 @@ const file = (name: string, content = "x", type = "text/plain") =>
 
 const meta = {
   title: "Components/Composer/ChatComposer",
-  component: ChatComposer,
+  component: TextareaChatComposer,
   tags: ["visual-snapshot"],
   args: {
     keyboard: KEYBOARD,
@@ -25,7 +30,7 @@ const meta = {
       </div>
     ),
   ],
-} satisfies Meta<typeof ChatComposer>;
+} satisfies Meta<typeof TextareaChatComposer>;
 
 export default meta;
 type Story = StoryObj<typeof meta>;
@@ -96,10 +101,10 @@ const MARKDOWN_DRAFT = [
 function EditableComposer({
   initialValue,
   ...args
-}: ComponentProps<typeof ChatComposer> & { initialValue: string }) {
+}: ComponentProps<typeof TextareaChatComposer> & { initialValue: string }) {
   const [value, setValue] = useState(initialValue);
   return (
-    <ChatComposer
+    <TextareaChatComposer
       {...args}
       input={{ ...args.input, value, onChange: (event) => setValue(event.target.value) }}
     />

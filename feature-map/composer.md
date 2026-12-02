@@ -14,6 +14,40 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 
 ## Sub-features
 
+- `codemirror-input`: behind the `chat_composer_codemirror` release flag (off by
+  default; enable it with `OMNIGENT_FEATURES=chat_composer_codemirror` on the
+  server), the main chat's message box is a CodeMirror editor. It takes plain
+  text, scrolls inside the box when the draft is taller than the cap, and keeps
+  the same send, history, and completion keys. Side chats and New Chat follow
+  the same choice. Mobile widths always use the plain text box. It also stays
+  while the editor loads, and stays if loading fails; a failed load retries on
+  window focus, at most once a minute. In this editor a paste of files adds each
+  file to the tray and puts a chip for it at the caret, named after the file it
+  sends as. A plain-text paste of 40 lines or 4,000 characters becomes a
+  `pasted-text.txt` file and chip. The tray decides what is sent: deleting a chip
+  (Backspace, undo) keeps its file, and a tile's X removes the file and leaves its
+  chip's `@name` as plain text. Chips show in the main chat and New Chat;
+  side-chat pastes go to the tray only. A draft that leaves the editor (switching
+  sessions, a new-session handoff, a recovered send) keeps its tray files, and
+  chips come back as plain `@name` text.
+- `reply-quote-cards`: with the CodeMirror editor (see `codemirror-input`),
+  selecting text in a chat message and choosing **Reply** quotes it in the main
+  chat's one editor, each quote a card on a line of its own. Arrow keys step over a card, and the caret never rests on one. Backspace
+  at the start of the line after a card, Delete at the end of the line before
+  it, or the card's X removes it; undo brings it back. After Reply the caret is
+  on the empty line under the new card. Copy, cut and drag give a quote as `> `
+  markdown, and a readline kill (⌃K, ⌃U, ⌃W) stops at a card. Message-text
+  setters, including slash-command clears, `/side`, and attachments, change only
+  the tail; recall and send replace the whole draft. Removing a card takes its
+  line and a blank line that only separates it,
+  and keeps the text around it as shown, so the text above and below joins with
+  one line break; the textarea joins them with a blank line, so the sent text
+  can differ. Discarding a dictation puts back the text from before the take
+  only when nothing else edited the draft during it. A draft saved on one engine
+  restores on the other. An engine switch keeps a caret that is in the text
+  after the last card; one anywhere else goes to the end of the draft. When a
+  take ends, focus goes back to the editor. Only the main chat has the cards:
+  side chats, and the textarea, keep one input per quote.
 - `touch-targets`: native iOS/Android apps and browsers with a coarse primary
   pointer and no hover use at least 44 CSS-pixel composer controls and menu rows.
   The layout adapts at phone, tablet, and desktop widths; mouse browsers retain
@@ -151,6 +185,18 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   harness as text. A claude-sdk `/clear` continues in a new, empty session on
   the same machine and the view follows it. States: loading, error/retry,
   unavailable while disconnected, and an incomplete catalog.
+- `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
+  and the new-session composer (textarea or CodeMirror), a leading known
+  command or skill is tinted (the main chat's built-ins in any case, as they
+  run) and an unknown `/word` is not; the sent bubble keeps the tint, except
+  for a message relayed from another session. In Claude Code and Codex native
+  sessions a leading `!` is tinted with a "Shell command" hint (Codex skips
+  leading whitespace and treats `!!` as text). States: known or unknown
+  command; quotes or attachments (no tint); shell mode; refused shell send,
+  with the reason as the hint and the draft kept (an @-tag, review comments, a
+  reply quote, or a Codex non-owner, whom the server would reject); permission
+  still loading or a pending Codex side-chat tab (no shell mode). See the
+  [native shell recipes](native-harnesses.md#driving-it-with-the-repro-environment).
 - `goal-command`: in sessions with a Goal control, bare `/goal` or its slash-menu
   row opens the same dialog as **+ → Goal**. `/goal <objective>` keeps its
   existing message path. Sessions without the control keep sending the text
@@ -188,7 +234,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   same older runner cannot resolve this ambiguity. With older servers, an
   unavailable session can also appear to have no goal. See the
   [Goal API compatibility notes](../omnigent/server/codex-API.md) for version
-  requirements.
+  requirements. In Claude Code native sessions, **+ → Goal** and `/goal`
+  send Claude Code's built-in `/goal <condition>`; the composer shows no goal
+  indicator, and progress appears as ordinary agent work in the conversation.
 - `slash-rewind`: in claude-sdk and Claude Code native sessions, `/rewind` opens
   a searchable list of the session's prompts, newest first. Choosing one
   continues the conversation in a new session holding only the history before
@@ -249,7 +297,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `new-command`: `/new` opens a blank new-session composer in the same project;
   working-directory selection follows the project's defaults, not the old session.
 - `attachments`: attach button, paste, and drop onto the transcript; chips can
-  be removed. State: unsupported file type rejected without losing the message.
+  be removed. With the CodeMirror editor, pasted files and large text also get a
+  chip at the caret (see `codemirror-input`). Supported native coding agents receive binary attachments, including
+  MP4, MOV, and WebM uploads up to 50 MiB, as local files.
+  State: unsupported file type rejected without losing the message.
 - `at-mentions`: a bare `@` in the in-session or new-session composer shows a
   "Sessions" row. Opening it (click, Enter, Tab or →) shows a "Subagents" row
   for the current session's subagents, then every other session the sidebar
@@ -265,6 +316,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   session pill opens that session. The new-session composer lists the same
   sessions (no subagents yet) with the same title search; its files come from
   the host directory listing only, without the recursive workspace search.
+  Behind `chat_composer_codemirror`, a question card's custom answer takes the
+  same session tags (no files, no subagents); the answer goes to the agent with the
+  markers and tool hint, and the answered card shows them as pills.
   States: file listing still loading (Enter holds; a pending session search
   does not hold it), no match (Enter sends the literal text), late results
   arriving (the highlighted row stays put), a file and a session with the same
@@ -297,18 +351,33 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   in the session view (not on mobile).
 - `new-session-hotkey`: ⌘+Shift+O on macOS or Ctrl+Shift+O on Windows/Linux
   opens and focuses the new-session composer in browsers. Native shells use
-  ⌘/Ctrl+N. Embedded apps require focus inside the app.
+  ⌘/Ctrl+N. Embedded apps require focus inside the app. Where that chord is
+  Ctrl+N, an open pick list that steps on Ctrl-N keeps it. In the Windows and
+  Linux desktop app the menu's New Session accelerator yields Ctrl+N while a
+  pick list has focus, and takes it otherwise.
 - `queue-and-steer`: messages sent while the agent is busy wait in a queue and
-  can be steered into the running turn. Side-chat composers queue and steer the
-  same way, with their own queue strip.
-  A message sent mid-turn to a native session says the agent will read it
-  after its current step in the timestamp row. It appears on desktop hover or
-  focus and stays visible with truncation on touch, without adding row height.
+  can be steered into the running turn. Mod+Enter inverts Always steer for one
+  message: with it on, the draft waits in the queue until the turn ends; with it
+  off, the draft and the whole queue are steered. Side-chat composers queue and
+  steer the same way, with their own queue strip.
+  A message sent mid-turn to a native session stays at 70% opacity until the
+  agent reads it. On desktop, hovering or focusing the message reveals its
+  timestamp, actions, and a right-aligned note above them explaining that the
+  agent will read it after its current step. The note wraps on narrow chats
+  without shifting the bubble on hover. On touch, these details stay visible
+  until read. Reading the message restores full opacity and removes the note.
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.
-- `browser-pointer-queue`: desktop Design-mode instructions follow the same queue
-  and always-steer preference, keeping their element screenshots.
+- `offline-draft`: while a session is unreachable (host offline or runner
+  stranded, and not a host that reconnects on send), the message box stays
+  editable and keeps its draft; only Send is disabled, and Enter, Mod+Enter and
+  slash-menu commands refuse to send until the session reconnects.
+- `browser-pointer-queue`: desktop Design-mode instructions (older shells) follow
+  the same queue and always-steer preference, keeping their element screenshots.
+  Annotate/Draw requests skip the queue: they wait in their own outbox, saved in
+  the browser, send once the session is idle and its account is still the one
+  signed in, and show Retry/Remove above the composer (a side chat's too).
 - `pi-compact`: `/compact` follows the normal queue/Always steer preference.
   Send now interrupts the turn and compacts. During compaction, queued messages
   wait in the web queue; immediate sends are retained by the Pi integration.
@@ -339,17 +408,20 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   each message once. If the sandbox never comes up, each saved message stays in
   the transcript marked **Not delivered**, live and after reload. **Copy message
   to new session** opens New Chat with its text and attachments.
-- `arclet-dbcert`: desktop Arclet launches check laptop credentials first. A
-  missing or expired dbcert preserves the draft and shows a yellow refresh
-  banner instead of provisioning. Skip continues the current launch without
-  waiting for the check. Refresh is explicit; launch needs another submit after
-  renewal. States: valid, invalid, checking, skipped, refreshing, failed, and
-  CLI not installed.
 - `launch-action-required`: while a managed launch needs the user to do
   something, such as a sandbox still waiting for its owner's credentials, the session's chat
   transcript shows a yellow banner with the deployment's instructions. Provisioning
   continues, and the banner leaves when the launch moves on. Dismissing hides
   only that warning; a later one shows again.
+- `palette-model-effort`: with `quick_pick_palette` on (off by default), ⌘K lists
+  the open session composer's **Model** and **Reasoning Effort** (**Thinking
+  Level** for Pi) under **Composer**, each showing its current value. Enter opens
+  the menu's choices; picking one runs the menu's own handler. Model lists Smart
+  Routing first where the composer offers it, and the whole effort row is greyed
+  while Smart Routing picks the effort. A value the menu greys says why. With the
+  flag off the picker mounts none of it
+  (`web/src/components/composer/composerSectionSettings.test.tsx`,
+  `web/src/components/composer/SessionHarnessPicker.test.tsx`).
 - `custom-agent-placement`: New session and Add nested agent can launch an uploaded
   custom agent on a fresh sandbox with repositories when `session_bundle_workspaces`
   is advertised. Nested custom agents can also use new or existing worktrees on a
@@ -360,8 +432,37 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   bundle and selects it. States: import in flight (Cancel and Create locked),
   rejected bundle, imported agent missing from the refreshed list, and hidden on
   a server without agent install.
+- `palette-add-actions`: with `quick_pick_palette` on (off by default), ⌘K lists
+  the open session composer's Add menu under **Composer**: Attach files and
+  images…, Start a new side chat, Set goal… (View or update goal… once one is
+  set), and Enter or Exit Plan mode. Each reads the menu item's availability
+  and runs its handler, so a row the menu hides is absent and a greyed one says
+  why. Only the open session's composer offers them; side chats and the
+  new-session composer add none
+  (`web/src/components/composer/useComposerAddPaletteCommands.test.tsx`).
 - `mobile-labels`: on narrow screens labels collapse to icons without
   overlapping the stop button.
+- `space-quotes`: selecting text inside a space offers **Reply**, **Ask in
+  side chat** and **Add comment**; the first two quote the selection, with where it
+  is in the space, in the session's composer or a side chat, and the third saves a
+  comment on it in the space's Comments. New session opened from a full screen
+  space keeps the space full screen; its **Create session** menu holds the
+  host, permission and harness pickers in one row and starts the session there.
+  While a space fills the screen beside a session, **Reply** keeps it there:
+  the session's own composer opens in a popover next to the selection (a sheet
+  along the bottom on a phone) with the quote added, and each later Reply moves
+  it to the new selection and adds a quote card. It is the session page's
+  composer shown through a portal, so draft, sending, queueing and recovery are
+  the session's; its host, permission and harness controls stay in the Open
+  session menu. Escape, a click elsewhere or going back into the space closes
+  it, a `Draft · N quotes` badge on the Open session button (in the space's header on a phone) reopens it, its exit
+  button leaves full screen with the same draft, and sending closes it. A parked
+  attachment failure shows "Couldn't send a message · Leave full screen to
+  retry" in it, and a "Couldn't send" badge on the Open session button while it
+  is closed. Reply on a space's own page opens the space full screen beside its
+  space session with that composer open; beside New session (no space session
+  yet), Reply keeps full screen and adds the quote to the message the **Create
+  session** menu shows.
 - `live-markdown`: Markdown in the draft is styled as it is typed, glyph for
   glyph over the textarea, with markers hidden until the caret edits them; the
   sent text is exactly what was typed. States: code blocks, quotes, reply-quote
@@ -373,8 +474,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 
 ## How to get to it (user POV)
 
-- In a Codex native chat or a Polly session with a Goal control, send `/goal`,
-  choose `/goal` from the slash menu, or open **+ → Goal**.
+- In a Codex native chat, a Claude Code native chat, or a Polly session with a
+  Goal control, send `/goal`, choose `/goal` from the slash menu, or open
+  **+ → Goal**.
+- In the in-session composer, a side chat, a Canvas grid cell, or the
+  new-session composer, type a known command or skill such as `/help`; in a
+  Claude Code or Codex native session (or with that agent chosen on the
+  new-session composer), type a draft that starts with `!`.
 
 **In-session composer** (open any session):
 
@@ -436,6 +542,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (or the last queued message). While writing a draft, Up stops at the top.
 - With a native session's host offline, send a message; it waits in the queue
   as "Waiting for host" until the host reconnects.
+- With an unreachable session, type a message: the box accepts it, Send
+  stays disabled, Enter shows "The session is offline. Reconnect it to send."
+  and the draft remains; once reconnected, Send delivers it.
 - Type `/n`, press Tab to complete `/new`, then Enter to open the new-session
   page in the same project. Selecting **/new** in Commands also opens it.
 - In a claude-sdk session, type `/cl` and click **/clear**, or type the whole
@@ -444,15 +553,28 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   type `/rew` and click **/rewind**, or type `/rewind` and press Enter, then
   pick a prompt (search, or **Load older prompts** in a long session). The new
   chat opens with that prompt, and its attachments, in the composer.
+- With `chat_composer_codemirror` on, at a desktop width, select text in an
+  agent's message and choose **Reply**: the quote becomes a card in the main
+  chat's message box, with the caret on the line under it
+  (`reply-quote-cards`). A side chat, and the textarea without the flag, show
+  each quote as its own block with an input above it.
 
 **Desktop browser pointer** (open a session in the desktop app):
 
-- Choose **+ → Browser** to open a Browser soft tab, navigate to a page, enable
-  Design mode, and click an element. Type an instruction in the floating popup
-  and use Send or Enter.
+- Choose **+ → Browser** to open a Browser soft tab and navigate to a page. Use
+  Annotate to click an element and type an instruction, or Draw to mark up the
+  page and add a note, then send. Where they're unavailable (older shells),
+  enable Design mode instead, click an element, type an instruction in the
+  floating popup, and use Send or Enter.
 - Change Settings → Always steer (on by default) to choose whether
-  busy-session follow-ups queue or send immediately. Existing queued messages
-  retain FIFO ordering.
+  busy-session Design-mode follow-ups queue or send immediately. Existing queued
+  messages retain FIFO ordering. Annotate/Draw requests ignore it: they wait above
+  the composer (Send/Enter, then Retry or Remove) until the turn ends. With
+  `quick_pick_palette` on, ⌘K also lists Always steer as a setting row: type
+  "always steer", press Enter, and pick On or Off
+  (`web/src/shell/QuickPickCommandPalette.appCommands.test.tsx`).
+- With `quick_pick_palette` on, in an open session press Cmd/Ctrl+K, type
+  "model" or "reasoning effort", press Enter, then pick a value.
 
 **New-session composer** (landing page, or New session):
 
@@ -473,14 +595,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   buttons. The New Chat composer opens with the action's prompt as an editable
   draft, through the same one-time handoff token; nothing is sent until Send.
   Component proof: `web/src/pages/InboxPage.test.tsx` (`takes an agent action
-  and opens the composer with its prompt`).
+and opens the composer with its prompt`).
 
-- In the managed desktop app, choose **Arclet Sandbox** and submit a task with
-  missing or expired laptop credentials. Click **Refresh dbcert** in the yellow
-  banner, finish browser sign-in, then submit the preserved task again. Sending
-  alone must not open the browser, and renewal alone must not create a sandbox.
-  While **Checking laptop credentials…** is visible, **Skip** starts that launch
-  without waiting for verification or opening sign-in. Later launches check again.
 - On a deployment whose launches can report that the user needs to act, start a
   managed session whose launch needs you, e.g. a sandbox still waiting for its
   owner's credentials. The session's chat
@@ -569,6 +685,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   `native-harnesses.md`) this New Chat entry point is absent: a curated
   deployment offers no bundle import from New Chat.
 
+- With `quick_pick_palette` on, open a session, press Cmd/Ctrl+K and type
+  "attach", "side chat", "goal" or "plan mode", then press Enter to run the
+  Add menu's action. A row that can't run stays listed with the reason.
+
 **Fork dialog** (Fork in the session header menu, or Fork from here on a
 message, with a native target): the same model, effort, and permission mode
 pickers, seeded from the source session when its harness family is kept.
@@ -591,26 +711,41 @@ for draft persistence and parent-isolation checks. The microphone beside
 **Ask a side question...** starts dictation. Edit and resend (pencil) on a sent
 side-chat message loads it into that side chat's composer, not the main one.
 
-**Live Markdown** (either composer, and the side chat): type `**bold**`,
-`_italic_`, `` `code` ``, ``` for a block, or `> ` for a quote; click away to
-see the compact preview, then click a word in it to edit there.
-
 **Grid cell** (desktop session grids, see [Sessions](sessions.md)): each cell's
 one-row composer shares its session's draft with the full-screen composer, sends
 its tags and review comments as the full-screen composer does, and shows the
 review comments as chips. Sending while the session works queues the message on
 that session, as the full-screen composer does: it waits in the cell's queue strip
 (edit, steer, remove) and sends when the turn ends. With Always steer on it steers
-into the running turn instead, and Mod+Enter steers the whole queue. Editing a
+into the running turn instead, and Mod+Enter queues it; with it off, Mod+Enter
+steers the whole queue. Editing a
 queued message brings its tags back as tokens. The queue belongs to the session, so
 the full-screen view shows and flushes the same messages; a reload drops a cell's
 queued messages, where the full-screen composer restores its own. Escape does not
 stop a cell's turn, and Interrupt shows only while the draft is empty, so a draft
-sends. It also shows the session's host, permission mode (switchable by the owner)
-and harness. Shift+Tab in the cell's composer steps that session's mode too; side
-chats and subagent tabs keep Shift+Tab for focus. Switch the host from the cell's
-host menu when you can edit the session. See or switch the model from the
-full-screen view.
+sends. Typing "@" opens the full-screen "@" picker over that session: its sessions,
+and its workspace files when the harness opens them. A picked tag is kept in the
+shared draft, so it carries to the full-screen view, and is sent as its marker.
+Enter picks from the open picker and never sends while it is open, and Mod+Enter
+waits for it too. Tags are picked only in the cell's main text, not in quote cards,
+and show as plain `@name` text, not as pills. It also shows the session's host,
+permission mode (switchable by the owner), and the same model and effort picker as
+the full-screen composer, which changes only that session (Smart Routing too, where
+eligible). Shift+Tab in the cell's composer steps that session's mode too, even with
+the "@" picker open; side chats and subagent tabs keep Shift+Tab for focus.
+Switch the host from the cell's host menu when you can edit the session. The model picker
+is hidden along with the composer for a viewer who can't edit the session. It is
+inert while the session is unreachable or structurally read-only, such as a Claude
+Code sub-agent. A cell whose managed sandbox is still launching lists no models until
+its host is bound, unlike the full-screen composer, which previews the sandbox's
+catalog.
+- In a space filling the screen beside a session, select text and choose
+  **Reply**: the session's composer opens next to the selection. On a phone it is
+  a sheet along the bottom.
+
+**Live Markdown** (either composer, and the side chat): type `**bold**`,
+`_italic_`, `` `code` ``, ``` for a block, or `> ` for a quote; click away to
+see the compact preview, then click a word in it to edit there.
 
 ## Driving it with the repro environment
 
@@ -643,7 +778,7 @@ Other connection providers alone do not enable the managed MCP picker.
   with the action's prompt filled in and editable, the handoff token gone from
   the URL, and no session created until Send. Component coverage:
   `web/src/pages/InboxPage.test.tsx` (`takes an agent action and opens the
-  composer with its prompt`).
+composer with its prompt`).
 
 - **`blocked-start`:** on a fresh new-session page with no working directory,
   enter a prompt or attach a file. Hover disabled Start, click it, then move
@@ -742,7 +877,7 @@ Other connection providers alone do not enable the managed MCP picker.
 - **`effort-picker`, SDK in-session composer:**
   `tests/e2e_ui/chat/test_sdk_effort_dial.py::test_claude_sdk_session_offers_the_effort_dial`
   covers selection, persistence and reload. The stale-catalog cases in
-  `web/src/store/chatStore.test.ts` cover saving while catalog refresh stalls.
+  `web/src/store/chatStore.navigation.test.ts` cover saving while catalog refresh stalls.
   The effort-transition cases in `tests/inner/test_claude_sdk_executor.py` and
   `tests/inner/test_codex_executor.py` cover subsequent turns and default reset.
   Manually, complete a turn, change effort, then send a follow-up; inspect the
@@ -864,6 +999,18 @@ Other connection providers alone do not enable the managed MCP picker.
   incomplete catalog:
   `tests/e2e_ui/chat/test_codex_skills_menu_inventory_failure.py::test_failed_plugin_inventory_is_not_shown_as_an_empty_catalog`.
   claude-sdk `/clear` is in the `/clear` and `slash-rewind` recipe above.
+- **`command-and-shell-tint`:** component coverage, run with vitest from
+  `web/`: `web/src/components/composer/composerHighlight.test.ts`
+  (classification, including the harness-specific `!` rules),
+  `web/src/pages/ChatPage.composer.test.tsx` (`Composer native shell mode` and
+  the CodeMirror release-flag cases),
+  `web/src/components/chat/SideChatPane.test.tsx`,
+  `web/src/shell/NewChatDialog.test.tsx` and
+  `web/src/pages/ChatPage.userBubble.test.tsx` (sent-bubble tint). Manually,
+  in a Codex native session as owner, type `!echo hi`: the `!` is tinted and
+  the hint shows; add an @-tag and send to see the refusal. Repeat in a side
+  chat, a Canvas grid cell and on the new-session composer, with and without
+  `chat_composer_codemirror`.
 - **`goal-command`:**
   `tests/e2e_ui/chat/test_codex_goal_mode.py::test_codex_goal_mode_processes_first_message_with_untrusted_hooks`
   drives a real Codex native session through **+ → Goal**, bare `/goal`, and
@@ -981,7 +1128,7 @@ Other connection providers alone do not enable the managed MCP picker.
   `web/electron/e2e/desktop_dictation_availability.e2e.js` (new-session
   composer only), run from `web/electron` after building the SPA
   (`OMNIGENT_PW_NO_SANDBOX=1 OMNIGENT_PYTHON=../../.venv/bin/python xvfb-run -a
-  node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
+node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   server without dictation (on macOS, the macOS Dictation mic instead), then
   the mic dictating through a fake-engine server. Manually, for the in-session,
   new-session and side-chat composers: connect the desktop app to a default
@@ -993,6 +1140,16 @@ Other connection providers alone do not enable the managed MCP picker.
   Restart the server with
   `OMNIGENT_DICTATION_ENGINE=fake`, reconnect, and expect the mic, the listening
   state on click, and the fake transcript in the message box.
+- **`reply-quote-cards`:** component coverage, run with vitest from `web/`:
+  `web/src/lib/replyDraftDocument.test.ts`,
+  `web/src/components/composer/engine/CodeMirrorComposerInput.test.tsx` and its
+  `.mac.test.tsx`, and `web/src/pages/ChatPage.composer.test.tsx`
+  (`Composer reply quotes in the CodeMirror editor`). Manually, with
+  `chat_composer_codemirror` on: choose **Reply** on a passage, type under the
+  card, step over it with ← and →, then press Backspace at the start of the
+  line under it to remove it, and ⌘Z (Ctrl+Z) to bring it back. Its X also
+  removes it. Send, and the message matches what the textarea sends. Repeat in
+  a side chat to see its stacked quote inputs, which this doesn't change.
 - **`send-shortcut`:**
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_submit_with_mod_enter_persists_and_is_the_only_send_gesture`,
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`
@@ -1029,12 +1186,15 @@ Other connection providers alone do not enable the managed MCP picker.
   The native mid-turn notice has component coverage in
   `web/src/pages/ChatPage.userBubble.test.tsx`.
   `tests/browser_ui/chat/test_status_indicators.py::test_mobile_layout_reveals_timestamps_and_pending_steering`
-  verifies their visibility without hover in the mobile layout.
+  verifies their visibility without hover in the mobile layout, and
+  `test_steering_explanation_reveals_on_hover_and_restores_opacity_when_read`
+  verifies opacity, hover/focus reveal, wrapping and right-edge alignment in
+  light/dark narrow/wide chats, then full opacity when the message is read.
 - **`host-offline-hold`:** no browser-level coverage.
   `tests/server/integration/test_session_host_launch.py::test_offline_host_send_held_by_client_records_nothing`
   (plain `uv run pytest`) checks that a held send is refused with nothing
   recorded; the queue and release have component coverage in
-  `web/src/store/chatStore.test.ts` and
+  `web/src/store/chatStore.firstSend.test.ts` and
   `web/src/hooks/useReleaseHostHeldSends.test.tsx`. Manually: stop a native
   session's host, send, and expect a "Waiting for host" queue row with no
   failed turn; restart the host and expect the message to be sent once.
@@ -1045,6 +1205,9 @@ Other connection providers alone do not enable the managed MCP picker.
   Repeat in a fresh session with Always steer on: both entry points send while
   busy and the pointer popup says "Sent to agent." If older messages are already
   queued, new pointer instructions must join them even with Always steer on.
+  With Annotate or Draw instead, the request waits above the composer while the
+  turn runs and sends once it ends; after a reload it comes back for Retry or
+  Remove.
 - **`pi-compact`:** in a Pi session, start a long turn, type `/comp`, press Tab,
   then Enter. With Always steer off, confirm `/compact` queues; use Send now to
   interrupt and compact. With Always steer on and an empty queue, Enter should
@@ -1103,16 +1266,6 @@ Other connection providers alone do not enable the managed MCP picker.
   `tests/server/integration/test_managed_startup_inputs.py` checks native
   transcript ownership, bundle uploads, recovery, access revocation and deletion,
   plus failed inputs in the snapshot.
-- **`arclet-dbcert`, desktop new-session composer (own environment):**
-  `web/electron/e2e/desktop_dbcert_preflight.e2e.js` exercises the real desktop,
-  native bridge, CLI process, and local server with a fake dbcert executable and
-  machine policy. Follow `web/electron/e2e/README.md` for build and recording
-  prerequisites. It proves explicit refresh and launch, preserved input, skipping
-  a pending check, and skipped kubeconfig updates and host sync; macOS sign-in
-  needs a manual managed-desktop check. Component tests in
-  `web/src/shell/NewChatDialog.test.tsx` and
-  `web/src/components/DbcertBanner.test.tsx` cover leaving during a check, late
-  results after skipping, retry, dismissal, check errors, and older shells.
 - **`launch-action-required`, session chat transcript:**
   `tests/browser_ui/chat/test_status_indicators.py::test_action_banner_follows_the_launch`
   shows the snapshot's instructions in the banner and clears it when the stream
@@ -1131,6 +1284,19 @@ Other connection providers alone do not enable the managed MCP picker.
   server agent keeps the dialog open with the server's reason.
 - **`mobile-labels`, new-session composer:**
   `tests/e2e_ui/mobile/test_composer_model_label_stop_overlap.py::test_new_session_composer_collapses_labels_to_icons_on_mobile`
+- **`space-quotes`:** no browser test drives it.
+  `web/src/lib/spaceComposerQuotes.test.tsx` covers quotes reaching the session's
+  composer once it can take them, `web/src/pages/ChatPage.composer.test.tsx` the
+  composer accepting a queued quote, `web/src/components/chat/SelectionPopup.test.tsx`
+  the Reply / Ask in side chat buttons, and `web/src/shell/NewChatDialog.flow.test.tsx`
+  ("starts the session from a full screen space's Create session menu as Start does")
+  the Create session menu. `web/src/lib/spaceComposerDock.test.ts` covers the
+  composer popover's placement and reopening, `web/src/spaces/host/SpaceComposerPopover.test.tsx`
+  its closing, exit, parked-upload notice, phone sheet and draft badge,
+  `web/src/pages/ChatPage.composer.test.tsx` the composer keeping its draft across
+  the move, Escape closing the popover and its controls staying in the Open
+  session menu, and `web/src/spaces/host/spaceSession.test.ts` and
+  `SpaceFrame.test.tsx` the Reply paths.
 - **`live-markdown`:**
   `tests/e2e_ui/composer/test_composer_live_markdown.py::test_session_composer_styles_markdown_and_sends_it_unchanged`,
   `tests/e2e_ui/composer/test_composer_live_markdown.py::test_highlight_layer_stays_aligned_while_wrapping_and_scrolling`,
@@ -1147,12 +1313,6 @@ Other connection providers alone do not enable the managed MCP picker.
 - Test touch sizing with a real touch device or browser touch emulation; resizing
   a mouse browser alone does not enable it.
 
-- The Arclet dbcert preflight needs the updated desktop shell and web UI, with
-  managed features enabled on the server. Browsers, older shells, other sandbox
-  providers, and already-connected hosts skip this check. Refreshing a host's
-  credential from the session banner does not prove new-session gating works.
-  Skip bypasses only this launch's check; it does not renew credentials or
-  guarantee that sandbox authentication will succeed.
 - The launch action banner appears only on deployments whose launch code
   reports it; Omnigent's own sandbox providers never do. Its text comes from the
   deployment, so check the wording there rather than in the web UI.

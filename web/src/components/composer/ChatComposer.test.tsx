@@ -15,6 +15,7 @@ import {
   COMPOSER_LABELS_MIN_GAP_PX,
   MAX_HIGHLIGHTED_DRAFT_LENGTH,
 } from "./ChatComposer";
+import { composerTargetOf } from "./engine/composerInput";
 import * as composerMarkdown from "@/lib/composerMarkdown";
 import { MD_BOLD, MD_CODE, MD_FENCE, MD_ITALIC, MD_MARKER } from "@/lib/composerMarkdown";
 import { highlightLayerRenderHooks } from "./ComposerHighlightLayer";
@@ -77,6 +78,11 @@ describe("ChatComposer", () => {
     caretToEnd(input);
     fireEvent.keyDown(input, { key: " " });
     expect(input).toHaveValue(expected);
+  });
+
+  it("marks its textarea as a composer input target", () => {
+    const { input } = renderEditor("draft");
+    expect(composerTargetOf(input)).toBe(input);
   });
 
   it("leaves markers after other text alone", () => {
@@ -231,6 +237,27 @@ describe("ChatComposer", () => {
     expect(input.parentElement).toHaveClass("composer-input-text", "text-ui");
     expect(input).not.toHaveClass("text-[13px]", "leading-[20.8px]");
     expect(screen.getByText("Composer actions").closest(".composer-input-text")).toBeNull();
+  });
+
+  it("backs only the glass composer with the palette surface behind its text", () => {
+    const composer = (appearance: "default" | "glass") => (
+      <ChatComposer
+        appearance={appearance}
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        actions={{ leading: null, trailing: null }}
+      />
+    );
+    const { container, rerender } = render(composer("glass"));
+    const card = container.querySelector("[data-composer-card]")!;
+    const surface = card.querySelector<HTMLElement>(":scope > [aria-hidden] > .omni-glass-surface");
+    expect(surface?.style.background).toBe(
+      "var(--omni-glass-background, color-mix(in srgb, var(--card-solid) 94%, transparent))",
+    );
+
+    rerender(composer("default"));
+    expect(card).toHaveClass("composer-reference-surface");
+    expect(card.querySelector(".omni-glass-surface")).toBeNull();
   });
 
   it("preserves interrupt and pending-creation states", () => {

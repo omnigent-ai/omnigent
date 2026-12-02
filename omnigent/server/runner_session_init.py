@@ -15,6 +15,7 @@ from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.server.session_instructions import with_session_instructions
 from omnigent.update_check import _read_build_info
 
 if TYPE_CHECKING:
@@ -186,6 +187,8 @@ class RunnerSessionInitializer:
         timeout: float,
         suppress_recovery_turn: bool = False,
         resume_interrupted_turn: bool = False,
+        recovery_id: str | None = None,
+        recovery_prompt: str | None = None,
         generation: int | None = None,
         store_slots: asyncio.Semaphore | None = None,
         trigger: str = "unspecified",
@@ -254,7 +257,7 @@ class RunnerSessionInitializer:
         if task is None:
             decision = "start"
             init_attempt_id = uuid4().hex
-            recovery_id = (
+            recovery_id = recovery_id or (
                 self._recovery_ids.setdefault(key, uuid4().hex)
                 if resume_interrupted_turn
                 else None
@@ -265,6 +268,8 @@ class RunnerSessionInitializer:
                 suppress_recovery_turn=suppress_recovery_turn,
                 resume_interrupted_turn=resume_interrupted_turn,
                 recovery_id=recovery_id,
+                recovery_prompt=recovery_prompt,
+                require_recovery_admission=trigger == "host_recovery",
             )
 
             async def post_session_init() -> httpx.Response:
@@ -288,12 +293,15 @@ class RunnerSessionInitializer:
                             host_registry=None,
                             tunnel_registry=self._registry,
                         )
+                session_payload = await with_session_instructions(
+                    payload, conversation, store_slots=store_slots
+                )
                 self.require_generation(runner_id, runner_client, generation)
                 return await self._post_initialize(
                     runner_client,
                     session_id=conversation.id,
                     runner_id=runner_id,
-                    payload=payload,
+                    payload=session_payload,
                     timeout=timeout,
                     resume_interrupted_turn=resume_interrupted_turn,
                     suppress_recovery_turn=suppress_recovery_turn,
