@@ -105,7 +105,6 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     AuthProvider,
-    level_rank,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -374,10 +373,11 @@ def _project_levels(
         conv
         for conv in conversations
         if conv.agent_id is not None
-        and level_rank(
+        and (
             _permission_level_from_grants(user_id, perms_by_conv.get(conv.id, []), user_is_admin)
+            or 0
         )
-        < level_rank(LEVEL_MANAGE)
+        < LEVEL_MANAGE
     ]
     return project_session_levels(user_id, below)
 

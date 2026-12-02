@@ -16,19 +16,12 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider, factory_sharing_mode
 from omnigent.server import session_sharing
-from omnigent.server.auth import (
-    LEVEL_COMMENT,
-    LEVEL_EDIT,
-    LEVEL_MANAGE,
-    LEVEL_OWNER,
-    LEVEL_READ,
-    SharingMode,
-)
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
-    OwnerOnlyProjectAccessProvider,
+    DefaultProjectAccessProvider,
     Page,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -70,17 +63,20 @@ KEEPS_CAP: dict[str, Callable[[], Any] | None] = {
     "raises": _raise_setting,
 }
 ALL_GRANTS = frozenset(GRANTABLE_LEVELS)
+# What an older server stored for a commenter; no longer a project level.
+LEGACY_COMMENT_LEVEL = 5
 
 
-class _InjectedProvider(OwnerOnlyProjectAccessProvider):
-    """An injected provider granting Bob EDIT and the owner MANAGE on project sessions."""
+class _InjectedProvider(DefaultProjectAccessProvider):
+    """An injected provider: the owner holds MANAGE, Bob EDIT, and both get EDIT on
+    project sessions, the most a project confers."""
 
     def __init__(self, project: Project) -> None:
         self.project = project
         self.granted: list[int] = []
 
     def level(self, project: Project, user_id: str | None) -> int | None:
-        return LEVEL_OWNER if project.user_id == user_id else LEVEL_EDIT
+        return LEVEL_MANAGE if project.user_id == user_id else LEVEL_EDIT
 
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         return dict.fromkeys(project_ids, LEVEL_EDIT)
@@ -92,7 +88,7 @@ class _InjectedProvider(OwnerOnlyProjectAccessProvider):
         self.granted.append(level)
 
     def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
-        return dict.fromkeys(session_ids, LEVEL_MANAGE if user_id == ALICE else LEVEL_EDIT)
+        return dict.fromkeys(session_ids, LEVEL_EDIT)
 
 
 def _project_with_sessions(
@@ -155,7 +151,8 @@ def _observed(db_uri: str, kind: str, mode: str, cap: Callable[[], Any] | None) 
         frozenset(level for level in GRANTABLE_LEVELS if _granted(policy, project, level)),
     )
 
-    assert policy.level(project, ALICE) == LEVEL_OWNER
+    # The owner's MANAGE is never capped, in any mode.
+    assert policy.level(project, ALICE) == LEVEL_MANAGE
     # Stored grants survive any mode, and listing them always works.
     assert BOB in [
         grant.user_id
@@ -268,7 +265,7 @@ def test_the_owner_s_access_to_member_sessions_is_capped_like_anyone_s(db_uri: s
     inner = _InjectedProvider(project)
 
     assert _policy(db_uri, inner, MODES["on"]).session_levels(ALICE, sessions) == {
-        sessions[0]: LEVEL_MANAGE
+        sessions[0]: LEVEL_EDIT
     }
     assert _policy(db_uri, inner, MODES["read_only"]).session_levels(ALICE, sessions) == {
         sessions[0]: LEVEL_READ
@@ -294,13 +291,46 @@ def test_a_deployment_s_wider_read_only_set_is_the_cap(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        session_sharing, "READ_ONLY_MODE_LEVELS", frozenset({LEVEL_READ, LEVEL_COMMENT})
+        session_sharing, "READ_ONLY_MODE_LEVELS", frozenset({LEVEL_READ, LEVEL_EDIT})
     )
     project, _ = _project_with_sessions(db_uri, [SHAREABLE])
-    policy = _policy(db_uri, _InjectedProvider(project), MODES["read_only"])
+    shares = SqlProjectShareProvider(db_uri)
+    shares.grant(project, BOB, LEVEL_MANAGE, actor=ALICE)
+    policy = _policy(db_uri, shares, MODES["read_only"])
 
-    assert policy.level(project, BOB) == LEVEL_COMMENT
-    assert _granted(policy, project, LEVEL_COMMENT) and not _granted(policy, project, LEVEL_EDIT)
+    assert policy.level(project, BOB) == LEVEL_EDIT
+    assert policy.levels([project.id], BOB) == {project.id: LEVEL_EDIT}
+    assert _granted(policy, project, LEVEL_EDIT) and not _granted(policy, project, LEVEL_MANAGE)
+
+
+class _UnknownLevelProvider(_InjectedProvider):
+    """An injected provider answering Bob with a level that isn't READ, EDIT or MANAGE."""
+
+    def level(self, project: Project, user_id: str | None) -> int | None:
+        return LEVEL_MANAGE if project.user_id == user_id else LEGACY_COMMENT_LEVEL
+
+    def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
+        return dict.fromkeys(project_ids, LEGACY_COMMENT_LEVEL)
+
+    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+        return dict.fromkeys(session_ids, LEGACY_COMMENT_LEVEL)
+
+
+@pytest.mark.parametrize("cap", [None, _uncapped], ids=["capped", "uncapped"])
+@pytest.mark.parametrize("mode", ["on", "read_only", "restricted_read_only"])
+def test_an_unknown_project_level_gives_nothing_in_any_mode(
+    db_uri: str, mode: str, cap: Callable[[], Any] | None
+) -> None:
+    """Levels compare as ints, so a level outside READ, EDIT and MANAGE never passes as one."""
+    project, sessions = _project_with_sessions(db_uri, [SHAREABLE])
+    policy = _policy(db_uri, _UnknownLevelProvider(project), MODES[mode], cap=cap)
+
+    assert policy.level(project, BOB) is None
+    assert policy.levels([project.id], BOB) == {}
+    assert policy.level(project, ALICE) == LEVEL_MANAGE
+    if mode != "on":
+        # Read-only modes give READ only for a level that reaches it.
+        assert policy.session_levels(BOB, sessions) == {}
 
 
 @pytest.mark.parametrize(

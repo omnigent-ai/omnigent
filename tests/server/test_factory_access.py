@@ -19,7 +19,6 @@ from omnigent.factory import runtime as runtime_module
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import (
-    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
@@ -180,7 +179,6 @@ async def test_gated_off_sharing_asks_no_provider_and_runs_no_factory_query(
     ("granted", "expected"),
     [
         (LEVEL_READ, LEVEL_READ),
-        (LEVEL_COMMENT, LEVEL_READ),
         (LEVEL_EDIT, LEVEL_EDIT),
         (LEVEL_MANAGE, LEVEL_EDIT),
     ],
@@ -262,24 +260,30 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
 async def test_a_shared_project_is_readable_without_its_defaults_but_not_writable(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, level: int
 ) -> None:
+    """Project writes check ``projects.user_id``, so even a Manager is refused them."""
     app, _ = _app(db_uri, tmp_path, "factory")
     async with _client(app) as client:
-        _, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_COMMENT)
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=level)
         fetched = (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).json()
         listed = (await client.get("/v1/projects", headers=AS_BOB)).json()["data"]
         writes = [
             (await client.patch(f"/v1/projects/{project_id}", json={"name": "B"}, headers=AS_BOB)),
             (await client.delete(f"/v1/projects/{project_id}", headers=AS_BOB)),
         ]
+        renamed = await client.patch(
+            f"/v1/projects/{project_id}", json={"name": "Board"}, headers=AS_ALICE
+        )
         owned = (await client.get("/v1/projects", headers=AS_ALICE)).json()["data"]
 
-    shared = {"id": project_id, "config": {}, "shared": True, "permission_level": LEVEL_COMMENT}
+    shared = {"id": project_id, "config": {}, "shared": True, "permission_level": level}
     assert fetched.items() >= shared.items()
     assert listed == [fetched]
     assert [response.status_code for response in writes] == [404, 404]
+    assert renamed.status_code == 200, renamed.text
     assert [(entry["id"], "shared" in entry, entry["config"]) for entry in owned] == [
         (project_id, False, {"factory": {"enabled": True}})
     ]

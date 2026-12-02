@@ -41,7 +41,6 @@ from omnigent.stores.project_store.access import (
     LEVEL_READ,
     MAX_LEVELS_BATCH,
     ProjectAccessProvider,
-    level_satisfies,
 )
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 
@@ -370,7 +369,7 @@ class FactoryRuntime:
         while True:
             page = self._access_provider.grants(project, after=after, limit=MAX_LEVELS_BATCH)
             if any(
-                grant.user_id != user_id and level_satisfies(grant.level, LEVEL_EDIT)
+                grant.user_id != user_id and grant.level in (LEVEL_EDIT, LEVEL_MANAGE)
                 for grant in page.items
             ):
                 return True
