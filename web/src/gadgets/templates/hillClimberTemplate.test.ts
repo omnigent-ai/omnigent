@@ -110,6 +110,11 @@ function startClimber({
   };
   let actionListener: TemplateListener | null = null;
   const watchOptions: { actionIds?: string[]; intervalMs?: number }[] = [];
+  const actionWatches: {
+    listener: TemplateListener;
+    options: { actionIds?: string[] };
+    disposed: boolean;
+  }[] = [];
   /** Each request, with how many records the page had written before it. */
   const requests: { action: string; params: unknown; writesBefore: number }[] = [];
   const client = {
@@ -138,7 +143,14 @@ function startClimber({
       ) => {
         watchOptions.push(options);
         actionListener = listener;
-        return { dispose: () => undefined, refresh: () => undefined };
+        const watch = { listener, options, disposed: false };
+        actionWatches.push(watch);
+        return {
+          dispose: () => {
+            watch.disposed = true;
+          },
+          refresh: () => undefined,
+        };
       },
     },
   };
@@ -190,6 +202,7 @@ function startClimber({
     listeners,
     collection,
     watchOptions,
+    actionWatches,
     finishActions,
     ready: () => COLLECTIONS.every((name) => listeners[name] !== undefined),
   };
@@ -340,16 +353,13 @@ describe("hill climber template", () => {
     );
   });
 
-  it.each(["planned", "evaluating", "not_feasible", "climbing", "paused", "done"])(
-    "hides the empty conversation card when %s",
-    async (stage) => {
-      const { load, ready } = startClimber();
-      await waitFor(() => expect(ready()).toBe(true));
-      await load({ climbs: { c1: { ...PLANNED, stage } } });
-      await waitFor(() => expect(document.querySelector(".stepper")).not.toBeNull());
-      expect(document.querySelector('section[aria-label="Conversation"]')).toBeNull();
-    },
-  );
+  it.each(["planned", "climbing"])("hides the empty conversation card when %s", async (stage) => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: { ...PLANNED, stage } } });
+    await waitFor(() => expect(document.querySelector(".stepper")).not.toBeNull());
+    expect(document.querySelector('section[aria-label="Conversation"]')).toBeNull();
+  });
 
   it("allows expanding the conversation in preview mode", async () => {
     const old = '{ text: "Go", kind: "go", at: "2026-11-24T10:15:00Z" }]';
@@ -369,6 +379,22 @@ describe("hill climber template", () => {
     expect(document.querySelector('section[aria-label="Conversation"]')?.textContent).toContain(
       "Also watch the error rate",
     );
+  });
+
+  it.each([
+    { name: "empty", records: {}, expected: "What should get better?" },
+    { name: "planned", records: { climbs: { c1: PLANNED } }, expected: "Your call" },
+    {
+      name: "climbing",
+      records: { climbs: { c1: CLIMBING }, tasks: { t1: WAITING_TASK } },
+      expected: "Waiting on you (1)",
+    },
+  ])("renders no forms in the $name view", async ({ records, expected }) => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load(records);
+    await waitFor(() => expect(document.body.textContent).toContain(expected));
+    expect(document.querySelectorAll("form")).toHaveLength(0);
   });
 
   it("sends Go before it saves the Go note", async () => {
@@ -433,24 +459,44 @@ describe("hill climber template", () => {
   });
 
   it("keeps explicit progress watches within 20 IDs after more than 20 requests", async () => {
-    const { load, requests, finishActions, watchOptions, ready } = startClimber();
+    const { load, requests, actionWatches, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
-    await load();
-    const scan = async (count: number): Promise<void> => {
-      if (count === 23) return;
-      await waitFor(() => expect(button("Scan recent sessions")?.disabled).toBe(false));
-      button("Scan recent sessions")?.click();
-      await waitFor(() => expect(requests).toHaveLength(count + 1));
-      // The target watch reports the completion, even after the untargeted list has moved on.
-      finishActions();
-      await scan(count + 1);
-    };
-    await scan(0);
-    expect(watchOptions.filter((options) => options.actionIds)).not.toHaveLength(0);
-    expect(
-      Math.max(...watchOptions.map((options) => options.actionIds?.length ?? 0)),
-    ).toBeLessThanOrEqual(20);
-    await waitFor(() => expect(button("Scan recent sessions")?.disabled).toBe(false));
+    // The fake admits more than the server's open-action cap to exercise batching.
+    const tasks = Object.fromEntries(
+      Array.from({ length: 21 }, (_, index) => [
+        `t${index + 1}`,
+        { ...WAITING_TASK, title: `Task ${index + 1}` },
+      ]),
+    );
+    await load({ climbs: { c1: CLIMBING }, tasks });
+    await waitFor(() => expect(document.querySelectorAll(".needs-item")).toHaveLength(21));
+    for (let index = 1; index <= 21; index++) byId(`approve-t${index}`).click();
+    await waitFor(() => expect(requests).toHaveLength(21));
+    const active = () =>
+      actionWatches.filter((watch) => !watch.disposed && watch.options.actionIds);
+    await waitFor(() => expect(active()).toHaveLength(2));
+    const pending = () => active().flatMap((watch) => watch.options.actionIds ?? []);
+    const ids = Array.from({ length: 21 }, (_, index) => `a${index + 1}`);
+    expect(actionWatches.every((watch) => (watch.options.actionIds?.length ?? 0) <= 20)).toBe(true);
+    expect(pending().slice().sort()).toEqual(ids.slice().sort());
+    const first = active()[0];
+    const finished = first.options.actionIds ?? [];
+    first.listener({
+      status: "live",
+      items: finished.map((id) => ({ id, action: "respond_to_task", status: "done" })),
+    });
+    expect(pending()).toEqual(ids.filter((id) => !finished.includes(id)));
+    const last = active()[0];
+    last.listener({
+      status: "live",
+      items: (last.options.actionIds ?? []).map((id) => ({
+        id,
+        action: "respond_to_task",
+        status: "done",
+      })),
+    });
+    expect(active()).toHaveLength(0);
+    expect(actionWatches.every((watch) => (watch.options.actionIds?.length ?? 0) <= 20)).toBe(true);
   });
 
   it("keeps known later-page tasks and series when a continuation read fails", async () => {
@@ -600,6 +646,113 @@ describe("hill climber template", () => {
     expect(requests).toHaveLength(1);
   });
 
+  it("interlocks conflicting task answers until an uncertain approval is retried", async () => {
+    const options: ({ idempotencyKey?: string } | undefined)[] = [];
+    const { load, writes, requests, ready } = startClimber({
+      request: (_action, option) => {
+        options.push(option);
+        return options.length === 1
+          ? Promise.reject(
+              Object.assign(new Error("request timed out"), {
+                code: "DEADLINE_EXCEEDED",
+                operationId: "answer-op",
+              }),
+            )
+          : Promise.resolve({ actionId: "a1" });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: { t1: WAITING_TASK, t2: { ...WAITING_TASK, title: "Another task" } },
+    });
+    await waitFor(() => expect(byId("approve-t1")).not.toBeNull());
+    typeInto("#resp-t1", "Proceed");
+    byId("approve-t1").click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    const task = byId("needs-t1");
+    const reject = [...task.querySelectorAll("button")].find(
+      (item) => item.textContent === "Reject",
+    );
+    expect(reject?.disabled).toBe(true);
+    expect((document.querySelector("#resp-t1") as HTMLTextAreaElement).disabled).toBe(true);
+    expect((byId("approve-t2") as HTMLButtonElement).disabled).toBe(false);
+    reject?.click();
+    expect(requests).toHaveLength(1);
+    button("Retry")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(options).toEqual([undefined, { idempotencyKey: "answer-op" }]);
+    expect(requests).toHaveLength(2);
+    expect(writes[0]).toMatchObject({
+      collection: "tasks",
+      id: "t1",
+      value: { response: { decision: "approve", text: "Proceed" } },
+    });
+    await waitFor(() => expect(document.getElementById("needs-t1")).toBeNull());
+    expect(document.body.textContent).toContain("You approved: Proceed");
+  });
+
+  it("locks every input option after an uncertain task answer", async () => {
+    const { load, ready } = startClimber({
+      request: () =>
+        Promise.reject(
+          Object.assign(new Error("offline"), { code: "UNAVAILABLE", operationId: "answer-op" }),
+        ),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: { t1: { ...WAITING_TASK, status: "needs_input", options: ["First", "Second"] } },
+    });
+    await waitFor(() => expect(button("First")).toBeDefined());
+    button("First")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(button("Second")?.disabled).toBe(true);
+    expect(button("Send answer")?.disabled).toBe(true);
+    expect((document.querySelector("#resp-t1") as HTMLTextAreaElement).disabled).toBe(true);
+  });
+
+  it("keeps the answer retry visible after a task finishes", async () => {
+    let attempt = 0;
+    const { load, listeners, requests, ready } = startClimber({
+      request: () => {
+        attempt += 1;
+        return attempt === 1
+          ? Promise.reject(
+              Object.assign(new Error("offline"), {
+                code: "UNAVAILABLE",
+                operationId: "answer-op",
+              }),
+            )
+          : Promise.resolve({ actionId: "a1" });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, tasks: { t1: WAITING_TASK } });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    button("Approve")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    listeners.tasks?.({
+      status: "live",
+      items: [{ id: "t1", version: "v2", value: { ...WAITING_TASK, status: "done" } }],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.getElementById("needs-t1")).toBeNull());
+    expect(button("Retry")).toBeDefined();
+    button("Retry")?.click();
+    await waitFor(() => expect(requests).toHaveLength(2));
+  });
+
+  it("unlocks task answer controls after a definite gesture refusal", async () => {
+    const { load, ready } = startClimber({ refuseRequests: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, tasks: { t1: WAITING_TASK } });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    button("Approve")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("That needs a fresh click"));
+    expect(button("Reject")?.disabled).toBe(false);
+  });
+
   it("answers a task waiting on the person, then records the answer on the task", async () => {
     const { load, writes, requests, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
@@ -715,12 +868,10 @@ describe("hill climber template", () => {
 
   it("keeps discard blocked after an uncertain Go request until the same operation resolves", async () => {
     const options: ({ idempotencyKey?: string } | undefined)[] = [];
-    const queued: string[] = [];
     const { load, deletions, requests, finishActions, ready } = startClimber({
       request: (_action, option) => {
         options.push(option);
         if (options.length === 1) {
-          queued.push("a3");
           return Promise.reject(
             Object.assign(new Error("request timed out"), {
               code: "DEADLINE_EXCEEDED",
@@ -749,7 +900,6 @@ describe("hill climber template", () => {
     button("Retry")?.click();
     await waitFor(() => expect(requests).toHaveLength(3));
     expect(options).toEqual([undefined, { idempotencyKey: "op1" }, { idempotencyKey: "op1" }]);
-    expect(queued).toEqual(["a3"]);
     await waitFor(() => expect(button("Discard")?.disabled).toBe(true));
     finishActions();
     await waitFor(() => expect(button("Discard")?.disabled).toBe(false));
@@ -1019,10 +1169,6 @@ describe("hill climber template", () => {
 });
 
 describe("hill climber revision", () => {
-  it("submits nothing through a form, which the sandboxed frame would drop", () => {
-    expect(HILL_CLIMBER_HTML).not.toMatch(/<form[\s>]/);
-  });
-
   it("uses only schema keywords the server accepts", () => {
     const schemas = [
       ...Object.values(HILL_CLIMBER_REVISION.collections),

@@ -563,6 +563,7 @@ const PAGE_SCRIPT = `
   const busy = new Set();
   // A request with an unknown outcome must be resolved using its original operation ID.
   const unresolved = new Map();
+  const unresolvedAnswers = new Map();
   const errs = new Map();
   const drafts = {};
   const keys = {};
@@ -671,22 +672,25 @@ const PAGE_SCRIPT = `
 
   async function act(key, name, params, idem, onAccepted, retrying) {
     const preStart = ["eval", "rev", "go"].includes(key);
+    const pending = preStart ? unresolved : name === "respond_to_task" ? unresolvedAnswers : null;
     if (ui.demo || ui.preview || busy.has(key) || (preStart && busy.has("reset"))) return null;
     if (preStart && unresolved.size && !(retrying && unresolved.has(key))) return null;
+    if (pending === unresolvedAnswers && pending.has(key) && !retrying) return null;
     busy.add(key); errs.delete(key); scheduleRender();
     let receipt;
     try {
       receipt = await client.agent.request(name, params, idem ? { idempotencyKey: idem } : undefined);
       actions.set(receipt.actionId, { id: receipt.actionId, status: "pending", action: name, params, summary: null, sessionIds: [] });
       track(receipt.actionId);
-      unresolved.delete(key);
+      if (pending) pending.delete(key);
     } catch (error) {
       // These failures reject before accepting this request; transport and unknown failures may not.
       const definite = error && ["PERMISSION_DENIED", "UNAUTHENTICATED", "INVALID_ARGUMENT", "UNSUPPORTED", "REVISION_CHANGED", "CONSTRAINT_VIOLATION", "CONFLICT", "NOT_FOUND"].includes(error.code);
-      const uncertain = preStart && (unresolved.has(key) || !definite);
-      const operationId = unresolved.has(key) ? unresolved.get(key) : (error && error.operationId) || idem;
-      if (uncertain) unresolved.set(key, operationId || null);
-      const message = uncertain ? "The request may have been accepted. " + (operationId ? "Retry to check its outcome before discarding the target." : "Its outcome cannot be verified here; check action progress before leaving.") : isGate(error) ? msg(error) : "Could not send the request: " + msg(error);
+      const uncertain = pending && (pending.has(key) || !definite);
+      const operationId = pending && pending.has(key) ? pending.get(key) : (error && error.operationId) || idem;
+      if (uncertain) pending.set(key, operationId || null);
+      const next = preStart ? "discarding the target" : "answering this task again";
+      const message = uncertain ? "The request may have been accepted. " + (operationId ? "Retry to check its outcome before " + next + "." : "Its outcome cannot be verified here; check action progress before leaving.") : isGate(error) ? msg(error) : "Could not send the request: " + msg(error);
       errs.set(key, { gate: isGate(error), message, retry: !uncertain || operationId ? () => act(key, name, params, operationId, onAccepted, true) : null });
       return null;
     } finally { busy.delete(key); scheduleRender(); }
@@ -1209,6 +1213,7 @@ const PAGE_SCRIPT = `
       ctl || start ? actionStatus(ctl || start, { open: ctl ? "Updating the climb…" : "Setting up the climb…" }) : null,
       v.status_note ? h("span", { class: "sub small-text" }, v.status_note) : null));
     out.push(errLine("ctl"), errLine("fb"), errLine("eval"), errLine("rev"), errLine("go"));
+    out.push(mine("tasks", c).filter((t) => !waiting(t)).map((t) => errLine("resp:" + t.id + ":a")));
     if (v.stage === "done") out.push(h("div", { class: "notice" }, "This climb is finished. “Climb further” continues it with new hypotheses; for a different target, create another Hill climber from the template."));
 
     const needs = waitingTasks(c);
@@ -1237,20 +1242,21 @@ const PAGE_SCRIPT = `
     const v = t.value;
     const key = "resp:" + t.id;
     const sending = busy.has(key) || busy.has(key + ":a");
+    const locked = sending || unresolvedAnswers.has(key + ":a");
     const draftId = "resp-" + t.id;
     const respond = (decision, text) => respondTask(t, decision, text);
     const controls = [];
     if (v.status === "needs_approval") {
-      controls.push(field(draftId, { multiline: true, placeholder: "Optional note for the agent", rows: 2, "data-omnigent-requires": "action" }));
+      controls.push(field(draftId, { multiline: true, placeholder: "Optional note for the agent", rows: 2, disabled: locked, "data-omnigent-requires": "action" }));
       controls.push(h("div", { class: "row", style: "margin-top:6px" },
-        h("button", { type: "button", id: "approve-" + t.id, class: "primary", disabled: sending, "data-omnigent-requires": "action", onclick: () => respond("approve", drafts[draftId] || "") }, sending ? "Sending…" : "Approve"),
-        h("button", { type: "button", disabled: sending, "data-omnigent-requires": "action", onclick: () => respond("reject", drafts[draftId] || "") }, "Reject")));
+        h("button", { type: "button", id: "approve-" + t.id, class: "primary", disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("approve", drafts[draftId] || "") }, sending ? "Sending…" : "Approve"),
+        h("button", { type: "button", disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("reject", drafts[draftId] || "") }, "Reject")));
     } else {
       if ((v.options || []).length) controls.push(h("div", { class: "row", style: "margin-bottom:6px" },
-        v.options.map((o, i) => h("button", { type: "button", id: "opt-" + t.id + "-" + i, disabled: sending, "data-omnigent-requires": "action", onclick: () => respond("answer", o) }, o))));
-      controls.push(field(draftId, { multiline: true, placeholder: (v.options || []).length ? "…or write your own answer" : "Your answer", rows: 2, "data-omnigent-requires": "action" }));
+        v.options.map((o, i) => h("button", { type: "button", id: "opt-" + t.id + "-" + i, disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("answer", o) }, o))));
+      controls.push(field(draftId, { multiline: true, placeholder: (v.options || []).length ? "…or write your own answer" : "Your answer", rows: 2, disabled: locked, "data-omnigent-requires": "action" }));
       controls.push(h("div", { class: "row", style: "margin-top:6px" },
-        h("button", { type: "button", class: "primary", disabled: sending, "data-omnigent-requires": "action", onclick: () => { const txt = (drafts[draftId] || "").trim(); if (txt) respond("answer", txt); } }, sending ? "Sending…" : "Send answer")));
+        h("button", { type: "button", class: "primary", disabled: locked, "data-omnigent-requires": "action", onclick: () => { const txt = (drafts[draftId] || "").trim(); if (txt) respond("answer", txt); } }, sending ? "Sending…" : "Send answer")));
     }
     const flashing = ui.flash && ui.flash.id === t.id && ui.flash.until > Date.now();
     return h("div", Object.assign({ class: "needs-item" + (flashing ? " flash" : ""), id: "needs-" + t.id }, refAttrs("tasks", t, v.title)),
