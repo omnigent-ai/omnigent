@@ -7,10 +7,12 @@ import {
   BULK_MOVE_FAMILY_REASON,
   BULK_NONE_FLAGGABLE_REASON,
   BULK_NONE_OWNED_REASON,
+  BULK_NONE_PINNABLE_REASON,
   type BulkSessionCommandId,
   type BulkSessionFacts,
   bulkSessionCommands,
 } from "./bulkModel";
+import { PIN_CAPACITY_REASON, PIN_SAVING_REASON } from "./model";
 
 const FACTS: BulkSessionFacts = {
   selected: 2,
@@ -19,6 +21,9 @@ const FACTS: BulkSessionFacts = {
   owned: 2,
   ownedArchived: 0,
   canMove: true,
+  pinnable: 2,
+  atPinCapacity: false,
+  pinSaving: false,
   busy: false,
 };
 
@@ -37,9 +42,10 @@ function commandsFor(overrides: Partial<BulkSessionFacts>) {
 }
 
 describe("bulkSessionCommands", () => {
-  it("offers Mark as unread, Archive, Move and Delete for owned, read sessions", () => {
+  it("offers Mark as unread, Pin, Archive, Move and Delete for owned, read sessions", () => {
     const commands = commandsFor({});
-    expect(commands.listed).toEqual(["mark-unread", "archive", "move-to-project", "delete"]);
+    expect(commands.listed).toEqual(["mark-unread", "pin", "archive", "move-to-project", "delete"]);
+    expect(commands.available("pin")).toBe(true);
     expect(commands.label("delete")).toBe("Delete selected");
   });
 
@@ -67,6 +73,13 @@ describe("bulkSessionCommands", () => {
       expect(shared.reason(id)).toBe(BULK_NONE_OWNED_REASON);
     }
     expect(shared.available("mark-unread")).toBe(true);
+  });
+
+  it("greys Pin when nothing selected can be pinned, no pin slot is left, or a pin is saving", () => {
+    expect(commandsFor({ pinnable: 0 }).reason("pin")).toBe(BULK_NONE_PINNABLE_REASON);
+    expect(commandsFor({ atPinCapacity: true }).reason("pin")).toBe(PIN_CAPACITY_REASON);
+    expect(commandsFor({ pinSaving: true }).reason("pin")).toBe(PIN_SAVING_REASON);
+    expect(commandsFor({ owned: 0 }).available("pin")).toBe(true);
   });
 
   it("greys Move while a nested session's top session isn't selected", () => {

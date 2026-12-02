@@ -8,9 +8,12 @@ import {
   unavailableBecause,
 } from "@/store/paletteCommands";
 
+import { PIN_CAPACITY_REASON, PIN_SAVING_REASON } from "./model";
+
 export const BULK_SESSION_COMMAND_IDS = [
   "mark-read",
   "mark-unread",
+  "pin",
   "archive",
   "unarchive",
   "move-to-project",
@@ -30,6 +33,12 @@ export interface BulkSessionFacts {
   ownedArchived: number;
   /** Every selected nested session's top session is selected too, so the family moves together. */
   canMove: boolean;
+  /** Selected live, unpinned top sessions the viewer may pin, as the row menu's Pin allows. */
+  pinnable: number;
+  /** No pin slot is left, so pinning another session needs an unpin first. */
+  atPinCapacity: boolean;
+  /** A pin write is saving; pin writes don't overlap. */
+  pinSaving: boolean;
   /** An archive, delete or move is still saving. */
   busy: boolean;
 }
@@ -45,6 +54,7 @@ export const BULK_BUSY_REASON = "The last change to the selection is still savin
 export const BULK_NONE_FLAGGABLE_REASON = "Muted sessions can't be marked unread.";
 export const BULK_NONE_OWNED_REASON = "You can only change sessions you own.";
 export const BULK_MOVE_FAMILY_REASON = "Select a nested session's top session to move it.";
+export const BULK_NONE_PINNABLE_REASON = "None of the selected sessions can be pinned.";
 
 export function bulkSessionCommands(facts: BulkSessionFacts): BulkSessionCommand[] {
   const ownedUnarchived = facts.owned - facts.ownedArchived;
@@ -71,6 +81,20 @@ export function bulkSessionCommands(facts: BulkSessionFacts): BulkSessionCommand
       availability: listedIf(
         facts.unread === 0,
         unlessBusy(facts.flaggable === 0 ? BULK_NONE_FLAGGABLE_REASON : null),
+      ),
+      destructive: false,
+    },
+    {
+      id: "pin",
+      label: "Pin selected",
+      availability: unlessBusy(
+        facts.pinSaving
+          ? PIN_SAVING_REASON
+          : facts.pinnable === 0
+            ? BULK_NONE_PINNABLE_REASON
+            : facts.atPinCapacity
+              ? PIN_CAPACITY_REASON
+              : null,
       ),
       destructive: false,
     },

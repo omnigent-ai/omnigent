@@ -9,6 +9,7 @@ import {
   type LucideIcon,
   MailIcon,
   MailOpenIcon,
+  PinIcon,
   SquareIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -27,6 +28,7 @@ import { type BulkSessionCommandId, type BulkSessionFacts, bulkSessionCommands }
 const ICONS: Record<BulkSessionCommandId, LucideIcon> = {
   "mark-read": MailOpenIcon,
   "mark-unread": MailIcon,
+  pin: PinIcon,
   archive: ArchiveIcon,
   unarchive: ArchiveRestoreIcon,
   "move-to-project": FolderInputIcon,
@@ -36,6 +38,7 @@ const ICONS: Record<BulkSessionCommandId, LucideIcon> = {
 const KEYWORDS: Record<BulkSessionCommandId, string[]> = {
   "mark-read": ["selection", "bulk", "seen"],
   "mark-unread": ["selection", "bulk", "unseen"],
+  pin: ["selection", "bulk", "favorite", "keep", "top"],
   archive: ["selection", "bulk", "hide"],
   unarchive: ["selection", "bulk", "restore"],
   "move-to-project": ["selection", "bulk", "project", "folder"],

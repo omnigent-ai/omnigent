@@ -12,7 +12,7 @@ import {
   isSessionPinned,
   sessionFamilyGroups,
 } from "@/lib/sessionFamilies";
-import { filterSessionScope } from "@/lib/sessionVisibility";
+import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { useGridSessions } from "@/grid/GridSessionsContext";
 import { GridSidebar } from "@/grid/GridWorkspace";
 import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDropTargets";
@@ -8405,6 +8405,10 @@ function BulkActionBar({
   const archivePrompt = useArchivePrompt();
   const bulkDelete = useBulkDeleteConversations();
   const bulkMove = useBulkMoveToProject();
+  const { mutateAsync: pinSession } = useTogglePinnedConversation();
+  const pinSaving = useIsMutating({ mutationKey: PIN_WRITE_MUTATION_KEY }) > 0;
+  const atPinCap = useContext(PinCapacityContext);
+  const { pinsIncludeShared, sharedAvailable } = useContext(SidebarConfigContext);
   const { data: projects = [] } = useProjects();
   const viewerId = useViewerId();
 
@@ -8425,6 +8429,14 @@ function BulkActionBar({
       (c.id !== activeId || isExplicitlyUnread(c.id)),
   );
   const flaggableSelected = selectedConversations.filter(canFlagUnread);
+  // The row menu's Pin rules; others' sessions are pinnable only where pins include shared.
+  const pinnableSelected = selectedConversations.filter(
+    (c) =>
+      c.archived !== true &&
+      !isIndentedSibling(c) &&
+      !isSessionPinned(c) &&
+      ((pinsIncludeShared && sharedAvailable) || sessionVisibility(c, viewerId) === "mine"),
+  );
 
   const ownedSelected = useMemo(
     () => selectedConversations.filter((c) => isOwnedByViewer(c, viewerId)),
@@ -8540,6 +8552,21 @@ function BulkActionBar({
     onExit();
   }
 
+  async function handlePin() {
+    if (pinnableSelected.length === 0) return;
+    onExit();
+    // Pinned lists newest first, so pinning bottom-up keeps the sidebar's order. A refused or
+    // failed pin has toasted why.
+    for (const c of [...pinnableSelected].reverse()) {
+      try {
+        // oxlint-disable-next-line no-await-in-loop -- pin writes can't overlap
+        await pinSession({ id: c.id, pinned: true });
+      } catch {
+        return;
+      }
+    }
+  }
+
   function handleArchive() {
     if (nonArchivedSelected.length === 0) return;
     const toArchive = nonArchivedSelected;
@@ -8612,6 +8639,9 @@ function BulkActionBar({
       owned: ownedSelected.length,
       ownedArchived: archivedSelected.length,
       canMove: canMoveSelection,
+      pinnable: pinnableSelected.length,
+      atPinCapacity: atPinCap,
+      pinSaving,
       busy: isBusy,
     },
     selection: selectedIds,
@@ -8619,6 +8649,7 @@ function BulkActionBar({
     run: {
       "mark-read": handleMarkRead,
       "mark-unread": handleMarkUnread,
+      pin: () => void handlePin(),
       archive: handleArchive,
       unarchive: handleUnarchive,
       delete: () => setConfirmDeleteOpen(true),
@@ -8689,6 +8720,23 @@ function BulkActionBar({
                 <TooltipContent side="bottom">Mark as unread</TooltipContent>
               </Tooltip>
             )}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  className="shrink-0"
+                  disabled={isBusy || pinSaving || atPinCap || pinnableSelected.length === 0}
+                  onClick={() => void handlePin()}
+                  aria-label="Pin selected"
+                  data-testid="bulk-pin"
+                >
+                  <PinIcon className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Pin</TooltipContent>
+            </Tooltip>
             {!(allSelectedSameArchiveGroup && archivedSelected.length > 0) && (
               <Tooltip>
                 <TooltipTrigger asChild>

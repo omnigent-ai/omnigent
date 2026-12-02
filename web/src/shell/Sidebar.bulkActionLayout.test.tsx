@@ -118,6 +118,7 @@ describe("bulk-action bar layout", () => {
     ["session-filter", "Filter sessions"],
     ["toggle-selection-mode", "Exit selection"],
     ["bulk-mark-unread", "Mark as unread"],
+    ["bulk-pin", "Pin"],
     ["bulk-archive", "Archive"],
     ["bulk-move-to-project", "Move to project"],
     ["bulk-delete", "Delete"],

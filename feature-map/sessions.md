@@ -248,7 +248,7 @@ the header menu), and each place is a separate entry point.
   device); turning off "Collapse project sessions behind "Show more"" lists
   every loaded session and loads more as the sidebar scrolls, with no Show more
   row.
-- `bulk-actions`: select several rows, then mark as read or unread, archive,
+- `bulk-actions`: select several rows, then mark as read or unread, pin, archive,
   unarchive, or delete them.
 - `fork`: fork the whole session or from a message; the fork keeps images and
   their files, elapsed "worked for" time, and can switch agent or host.
@@ -667,7 +667,8 @@ right-click menu do the same. On mobile, press and hold a row in the sidebar
 drawer, then drag it. Ordering → Custom in the filter menu keeps the order shown.
 
 **Bulk selection:** select several rows in the sidebar, then use the selection
-actions (mark as read or unread, archive, unarchive, delete). Deleting sessions
+actions (mark as read or unread, pin, archive, unarchive, delete). Pin skips nested
+members and keeps the selected sessions' list order in Pinned. Deleting sessions
 automations run from names those automations and deletes them first.
 With `quick_pick_palette` on, ⌘K offers Select all sessions and Deselect all sessions while
 selecting, and the selection bar's actions greyed as its buttons are; archiving
@@ -1067,6 +1068,10 @@ plain `uv run pytest`, which starts a private server for the test.
 
 - **`pin`:**
   `tests/e2e_ui/sessions/test_sidebar_pin_unpin.py::test_unpin_moves_session_back_to_recent`
+- **`pin`, bulk selection:** coverage in
+  `web/src/shell/Sidebar.selectionPaletteCommands.test.tsx`, without a browser test.
+  Select two sessions, choose Pin in the selection bar, and expect both under
+  Pinned in their list order and selection mode to close.
 - **`pin-undo`, sidebar row:**
   `tests/e2e_ui/sessions/test_sidebar_pin_unpin.py::test_undo_unpin_restores_pinned_slot`.
   The row menu (mobile) and header menu Unpin have web unit coverage only:
