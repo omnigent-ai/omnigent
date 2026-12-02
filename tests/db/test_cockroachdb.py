@@ -32,6 +32,8 @@ from omnigent.db.utils import (
     [
         (("3fd40a1aedd8", "c51f8d9a27b6"), True),
         (("8a4f1e9c2b07", "c51f8d9a27b6"), False),
+        (("086cb9e32408", "8e1a06fad781"), True),
+        (("8a4f1e9c2b07", "8e1a06fad781"), False),
     ],
 )
 def test_cockroachdb_requires_every_branch_above_its_baseline(
@@ -84,13 +86,14 @@ def test_cockroachdb_search_indexes_exist(db_uri: str) -> None:
 
 def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
     engine = _crdb_engine(db_uri)
+    version = _crdb_server_version(engine)
     head = _get_head_db_revision(db_uri)
     if head == CRDB_BASELINE_REVISION:
         pytest.skip("requires a migration after the CRDB baseline")
 
     config = _build_alembic_config(db_uri)
     with engine.connect() as connection:
-        _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
+        _prepare_crdb_schema_transaction(connection, version)
         config.attributes["connection"] = connection
         command.downgrade(config, CRDB_BASELINE_REVISION)
         connection.commit()
@@ -99,6 +102,15 @@ def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
 
     _initialize_or_verify_schema(engine, db_uri)
 
+    assert _get_current_db_revision(engine) == head
+
+    with engine.connect() as connection:
+        _prepare_crdb_schema_transaction(connection, version)
+        config.attributes["connection"] = connection
+        command.downgrade(config, "086cb9e32408")
+        connection.commit()
+    assert _get_current_db_revision(engine) == ("086cb9e32408", "8e1a06fad781")
+    _initialize_or_verify_schema(engine, db_uri)
     assert _get_current_db_revision(engine) == head
 
 

@@ -25,6 +25,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Conversation } from "@/hooks/useConversations";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import { OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY } from "@/lib/subagentPanelPreferences";
+import { HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY } from "@/lib/backgroundWorkNotifications";
 import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
 import { fetchDatabricksStatus } from "@/lib/databricksIntegration";
 import { fetchGithubStatus } from "@/lib/githubIntegration";
@@ -594,6 +595,7 @@ describe("SettingsPage", () => {
   beforeEach(() => {
     localStorage.removeItem(BACKGROUND_SESSION_TITLES_STORAGE_KEY);
     localStorage.removeItem(OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY);
+    localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
   });
 
   it("groups General settings into titled outlined cards and hides its description on mobile", () => {
@@ -605,6 +607,7 @@ describe("SettingsPage", () => {
     for (const testId of [
       "settings-group-composer",
       "settings-group-sessions",
+      "settings-group-notifications",
       "settings-group-terminal",
     ]) {
       const group = screen.getByTestId(testId);
@@ -795,6 +798,36 @@ describe("SettingsPage", () => {
     const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
     fireEvent.click(toggle);
     expect(toggle).not.toBeChecked();
+    expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("notifies for every finished turn by default and persists waiting for background work", () => {
+    const firstVisit = renderPage("/settings/general");
+    const toggleOf = () => screen.getByTestId("hold-notifications-for-background-work-toggle");
+    expect(screen.getByTestId("settings-group-notifications")).toContainElement(toggleOf());
+    expect(toggleOf()).toHaveAccessibleName("Wait for background work before notifying");
+    expect(screen.getByText(/Approvals and questions still notify/)).toBeInTheDocument();
+    expect(toggleOf()).not.toBeChecked();
+
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).toBeChecked();
+    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBe("true");
+
+    // A later visit reads the saved choice.
+    firstVisit.unmount();
+    renderPage("/settings/general");
+    expect(toggleOf()).toBeChecked();
+
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).not.toBeChecked();
+    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBeNull();
+
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+    const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).not.toBeChecked();
     expect(toastError).toHaveBeenCalledTimes(1);
   });
 
@@ -2209,6 +2242,7 @@ describe("SettingsPage", () => {
       "always-steer",
       "background-session-titles",
       "open-subagents-in-panel",
+      "hold-notifications-for-background-work",
     ]) {
       expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
     }

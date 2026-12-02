@@ -1158,6 +1158,31 @@ def _synthesize_codex_api_key_provider(auth: ApiKeyAuth) -> ProviderEntry:
     )
 
 
+def _detected_codex_databricks_provider(config: dict[str, object]) -> ProviderEntry | None:
+    """Keep a detected Codex gateway default when a model selects Databricks."""
+    from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+    from omnigent.onboarding.ambient import (
+        _codex_config_path,
+        codex_config_uses_databricks_gateway,
+    )
+
+    provider = default_provider_for_harness(effective_config_with_detected(config), "codex")
+    if (
+        provider is None
+        or provider.kind != CLI_CONFIG_KIND
+        or provider.cli != "codex"
+        or not provider.model_provider
+    ):
+        return None
+    config_path = _codex_config_path()
+    # Detection and the executor must read the same provider table.
+    if (_codex_home_config_source_from_env() / "config.toml").resolve() != config_path.resolve():
+        return None
+    if codex_config_uses_databricks_gateway(config_path, provider.model_provider):
+        return provider
+    return None
+
+
 def _resolve_provider_for_build(
     spec: AgentSpec,
     *,
@@ -1269,6 +1294,16 @@ def _resolve_provider_for_build(
         return None
     model = _resolve_spec_model(spec)
     if model is not None and is_databricks_model_id(model):
+        # Explicit model-route grants require the signer-backed provider path.
+        if (
+            for_launch
+            and harness_type == "codex"
+            and identity == "codex"
+            and spec.model_egress is None
+        ):
+            detected = _detected_codex_databricks_provider(explicit_config)
+            if detected is not None:
+                return detected
         # The model name itself signals Databricks intent (no pinned profile).
         return _legacy_databricks_provider(None, harness_type=harness_type, for_launch=for_launch)
     effective = effective_config_with_detected(explicit_config)

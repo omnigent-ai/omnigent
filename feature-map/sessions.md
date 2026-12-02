@@ -83,7 +83,7 @@ the header menu), and each place is a separate entry point.
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
   The QuickPick palette (`quick_pick_palette`) always lists them; the default
   palette lists them where `workspace_sidebar_v2` shows feature commands (with the
-  `gadgets` feature on, sessions keep the classic sidebar, so it doesn't). They're
+  `spaces` feature on, sessions keep the classic sidebar, so it doesn't). They're
   offered to the session's owner, as the header menu is; one that can't run
   stays listed with the reason, and a dialog such as Rename opens with focus in
   it. With `quick_pick_palette`, **Go to Session…** turns the open palette into
@@ -214,6 +214,10 @@ the header menu), and each place is a separate entry point.
   on each run that started a session: a run that succeeds while the page is open
   is marked unread, and opening its session from the run row clears it there and
   in the sidebar.
+- `background-work-notifications`: Settings → General → **Wait for background
+  work before notifying** holds a finished turn's notification and unread dot
+  while the session's background work outlives the turn, then delivers them
+  once it ends. Approvals, questions, failures and Mark as unread are not held.
 - `project`: **Move session → Projects** in the sidebar (Add to project in the header) puts a session in a
   project folder from the row menu, the header menu, or the header's folder tag.
   Agents file sessions the same way with `sys_session_update` (see
@@ -405,45 +409,49 @@ the header menu), and each place is a separate entry point.
   with its cost, including its own sub-agents; an unpriced one shows no cost.
   A Claude sub-agent shows its Claude session's transcript estimate as `~$x.xx`. The
   Agents list and graph show the same costs beside each agent.
-- `gadgets`: with the server's `gadgets` feature on, a session's side panel
-  shows the gadgets linked to it as tabs, and **New → Gadget** adds one; with it
-  off none of this appears. A tab can fill the screen, leaving only the gadget
-  and its **Open session** button. Opening a gadget from inside the app (the
-  Gadget page, its pin under **Gadget** in the sidebar, an in-app link) fills the
-  screen and leaves the sidebar as it was; loading a gadget's link fresh fills
-  the screen with the sidebar collapsed. A gadget action that needs a session
-  keeps the gadget full screen: it goes to the linked session, or opens the
+- `spaces`: with the server's `spaces` feature on, a session's side panel
+  shows the spaces linked to it as tabs, and **New → Space** adds one; with it
+  off none of this appears. A tab can fill the screen, leaving only the space
+  and its **Open session** button. Opening a space from inside the app (the
+  Space page, its pin under **Space** in the sidebar, an in-app link) fills the
+  screen and leaves the sidebar as it was; loading a space's link fresh fills
+  the screen with the sidebar collapsed. A space action that needs a session
+  keeps the space full screen: it goes to the linked session, or opens the
   **Create session** menu over a dimmed page, and the session created there is
-  linked to the gadget and gets the action. On a phone, the session header's menu
-  lists each linked gadget by name; choosing one opens it in a drawer over the
-  session, and **Close** shows the session again. New gadgets start on the
-  Gadget page's **New** button (also at `/gadget/new`): describe one and press
+  linked to the space and gets the action. On a phone, the session header's menu
+  lists each linked space by name; choosing one opens it in a drawer over the
+  session, and **Close** shows the session again. New spaces start on the
+  Space page's **New** button (also at `/space/new`): describe one and press
   **Build**, or open a template's **Preview** and press **Use template**; Blank
-  is made in one click. With gadgets on, sessions keep this side panel even when
-  `workspace_sidebar_v2` is on, because gadget tabs and full screen live only in
-  it. A gadget's toolbar renames it in place from its name, and has **Comments**
+  is made in one click. With spaces on, sessions keep this side panel even when
+  `workspace_sidebar_v2` is on, because space tabs and full screen live only in
+  it. A space's toolbar renames it in place from its name, and has **Comments**
   (where **Address all** sends the open comments to its session), **Share** (only where
-  the server offers gadget sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
-  **Gadget details**, **Make a copy** (for a published gadget: a copy the viewer owns, with
-  its data if they check **Copy its data too**) and **Delete gadget**.
-  A gadget's collections are shared, or per viewer (`collection_scopes`): in a
+  the server offers space sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
+  **Space details**, **Create automation** (for viewers who can edit it: New automation
+  opens over the space, filled in from the revision's `automation`, or a generic refresh,
+  with the space's name and ID added to the prompt), **Make a copy** (for a published
+  space: a copy the viewer owns, with its data if they check **Copy its data too**) and
+  **Delete space**. A space's own `navigation.newAutomation` opens the same dialog in
+  place, whatever `display` it asks for.
+  A space's collections are shared, or per viewer (`collection_scopes`): in a
   per-viewer collection each viewer, even one who can only view, keeps their own
   records, which no one else sees and a copy never takes.
-  A gadget is shared **as a gadget** (Can view, Can edit, Can manage) or **as a template**,
+  A space is shared **as a space** (Can view, Can edit, Can manage) or **as a template**,
   chosen at the top of its share dialog; switching is refused while it is shared with anyone.
   Under the read-only sharing modes (`read_only`, `restricted_read_only`) the dialog still
   offers **Share as** → Template and template invitations, while Can edit and Can manage stay
   unavailable.
-  A template's recipients get **Copy template link** (`/gadget/template/<id>`), whose page
-  offers **Use this template**, and find it under New gadget's **Shared with you**; either
-  makes their own gadget from its published code and the records its revision defines as
-  defaults, never the original's data. A gadget that asks to
-  read the viewer's sessions waits for **Allow** / **Don’t allow** first; a gadget
-  that navigated itself stops with **Reload gadget**, after which it asks again.
-  The Gadget page lists the viewer's gadgets and, with sharing, a **Shared with you** section
-  (where the server can't list shares, the shared gadgets the viewer has opened); each
+  A template's recipients get **Copy template link** (`/space/template/<id>`), whose page
+  offers **Use this template**, and find it under New space's **Shared with you**; either
+  makes their own space from its published code and the records its revision defines as
+  defaults, never the original's data. A space that asks to
+  read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
+  that navigated itself stops with **Reload space**, after which it asks again.
+  The Space page lists the viewer's spaces and, with sharing, a **Shared with you** section
+  (where the server can't list shares, the shared spaces the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
-  **Delete gadget**, as the viewer's access allows. Closing a gadget's tab takes it out
+  **Delete space**, as the viewer's access allows. Closing a space's tab takes it out
   of that session's side panel for the viewer who closed it only; it stays linked for
   others who show it there.
 
@@ -595,6 +603,19 @@ behaves as muted above, and the folder header shows a muted bell. A member
 session's own menu reads Muted with project; choose Unmute project to undo.
 Sessions outside the project, such as one coordinating it, still notify.
 The item appears only on servers that advertise `project_mute` in `/v1/info`.
+
+**Wait for background work:** Settings → General → Notifications →
+**Wait for background work before notifying** (off by default, saved per
+browser). While it is on, a turn that ends with background work still running
+(the row's grey terminal icon: a background shell, agent or MCP task, or a Codex
+goal) raises no notification, adds nothing to the app badge, and shows that icon
+instead of the unread dot. Once the work ends, the dot appears and, after the
+usual 10-second settle, one notification. Resuming the session, its runner going
+offline, muting or archiving it, or reading it drops the held notification.
+Mark all as read skips a held session, as it skips a running one.
+Sub-agents and async waits already show the session as running, so their parent
+never notifies early. Approvals, questions, failed turns and Mark as unread
+notify or show as before. Turning the setting off releases held notifications.
 
 **Project folder:** right-click its header or open its three-dot menu, then
 choose Rename project. Start typing as soon as the dialog opens. Or double-click
@@ -905,7 +926,7 @@ from the composer's add tray. Selecting assistant text also offers **Ask in side
 chat** unless the composer is read-only. Viewers and editors of a shared session
 see none of these. On mobile,
 side chats open in a drawer; the header's **Conversation actions → Side
-chats** reopens it. With `workspace_sidebar_v2` on and the `gadgets` feature off, in a desktop app or desktop browser (not a touch client), side chats open as
+chats** reopens it. With `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop browser (not a touch client), side chats open as
 tabs in the workspace sidebar, and **Side chats** shows the session's side chat
 tab, or a New tab to start one. A generic hosted parent can start a new side chat
 after stopping; this relaunches the parent and both use one runner. Sending to
@@ -1157,6 +1178,11 @@ plain `uv run pytest`, which starts a private server for the test.
   in `web/src/shell/Sidebar.readStateActions.test.tsx`. Right-click read-state
   actions need a manual check: mark an idle row unread, expect its dot, then
   choose Mark as read and expect it cleared.
+- **`background-work-notifications`:**
+  `tests/e2e_ui/sessions/test_background_work_notifications.py::test_turn_end_waits_for_background_work`
+  posts `external_background_work` reports for the session, the way a native
+  runner does. The setting's persistence is in `web/src/pages/SettingsPage.test.tsx`;
+  release, drop and prompt cases are in `web/src/hooks/useIdleNotifications.test.tsx`.
 - **`unread`, bulk selection:** coverage in
   `web/src/shell/Sidebar.readStateActions.test.tsx`, without a browser test. Select
   idle sessions with at least one unread row, choose Mark as read, and expect
@@ -1680,21 +1706,22 @@ outside the checkout to retain recordings.
 The component tests in `web/src/shell/HeaderConversationMenu.test.tsx` and
 `web/src/components/KeyboardShortcutsDialog.test.tsx` cover Cmd/Ctrl+Alt+A and
 its discoverability.
-- **`gadgets`:** no browser test drives it. `web/src/shell/AppShell.test.tsx`
-  ("gadget full screen contract") renders the real shell: an in-app open keeps the
-  sidebar as it was, a fresh link collapses it. `web/src/gadgets/host/gadgetSession.test.ts`
+- **`spaces`:** no browser test drives it. `web/src/shell/AppShell.test.tsx`
+  ("space full screen contract") renders the real shell: an in-app open keeps the
+  sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
   (same name) covers actions staying full screen and the Create session menu;
-  `web/src/gadgets/ui/GadgetRailTabs.test.tsx` covers the tabs, New → Gadget and
-  full screen, and `web/src/gadgets/ui/GadgetOpenSessionButton.test.tsx` the menu.
-  By hand: start a local server with `OMNIGENT_FEATURES=gadgets`, create a gadget
-  from the Gadget page, open it from the sidebar pin (sidebar stays) and from its
+  `web/src/spaces/ui/SpaceRailTabs.test.tsx` covers the tabs, New → Space and
+  full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
+  By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
+  from the Space page, open it from the sidebar pin (sidebar stays) and from its
   copied link in a new tab (sidebar collapses). The templates' own buttons send
-  actions to the gadget's session the same way: Data story's **Find stories in my
-  work** (before a story exists) and **Refresh data**, and the agent-designed views'
-  **Back to the previous look**; `web/src/gadgets/templates/*.test.ts` drive them.
-  Once a story is built, Data story drops its "How this works" guide and shows
-  **Refresh every Monday** (a weekly automation) beside **Refresh data**, to viewers
-  who can run actions.
+  actions to the space's session the same way: Data story's **Find stories in my
+  work** (before a story exists) and **Refresh data**; `web/src/spaces/templates/*.test.ts`
+  drive them. Once a story is built, Data story drops its "How this works" guide. Neither
+  template has a way back to an earlier look on the page; the space session restores one
+  when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly
+  on Monday, Where was I daily) come from the space's **⋯** → **Create automation**;
+  `web/src/spaces/ui/SpaceToolbar.test.tsx` covers it.
 
 ## Gotchas
 

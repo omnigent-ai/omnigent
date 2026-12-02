@@ -261,9 +261,9 @@ def test_fork_agent_copy_is_redacted_only_for_read(tmp_path: Path, level: int) -
 def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An author's ``tool_groups.gadgets: false`` stays in every export, sys_agent_download
+    """An author's ``tool_groups.spaces: false`` stays in every export, sys_agent_download
     included; only a runner that loads the spec without naming the group gets it dropped,
-    since its parser would refuse the key and it has no gadget tools anyway."""
+    since its parser would refuse the key and it has no space tools anyway."""
     import yaml
 
     from omnigent.automations_availability import ACCEPTED_TOOL_GROUPS_HEADER
@@ -283,7 +283,7 @@ def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropp
             "name": agent.name,
             "instructions": "Help.",
             "executor": {"type": "omnigent", "config": {"harness": "cursor"}},
-            "tool_groups": {"gadgets": False},
+            "tool_groups": {"spaces": False},
         }
     ).encode()
     source = io.BytesIO()
@@ -320,7 +320,7 @@ def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropp
             exported = client.get(path)
             older_runner = client.get(path, headers={MCP_SELECTION_HEADER: "1"})
             current_runner = client.get(
-                path, headers={MCP_SELECTION_HEADER: "1", ACCEPTED_TOOL_GROUPS_HEADER: "gadgets"}
+                path, headers={MCP_SELECTION_HEADER: "1", ACCEPTED_TOOL_GROUPS_HEADER: "spaces"}
             )
             # A host reading the session's skills parses the spec too: one from before the
             # group sends neither header, only its first-party Origin.
@@ -329,7 +329,7 @@ def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropp
                 path,
                 headers={
                     "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
-                    ACCEPTED_TOOL_GROUPS_HEADER: "gadgets",
+                    ACCEPTED_TOOL_GROUPS_HEADER: "spaces",
                 },
             )
             # A runner's own tool calls (sys_agent_download) carry its tunnel token, and a
@@ -379,6 +379,6 @@ def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropp
             return json.loads(result)
 
         downloaded = asyncio.run(download_via_tool())
-        assert tool_groups(Path(str(downloaded["path"])).read_bytes()) == {"gadgets": False}
+        assert tool_groups(Path(str(downloaded["path"])).read_bytes()) == {"spaces": False}
     finally:
         clear_engine_cache()

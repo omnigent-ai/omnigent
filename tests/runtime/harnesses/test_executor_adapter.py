@@ -914,7 +914,7 @@ async def test_claude_disk_hold_keeps_only_the_idle_watchdog_alive(
             loop.call_soon_threadsafe(ctx.cancelled.set)
         return outcome != "recovered" or elapsed < 0.8
 
-    monkeypatch.setattr(claude_native_executor, "_transcript_disk_full", disk_full)
+    monkeypatch.setattr(claude_native_executor, "_delivery_disk_full", disk_full)
     injected = Mock()
     reaped = Mock()
     monkeypatch.setattr(claude_native_executor, "inject_user_message", injected)
@@ -2696,7 +2696,7 @@ async def test_executor_adapter_builds_config_from_request(factory_on_thread: bo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])
 @pytest.mark.parametrize("pricing_opt_in", [False, True])
-async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_binding(
+async def test_terminal_event_emits_only_negotiated_runtime_pricing(
     outcome: str,
     pricing_opt_in: bool,
 ) -> None:
@@ -2825,6 +2825,54 @@ async def test_runtime_pricing_negotiation_is_private_and_does_not_start_executo
         with pytest.raises(OmnigentError, match="not served"):
             await adapter._post_runtime_pricing("other-session", request, body)
     factory.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])
+async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_binding(
+    outcome: str,
+) -> None:
+    import asyncio
+
+    from omnigent.inner.executor import (
+        ExecutorError,
+        ExecutorRuntimeConnection,
+        MockExecutor,
+        TurnCancelled,
+        TurnComplete,
+    )
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter, _keep_turn_usage
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    connection = ExecutorRuntimeConnection("connected-runtime", "claude-sdk", "session")
+    usage = {"input_tokens": 41, "output_tokens": 9}
+    event = {
+        "complete": TurnComplete(response="ok", usage=usage, runtime_connection=connection),
+        "cancelled": TurnCancelled(usage=usage, runtime_connection=connection),
+        "error": ExecutorError(
+            message="runtime failure", usage=usage, runtime_connection=connection
+        ),
+    }[outcome]
+    executor = MockExecutor()
+    executor.enqueue_events([event])
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="session")
+    ctx = TurnContext("response", asyncio.Queue(), asyncio.Event())
+    try:
+        if outcome == "error":
+            with pytest.raises(RuntimeError, match="runtime failure"):
+                await adapter.run_turn(CreateResponseRequest(model="agent", input="hello"), ctx)
+        else:
+            await adapter.run_turn(CreateResponseRequest(model="agent", input="hello"), ctx)
+        assert ctx.provider_usage is usage
+        assert ctx.runtime_connection is connection
+        assert "runtime_connection" not in ctx.provider_usage
+        if outcome == "complete":
+            legacy_usage = {"input_tokens": 5, "output_tokens": 2}
+            _keep_turn_usage(TurnComplete(usage=legacy_usage), ctx)
+            assert ctx.provider_usage is legacy_usage and ctx.runtime_connection is None
+    finally:
+        await adapter.on_shutdown()
 
 
 @pytest.mark.asyncio
