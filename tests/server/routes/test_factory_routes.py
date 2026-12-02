@@ -263,6 +263,33 @@ async def test_an_editor_edits_stages_and_their_tickets_move_with_them(
     for unverified in (spoofed, _token_only(BOB)):
         assert (await client.put(url, json=edit, headers=unverified)).status_code == 403
 
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    sessions = SqlAlchemyConversationStore(db_uri)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identity = identities.create_identity(project_id, actor_user_id=ALICE, name="Reviewer")
+    role_id = _seed_session(db_uri, ALICE)
+    sessions.set_conversation_project(role_id, project_id)
+    sessions.set_labels(role_id, {PROJECT_IDENTITY_LABEL_KEY: identity.id})
+    identities.set_active_session(project_id, identity.id, role_id)
+    ancestor = role_id
+    before = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
+    for _ in range(2):
+        side_chat = _from_agent(db_uri, BOB)
+        source_id = side_chat[ORCHESTRATION_SOURCE_HEADER]
+        sessions.set_labels(source_id, {SIDE_CHAT_SOURCE_LABEL_KEY: ancestor})
+        refused = await client.put(url, json=edit, headers=side_chat)
+        assert refused.status_code == 403, refused.text
+        assert tickets.get_ticket(project_id, ticket.id) == ticket
+        assert tickets.latest_event(project_id, ticket.id, "updated") is None
+        assert (
+            await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
+        ).json() == before
+        ancestor = source_id
+
     # A verified agent of an Editor may edit stages, and is recorded as the actor.
     from_agent = _from_agent(db_uri, BOB)
     edited = await client.put(url, json=edit, headers=from_agent)
