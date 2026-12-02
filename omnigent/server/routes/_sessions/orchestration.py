@@ -76,7 +76,7 @@ from omnigent.host.frames import (
 from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.llms.context_window import resolve_effective_context_window
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
@@ -9176,7 +9176,7 @@ async def _stamp_routing_decision_label(
     if decision_id is None:
         return
     try:
-        await asyncio.to_thread(
+        await to_thread_joined(
             conversation_store.set_labels,
             session_id,
             {ROUTING_DECISION_LABEL_KEY: decision_id},
@@ -14030,7 +14030,11 @@ async def _create_session_from_existing_agent(
             if on_persisted is not None:
                 on_persisted(conv.id, conv, remove_created_worktree)
             if workflow is not None:
-                await initialize_workflow_plan(conversation_store, conv, workflow, user_id=user_id)
+                # Joined like the create's other writes: the journal entry and its marker
+                # land before an undo after a cancellation.
+                await await_joined(
+                    initialize_workflow_plan(conversation_store, conv, workflow, user_id=user_id)
+                )
             if body.sibling_source_id is not None:
                 from omnigent.server.session_families import complete_sibling_creation
 
@@ -14232,20 +14236,25 @@ async def _create_session_from_existing_agent(
                     event=item,
                     enabled=background_session_titles_enabled(request.headers),
                 )
-                await _dispatch_session_event_to_runner(
-                    conv.id,
-                    conv,
-                    item,
-                    conversation_store,
-                    runner_client,
-                    agent_name=agent.name,
-                    file_store=file_store,
-                    artifact_store=artifact_store,
-                    created_by=_attribution_user(user_id),
-                    runner_router=runner_router,
-                    host_store=getattr(request.app.state, "host_store", None),
-                    background_titles_enabled=background_session_titles_enabled(request.headers),
-                    agent_revision=mcp_selection_revision(agent.bundle_location, conv.labels),
+                # Joined, so the dispatched item lands before an undo after a cancellation.
+                await await_joined(
+                    _dispatch_session_event_to_runner(
+                        conv.id,
+                        conv,
+                        item,
+                        conversation_store,
+                        runner_client,
+                        agent_name=agent.name,
+                        file_store=file_store,
+                        artifact_store=artifact_store,
+                        created_by=_attribution_user(user_id),
+                        runner_router=runner_router,
+                        host_store=getattr(request.app.state, "host_store", None),
+                        background_titles_enabled=background_session_titles_enabled(
+                            request.headers
+                        ),
+                        agent_revision=mcp_selection_revision(agent.bundle_location, conv.labels),
+                    )
                 )
                 if pending_background_title is not None:
                     pending_background_title.schedule(expected_seed_title=conv.title)

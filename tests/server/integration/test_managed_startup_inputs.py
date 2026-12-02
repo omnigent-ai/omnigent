@@ -365,9 +365,13 @@ async def test_refused_delivery_retains_input_until_explicit_retry(
 
 def _capture_runner(
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[httpx.AsyncClient, list[tuple[str, str]]]:
-    """Route the server's runner calls to a client that records each method and path."""
+) -> tuple[httpx.AsyncClient, list[tuple[str, str]], list[tuple[str, str | None, bool]]]:
+    """Route the server's runner calls to a client that records each method and path.
+
+    Also returns each runner lookup as ``(session_id, routed runner_id, for_control)``.
+    """
     requests: list[tuple[str, str]] = []
+    lookups: list[tuple[str, str | None, bool]] = []
 
     def answer(runner_request: httpx.Request) -> httpx.Response:
         requests.append((runner_request.method, runner_request.url.path))
@@ -375,11 +379,18 @@ def _capture_runner(
 
     runner = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://runner")
 
-    async def get_runner_client(*_: Any, **__: Any) -> httpx.AsyncClient:
+    async def get_runner_client(
+        session_id: str,
+        *_: Any,
+        conversation: Any = None,
+        for_control: bool = False,
+        **__: Any,
+    ) -> httpx.AsyncClient:
+        lookups.append((session_id, getattr(conversation, "runner_id", None), for_control))
         return runner
 
     monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
-    return runner, requests
+    return runner, requests, lookups
 
 
 @pytest.mark.parametrize("child", [False, True], ids=["managed", "child"])
@@ -395,6 +406,7 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
     metadata = {"host_type": "managed", "initial_input": _INPUT}
     runner = None
     runner_requests: list[tuple[str, str]] = []
+    runner_lookups: list[tuple[str, str | None, bool]] = []
     if child:
         agent = await create_test_agent(env.client)
         parent = await env.client.post("/v1/sessions", json={"agent_id": agent["id"]})
@@ -402,7 +414,7 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
         parent_id = parent.json()["id"]
         observer.set_runner_id(parent_id, "parent-runner")
         metadata["parent_session_id"] = parent_id
-        runner, runner_requests = _capture_runner(monkeypatch)
+        runner, runner_requests, runner_lookups = _capture_runner(monkeypatch)
 
     launched = asyncio.Event()
     launch = routes_core._run_managed_launch
@@ -449,6 +461,8 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
             # The stopped child is undone: removed, and dropped from its parent's runner.
             assert observer.get_conversation(session_id) is None
             assert ("DELETE", f"/v1/sessions/{session_id}") in runner_requests
+            # Released through the runner it inherited, on the control path.
+            assert (session_id, "parent-runner", True) in runner_lookups
             assert observer.list_pending_inputs(session_id) == []
             assert not launched.is_set()
             assert env.app.state.managed_launches.get(session_id) is None
@@ -487,7 +501,7 @@ async def test_cancelled_bundled_child_insert_is_undone(
     assert parent.status_code == 201, parent.text
     parent_id = parent.json()["id"]
     observer.set_runner_id(parent_id, "parent-runner")
-    runner, runner_requests = _capture_runner(monkeypatch)
+    runner, runner_requests, runner_lookups = _capture_runner(monkeypatch)
     inserted: list[str] = []
     stored, delivered = threading.Event(), threading.Event()
     create_from_bundle = routes_core._create_session_from_bundle
@@ -520,6 +534,8 @@ async def test_cancelled_bundled_child_insert_is_undone(
     [child_id] = inserted
     assert observer.get_conversation(child_id) is None
     assert ("DELETE", f"/v1/sessions/{child_id}") in runner_requests
+    # Released through the runner it inherited, on the control path.
+    assert (child_id, "parent-runner", True) in runner_lookups
 
 
 async def test_cancelled_bundled_validation_leaves_no_session(

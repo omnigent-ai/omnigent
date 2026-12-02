@@ -69,7 +69,11 @@ from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_sid
 from omnigent.harnesses.codex_native.timeouts import (
     SETTINGS_FORWARD_TIMEOUT_SECONDS as _CODEX_SETTINGS_FORWARD_TIMEOUT_S,
 )
-from omnigent.inner._subprocess_lifecycle import await_cleanup_task, to_thread_joined
+from omnigent.inner._subprocess_lifecycle import (
+    await_cleanup_task,
+    await_joined,
+    to_thread_joined,
+)
 from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
@@ -784,7 +788,9 @@ def register_core_routes(
         blocks = []
         for file in form.getlist("initial_files") if form is not None else []:
             assert file_store is not None  # _check_initial_input refused files without one
-            resource = await request.app.state.initial_file_upload(request, session_id, file)
+            resource = await await_joined(
+                request.app.state.initial_file_upload(request, session_id, file)
+            )
             stored = await asyncio.to_thread(file_store.get, resource["id"], session_id=session_id)
             assert stored is not None
             blocks.append(

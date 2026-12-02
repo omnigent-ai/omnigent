@@ -2443,7 +2443,8 @@ def _rows_for(db_uri, model, conversation_id):
         ).scalar_one()
 
 
-@pytest.mark.parametrize("write", ["append", "set_labels", "initial_items"])
+@pytest.mark.parametrize("orchestration_environment", ["workflows"], indirect=True)
+@pytest.mark.parametrize("write", ["append", "set_labels", "initial_items", "workflow"])
 async def test_cancelled_child_create_settles_its_first_input_writes(
     auth_client, auth_app, peers, db_uri, monkeypatch, write
 ):
@@ -2451,12 +2452,17 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
 
     The write's thread outlives the cancelled save, and appending items or labels needs
     no live session row, so deleting first would leave them behind. ``initial_items`` is
-    the legacy seed a child under a runner-less parent appends instead.
+    the legacy seed a child under a runner-less parent appends instead, and ``workflow``
+    is the plan marker a child started as a workflow run appends.
     """
     import asyncio
     import threading
 
-    from omnigent.db.db_models import SqlConversationItem, SqlConversationLabel
+    from omnigent.db.db_models import (
+        SqlConversationItem,
+        SqlConversationLabel,
+        SqlSessionJournalEntry,
+    )
     from omnigent.server.startup_inputs import STARTUP_LABEL
     from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 
@@ -2472,6 +2478,8 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
             first_input = payload and payload[0].response_id == PENDING_INPUT_RESPONSE_ID
         elif write == "initial_items":
             first_input = payload and payload[0].response_id == "seed"
+        elif write == "workflow":
+            first_input = payload and payload[0].response_id.startswith("journal_")
         else:
             first_input = STARTUP_LABEL in payload
         if first_input and session_id not in (source["id"], target["id"]):
@@ -2500,6 +2508,23 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
             "parent_session_id": target["id"],
             "initial_items": [{"type": "message", "data": first}],
         }
+    elif write == "workflow":
+        saved = await auth_client.post(
+            "/v1/workflows",
+            json={
+                "name": "Review changes",
+                "description": "Review the local changes.",
+                "steps": [
+                    {"id": "review", "name": "Review the diff", "goal": "Find regressions."}
+                ],
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        body = {
+            "agent_id": source["agent_id"],
+            "parent_session_id": source["id"],
+            "workflow_id": saved.json()["id"],
+        }
     else:
         body = {
             "agent_id": source["agent_id"],
@@ -2523,6 +2548,7 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
     assert SqlAlchemyConversationStore(db_uri).get_conversation(child_id) is None
     assert _rows_for(db_uri, SqlConversationItem, child_id) == 0
     assert _rows_for(db_uri, SqlConversationLabel, child_id) == 0
+    assert _rows_for(db_uri, SqlSessionJournalEntry, child_id) == 0
 
 
 class _ListLabelSelection:

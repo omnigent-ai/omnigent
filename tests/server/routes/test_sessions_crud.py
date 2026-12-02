@@ -119,7 +119,16 @@ async def test_failed_child_create_is_released_from_its_runner(
         base_url="http://runner",
     )
 
-    async def _get_runner(*_: Any, **__: Any) -> httpx.AsyncClient:
+    lookups: list[tuple[str, str | None, bool]] = []
+
+    async def _get_runner(
+        session_id: str,
+        *_: Any,
+        conversation: Any = None,
+        for_control: bool = False,
+        **__: Any,
+    ) -> httpx.AsyncClient:
+        lookups.append((session_id, getattr(conversation, "runner_id", None), for_control))
         return fake_runner
 
     stored: list[str] = []
@@ -141,6 +150,8 @@ async def test_failed_child_create_is_released_from_its_runner(
     [child_id] = stored
     assert store.get_conversation(child_id) is None
     assert runner_requests == [("DELETE", f"/v1/sessions/{child_id}")]
+    # Released through the runner it inherited, on the control path.
+    assert lookups == [(child_id, "parent-runner", True)]
 
 
 async def test_native_clear_replacement_keeps_creating_surface(
