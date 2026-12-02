@@ -930,6 +930,7 @@ async def test_a_start_that_finds_the_identity_working_only_at_create_resumes_it
         (False, "abandoned"),
         (False, "slow-winner"),
         (False, "archived-winner"),
+        (False, "archived-finalized"),
         (False, "identity-deleted"),
     ],
     ids=[
@@ -941,6 +942,7 @@ async def test_a_start_that_finds_the_identity_working_only_at_create_resumes_it
         "abandoned",
         "slow-winner",
         "archived-winner",
+        "archived-finalized",
         "identity-deleted",
     ],
 )
@@ -1001,7 +1003,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         for operation in (finish, grant, dispatch, launch):
             operation.assert_not_called()
         return
-    if race_kind in {"abandoned", "slow-winner", "archived-winner"}:
+    if race_kind in {"abandoned", "slow-winner", "archived-winner", "archived-finalized"}:
         from omnigent.factory import runtime as runtime_module
 
         conversations = SqlAlchemyConversationStore(db_uri)
@@ -1046,7 +1048,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             )
             assert identities.set_active_session(project_id, identity_id, abandoned.id)
         assert abandoned is not None
-        if race_kind == "archived-winner":
+        if race_kind in {"archived-winner", "archived-finalized"}:
             conversations.update_conversation(abandoned.id, archived=True)
         else:
             monkeypatch.setattr(
@@ -1054,6 +1056,26 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
                 "now_epoch",
                 lambda: abandoned.created_at + runtime_module.IDENTITY_START_TIMEOUT_SECONDS + 1,
             )
+        if race_kind == "archived-finalized":
+            replace = SqlAlchemyConversationStore.replace_label_if
+
+            def finish_before_invalidation(self, session_id, key, *, expected, value):
+                if session_id == abandoned.id and value == "abandoned":
+                    assert replace(self, session_id, key, expected="1", value=None)
+                return replace(self, session_id, key, expected=expected, value=value)
+
+            monkeypatch.setattr(
+                SqlAlchemyConversationStore, "replace_label_if", finish_before_invalidation
+            )
+            refused = await _start(second, project_id, identity_id)
+            assert refused.status_code == 409, refused.text
+            current = identities.get_identity(project_id, identity_id)
+            assert current.active_session_id == abandoned.id
+            assert (
+                PROJECT_IDENTITY_PENDING_LABEL_KEY
+                not in conversations.get_conversation(abandoned.id).labels
+            )
+            return
         # A fresh server recovers a persisted post-binding checkpoint without the creator.
         recovered = await second.post(
             "/v1/sessions",
