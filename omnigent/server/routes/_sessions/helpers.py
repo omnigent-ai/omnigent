@@ -11765,8 +11765,8 @@ def _reject_server_reserved_label_seed(
 
     :param labels: The client-supplied label mapping, or ``None``.
     :param at_creation: Whether a session is being created, when a continuation
-        (a native ``/clear`` replacement) may carry its predecessor's browser-tool
-        label.
+        may carry its predecessor's browser-tool label and copied loop labels
+        are discarded.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
@@ -11805,8 +11805,14 @@ def _reject_server_reserved_label_seed(
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
-    if any(key.startswith(LOOP_TIMER_LABEL_PREFIX) for key in labels):
-        raise OmnigentError("Loop labels are server-internal", code=ErrorCode.INVALID_INPUT)
+    for key in list(labels):
+        if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+            if not at_creation:
+                raise OmnigentError(
+                    "Loop labels are server-internal", code=ErrorCode.INVALID_INPUT
+                )
+            # Native /clear may copy loop labels exposed by an older server.
+            del labels[key]
     if any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels):
         raise OmnigentError(
             "Scheduled run labels are server-internal", code=ErrorCode.INVALID_INPUT

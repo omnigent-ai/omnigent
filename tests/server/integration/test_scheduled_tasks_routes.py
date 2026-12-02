@@ -8723,16 +8723,19 @@ async def test_a_loop_a_failed_replace_or_stop_leaves_behind_is_one_the_session_
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(
+    "legacy_labels", [False, True], ids=["current-snapshot", "legacy-snapshot"]
+)
 async def test_a_loops_label_stays_on_the_server_and_goes_when_the_loop_does(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    legacy_labels: bool,
 ) -> None:
-    """A client never sees the label naming a loop, so one that copies a session's labels
-    (a native ``/clear`` creating its replacement) carries none; and the label goes when
-    the loop is cancelled by id or its session is superseded. Failed loop cleanup
-    must not prevent the native session's redirect."""
+    """Loop labels stay internal, including when /clear copies a legacy snapshot.
+    Cancellation removes them; failed cleanup must not prevent a native redirect.
+    """
     session_id = _owned_session(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
     label = LOOP_TIMER_LABEL_KEY
@@ -8750,13 +8753,19 @@ async def test_a_loops_label_stays_on_the_server_and_goes_when_the_loop_does(
     assert conversations.get_conversation(session_id).labels[label] == first
     snapshot = (await auth_client.get(f"/v1/sessions/{session_id}", headers=_headers())).json()
     assert not [key for key in snapshot["labels"] if key.startswith("omnigent.loop_timer.")]
-    # The labels a native /clear copies are accepted for the session replacing this one.
+    # Older servers expose loop labels that native /clear copies into its replacement.
+    copied_labels = {**snapshot["labels"], "topic": "CI"}
+    if legacy_labels:
+        copied_labels.update({label: first, LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"})
     replacement = await auth_client.post(
         "/v1/sessions",
-        json={"agent_id": snapshot["agent_id"], "labels": snapshot["labels"]},
+        json={"agent_id": snapshot["agent_id"], "labels": copied_labels},
         headers=_headers(),
     )
     assert replacement.status_code == 201, replacement.text
+    replacement_labels = conversations.get_conversation(replacement.json()["id"]).labels
+    assert replacement_labels["topic"] == "CI"
+    assert not [key for key in replacement_labels if key.startswith("omnigent.loop_timer.")]
 
     # Cancelled by id, as the composer does after a refused first run.
     cancelled = await auth_client.delete(

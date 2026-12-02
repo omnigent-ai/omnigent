@@ -1186,7 +1186,7 @@ Request body matches `SessionEventInput`:
 {"queued": false}                           # "interrupt" and status/control bypasses
 {"queued": false, "item_id": "item_..."}    # "external_conversation_item"
 {"queued": true, "pending_id": "pending_..."} # native-terminal "message" (see below)
-{"queued": false, "rejected": true, "reason": "..."} # definitive native launch failure
+{"queued": true, "rejected": true, "reason": "..."} # definitive native launch failure
 [{"queued": false, "item_id": "item_..."}, ...] # top-level event array
 
 400 Bad Request — unknown `type`, or `data` fails the per-type schema
