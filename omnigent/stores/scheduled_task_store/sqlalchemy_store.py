@@ -1197,7 +1197,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         return run_write_transaction(self._session_immediate, "release_task_session", write)
 
-    def delete(self, scheduled_task_id: str) -> bool:
+    def delete(
+        self,
+        scheduled_task_id: str,
+        *,
+        guard: Callable[[ScheduledTask], None] | None = None,
+    ) -> bool:
         """Hide the task, then remove history in bounded transactions, preserving live claims."""
 
         def write(session: Session) -> bool:
@@ -1219,6 +1224,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             removed = row is not None and row.state != encode_scheduled_task_state("deleted")
             if removed:
                 assert row is not None
+                if guard is not None:
+                    guard(_to_entity(row))
                 row.state = encode_scheduled_task_state("deleted")
                 row.next_run_at = None
                 row.updated_at = now_epoch()
