@@ -64,7 +64,7 @@ def _require_owner_in_person(caller: FactoryCaller, action: str) -> None:
         )
 
 
-def _router(
+def router_identity(
     factory: FactoryRuntime, project: Project, oldest: list[ProjectIdentity] | None = None
 ) -> str | None:
     """The stored id of the identity that receives *project*'s routed events.
@@ -105,7 +105,9 @@ def identity_view(
 
 
 def _view(factory: FactoryRuntime, project: Project, identity: ProjectIdentity) -> dict[str, Any]:
-    return identity_view(identity, factory_settings(project.config), _router(factory, project))
+    return identity_view(
+        identity, factory_settings(project.config), router_identity(factory, project)
+    )
 
 
 def list_identities(
@@ -115,7 +117,7 @@ def list_identities(
     project = caller.project
     page = factory.identities.list_identities(project.id, after=after, limit=limit)
     complete = after is None and page.next_cursor is None
-    router_id = _router(factory, project, page.items if complete else None)
+    router_id = router_identity(factory, project, page.items if complete else None)
     settings = factory_settings(project.config)
     return {
         "object": "list",
@@ -271,7 +273,7 @@ def set_router(
     )
     if project is None:
         raise not_found()
-    router_id = _router(factory, project)
+    router_id = router_identity(factory, project)
     return {
         "object": "project.router",
         "identity_id": api_identity_id(router_id) if router_id else None,

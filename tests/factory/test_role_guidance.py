@@ -265,6 +265,9 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
         project_id, actor_user_id=None, changes={"router_identity": LEAD_IDENTITY_UUID}
     )
     assert _parts(text(triage.id)) == ["ticket work"]
+    identities.delete_identity(project_id, LEAD_IDENTITY_UUID, actor_user_id=None)
+    assert _parts(text(triage.id)) == ["routing", "ticket work"]
+    assert _parts(text(reviewer.id)) == ["ticket work"]
 
 
 @pytest.mark.parametrize("gate", ["flag-off", "not-opted-in"])

@@ -194,5 +194,12 @@ class FactoryInstructionsProvider:
         if identity is not None:
             blocks.append(identity_block(identity.name, identity.instructions))
         # Sessions with Factory tools also receive guidance when they have no role.
-        blocks.append(role_guidance.for_session(project, identity))
+        from omnigent.factory.identities import router_identity
+
+        router_id = (
+            router_identity(self._runtime, project)
+            if identity is not None and not identity.is_lead
+            else None
+        )
+        blocks.append(role_guidance.for_session(identity, router_id=router_id))
         return "\n\n".join((UNTRUSTED_INPUT_NOTICE, *blocks))

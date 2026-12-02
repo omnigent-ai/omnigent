@@ -14,11 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from omnigent.factory.identity_store import ROUTER_SETTING
-from omnigent.factory.project_settings import factory_settings
-
 if TYPE_CHECKING:
-    from omnigent.entities import Project
     from omnigent.factory.identity_store import ProjectIdentity
 
 #: A starting point for a project's instructions, which the Lead offers the owner.
@@ -320,16 +316,10 @@ ROUTER_GUIDANCE = "\n\n".join(
 )
 
 
-def _routes(project: Project, identity: ProjectIdentity) -> bool:
-    """Whether the owner chose *identity* as the project's router. The settings store
-    refuses a retired router, so this needs no retirement check."""
-    return factory_settings(project.config).get(ROUTER_SETTING) == identity.id
-
-
-def for_session(project: Project, identity: ProjectIdentity | None) -> str:
-    """The guidance for a session in *project* working as *identity*, or as no role."""
+def for_session(identity: ProjectIdentity | None, *, router_id: str | None) -> str:
+    """The guidance for a session working as *identity*, or as no role."""
     if identity is not None and identity.is_lead:
         return LEAD_SKILL
-    if identity is not None and _routes(project, identity):
+    if identity is not None and identity.id == router_id:
         return ROUTER_GUIDANCE
     return TICKET_WORK_INSTRUCTIONS
