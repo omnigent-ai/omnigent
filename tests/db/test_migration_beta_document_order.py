@@ -21,6 +21,51 @@ _REVISION = "c4e8a136d702"
 _INDEX = "ix_beta_factory_docs_oldest"
 
 
+def test_postgres_rebuilds_an_invalid_oldest_index(db_uri: str, engine: Engine) -> None:
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL concurrent index recovery")
+    docs = SqlBetaFactoryDoc.__table__
+    row = {
+        "workspace_id": 7,
+        "project_id": "a" * 32,
+        "kind": 3,
+        "doc_key": b"session",
+        "payload": {"v": 1},
+        "updated_at": 42,
+        "expires_day": None,
+    }
+    with engine.begin() as connection:
+        connection.execute(docs.insert(), row)
+        connection.execute(
+            sa.text(
+                "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(:name)"
+            ),
+            {"name": _INDEX},
+        )
+        connection.execute(
+            sa.text("UPDATE alembic_version SET version_num = :revision"), {"revision": _PREVIOUS}
+        )
+    _migrate(db_uri, engine, command.upgrade, _REVISION)
+    indexes = {index["name"]: index for index in sa.inspect(engine).get_indexes(docs.name)}
+    assert indexes[_INDEX]["column_names"] == [
+        "workspace_id",
+        "project_id",
+        "kind",
+        "updated_at",
+        "doc_key",
+    ]
+    assert "ix_beta_factory_docs_expiry" in indexes
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                sa.text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"),
+                {"name": _INDEX},
+            ).scalar_one()
+            is True
+        )
+        assert [dict(item._mapping) for item in connection.execute(sa.select(docs))] == [row]
+
+
 @pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
 def test_oldest_index_retries_unstamped_ddl_without_losing_documents(
     db_uri: str, engine: Engine, monkeypatch: pytest.MonkeyPatch, direction: str
