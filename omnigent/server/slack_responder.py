@@ -37,6 +37,7 @@ NEW_RESPONDERS_PER_LINK_HOUR = 20
 RESPONDER_IDLE_SECONDS = 7 * 24 * 3600
 # How often one link's idle responders are looked for, at most.
 IDLE_SWEEP_INTERVAL_SECONDS = 3600
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by Slack link IDs, unique uuid4s
 _last_idle_sweep: dict[str, float] = {}
 # The Omnigent tools a responder may call, with no person approving each call: read
 # the board, reply in its thread and ask the Lead. Everything else is denied.
@@ -141,6 +142,7 @@ async def responder_agent_id(request: Request, host_id: str | None) -> str:
 # How far up a caller's parents and side-chat sources the check looks.
 _MAX_LINEAGE_DEPTH = 32
 # One lock per link, so two deliveries for a new thread start one responder.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by Slack link IDs, unique uuid4s
 _creation_locks: dict[str, asyncio.Lock] = {}
 
 
@@ -333,7 +335,7 @@ def open_channel_scope(
         if relay is not None and responder.binding_id
         else None
     )
-    ticket_id = getattr(thread, "ticket_id", None)
+    ticket_id: str | None = getattr(thread, "ticket_id", None)
     return OpenChannelScope(frozenset({normalize_uuid(ticket_id)} if ticket_id else ()))
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import overload
 
 # Hex length of a bare uuid4 id, the canonical Python-side form.
 _UUID_HEX_LEN = 32
@@ -74,6 +75,12 @@ def uuid_to_bytes(value: str | uuid.UUID) -> bytes:
         raise InvalidUuidError(f"invalid hex uuid: {value!r}") from exc
 
 
+@overload
+def normalize_uuid(value: str) -> str: ...
+@overload
+def normalize_uuid(value: None) -> None: ...
+@overload
+def normalize_uuid(value: str | None) -> str | None: ...
 def normalize_uuid(value: str | None) -> str | None:
     """Return the bare 32-char hex form of *value*, or *value* unchanged.
 

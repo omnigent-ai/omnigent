@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Literal
 
 from sqlalchemy import ColumnElement, Select, asc, func, or_, select, union
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import QueryableAttribute, Session
 
 from omnigent.db.db_models import (
     SqlConversationMetadata,
@@ -30,7 +30,9 @@ ShareRole = Literal["manager", "member"]
 SHARE_ROLES: tuple[ShareRole, ...] = ("member", "manager")
 
 
-def same_member(column: ColumnElement[str], user_id: str) -> ColumnElement[bool]:
+def same_member(
+    column: ColumnElement[str] | QueryableAttribute[str], user_id: str
+) -> ColumnElement[bool]:
     """Match a stored member ID to a signed-in ID, ignoring letter case.
 
     A sign-in header may carry ``Ann@example.com`` while the owner typed ``ann@example.com``.

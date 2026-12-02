@@ -276,6 +276,7 @@ def responder_turn_text(
 
 _LOGGER = logging.getLogger(__name__)
 # Holds the running idle sweeps so they aren't garbage-collected mid-run.
+# custom-lint: disable-next=workspace-scoped-cache -- holds task objects, which are unique
 _background_sweeps: set[asyncio.Task[None]] = set()
 
 
