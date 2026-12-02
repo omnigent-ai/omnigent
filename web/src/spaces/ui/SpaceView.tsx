@@ -19,6 +19,10 @@ import { spaceErrorMessage, useSpaceNavigate } from "./spaceNavigation";
 import { SPACES_KEY } from "./spaceQueries";
 import { useSpaceComments } from "./useSpaceComments";
 
+// A space's frame is recreated when the viewer leaves and returns, so its published content
+// stays cached well past the default 5 minutes. It is keyed by revision, and a publish loads again.
+const SPACE_CONTENT_GC_TIME_MS = 30 * 60 * 1000;
+
 function permissionsKey({ permissions }: Space): string {
   return [permissions.read, permissions.write_data, permissions.publish, permissions.manage]
     .map(Number)
@@ -68,6 +72,7 @@ function PublishedSpace({
     queryKey: spaceContentKey(space, revision),
     queryFn: ({ signal }) => getSpaceContent(space.id, signal),
     staleTime: Infinity,
+    gcTime: SPACE_CONTENT_GC_TIME_MS,
     placeholderData: previousRevisionOfSameSpace(space),
   });
   const [revisionChanged, setRevisionChanged] = useState(false);

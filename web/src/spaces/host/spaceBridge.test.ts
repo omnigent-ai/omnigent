@@ -12,6 +12,7 @@ import { BridgeError, startSpaceBridge } from "./spaceBridge";
 import { SpaceApiError } from "../api/spaceApi";
 import type { SpaceInitContext } from "../sdk/spaceProtocol";
 import { SPACE_LIMITS } from "../sdk/spaceProtocol";
+import { createSpaceWatchCache } from "./spaceWatchCache";
 
 type Listener = (event: MessageEvent) => void;
 
@@ -808,5 +809,212 @@ describe("startSpaceBridge", () => {
     expect(
       port.posted.filter((message) => (message as { kind?: string }).kind === "event"),
     ).toHaveLength(2);
+  });
+
+  describe("watch cache", () => {
+    const listPage = { items: [serverDocument], next_cursor: null };
+    const watchList = (id: string, extra: Record<string, unknown> = {}) => ({
+      ...request(id, "data.v1.list", { collection: "cards", limit: 100, ...extra }),
+      watch: true,
+    });
+    const cacheContext = {
+      origin: "https://omnigent.example.com",
+      viewerId: "1001",
+      appId: "app-1",
+      revisionId: "rev-1",
+      capabilities: ["data.read", "data.write"],
+      permissions: { writeData: true, publish: false },
+      sessionId: null,
+    };
+    const keptPage = {
+      method: "data.v1.list",
+      params: { collection: "cards", limit: 100 },
+      result: { items: [sdkDocument], nextCursor: null },
+    };
+
+    it("keeps a watch's first page and nothing a one-shot read returns", async () => {
+      const cache = createSpaceWatchCache();
+      const callRpc = vi.fn<CallRpc>().mockResolvedValue(listPage);
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(request("r1", "data.v1.list", { collection: "cards", limit: 100 }));
+      await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+
+      port.fromFrame(watchList("r2", { cursor: "next" }));
+      await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+
+      port.fromFrame(watchList("r3"));
+      await waitFor(() => expect(port.responseFor("r3")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([
+        { ...keptPage, readAt: expect.any(String), expiresAt: expect.any(String) },
+      ]);
+    });
+
+    it("forgets a page read while a write was pending once the write settles", async () => {
+      const cache = createSpaceWatchCache();
+      let finishWrite: (value: unknown) => void = () => undefined;
+      const callRpc = vi
+        .fn<CallRpc>()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishWrite = resolve;
+            }),
+        )
+        .mockResolvedValueOnce(listPage);
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(
+        request("r1", "data.v1.create", { collection: "cards", value: {}, operationId: "op-1" }),
+      );
+      await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(1));
+      port.fromFrame(watchList("r2"));
+      await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true }));
+      // The read began after the write was sent, so it is kept while the write is pending.
+      expect(cache.readsFor(cacheContext)).toHaveLength(1);
+
+      finishWrite(serverDocument);
+      await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+    });
+
+    it("does not keep a page the frame is refused for its size, and forgets the older one", async () => {
+      const cache = createSpaceWatchCache();
+      cache.store(cacheContext, keptPage as never, cache.begin(cacheContext));
+      const huge = {
+        ...serverDocument,
+        value: { text: "x".repeat(SPACE_LIMITS.maxMessageBytes) },
+      };
+      const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [huge], next_cursor: null });
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(watchList("r1"));
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "RESOURCE_EXHAUSTED" },
+        }),
+      );
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+    });
+
+    describe("a kept read that ends without a page", () => {
+      const hangUntilAborted: CallRpc = (_method, _params, signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+      const cancel = (port: FakeHostPort, id: string) =>
+        port.fromFrame({ v: 1, kind: "cancel", id });
+      const keepOlderPage = (cache: ReturnType<typeof createSpaceWatchCache>) =>
+        cache.store(cacheContext, keptPage as never, cache.begin(cacheContext));
+
+      it("forgets the older page when the frame cancels the read, as its deadline does", async () => {
+        const cache = createSpaceWatchCache();
+        keepOlderPage(cache);
+        const callRpc = vi.fn<CallRpc>(hangUntilAborted);
+        const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+        port.fromFrame(watchList("r1"));
+        await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(1));
+        cancel(port, "r1");
+
+        await waitFor(() => expect(cache.readsFor(cacheContext)).toEqual([]));
+      });
+
+      it("keeps a newer page stored after the cancelled read began", async () => {
+        const cache = createSpaceWatchCache();
+        keepOlderPage(cache);
+        const callRpc = vi.fn<CallRpc>(hangUntilAborted);
+        const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+        port.fromFrame(watchList("r1"));
+        await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(1));
+        cache.store(
+          cacheContext,
+          { ...keptPage, result: { items: [{ id: "newer" }], nextCursor: null } } as never,
+          cache.begin(cacheContext),
+        );
+        cancel(port, "r1");
+        // Let the aborted read settle before looking.
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+
+        expect(cache.readsFor(cacheContext)[0].result.items).toEqual([{ id: "newer" }]);
+      });
+
+      it("keeps the page when the bridge is disposed with the read in flight", async () => {
+        const cache = createSpaceWatchCache();
+        keepOlderPage(cache);
+        const callRpc = vi.fn<CallRpc>(hangUntilAborted);
+        const { port, bridge } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+        port.fromFrame(watchList("r1"));
+        await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(1));
+        bridge.dispose();
+        await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: false }));
+
+        expect(cache.readsFor(cacheContext)).toHaveLength(1);
+      });
+    });
+
+    it("does not keep an empty page", async () => {
+      const cache = createSpaceWatchCache();
+      const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(watchList("r1"));
+      await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+    });
+
+    it("drops the kept page when the fresh read fails", async () => {
+      const cache = createSpaceWatchCache();
+      const callRpc = vi
+        .fn<CallRpc>()
+        .mockResolvedValueOnce(listPage)
+        .mockRejectedValueOnce(
+          new SpaceApiError({ status: 403, code: "PERMISSION_DENIED", message: "no access" }),
+        );
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(watchList("r1"));
+      await waitFor(() => expect(cache.readsFor(cacheContext)).toHaveLength(1));
+      port.fromFrame(watchList("r2"));
+      await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: false }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+    });
+
+    it("forgets the space's kept pages on a write, even a failed one, and ignores a read racing it", async () => {
+      const cache = createSpaceWatchCache();
+      cache.store(cacheContext, keptPage as never, cache.begin(cacheContext));
+      let finishList: (page: unknown) => void = () => undefined;
+      const callRpc = vi
+        .fn<CallRpc>()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishList = resolve;
+            }),
+        )
+        .mockRejectedValueOnce(
+          new SpaceApiError({ status: 409, code: "CONFLICT", message: "conflict" }),
+        );
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(watchList("r1"));
+      await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(1));
+      port.fromFrame(
+        request("r2", "data.v1.create", { collection: "cards", value: {}, operationId: "op-1" }),
+      );
+      await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: false }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+
+      finishList(listPage);
+      await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+    });
   });
 });

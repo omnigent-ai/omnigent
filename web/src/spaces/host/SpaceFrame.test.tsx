@@ -16,6 +16,11 @@ import type { ServerInfo } from "@/lib/capabilities";
 import { SPACES_INFO } from "../ui/testUtils";
 import { resetSpaceRailRequests, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { forgetSpaceSessionStarts, setSpaceSessionStarting } from "./spaceSession";
+import {
+  SPACE_CACHED_READS_MAX_BYTES,
+  spaceWatchCache,
+  type SpaceWatchCacheContext,
+} from "./spaceWatchCache";
 import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
 import { useSpaceComposerQuotes, type SpaceComposerQuote } from "@/lib/spaceComposerQuotes";
 
@@ -259,6 +264,86 @@ describe("SpaceFrame", () => {
     const init = (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0];
     expect(init.context.viewer).toEqual({ id: "u_opaque", displayName: "Ada" });
     expect(JSON.stringify(init)).not.toContain("viewer@example.com");
+  });
+
+  describe("watch cache hand-off", () => {
+    const frameContext: SpaceWatchCacheContext = {
+      origin: window.location.origin,
+      viewerId: "42",
+      appId: "app-1",
+      revisionId: "rev-1",
+      capabilities: ["data.read"],
+      permissions: { writeData: true, writeOwnData: true, publish: false },
+      sessionId: "session-1",
+    };
+    const page = {
+      method: "data.v1.list" as const,
+      params: { collection: "cards", limit: 100 },
+      result: { items: [{ id: "c1" }], nextCursor: null },
+    };
+
+    function initFor(props: { preview?: boolean; sessionId?: string }) {
+      const view = render(
+        <MemoryRouter>
+          <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} {...props} />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      const channel = FakeMessageChannel.created.at(-1) as FakeMessageChannel;
+      return (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0].context;
+    }
+
+    beforeEach(() => spaceWatchCache.clear());
+    afterEach(() => spaceWatchCache.clear());
+
+    function keep(context = frameContext) {
+      spaceWatchCache.store(context, page, spaceWatchCache.begin(context));
+    }
+
+    it("adds the reads kept for the frame's own context and leaves the field out otherwise", () => {
+      expect(initFor({ sessionId: "session-1" })).not.toHaveProperty("cachedReads");
+      keep();
+      expect(initFor({ sessionId: "session-1" }).cachedReads).toEqual([
+        { ...page, readAt: expect.any(String), expiresAt: expect.any(String) },
+      ]);
+    });
+
+    it("leaves out pages beyond the budget, keeping the most recent", () => {
+      const text = "x".repeat(SPACE_CACHED_READS_MAX_BYTES / 2);
+      const big = (collection: string) => ({
+        ...page,
+        params: { collection, limit: 100 },
+        result: { items: [{ id: "c1", text }], nextCursor: null },
+      });
+      for (const collection of ["a", "b", "c"]) {
+        spaceWatchCache.store(frameContext, big(collection), spaceWatchCache.begin(frameContext));
+      }
+      const reads = initFor({ sessionId: "session-1" }).cachedReads;
+      expect(
+        reads.map((read: { params: { collection: string } }) => read.params.collection),
+      ).toEqual(["c"]);
+    });
+
+    it("takes the viewer, app, revision, access and session from the frame", () => {
+      keep({ ...frameContext, sessionId: "session-2" });
+      keep({ ...frameContext, viewerId: "7" });
+      keep({ ...frameContext, capabilities: ["data.read", "data.write"] });
+      keep({ ...frameContext, appId: "app-2" });
+      keep({ ...frameContext, revisionId: "rev-2" });
+      keep({ ...frameContext, permissions: { writeData: false, publish: false } });
+      expect(initFor({ sessionId: "session-1" })).not.toHaveProperty("cachedReads");
+      expect(initFor({})).not.toHaveProperty("cachedReads");
+      keep({ ...frameContext, sessionId: null });
+      expect(initFor({}).cachedReads).toHaveLength(1);
+    });
+
+    it("never hands reads to a template preview", () => {
+      keep();
+      expect(initFor({ preview: true, sessionId: "session-1" })).not.toHaveProperty("cachedReads");
+    });
   });
 
   describe("actions", () => {

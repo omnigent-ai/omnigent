@@ -4,9 +4,11 @@
 // this only refuses what it can refuse early and never widens what the server allows.
 
 import { SpaceApiError } from "../api/spaceApi";
+import type { SpaceWatchCache, SpaceWatchCacheContext } from "./spaceWatchCache";
 import type {
   SpaceCapability,
   SpaceErrorCode,
+  SpaceCachedRead,
   SpaceInitContext,
   SpaceMethod,
   SpaceNavigationDisplay,
@@ -19,6 +21,7 @@ import type {
 } from "../sdk/spaceProtocol";
 import {
   SPACE_LIMITS,
+  SPACE_MUTATING_METHODS,
   SPACE_METHOD_CAPABILITY,
   SPACE_NAVIGATION_DISPLAYS,
   SPACE_PROTOCOL_VERSION,
@@ -101,6 +104,11 @@ export interface StartSpaceBridgeOptions {
     items: SpaceViewerSession[];
     nextCursor: string | null;
   } | null>;
+  /**
+   * Keeps what the frame's watches read for a later frame, and forgets it when the frame writes
+   * data or a fresh read fails. `context` names everything a later frame must match.
+   */
+  watchCache?: { cache: SpaceWatchCache; context: SpaceWatchCacheContext };
   onRevisionChanged?: () => void;
   onClosed?: (reason: SpaceBridgeCloseReason) => void;
   now?: () => number;
@@ -576,6 +584,28 @@ export function toWireError(error: unknown): SpaceWireError {
   return { code: "INTERNAL", message: "The request failed." };
 }
 
+/** Whether a response may be sent; the cache keeps only pages the frame receives. */
+function fitsMessageBudget(message: SpaceResponseMessage): boolean {
+  const size = serializedByteLength(message);
+  return size !== undefined && size <= SPACE_LIMITS.maxMessageBytes;
+}
+
+function isKeptWatchRead(
+  message: SpaceRequestMessage,
+  rpcParams: Record<string, unknown>,
+): boolean {
+  return (
+    message.method === "data.v1.list" && message.watch === true && rpcParams.cursor === undefined
+  );
+}
+
+function keptParams(rpcParams: Record<string, unknown>): SpaceCachedRead["params"] {
+  return {
+    collection: rpcParams.collection as string,
+    ...(rpcParams.limit === undefined ? {} : { limit: rpcParams.limit as number }),
+  };
+}
+
 export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge {
   const {
     port,
@@ -586,6 +616,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     actionProgress,
     onSelection,
     listSessions,
+    watchCache,
     onRevisionChanged,
     onClosed,
   } = options;
@@ -601,8 +632,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     if (closed) {
       return;
     }
-    const size = serializedByteLength(message);
-    if (message.ok && (size === undefined || size > SPACE_LIMITS.maxMessageBytes)) {
+    if (message.ok && !fitsMessageBudget(message)) {
       respond({
         v: SPACE_PROTOCOL_VERSION,
         kind: "response",
@@ -664,6 +694,14 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
 
   async function run(message: SpaceRequestMessage, controller: AbortController): Promise<void> {
     const timer = setTimeout(() => controller.abort(), message.deadlineMs);
+    let mutated = false;
+    let keptRead: Pick<SpaceCachedRead, "method" | "params"> | null = null;
+    let keptToken = "";
+    // A kept watch read that ends without storing leaves no page behind, whatever the cause: a
+    // failure or a cancel by the frame. Closing the bridge keeps the page for the next frame.
+    const forgetKeptRead = () => {
+      if (keptRead && !closed) watchCache?.cache.drop(watchCache.context, keptRead, keptToken);
+    };
     // Whether this call still owns its ID: cancelling it frees the ID for a new call.
     const stillCurrent = () => inFlight.get(message.id) === controller;
     try {
@@ -753,18 +791,44 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       if (controller.signal.aborted) {
         throw new BridgeError("CANCELLED", "The call was cancelled.");
       }
+      // Only a watch's first page is kept; any write may change what the kept pages hold.
+      const keeping = watchCache && isKeptWatchRead(message, rpcParams) ? watchCache : null;
+      mutated = watchCache !== undefined && SPACE_MUTATING_METHODS.has(message.method);
+      if (mutated) watchCache?.cache.invalidateSpace(watchCache.context);
+      const token = keeping ? keeping.cache.begin(keeping.context) : "";
+      keptToken = token;
+      keptRead = keeping ? { method: "data.v1.list", params: keptParams(rpcParams) } : null;
       const result = await callRpc(message.method, rpcParams, controller.signal);
       if (!stillCurrent()) {
+        forgetKeptRead();
         return;
+      }
+      const sdkResult = toSdkResult(message.method, result);
+      if (keeping && keptRead) {
+        const page = sdkResult as SpaceCachedRead["result"];
+        // Keep it only when the frame will receive it: an oversized page is refused below.
+        const response: SpaceResponseMessage = {
+          v: SPACE_PROTOCOL_VERSION,
+          kind: "response",
+          id: message.id,
+          ok: true,
+          result: sdkResult,
+        };
+        if (fitsMessageBudget(response)) {
+          keeping.cache.store(keeping.context, { ...keptRead, result: page }, token);
+        } else {
+          forgetKeptRead();
+        }
       }
       respond({
         v: SPACE_PROTOCOL_VERSION,
         kind: "response",
         id: message.id,
         ok: true,
-        result: toSdkResult(message.method, result),
+        result: sdkResult,
       });
     } catch (error) {
+      forgetKeptRead();
       if (!stillCurrent()) {
         return;
       }
@@ -782,6 +846,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       }
     } finally {
       clearTimeout(timer);
+      // A write may have been applied even when it failed or timed out.
+      if (mutated) watchCache?.cache.invalidateSpace(watchCache.context);
       // A cancelled call's ID can be reused by a new one: leave that one's entry alone.
       if (stillCurrent()) inFlight.delete(message.id);
     }

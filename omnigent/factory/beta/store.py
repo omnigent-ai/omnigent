@@ -40,10 +40,10 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any, Generic, TypeVar
 
+import zstandard
 from sqlalchemy import LargeBinary, delete, or_, select, tuple_, type_coerce, update
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
-from zstandard import ZstdError
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.beta_factory_models import (
@@ -53,7 +53,7 @@ from omnigent.db.beta_factory_models import (
     SqlBetaFactoryQueue,
 )
 from omnigent.db.db_models import SqlPreference, SqlProject, current_workspace_id
-from omnigent.db.envelope import open_envelope
+from omnigent.db.envelope import EnvelopeCipherUnavailableError, open_envelope
 from omnigent.db.keyset import keyset_after
 from omnigent.db.preference_rows import insert_preference_row_if_missing, upsert_preference_row
 from omnigent.db.utils import (
@@ -119,6 +119,10 @@ _TOTAL_KEY = b"total"
 _USER_SCOPE_KEY = "factory_user_scope"
 _USER_SCOPE_TTL_DAYS = 30
 _DAY_SECONDS = 86_400
+#: What reading a damaged row raises: ValueError for a bad envelope, JSON or UTF-8,
+#: ZstdError for a corrupt compression frame, the missing-cipher error for encrypted
+#: data, and RecursionError for JSON nested too deeply to parse.
+_UNREADABLE = (ValueError, zstandard.ZstdError, EnvelopeCipherUnavailableError, RecursionError)
 
 # Keyed by the item's queue code, then its id.
 _DEAD_LETTERS = DocKind(
@@ -336,13 +340,30 @@ def _require_version(payload: dict[str, Any]) -> None:
         raise BetaStoreError('a payload is a dict with an integer "v"')
 
 
+def _payload(stored: bytes) -> dict[str, Any]:
+    """The versioned payload in *stored*; raises one of :data:`_UNREADABLE` if it has none."""
+    payload = open_envelope(stored)
+    _require_version(payload)
+    return payload
+
+
 def _opened(stored: bytes) -> dict[str, Any] | None:
     """The stored payload, or ``None`` when it isn't a readable versioned payload."""
     try:
-        payload = open_envelope(stored)
-    except (ValueError, ZstdError):
+        return _payload(stored)
+    except _UNREADABLE:
         return None
-    return payload if isinstance(payload, dict) and type(payload.get("v")) is int else None
+
+
+def _log_skipped(error: Exception, project: str, row: str) -> None:
+    # Log only the error's type, since its message can quote bytes of the payload.
+    _logger.warning(
+        "Skipped an unreadable beta row in workspace %d, project %s: %s (%s)",
+        current_workspace_id(),
+        project,
+        row,
+        type(error).__name__,
+    )
 
 
 def _opened_lease(stored: bytes) -> dict[str, Any] | None:
@@ -768,9 +789,7 @@ class SqlAlchemyBetaFactoryStore:
             rows = list(session.execute(stmt.order_by(*columns).limit(limit + 1)))
         page = rows[:limit]
         events = [
-            Event(project, stream, row.day, row.id, payload, row.created_at)
-            for row in page
-            if (payload := _opened(row[2])) is not None
+            event for row in page if (event := self._event(project, stream, row)) is not None
         ]
         next_cursor = f"{page[-1].day}:{page[-1].id}" if len(rows) > limit else None
         return Page(events, next_cursor)
@@ -1188,10 +1207,20 @@ class SqlAlchemyBetaFactoryStore:
     # ── Internals ───────────────────────────────────────────────────────────
 
     def _doc(self, project: str, kind: str, row: Any) -> Doc | None:
-        payload = _opened(row[1])
-        if payload is None:
+        try:
+            key, payload = row.doc_key.decode(), _payload(row[1])
+        except _UNREADABLE as error:
+            _log_skipped(error, project, f"{kind} document with hex key {row.doc_key.hex()}")
             return None
-        return Doc(project, kind, row.doc_key.decode(), payload, row.updated_at, row.expires_day)
+        return Doc(project, kind, key, payload, row.updated_at, row.expires_day)
+
+    def _event(self, project: str, stream: str, row: Any) -> Event | None:
+        try:
+            payload = _payload(row[2])
+        except _UNREADABLE as error:
+            _log_skipped(error, project, f"{stream} event {row.day}:{row.id}")
+            return None
+        return Event(project, stream, row.day, row.id, payload, row.created_at)
 
     def _upsert(
         self,
