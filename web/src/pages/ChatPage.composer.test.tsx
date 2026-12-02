@@ -2126,28 +2126,71 @@ describe("Composer slash-command menu", () => {
     },
   );
 
-  it("a late first-prompt refusal cleans up only its timer and preserves the replacement result", async () => {
-    const { setTimer, sendPrompt, cancelTimer } = renderLoopComposer("claude-sdk", savesTimers);
-    const firstPrompt = deferred<void>();
-    onTestFinished(() => act(async () => firstPrompt.resolve()));
-    sendPrompt.mockImplementationOnce(() => firstPrompt.promise);
+  it.each([false, true])(
+    "a late /loop refusal preserves its replacement (remount: %s)",
+    async (remount) => {
+      const { setTimer, sendPrompt, cancelTimer } = renderLoopComposer("claude-sdk", savesTimers);
+      const firstPrompt = deferred<void>();
+      onTestFinished(() => act(async () => firstPrompt.resolve()));
+      sendPrompt.mockImplementationOnce(() => firstPrompt.promise);
+      submitLoop("/loop 5m check CI");
+      await waitFor(() => expect(sendPrompt).toHaveBeenCalledOnce());
+
+      if (remount) {
+        cleanup();
+        renderSessionComposer("claude-sdk", savesTimers);
+      }
+      setTimer.mockResolvedValueOnce({
+        ...savedLoop,
+        timerId: "st_new",
+        intervalSeconds: 120,
+        replacedTimerId: "st_loop",
+      });
+      submitLoop("/loop 2m check deploy");
+      expect(await screen.findByText(/^Loop armed: every 2m/)).toBeVisible();
+      expect(sendPrompt).toHaveBeenLastCalledWith("conv_test", "check deploy");
+
+      if (remount) cleanup();
+      await act(async () => firstPrompt.reject(new Error("The first prompt was refused")));
+      expect(cancelTimer).toHaveBeenCalledExactlyOnceWith("conv_test", "st_loop");
+      if (remount) {
+        expect(getSessionDraft("conv_test")).toBeUndefined();
+        expect(
+          JSON.parse(sessionStorage.getItem("omnigent.sessionDrafts") ?? "{}"),
+        ).not.toHaveProperty("conv_test");
+        renderSessionComposer("claude-sdk", savesTimers);
+      } else {
+        expect(screen.getByText(/^Loop armed: every 2m/)).toBeVisible();
+      }
+      expect(textarea()).toHaveValue("");
+    },
+  );
+
+  it("a refused /loop save cannot restore its draft over a replacement from a new composer", async () => {
+    const { setTimer, sendPrompt } = renderLoopComposer("claude-sdk", savesTimers);
+    const firstSave = deferred<never>();
+    const replacementSave = deferred<typeof savedLoop>();
+    onTestFinished(() => act(async () => replacementSave.resolve(savedLoop)));
+    setTimer.mockImplementationOnce(() => firstSave.promise);
     submitLoop("/loop 5m check CI");
-    await waitFor(() => expect(sendPrompt).toHaveBeenCalledOnce());
+    await waitFor(() => expect(setTimer).toHaveBeenCalledOnce());
 
-    setTimer.mockResolvedValueOnce({
-      ...savedLoop,
-      timerId: "st_new",
-      intervalSeconds: 120,
-      replacedTimerId: "st_loop",
-    });
+    cleanup();
+    renderSessionComposer("claude-sdk", savesTimers);
+    setTimer.mockImplementationOnce(() => replacementSave.promise);
     submitLoop("/loop 2m check deploy");
-    expect(await screen.findByText(/^Loop armed: every 2m/)).toBeVisible();
-    expect(sendPrompt).toHaveBeenLastCalledWith("conv_test", "check deploy");
+    expect(setTimer).toHaveBeenCalledOnce();
 
-    await act(async () => firstPrompt.reject(new Error("The first prompt was refused")));
-    expect(cancelTimer).toHaveBeenCalledExactlyOnceWith("conv_test", "st_loop");
-    expect(screen.getByText(/^Loop armed: every 2m/)).toBeVisible();
+    await act(async () => firstSave.reject(new Error("The first save was refused")));
+    await waitFor(() => expect(setTimer).toHaveBeenCalledTimes(2));
+    await act(async () => replacementSave.resolve({ ...savedLoop, intervalSeconds: 120 }));
+    expect(await screen.findByText(/^Loop armed: every 2m/)).toBeVisible();
+    expect(sendPrompt).toHaveBeenCalledExactlyOnceWith("conv_test", "check deploy");
     expect(textarea()).toHaveValue("");
+    expect(getSessionDraft("conv_test")).toBeUndefined();
+    expect(JSON.parse(sessionStorage.getItem("omnigent.sessionDrafts") ?? "{}")).not.toHaveProperty(
+      "conv_test",
+    );
   });
 
   it("shows a /loop command's problem under the composer and arms nothing", async () => {
@@ -2161,6 +2204,34 @@ describe("Composer slash-command menu", () => {
     // The typed command stays for the user to fix.
     expect(textarea()).toHaveValue(typed);
   });
+
+  it.each(["success", "failure"])(
+    "a newer /loop validation error survives an older command's %s",
+    async (outcome) => {
+      const { setTimer, sendPrompt, cancelTimer } = renderLoopComposer("claude-sdk", savesTimers);
+      const firstPrompt = deferred<void>();
+      onTestFinished(() => act(async () => firstPrompt.resolve()));
+      sendPrompt.mockImplementationOnce(() => firstPrompt.promise);
+      submitLoop("/loop 5m check CI");
+      await waitFor(() => expect(sendPrompt).toHaveBeenCalledOnce());
+
+      const typed = "/loop 90s check CI";
+      submitLoop(typed);
+      expect(screen.getByText(/The shortest loop is 2m; 90s is too short\./)).toBeVisible();
+      await act(async () => {
+        if (outcome === "success") firstPrompt.resolve();
+        else firstPrompt.reject(new Error("The first prompt was refused"));
+      });
+
+      expect(screen.getByText(/The shortest loop is 2m; 90s is too short\./)).toBeVisible();
+      expect(textarea()).toHaveValue(typed);
+      expect(setTimer).toHaveBeenCalledOnce();
+      expect(sendPrompt).toHaveBeenCalledOnce();
+      if (outcome === "failure")
+        expect(cancelTimer).toHaveBeenCalledExactlyOnceWith("conv_test", "st_loop");
+      else expect(cancelTimer).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     "/loop shows the error and gives the command back when the timer is refused (StrictMode: %s)",

@@ -2500,6 +2500,9 @@ function SubagentComposerTray({ label }: { label: string }) {
 // Re-exported for existing importers; the definition lives with the picker hook.
 export { isComposerReadOnly };
 
+// Requests outlive a Composer when the user switches to the terminal view.
+const pendingLoopCommands = new Map<string, symbol>();
+
 /**
  * Pill above the composer tallying running background tasks (a dev server, a
  * background shell, a sub-agent), shown independently of the "Working…" shimmer.
@@ -3241,7 +3244,6 @@ function ComposerImpl(
     showLoop && (loopCreationEnabled || parseLoopCommand(args).kind === "stop");
   // The /loop handler settles after the user may have switched sessions or typed again.
   const composerSessionIdRef = useRef(composerSessionId);
-  const loopCommandsRef = useRef(new Map<string, symbol>());
   // A /loop failure may land after the chat surface unmounted (the terminal view).
   const composerMountedRef = useRef(true);
   useEffect(() => {
@@ -3822,6 +3824,9 @@ function ComposerImpl(
       }
       case "/loop": {
         if (!handlesLoopCommand(arg) || composerSessionId === null) return false;
+        const loopSessionId = composerSessionId;
+        // Validation feedback also supersedes any older command's reply.
+        pendingLoopCommands.delete(loopSessionId);
         const command = parseLoopCommand(arg);
         if (command.kind === "error") {
           setCommandError(command.message);
@@ -3830,11 +3835,10 @@ function ComposerImpl(
         dirtyRef.current = true;
         setValue("");
         setCommandError(null);
-        const loopSessionId = composerSessionId;
         const typed = `${cmd} ${arg}`;
         const commandToken = Symbol();
-        loopCommandsRef.current.set(loopSessionId, commandToken);
-        const isCurrentCommand = () => loopCommandsRef.current.get(loopSessionId) === commandToken;
+        pendingLoopCommands.set(loopSessionId, commandToken);
+        const isCurrentCommand = () => pendingLoopCommands.get(loopSessionId) === commandToken;
         // Late replies must not overwrite a newer loop command's result.
         const report = (hint: string) => {
           if (isCurrentCommand() && composerSessionIdRef.current === loopSessionId)
@@ -3910,7 +3914,7 @@ function ComposerImpl(
             report(err instanceof Error ? err.message : "Loop failed");
           })
           .finally(() => {
-            if (isCurrentCommand()) loopCommandsRef.current.delete(loopSessionId);
+            if (isCurrentCommand()) pendingLoopCommands.delete(loopSessionId);
           });
         return true;
       }
