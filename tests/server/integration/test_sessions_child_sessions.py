@@ -36,9 +36,11 @@ from fastapi import FastAPI
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, HostHelloFrame
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import session_stream
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes.sessions import routes_events as routes_events_module
+from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -1953,8 +1955,11 @@ async def test_non_native_subagent_session_has_no_terminal_ui_labels(
 # ── Multipart (bundled) child creates ────────────────────
 
 
+@pytest.mark.parametrize("role_parent", [False, True])
 async def test_multipart_create_with_parent_links_child(
     client: httpx.AsyncClient,
+    db_uri: str,
+    role_parent: bool,
 ) -> None:
     """
     A multipart create with ``metadata.parent_session_id`` produces a
@@ -1966,7 +1971,17 @@ async def test_multipart_create_with_parent_links_child(
     the runner builds the orchestrator's handle from them.
     """
     parent = await _create_parent_session(client, agent_name="bundle-parent")
-    child_bundle = build_agent_bundle(name="bundle-child")
+    if role_parent:
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            parent["id"], {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
+        )
+        child_bundle = build_agent_bundle(
+            name="bundle-child",
+            executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+            include_llm=False,
+        )
+    else:
+        child_bundle = build_agent_bundle(name="bundle-child")
     resp = await client.post(
         "/v1/sessions",
         data={
@@ -1988,6 +2003,12 @@ async def test_multipart_create_with_parent_links_child(
     # Parent linkage + agent binding traversed metadata → store → row.
     assert snap.json()["parent_session_id"] == parent["id"]
     assert snap.json()["agent_id"] == body["agent_id"]
+    if role_parent:
+        assert snap.json()["labels"][ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+        assert (
+            snap.json()["terminal_launch_args"]
+            == PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
+        )
 
     listing = await client.get(f"/v1/sessions/{parent['id']}/child_sessions")
     assert listing.status_code == 200, listing.text

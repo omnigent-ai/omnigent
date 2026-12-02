@@ -298,16 +298,56 @@ def test_concurrent_appends_keep_positions_and_comment_counts(
 def test_a_ticket_keeps_a_bounded_number_of_events(
     store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(ticket_store, "TICKET_EVENT_CAP", 3)
+    monkeypatch.setattr(ticket_store, "TICKET_EVENT_CAP", 5)
+    monkeypatch.setattr(ticket_store, "STAGE_MOVE_RESERVE", 2)
     ticket = _create(store, project, "Capped")
     store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON)
     store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON)
+    # Other events stop short of the cap; the reserve is kept for stage moves.
     with pytest.raises(TicketEventCapError):
         store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON)
     with pytest.raises(TicketEventCapError):
         store.update_ticket(project, ticket.id, actor=PERSON, title="no room")
+    with pytest.raises(TicketEventCapError):
+        store.update_ticket(project, ticket.id, actor=PERSON, stage_id="open", title="same")
+    # Only a move on its own uses the reserve; one that also edits fields doesn't.
+    with pytest.raises(TicketEventCapError):
+        store.update_ticket(project, ticket.id, actor=PERSON, stage_id="review", title="both")
+    for stage in ("review", "done"):
+        moved = store.update_ticket(project, ticket.id, actor=PERSON, stage_id=stage)
+        assert moved is not None and moved.stage_id == stage
+    with pytest.raises(TicketEventCapError):
+        store.update_ticket(project, ticket.id, actor=PERSON, stage_id="open")
     current = store.get_ticket(project, ticket.id)
-    assert current is not None and current.next_event_position == 3 and current.title == "Capped"
+    assert current is not None and current.next_event_position == 5
+    assert (current.title, current.stage_id) == ("Capped", "done")
+
+
+def test_malformed_ids_are_refused_as_ids(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    ticket = _create(store, project, "Ids")
+    for bad in ("not-an-id", "g" * 32):
+        with pytest.raises(TicketStoreError) as refused:
+            store.create_ticket(bad, title="x", description="", stage_id="open", actor=PERSON)
+        assert not isinstance(refused.value, TicketValueTooLargeError)
+        assert store.get_ticket(project, bad) is None
+        assert store.update_ticket(project, bad, actor=PERSON, title="x") is None
+        assert store.unlink_session(project, ticket.id, bad) is False
+        for call in (
+            lambda bad=bad: store.update_ticket(
+                project, ticket.id, actor=PERSON, related_ids=[bad]
+            ),
+            lambda bad=bad: store.append_event(
+                project, ticket.id, kind="comment", payload={}, actor=EventActor(session_id=bad)
+            ),
+            lambda bad=bad: store.link_session(project, ticket.id, bad),
+        ):
+            with pytest.raises(TicketStoreError) as refused:
+                call()
+            assert not isinstance(refused.value, TicketValueTooLargeError)
+    current = store.get_ticket(project, ticket.id)
+    assert current is not None and current.next_event_position == 1
 
 
 def test_oversized_values_are_refused(store: SqlAlchemyProjectTicketStore, project: str) -> None:
@@ -767,6 +807,29 @@ def test_deletes_remove_activity_in_bounded_batches(
     assert deleted == 3
     assert store.list_tickets(project).items == []
     assert store.pending_notifications(tuple(NOTIFICATION_STATES)).items == []
+
+
+def test_writes_racing_a_delete_leave_nothing_behind(
+    store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An append or link landing after the child batches is removed by the final pass."""
+    ticket = _create(store, project, "Raced")
+    batches = store._delete_children
+
+    def then_write(model: Any, order: Any, key: Any) -> None:
+        batches(model, order, key)
+        store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON)
+        store.link_session(project, ticket.id, uuid.uuid4().hex)
+
+    monkeypatch.setattr(store, "_delete_children", then_write)
+    assert store.delete_ticket(project, ticket.id) is True
+    monkeypatch.undo()
+    assert store.list_events(project, ticket.id).items == []
+    assert store.ticket_sessions(project, ticket.id).items == []
+    # Once the ticket is gone, later writes find nothing to attach to.
+    assert store.link_session(project, ticket.id, uuid.uuid4().hex) is None
+    assert store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON) is None
+    assert store.ticket_sessions(project, ticket.id).items == []
 
 
 def test_every_listing_query_is_limited(store: SqlAlchemyProjectTicketStore, project: str) -> None:

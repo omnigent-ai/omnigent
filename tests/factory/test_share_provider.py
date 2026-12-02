@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from typing import Any, cast
-from unittest.mock import Mock
 
 import pytest
 import sqlalchemy as sa
@@ -34,6 +32,7 @@ from omnigent.stores.project_store.access import (
     ProjectAccessProvider,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
@@ -114,6 +113,32 @@ def test_grants_apply_only_while_the_project_has_factory_on(
     ]
     settings.update(project.id, actor_user_id=OWNER, changes={"enabled": True})
     assert provider.levels([project.id], EDITOR) == {project.id: LEVEL_EDIT}
+
+    # Legacy config alone grants nothing without the owner's durable opt-in witness.
+    provider.grant(project, MANAGER, LEVEL_MANAGE, actor=OWNER)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.create_conversation(title="work")
+    conversations.set_conversation_project(conversation.id, project.id)
+    with provider._engine.begin() as connection:
+        connection.execute(
+            sa.delete(SqlProjectIdentity).where(
+                SqlProjectIdentity.workspace_id == current_workspace_id(),
+                SqlProjectIdentity.project_id == project.id,
+                SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+            )
+        )
+    SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project.id, actor_user_id=OWNER, name="Runner"
+    )
+    assert provider.level(project, OWNER) == LEVEL_MANAGE
+    assert provider.level(project, EDITOR) is None
+    assert provider.levels([project.id], EDITOR) == {}
+    assert provider.shared_with_me(EDITOR, after=None, limit=10).items == []
+    assert provider.session_levels(OWNER, [conversation.id]) == {}
+    assert provider.session_levels(EDITOR, [conversation.id]) == {}
+    _refused(ErrorCode.FORBIDDEN, provider.grant, project, VIEWER, LEVEL_READ, actor=MANAGER)
+    restored = settings.update(project.id, actor_user_id=OWNER, changes={"enabled": True})
+    assert restored is not None and provider.level(restored, EDITOR) == LEVEL_EDIT
 
 
 def test_only_the_owner_or_a_manager_can_share(
@@ -331,69 +356,12 @@ def test_grants_are_scoped_to_their_workspace(
         assert provider.shared_with_me(EDITOR, after=None, limit=10).items == []
 
 
-@pytest.fixture(autouse=True)
-def _default_workspace() -> Iterator[None]:
-    with workspace_scope(0):
-        yield
-
-
-@pytest.fixture
-def access_queries(provider: SqlProjectShareProvider) -> Iterator[list[str]]:
-    queries: list[str] = []
-
-    def record(
-        connection: Any,
-        cursor: Any,
-        statement: str,
-        parameters: Any,
-        context: Any,
-        executemany: bool,
-    ) -> None:
-        queries.append(statement)
-
-    sa.event.listen(provider._engine, "before_cursor_execute", record)
-    try:
-        yield queries
-    finally:
-        sa.event.remove(provider._engine, "before_cursor_execute", record)
-
-
-def test_enabled_without_a_lead_does_not_grant_access(
-    db_uri: str, provider: SqlProjectShareProvider, make_project: Any
-) -> None:
-    project = make_project()
-    provider.grant(project, MANAGER, LEVEL_MANAGE, actor=OWNER)
-    conversations = SqlAlchemyConversationStore(db_uri)
-    session_id = conversations.create_conversation(title="work").id
-    conversations.set_conversation_project(session_id, project.id)
-    # Simulate config accepted by an older server without the reserved Lead row.
-    with provider._engine.begin() as connection:
-        connection.execute(
-            sa.delete(SqlProjectIdentity).where(
-                SqlProjectIdentity.workspace_id == current_workspace_id(),
-                SqlProjectIdentity.project_id == project.id,
-                SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
-            )
-        )
-    # An ordinary identity cannot establish owner opt-in either.
-    SqlAlchemyProjectIdentityStore(db_uri).create_identity(
-        project.id, actor_user_id=OWNER, name="Runner"
-    )
-    assert provider.level(project, MANAGER) is None
-    assert provider.levels([project.id], MANAGER) == {}
-    assert provider.shared_with_me(MANAGER, after=None, limit=10).items == []
-    assert provider.session_levels(MANAGER, [session_id]) == {}
-    assert provider.session_levels(OWNER, [session_id]) == {}
-    _refused(ErrorCode.FORBIDDEN, provider.grant, project, VIEWER, LEVEL_READ, actor=MANAGER)
-
-
 @pytest.mark.parametrize("path", ["levels", "listing", "sessions"])
 @pytest.mark.parametrize("enabled", [True, False, None])
-def test_batches_read_leads_once_only_when_enabled(
+def test_batches_use_bounded_lead_witnesses_without_write_locks(
     db_uri: str,
     provider: SqlProjectShareProvider,
     make_project: Any,
-    access_queries: list[str],
     path: str,
     enabled: bool | None,
 ) -> None:
@@ -409,18 +377,21 @@ def test_batches_read_leads_once_only_when_enabled(
         session_id = conversations.create_conversation(title="work").id
         conversations.set_conversation_project(session_id, project.id)
         session_ids.append(session_id)
-    access_queries.clear()
-    if path == "levels":
-        result = provider.levels([project.id for project in projects], VIEWER)
-        expected = {project.id: LEVEL_READ for project in projects}
-    elif path == "listing":
-        result = provider.shared_with_me(VIEWER, after=None, limit=10).items
-        expected = sorted(project.id for project in projects)
-    else:
-        result = provider.session_levels(VIEWER, session_ids)
-        expected = dict.fromkeys(session_ids, LEVEL_READ)
+    with recorded_statements(db_uri) as access_queries:
+        if path == "levels":
+            result = provider.levels([project.id for project in projects], VIEWER)
+            expected = {project.id: LEVEL_READ for project in projects}
+        elif path == "listing":
+            result = provider.shared_with_me(VIEWER, after=None, limit=10).items
+            expected = sorted(project.id for project in projects)
+        else:
+            result = provider.session_levels(VIEWER, session_ids)
+            expected = dict.fromkeys(session_ids, LEVEL_READ)
     assert result == (expected if enabled else ([] if path == "listing" else {}))
-    assert sum("project_identities" in query for query in access_queries) == (1 if enabled else 0)
+    assert sum(query.lstrip().upper().startswith("SELECT") for query in access_queries) == (
+        2 if path == "listing" else 1
+    )
+    assert sum("project_identities" in query for query in access_queries) == 1
     assert not any(
         query.lstrip().upper().startswith("BEGIN IMMEDIATE") for query in access_queries
     )
@@ -431,7 +402,6 @@ def test_single_project_without_enabled_does_not_read_identities(
     db_uri: str,
     provider: SqlProjectShareProvider,
     make_project: Any,
-    access_queries: list[str],
     enabled: bool | None,
 ) -> None:
     project = make_project(factory_on=enabled is False)
@@ -441,8 +411,8 @@ def test_single_project_without_enabled_does_not_read_identities(
         )
         assert project is not None
     provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
-    access_queries.clear()
-    assert provider.level(project, VIEWER) is None
+    with recorded_statements(db_uri) as access_queries:
+        assert provider.level(project, VIEWER) is None
     assert access_queries == []
 
 
@@ -451,7 +421,6 @@ def test_single_project_without_enabled_does_not_read_identities(
 def test_manager_uses_the_write_connection(
     provider: SqlProjectShareProvider,
     make_project: Any,
-    monkeypatch: pytest.MonkeyPatch,
     has_lead: bool,
     operation: str,
 ) -> None:
@@ -467,9 +436,6 @@ def test_manager_uses_the_write_connection(
                     SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
                 )
             )
-    identities = provider._settings._identities
-    identity_session = Mock(wraps=identities._session)
-    monkeypatch.setattr(identities, "_session", identity_session)
     checkouts = []
 
     def record_checkout(connection: Any, record: Any, proxy: Any) -> None:
@@ -489,7 +455,6 @@ def test_manager_uses_the_write_connection(
             _refused(ErrorCode.FORBIDDEN, change_share)
     finally:
         sa.event.remove(provider._engine, "checkout", record_checkout)
-    identity_session.assert_not_called()
     assert len(checkouts) == 1
     assert provider.level(project, VIEWER) == (
         LEVEL_EDIT if has_lead and operation == "grant" else None

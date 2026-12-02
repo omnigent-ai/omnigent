@@ -1,0 +1,107 @@
+"""The agents a Factory project's identities may run.
+
+Identity sessions run with the owner's credentials, so an identity's session never
+starts with an agent, or a sub-agent, whose spec opts into skipping approval, read the
+way session create reads a spec's own launch settings.
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+from omnigent.entities import Agent
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.ticket_store import parse_id
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.workflow import _find_spec_by_name
+from omnigent.spec import AgentSpec
+from omnigent.stores import AgentStore
+
+
+class AgentSource(Protocol):
+    """Where the rules read agents and their specs: the Factory runtime."""
+
+    @property
+    def agent_store(self) -> AgentStore | None: ...
+
+    @property
+    def agent_cache(self) -> AgentCache | None: ...
+
+
+def _invalid(message: str) -> OmnigentError:
+    return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+
+
+def find_agent(factory: AgentSource, agent_id: str) -> Agent | None:
+    """The agent *agent_id* names, or ``None`` when it isn't an agent id or has none."""
+    if factory.agent_store is None or parse_id(agent_id) is None:
+        return None
+    return factory.agent_store.get(agent_id)
+
+
+def spec_skips_approval(spec: AgentSpec) -> bool:
+    """Whether *spec* opts into skipping approval: the launch args session create
+    derives from it for an interactive session, or an SDK ``permission_mode``."""
+    # Imported here: the session routes import the Factory runtime, which imports this.
+    from omnigent.server.routes._sessions.helpers import _derive_terminal_launch_args_from_spec
+    from omnigent.server.scheduled.fire import launch_args_skip_approval
+
+    try:
+        launch_args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
+    except ValueError:
+        return True
+    return launch_args_skip_approval(launch_args or []) or (
+        spec.executor.config.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES
+    )
+
+
+def require_agent_keeps_approval(
+    factory: AgentSource, agent: Agent, whose: str, *, sub_agent_name: str | None = None
+) -> None:
+    """Refuse *agent*, or its sub-agent *sub_agent_name*, when either's spec opts into
+    skipping approval or can't be read.
+
+    :param whose: Who would run it, for the error, e.g. ``"Reviewer"``.
+    :param sub_agent_name: The sub-agent of *agent* the session runs, if any.
+    :raises OmnigentError: ``INVALID_INPUT`` in any of those cases.
+    """
+    require_cached_agent_keeps_approval(
+        factory.agent_cache, agent, whose, sub_agent_name=sub_agent_name
+    )
+
+
+def require_cached_agent_keeps_approval(
+    cache: AgentCache | None, agent: Agent, whose: str, *, sub_agent_name: str | None = None
+) -> AgentSpec:
+    """Return the validated effective spec without requiring an enabled Factory runtime."""
+    if cache is None:
+        raise _invalid("This server can't check the agents identities run")
+    try:
+        spec = cache.load_spec(agent.id, agent.bundle_location, expand_env=agent.operator_authored)
+    except Exception as exc:
+        raise _invalid(f"Couldn't read the agent {agent.name!r} to check how it runs") from exc
+    return require_spec_keeps_approval(spec, whose, sub_agent_name=sub_agent_name)
+
+
+def require_spec_keeps_approval(
+    spec: AgentSpec, whose: str, *, sub_agent_name: str | None = None
+) -> AgentSpec:
+    """Validate and return the effective role spec, including its selected sub-agent."""
+    from omnigent.factory.role_launch import require_role_launch_flags
+
+    require_role_launch_flags(spec.executor.config.get("terminal_launch_args"))
+    if spec_skips_approval(spec):
+        raise _invalid(
+            f"The agent {spec.name!r} opts into skipping approval, so {whose} can't run it"
+        )
+    if sub_agent_name is None:
+        return spec
+    sub_spec = _find_spec_by_name(spec, sub_agent_name)
+    sub_agent = f"sub-agent {sub_agent_name!r}"
+    if sub_spec is None:
+        raise _invalid(f"Couldn't find the {sub_agent} of {spec.name!r} to check how it runs")
+    require_role_launch_flags(sub_spec.executor.config.get("terminal_launch_args"))
+    if spec_skips_approval(sub_spec):
+        raise _invalid(f"The {sub_agent} opts into skipping approval, so {whose} can't run it")
+    return sub_spec
