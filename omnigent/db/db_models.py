@@ -195,6 +195,16 @@ class SqlAgent(OmnigentBase):
         for template agents, single-user mode, and rows created before this
         column existed (an unowned session-scoped agent is admin-only to
         mutate).
+    :param project_id: The project a project-scoped agent belongs to, or
+        ``None`` for a personal or server agent. Only Factory code uses it, and
+        some databases don't have the column yet, so ordinary agent queries
+        must never name it. The column is deferred: agent reads don't select
+        it, Factory code loads it with ``undefer``, and reading it without
+        loading it raises an error instead of running another query. It has no
+        default, and ``evaluates_none()`` leaves it out of an INSERT when it
+        isn't set; otherwise SQLAlchemy writes an explicit NULL for every
+        nullable column without a default. Setting it, even to ``None``, still
+        writes it.
     """
 
     __tablename__ = "agents"
@@ -222,6 +232,12 @@ class SqlAgent(OmnigentBase):
     # the owner; NULL for server agents and pre-migration rows (an unowned
     # user agent is admin-only).
     created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # The project a project-scoped agent belongs to; NULL for a personal or server
+    # agent. Relates to ``projects.id`` with no database foreign key. Ordinary
+    # agent queries never name it; see the class docstring.
+    project_id: Mapped[str | None] = mapped_column(
+        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
         CheckConstraint("kind IN (1, 2)", name="ck_agents_kind"),
@@ -241,6 +257,17 @@ class SqlAgent(OmnigentBase):
             "workspace_id",
             "kind",
             "created_by",
+            "created_at",
+            "id",
+        ),
+        # One owner's agents split by project, each newest first: personal agents
+        # (``project_id IS NULL``) and one project's agents.
+        Index(
+            "ix_agents_owner_project_created",
+            "workspace_id",
+            "kind",
+            "created_by",
+            "project_id",
             "created_at",
             "id",
         ),
@@ -1178,11 +1205,21 @@ class SqlProjectTicketSession(OmnigentBase):
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    __table_args__ = sqlite_value_checks(
-        "project_ticket_sessions",
-        binary_bytes={"involvement": PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES},
-        uuids=("project_id", "ticket_id", "session_id"),
-        integers=("workspace_id", "created_at"),
+    __table_args__ = (
+        Index(
+            "ix_project_ticket_sessions_created",
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "created_at",
+            "session_id",
+        ),
+        *sqlite_value_checks(
+            "project_ticket_sessions",
+            binary_bytes={"involvement": PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES},
+            uuids=("project_id", "ticket_id", "session_id"),
+            integers=("workspace_id", "created_at"),
+        ),
     )
 
 
@@ -1199,6 +1236,7 @@ class SqlProjectIdentity(OmnigentBase):
     :param session_overrides: Sparse JSON overlay on ``projects.config`` for this
         role's sessions, using that column's key vocabulary, or NULL to inherit
         every project default. Read and written whole, never filtered in SQL.
+    :param agent_id: The agent definition the role runs, or NULL for the project default.
     :param active_session_id: The one session currently working as this role, or NULL.
     :param created_by_session_id: The agent session that created the role, or NULL
         for one the owner made, which agents may not edit.
@@ -1231,6 +1269,8 @@ class SqlProjectIdentity(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
+    agent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+
     __table_args__ = (
         *sqlite_value_checks(
             "project_identities",
@@ -1239,7 +1279,7 @@ class SqlProjectIdentity(OmnigentBase):
                 "instructions": PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES,
                 "session_overrides": PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES,
             },
-            uuids=("project_id", "id", "active_session_id", "created_by_session_id"),
+            uuids=("project_id", "id", "active_session_id", "created_by_session_id", "agent_id"),
             integers=("workspace_id", "created_at", "updated_at"),
         ),
         # A project's roles in creation order.

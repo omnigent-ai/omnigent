@@ -238,6 +238,7 @@ import { useMessageDeepLinkChatView } from "@/hooks/useMessageDeepLink";
 import { useMarkConversationSeen } from "@/hooks/useUnseenConversations";
 import {
   SPACE_FULL_SCREEN_PARAM,
+  requestSpaceSessionMenu,
   spaceCoversConversation,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
@@ -264,7 +265,11 @@ import {
   subscribeSessionHostChanges,
 } from "@/lib/sessionHost";
 import { HostBadge } from "@/components/HostBadge";
-import { MobileHeaderControlPortal, SessionControlPortal } from "@/shell/MobileHeaderControlsSlot";
+import {
+  MobileHeaderControlPortal,
+  SessionControlPortal,
+  useSessionControlSlotOffered,
+} from "@/shell/MobileHeaderControlsSlot";
 import {
   closeSpaceComposerDock,
   thenCloseSpaceComposerDock,
@@ -2739,6 +2744,32 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
+  // Over a full screen space the pickers show only in its Open session menu: a shortcut or
+  // command opens that menu first, then the picker once the menu offers its slot.
+  const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);
+  const harnessSlotOffered = useSessionControlSlotOffered(composerSessionId, "harness");
+  const permissionSlotOffered = useSessionControlSlotOffered(composerSessionId, "permission");
+  const bumpPicker = useCallback((which: "harness" | "permission") => {
+    if (which === "harness") setPickerOpenNonce((n) => n + 1);
+    else setPermissionPickerOpenNonce((n) => n + 1);
+  }, []);
+  const openPicker = (which: "harness" | "permission") => {
+    const offered = which === "harness" ? harnessSlotOffered : permissionSlotOffered;
+    if (!controlsElsewhere || offered || composerSessionId === null) {
+      bumpPicker(which);
+      return;
+    }
+    setPendingPicker(which);
+    requestSpaceSessionMenu(composerSessionId);
+  };
+  useEffect(() => {
+    if (pendingPicker === null) return;
+    const offered = pendingPicker === "harness" ? harnessSlotOffered : permissionSlotOffered;
+    if (!offered) return;
+    // The picker has just mounted in the menu; a new request opens it.
+    bumpPicker(pendingPicker);
+    setPendingPicker(null);
+  }, [pendingPicker, harnessSlotOffered, permissionSlotOffered, bumpPicker]);
   useStopResponsePaletteCommand({
     conversationId: composerSessionId,
     working: isWorking,
@@ -2851,7 +2882,7 @@ function ComposerImpl(
   // exists and the gear isn't disabled (not read-only, unreachable, or busy).
   const modelPickerHotkeyEnabled =
     showModels && codexModelOptions.length > 0 && !isReadOnly && !unreachable && !configBusy;
-  useModelPickerHotkey(() => setPickerOpenNonce((n) => n + 1), modelPickerHotkeyEnabled);
+  useModelPickerHotkey(() => openPicker("harness"), modelPickerHotkeyEnabled);
   const hydratedComposerContext = useMemo(
     () => composerContextFromLabels(composerSession?.labels),
     [composerSession?.labels],
@@ -3795,7 +3826,7 @@ function ComposerImpl(
         dirtyRef.current = true;
         setValue("");
         setCommandError(null);
-        setPermissionPickerOpenNonce((n) => n + 1);
+        openPicker("permission");
         return true;
       }
       case "/help": {
@@ -4313,7 +4344,7 @@ function ComposerImpl(
           dirtyRef.current = true;
           setValue("");
           setCommandError(null);
-          setPickerOpenNonce((n) => n + 1);
+          openPicker("harness");
         });
         return;
       }

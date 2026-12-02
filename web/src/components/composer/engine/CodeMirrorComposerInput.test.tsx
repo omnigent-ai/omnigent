@@ -45,7 +45,7 @@ afterEach(() => {
 
 describe("CodeMirrorComposerInput", () => {
   it.each([
-    ["compact", "180px"],
+    ["compact", "min(180px, var(--composer-editor-max-height, 180px))"],
     ["unbounded", "none"],
   ] as const)("sizes its scroller for the %s height", (heightMode, maxHeight) => {
     const { container } = mount({ heightMode });
