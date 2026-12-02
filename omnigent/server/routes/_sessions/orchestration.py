@@ -147,6 +147,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -5730,9 +5731,18 @@ async def _bind_and_launch_managed_runner(
         elif snapshot is None:
             conv = conversation_store.set_host_id(session_id, managed.host_id, managed.workspace)
         else:
-            conversation_store.bind_profiled_host(
-                session_id, managed.host_id, managed.workspace, snapshot
-            )
+            try:
+                conversation_store.bind_profiled_host(
+                    session_id,
+                    managed.host_id,
+                    managed.workspace,
+                    snapshot,
+                    expected_runner_id=held_runner_id,
+                )
+            except ValueError as exc:
+                if held_runner_id is None:
+                    raise
+                raise _SessionReboundDuringProvision from exc
             conv = conversation_store.get_conversation(session_id)
             if conv is None:
                 raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
@@ -6588,6 +6598,7 @@ async def _may_edit_side_chat_source(
 async def _recover_side_chat_runner_via_source(
     side_chat: Conversation,
     *,
+    request: Any = None,
     app_state: Any,
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
@@ -6610,6 +6621,8 @@ async def _recover_side_chat_runner_via_source(
     source_id = _side_chat_source_id(side_chat)
     if source_id is None:
         return None, side_chat
+    if request is not None:
+        await require_session_scope(request, source_id)
     native_side_chat = _is_codex_native_subagent(side_chat)
     source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
     if source is None:
@@ -10007,6 +10020,7 @@ async def _settle_orphaned_running_rows(
     host_store: HostStore | None,
     may_settle: Callable[[Conversation], bool],
     host_session_recoverer: HostSessionRecoverer | None = None,
+    request: Request | None = None,
 ) -> None:
     """
     Settle rows whose persisted ``running`` outlived their runner, before a read.
@@ -10034,6 +10048,17 @@ async def _settle_orphaned_running_rows(
         and not runner_seen_is_fresh(conv.runner_last_seen)
         and may_settle(conv)
     ]
+    if request is not None:
+        changeable = []
+        for conv in suspects:
+            try:
+                await require_session_scope(request, conv.id)
+            except OmnigentError as exc:
+                if exc.code not in (ErrorCode.FORBIDDEN, ErrorCode.NOT_FOUND):
+                    raise
+            else:
+                changeable.append(conv)
+        suspects = changeable
     if not suspects:
         return
     liveness = await asyncio.to_thread(liveness_lookup, [conv.id for conv in suspects])

@@ -18,6 +18,7 @@ from omnigent.host.frames import (
 )
 from omnigent.memory_availability import without_memory_tools
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -80,6 +81,7 @@ def create_skills_router(
         spec: AgentSpec | None = None
         host = None
         if session_id is not None:
+            await require_session_scope(request, session_id, "read")
             if any(value is not None for value in (host_id, harness, path, agent_id)):
                 raise HTTPException(
                     status_code=422,

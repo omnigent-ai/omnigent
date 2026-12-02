@@ -649,6 +649,33 @@ def test_get_conversations_bulk(
     assert result[a.id].labels == {"omnigent.ui": "terminal"}
     assert result[b.id].labels == {}
 
+    conversation_store.set_labels(
+        a.id, {f"example.unrelated-{index}": "value" for index in range(20)}
+    )
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "conversation_labels" in statement:
+            queries.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        projected = conversation_store.get_conversations([a.id, b.id], label_keys=("omnigent.ui",))
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    assert projected[a.id].labels == {"omnigent.ui": "terminal"}
+    assert projected[b.id].labels == {}
+    assert len(queries) == 1
+    statement, parameters = queries[0]
+    assert "conversation_labels.key IN" in statement.replace('"', "").replace("`", "")
+    assert "omnigent.ui" in (parameters.values() if isinstance(parameters, dict) else parameters)
+    if conversation_store._conv_engine.dialect.name == "sqlite":
+        with conversation_store._conv_engine.connect() as connection:
+            plan = str(
+                connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+            )
+        assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
+
 
 def test_get_conversations_empty_input_skips_query(
     conversation_store: SqlAlchemyConversationStore,

@@ -3,7 +3,8 @@ import {
   updateNestedSessionDraft,
   removeNestedSessionDraft,
 } from "@/lib/nestedSessionDrafts";
-import { SPACE_START_PARAM } from "@/spaces/host/spacePages";
+import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages";
+import { landingDrafts } from "./landingDrafts";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useComposerContext } from "@/hooks/useComposerContext";
@@ -2139,9 +2140,14 @@ export function AgentHarnessPicker({
 
 // Drafts survive navigation within this page load, with one slot per source.
 // Successful creation clears only its slot; a page refresh starts clean.
-interface LandingDraft {
+export interface LandingDraft {
   /** Parked at prompt-link consumption: the composer keeps it in step with edits. */
   fromLink?: boolean;
+  /**
+   * The space whose start message a link put in this draft. A link from anywhere else, or a
+   * copied message, replaces the text and clears it.
+   */
+  spaceId?: string;
   mcpRegistryServices: string[];
   // `?project=` context the draft was composed under ("" = plain visit).
   // A draft restored under a DIFFERENT project only brings back its text and
@@ -2180,12 +2186,11 @@ interface LandingDraft {
 }
 
 const LANDING_IMPORT_DISMISSED_STORAGE_KEY = "omnigent:landing-import-dismissed";
-interface LandingDraftState {
+export interface LandingDraftState {
   draft: LandingDraft | null;
   revision: number;
   nestedProvisional?: ReturnType<typeof newTempConversation>;
 }
-const landingDrafts = new Map<string | null, LandingDraftState>();
 
 function writeLandingDraft(state: LandingDraftState, draft: LandingDraft | null): void {
   state.draft = draft;
@@ -2401,6 +2406,8 @@ function NewChatLandingContent({
   const replaceSearchParams = useReplaceSearchParams();
   const [searchParams] = useSearchParams();
   const linkedPrompt = searchParams.get("prompt");
+  // Text to add after the message already here (a space's later Reply); without one, the prompt.
+  const linkedAppend = searchParams.get(PROMPT_APPEND_PARAM);
   const handoffToken = searchParams.get(NEW_SESSION_HANDOFF_PARAM);
   // A copied message replaces the whole draft, even with no text or files. Read
   // once: the link effect below releases the token.
@@ -2670,41 +2677,74 @@ function NewChatLandingContent({
   // A handoff or prompt link replaces the parked draft's text, and with it the
   // tags that text's tokens pointed at.
   const restoresDraftText = handoff === null && !linkedPrompt?.trim() && !restoresKeptLinkedPrompt;
+  // A link that adds text after the parked message keeps that message, and so its tags.
+  const appendsToRestoredDraft =
+    handoff === null &&
+    Boolean(linkedPrompt?.trim()) &&
+    Boolean(linkedAppend?.trim()) &&
+    (restoredDraft?.message ?? "").trim() !== "";
   const [message, setMessage] = useState<string>(() => {
     if (handoff !== null) return handoff.text;
+    // Its tags only survive if the parked text is in the box from the start.
+    if (appendsToRestoredDraft)
+      return `${(restoredDraft?.message ?? "").trimEnd()}\n\n${linkedAppend}`;
     if (linkedPrompt?.trim()) return linkedPrompt;
     if (restoresKeptLinkedPrompt) return keptLinkedPrompt?.text ?? "";
     return restoredDraft?.message ?? "";
   });
+  // The message a link mounting this composer found here, before its prompt took the box: what
+  // the link's added text goes after. Null once used, or when the composer mounted without one.
+  const messageBeforeLinkRef = useRef<string | null>(
+    handoff === null && linkedPrompt?.trim() ? (restoredDraft?.message ?? "") : null,
+  );
   // Filled in once the mention browser below owns the tags.
   const clearTaggedMentionsRef = useRef<() => void>(() => {});
+  // The link last taken: React's development replay of this effect, before the link's query is
+  // removed, must not add its text a second time. Another navigation, even with the same text,
+  // is a new link.
+  const consumedLinkRef = useRef<URLSearchParams | null>(null);
+  // The space whose start message is in the draft; see `LandingDraft.spaceId`.
+  const linkSpaceRef = useRef<string | undefined>(restoredDraft?.spaceId);
   useEffect(() => {
     if (!searchParams.has("prompt") && handoffToken === null) return;
+    if (consumedLinkRef.current === searchParams) return;
+    consumedLinkRef.current = searchParams;
     if (linkedPrompt?.trim()) {
-      setMessage(linkedPrompt);
-      clearTaggedMentionsRef.current();
-      // The link's text is literal, so the parked copy carries none of the old tags.
+      const current = messageBeforeLinkRef.current ?? draftRef.current.message;
+      messageBeforeLinkRef.current = null;
+      const appending = Boolean(linkedAppend?.trim()) && current.trim() !== "";
+      const next = appending ? `${current.trimEnd()}\n\n${linkedAppend}` : linkedPrompt;
+      // Added text keeps the draft's space; a replacing link's text is from its own.
+      if (!appending) linkSpaceRef.current = searchParams.get(SPACE_START_PARAM) ?? undefined;
+      setMessage(next);
+      // Added text keeps the message's tags; a replacing link's text is literal, so the parked
+      // copy carries none of the old tags.
+      if (!appending) clearTaggedMentionsRef.current();
       writeLandingDraft(draftState, {
         ...draftRef.current,
-        message: linkedPrompt,
-        mentions: undefined,
+        message: next,
+        ...(appending ? {} : { mentions: undefined }),
         fromLink: true,
+        spaceId: linkSpaceRef.current,
       });
       syncsParkedDraftRef.current = true;
-      keptLinkedRef.current = keepLinkedPrompt(siblingSourceId, linkedPrompt);
+      keptLinkedRef.current = keepLinkedPrompt(siblingSourceId, next);
     } else if (handoff !== null) {
       // The handoff replaced the draft, so a prompt kept for this composer is stale.
+      linkSpaceRef.current = undefined;
       keptLinkedRef.current = null;
       forgetKeptLinkedPrompt(siblingSourceId, null);
     }
     // Consume the link once so returning to the composer preserves edits.
     const remaining = new URLSearchParams(searchParams);
     remaining.delete("prompt");
+    remaining.delete(PROMPT_APPEND_PARAM);
     remaining.delete(NEW_SESSION_HANDOFF_PARAM);
     forgetNewSessionHandoff(handoffToken);
     replaceSearchParams(remaining);
   }, [
     linkedPrompt,
+    linkedAppend,
     handoffToken,
     handoff,
     searchParams,
@@ -2730,7 +2770,12 @@ function NewChatLandingContent({
       (siblingSourceId && draftState.nestedProvisional !== nestedProvisionalRef.current)
     )
       return;
-    writeLandingDraft(draftState, { ...draftRef.current, fromLink: true });
+    // The render's snapshot can predate the link that just set the draft's space.
+    writeLandingDraft(draftState, {
+      ...draftRef.current,
+      fromLink: true,
+      spaceId: linkSpaceRef.current,
+    });
   }, [message, draftState, siblingSourceId]);
   const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   // Composer text captured when voice dictation starts, so Esc can revert to it.
@@ -3238,6 +3283,7 @@ function NewChatLandingContent({
     costControlMode,
     agentFromConfig: agentFromConfigRef.current,
     workspaceFromConfig: workspaceFromConfigRef.current,
+    spaceId: linkSpaceRef.current,
   };
   useEffect(() => {
     // Re-set on setup so StrictMode's setup→cleanup→setup double-invoke
@@ -3247,7 +3293,7 @@ function NewChatLandingContent({
       onScreenRef.current = false;
       if (!submittedRef.current) {
         if (!siblingSourceId || draftState.nestedProvisional === nestedProvisionalRef.current) {
-          writeLandingDraft(draftState, draftRef.current);
+          writeLandingDraft(draftState, { ...draftRef.current, spaceId: linkSpaceRef.current });
         }
       } else if (submittedDraftRevisionRef.current === draftState.revision) {
         writeLandingDraft(draftState, null);
@@ -5690,7 +5736,8 @@ function NewChatLandingContent({
     text: message,
     setText: setMessage,
     textareaRef,
-    initialMentions: restoresDraftText ? restoredDraft?.mentions : undefined,
+    initialMentions:
+      restoresDraftText || appendsToRestoredDraft ? restoredDraft?.mentions : undefined,
   });
   clearTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.

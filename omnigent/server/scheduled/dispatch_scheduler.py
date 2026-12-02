@@ -618,14 +618,16 @@ class PersistentTaskScheduler:
             await self._claim_due()
             await self._claim_pending()
 
-    async def run_now(self, task: ScheduledTask) -> ScheduledTaskRun | None:
+    async def run_now(
+        self, task: ScheduledTask, *, authorized_session_id: str | None = None
+    ) -> ScheduledTaskRun | None:
         """Record a Run now request for the host's owner to start on its next poll.
 
         Starting it inside the request would tie the startup to the request's
         context, which request cancellation tears down when the response ends.
         Returns the recorded run, or None if the task was deleted.
         """
-        trigger_key = manual_trigger_key()
+        trigger_key = manual_trigger_key(authorized_session_id)
         host_id = occurrence_host_id(task, trigger_key)
         with workspace_scope(task.workspace_id):
             return await asyncio.to_thread(

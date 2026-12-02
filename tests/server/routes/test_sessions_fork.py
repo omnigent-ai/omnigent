@@ -53,6 +53,8 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.server.helpers import create_test_agent
 
@@ -341,6 +343,7 @@ class _ConversationStore:
             title=title or f"Fork of {src.title}",
             agent_id=effective_agent_id,
             labels=fork_labels,
+            project_id=project_id,
             side_chat_parent_id=side_chat_parent_id,
         )
         self._convs[fork_id] = fork
@@ -584,6 +587,7 @@ def _build_app(
     auth_provider: AuthProvider | None = None,
     file_store: _FileStore | None = None,
     artifact_store: _ArtifactStore | None = None,
+    project_store: ProjectStore | None = None,
 ) -> FastAPI:
     """
     Build a FastAPI app with the sessions router and error handler.
@@ -620,6 +624,7 @@ def _build_app(
         auth_provider=auth_provider,
         file_store=file_store,  # type: ignore[arg-type]
         artifact_store=artifact_store,  # type: ignore[arg-type]
+        project_store=project_store,
     )
     app = FastAPI()
 
@@ -1030,7 +1035,10 @@ async def test_runnerless_side_chat_preserves_source_workspace_requirement(
 
 
 @pytest.mark.asyncio
-async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("project_state", ["none", "missing", "owned", "missing-human"])
+async def test_fork_session_happy_path(
+    monkeypatch: pytest.MonkeyPatch, project_state: str, db_uri: str
+) -> None:
     """POST /sessions/{id}/fork returns 201 and binds the fork to the
     source's own agent row (no copy within one user).
 
@@ -1061,7 +1069,24 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
             ),
         }
     )
-    client = TestClient(_build_app(conv_store, agent_store=agent_store))
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    scope_project = "e" * 32 if project_state in {"missing", "owned"} else None
+    if project_state == "missing-human":
+        conv.project_id = "e" * 32
+    projects = SqlAlchemyProjectStore(db_uri) if project_state == "owned" else None
+    if projects is not None:
+        projects.create("e" * 32, "Owned project", None)
+    app = _build_app(conv_store, agent_store=agent_store, project_store=projects)
+    if scope_project:
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        app.state.agent_session_scope = SimpleNamespace(
+            project_for_create=Mock(return_value=scope_project)
+        )
+    client = TestClient(app)
     original_resolver = create_validation.resolve_project_session_create
     chokepoint_calls = 0
 
@@ -1073,8 +1098,16 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(create_validation, "resolve_project_session_create", _recording_resolver)
 
     resp = client.post(
-        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork", json={"title": "My Fork"}
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"title": "My Fork"},
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: "local-token"} if scope_project else {},
     )
+
+    if project_state == "missing":
+        assert resp.status_code == 404, resp.text
+        assert not conv_store.fork_calls
+        app.state.agent_session_scope.project_for_create.assert_called_once()
+        return
 
     assert resp.status_code == 201, f"Expected 201 Created, got {resp.status_code}: {resp.text}"
     body = resp.json()
@@ -1098,6 +1131,9 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert body["title"] == "My Fork"
     assert chokepoint_calls == 1
+    assert body["project_id"] == (scope_project if project_state == "owned" else None)
+    if scope_project:
+        app.state.agent_session_scope.project_for_create.assert_called_once()
 
     assert len(agent_store.create_calls) == 0, "A fork must not create agent rows"
 
@@ -1105,6 +1141,7 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     # multiple times; 0 means it never forked.
     assert len(conv_store.fork_calls) == 1
     fork_call = conv_store.fork_calls[0]
+    assert fork_call["project_id"] == body["project_id"]
     assert fork_call["source"] == "e9f8f58523cec9a57d3bdf93be543e8c"
     assert fork_call["title"] == "My Fork"
     # No copy: the store is asked to bind the existing agent.

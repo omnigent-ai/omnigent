@@ -67,6 +67,9 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("next_event_position", "INTEGER", False),
         ("created_at", "BIGINT", False),
         ("updated_at", "BIGINT", False),
+        ("owner_id", "VARCHAR(256)", True),
+        ("assignee_id", "BINARY(16)", True),
+        ("kind", "VARCHAR(64)", True),
     ],
     "project_ticket_events": [
         ("workspace_id", "BIGINT", False),
@@ -101,6 +104,7 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("created_by_session_id", "BINARY(16)", True),
         ("created_at", "BIGINT", False),
         ("updated_at", "BIGINT", True),
+        ("agent_id", "BINARY(16)", True),
     ],
     "project_shares": [
         ("workspace_id", "BIGINT", False),
@@ -123,6 +127,30 @@ _INDEXES = {
     "project_tickets": {
         "ix_project_tickets_created": ["workspace_id", "project_id", "created_at", "id"],
         "ix_project_tickets_stage": ["workspace_id", "project_id", "stage_id", "created_at", "id"],
+        "ix_project_tickets_owner": [
+            "workspace_id",
+            "project_id",
+            "owner_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ],
+        "ix_project_tickets_assignee": [
+            "workspace_id",
+            "project_id",
+            "assignee_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ],
+        "ix_project_tickets_kind": [
+            "workspace_id",
+            "project_id",
+            "kind",
+            "stage_id",
+            "created_at",
+            "id",
+        ],
     },
     "project_ticket_events": {
         "ix_project_ticket_events_position": [
@@ -149,7 +177,15 @@ _INDEXES = {
             "id",
         ],
     },
-    "project_ticket_sessions": {},
+    "project_ticket_sessions": {
+        "ix_project_ticket_sessions_created": [
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "created_at",
+            "session_id",
+        ],
+    },
     "project_identities": {
         "ix_project_identities_created": ["workspace_id", "project_id", "created_at", "id"],
     },
@@ -270,10 +306,17 @@ def test_ticket_rows_are_unique_and_bounded(db_engine: Engine) -> None:
     with db_engine.begin() as conn:
         conn.execute(_ticket(tickets))
         conn.execute(_ticket(tickets, project_id=b"q" * 16))
+        conn.execute(
+            _ticket(
+                tickets, id=b"b" * 16, owner_id="😀" * 256, kind="😀" * 64, assignee_id=b"a" * 16
+            )
+        )
     with pytest.raises(IntegrityError), db_engine.begin() as conn:
         conn.execute(_ticket(tickets))
     oversized_values: list[dict[str, object]] = [
         {"stage_id": "s" * 257},
+        {"owner_id": "😀" * 257},
+        {"kind": "😀" * 65},
         {"comment_count": "not-a-number"},
     ]
     if db_engine.dialect.name not in ("postgresql", "cockroachdb"):
@@ -282,7 +325,10 @@ def test_ticket_rows_are_unique_and_bounded(db_engine: Engine) -> None:
             {"description": b"x" * 16_384},
             {"related_ids": b"x" * 1_025},
             {"id": b"x" * 17},
+            {"assignee_id": b"x" * 17},
         ]
+    if db_engine.dialect.name in {"sqlite", "cloudflare_d1"}:
+        oversized_values.append({"assignee_id": b"x" * 15})
     for oversized in oversized_values:
         with pytest.raises(DBAPIError), db_engine.begin() as conn:
             conn.execute(_ticket(tickets, **{"id": b"u" * 16, **oversized}))
@@ -328,7 +374,7 @@ def test_downgrade_drops_only_the_new_tables_and_upgrade_restores_them(tmp_path:
     """The upgrade adds the five tables and changes no existing table; the downgrade
     removes exactly those five."""
     uri = f"sqlite:///{tmp_path / 'board.db'}"
-    engine = get_or_create_engine(uri)
+    engine = sa.create_engine(uri)
     config = _build_alembic_config(uri)
 
     def migrate(step: Any, target: str) -> None:
@@ -336,7 +382,8 @@ def test_downgrade_drops_only_the_new_tables_and_upgrade_restores_them(tmp_path:
             config.attributes["connection"] = conn
             step(config, target)
 
-    migrate(command.downgrade, _REVISION)
+    migrate(command.upgrade, "8e1a06fad781")
+    migrate(command.upgrade, _REVISION)
     with_tables = _schema(engine)
     # Only this branch steps back: the sibling branch that also starts at _PREVIOUS
     # (scheduled-task notifications) stays applied.

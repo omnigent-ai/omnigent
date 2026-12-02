@@ -44,12 +44,12 @@ from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runtime import pending_elicitations
-from omnigent.server.auth import (
-    LEVEL_EDIT,
-    LEVEL_OWNER,
-    RESERVED_USER_LOCAL,
-    AuthProvider,
+from omnigent.server.agent_session_scope import (
+    agent_scope_enabled,
+    require_automation_scope,
+    require_session_scope,
 )
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import DeploymentGate, Feature, deployment_gate_enabled
 from omnigent.server.managed_hosts import parse_repo_workspace
@@ -1079,6 +1079,7 @@ def create_scheduled_tasks_router(
         from omnigent.server.scheduled.fire import continued_session_problem
 
         assert task.session_id is not None
+        await require_session_scope(request, task.session_id)
         conv = await asyncio.to_thread(conversation_store.get_conversation, task.session_id)
         problem = await continued_session_problem(
             task,
@@ -1589,6 +1590,7 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
         _reject_proactive_agent(body.agent_id)
         workflow: Workflow | None = None
         if body.workflow_id is not None:
@@ -1674,6 +1676,7 @@ def create_scheduled_tasks_router(
                     host_id = picked.host_id
             else:
                 if body.source_session_id is not None:
+                    await require_session_scope(request, body.source_session_id, "read")
                     source, source_up_to = await _require_source_session(
                         body.source_session_id,
                         owner,
@@ -2039,6 +2042,10 @@ def create_scheduled_tasks_router(
         """
         _, role = await _require_readable(request, scheduled_task_id)
         runs, next_cursor = store.list_runs(scheduled_task_id, limit=limit, after_id=after)
+        if role != "viewer":
+            for session_id in dict.fromkeys(run.conversation_id for run in runs):
+                if session_id is not None:
+                    await require_session_scope(request, session_id, "read")
         runs = force_fail_stale_runs(store, runs)
         if role == "viewer":
             return {
@@ -2131,6 +2138,9 @@ def create_scheduled_tasks_router(
         runs, next_cursor = store.list_runs(scheduled_task_id, limit=limit, after_id=after)
         journal = open_store(conversation_store)
         served = [run for run in runs if run.conversation_id is not None]
+        for session_id in dict.fromkeys(run.conversation_id for run in served):
+            assert session_id is not None
+            await require_session_scope(request, session_id, "read")
         if journal is None or not served:
             return {"runs": [], "next_cursor": next_cursor}
         plans = await asyncio.to_thread(
@@ -2192,6 +2202,9 @@ def create_scheduled_tasks_router(
         runs, next_cursor = store.list_runs(scheduled_task_id, limit=limit, after_id=after)
         pull_request_store = server_prs.open_store(conversation_store)
         served = [run for run in runs if run.conversation_id is not None]
+        for session_id in dict.fromkeys(run.conversation_id for run in served):
+            assert session_id is not None
+            await require_session_scope(request, session_id, "read")
         if pull_request_store is None or not served:
             return {**empty, "next_cursor": next_cursor}
         conversation_ids = list(dict.fromkeys(run.conversation_id or "" for run in served))
@@ -2309,6 +2322,8 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
+        restricted = await require_automation_scope(request, task.session_id, task.project_id)
+        authorized_session = task.session_id if restricted else None
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
             scheduler = _scheduler(request)
             if scheduler is None:
@@ -2316,7 +2331,11 @@ def create_scheduled_tasks_router(
                     "scheduled task scheduler is not running",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
-            run = await scheduler.run_now(task)
+            run = (
+                await scheduler.run_now(task, authorized_session_id=authorized_session)
+                if authorized_session
+                else await scheduler.run_now(task)
+            )
             if run is None:
                 raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
             return {"triggered": True, "id": task.id, "run_id": run.id}
@@ -2326,7 +2345,11 @@ def create_scheduled_tasks_router(
                 "scheduled task scheduler is not running",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
-        started = await run_now(task.workspace_id, task.id)
+        started = (
+            await run_now(task.workspace_id, task.id, authorized_session_id=authorized_session)
+            if authorized_session
+            else await run_now(task.workspace_id, task.id)
+        )
         if not started:
             # The row exists (we just loaded it) and paused is allowed, so the
             # only skip reason is an already-in-flight fire for this task.
@@ -2354,6 +2377,9 @@ def create_scheduled_tasks_router(
         )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = _require_owned(scheduled_task_id, owner_id)
+        await require_automation_scope(
+            request, stored.session_id, stored.project_id, rrule=stored.rrule
+        )
         _refuse_timer(stored)
         _reject_proactive_agent(body.agent_id)
         existing = without_legacy_sandbox_workspace(stored)
@@ -2580,6 +2606,18 @@ def create_scheduled_tasks_router(
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
 
         def guard(locked: ScheduledTask) -> None:
+            if agent_scope_enabled(request):
+                for target, destination, rule in (
+                    (locked.session_id, locked.project_id, locked.rrule),
+                    (
+                        fields.get("session_id", locked.session_id),
+                        fields.get("project_id", locked.project_id),
+                        fields.get("rrule", locked.rrule),
+                    ),
+                ):
+                    request.app.state.agent_session_scope.require_automation(
+                        request, target, destination, rrule=rule
+                    )
             if shared_target_guard is not None:
                 shared_target_guard(locked)
             # Checked on the snapshot: if the prompt or workflow changed since, refuse what
@@ -2660,6 +2698,7 @@ def create_scheduled_tasks_router(
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
+        await require_automation_scope(request, task.session_id, task.project_id)
         from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
 
         copy_id = task.source_session_id
@@ -2673,8 +2712,15 @@ def create_scheduled_tasks_router(
             await asyncio.to_thread(
                 conversation_store.delete_label, copy_id, SCHEDULED_TASK_SOURCE_LABEL_KEY
             )
+
+        def guard(locked: ScheduledTask) -> None:
+            if agent_scope_enabled(request):
+                request.app.state.agent_session_scope.require_automation(
+                    request, locked.session_id, locked.project_id
+                )
+
         try:
-            await asyncio.to_thread(store.delete, scheduled_task_id)
+            await asyncio.to_thread(store.delete, scheduled_task_id, guard=guard)
         except Exception:
             if copy_id is not None:
                 # The automation stays, so its copy goes on naming it.

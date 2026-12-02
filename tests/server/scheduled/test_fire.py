@@ -2752,15 +2752,22 @@ async def test_run_now_missing_row_is_noop(row) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_now_rechecks_deleted_state_before_session_creation() -> None:
-    store = SequencedScheduledTaskStore([_task(), _task(state="deleted")])
+@pytest.mark.parametrize("retargeted", [False, True])
+async def test_run_now_rechecks_deleted_state_before_session_creation(retargeted) -> None:
+    original = _task(session_mode="continue", session_id="session-original")
+    changed = (
+        _task(session_mode="continue", session_id="session-changed")
+        if retargeted
+        else _task(state="deleted", session_mode="continue", session_id="session-original")
+    )
+    store = SequencedScheduledTaskStore([original, changed])
     conversations = FakeConversationStore()
 
     async def launch(conv, task):
         pytest.fail("a deleted task must not launch a runner")
 
     run_now = build_run_now(_deps(store, conversation_store=conversations), launch_dispatch=launch)
-    assert await run_now(0, "task_1") is True
+    assert await run_now(0, "task_1", authorized_session_id="session-original") is True
     await _drain()
     assert conversations.created == []
     assert store.runs == []
@@ -3483,15 +3490,30 @@ async def test_continue_starts_a_new_session_when_the_old_one_was_deleted() -> N
 
 
 @pytest.mark.asyncio
-async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session() -> None:
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session(scoped) -> None:
     """A reminder belongs to its session: with the session gone, nothing runs elsewhere."""
     conv_store = _ExistingConversationStore()  # conv_prev is gone
     reminder = _continuing_task(
         rrule="FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=12;BYHOUR=23;BYMINUTE=0;BYSECOND=0;COUNT=1"
     )
+    if scoped:
+        reminder = _continuing_task()
     store = FakeScheduledTaskStore(rows={"task_1": reminder})
 
-    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+    if scoped:
+        launched = []
+
+        async def launch(conv, task):
+            launched.append(conv)
+
+        run_now = build_run_now(
+            _deps(store, conversation_store=conv_store), launch_dispatch=launch
+        )
+        assert await run_now(0, "task_1", authorized_session_id=reminder.session_id)
+        await _drain()
+    else:
+        launched = await _fire_once(_deps(store, conversation_store=conv_store))
 
     assert launched == []
     assert conv_store.created == []
@@ -3501,8 +3523,9 @@ async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session() 
         ("failed", "continued_session_missing")
     ]
     # It has no next run, so the hint for recurring tasks would mislead.
-    assert "next run" not in store.runs[0]["error"]
-    assert "set a new reminder" in store.runs[0]["error"]
+    if not scoped:
+        assert "next run" not in store.runs[0]["error"]
+        assert "set a new reminder" in store.runs[0]["error"]
 
 
 @pytest.mark.asyncio

@@ -59,6 +59,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent, register_test_runner
@@ -1961,9 +1962,13 @@ async def test_external_subagent_start_mints_child_session(
     assert child["labels"].get("omnigent.claude_native.tool_use_id") == tool_use_id
 
 
+@pytest.mark.parametrize("factory", [False, True])
 async def test_session_event_batch_is_ordered_and_idempotent(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    app: FastAPI,
+    db_uri: str,
+    factory: bool,
 ) -> None:
     """A retried child batch persists and publishes each source item once."""
     published: list[dict[str, Any]] = []
@@ -1977,6 +1982,8 @@ async def test_session_event_batch_is_ordered_and_idempotent(
         agent["id"],
         labels={"omnigent.wrapper": "claude-code-native-ui"},
     )
+    project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Batch events", user_id=None)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(parent["id"], project.id)
     start = await client.post(
         f"/v1/sessions/{parent['id']}/events",
         json={
@@ -2017,6 +2024,27 @@ async def test_session_event_batch_is_ordered_and_idempotent(
             },
         },
     ]
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory" if factory else ""}
+    )
+    client.headers.update(_bind_runner(db_uri, child_id))
+    if factory:
+        denied = await client.post(
+            f"/v1/sessions/{child_id}/events",
+            json=[
+                *batch,
+                {
+                    "type": "external_session_superseded",
+                    "data": {"target_conversation_id": "e" * 32},
+                },
+            ],
+        )
+        assert denied.status_code == 404, denied.text
+        assert (await client.get(f"/v1/sessions/{child_id}/items")).json()["data"] == []
 
     first = await client.post(f"/v1/sessions/{child_id}/events", json=batch)
     assert first.status_code == 202, first.text
@@ -2293,12 +2321,30 @@ async def test_session_event_body_limit_applies_without_content_length(
     assert "10 MiB" in response.text
 
 
+@pytest.mark.parametrize("factory", [False, True])
 async def test_session_event_batch_rejects_empty_or_more_than_100_events(
     client: httpx.AsyncClient,
+    app,
+    db_uri,
+    monkeypatch,
+    factory: bool,
 ) -> None:
     """Event arrays have explicit non-empty and count bounds."""
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
+
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes.sessions import routes_events
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory" if factory else ""}
+    )
+    client.headers.update(_bind_runner(db_uri, session["id"]))
+    authorize = AsyncMock(side_effect=AssertionError("batch must be bounded first"))
+    monkeypatch.setattr(routes_events, "require_session_events", authorize)
 
     empty = await client.post(f"/v1/sessions/{session['id']}/events", json=[])
     assert empty.status_code == 400
@@ -2310,6 +2356,8 @@ async def test_session_event_batch_rejects_empty_or_more_than_100_events(
     )
     assert too_many.status_code == 400
     assert "100-event limit" in too_many.text
+
+    authorize.assert_not_called()
 
 
 async def test_external_acp_subagent_start_mints_child_without_a_vendor_wrapper(

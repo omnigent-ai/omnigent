@@ -277,3 +277,22 @@ def test_retries_of_an_occurrence_count_up_from_its_original_key() -> None:
         1,
         2,
     ]
+
+
+@pytest.mark.parametrize("session_id", [None, "a" * 32])
+def test_manual_requests_keep_their_authorized_session_through_retries(session_id) -> None:
+    from omnigent.server.scheduled.schedule import (
+        manual_session_id,
+        manual_trigger_key,
+        retry_trigger_key,
+        trigger_kind,
+    )
+
+    key = manual_trigger_key(session_id)
+    assert key != manual_trigger_key(session_id)
+    assert trigger_kind(key) == "manual"
+    for _ in range(3):
+        assert manual_session_id(key) == session_id
+        assert len(key) < 256
+        key = retry_trigger_key(key)
+    assert manual_session_id("schedule:100") is None

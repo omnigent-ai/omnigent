@@ -2132,8 +2132,11 @@ def test_dispatch_hooks_replace_the_built_in_executor_only_as_a_whole() -> None:
         ScheduledTaskDispatchHooks(AsyncMock(), AsyncMock(), fire_identity=AsyncMock())
 
 
-async def test_run_now_records_a_manual_run_that_the_next_poll_starts(store) -> None:
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_run_now_records_a_manual_run_that_the_next_poll_starts(store, scoped) -> None:
     task = store.update(_task(store).id, state="paused")
+    if scoped:
+        task = store.update(task.id, session_mode="continue", session_id=uuid.uuid4().hex)
     clock = FakeClock(task.created_at + 60)
     fired = []
 
@@ -2146,7 +2149,9 @@ async def test_run_now_records_a_manual_run_that_the_next_poll_starts(store) -> 
     try:
         # Keep the background poll from consuming the run before these assertions.
         async with scheduler._poll_lock:
-            run = await scheduler.run_now(task)
+            run = await scheduler.run_now(
+                task, authorized_session_id=task.session_id if scoped else None
+            )
             assert run.status == "scheduled"
             assert scheduler._startups == {}
             assert fired == []
@@ -2160,6 +2165,9 @@ async def test_run_now_records_a_manual_run_that_the_next_poll_starts(store) -> 
     assert state == "paused"
     assert (started.id, started.status) == (run.id, "starting")
     assert started.trigger_key.startswith("manual:")
+    from omnigent.server.scheduled.schedule import manual_session_id
+
+    assert manual_session_id(started.trigger_key) == (task.session_id if scoped else None)
     assert started.host_id == occurrence_host_id(task, started.trigger_key)
     assert store.list_runs(task.id)[0][0].status == "running"
     assert store.get(task.id).next_run_at is None

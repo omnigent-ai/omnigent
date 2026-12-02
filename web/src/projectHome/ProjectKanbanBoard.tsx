@@ -24,10 +24,16 @@ import {
 } from "@dnd-kit/core";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import {
+  CheckIcon,
+  CircleAlertIcon,
   FolderGit2Icon,
   GitBranchIcon,
   LaptopIcon,
   ListChevronsUpDownIcon,
+  Loader2Icon,
+  MailIcon,
+  MessageCircleDashedIcon,
+  MonitorCloudIcon,
   MoreHorizontalIcon,
   SendHorizontalIcon,
   type LucideIcon,
@@ -80,8 +86,8 @@ import {
 import { SessionActionsProvider, useSessionActions } from "@/shell/useSessionActions";
 import { showsUnreadFor, useMutedProjects } from "@/lib/sessionMute";
 import {
-  SessionEnvironmentLabel,
   SessionHarnessIcon,
+  sessionLocationLabel,
   sessionRepoName,
   SessionUpdatedLabel,
   useSessionBranch,
@@ -110,6 +116,14 @@ const COLUMN_TAG_CLASS: Record<StatusBucket, string> = {
   Unread: "bg-brand-accent/15 text-brand-accent",
   Working: "bg-session-active/15 text-session-active",
   Done: "bg-success/15 text-success",
+};
+
+const COLUMN_TAG_ICON: Record<StatusBucket, LucideIcon> = {
+  Draft: MessageCircleDashedIcon,
+  "Needs attention": CircleAlertIcon,
+  Unread: MailIcon,
+  Working: Loader2Icon,
+  Done: CheckIcon,
 };
 
 // Host metadata for the cards' Environment, resolved once by the board.
@@ -206,8 +220,7 @@ export function ProjectKanbanBoard({
   );
   const columns = kanbanColumns(rows, columnOf);
   const arrivedIds = useArrivedIds(rows, query.isSuccess);
-  const showEnvironment = useOptionalSidebarShow().includes("environment");
-  const { data: hosts } = useHosts({ includeSandbox: true, enabled: showEnvironment });
+  const { data: hosts } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
     () => new Map((hosts ?? []).map((host) => [host.host_id, host] as const)),
     [hosts],
@@ -284,7 +297,7 @@ export function ProjectKanbanBoard({
               className={
                 isMobile
                   ? "flex min-h-0 flex-1 flex-col"
-                  : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-4 pt-1 pb-4"
+                  : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-[calc(0.5rem-1px)] pt-1 pb-4"
               }
             >
               {isMobile ? (
@@ -417,6 +430,7 @@ function KanbanColumn({
   overlayClearance?: string;
 }) {
   const { setNodeRef, isOver } = useDroppable({ id: `column:${column}`, data: { column } });
+  const ColumnIcon = COLUMN_TAG_ICON[column];
   return (
     <section
       ref={setNodeRef}
@@ -425,16 +439,29 @@ function KanbanColumn({
       className={cn(
         inTab
           ? "flex min-h-0 flex-1 flex-col bg-muted/30 px-4 pt-3"
-          : "flex max-w-[calc(440px+1rem)] min-w-52 flex-1 basis-0 flex-col rounded-xl border border-transparent bg-muted/30 px-2 pt-2 transition-colors",
+          : "relative flex max-w-[calc(440px+1rem)] min-w-52 flex-1 basis-0 flex-col rounded-xl border border-transparent px-2 pt-2 transition-colors",
+        !inTab &&
+          "before:pointer-events-none before:absolute before:inset-y-0 before:-left-1.5 before:w-px before:bg-border-weak first:before:hidden",
         dropAllowed && "border-dashed border-muted-foreground/50",
         dropAllowed && isOver && "border-primary bg-primary/10",
       )}
     >
       {!inTab && (
-        <h2 className="flex shrink-0 items-center justify-between px-1.5 pt-1.5 pb-3 text-sm font-medium text-muted-foreground">
-          <Badge className={cn("border-transparent", COLUMN_TAG_CLASS[column])}>{column}</Badge>
-          <span className="tabular-nums">{cards.length}</span>
-        </h2>
+        <>
+          <h2 className="flex shrink-0 items-center justify-between text-sm font-medium text-muted-foreground">
+            <Badge
+              className={cn(
+                "h-6 rounded-md border-transparent px-2.5 has-data-[icon=inline-start]:pl-2",
+                COLUMN_TAG_CLASS[column],
+              )}
+            >
+              <ColumnIcon aria-hidden data-icon="inline-start" />
+              {column}
+            </Badge>
+            <span className="tabular-nums">{cards.length}</span>
+          </h2>
+          <div aria-hidden className="my-3 shrink-0 border-t border-border-weak" />
+        </>
       )}
       {/* The lane's own scroller; its side padding keeps card rings from clipping. */}
       <ul
@@ -690,13 +717,36 @@ export function KanbanCardBody({
   const arrived = useContext(ArrivedIdsContext).has(conversation.id);
   const repo = show.includes("repo") ? sessionRepoName(conversation) : null;
   const branch = useSessionBranch(conversation, show.includes("branch"));
-  const metaParts: { key: string; icon?: LucideIcon; value: ReactNode }[] = [];
-  if (show.includes("updated")) {
-    metaParts.push({
+  const environmentLabel = sessionLocationLabel(conversation, hostsById);
+  const EnvironmentIcon =
+    conversation.host_id && hostsById.get(conversation.host_id)?.sandbox_provider
+      ? MonitorCloudIcon
+      : LaptopIcon;
+  const metaParts: { key: string; icon?: LucideIcon; value: ReactNode }[] = [
+    {
       key: "updated",
       value: <SessionUpdatedLabel updatedAt={conversation.updated_at} />,
-    });
-  }
+    },
+    {
+      key: "harness",
+      value: (
+        <SessionHarnessIcon conversation={conversation} testId="kanban-card-harness" withFallback />
+      ),
+    },
+    {
+      key: "environment",
+      value: (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span role="img" aria-label={`${environmentLabel} environment`} className="flex">
+              <EnvironmentIcon aria-hidden className="size-3.5 shrink-0" />
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>{environmentLabel}</TooltipContent>
+        </Tooltip>
+      ),
+    },
+  ];
   if (nestedCount > 0) {
     metaParts.push({ key: "nested", icon: ListChevronsUpDownIcon, value: `${nestedCount} nested` });
   }
@@ -711,19 +761,12 @@ export function KanbanCardBody({
       ),
     });
   }
-  if (show.includes("environment")) {
-    metaParts.push({
-      key: "environment",
-      icon: LaptopIcon,
-      value: <SessionEnvironmentLabel conversation={conversation} hostsById={hostsById} />,
-    });
-  }
   if (repo !== null) metaParts.push({ key: "repo", icon: FolderGit2Icon, value: repo });
   if (branch !== null) metaParts.push({ key: "branch", icon: GitBranchIcon, value: branch });
   return (
     <div
       className={cn(
-        "flex flex-col gap-1.5 rounded-xl border border-border/60 bg-card p-3 text-ui text-foreground shadow-lg transition-[color,background-color,box-shadow] duration-700",
+        "flex flex-col gap-1.5 rounded-xl border border-border bg-card p-3 text-ui text-foreground shadow-[0_3px_5px_-3px_rgb(var(--ui-shadow-neutral-rgb)/0.1),0_6px_20px_-14px_rgb(var(--ui-shadow-neutral-rgb)/0.12)] transition-[color,background-color,box-shadow] duration-700",
         arrived && "border-primary/60 ring-2 ring-primary/20",
         className,
       )}
@@ -736,15 +779,6 @@ export function KanbanCardBody({
           reserveMenu === "always" && "pr-6",
         )}
       >
-        {show.includes("harness") && (
-          <span className="flex h-5 shrink-0 items-center">
-            <SessionHarnessIcon
-              conversation={conversation}
-              testId="kanban-card-harness"
-              withFallback
-            />
-          </span>
-        )}
         <span className="min-w-0 flex-1 truncate font-medium">
           {conversationDisplayLabel(conversation)}
         </span>
@@ -779,27 +813,26 @@ export function KanbanCardBody({
           )
         )}
       </div>
-      {(metaParts.length > 0 || reserveCornerAction) && (
-        <div
-          className={cn(
-            "mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm text-primary-cta",
-            reserveCornerAction && "min-h-4 pr-7",
-          )}
-        >
-          {metaParts.map(({ key, icon: Icon, value }, index) => (
-            <Fragment key={key}>
-              {index > 0 && <span aria-hidden>·</span>}
-              <span
-                data-testid={`kanban-card-${key}`}
-                className="flex max-w-full min-w-0 items-center gap-1"
-              >
-                {Icon && <Icon aria-hidden className="size-3.5 shrink-0" />}
-                <span className="truncate">{value}</span>
-              </span>
-            </Fragment>
-          ))}
-        </div>
-      )}
+      <div
+        data-testid="kanban-card-metadata"
+        className={cn(
+          "mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm text-muted-foreground",
+          reserveCornerAction && "min-h-4 pr-7",
+        )}
+      >
+        {metaParts.map(({ key, icon: Icon, value }, index) => (
+          <Fragment key={key}>
+            {index > 0 && key !== "environment" && <span aria-hidden>·</span>}
+            <span
+              data-testid={key === "harness" ? undefined : `kanban-card-${key}`}
+              className="flex max-w-full min-w-0 items-center gap-1"
+            >
+              {Icon && <Icon aria-hidden className="size-3.5 shrink-0" />}
+              <span className="truncate">{value}</span>
+            </span>
+          </Fragment>
+        ))}
+      </div>
     </div>
   );
 }

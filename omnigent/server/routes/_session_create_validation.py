@@ -65,7 +65,7 @@ async def resolve_project_session_create(
     """
     fields_set = set(body.model_fields_set)
     project_id = getattr(body, "project_id", None)
-    if "project_id" not in fields_set or project_id is None:
+    if project_id is None:
         if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
             raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
         return ProjectCreateResolution(body=body)
@@ -77,6 +77,12 @@ async def resolve_project_session_create(
     project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
     if project is None:
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+
+    if "project_id" not in fields_set:
+        # Scope-derived filing must not opt into saved launch defaults.
+        if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
+            raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+        return ProjectCreateResolution(body=body, project_id=project_id)
 
     # Nested agents inherit filing, while the composer or MCP chooses their placement.
     config = {} if getattr(body, "sibling_source_id", None) else project.config
