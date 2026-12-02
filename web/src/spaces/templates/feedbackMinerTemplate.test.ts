@@ -4,6 +4,7 @@ import { waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  applyRecordedDelta,
   FEEDBACK_MINER_GUIDE,
   FEEDBACK_MINER_HTML,
   FEEDBACK_MINER_MINER_SCHEMA,
@@ -592,25 +593,6 @@ describe("feedback miner template", () => {
     expect((document.querySelector("#resp-t1") as HTMLTextAreaElement).value).toBe(text);
   });
 
-  it("dismisses a theme from its card and lets it be tracked again", async () => {
-    const { load, writes, ready } = startMiner();
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({ miners: { m1: MINING }, themes: { th1: THEME } });
-    await waitFor(() => expect(button("Dismiss")).toBeDefined());
-    button("Dismiss")?.click();
-    await waitFor(() => expect(writes).toHaveLength(1));
-    expect(writes[0]).toMatchObject({
-      collection: "themes",
-      op: "replace",
-      id: "th1",
-      value: { status: "dismissed" },
-    });
-    await waitFor(() => expect(button("Track again")).toBeDefined());
-    button("Track again")?.click();
-    await waitFor(() => expect(writes).toHaveLength(2));
-    expect(writes[1]).toMatchObject({ value: { status: "tracking" } });
-  });
-
   it("adds a seed theme from the page as a proposed theme", async () => {
     const { load, writes, ready } = startMiner();
     await waitFor(() => expect(ready()).toBe(true));
@@ -797,12 +779,21 @@ describe("feedback miner template", () => {
     await waitFor(() => expect(button("Dismiss")?.disabled).toBe(false));
     button("Dismiss")?.click();
     await waitFor(() =>
-      expect(writes.at(-1)).toMatchObject({ collection: "themes", value: { status: "dismissed" } }),
+      expect(writes.at(-1)).toMatchObject({
+        collection: "themes",
+        op: "replace",
+        id: "th1",
+        value: { status: "dismissed" },
+      }),
     );
     await waitFor(() => expect(button("Track again")).toBeDefined());
     button("Track again")?.click();
     await waitFor(() =>
-      expect(writes.at(-1)).toMatchObject({ collection: "themes", value: { status: "tracking" } }),
+      expect(writes.at(-1)).toMatchObject({
+        collection: "themes",
+        id: "th1",
+        value: { status: "tracking" },
+      }),
     );
     expect(requests).toHaveLength(1);
   });
@@ -843,27 +834,40 @@ describe("feedback miner template", () => {
     expect(document.body.textContent).not.toContain("1 days");
   });
 
-  it("offers Resume for a copied running miner but not one owned by this space", async () => {
-    const { load, requests, ready } = startMiner();
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({ miners: { m1: { ...MINING, owner_space_id: "original-space" } } });
-    await waitFor(() => expect(button("Resume")).toBeDefined());
-    expect(button("Resume")?.disabled).toBe(false);
-    expect(document.body.textContent).toContain(
-      "Copied from another space. Resume continues the miner here.",
-    );
-    button("Resume")?.click();
-    expect(requests).toMatchObject([{ action: "control_mining", params: { command: "resume" } }]);
-  });
-
-  it("does not show copy adoption controls for a miner owned by this space", async () => {
-    const { load, ready } = startMiner();
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({ miners: { m1: { ...MINING, owner_space_id: "app1" } } });
-    await waitFor(() => expect(button("Pause")).toBeDefined());
-    expect(button("Resume")).toBeUndefined();
-    expect(document.body.textContent).not.toContain("Copied from another space");
-  });
+  it.each([
+    {
+      name: "a copied miner",
+      owner_space_id: "original-space",
+      copied: true,
+    },
+    {
+      name: "a miner owned by this space",
+      owner_space_id: "app1",
+      copied: false,
+    },
+  ])(
+    "shows adoption controls for $name only when it is copied",
+    async ({ owner_space_id, copied }) => {
+      const { load, requests, ready } = startMiner();
+      await waitFor(() => expect(ready()).toBe(true));
+      await load({ miners: { m1: { ...MINING, owner_space_id } } });
+      await waitFor(() => expect(button("Pause")).toBeDefined());
+      if (copied) {
+        expect(button("Resume")?.disabled).toBe(false);
+        expect(document.body.textContent).toContain(
+          "Copied from another space. Resume continues the miner here.",
+        );
+        button("Resume")?.click();
+        expect(requests).toMatchObject([
+          { action: "control_mining", params: { command: "resume" } },
+        ]);
+      } else {
+        expect(button("Resume")).toBeUndefined();
+        expect(document.body.textContent).not.toContain("Copied from another space");
+        expect(requests).toHaveLength(0);
+      }
+    },
+  );
 
   it("refuses to dismiss a theme that still has a waiting question, and hides a dismissed theme's question", async () => {
     const { load, requests, writes, ready } = startMiner();
@@ -949,6 +953,46 @@ describe("feedback miner revision", () => {
     for (const action of FEEDBACK_MINER_REVISION.actions ?? []) {
       expect(action.description.length).toBeLessThanOrEqual(2000);
     }
+  });
+
+  it("keeps page polling within the space bridge's request budget", () => {
+    // The bridge allows 240 requests per rolling minute and rejects excess with
+    // RESOURCE_EXHAUSTED. Worst case from this page's actual watch options: first-page polls
+    // for every collection, plus up to 9 continuation pages per walk, plus the kit's
+    // action-progress watches (one always-on, and one per 20 in-flight tracked actions; the
+    // interlocked controls bound in-flight answers, worst case here 40 tracked IDs).
+    const minute = 60000;
+    // The page reads one collection per COLLS entry; the first (the main record) polls fast.
+    const pollBlocks = [
+      ...FEEDBACK_MINER_HTML.matchAll(
+        /intervalMs: index === 0 \? (\d+) : (\d+),[\s\S]*?walkEveryMs: (\d+)/g,
+      ),
+    ].map((match) => ({
+      intervalMs: Number(match[1]),
+      slowIntervalMs: Number(match[2]),
+      walkEveryMs: Number(match[3]),
+    }));
+    expect(pollBlocks).toHaveLength(1);
+    const watchOptions = [
+      { intervalMs: pollBlocks[0].intervalMs, walkEveryMs: pollBlocks[0].walkEveryMs },
+      ...Array.from({ length: 4 }, () => ({
+        intervalMs: pollBlocks[0].slowIntervalMs,
+        walkEveryMs: pollBlocks[0].walkEveryMs,
+      })),
+    ];
+    const maxExtraPages = 9;
+    const collectionReads = watchOptions.reduce(
+      (sum, options) =>
+        sum + minute / options.intervalMs + (minute / options.walkEveryMs) * maxExtraPages,
+      0,
+    );
+    const progressWatches = minute / 4000 + Math.ceil(40 / 20) * (minute / 2500);
+    const worstCase = collectionReads + progressWatches;
+    expect(worstCase).toBeLessThanOrEqual(180);
+    // The main record stays on the fast poll; the rest are spaced out.
+    expect(watchOptions[0].intervalMs).toBe(3000);
+    for (const options of watchOptions.slice(1)) expect(options.intervalMs).toBe(6000);
+    for (const options of watchOptions) expect(options.walkEveryMs).toBe(60000);
   });
 
   it("uses only schema keywords the server accepts", () => {
@@ -1067,7 +1111,7 @@ describe("feedback miner revision", () => {
     expect(stallSection).toMatch(/sys_timer_set with `seconds` 3600, `repeat` true/);
     expect(stallSection).toMatch(/the loop session must not own it/);
     expect(stallSection).toMatch(/paused, stopped or done[^.]*cancel the timer/);
-    expect(guide).toMatch(/`cadence_s` in seconds, default 604800/);
+    expect(guide).toMatch(/`cadence_s` seconds, default 604800/);
     expect(guide).toMatch(/`cadence_timer_id`/);
     expect(guide).toMatch(/advance it only after a pass classifies the items it covers/);
     expect(actionText("start_mining")).toMatch(
@@ -1095,7 +1139,7 @@ describe("feedback miner revision", () => {
       FEEDBACK_MINER_MINER_SCHEMA_PROPERTIES.plan as { properties: Record<string, unknown> }
     ).properties;
     expect(plan.cadence_s).toEqual({ type: "number", minimum: 120, maximum: 1000000 });
-    expect(guide).toMatch(/between 120 and 1000000 \(the timer limit\)/);
+    expect(guide).toMatch(/1000000 \(the timer limit\)/);
     expect(actionText("start_mining")).toMatch(
       /refuses intervals under 120 seconds or above \n?1000000/,
     );
@@ -1111,7 +1155,7 @@ describe("feedback miner revision", () => {
       guide.indexOf("## Working in parallel"),
     );
     expect(promoting).toMatch(/draft the theme's `spec` as short markdown/);
-    expect(promoting).toMatch(/After Go the loop is the only writer of `themes`/);
+    expect(promoting).toMatch(/the loop is the only agent-side writer of `themes`/);
     expect(promoting).toMatch(
       /sends the theme ID, mode and note to the loop with sys_session_send/,
     );
@@ -1160,7 +1204,7 @@ describe("feedback miner revision", () => {
       /Never store or repeat a person's name, email, user ID, handle[^.]*or a verbatim private message/,
     );
     expect(guide).toMatch(/Strip personal data from every item/);
-    expect(guide).toMatch(/short paraphrased examples with source references/);
+    expect(guide).toMatch(/paraphrased examples with source references/);
     const actionText = (name: string) =>
       FEEDBACK_MINER_REVISION.actions?.find((action) => action.name === name)?.description ?? "";
     expect(actionText("evaluate_sources")).toMatch(/Follow the guide's privacy rule/);
@@ -1182,7 +1226,7 @@ describe("feedback miner revision", () => {
       /no `owner_session_id`[^.]*receiving space session handles this answer itself/,
     );
     expect(action).toMatch(/no owner or loop is required/i);
-    expect(action).toMatch(/pre-start without[\s\S]*params\.answer_id missing[^.]*do not act/i);
+    expect(action).toMatch(/For a pre-start[\s\S]*`params\.answer_id` is missing[^.]*do not act/i);
     expect(action).toMatch(/if Go set an owner[^.]*owner checks[^.]*loop/i);
     expect(action).toMatch(/task ID and answer to the loop session/);
     expect(action).toMatch(/loop relays it to the worker/);
@@ -1192,7 +1236,7 @@ describe("feedback miner revision", () => {
       /both timestamps are absent, require params\.question to match the question digest/i,
     );
     expect(action).toMatch(/Leave the task waiting, add nothing to it and report `done`/);
-    expect(action).toMatch(/ifVersion/);
+    expect(action).toMatch(/if_version/);
     expect(action).toMatch(/response\.answer_id equals params\.answer_id/);
     expect(action).toMatch(/That question was already answered/);
     expect(action).toMatch(/only the person who started the miner/i);
@@ -1233,11 +1277,11 @@ describe("feedback miner revision", () => {
     );
     expect(checking).toMatch(/readable through the MCP servers and tools connected here/);
     expect(checking).toMatch(/sample read return usable items/);
-    expect(checking).toMatch(/`readable` or `unavailable` with a one-line note and `checked_at`/);
+    expect(checking).toMatch(/`readable` or `unavailable` with a note and `checked_at`/);
     expect(checking).toMatch(/Name every unreadable source in the plan and `feasibility`/);
     expect(checking).toMatch(/mark it `skipped`/);
     expect(checking).toMatch(/If none is readable/);
-    expect(checking).toMatch(/do not invent items or read sources through unrelated means/);
+    expect(checking).toMatch(/do not invent items or read them through unrelated means/);
     expect(checking).toMatch(/Work read-only/);
     expect(evaluate).toMatch(/small sample read that returns usable items/);
     expect(evaluate).toMatch(/set its `check` verdict/);
@@ -1257,22 +1301,65 @@ describe("feedback miner revision", () => {
     expect(passing).toMatch(/theme cap/);
     expect(passing).toMatch(/never drop a counted mention to make room/);
     expect(passing).toMatch(/\{at, period, value\}/);
-    expect(passing).toMatch(/`trend` and `total`/);
+    expect(passing).toMatch(/Recompute `trend`/);
     expect(passing).toMatch(/at most 3 paraphrased `examples`/);
     expect(guide).toMatch(/a failed pass re-reads them/);
     expect(passing).toMatch(/A pass reads and writes records only/);
-    // Pass accounting and recovery are explicit.
+    // Pass accounting is idempotent: deltas are recorded before they are applied, each theme
+    // stamps the pass it last applied, and recovery re-applies recorded deltas only.
+    expect(passing).toMatch(/Each pass carries a fresh `pass_id`/);
+    expect(passing).toMatch(/record the pass's per-theme deltas on the miner as `pending_pass`/);
     expect(passing).toMatch(
-      /a later pass in the same period replaces it with the running sum, never a second entry/,
+      /a later pass in the same period adds its delta to the stored entry, never a second entry/,
     );
     expect(passing).toMatch(/A period with zero mentions still gets a 0 entry/);
     expect(passing).toMatch(
       /`total` is the independent all-time sum, unchanged when `counts` is compacted/,
     );
     expect(passing).toMatch(/compacted history is aggregated counts, not averages/);
-    expect(passing).toMatch(/A retried pass re-reads only what is still uncheckpointed/);
-    expect(passing).toMatch(/replacing the period entries it wrote before, never adding to them/);
-    expect(passing).toMatch(/recompute those entries from the re-read items/);
+    expect(passing).toMatch(/a theme already stamped with that `pass_id` is a no-op/);
+    expect(passing).toMatch(/only after every touched theme is stamped/);
+    expect(passing).toMatch(/recovery re-applies the recorded deltas/);
+    expect(passing).toMatch(/never deltas recomputed from re-read items/);
+    expect(passing).toMatch(/nothing changed; restart from the unchanged checkpoints/);
+  });
+
+  it("applies a recorded pass delta exactly once, so an interrupted pass keeps earlier counts", () => {
+    // The review's sequence: a pass records 10, a second records 2 (total 12) and dies before
+    // its checkpoint advances; recovery re-applies the recorded delta and must land on 12.
+    const theme = {
+      counts: [{ period: "W47", value: 10 }],
+      total: 10,
+      last_pass_id: "pass-1",
+    };
+    expect(applyRecordedDelta(theme, "pass-2", "W47", 2)).toBe("applied");
+    expect(theme.counts).toEqual([{ period: "W47", value: 12 }]);
+    expect(theme.total).toBe(12);
+
+    // Recovery of the interrupted pass is a no-op: the delta is already applied and stamped.
+    expect(applyRecordedDelta(theme, "pass-2", "W47", 2)).toBe("skipped");
+    expect(theme.counts).toEqual([{ period: "W47", value: 12 }]);
+    expect(theme.total).toBe(12);
+
+    // A pass that died before stamping re-applies its recorded delta once, then is idempotent.
+    const crashed = {
+      counts: [{ period: "W47", value: 10 }],
+      total: 10,
+      last_pass_id: "pass-1",
+    };
+    expect(applyRecordedDelta(crashed, "pass-2", "W47", 2)).toBe("applied");
+    expect(applyRecordedDelta(crashed, "pass-2", "W47", 2)).toBe("skipped");
+    expect(crashed.counts).toEqual([{ period: "W47", value: 12 }]);
+    expect(crashed.total).toBe(12);
+
+    // A new period gets its own entry, and zero-mention passes still record a 0.
+    expect(applyRecordedDelta(crashed, "pass-3", "W48", 4)).toBe("applied");
+    expect(crashed.counts).toEqual([
+      { period: "W47", value: 12 },
+      { period: "W48", value: 4 },
+    ]);
+    expect(applyRecordedDelta(crashed, "pass-4", "W48", 0)).toBe("applied");
+    expect(crashed.counts.at(-1)).toEqual({ period: "W48", value: 4 });
   });
 });
 

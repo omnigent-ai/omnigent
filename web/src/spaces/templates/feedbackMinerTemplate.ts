@@ -106,6 +106,23 @@ export const FEEDBACK_MINER_MINER_SCHEMA = {
     owner_space_id: text(100),
     cadence_timer_id: id(100),
     stall_timer_id: id(100),
+    pending_pass: {
+      type: "object",
+      additionalProperties: false,
+      required: ["pass_id", "deltas"],
+      properties: {
+        pass_id: id(100),
+        deltas: list(
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["theme_id", "delta"],
+            properties: { theme_id: id(100), delta: number },
+          },
+          24,
+        ),
+      },
+    },
     updated_at: time,
   },
 };
@@ -192,6 +209,7 @@ export const FEEDBACK_MINER_THEME_SCHEMA = {
     ),
     spec: text(12000),
     target: text(4000),
+    last_pass_id: id(100),
     updated_at: time,
   },
 };
@@ -237,6 +255,29 @@ export const FEEDBACK_MINER_TASK_SCHEMA = {
     updated_at: time,
   },
 };
+
+// The pass-accounting algorithm the guide specifies, as an executable reference: applying a
+// pass's recorded delta twice is a no-op, and recovery re-applies the recorded delta only, so
+// an interrupted pass never double-counts or loses earlier contributions.
+export interface PassAccountingTheme {
+  counts: { period: string; value: number }[];
+  total: number;
+  last_pass_id?: string;
+}
+export function applyRecordedDelta(
+  theme: PassAccountingTheme,
+  passId: string,
+  period: string,
+  delta: number,
+): "applied" | "skipped" {
+  if (theme.last_pass_id === passId) return "skipped";
+  const entry = theme.counts.find((count) => count.period === period);
+  if (entry) entry.value += delta;
+  else theme.counts.push({ period, value: delta });
+  theme.total += delta;
+  theme.last_pass_id = passId;
+  return "applied";
+}
 
 const PAGE_STYLE = `
 :root {
@@ -618,7 +659,16 @@ const PAGE_SCRIPT = `
     pagination.watchEveryPage(collection, (items, complete) => {
       applySnapshot(name, items, complete);
       if (!loaded.__first && COLLS.every((n) => loaded[n])) { loaded.__first = true; scheduleRender(); }
-    }, { intervalMs: 3000, limit: 100, walkEveryMs: 12000, walkDelayMs: index * 300 });
+    }, {
+      // Fits the bridge's 240-requests-per-minute budget with the progress watches: the main
+      // record stays on the fast poll, other collections poll at 6 s, and continuation walks
+      // run at most once a minute (about 168 requests per minute at the worst case; see the
+      // template test that computes it).
+      intervalMs: index === 0 ? 3000 : 6000,
+      limit: 100,
+      walkEveryMs: 60000,
+      walkDelayMs: index * 300,
+    });
   });
 
   const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
@@ -1456,42 +1506,42 @@ ${PAGE_BODY}
 export const FEEDBACK_MINER_GUIDE = [
   "# Feedback miner",
   "",
-  "One product area per Feedback miner. Name the area and its feedback sources, check the sources work, plan the pass, then mine on a schedule: group new feedback into themes and track each theme's count over time.",
+  "One product area per Feedback miner. Name the area and its feedback sources, check the sources work, plan the pass, then mine on a schedule: group feedback into themes and track each theme's count.",
   "",
   "## Single-owner mining",
   "",
-  "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles answers itself. `start_mining` conditionally sets `mining`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the miner or answer its tasks. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers; only the owner may replace its ended loop.",
+  "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles answers itself. `start_mining` conditionally sets `mining`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the miner or answer its tasks. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers.",
   "",
-  "This is agent-side guidance, not server-enforced: another editor's page records their answer briefly, and a page write after cleanup can remain. On refusal, remove a response only if its nonempty `response.answer_id` equals `params.answer_id`; use sys_space_records with `if_version`, re-read on conflict, and leave other responses alone. Report `done` that only the person who started the miner can answer from their own space session.",
+  "This is agent-side guidance, not server-enforced: a page write after cleanup can remain. On refusal, remove a response only if its nonempty `response.answer_id` equals `params.answer_id`; use sys_space_records with `if_version`, re-reading on conflict and leaving other responses alone. Report `done` that only the person who started the miner can answer from their own space session.",
   "",
-  "If `owner_space_id` is set and differs from this space's ID, this miner was copied. Adopt it before handling an action: never message the source's loop; clear `cadence_timer_id` and `stall_timer_id` without sys_timer_cancel. First repair copied tasks with `if_version`: clear their source `session_id`; return `running` tasks to `todo` with a note, and make a task waiting on a pull request `blocked` with options: drive it here, or leave it to the original miner. For a new question, clear the old response and set a new `asked_at`. Then set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, and if it was `mining`, set `paused` with agent `feedback` and `status_note` that Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space a non-owner must still refuse. Missing `owner_space_id` alone is not proof of a copy. Resume starts this space's loop and timers; Pause or Stop need no source loop. For an answer without a local loop, the owner starts a paused loop and relays the answer; it must not resume work until asked.",
+  "If `owner_space_id` is set and differs from this space's ID, this miner was copied. Adopt it before handling an action: never message the source's loop; clear `cadence_timer_id` and `stall_timer_id` without sys_timer_cancel. First repair copied tasks with `if_version`: clear their source `session_id`; return `running` tasks to `todo` with a note, and make a task waiting on a pull request `blocked` with options: drive it here or leave it to the original miner. For a new question, clear the old response and set a new `asked_at`. Then set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`; if it was `mining`, set `paused` with agent `feedback` and `status_note` that Resume continues here. Re-read on conflict; if another session claimed it, stop; in the same space a non-owner must still refuse. Missing `owner_space_id` alone is not proof of a copy. Resume starts this space's loop and timers; Pause or Stop need no source loop. For an answer without a local loop, the owner starts a paused loop and relays the answer without resuming work.",
   "",
   "## Privacy",
   "",
-  "Records, tasks, specs, targets and the page carry only theme summaries, counts, and short paraphrased examples with source references. Never store or repeat a person's name, email, user ID, handle, or a verbatim private message; refer to sources in aggregate (a ticket from last week). Strip personal data from every item before writing it; a spec or Hill climber target follows the same rule. The rule covers feedback authors and the people who appear in the sources, not this space's own viewers, whose display name the page itself records in a response's `by`.",
+  "Records, tasks, specs, targets and the page carry only theme summaries, counts, and paraphrased examples with source references. Never store or repeat a person's name, email, user ID, handle, or a verbatim private message; refer to sources in aggregate (a ticket from last week). Strip personal data from every item, including specs and targets. The rule covers feedback authors and the people in the sources, not this space's own viewers, whose display name the page records in `by`.",
   "",
   "## Flow",
   "",
-  '1. No `miners` record yet: the page asks what to listen to; `scan_sessions` fills `suggestions`, the person picks one ("Mine this") or names their own area, and the page creates the single `miners` record (stage `new`) and requests `evaluate_sources`.',
+  '1. No `miners` record yet: the page asks what to listen to; `scan_sessions` fills `suggestions`, the person picks one ("Mine this") or names their own area; the page creates the single `miners` record (stage `new`), requesting `evaluate_sources`.',
   "2. `evaluate_sources`: `evaluating`, then `planned` or `not_feasible`.",
-  "3. `planned`: the person sends feedback (`revise_plan`) or says go (`start_mining`). A planning action that arrives after Go refuses without changing anything: report `done` that the miner is already running; pause or stop it first. Re-check the stage after any conditional-write conflict before retrying.",
-  "4. `mining`, `paused` and `done` change through `control_mining`; `mine_once` runs one pass between scheduled ones.",
+  "3. `planned`: the person sends feedback (`revise_plan`) or says go (`start_mining`). A planning action arriving after Go refuses without changing anything: report `done` that the miner is already running; pause or stop it first, re-checking the stage after any write conflict.",
+  "4. `mining`, `paused` and `done` change through `control_mining`; `mine_once` runs a pass between scheduled ones.",
   "",
-  'Before go, the person can discard the area ("Pick a different area"). The page deletes the `miners` record with its sources, themes and tasks, and sets the picked suggestion back to `saved` (or `not_feasible`). Any action about the old area is moot: report it done plainly.',
+  'Before go, the person can discard the area ("Pick a different area"); the page deletes the `miners` record with its sources, themes and tasks, resets the picked suggestion to `saved` (or `not_feasible`), and any action about the old area is moot: report it done plainly.',
   "",
   "## Checking the sources",
   "",
-  "Work read-only. For each source the person named (or ones you propose), create a `sources` record with kind, location, tools and filters. Check it: readable through the MCP servers and tools connected here, and does a small sample read return usable items? Set `check`: `readable` or `unavailable` with a one-line note and `checked_at`. Name every unreadable source in the plan and `feasibility`; mark it `skipped`. If none is readable, fill `unblockers` (which tool to connect, exact names) and set stage `not_feasible`; do not invent items or read sources through unrelated means.",
+  "Work read-only. For each source the person named (or ones you propose), create a `sources` record with kind, location, tools and filters. Check it: readable through the MCP servers and tools connected here, and does a small sample read return usable items? Set `check`: `readable` or `unavailable` with a note and `checked_at`. Name every unreadable source in the plan and `feasibility`; mark it `skipped`. If none is readable, fill `unblockers` (which tool to connect, exact names) and set stage `not_feasible`; do not invent items or read them through unrelated means.",
   "",
-  'On the first evaluation, while the space is still named "Feedback miner", rename it to "Feedback miner: <area>" with `sys_space_rename` (area part under 60 characters); keep any other name.',
+
   "",
   "## Collections",
   "",
-  "- `miners`: at most one record (rule `one_miner`); this is the miner. `sources_hint` (draft sources from a picked suggestion), `feasibility` (the per-source checks), `plan` (summary, markdown, `cadence_s` in seconds, default 604800 weekly, between 120 and 1000000 (the timer limit); `max_themes`, default 24; `filters`; revision), `feedback` (the conversation: feedback, go and context from the person, agent from you; keep at most 50, dropping the oldest or shortening the newest to fit 26,624 UTF-8 bytes; the 30,720-byte guard keeps room for metadata), `evidence` (motivating sessions), `status_note` (a one-line live status by the controls), `owner_session_id` and `owner_space_id`, and the `cadence_timer_id` and `stall_timer_id` timers (see Checking for stalls).",
-  "- `suggestions`: candidate areas from `scan_sessions` (title, description, draft sources, evidence). Set `status` explicitly: `open`, `picked`, `dismissed`, `not_feasible` (picked then discarded), or `saved` (not counted as open). At most 30 open and 100 total, each within 26,624 bytes; before scanning, delete the oldest dismissed as needed, retaining the rest for deduplication.",
+  "- `miners`: at most one record (rule `one_miner`); this is the miner. `sources_hint` (draft sources from a suggestion), `feasibility` (the per-source checks), `plan` (summary, markdown, `cadence_s` seconds, default 604800 weekly, 120-1000000 (the timer limit); `max_themes`, default 24; `filters`; revision), `feedback` (the conversation: feedback, go and context from the person, agent from you; keep at most 50, dropping the oldest or shortening the newest to fit 26,624 UTF-8 bytes; the 30,720-byte guard keeps room for metadata), `evidence` (motivating sessions), `status_note` (a one-line live status by the controls), `owner_session_id` and `owner_space_id`, and the `cadence_timer_id` and `stall_timer_id` timers (see stalls).",
+  "- `suggestions`: candidate areas from `scan_sessions` (title, description, draft sources, evidence). Set `status` explicitly: `open`, `picked`, `dismissed`, `not_feasible` (picked then discarded), or `saved` (not open). At most 30 open and 100 total, each within 26,624 bytes; before scanning, delete the oldest dismissed as needed, retaining the rest for deduplication.",
   "- `sources`: one per feedback source. `kind` is `support_tickets`, `issue_tracker`, `chat_channel`, `usage_data`, `survey` or `other`; `location` and `tools` say where and what reads it. `checkpoint` is its own resume point (a timestamp or cursor); advance it only after a pass classifies the items it covers, so a failed pass re-reads them. `items_seen` and `last_pass` summarize the last pass; `status` is `active` or `skipped`.",
-  "- `themes`: one record per theme. Status `tracking` (counted by the cap), `proposed` (found in a pass or added on the page), `promoted_spec`, `promoted_target`, or `dismissed`. `counts` holds one entry per period `{at, period, value}` (a short `period` label, e.g. a week), at most 52; `total` is the all-time sum and `trend` is `new`, `rising`, `steady` or `falling`. `examples` holds at most 10 short paraphrased references `{source, ref, note}`. Keep each record within 26,624 bytes. The page refuses to dismiss a theme with linked unanswered tasks; `respond_to_task` refuses answers for a dismissed theme's tasks, and the loop retires its open work as `skipped`.",
-  "- `tasks`: concrete work items. Kind `check_source`, `mine`, `analyze`, `draft_spec`, `write_target`, `review` or `other`. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Keep each task at most 20,480 UTF-8 bytes before its response and 26,624 after; shorten old details first. Link one to its theme with `theme_id` where it applies, and set `session_id` to the working session so the person can open it.",
+  "- `themes`: one record per theme. Status `tracking` (counted by the cap), `proposed` (found in a pass or added on the page), `promoted_spec`, `promoted_target`, or `dismissed`. `counts` holds one entry per period `{at, period, value}` (a short `period` label, e.g. a week), at most 52; `total` is the all-time sum and `trend` is `new`, `rising`, `steady` or `falling`. `examples` holds at most 10 short paraphrased references `{source, ref, note}`. Keep each record within 26,624 bytes. The page refuses to dismiss a theme with linked unanswered tasks; `respond_to_task` refuses answers for a dismissed theme's tasks; the loop retires its open work as `skipped`.",
+  "- `tasks`: concrete work items. Kind `check_source`, `mine`, `analyze`, `draft_spec`, `write_target`, `review` or `other`. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Keep each task at most 20,480 UTF-8 bytes before its response and 26,624 after; shorten old details first. Link one to its theme with `theme_id` where it applies, and set `session_id` to the working session.",
   "",
   "In `sources`, `themes` and `tasks`, `miner_id` is always the ID of the one `miners` record.",
   "",
@@ -1506,19 +1556,19 @@ export const FEEDBACK_MINER_GUIDE = [
   "",
   "1. One pass at a time: if a pass task is still running, do not start another.",
   "2. For each `active` source, read items newer than its `checkpoint`, bounded to a sample per pass (the plan's filters apply). Skip `skipped` sources; say so in the result.",
-  "3. Classify each item into an existing theme, or create a new one (status `proposed`) when at least two items agree and no theme covers them. Merge near-duplicates into the older theme. Stay within the plan's theme cap: promote or dismiss before adding past it, and never drop a counted mention to make room.",
-  "4. Update each touched theme. `counts` holds one entry per period: the first pass in a period creates its `{at, period, value}` entry, and a later pass in the same period replaces it with the running sum, never a second entry. A period with zero mentions still gets a 0 entry, so the trend falls. Recompute `trend` and `total`; `total` is the independent all-time sum, unchanged when `counts` is compacted. Past 52 entries, merge the oldest adjacent periods into one entry holding their summed value: compacted history is aggregated counts, not averages. Refresh at most 3 paraphrased `examples` with references, stripped of personal data.",
-  "5. A retried pass re-reads only what is still uncheckpointed and reconciles by replacing the period entries it wrote before, never adding to them; if a pass died after writing counts but before advancing checkpoints, recompute those entries from the re-read items. Then advance each source's `checkpoint`, set `items_seen` and `last_pass`, and mark the pass task `done` (themes touched, new themes).",
-  "6. Keep `status_note` current (for example, the last pass's date and the counts). A pass reads and writes records only; it never changes code, opens tickets, or messages anyone.",
+  "3. Classify each item into an existing theme, or create a new one (status `proposed`) when at least two items agree and no theme covers them; merge near-duplicates into the older theme. Stay within the plan's theme cap: promote or dismiss before adding past it, and never drop a counted mention to make room.",
+  "4. Apply counts idempotently. Each pass carries a fresh `pass_id`. Before writing counts, record the pass's per-theme deltas on the miner as `pending_pass`: `pass_id` plus one `{theme_id, delta}` per touched theme. Then one conditional write per touched theme adds its recorded delta to the theme's period entry and `total`, and stamps `last_pass_id` with the `pass_id`; a theme already stamped with that `pass_id` is a no-op, so a retried apply never double-counts. `counts` holds one entry per period `{at, period, value}`: the first pass in a period creates it, a later pass in the same period adds its delta to the stored entry, never a second entry. A period with zero mentions still gets a 0 entry, so the trend falls. Recompute `trend`; `total` is the independent all-time sum, unchanged when `counts` is compacted. Past 52 entries, merge the oldest adjacent periods into one entry holding their summed value: compacted history is aggregated counts, not averages. Refresh at most 3 paraphrased `examples` with references, stripped of personal data.",
+  "5. Recovery and checkpoints. If a pass dies after recording `pending_pass`, recovery re-applies the recorded deltas — never deltas recomputed from re-read items — so earlier passes stand and the interrupted pass applies exactly once. If it dies before recording, nothing changed; restart from the unchanged checkpoints. Advance each source's `checkpoint` (and set `items_seen`, `last_pass`, mark the pass task `done`) only after every touched theme is stamped; a lagging source re-reads its items harmlessly, because recorded deltas apply once. Clear `pending_pass` then.",
+  "6. Keep `status_note` current (the last pass's date and the counts). A pass reads and writes records only; it never changes code, opens tickets, or messages anyone.",
   "",
   "## Promoting a theme",
   "",
-  "The theme cards send `promote_theme` with `theme_id` and `mode`. After Go the loop is the only writer of `themes`: the space session verifies ownership, sends the theme ID, mode and note to the loop with sys_session_send, and the loop does the rest. Before Go there is no loop; the receiving session does this itself.",
+  "Theme cards send `promote_theme` with `theme_id` and `mode`. After Go the loop is the only agent-side writer of `themes`: the space session verifies ownership and sends the theme ID, mode and note to the loop with sys_session_send. Before Go there is no loop; the receiving session acts itself.",
   "",
-  "- **Spec** (`mode` `spec`): draft the theme's `spec` as short markdown: problem, proposal, evidence (counts and sources). Open a pull request containing it, create a `draft_spec` task with its link and state, and drive the PR through review and CI to merge-ready; not done when opened. Set the theme's status `promoted_spec`.",
-  "- **Hill climber target** (`mode` `target`): write the theme's `target` as a ready-to-use description the person can paste into a Hill climber space: the metric to improve, its direction, how to measure it, a reasonable target, and the evidence for climbing it. Do not write into another space or start a climb there; deliver text the person pastes. Set the theme's status `promoted_target`.",
+  "- **Spec** (`mode` `spec`): draft the theme's `spec` as short markdown: problem, proposal, evidence (counts and sources). Open a pull request containing it, create a `draft_spec` task with its link, and drive the PR through review and CI to merge-ready; not done when opened. Set the theme's status `promoted_spec`.",
+  "- **Hill climber target** (`mode` `target`): write the theme's `target` as a ready-to-use description the person can paste into a Hill climber space: the metric to improve, its direction, how to measure it, a reasonable target, and the evidence for climbing it. Do not write into another space or start a climb there; deliver text the person pastes and set the theme's status `promoted_target`.",
   "",
-  "Merging the spec PR, deploying, or anything touching shared, staging or production systems waits for approval through a `needs_approval` task; both destinations follow the privacy rule. Promoted themes free a tracking slot but stay for reference; when full, trim the oldest dismissed, then the oldest promoted not kept elsewhere.",
+  "Merging the spec PR, deploying, or anything touching shared, staging or production systems waits for approval through a `needs_approval` task; both follow the privacy rule. Promoted themes free a tracking slot but stay for reference; when full, trim the oldest dismissed, then the oldest promoted.",
   "",
   ...workingInParallelGuide({
     coordinator: "loop",
@@ -1547,7 +1597,7 @@ export const FEEDBACK_MINER_GUIDE = [
   "- Read a record before replacing it, and retry on a conflict.",
   "- `themes.counts` holds at most 52 periods and the whole serialized UTF-8 theme record must fit within 26,624 bytes, leaving room in the 30,720-byte rule guard.",
   '- The page\'s "See an example miner" view and the template preview show made-up data; they never write records.',
-  "- Write for a reader: short, specific summaries; no personal data or internal IDs in them.",
+  "- Write for a reader: short, specific summaries; no personal data or internal IDs.",
 ].join("\n");
 
 export const FEEDBACK_MINER_REVISION: CreateSpaceRevisionRequest = {
@@ -1761,12 +1811,12 @@ export const FEEDBACK_MINER_REVISION: CreateSpaceRevisionRequest = {
         "only the person who started the miner can answer. Otherwise reject if params has asked_at but the task does not, " +
         "or the task has asked_at but params does not; also reject if both asked_at values differ or a supplied " +
         "question digest differs. When both timestamps are absent, require params.question to match the question " +
-        "digest in the guide. Leave the task waiting, add nothing to it and report `done`. Pre-start without " +
-        "params.answer_id missing, do not act. If the task waits without a response, write decision, text and " +
-        "answer_id via sys_space_records with `if_version` (SDK `ifVersion`); re-read on conflict. Act only if nonempty response.answer_id equals params.answer_id, or after Go a legacy response " +
+        "digest in the guide. Leave the task waiting, add nothing to it and report `done`. For a pre-start " +
+        "answer, if `params.answer_id` is missing, do not act. If the task waits without a response, write decision, text and " +
+        "answer_id via sys_space_records with `if_version`; re-read on conflict. Act only if nonempty response.answer_id equals params.answer_id, or after Go a legacy response " +
         "has no answer_id and its decision and text match. Otherwise report `done`: 'That question was already answered.' " +
         "Re-read the miner; if Go set an owner, apply the owner checks and loop path. For pre-start " +
-        "apply the answer to the source check or the plan, bump its revision if changed, then move the task on; do not " +
+        "apply the answer to the source check or plan, bump its revision if changed, and move the task on; do not " +
         "start mining. After Go send the task ID and answer to the loop session with sys_session_send, including " +
         "asked_at, question and answer_id; the loop relays it to the worker. Do not send directly to the " +
         "task's session. If sending says it is not this session's child, apply the same ID-only cleanup and report.",
