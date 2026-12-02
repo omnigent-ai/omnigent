@@ -20,7 +20,8 @@ _logger = logging.getLogger(__name__)
 FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
 # Features made unconditional; leftover names or ``-name`` kill switches are ignored.
-_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui"})
+# ``gadgets`` was renamed to ``spaces``; the old name never enables anything.
+_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "gadgets"})
 
 
 class Feature(StrEnum):

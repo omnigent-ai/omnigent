@@ -174,7 +174,15 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     )
 
 
-@pytest.mark.parametrize("override", ["custom_agents_settings_ui", "-custom_agents_settings_ui"])
+@pytest.mark.parametrize(
+    "override",
+    [
+        "custom_agents_settings_ui",
+        "-custom_agents_settings_ui",
+        "gadgets",
+        "-gadgets",
+    ],
+)
 def test_retired_feature_is_ignored_with_warning(
     override: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -183,6 +191,21 @@ def test_retired_feature_is_ignored_with_warning(
 
     assert flags == resolve_feature_flags({FEATURES_ENV_VAR: "usage_page"})
     assert f"{override} has been retired" in caplog.text
+
+
+def test_retired_gadgets_flag_never_touches_spaces(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The retired name neither enables nor disables ``spaces``."""
+    with caplog.at_level(logging.WARNING):
+        enabled = resolve_feature_flags({FEATURES_ENV_VAR: "gadgets,spaces"})
+        disabled = resolve_feature_flags({FEATURES_ENV_VAR: "spaces,-gadgets"})
+
+    assert enabled.enabled(Feature.SPACES)
+    assert disabled.enabled(Feature.SPACES)
+    assert not resolve_feature_flags({FEATURES_ENV_VAR: "gadgets"}).enabled(Feature.SPACES)
+    assert "gadgets has been retired" in caplog.text
+    assert "-gadgets has been retired" in caplog.text
 
 
 def test_removed_harness_install_variable_fails_with_migration_hint() -> None:
