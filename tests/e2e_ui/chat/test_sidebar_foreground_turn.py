@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
@@ -11,7 +13,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from tests._helpers.polling import poll_until
-from tests.e2e_ui.conftest import configure_mock_llm
+from tests.e2e_ui.conftest import configure_mock_llm, native_claude_mock_session_context
 from tests.e2e_ui.messages.test_message_render_parity import _ensure_chat_view, _send
 from tests.e2e_ui.messages.test_native_claude_render_parity import (
     _open_terminal_view,
@@ -21,16 +23,37 @@ from tests.e2e_ui.messages.test_native_claude_render_parity import (
 from tests.e2e_ui.sessions._sidebar_helpers import patch_session
 
 
+@pytest.fixture
+def sidebar_claude_session(
+    request: pytest.FixtureRequest,
+    live_server: str,
+    mock_llm_server_url: str,
+    tmp_path_factory: pytest.TempPathFactory,
+    claude_managed_settings: None,
+) -> Iterator[tuple[str, str]]:
+    """Use scripted inference by default, with an explicit live lane for managed Claude."""
+    if os.environ.get("OMNIGENT_E2E_LIVE_CLAUDE") == "1":
+        yield request.getfixturevalue("native_claude_session")
+        return
+    with native_claude_mock_session_context(
+        live_server,
+        mock_llm_server_url,
+        tmp_path_factory,
+        terminal_launch_args=["--allowedTools", "Bash"],
+    ) as session:
+        yield session
+
+
 @pytest.mark.timeout(300)
 def test_foreground_turn_with_background_shell(
     page: Page,
-    native_claude_session: tuple[str, str],
+    sidebar_claude_session: tuple[str, str],
     seeded_session: tuple[str, str],
     mock_llm_server_url: str,
     tmp_path: Path,
 ) -> None:
     """An observing window shows a spinner as soon as the chat reports a turn."""
-    base_url, session_id = native_claude_session
+    base_url, session_id = sidebar_claude_session
     project = (
         httpx.post(f"{base_url}/v1/projects", json={"name": session_id}).raise_for_status().json()
     )

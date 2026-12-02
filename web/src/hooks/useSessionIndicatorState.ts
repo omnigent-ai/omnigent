@@ -65,13 +65,15 @@ export function useSessionIndicatorState(
     (s) => s.conversationId === conversation.id && s.sessionStatus === "running",
   );
   // A send waking the session shows its startup spinner over background work.
-  const sessionState: SessionState | null =
-    badgeState?.kind === "awaiting" || (badgeState?.kind === "running" && !badgeState.background)
-      ? badgeState
-      : badgeState?.kind === "running" && foregroundActive
-        ? { kind: "running" }
-        : isStartingUp
-          ? { kind: "starting" }
-          : badgeState;
+  let sessionState = badgeState;
+  if (badgeState?.kind === "running" && badgeState.background && foregroundActive) {
+    sessionState = { kind: "running" };
+  } else if (
+    isStartingUp &&
+    badgeState?.kind !== "awaiting" &&
+    (badgeState?.kind !== "running" || badgeState.background)
+  ) {
+    sessionState = { kind: "starting" };
+  }
   return { sessionState, unread, hasUnseenMessages, isMuted };
 }
