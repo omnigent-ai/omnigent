@@ -38,13 +38,17 @@ _install-omnidev:
 _check-omnidev:
     command -v omnidev >/dev/null 2>&1
 
-# Reinstall when this checkout's omnidev source (committed tree plus local edits) differs from the last install's.
+# Reinstall when this checkout's omnidev source (committed tree, local edits, untracked files) differs
+# from the last install's, or when the binary was replaced since (e.g. a manual `cargo install`).
 _ensure-omnidev:
     #!/usr/bin/env bash
     set -euo pipefail
-    source_id=$({ git rev-parse HEAD:dev/omnidev && git diff HEAD -- dev/omnidev; } | git hash-object --stdin) || source_id=unknown
+    source_id=$({ git rev-parse HEAD:dev/omnidev && git diff HEAD -- dev/omnidev \
+        && git ls-files --others --exclude-standard -- dev/omnidev | git hash-object --stdin-paths; } \
+        | git hash-object --stdin) || source_id=unknown
     stamp="${XDG_CACHE_HOME:-$HOME/.cache}/omnidev/installed-source"
-    if command -v omnidev >/dev/null 2>&1 && [ "$(cat "$stamp" 2>/dev/null)" = "$source_id" ]; then exit 0; fi
+    if binary=$(command -v omnidev) && [ "$(cat "$stamp" 2>/dev/null)" = "$source_id" ] \
+        && [ ! "$binary" -nt "$stamp" ]; then exit 0; fi
     echo "omnidev is missing or was built from different source; reinstalling…"
     just _install-omnidev
     mkdir -p "$(dirname "$stamp")" && echo "$source_id" > "$stamp"
