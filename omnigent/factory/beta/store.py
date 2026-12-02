@@ -95,8 +95,6 @@ BACKOFF_MAX_SECONDS = 3_600
 #: Dead letters one project keeps, and for how long.
 DEAD_LETTER_CAP = 1_000
 DEAD_LETTER_TTL_DAYS = 7
-#: Events of streams no longer registered are purged after this many days.
-UNKNOWN_STREAM_TTL_DAYS = 90
 #: Most projects one deleted-project page checks.
 SWEEP_PAGE_MAX = 100
 
@@ -776,18 +774,18 @@ class SqlAlchemyBetaFactoryStore:
     def purge_steps(self) -> list[Callable[[], int]]:
         """The purge's steps; each call deletes up to :data:`DELETE_BATCH` expired rows.
 
-        Expired documents first, then each stream's events past its TTL, then any
-        event past the longest TTL. Each runs across workspaces over a purge index, so
-        its lease must sit in one fixed workspace, ``DEFAULT_WORKSPACE_ID`` (0), for
-        every pod to contend for it; :func:`~omnigent.factory.beta.workers.run_purge`
-        takes it there. Not gated: retention runs while Factory is off.
+        Expired documents first, then each registered stream's events past its TTL,
+        one stream per step. Each runs across workspaces over a purge index, so its
+        lease must sit in one fixed workspace, ``DEFAULT_WORKSPACE_ID`` (0), for every
+        pod to contend for it; :func:`~omnigent.factory.beta.workers.run_purge` takes it
+        there. Not gated: retention runs while Factory is off.
         """
-        streams = list(EVENT_STREAMS.values())
-        longest = max([UNKNOWN_STREAM_TTL_DAYS, *(stream.ttl_days for stream in streams)])
         return [
             self._purge_documents,
-            *(partial(self._purge_events, stream.code, stream.ttl_days) for stream in streams),
-            partial(self._purge_events, None, longest),
+            *(
+                partial(self._purge_events, stream.code, stream.ttl_days)
+                for stream in EVENT_STREAMS.values()
+            ),
         ]
 
     def _purge_documents(self) -> int:
@@ -819,15 +817,18 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("purge_documents", write)
 
-    def _purge_events(self, stream: int | None, ttl_days: int) -> int:
-        """Delete a batch of events older than *ttl_days*, of one stream or of any."""
+    def _purge_events(self, stream: int, ttl_days: int) -> int:
+        """Delete a batch of one stream's events older than *ttl_days*."""
         events = SqlBetaFactoryEvent
         key = (events.day, events.workspace_id, events.project_id, events.stream, events.id)
-        batch = select(*key).prefix_with(_HINT, dialect="mysql")
-        batch = batch.where(events.day < day_of(self._clock()) - ttl_days)
-        if stream is not None:
-            batch = batch.where(events.stream == stream)
-        batch = batch.order_by(*key).limit(DELETE_BATCH)
+        batch = (
+            select(*key)
+            .prefix_with(_HINT, dialect="mysql")
+            .where(events.stream == stream, events.day < day_of(self._clock()) - ttl_days)
+            # The stream-led purge index's order within one stream.
+            .order_by(events.day, events.workspace_id, events.project_id, events.id)
+            .limit(DELETE_BATCH)
+        )
 
         def write(session: Session) -> int:
             rows = [tuple(row) for row in session.execute(batch)]
