@@ -1,9 +1,7 @@
-"""The gate every Factory route passes: the caller's flag, the project, its opt-in, a level.
+"""Gate Factory routes by the project owner's flag, opt-in and the caller's grant.
 
-Each check runs only after the one before it passes, so a request where Factory is off
-for the caller runs no query, and one for a project that hasn't turned Factory on reads
-only the project row. Either way the route answers 404, as it would if Factory didn't
-exist, and so does a caller with no access to the project.
+A globally disabled Factory runs no query. Otherwise the project row identifies the
+owner before any Factory data is read. Shared visitors do not need their own opt-in.
 """
 
 from __future__ import annotations
@@ -72,8 +70,16 @@ def not_found() -> OmnigentError:
     return OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
 
 
+def available_factory(request: Request) -> FactoryRuntime:
+    """The server's Factory unless globally disabled. Runs no query."""
+    factory: FactoryRuntime | None = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.may_be_enabled():
+        raise not_found()
+    return factory
+
+
 def factory_for(request: Request, user_id: str | None) -> FactoryRuntime:
-    """The server's Factory when it's on for *user_id*. Runs no query.
+    """The server's Factory when it's on for the project owner *user_id*. Runs no query.
 
     :raises OmnigentError: ``NOT_FOUND`` otherwise.
     """
@@ -101,16 +107,20 @@ async def require_project(
         Manager can't.
     :param active: Require the project to have turned Factory on; only the opt-in
         itself is reachable without it.
-    :raises OmnigentError: ``NOT_FOUND`` while Factory is off for the caller or the
+    :raises OmnigentError: ``NOT_FOUND`` while Factory is off for the project owner or the
         project, or without access; ``FORBIDDEN`` for a caller who can see the
         project but lacks the level, or an agent on a route for people.
     """
     user_id = require_user(request, access.auth_provider)
-    factory = factory_for(request, user_id)
+    factory = available_factory(request)
 
     def resolve() -> FactoryCaller:
         project = factory.project(project_id)
-        if project is None or (active and not factory.project_active(project)):
+        if (
+            project is None
+            or not factory.enabled_for(project.user_id)
+            or (active and not factory.project_active(project))
+        ):
             raise not_found()
         if owner_only:
             level = LEVEL_MANAGE if project.user_id == user_id else None

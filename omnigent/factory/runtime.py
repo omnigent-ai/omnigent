@@ -555,7 +555,7 @@ class FactoryRuntime:
         """Whether *user_id* may get access through others' projects. Runs no query."""
         if not user_id or user_id in (RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC):
             return False
-        return self._project_store is not None and self._enabled_for(user_id)
+        return self._project_store is not None and self.may_be_enabled()
 
     def _active_projects(self, project_ids: Iterable[str | None]) -> dict[str, Project]:
         """The Factory projects among *project_ids*, read in bounded batches."""

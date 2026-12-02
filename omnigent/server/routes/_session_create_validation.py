@@ -90,7 +90,7 @@ async def resolve_project_session_create(
     A saved sandbox provider is inherited only when it is in
     ``launchable_sandbox_providers``; an unconfigured one is ignored.
 
-    With *factory* given and Factory on for the caller, a requested
+    With *factory* given and Factory on for the project owner, a requested
     ``project_identity_id`` layers that identity's overrides between the request
     and the project's defaults. Elsewhere the field is ignored, as before.
     *source_session_id* (the verified agent session a server route starts an
@@ -129,7 +129,7 @@ async def resolve_project_session_create(
     identity_id = getattr(body, "project_identity_id", None)
     identity_updates: dict[str, Any] = {}
     identity_active: str | None = None
-    if identity_id is not None and factory is not None and factory.enabled_for(user_id):
+    if identity_id is not None and factory is not None and factory.enabled_for(project.user_id):
         if getattr(body, "parent_session_id", None) is not None:
             raise OmnigentError(
                 "An identity session cannot have a parent session", code=ErrorCode.INVALID_INPUT

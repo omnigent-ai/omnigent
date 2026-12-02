@@ -128,7 +128,7 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
         The owner may, in person; the owner's verified agents in the project may for
         any identity but the Lead (``orchestrator``).
         """
-        factory = factory_for(request, caller.user_id)
+        factory = factory_for(request, caller.project.user_id)
         return await start_identity_session(request, factory, caller, identity_id)
 
     return router
