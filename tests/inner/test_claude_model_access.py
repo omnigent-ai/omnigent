@@ -360,8 +360,10 @@ def test_replaced_static_credential_scrubs_current_value(tmp_path: Path) -> None
     access = ClaudeModelAccess(
         "https://model.test", "authorization", resolve, static_credential_value="old-key"
     )
+    assert access._credential_resolver.pricing_source() == ("old-key", None)
     replacement = replace(access, credential=resolve, static_credential_value="new-key")
     access._adopt_credential(replacement)
+    assert access._credential_resolver.pricing_source() == ("new-key", None)
     env = {"MODEL_ALIAS": "Bearer new-key", "UNRELATED_ENV": "keep-me"}
     access.worker_environment(env, tmp_path)
     assert "MODEL_ALIAS" not in env
@@ -1682,6 +1684,7 @@ def test_databricks_auth_pins_the_trusted_executable_before_worker_start(
         {HELPER_ENV: "trusted-generated-auth", "ANTHROPIC_BASE_URL": "https://model.test/gateway"},
         databricks_profile="selected-profile",
     )
+    assert access._credential_resolver.pricing_source() == (None, "selected-profile")
     env = {"MODEL_ALIAS": "Bearer parent-bearer"}
     assert access.worker_environment(env, tmp_path / "worker") == "parent-bearer"
     assert "MODEL_ALIAS" not in env
@@ -1712,6 +1715,38 @@ def test_databricks_auth_pins_the_trusted_executable_before_worker_start(
     policy = SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False)
     with pytest.raises(ValueError, match=r"auth executable.*outside sandbox-writable"):
         access.protect_sources(policy, tmp_path)
+
+
+@pytest.mark.parametrize("replacement_kind", ["profile", "static", "opaque"])
+def test_pricing_source_follows_the_adopted_credential_without_resolving_it(
+    monkeypatch: pytest.MonkeyPatch, replacement_kind: str
+) -> None:
+    from omnigent.inner import claude_model_access as module
+    from omnigent.inner.model_auth import _TrustedExecutable
+
+    executable = _TrustedExecutable(Path("/trusted/profile-auth"), (1, 2))
+    monkeypatch.setattr(module, "_resolve_auth_executable", lambda: executable)
+    monkeypatch.setattr(module, "_pin_auth_python_runtime", lambda value: value)
+    mint = AsyncMock()
+    monkeypatch.setattr(module, "mint_profile_token", mint)
+    env = {HELPER_ENV: "trusted-generated-auth", "ANTHROPIC_BASE_URL": "https://model.test"}
+    access = resolve_claude_model_access(env, databricks_profile="original-profile")
+    assert access._credential_resolver.pricing_source() == (None, "original-profile")
+    resolve = Mock(side_effect=AssertionError("pricing must not resolve credentials"))
+    if replacement_kind == "profile":
+        replacement = resolve_claude_model_access(env, databricks_profile="replacement-profile")
+        expected = (None, "replacement-profile")
+    else:
+        replacement = replace(
+            access,
+            credential=resolve,
+            static_credential_value="replacement-key" if replacement_kind == "static" else None,
+        )
+        expected = ("replacement-key", None) if replacement_kind == "static" else (None, None)
+    access._adopt_credential(replacement)
+    assert access._credential_resolver.pricing_source() == expected
+    resolve.assert_not_called()
+    mint.assert_not_awaited()
 
 
 def test_databricks_auth_requires_trusted_python_helper_before_worker_start(
@@ -1932,6 +1967,7 @@ def test_profile_auth_snapshots_and_protects_selected_databricks_config(
     env["DATABRICKS_CONFIG_FILE"] = str(default)
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(default))
     assert access.credential() == "approved-selected-token"
+    assert access._credential_resolver.pricing_source() == (None, "selected-profile")
     policy = SandboxPolicy("linux_bwrap", True, [workspace], [workspace], [], False)
     protected = access.protect_sources(policy, workspace)
     assert selected.resolve() in (protected.credential_source_paths or [])

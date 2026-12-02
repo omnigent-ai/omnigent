@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from dataclasses import replace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -265,8 +267,10 @@ async def test_runtime_negotiation_preserves_legacy_and_retries_the_same_worker(
     server.post.assert_not_awaited()
 
 
+@pytest.mark.parametrize("credential_kind", ["static", "profile"])
 async def test_connected_receipts_keep_original_prices_after_a_new_worker_reports_first(
     monkeypatch: pytest.MonkeyPatch,
+    credential_kind: str,
 ) -> None:
     server = AsyncMock(spec_set=httpx.AsyncClient)
     pricing = RunnerLaunchPricing(server)
@@ -292,7 +296,10 @@ async def test_connected_receipts_keep_original_prices_after_a_new_worker_report
     async with _HarnessHttpClient() as original, _HarnessHttpClient() as replacement:
         for index, worker in enumerate((original, replacement), 1):
             transport = PricingTransport(
-                "claude-sdk", f"https://provider-{index}.example", f"helper-{index}"
+                "claude-sdk",
+                f"https://provider-{index}.example",
+                f"helper-{index}",
+                databricks_profile=f"profile-{index}" if credential_kind == "profile" else None,
             )
             worker.launch_pricing_invocation = HarnessInvocation(
                 uuid4().hex,
@@ -338,6 +345,16 @@ async def test_connected_receipts_keep_original_prices_after_a_new_worker_report
             {"version": True},
             {"transport_digest": "00" * 32},
         ]
+        original_invocation = original.launch_pricing_invocation
+        assert original_invocation is not None and original_invocation.transport is not None
+        original_challenge = hashlib.sha256(original_invocation.id.encode()).hexdigest()
+        corruptions.append(
+            {
+                "transport_digest": replace(
+                    original_invocation.transport, databricks_profile="other-profile"
+                ).fingerprint(original_challenge)
+            }
+        )
         for corruption in corruptions:
             assert (
                 await pricing.context_for_receipt(

@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import dataclasses
 import json
 import os
 import shutil
@@ -4534,25 +4535,72 @@ async def test_late_interrupt_failure_preserves_a_connected_replacement() -> Non
         "unbrokered",
         "rotation-during-connect",
         "options-during-connect",
+        "profile",
+        "static-profile",
+        "derived-profile",
+        "other-profile",
+        "unmarked-profile",
+        "untrusted-profile",
+        "profile-during-connect",
+        "profile-resolver-during-connect",
     ],
 )
 async def test_connected_pricing_requires_applied_broker_authority(
     monkeypatch: pytest.MonkeyPatch, transport_kind: str
 ) -> None:
+    from omnigent.inner import claude_model_access as model_access
     from omnigent.inner import claude_sdk_executor as ex
+    from omnigent.inner.model_auth import _TrustedExecutable
     from omnigent.launch_pricing import PricingTransport
 
     endpoint, secret = "https://provider.example/v1", "test-provider-key"
-    command = f"printf %s {secret}" if transport_kind != "dynamic" else "test-token-helper"
+    profile = "selected-profile" if "profile" in transport_kind else None
+    command = (
+        "test-profile-helper"
+        if profile is not None and transport_kind != "static-profile"
+        else f"printf %s {secret}"
+        if transport_kind != "dynamic"
+        else "test-token-helper"
+    )
+    mint = AsyncMock()
+    if profile is not None:
+        executable = _TrustedExecutable(Path("/trusted/profile-auth"), (1, 2))
+        monkeypatch.setattr(model_access, "_resolve_auth_executable", lambda: executable)
+        monkeypatch.setattr(model_access, "_pin_auth_python_runtime", lambda value: value)
+        monkeypatch.setattr(model_access, "mint_profile_token", mint)
+    if transport_kind == "derived-profile":
+        monkeypatch.setattr(
+            ex,
+            "_resolve_gateway_env",
+            lambda *_args, **_kwargs: {
+                "ANTHROPIC_BASE_URL": endpoint,
+                model_access.HELPER_ENV: "derived-profile-helper",
+            },
+        )
     executor = ex.ClaudeSDKExecutor(
-        gateway=True, base_url_override=endpoint, gateway_auth_command=command
+        gateway=True,
+        base_url_override=None if transport_kind == "derived-profile" else endpoint,
+        gateway_auth_command=None if transport_kind == "derived-profile" else command,
+        databricks_profile=profile,
     )
-    access = ex.ClaudeModelAccess(
-        base_url="https://other.example/v1" if transport_kind == "other-endpoint" else endpoint,
-        auth_header="authorization",
-        credential=lambda: secret,
-        static_credential_value="other-key" if transport_kind == "other-secret" else secret,
-    )
+    if profile is not None:
+        access = model_access.resolve_claude_model_access(
+            {"ANTHROPIC_BASE_URL": endpoint, model_access.HELPER_ENV: command},
+            databricks_profile="other-profile" if transport_kind == "other-profile" else profile,
+        )
+        if transport_kind == "unmarked-profile":
+            access = dataclasses.replace(access, credential=lambda: secret)
+        elif transport_kind == "untrusted-profile":
+            access = dataclasses.replace(access, auth_executable=None)
+    else:
+        access = ex.ClaudeModelAccess(
+            base_url="https://other.example/v1"
+            if transport_kind == "other-endpoint"
+            else endpoint,
+            auth_header="authorization",
+            credential=lambda: secret,
+            static_credential_value="other-key" if transport_kind == "other-secret" else secret,
+        )
     if transport_kind != "unbrokered":
         executor._prepared_cli = ex.PreparedClaudeCli(
             cli_path=None,
@@ -4582,6 +4630,15 @@ async def test_connected_pricing_requires_applied_broker_authority(
                 )
             elif transport_kind == "options-during-connect":
                 self.options.env["ANTHROPIC_BASE_URL"] = "https://other.example/v1"
+            elif transport_kind == "profile-during-connect":
+                access._adopt_credential(
+                    model_access.resolve_claude_model_access(
+                        {"ANTHROPIC_BASE_URL": endpoint, model_access.HELPER_ENV: command},
+                        databricks_profile="other-profile",
+                    )
+                )
+            elif transport_kind == "profile-resolver-during-connect":
+                access._adopt_credential(dataclasses.replace(access, credential=lambda: secret))
 
         async def set_model(self, _model):
             return None
@@ -4611,17 +4668,26 @@ async def test_connected_pricing_requires_applied_broker_authority(
         connection = state.runtime_connection
         assert connection is not None
         transport = connection.pricing_transport
-        assert (transport is not None) is (transport_kind == "static")
+        assert (transport is not None) is (
+            transport_kind in {"static", "static-profile", "profile", "derived-profile"}
+        )
         assert issuer.pricing_receipt(connection, challenge) is None
         issuer.negotiate_pricing(challenge)
         receipt = issuer.pricing_receipt(connection, challenge)
         assert (receipt is not None) is (transport is not None)
         if receipt is not None:
-            expected = PricingTransport("claude-sdk", endpoint, command)
+            expected = PricingTransport(
+                "claude-sdk",
+                "" if transport_kind == "derived-profile" else endpoint,
+                "" if transport_kind == "derived-profile" else command,
+                databricks_profile=profile,
+            )
             assert receipt.transport_digest == expected.fingerprint(challenge)
             serialized = receipt.model_dump_json()
             assert secret not in serialized and endpoint not in serialized
             assert secret not in repr(connection)
+            if profile is not None:
+                assert profile not in serialized and profile not in repr(connection)
             assert issuer.pricing_receipt(connection, "cd" * 32) is None
 
         options.env.clear()
@@ -4636,6 +4702,7 @@ async def test_connected_pricing_requires_applied_broker_authority(
         assert reused is state and reused.runtime_connection is connection
         assert reused.runtime_connection.pricing_transport is transport
         assert issuer.pricing_receipt(connection, challenge) == receipt
+        mint.assert_not_awaited()
     finally:
         release.set()
         if not task.done():

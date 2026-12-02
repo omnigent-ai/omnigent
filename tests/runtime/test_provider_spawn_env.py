@@ -1309,6 +1309,9 @@ def test_named_provider_auth_selects_provider_over_global_default(
     assert transport == PricingTransport(
         "claude-sdk", "https://named.example.com/v1", "printf %s sk-named"
     )
+    assert transport.fingerprint("ab" * 32) == (
+        "8cf2ee8b3a80f18acbf787b2d5939bfd7da872fb33cd3bcad2de27960a788aee"
+    )
     retained = preserve_launch_environment(env, {**env, "RUNNER_POLICY": "enabled"})
     assert isinstance(retained, LaunchEnvironment)
     assert retained.pricing_identity is identity
@@ -1776,20 +1779,11 @@ def test_spec_model_beats_catalog_default(config_home: Path) -> None:
 # ── databricks-kind provider routes through the profile/ucode path ──────────
 
 
+@pytest.mark.parametrize("enriched", [False, True], ids=["profile-only", "enriched"])
 def test_databricks_kind_default_routes_through_profile(
-    config_home: Path, monkeypatch: pytest.MonkeyPatch
+    config_home: Path, monkeypatch: pytest.MonkeyPatch, enriched: bool
 ) -> None:
-    """
-    A ``databricks``-kind default routes via the profile/ucode path.
-
-    A databricks-kind provider carries a ``profile`` (no inline families), so
-    the provider branch must set ``HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE`` to
-    that profile and the enable flag — NOT a raw gateway base_url. ucode
-    enrichment is stubbed to a no-op so the test asserts only the profile
-    wiring this branch owns. Failure means a databricks-kind provider stopped
-    delegating to the existing ucode path (breaking nessie / the Databricks
-    coding agent).
-    """
+    """Preserve profile-only and enriched launch inputs without resolving credentials."""
     config: dict[str, object] = {
         "providers": {
             "dbx": {
@@ -1800,15 +1794,16 @@ def test_databricks_kind_default_routes_through_profile(
         }
     }
     _write_config(config_home, config)
-    # Stub ucode enrichment: it would otherwise read ~/.databrickscfg + ucode
-    # state for the profile. We assert the profile wiring this branch owns,
-    # independent of whether ucode state exists on the test machine.
+    # Keep both launch shapes independent of saved launch configuration.
     import omnigent.runtime.workflow as workflow_mod
 
     def _noop_ucode(env: dict[str, str], profile: str | None, *, harness_type: str) -> None:
         # Record the profile passed through so the test can confirm delegation.
         if profile is not None:
             env["_TEST_UCODE_PROFILE"] = profile
+        if enriched:
+            env["HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"] = "https://profile.example/v1"
+            env["HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"] = "trusted-generated-auth"
 
     monkeypatch.setattr(workflow_mod, "configure_agent_harness_with_ucode", _noop_ucode)
     spec = _make_spec(harness="claude-sdk")
@@ -1819,8 +1814,18 @@ def test_databricks_kind_default_routes_through_profile(
     # The profile is set (not a raw gateway base_url) and delegated to ucode.
     assert env["HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE"] == "my-dbx-profile"
     assert env["_TEST_UCODE_PROFILE"] == "my-dbx-profile"
-    # No raw gateway base_url for a databricks-kind provider.
-    assert "HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL" not in env
+    assert ("HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL" in env) is enriched
+    assert isinstance(env, LaunchEnvironment)
+    assert env.pricing_identity.provider_name == "dbx"
+    from omnigent.launch_pricing import PricingTransport
+
+    assert env.pricing_transport == PricingTransport(
+        "claude-sdk",
+        "https://profile.example/v1" if enriched else "",
+        "trusted-generated-auth" if enriched else "",
+        databricks_profile="my-dbx-profile",
+    )
+    assert "my-dbx-profile" not in repr(env.pricing_transport)
 
 
 # ── Backwards-compat: no provider configured ───────────────────────────────

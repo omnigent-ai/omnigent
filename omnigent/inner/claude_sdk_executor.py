@@ -2753,11 +2753,20 @@ class ClaudeSDKExecutor(Executor):
         if api_key_helper:
             self._extra_env[_CLAUDE_API_KEY_HELPER_ENV_KEY] = api_key_helper
         self._model_auth_helper = self._extra_env.get(_CLAUDE_API_KEY_HELPER_ENV_KEY)
+        self._pricing_endpoint = self._extra_env.get("ANTHROPIC_BASE_URL")
+        pricing_base_url, pricing_command = self._pricing_endpoint, self._model_auth_helper
+        if databricks_profile:
+            # Profile-only launches derive their endpoint and helper inside the worker.
+            pricing_base_url = base_url_override or ""
+            pricing_command = api_key_helper or self._gateway_auth_command or ""
         self._pricing_transport = (
             PricingTransport(
-                "claude-sdk", self._extra_env["ANTHROPIC_BASE_URL"], self._model_auth_helper
+                "claude-sdk",
+                pricing_base_url or "",
+                pricing_command or "",
+                databricks_profile=databricks_profile or None,
             )
-            if gateway and self._model_auth_helper and self._extra_env.get("ANTHROPIC_BASE_URL")
+            if gateway and (databricks_profile or (pricing_base_url and pricing_command))
             else None
         )
 
@@ -2899,7 +2908,7 @@ class ClaudeSDKExecutor(Executor):
         env["ANTHROPIC_BASE_URL"] = self._gateway_shim.base_url
 
     def _connected_pricing_transport(self, options: SdkOptions) -> PricingTransport | None:
-        """Recognize only a broker whose applied static authority matches the launch."""
+        """Recognize only a broker whose applied authority matches the launch."""
         candidate = self._pricing_transport
         prepared = self._prepared_cli
         if candidate is None or prepared is None or not prepared.sandboxed:
@@ -2908,13 +2917,22 @@ class ClaudeSDKExecutor(Executor):
         if access is None or prepared._egress_handle is None:
             return None
         secret = _static_printf_secret(candidate.auth_command)
-        applied_secret = access._credential_resolver.static_secret()
+        applied_secret, applied_profile = access._credential_resolver.pricing_source()
+        if secret is not None:
+            source_matches = applied_secret is not None and hmac.compare_digest(
+                secret.encode(), applied_secret.encode()
+            )
+        else:
+            source_matches = (
+                candidate.databricks_profile is not None
+                and applied_profile == candidate.databricks_profile
+                and access.auth_executable is not None
+            )
         env = getattr(options, "env", None)
         if (
-            secret is None
-            or applied_secret is None
-            or not hmac.compare_digest(secret.encode(), applied_secret.encode())
-            or access.base_url != candidate.base_url
+            not source_matches
+            or access.base_url != self._pricing_endpoint
+            or (candidate.base_url and access.base_url != candidate.base_url)
             or not isinstance(env, dict)
             or env.get("ANTHROPIC_BASE_URL") != access.base_url
             or env.get("ANTHROPIC_AUTH_TOKEN") != access.placeholder

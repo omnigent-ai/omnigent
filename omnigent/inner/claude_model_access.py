@@ -318,9 +318,16 @@ def _validated_model_endpoint(base_url: str) -> SplitResult:
 class _CredentialResolver:
     """Parent-only resolver shared by equal callback access and the running relay."""
 
-    def __init__(self, resolve: Callable[[], str], static_secret: str | None = None) -> None:
+    def __init__(
+        self,
+        resolve: Callable[[], str],
+        static_secret: str | None = None,
+        *,
+        databricks_profile: str | None = None,
+    ) -> None:
         self._resolve = resolve
         self._static_secret = static_secret
+        self._databricks_profile = databricks_profile
         self._generation = 0
         self._lock = threading.Lock()
 
@@ -333,13 +340,20 @@ class _CredentialResolver:
         with self._lock:
             return self._static_secret
 
+    def pricing_source(self) -> tuple[str | None, str | None]:
+        """Snapshot applied static/profile authority without resolving a credential."""
+        with self._lock:
+            return self._static_secret, self._databricks_profile
+
     def replace(self, replacement: _CredentialResolver) -> None:
         with replacement._lock:
             resolve = replacement._resolve
             static_secret = replacement._static_secret
+            databricks_profile = replacement._databricks_profile
         with self._lock:
             self._resolve = resolve
             self._static_secret = static_secret
+            self._databricks_profile = databricks_profile
             self._generation += 1
 
 
@@ -962,13 +976,16 @@ def resolve_claude_model_access(
             return ClaudeModelAccess(
                 base_url,
                 "authorization",
-                lambda: asyncio.run(
-                    mint_profile_token(
-                        host=authority,
-                        profile=databricks_profile,
-                        _executable=executable,
-                        _config_file=config_file,
-                    )
+                _CredentialResolver(
+                    lambda: asyncio.run(
+                        mint_profile_token(
+                            host=authority,
+                            profile=databricks_profile,
+                            _executable=executable,
+                            _config_file=config_file,
+                        )
+                    ),
+                    databricks_profile=databricks_profile,
                 ),
                 (
                     *private_paths,

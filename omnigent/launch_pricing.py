@@ -117,22 +117,27 @@ class PricingTransport:
     harness: str
     base_url: str = field(repr=False)
     auth_command: str = field(repr=False)
+    databricks_profile: str | None = field(default=None, kw_only=True, repr=False)
 
     def fingerprint(self, challenge: str) -> str:
-        payload = json.dumps(
-            [self.harness, self.base_url, self.auth_command], separators=(",", ":")
-        ).encode()
+        inputs = [self.harness, self.base_url, self.auth_command]
+        if self.databricks_profile is not None:
+            inputs.extend(("databricks-profile", self.databricks_profile))
+        payload = json.dumps(inputs, separators=(",", ":")).encode()
         return hmac.new(bytes.fromhex(challenge), payload, hashlib.sha256).hexdigest()
 
     @classmethod
     def claude_sdk_candidate(cls, env: Mapping[str, str]) -> PricingTransport | None:
-        """Retain explicit startup inputs without resolving a profile or CLI default."""
+        """Retain explicit startup inputs without resolving credentials or a CLI default."""
         if env.get("HARNESS_CLAUDE_SDK_GATEWAY", "").strip().lower() not in {"1", "true", "yes"}:
             return None
         base_url = env.get("HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL")
         command = env.get("HARNESS_CLAUDE_SDK_API_KEY_HELPER") or env.get(
             "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"
         )
+        profile = env.get("HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE")
+        if profile:
+            return cls("claude-sdk", base_url or "", command or "", databricks_profile=profile)
         return cls("claude-sdk", base_url, command) if base_url and command else None
 
 
