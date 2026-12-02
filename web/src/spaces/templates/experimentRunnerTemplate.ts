@@ -12,6 +12,8 @@ import {
   workingInParallelGuide,
 } from "./templateKit";
 
+export const EXPERIMENT_RUNNER_MAX_CADENCE_HOURS = 277;
+
 export const EXPERIMENT_RUNNER_PLAN_BUDGET = 7 * 1024;
 export const EXPERIMENT_RUNNER_RECORD_BUDGET = 26 * 1024;
 export const EXPERIMENT_RUNNER_RECORD_RESERVES = {
@@ -36,11 +38,17 @@ export const EXPERIMENT_RUNNER_SHUTDOWN_SCOPE_HELPERS = `
 `;
 // Kit candidate: validate per-field byte reserves and the remaining metadata budget.
 export const EXPERIMENT_RUNNER_RECORD_BUDGET_HELPERS = `
+  const MAX_CADENCE_HOURS = ${EXPERIMENT_RUNNER_MAX_CADENCE_HOURS};
+  function planCadenceIssue(plan) {
+    const hours = plan && plan.cadence_hours !== undefined ? plan.cadence_hours : 24;
+    return typeof hours !== "number" || !isFinite(hours) || hours < 1 || hours > MAX_CADENCE_HOURS ? "The cadence must be between 1 and " + MAX_CADENCE_HOURS + " hours. Revise the plan before scheduling it." : "";
+  }
   function recordBudgetIssue(value) {
+    const cadenceIssue = planCadenceIssue(value.plan); if (cadenceIssue) return cadenceIssue;
     for (const key of ["plan", "approved_plan"]) if (value[key] !== undefined && jsonBytes(value[key]) > PLAN_BUDGET) return "The " + key + " exceeds the 7 KiB plan budget. Use Revise to shorten it.";
     for (const [key, budget] of Object.entries(RECORD_RESERVES)) if (key !== "metadata" && value[key] !== undefined && jsonBytes(value[key]) > budget) return "The " + key + " exceeds its record reserve. Ask the space session to shorten it.";
     const metadata = Object.fromEntries(Object.entries(value).filter(([key]) => !["plan", "approved_plan"].includes(key) && !(key in RECORD_RESERVES)));
-    if (jsonBytes(metadata) > RECORD_RESERVES.metadata) return "Experiment metadata exceeds its record reserve.";
+    if (jsonBytes(metadata) > RECORD_RESERVES.metadata) return "Experiment metadata exceeds its record reserve. Ask the space session to shorten the title and observation notes or remove redundant observed labels, preserving approved scope and owner IDs, then retry.";
     if (jsonBytes(value) > RECORD_BUDGET) return "The experiment exceeds its record budget.";
     return "";
   }
@@ -149,7 +157,12 @@ export const EXPERIMENT_RUNNER_PLAN_SCHEMA = {
     },
     decision_rule: id(500),
     duration_days: { type: "number", exclusiveMinimum: 0, maximum: 1000000 },
-    cadence_hours: { type: "number", minimum: 1, maximum: 8760, default: 24 },
+    cadence_hours: {
+      type: "number",
+      minimum: 1,
+      maximum: EXPERIMENT_RUNNER_MAX_CADENCE_HOURS,
+      default: 24,
+    },
     guardrail_action: {
       type: "string",
       enum: ["ask_first", "stop_automatically"],
@@ -548,7 +561,7 @@ const PAGE_SCRIPT = `
     if ((ui.demo || ui.preview || (typeof client !== "undefined" && client && !client.can(a["data-omnigent-requires"]))) && a["data-omnigent-requires"]) { node.disabled = true; node.title = ui.demo || ui.preview ? "Off in the example" : "Read-only access"; }
     if (tag === "button" && typeof a.id === "string" && a.id.startsWith("approve-") && a.id !== "approve-plan") {
       const task = live.tasks.get(a.id.slice(8));
-      if (task && raisesExposure(task.value) && shutdownPending()) { node.disabled = true; node.title = "A turn-off is pending; exposure-increasing approvals are suspended."; }
+      if (task && raisesExposure(task.value) && (shutdownPending() || unansweredGuardrailBreach())) { node.disabled = true; node.title = "A turn-off or unanswered guardrail breach is pending; exposure-increasing approvals are suspended."; }
     }
     append(node, kids);
     return node;
@@ -754,8 +767,17 @@ const PAGE_SCRIPT = `
     }, { intervalMs: 3000, limit: 100, walkEveryMs: 12000, walkDelayMs: index * 300 });
   });
 
+  // Kit candidate: a receipt callback shared by initial action requests and Retry.
+  function requestAction(name, params, options) {
+    const task = name === "respond_to_task" && live.tasks.get(params.task_id);
+    const shutdown = task && ["guardrail_stop", "kill"].includes(task.value.kind);
+    return client.agent.request(name, params, options).then((receipt) => {
+      if (shutdown) ownShutdownAnswers.set(receipt.actionId, task.id);
+      return receipt;
+    });
+  }
   const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
-    client, actions, tracked, recent, busy, unresolved, unresolvedByKey: unresolvedAnswers, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
+    client: { agent: { request: requestAction, watch: (...args) => client.agent.watch(...args) } }, actions, tracked, recent, busy, unresolved, unresolvedByKey: unresolvedAnswers, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview || !canAct(), hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "reset", openStatuses: OPEN,
     isKeyProtected: (key, name) => name === "respond_to_task" || key === "ctl" || key === "off", retryBlockedReason: preStartRetryBlock,
     retryUnknownMessage: "Retry to check its outcome before discarding the target.", retryKeyUnknownMessage: "Retry to check its outcome before answering this task again.",
@@ -868,6 +890,8 @@ const PAGE_SCRIPT = `
     const onEnter = a.onEnter; delete a.onEnter;
     const node = h(tag, a);
     node.addEventListener("input", () => { drafts[draftKey] = node.value; if (id === "fb-plan") syncGoFeedback(node.value); });
+    node.addEventListener("compositionstart", () => { ui.composing = node; });
+    node.addEventListener("compositionend", () => { if (ui.composing === node) { ui.composing = null; scheduleRender(); } });
     if (onEnter) node.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && (tag === "input" || e.metaKey || e.ctrlKey)) { e.preventDefault(); onEnter(); }
     });
@@ -996,6 +1020,8 @@ const PAGE_SCRIPT = `
     h("button", { type: "button", class: "small", onclick: () => setDemo(false) }, "Back to picking a change"));
 
   function render() {
+    if (ui.composing && document.contains(ui.composing)) return;
+    ui.composing = null;
     const active = document.activeElement;
     const focus = active && active.id ? { id: active.id, s: active.selectionStart, e: active.selectionEnd } : null;
     const main = document.getElementById("main");
@@ -1374,6 +1400,10 @@ const PAGE_SCRIPT = `
       return v.status === "running" || ownAction || [...busy].some((key) => key.startsWith("resp:" + task.id + ":")) || unresolvedAnswers.has("resp:" + task.id + ":a");
     });
   }
+  function unansweredGuardrailBreach() {
+    const experiment = theExperiment();
+    return !!experiment && experiment.value.guardrail_status === "awaiting_approval" && mine("tasks", experiment).some((task) => task.value.kind === "guardrail_stop" && ["todo", "needs_approval", "needs_input", "blocked"].includes(task.value.status) && !task.value.response && !answerOf(task));
+  }
   function turnOffControl(c) {
     const v = c.value, observed = v.flag_state || {}, flag = (v.approved_plan || v.plan || {}).flag || {};
     const copied = !!v.owner_space_id && v.owner_space_id !== client.context.app.id;
@@ -1410,7 +1440,12 @@ const PAGE_SCRIPT = `
   function renderRunning(c) {
     const v = c.value, out = [];
     const ctl = openAction("control_experiment"), start = openAction("start_experiment");
-    const control = (command) => act("ctl", "control_experiment", { experiment_id: c.id, command });
+    const control = (command) => {
+      if (command === "resume" && v.approved_at && v.owner_space_id === client.context.app.id) {
+        const issue = planCadenceIssue(v.approved_plan || v.plan); if (issue) { errs.set("ctl", { message: issue }); scheduleRender(); return; }
+      }
+      return act("ctl", "control_experiment", { experiment_id: c.id, command });
+    };
     const ctlBusy = controlPending() || shutdownPending() || !!start || busy.has("rev") || unresolved.size > 0;
     const copied = !!v.owner_space_id && v.owner_space_id !== client.context.app.id;
     const buttons = [];
@@ -1452,7 +1487,7 @@ const PAGE_SCRIPT = `
     return true;
   }
   function raisesExposure(value) {
-    return ["ramp", "ship", "deploy"].includes(value.kind) || isNum(value.to_percentage) && (!isNum(value.from_percentage) || value.to_percentage > value.from_percentage);
+    return ["ramp", "ship", "deploy"].includes(value.kind) || isNum(value.to_percentage) && value.to_percentage > 0 && (!isNum(value.from_percentage) || value.to_percentage > value.from_percentage);
   }
   async function respondTask(t, decision, text) {
     const binding = {};
@@ -1465,13 +1500,13 @@ const PAGE_SCRIPT = `
       const issue = shutdownScopeIssue(value, binding, value.flag_state);
       if (issue || binding.to_percentage !== 0) { errs.set("resp:" + t.id, { message: (issue ? issue + " Use Review live targeting or ask the space session to resolve the scope." : "") || "Refused: a shutdown may only serve control to the whole approved population." }); scheduleRender(); return; }
     }
-    if (decision === "approve" && raisesExposure(t.value) && shutdownPending()) return;
+    if (decision === "approve" && raisesExposure(t.value) && (shutdownPending() || unansweredGuardrailBreach())) return;
     const key = "resp:" + t.id;
     const question = taskQuestion(t.value);
     const response = { decision, text: text || "", answer_id: randomId("answer"), at: nowIso() };
     const by = viewerName(); if (by) response.by = by;
     // Request first (the host accepts an action only right after the click), then record the answer.
-    const receipt = await act(key + ":a", "respond_to_task", { task_id: t.id, decision, text: text || "", asked_at: t.value.asked_at || "", answer_id: response.answer_id, question: questionDigest(question), ...binding }, undefined, async () => {
+    await act(key + ":a", "respond_to_task", { task_id: t.id, decision, text: text || "", asked_at: t.value.asked_at || "", answer_id: response.answer_id, question: questionDigest(question), ...binding }, undefined, async () => {
       const current = live.tasks.get(t.id);
       if (current && adoptAnswer(t, question, response, current)) return;
       if (!current || taskQuestion(current.value) !== question) { questionChanged(t.id, question); return; }
@@ -1490,7 +1525,6 @@ const PAGE_SCRIPT = `
         if (shortened) { errs.set(key, { question, message: "The full answer was sent, but its saved copy was shortened to fit." }); scheduleRender(); }
       }, "Sent to the agent, but saving your answer here failed: ", answerLock(key + ":save", question), question);
     }, false, question);
-    if (receipt && ["guardrail_stop", "kill"].includes(t.value.kind)) { ownShutdownAnswers.set(receipt.actionId, t.id); scheduleRender(); }
   }
   function chartCard(st) {
     const key = "table-" + st.series.id + "-" + st.variant;
@@ -1583,7 +1617,7 @@ export const EXPERIMENT_RUNNER_GUIDE = [
   "",
   "evaluate_experiment requires experiment_id and plan_revision (0 before a plan); refuse stale/missing bindings, running/paused or approved_plan. Read-only checks: connected percentage/cohort flag targeting; success and EVERY guardrail metric readable per variant with samples; traffic/duration supported by a rough power or sample-size estimate; code can ship behind the flag. Write feasibility checks, sample_estimate and unblockers; missing essentials mean not_feasible, never invented metrics.",
   "",
-  "Plan: hypothesis; flag key/targeting/code; control/treatment; success metric direction/unit/MDE/query; 1–5 guardrail thresholds and breach directions; up to 8 ramps with min_hours/min_sample_per_variant; duration, cadence (default 24 hours) and uncertainty/stopping decision rule. Check assignment, freshness and sample-ratio mismatch. Unknown data pauses/asks. Testing stays at 50% or less; shipping requires approval.",
+  "Plan: hypothesis; flag key/targeting/code; control/treatment; success metric direction/unit/MDE/query; 1–5 guardrail thresholds and breach directions; up to 8 ramps with min_hours/min_sample_per_variant; duration, cadence (1–277 hours, default 24) and uncertainty/stopping decision rule. Check assignment, freshness and sample-ratio mismatch. Unknown data pauses/asks. Testing stays at 50% or less; shipping requires approval.",
   "",
   "Cap each plan at 7,168 compact UTF-8 JSON bytes BEFORE writing/Go. Per-field compact-JSON byte reserves: description 2,048; evidence 1,536; feasibility 2,560; readout 3,072; feedback 512; status_note 256; all remaining metadata together 2,048. Two plans plus every filled reserve and JSON keys fit below 26,624 bytes. Trim description, evidence, feasibility, readout, oldest feedback and status notes to these reserves before writing; use concise references. Never silently truncate safety settings. Refuse oversized safety settings and revise before Go.",
   "",
@@ -1618,7 +1652,7 @@ export const EXPERIMENT_RUNNER_GUIDE = [
   "",
   "## Loop and schedule",
   "",
-  "Go creates a direct child loop and FIRST ramp approval, without changing the flag. The top-level space session, NOT the loop, sets sys_timer_set with seconds cadence_hours * 3600, repeat true; save check_timer_id and next_check_at. Default cadence is daily (86400 seconds). Timers persist only for top-level sessions; the server refuses intervals below 120 seconds. If unavailable, durable is false or creation fails, report status_note and a blocked task, never pretend a schedule exists. Keep separate cadence and hourly stall timers. Pause and Stop cancel BOTH and clear IDs; Resume resets them only with approved_at/current plan. The loop reports breach/completion to the space session, which cancels its OWN timers. Copies never cancel source timers.",
+  "Go creates a direct child loop and FIRST ramp approval, without changing the flag. The top-level space session, NOT the loop, sets sys_timer_set with seconds cadence_hours * 3600, repeat true; save check_timer_id and next_check_at. Default cadence is daily (86400 seconds). Timers persist only for top-level sessions; the server refuses intervals below 120 seconds or above 1,000,000 seconds. Cadence is capped at 277 hours. If unavailable, durable is false or creation fails, report status_note and a blocked task, never pretend a schedule exists. Keep separate cadence and hourly stall timers. Pause and Stop cancel BOTH and clear IDs; Resume resets them only with approved_at/current plan. The loop reports breach/completion to the space session, which cancels its OWN timers. Copies never cancel source timers.",
   "",
   "Scheduled checks require owner, running stage and current approval. Check now while paused is READ-ONLY: no ramp/auto-stop/resume; fresh passing guardrails clear a rejected breach to ok, leave paused and allow Revise/Resume. Rejecting a guardrail_stop only skips that task, not this recovery path; persistent/unknown breaches stay blocked. Read canonical scope and both variants over identical windows/sample units. One loop writer appends bounded points and last_check_at. Evaluate guardrails FIRST, then min_hours and BOTH variants' achieved samples. Scope drift pauses/asks, never silently restores. Passing complete steps ask ONE next-ramp approval. Avoid double-counting windows; revised Go asks fresh ramp tasks.",
   "",
@@ -1626,7 +1660,7 @@ export const EXPERIMENT_RUNNER_GUIDE = [
   "",
   "## Collections and retention",
   "",
-  "Enforce collection constraints and byte reserves. One experiment; suggestions 30 open/100 retained, dedupe and trim dismissed; series 6 metrics/120 points; steps 8 upserted indices; tasks 40 per waiting status/100 retained, trimming only terminal records. Children reference experiment_id with cascade. Use UTC and conditional conflict re-read. Conversation keeps two short notes; requests retain full feedback.",
+  "Enforce collection/byte limits: one experiment; suggestions 30 open/100 retained, dedupe/trim dismissed; series 6 metrics/120 points; steps 8 upserted indices; tasks 40 per waiting status/100 retained, trim terminal only. Children reference experiment_id with cascade. Use UTC and conditional conflict re-read. Conversation keeps two short notes; requests retain full text.",
   "",
   ...workingInParallelGuide({
     coordinator: "loop",

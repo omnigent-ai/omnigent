@@ -9,6 +9,7 @@ import {
   EXPERIMENT_RUNNER_HTML,
   EXPERIMENT_RUNNER_PLAN_SCHEMA,
   EXPERIMENT_RUNNER_PLAN_BUDGET,
+  EXPERIMENT_RUNNER_MAX_CADENCE_HOURS,
   EXPERIMENT_RUNNER_RECORD_BUDGET,
   EXPERIMENT_RUNNER_RECORD_RESERVES,
   EXPERIMENT_RUNNER_RECORD_BUDGET_HELPERS,
@@ -106,13 +107,37 @@ const SERIES = {
 function startRunner({
   preview = false,
   readOnly = false,
+  deletionAware = false,
   request,
 }: {
   preview?: boolean;
   readOnly?: boolean;
+  deletionAware?: boolean;
   request?: () => Promise<{ actionId: string }>;
 } = {}) {
   const data = recordingCollections();
+  const deleted = new Set<string>();
+  const deletions: { collection: string; id: string }[] = [];
+  const collection = (name: string) => {
+    const inner = data.collection(name);
+    if (!deletionAware) return inner;
+    return {
+      ...inner,
+      get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
+      list: async (options: { cursor?: string }) => {
+        const page = await inner.list(options);
+        return { ...page, items: page.items.filter((doc) => !deleted.has(name + "/" + doc.id)) };
+      },
+      delete: async (id: string, options?: { ifVersion?: string }) => {
+        const current = await inner.get(id);
+        if (options?.ifVersion && current?.version !== options.ifVersion)
+          throw Object.assign(new Error("version conflict"), { code: "CONFLICT" });
+        deleted.add(name + "/" + id);
+        deletions.push({ collection: name, id });
+        return { deleted: true };
+      },
+    };
+  };
   const requests: {
     action: string;
     params: Record<string, unknown>;
@@ -129,7 +154,7 @@ function startRunner({
     },
     can: () => !readOnly,
     ui: { colorScheme: "light" },
-    data: { collection: data.collection },
+    data: { collection },
     navigation: { openSession: () => Promise.resolve({ opened: true }) },
     agent: {
       request: (
@@ -153,7 +178,7 @@ function startRunner({
       COLLECTIONS.map((name) =>
         Promise.all(
           Object.entries(records[name] || {}).map(([id, value]) =>
-            data.collection(name).create(value, { id }),
+            collection(name).create(value, { id }),
           ),
         ),
       ),
@@ -166,7 +191,7 @@ function startRunner({
     await waitFor(() => expect(document.body.textContent).not.toContain(" Loading…"));
   };
   const update = async (name: (typeof COLLECTIONS)[number], id: string, value: unknown) => {
-    const doc = await data.collection(name).replace(id, value);
+    const doc = await collection(name).replace(id, value);
     data.listeners[name]?.({ status: "live", items: [doc] });
     return doc;
   };
@@ -180,7 +205,7 @@ function startRunner({
         status: "done",
       })),
     });
-  return { ...data, requests, watches, load, update, finish };
+  return { ...data, collection, deletions, requests, watches, load, update, finish };
 }
 function button(text: string): HTMLButtonElement {
   const found = Array.from(document.querySelectorAll("button")).find(
@@ -598,12 +623,14 @@ describe("Experiment runner page", () => {
 
   it("discard restores picked suggestions to saved, not the open cap", async () => {
     const suggestion = { title: "Synthetic candidate", status: "picked" };
-    const app = startRunner();
+    const app = startRunner({ deletionAware: true });
     await app.load({ experiments: { e1: PLANNED }, suggestions: { s1: suggestion } });
     button("Pick a different target").click();
     await waitFor(() => expect(document.body.textContent).toContain("Discard this target"));
     button("Discard").click();
     await waitFor(() => expect(app.writes).toHaveLength(1));
+    expect(app.deletions).toEqual([{ collection: "experiments", id: "e1" }]);
+    expect(await app.collection("experiments").get("e1")).toBeNull();
     expect(app.writes[0].value).toEqual({
       ...suggestion,
       status: "saved",
@@ -798,7 +825,7 @@ describe("Experiment runner page", () => {
     });
   });
 
-  it("keeps blocked questions answerable with options or free text", async () => {
+  it.each(["option", "free text"])("keeps blocked questions answerable with %s", async (mode) => {
     const app = startRunner();
     await app.load({
       experiments: { e1: RUNNING },
@@ -814,9 +841,14 @@ describe("Experiment runner page", () => {
     expect(document.querySelector("[aria-label='Waiting on you']")?.textContent).toContain(
       "Metric access missing",
     );
-    button("Wait").click();
+    const answer = mode === "option" ? "Wait" : "Wait for a verified metrics source";
+    if (mode === "option") button("Wait").click();
+    else {
+      fill("resp-t1", answer);
+      button("Send answer").click();
+    }
     await waitFor(() => expect(app.requests).toHaveLength(1));
-    expect(app.requests[0].params).toMatchObject({ decision: "answer", text: "Wait" });
+    expect(app.requests[0].params).toMatchObject({ decision: "answer", text: answer });
   });
 
   it.each(["Pause", "Resume"])("requests %s without a page flag write", async (label) => {
@@ -827,6 +859,10 @@ describe("Experiment runner page", () => {
     button(label).click();
     if (label === "Pause") {
       await waitFor(() => expect(document.body.textContent).toContain("Pause monitoring?"));
+      expect(document.body.textContent).toContain(
+        "The flag stays where it is, guardrails are not checked, and automatic stop is suspended",
+      );
+      expect(app.requests).toEqual([]);
       button("Pause monitoring").click();
     }
     await waitFor(() => expect(app.requests).toHaveLength(1));
@@ -1142,20 +1178,6 @@ describe("Experiment runner page", () => {
     expect(document.querySelectorAll("[data-chart]")).toHaveLength(2);
   });
 
-  it("warns before pausing without turning off the flag", async () => {
-    const app = startRunner();
-    await app.load({ experiments: { e1: RUNNING } });
-    button("Pause").click();
-    await waitFor(() =>
-      expect(document.body.textContent).toContain(
-        "The flag stays where it is, guardrails are not checked, and automatic stop is suspended",
-      ),
-    );
-    expect(app.requests).toEqual([]);
-    button("Pause monitoring").click();
-    await waitFor(() => expect(app.requests[0]?.params.command).toBe("pause"));
-  });
-
   it.each(["running", "paused", "planned", "done"])(
     "confirms a live-bound turn-off while %s",
     async (stage) => {
@@ -1227,7 +1249,7 @@ describe("Experiment runner page", () => {
     expect(document.body.textContent).not.toContain("3 of 0");
   });
 
-  it("keeps each schema's plain-ASCII maximum inside its real reserve", () => {
+  it("keeps declared-field plain-ASCII schema sizing inside its real reserve", () => {
     const properties = EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA.properties;
     expect(jsonBytes(schemaAsciiMaximum(EXPERIMENT_RUNNER_PLAN_SCHEMA))).toBeLessThanOrEqual(
       EXPERIMENT_RUNNER_PLAN_BUDGET,
@@ -1530,6 +1552,10 @@ describe("Experiment runner page", () => {
     field.focus();
     field.dispatchEvent(new Event("compositionstart", { bubbles: true }));
     fill("fb-plan", "変更");
+    await app.update("experiments", "e1", {
+      ...PLANNED,
+      title: "Snapshot received during composition",
+    });
     await new Promise((resolve) => {
       setTimeout(resolve, 35);
     });
@@ -1537,6 +1563,9 @@ describe("Experiment runner page", () => {
     expect(document.activeElement).toBe(field);
     expect(button("Go: approve this plan").disabled).toBe(true);
     field.dispatchEvent(new Event("compositionend", { bubbles: true }));
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Snapshot received during composition"),
+    );
   });
 
   it("does not require an observed percentage before approving control delivery", async () => {
@@ -1691,32 +1720,61 @@ describe("Experiment runner page", () => {
     );
   });
 
-  it.each(["ship", "deploy", "other"])(
-    "blocks %s exposure increases while shutdown is pending",
-    async (kind) => {
-      let accept!: (receipt: { actionId: string }) => void;
-      const app = startRunner({
-        request: () =>
-          new Promise((resolve) => {
-            accept = resolve;
-          }),
-      });
-      await app.load({
-        experiments: { e1: { ...RUNNING, flag_state: { percentage: 25 } } },
-        tasks: { t1: { ...TASK, kind, from_percentage: 25, to_percentage: 100 } },
-      });
+  it.each(
+    ["ship", "deploy", "other"].flatMap((kind) => [
+      [kind, "request"],
+      [kind, "unanswered breach"],
+    ]),
+  )("blocks %s exposure increases while shutdown is pending (%s)", async (kind, mode) => {
+    let accept!: (receipt: { actionId: string }) => void;
+    const app = startRunner({
+      request: () =>
+        new Promise((resolve) => {
+          accept = resolve;
+        }),
+    });
+    const breach = mode === "unanswered breach";
+    await app.load({
+      experiments: {
+        e1: {
+          ...RUNNING,
+          stage: breach ? "paused" : "running",
+          guardrail_status: breach ? "awaiting_approval" : "ok",
+          flag_state: { percentage: 25 },
+        },
+      },
+      tasks: {
+        t1: { ...TASK, kind, from_percentage: 25, to_percentage: 100 },
+        ...(breach
+          ? {
+              stop: {
+                ...TASK,
+                title: "Stop for the breach",
+                kind: "guardrail_stop",
+                to_percentage: 0,
+              },
+            }
+          : {}),
+      },
+    });
+    if (!breach) {
       button("Turn the flag off").click();
       await waitFor(() =>
         expect(document.body.textContent).toContain("This approves serving control only"),
       );
       button("Turn off").click();
-      await waitFor(() =>
-        expect((document.getElementById("approve-t1") as HTMLButtonElement).disabled).toBe(true),
-      );
-      expect(app.requests).toHaveLength(1);
-      accept({ actionId: "a1" });
-    },
-  );
+    } else {
+      expect(button("Turn the flag off").disabled).toBe(false);
+      expect((document.getElementById("approve-stop") as HTMLButtonElement).disabled).toBe(false);
+    }
+    await waitFor(() =>
+      expect((document.getElementById("approve-t1") as HTMLButtonElement).disabled).toBe(true),
+    );
+    const count = app.requests.length;
+    (document.getElementById("approve-t1") as HTMLButtonElement).click();
+    expect(app.requests).toHaveLength(count);
+    if (!breach) accept({ actionId: "a1" });
+  });
 
   it("fits a suggested multi-byte description instead of refusing the pick", async () => {
     const description = String.fromCodePoint(0x10000).repeat(1500);
@@ -1788,54 +1846,132 @@ describe("Experiment runner page", () => {
     await waitFor(() => expect(button("Turn the flag off").disabled).toBe(false));
   });
 
-  it("keeps a local shutdown answer interlocked until its action refuses, not forever after approve", async () => {
-    let accept!: (receipt: { actionId: string }) => void;
-    const app = startRunner({
-      request: () =>
-        new Promise((resolve) => {
-          accept = resolve;
-        }),
-    });
-    const shutdown = {
-      ...TASK,
-      kind: "kill",
-      to_percentage: 0,
-      flag_key: PLAN.flag.key,
-      population: PLAN.flag.targeting,
-    };
+  it.each([false, true])(
+    "keeps a local shutdown answer interlocked until its action refuses, not forever after approve (receipt-loss Retry: %s)",
+    async (retry) => {
+      let accept!: (receipt: { actionId: string }) => void;
+      let attempts = 0;
+      const app = startRunner({
+        request: () =>
+          retry && ++attempts === 1
+            ? Promise.reject(
+                Object.assign(new Error("Receipt lost"), { operationId: "shutdown-operation" }),
+              )
+            : new Promise((resolve) => {
+                accept = resolve;
+              }),
+      });
+      const shutdown = {
+        ...TASK,
+        kind: "kill",
+        to_percentage: 0,
+        flag_key: PLAN.flag.key,
+        population: PLAN.flag.targeting,
+      };
+      await app.load({
+        experiments: { e1: { ...RUNNING, flag_state: { percentage: 25 } } },
+        tasks: { shutdown, ramp: { ...TASK, title: "Ramp after shutdown" } },
+      });
+      (document.getElementById("approve-shutdown") as HTMLButtonElement).click();
+      await waitFor(() =>
+        expect((document.getElementById("approve-ramp") as HTMLButtonElement).disabled).toBe(true),
+      );
+      if (retry) {
+        await waitFor(() => expect(document.body.textContent).toContain("may have been accepted"));
+        button("Retry").click();
+        await waitFor(() => expect(app.requests).toHaveLength(2));
+        expect(app.requests[1].options).toEqual({ idempotencyKey: "shutdown-operation" });
+      }
+      accept({ actionId: "a1" });
+      await waitFor(() => expect(app.writes).toHaveLength(1));
+      app.watches[0].listener({
+        status: "live",
+        items: [{ id: "a1", action: "respond_to_task", params: null, status: "running" }],
+      });
+      await waitFor(() =>
+        expect((document.getElementById("approve-ramp") as HTMLButtonElement).disabled).toBe(true),
+      );
+      const requestCount = app.requests.length;
+      (document.getElementById("approve-ramp") as HTMLButtonElement).click();
+      expect(app.requests).toHaveLength(requestCount);
+      app.watches[0].listener({
+        status: "live",
+        items: [
+          {
+            id: "a1",
+            action: "respond_to_task",
+            params: null,
+            status: "done",
+            summary: "Refused: scope drift.",
+          },
+        ],
+      });
+      await waitFor(() =>
+        expect((document.getElementById("approve-ramp") as HTMLButtonElement).disabled).toBe(false),
+      );
+      expect(button("Turn the flag off").disabled).toBe(false);
+    },
+  );
+
+  it("caps cadence at the durable timer boundary", () => {
+    expect(EXPERIMENT_RUNNER_PLAN_SCHEMA.properties.cadence_hours.maximum).toBe(277);
+    expect(EXPERIMENT_RUNNER_MAX_CADENCE_HOURS * 3600).toBeLessThanOrEqual(1000000);
+    expect((EXPERIMENT_RUNNER_MAX_CADENCE_HOURS + 1) * 3600).toBeGreaterThan(1000000);
+    expect(EXPERIMENT_RUNNER_GUIDE).toContain("Cadence is capped at 277 hours");
+    expect(EXPERIMENT_RUNNER_GUIDE).toContain("above 1,000,000 seconds");
+  });
+
+  it.each([277, 278])("validates cadence %s hours before Go", async (hours) => {
+    const app = startRunner();
     await app.load({
-      experiments: { e1: { ...RUNNING, flag_state: { percentage: 25 } } },
-      tasks: { shutdown, ramp: { ...TASK, title: "Ramp after shutdown" } },
+      experiments: { e1: { ...PLANNED, plan: { ...PLAN, cadence_hours: hours } } },
     });
-    (document.getElementById("approve-shutdown") as HTMLButtonElement).click();
-    await waitFor(() =>
-      expect((document.getElementById("approve-ramp") as HTMLButtonElement).disabled).toBe(true),
-    );
-    accept({ actionId: "a1" });
-    await waitFor(() => expect(app.writes).toHaveLength(1));
-    app.watches[0].listener({
-      status: "live",
-      items: [{ id: "a1", action: "respond_to_task", params: null, status: "running" }],
+    button("Go: approve this plan").click();
+    if (hours === 277)
+      await waitFor(() => expect(app.requests[0]?.action).toBe("start_experiment"));
+    else {
+      await waitFor(() => expect(document.body.textContent).toContain("between 1 and 277 hours"));
+      expect(app.requests).toEqual([]);
+      expect(app.writes).toEqual([]);
+    }
+  });
+
+  it("rejects an unsupported approved cadence before Resume schedules timers", async () => {
+    const plan = { ...PLAN, cadence_hours: 278 };
+    const app = startRunner();
+    await app.load({
+      experiments: { e1: { ...RUNNING, stage: "paused", plan, approved_plan: plan } },
     });
-    await waitFor(() =>
-      expect((document.getElementById("approve-ramp") as HTMLButtonElement).disabled).toBe(true),
-    );
-    app.watches[0].listener({
-      status: "live",
-      items: [
-        {
-          id: "a1",
-          action: "respond_to_task",
-          params: null,
-          status: "done",
-          summary: "Refused: scope drift.",
+    button("Resume").click();
+    await waitFor(() => expect(document.body.textContent).toContain("between 1 and 277 hours"));
+    expect(app.requests).toEqual([]);
+  });
+
+  it("explains how to recover from a metadata reserve refusal", async () => {
+    const app = startRunner();
+    await app.load({
+      experiments: {
+        e1: {
+          ...RUNNING,
+          stage: "planned",
+          title: "界".repeat(160),
+          flag_state: {
+            flag_key: "界".repeat(100),
+            population: "界".repeat(240),
+            note: "界".repeat(100),
+            variant: "界".repeat(100),
+          },
         },
-      ],
+      },
     });
+    button("Go: approve this plan").click();
     await waitFor(() =>
-      expect((document.getElementById("approve-ramp") as HTMLButtonElement).disabled).toBe(false),
+      expect(document.body.textContent).toContain("shorten the title and observation notes"),
     );
-    expect(button("Turn the flag off").disabled).toBe(false);
+    expect(document.body.textContent).toContain(
+      "preserving approved scope and owner IDs, then retry",
+    );
+    expect(app.requests).toEqual([]);
   });
 
   it("does not allow read-only viewers to request or write", async () => {

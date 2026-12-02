@@ -1761,6 +1761,10 @@ its discoverability.
   The space session owns
   daily metric-check and hourly stall timers; **Pause** and **Stop** cancel both
   without changing the flag, and **Resume** revalidates before scheduling again.
+  Cadence is limited to 1–277 hours to fit the timer service. **Check now**
+  runs an immediate check; while paused after a rejected stop it is read-only.
+  Only a fresh passing guardrail check clears that breach, leaving the
+  experiment paused until the person resumes it.
   The running view shows paired variant charts with guardrail thresholds,
   bounded ramp history, Waiting on you, Conversation and the final readout.
   Its preview and **See an example experiment** use made-up data with controls
