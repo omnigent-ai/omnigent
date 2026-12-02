@@ -60,11 +60,23 @@ def policy():
 
     def get(value, *, label_keys):
         assert label_keys in (
-            (CREATED_BY_SESSION_LABEL_KEY,),
+            (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
             (),
             (CLOSED_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
         )
-        return next((row for row in sessions.values() if row.id == value), None)
+        row = next((row for row in sessions.values() if row.id == value), None)
+        return (
+            SimpleNamespace(
+                **{
+                    **vars(row),
+                    "labels": {
+                        key: value for key, value in row.labels.items() if key in label_keys
+                    },
+                }
+            )
+            if row
+            else None
+        )
 
     def listed(runner, *, limit, label_keys):
         assert label_keys == ()
@@ -408,17 +420,22 @@ def test_bound_runner_can_report_after_archival_only_for_its_owner(policy, owned
 
 
 @pytest.mark.parametrize("source_kind", ["filed", "inherited", "missing", "cycle"])
-def test_side_chat_ancestry_preserves_project_scope(policy, source_kind):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_side_chat_ancestry_preserves_project_scope(policy, source_kind, legacy):
     scope, sessions, _, _, session = policy
     source = sessions["source"]
     if source_kind == "inherited":
         source = session("child", parent=source.id)
     side_chat = session("side_chat")
-    side_chat.side_chat_parent_id = {
+    source_id = {
         "missing": "f" * 32,
         "cycle": side_chat.id,
     }.get(source_kind, source.id)
-    lineage = scope._lineage(side_chat, {})
+    if legacy:
+        side_chat.labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source_id
+    else:
+        side_chat.side_chat_parent_id = source_id
+    lineage = scope._lineage(scope._get(side_chat.id, {}), {})
     if source_kind in {"missing", "cycle"}:
         assert lineage is None
     else:

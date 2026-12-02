@@ -25,7 +25,10 @@ from omnigent.server.routes._agent_origin import (
     runner_hosts_session,
 )
 from omnigent.stores import ConversationStore, PermissionStore
-from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
 from omnigent.util.uuid import normalize_uuid
 
 _MAX_LINEAGE = 32
@@ -70,7 +73,7 @@ class AgentSessionScope:
             return None
         if normalized not in cache:
             cache[normalized] = self._conversations.get_conversation(
-                normalized, label_keys=(CREATED_BY_SESSION_LABEL_KEY,)
+                normalized, label_keys=(CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
             )
         return cache[normalized]
 
@@ -78,7 +81,9 @@ class AgentSessionScope:
         """Return at most 32 ancestors, or None if the root cannot be reached."""
         chain = [conversation]
         while parent_id := (
-            chain[-1].parent_conversation_id or getattr(chain[-1], "side_chat_parent_id", None)
+            chain[-1].parent_conversation_id
+            or getattr(chain[-1], "side_chat_parent_id", None)
+            or (chain[-1].labels or {}).get(SIDE_CHAT_SOURCE_LABEL_KEY)
         ):
             if len(chain) >= _MAX_LINEAGE:
                 return None
