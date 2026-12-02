@@ -6,6 +6,7 @@ from typing import Any, Literal
 import httpx
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_TIMEOUT
 from omnigent.session_host import normalize_session_id
 from omnigent.tools.builtins.session_message import (
     SESSION_MESSAGE_MAX_CHARS,
@@ -60,7 +61,11 @@ async def execute_message_tool(
         path = f"/v1/sessions/{target}/events"
         payload = {"type": "session_message", "data": {"message": message}}
         headers = {ORCHESTRATION_SOURCE_HEADER: source_id}
-        response = await client.post(path, headers=headers, json=payload, timeout=60)
+        # The server answers only once it has woken a stopped target's host and any
+        # input policy has decided, so a shorter read reports delivered messages unconfirmed.
+        response = await client.post(
+            path, headers=headers, json=payload, timeout=_ASK_GATE_DELIVERY_TIMEOUT
+        )
         if response.status_code >= 500 or response.status_code in (408, 429):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")
     except (httpx.HTTPError, ValueError):

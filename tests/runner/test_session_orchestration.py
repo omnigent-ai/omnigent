@@ -460,6 +460,35 @@ async def test_message_timeout_is_not_retried(failure, after_routing):
 
 
 @pytest.mark.asyncio
+async def test_message_outwaits_the_server_holding_it_before_it_answers():
+    from omnigent.server.managed_hosts import MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S
+    from omnigent.spec.types import DEFAULT_ASK_TIMEOUT
+
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(202, json={"queued": True, "item_id": "item_1"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = await execute_tool(
+            tool_name="sys_session_message",
+            arguments=json.dumps({"session_id": uuid4().hex, "message": "Work"}),
+            server_client=client,
+            conversation_id="manager",
+        )
+    assert json.loads(result) == {"queued": True, "item_id": "item_1"}
+    timeout = requests[0].extensions["timeout"]
+    # The server answers a message to a stopped managed host after waking it, and
+    # one behind an approval after the verdict; reading less reports either unconfirmed.
+    assert timeout["read"] > MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S
+    assert timeout["read"] >= DEFAULT_ASK_TIMEOUT
+    assert timeout["connect"] <= 30.0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [403, 502, "policy_denied", "runner_disabled"])
 async def test_same_host_first_task_failure_returns_created_session(status, monkeypatch):
     if status == "runner_disabled":
