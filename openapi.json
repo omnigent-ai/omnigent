@@ -5647,6 +5647,18 @@
             ],
             "title": "Model"
           },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What sent a user message no human typed, e.g. `\"loop\"` for a recurring prompt. Client-settable presentation and acknowledgement metadata, never an authorization signal; `None` for ordinary input.",
+            "title": "Origin"
+          },
           "phase": {
             "anyOf": [
               {
@@ -11846,6 +11858,18 @@
             ],
             "description": "Agent name; present on assistant messages, absent on user messages.",
             "title": "Model"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What sent a user message no human typed, e.g. `\"loop\"` for a recurring prompt; omitted when unset.",
+            "title": "Origin"
           },
           "phase": {
             "anyOf": [
