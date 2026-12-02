@@ -4,8 +4,10 @@
 
 /** One choice for a command's argument, such as a model. */
 export interface SlashArgumentOption {
-  /** What the command receives, such as a model id. */
+  /** Catalog id used for matching and highlighting. */
   value: string;
+  /** Argument to apply when it differs from the catalog id. */
+  applyValue?: string;
   label: string;
   /** A second line, such as the provider-facing id. */
   detail?: string;

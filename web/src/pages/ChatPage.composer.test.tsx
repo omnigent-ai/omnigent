@@ -87,9 +87,6 @@ import {
   MobileHeaderControlsSlot,
 } from "@/shell/MobileHeaderControlsSlot";
 
-// Composer reads workspace files via a TanStack query hook (for "@"-file
-// mentions). These slash-command tests don't exercise that, so stub the hook
-// to avoid needing a QueryClientProvider around every bare render.
 // Counts renders of the composer's ⌘K settings, which render nothing themselves.
 const composerPaletteSettings = vi.hoisted(() => ({ renders: 0 }));
 vi.mock("@/components/composer/composerSectionSettings", async (importOriginal) => {
@@ -102,17 +99,18 @@ vi.mock("@/components/composer/composerSectionSettings", async (importOriginal) 
     },
   };
 });
+// Stub workspace queries so isolated composer renders need no QueryClientProvider.
+const workspaceFilesFixture = vi.hoisted(() => ({ isLoading: false }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => {
   const actual = await importOriginal<typeof UseWorkspaceChangedFilesModule>();
   return {
     ...actual,
-    useWorkspaceAllFiles: () => ({ data: undefined }),
+    useWorkspaceAllFiles: () => ({ data: undefined, isLoading: workspaceFilesFixture.isLoading }),
     useWorkspaceDirectory: () => ({ data: undefined }),
     useWorkspaceFileSearch: () => ({ data: undefined }),
   };
 });
-// The "@" menu's session rows read the sidebar cache and a search query; these
-// tests don't open it, so stub the source like the workspace hooks above.
+// The mention menu's session rows read the sidebar cache and a search query.
 vi.mock("@/hooks/useSessionMentionEntries", () => ({
   MENTION_SEARCH_DEBOUNCE_MS: 300,
   useSessionMentionEntries: () => [],
@@ -10472,6 +10470,13 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(editor).toHaveAttribute("aria-activedescendant", row.id);
     });
 
+    it("does not check a model while Smart Routing is active", async () => {
+      const { editor } = await modelComposer({ costRoutingEligible: true });
+      act(() => useChatStore.setState({ costControlModeOverride: "on" }));
+      type(editor, "/model ");
+      expect(within(menu()!).queryByLabelText("Current")).toBeNull();
+    });
+
     it("filters and applies the model through the normal command route", async () => {
       const { editor, props } = await modelComposer();
       act(() => useChatStore.setState({ sessionHarness: "claude-sdk" }));
@@ -10508,15 +10513,25 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(document.activeElement).toBe(editor);
     });
 
-    it("applies Default as a reset when the session supports it", async () => {
-      const { editor } = await modelComposer();
-      act(() => useChatStore.setState({ sessionHarness: "claude-sdk" }));
-      type(editor, "/model def");
-      fireEvent.keyDown(editor, { key: "Enter" });
-      expect(useChatStore.getState().setModel).toHaveBeenCalledWith(null, {
-        expectConfirmation: false,
-      });
-    });
+    it.each([
+      { name: "synthetic", options: models, filter: "def" },
+      {
+        name: "catalog",
+        options: [{ id: "primary", displayName: "Primary", isDefault: true }],
+        filter: "pri",
+      },
+    ])(
+      "applies $name Default as a reset when the session supports it",
+      async ({ options, filter }) => {
+        const { editor } = await modelComposer({ codexModelOptions: options });
+        act(() => useChatStore.setState({ sessionHarness: "claude-sdk" }));
+        type(editor, `/model ${filter}`);
+        fireEvent.keyDown(editor, { key: "Enter" });
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith(null, {
+          expectConfirmation: false,
+        });
+      },
+    );
 
     it("highlights an unlisted current model without applying it", async () => {
       const { editor } = await modelComposer();
@@ -10576,9 +10591,44 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model custom-id");
       expectPopup(editor);
       expect(menu()).toHaveTextContent("Press Enter to use it as typed");
+      expect(within(menu()!).getByRole("status")).toHaveTextContent(
+        "Press Enter to use it as typed",
+      );
       expect(editor).not.toHaveAttribute("aria-activedescendant");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(useChatStore.getState().setModel).toHaveBeenCalledWith("custom-id", expect.anything());
+    });
+
+    it("scrolls the newly highlighted row into view when filtering keeps the same index", async () => {
+      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+      onTestFinished(() => scroll.mockRestore());
+      const { editor } = await modelComposer();
+      act(() => useChatStore.setState({ sessionModelOverride: null, llmModel: null }));
+      type(editor, "/model ");
+      const defaultRow = screen.getByTestId("slash-argument-option-default");
+      expect(editor).toHaveAttribute("aria-activedescendant", defaultRow.id);
+      scroll.mockClear();
+      type(editor, "son");
+      const sonnet = screen.getByTestId("slash-argument-option-sonnet");
+      expect(editor).toHaveAttribute("aria-activedescendant", sonnet.id);
+      expect(scroll.mock.instances).toContain(sonnet);
+    });
+
+    it("suppresses model choices while a mention listing is pending", async () => {
+      workspaceFilesFixture.isLoading = true;
+      onTestFinished(() => {
+        workspaceFilesFixture.isLoading = false;
+      });
+      const { editor, props } = await modelComposer();
+      act(() => useChatStore.setState({ sessionHarness: "claude-native" }));
+      type(editor, "/model ");
+      expect(menu()).not.toBeNull();
+      type(editor, "@");
+      expect(screen.getByTestId("file-mention-menu")).toHaveTextContent("Loading…");
+      expect(menu()).toBeNull();
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(props.onSend).not.toHaveBeenCalled();
+      expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
     });
 
     it("shows an empty catalog even when Default is offered", async () => {

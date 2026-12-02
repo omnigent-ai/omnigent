@@ -121,7 +121,8 @@ export function useSlashArgumentStage({
 
   // A row clicked, or a key pressed, after the draft locked does nothing.
   const choose = (option: SlashArgumentOption) => {
-    if (stage && allowRef.current && !option.disabled) onChoose(stage.command, option.value);
+    if (stage && allowRef.current && !option.disabled)
+      onChoose(stage.command, option.applyValue ?? option.value);
   };
 
   // A completed draft puts the caret after the completion once React has committed it.
@@ -138,6 +139,16 @@ export function useSlashArgumentStage({
   }, [text, targetRef]);
   const complete = (command: string, value: string) => {
     const completed = `${command} ${value}`;
+    if (completed === text) {
+      pendingCaret.current = null;
+      const target = targetRef.current;
+      if (target && target.value === completed) {
+        target.focus({ preventScroll: true });
+        target.setSelectionRange(completed.length, completed.length);
+        setSelection({ text: completed, start: completed.length, end: completed.length });
+      }
+      return;
+    }
     pendingCaret.current = { text: completed, caret: completed.length };
     setText(completed);
   };
@@ -190,7 +201,7 @@ export function useSlashArgumentStage({
     }
     if (event.key === "Tab" && !event.shiftKey) {
       event.preventDefault();
-      if (allowRef.current) complete(stage.command, option.value);
+      if (allowRef.current) complete(stage.command, option.applyValue ?? option.value);
       return true;
     }
     if (event.key === "Enter" && !event.shiftKey) {

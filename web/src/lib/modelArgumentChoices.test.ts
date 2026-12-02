@@ -48,8 +48,11 @@ describe("modelArgumentChoices", () => {
   it("does not add Default when the catalog provides it or inference is configured", () => {
     const catalog = [{ id: "primary", displayName: "Primary", isDefault: true }];
     expect(modelArgumentChoices(catalog, { current: "primary", supportsModelReset: true })).toEqual(
-      [{ value: "primary", label: "Primary", current: true }],
+      [{ value: "primary", applyValue: "default", label: "Primary", current: true }],
     );
+    expect(
+      modelArgumentChoices(catalog, { current: "primary", supportsModelReset: false }),
+    ).toEqual([{ value: "primary", label: "Primary", current: true }]);
     expect(
       modelArgumentChoices(OPTIONS, {
         current: null,
@@ -62,16 +65,45 @@ describe("modelArgumentChoices", () => {
     );
   });
 
+  it("suppresses all current marks while Smart Routing is on", () => {
+    expect(
+      modelArgumentChoices(OPTIONS, {
+        current: "sonnet",
+        supportsModelReset: true,
+        routingOn: true,
+      }),
+    ).toEqual([defaultRow, ...modelRows]);
+    expect(
+      modelArgumentChoices(OPTIONS, { current: null, supportsModelReset: true, routingOn: true }),
+    ).toEqual([defaultRow, ...modelRows]);
+    const rows = modelArgumentChoices(OPTIONS, {
+      current: "retired",
+      supportsModelReset: true,
+      routingOn: true,
+    });
+    expect(rows.at(-1)).toEqual({
+      value: "retired",
+      label: "retired (current)",
+      current: false,
+      disabled: true,
+    });
+  });
+
   it("checks the Fusion row for a selected Fusion combination", () => {
     const options = [
       { id: "solo", displayName: "Solo" },
-      { id: "fusion", displayName: "Fusion", fusion: { default: "fusion-pair", combos: [] } },
+      {
+        id: "fusion",
+        displayName: "Fusion",
+        isDefault: true,
+        fusion: { default: "fusion-pair", combos: [] },
+      },
     ];
     expect(
-      modelArgumentChoices(options, { current: "fusion-pair", supportsModelReset: false }),
+      modelArgumentChoices(options, { current: "fusion-pair", supportsModelReset: true }),
     ).toEqual([
       { value: "solo", label: "Solo", current: false },
-      { value: "fusion", label: "Fusion", current: true },
+      { value: "fusion", applyValue: "fusion-pair", label: "Fusion", current: true },
     ]);
   });
 });

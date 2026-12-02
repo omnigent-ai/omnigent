@@ -37,6 +37,7 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import {
   effortAfterModelChange,
   modelPickerSelection,
+  modelPickerValueForKey,
   selectedModelForPicker,
   type NativeModelPickerKind,
 } from "@/lib/composerCapabilities";
@@ -277,13 +278,10 @@ export function SessionHarnessPicker({
     pickerSelectedModel,
     supportsModelReset,
     inferenceConfigured,
+    routingOn,
   );
-  const modelValueForKey = (key: string): string | null => {
-    const option = modelOptions.find((model) => model.id === key);
-    if (composerFusion !== undefined && key === composerFusionOption?.id)
-      return composerFusion.default;
-    return key === "__default__" || (supportsModelReset && option?.isDefault) ? null : key;
-  };
+  const modelValueForKey = (key: string) =>
+    modelPickerValueForKey(modelOptions, key, supportsModelReset);
   const modelSection: ComposerConfigSection | undefined = showModels
     ? {
         testId: "composer-agent-models",
@@ -300,7 +298,7 @@ export function SessionHarnessPicker({
                 {
                   key: "__default__",
                   label: "Default",
-                  checked: !routingOn && pickerSelectedModel === null,
+                  checked: modelSelection.defaultCurrent,
                   disabled: busy || pendingModelChange !== null || !!inferenceError,
                   onSelect: () => selectModel(null),
                   testId: "composer-agent-model-default",
@@ -328,7 +326,7 @@ export function SessionHarnessPicker({
                 {
                   key: "__current__",
                   label: `${modelSummary ?? "Default"} (current)`,
-                  checked: !routingOn,
+                  checked: modelSelection.unlistedCurrent,
                   disabled: true,
                   className: "whitespace-normal break-words",
                   data: { "data-model-id": modelSelection.unlistedModel },

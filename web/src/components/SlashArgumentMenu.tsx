@@ -17,6 +17,7 @@ function statusLine(stage: SlashArgumentStage): string {
   if (stage.status === "loading") return "Loading choices…";
   if (stage.status === "error") return "Couldn’t load the choices.";
   if (stage.empty) return "None listed for this session.";
+  if (stage.options.length === 0) return emptyLine(stage);
   return stage.options.length === 1 ? "1 choice" : `${stage.options.length} choices`;
 }
 
@@ -51,7 +52,7 @@ export function SlashArgumentMenu({
   useEffect(() => {
     if (activeIndex < 0) return;
     listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
-  }, [activeIndex]);
+  }, [activeIndex, stage.options]);
   const { options, status } = stage;
   const showRows = options.length > 0;
   return (

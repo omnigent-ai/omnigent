@@ -235,7 +235,7 @@ import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import { pickListInputProps } from "@/lib/listNavigationKeys";
 import { useSlashArgumentStage } from "@/hooks/useSlashArgumentStage";
 import { SlashArgumentMenu, slashArgumentOptionId } from "@/components/SlashArgumentMenu";
-import { modelArgumentChoices } from "@/lib/modelArgumentChoices";
+import { DEFAULT_MODEL_CHOICE, modelArgumentChoices } from "@/lib/modelArgumentChoices";
 import type { SlashArgumentChoices } from "@/lib/slashArgumentStage";
 import {
   INVENTORY_HARNESS_IDS,
@@ -3580,7 +3580,7 @@ function ComposerImpl(
           );
           return true;
         }
-        const reset = ["default", "off", "reset"].includes(target.toLowerCase());
+        const reset = [DEFAULT_MODEL_CHOICE, "off", "reset"].includes(target.toLowerCase());
         if (reset && !supportsModelReset) {
           setCommandError(
             "This session does not support resetting the model. Choose a model with /model <name>.",
@@ -3848,6 +3848,8 @@ function ComposerImpl(
   });
   const sessionModelOverride = useChatStore((s) => s.sessionModelOverride);
   const sessionLlmModel = useChatStore((s) => s.llmModel);
+  const costControlModeOverride = useChatStore((s) => s.costControlModeOverride);
+  const routingOn = costRoutingEligible && costControlModeOverride === "on";
   const argumentChoices = useMemo(() => {
     const choices: Record<string, SlashArgumentChoices> = {};
     if (showModel) {
@@ -3862,6 +3864,7 @@ function ComposerImpl(
           current,
           supportsModelReset,
           inferenceConfigured,
+          routingOn,
         }),
         empty: codexModelOptions.length === 0,
         status: modelCatalogStatus,
@@ -3877,6 +3880,7 @@ function ComposerImpl(
     sessionLlmModel,
     supportsModelReset,
     inferenceConfigured,
+    routingOn,
     modelCatalogStatus,
     onRetryModelCatalog,
   ]);
@@ -4194,7 +4198,7 @@ function ComposerImpl(
         setCommandError(null);
         return;
       }
-      // In the textarea, bare "/model" when the session has a switchable model (claude-native):
+      // Bare "/model" when the session has a switchable model (claude-native):
       // sent as plaintext it would open Claude's interactive selector inside the
       // vendor TUI, which the web UI can't render — the session just blocks. Open
       // the composer's config gear modal (which owns the Model dropdown) instead

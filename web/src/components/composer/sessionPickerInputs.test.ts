@@ -13,6 +13,7 @@ const hostProbe = vi.hoisted(() => ({
   harness: "",
   isFetching: false,
   isError: false,
+  isFetched: false,
   refetch: vi.fn(),
 }));
 vi.mock("@/hooks/useHosts", () => ({
@@ -23,6 +24,7 @@ vi.mock("@/hooks/useHosts", () => ({
       data: hostProbe.options,
       isFetching: hostProbe.isFetching,
       isError: hostProbe.isError,
+      isFetched: hostProbe.isFetched,
       refetch: hostProbe.refetch,
     };
   },
@@ -48,6 +50,7 @@ afterEach(() => {
   hostProbe.harness = "";
   hostProbe.isFetching = false;
   hostProbe.isError = false;
+  hostProbe.isFetched = false;
   hostProbe.refetch.mockClear();
 });
 
@@ -139,13 +142,28 @@ it("exposes the active host catalog's loading, failure, and retry", () => {
   expect(result.current.modelCatalogStatus).toBe("loading");
   hostProbe.isFetching = false;
   hostProbe.isError = true;
+  hostProbe.isFetched = true;
   rerender();
   expect(result.current.modelCatalogStatus).toBe("error");
   act(() => result.current.onRetryModelCatalog?.());
   expect(hostProbe.refetch).toHaveBeenCalledOnce();
   hostProbe.isFetching = true;
   rerender();
-  expect(result.current.modelCatalogStatus).toBe("loading");
+  expect(result.current.modelCatalogStatus).toBe("error");
+  // A retry without cached data resets TanStack's error flag while fetching.
+  hostProbe.isError = false;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("error");
+  hostProbe.isFetching = false;
+  hostProbe.options = [];
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("ready");
+  hostProbe.isFetching = true;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("ready");
+  hostProbe.isError = true;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("error");
   hostProbe.isFetching = false;
   hostProbe.isError = false;
   hostProbe.options = ACTIVE_OPTIONS;

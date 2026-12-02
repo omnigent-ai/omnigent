@@ -1,6 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { useSlashArgumentStage } from "./useSlashArgumentStage";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
+import { useSlashArgumentStage, type UseSlashArgumentStageOptions } from "./useSlashArgumentStage";
 
 const choices = {
   "/model": { options: [{ value: "opus", label: "Opus" }], status: "ready" as const },
@@ -8,7 +9,10 @@ const choices = {
 const escape = { key: "Escape", shiftKey: false, preventDefault: () => {} };
 const intent = { shouldPreferSendOverCompletion: false };
 
-function renderStage(initial: { text: string; draftKey: string }) {
+function renderStage(
+  initial: { text: string; draftKey: string },
+  overrides: Partial<Omit<UseSlashArgumentStageOptions, "text" | "draftKey">> = {},
+) {
   return renderHook(
     ({ text, draftKey }: { text: string; draftKey: string }) =>
       useSlashArgumentStage({
@@ -19,6 +23,7 @@ function renderStage(initial: { text: string; draftKey: string }) {
         targetRef: { current: null },
         onChoose: vi.fn(),
         setText: vi.fn(),
+        ...overrides,
       }),
     { initialProps: initial },
   );
@@ -56,21 +61,9 @@ describe("useSlashArgumentStage's highlight", () => {
         status: "ready" as const,
       },
     };
-    const stage = renderHook(
-      ({ text }: { text: string }) =>
-        useSlashArgumentStage({
-          text,
-          draftKey: "session-a",
-          choices: models,
-          allowOpen: true,
-          targetRef: { current: null },
-          onChoose: vi.fn(),
-          setText: vi.fn(),
-        }),
-      { initialProps: { text: "/model " } },
-    );
+    const stage = renderStage({ text: "/model ", draftKey: "session-a" }, { choices: models });
     expect(stage.result.current.index).toBe(1);
-    stage.rerender({ text: "/model o" });
+    stage.rerender({ text: "/model o", draftKey: "session-a" });
     expect(stage.result.current.stage?.options[stage.result.current.index]?.value).toBe("opus");
   });
 });
@@ -89,21 +82,12 @@ describe("useSlashArgumentStage's keys", () => {
 
   it("forgets a moved highlight once the filter changes, so an exact id wins", () => {
     const onChoose = vi.fn();
-    const stage = renderHook(
-      ({ text }: { text: string }) =>
-        useSlashArgumentStage({
-          text,
-          draftKey: "session-a",
-          choices: two,
-          allowOpen: true,
-          targetRef: { current: null },
-          onChoose,
-          setText: vi.fn(),
-        }),
-      { initialProps: { text: "/model " } },
+    const stage = renderStage(
+      { text: "/model ", draftKey: "session-a" },
+      { choices: two, onChoose },
     );
     act(() => void stage.result.current.handleKey(key("ArrowDown"), intent));
-    stage.rerender({ text: "/model opus" });
+    stage.rerender({ text: "/model opus", draftKey: "session-a" });
     act(() => void stage.result.current.handleKey(key("Enter"), intent));
     expect(onChoose).toHaveBeenCalledWith("/model", "opus");
   });
@@ -130,18 +114,15 @@ describe("useSlashArgumentStage's keys", () => {
     const onChoose = vi.fn();
     const setText = vi.fn();
     const current = { value: "retired", label: "retired (current)", current: true, disabled: true };
-    const stage = renderHook(() =>
-      useSlashArgumentStage({
-        text: "/model ",
-        draftKey: "session-a",
+    const stage = renderStage(
+      { text: "/model ", draftKey: "session-a" },
+      {
         choices: {
           "/model": { options: [{ value: "opus", label: "Opus" }, current], status: "ready" },
         },
-        allowOpen: true,
-        targetRef: { current: null },
         onChoose,
         setText,
-      }),
+      },
     );
     expect(stage.result.current.index).toBe(1);
     act(() => {
@@ -158,17 +139,62 @@ describe("useSlashArgumentStage's keys", () => {
     expect(onChoose).toHaveBeenCalledWith("/model", "opus");
   });
 
+  it("places the caret immediately when Tab completes the same text", () => {
+    const target = { value: "/model opus", focus: vi.fn(), setSelectionRange: vi.fn() };
+    const setText = vi.fn();
+    const stage = renderStage(
+      { text: target.value, draftKey: "session-a" },
+      {
+        targetRef: { current: target as unknown as ComposerTextTarget },
+        setText,
+      },
+    );
+    act(() => void stage.result.current.handleKey(key("Tab"), intent));
+    expect(setText).not.toHaveBeenCalled();
+    expect(target.focus).toHaveBeenCalledOnce();
+    expect(target.setSelectionRange).toHaveBeenCalledExactlyOnceWith(
+      target.value.length,
+      target.value.length,
+    );
+
+    target.value = "/model op";
+    stage.rerender({ text: target.value, draftKey: "session-a" });
+    target.value = "/model opus";
+    stage.rerender({ text: target.value, draftKey: "session-a" });
+    expect(target.focus).toHaveBeenCalledOnce();
+    expect(target.setSelectionRange).toHaveBeenCalledOnce();
+  });
+
+  it("applies and completes a row's mapped value while matching its catalog id", () => {
+    const onChoose = vi.fn();
+    const setText = vi.fn();
+    const stage = renderStage(
+      { text: "/model pri", draftKey: "session-a" },
+      {
+        choices: {
+          "/model": {
+            options: [{ value: "primary", applyValue: "default", label: "Primary" }],
+            status: "ready",
+          },
+        },
+        onChoose,
+        setText,
+      },
+    );
+    act(() => {
+      stage.result.current.handleKey(key("Tab"), intent);
+      stage.result.current.handleKey(key("Enter"), intent);
+    });
+    expect(setText).toHaveBeenCalledWith("/model default");
+    expect(onChoose).toHaveBeenCalledWith("/model", "default");
+  });
+
   it("holds readline navigation when there are no rows", () => {
-    const stage = renderHook(() =>
-      useSlashArgumentStage({
-        text: "/model custom",
-        draftKey: "session-a",
+    const stage = renderStage(
+      { text: "/model custom", draftKey: "session-a" },
+      {
         choices: { "/model": { options: [], status: "ready" } },
-        allowOpen: true,
-        targetRef: { current: null },
-        onChoose: vi.fn(),
-        setText: vi.fn(),
-      }),
+      },
     );
     const preventDefault = vi.fn();
     expect(
@@ -182,16 +208,11 @@ describe("useSlashArgumentStage's keys", () => {
 
   it("makes Retry the row ↵ runs when loading failed", () => {
     const retry = vi.fn();
-    const stage = renderHook(() =>
-      useSlashArgumentStage({
-        text: "/model ",
-        draftKey: "session-a",
+    const stage = renderStage(
+      { text: "/model ", draftKey: "session-a" },
+      {
         choices: { "/model": { options: [], status: "error", retry } },
-        allowOpen: true,
-        targetRef: { current: null },
-        onChoose: vi.fn(),
-        setText: vi.fn(),
-      }),
+      },
     );
     expect(stage.result.current.index).toBe(0);
     act(() => void stage.result.current.handleKey(key("Enter"), intent));

@@ -46,18 +46,34 @@ export function selectedModelForPicker(
   return requestedModel ?? (kind === "configured" ? reportedModel : null);
 }
 
+/** Resolve a picker row to the model the session will use. */
+export function modelPickerValueForKey(
+  options: readonly NativeModelOption[],
+  key: string,
+  supportsModelReset: boolean,
+): string | null {
+  const fusion = fusionOption(options);
+  if (fusion?.fusion && key === fusion.id) return fusion.fusion.default;
+  const option = options.find((model) => model.id === key);
+  return key === "__default__" || (supportsModelReset && option?.isDefault) ? null : key;
+}
+
 /** Shared row selection for the settings picker and inline model menu. */
 export function modelPickerSelection(
   options: readonly NativeModelOption[],
   selectedModel: string | null,
   supportsModelReset: boolean,
   inferenceConfigured?: boolean,
+  routingOn = false,
 ) {
   const fusion = fusionOption(options);
+  const selectedModelId = fusion && isFusionModelUid(selectedModel) ? fusion.id : selectedModel;
   return {
     offersDefault:
       supportsModelReset && !inferenceConfigured && !options.some((option) => option.isDefault),
-    selectedModelId: fusion && isFusionModelUid(selectedModel) ? fusion.id : selectedModel,
+    defaultCurrent: !routingOn && selectedModel === null,
+    selectedModelId: routingOn ? null : selectedModelId,
+    unlistedCurrent: !routingOn,
     unlistedModel:
       selectedModel &&
       !isFusionModelUid(selectedModel) &&

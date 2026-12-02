@@ -281,9 +281,11 @@ export function useSessionPickerInputs(
     shouldShowEffortPicker(capabilitySource, sdkEffortFamily) && effortLevels.length > 0;
   const catalogStatus = () => {
     if (codexModelOptions.length > 0 || !probeEnabled || !session?.hostId) return "ready";
-    if (hostProbe.isFetching) return "loading";
     if (hostProbe.isError) return "error";
-    return "ready";
+    if (hostProbeOptions != null) return "ready";
+    // Without data, a previously settled probe failed, even while retrying.
+    if (hostProbe.isFetched) return "error";
+    return hostProbe.isFetching ? "loading" : "ready";
   };
   return {
     costRoutingEligible,
