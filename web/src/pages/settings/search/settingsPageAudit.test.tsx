@@ -402,12 +402,16 @@ const OMNI_ADVISOR_PROMPT: SettingsRoute = {
   url: "/v1/proactive-agent/prompt",
   body: { prompt: "Be useful.", default_prompt: "Be useful.", overridden: false },
 };
+const FLOATING_PANES_UNAVAILABLE =
+  "Shows only where sidebar v2 or floating panes is on; the web › sidebar v2 scenario checks it.";
+const APPEARANCE_HIDES = { "pane-corners": FLOATING_PANES_UNAVAILABLE };
 const GENERAL_WEB_HIDES = {
   "open-links-in-app": DESKTOP_ONLY,
   "global-shortcut": DESKTOP_ONLY,
   "floating-composer-shortcut": DESKTOP_ONLY,
   "widen-window-for-right-sidebar": DESKTOP_ONLY,
   "browser-agent-tools": DESKTOP_ONLY,
+  "trusted-remote-hosts": DESKTOP_ONLY,
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
@@ -530,6 +534,35 @@ function harnessPageScenario(harness: NativeHarnessId): SettingsAuditScenario {
 }
 
 const SCENARIOS: readonly SettingsAuditScenario[] = [
+  {
+    section: "general",
+    scenario: "desktop trusted hosts",
+    ready: [TITLES_LOADED, "https://server.example.com/"],
+    hides: {
+      ...Object.fromEntries(
+        Object.entries(GENERAL_WEB_HIDES).filter(
+          ([id]) =>
+            !["trusted-remote-hosts", "browser-agent-tools", "open-links-in-app"].includes(id),
+        ),
+      ),
+      "open-in-desktop-app": "Already running in the desktop app.",
+    },
+    states: { "session-title-instructions": ["loaded"] },
+    setup: () => {
+      vi.stubGlobal("omnigentDesktop", {
+        kind: "electron",
+        browserOpenOrNavigate: vi.fn(),
+        getDesktopFeatures: async () => ({ trustedRemoteLocalhostPreview: true }),
+        getTrustedRemoteHosts: async () => ({
+          ok: true,
+          serverUrl: "https://server.example.com/",
+          hosts: [{ server_url: "https://server.example.com/", host_id: "example-host" }],
+        }),
+        addTrustedRemoteHost: vi.fn(),
+        removeTrustedRemoteHost: vi.fn(),
+      });
+    },
+  },
   {
     section: "harnesses",
     scenario: "web",
@@ -892,6 +925,20 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "archived",
+    scenario: "web › list failed",
+    // A 400 isn't retried, so the failure shows at once.
+    routes: [
+      {
+        url: "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=archived&expand_families=true&include_archived=true",
+        status: 400,
+        body: { detail: "Bad request" },
+      },
+    ],
+    ready: ["Couldn't load archived sessions."],
+    states: { "archived-sessions": ["load failed"] },
+  },
+  {
+    section: "archived",
     scenario: "web › expired, in a project, with more pages",
     // Kept 7 days, so the old session is expired; filed in a project; and a page follows.
     setup: () => writeRetentionDays(7),
@@ -930,6 +977,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
+    hides: APPEARANCE_HIDES,
     scenario: "web",
     ready: ["Settings data"],
     // Collapsing project sessions is on by default, so its page size shows.
@@ -954,6 +1002,14 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
+    scenario: "web › sidebar v2",
+    info: { features: { ...SERVER_INFO.features, workspace_sidebar_v2: true } },
+    ready: ["Settings data"],
+    states: { "project-folder-pagination": ["collapsed"] },
+  },
+  {
+    section: "appearance",
+    hides: APPEARANCE_HIDES,
     scenario: "web › custom palette",
     setup: () => writeThemePalette("custom"),
     ready: ["Background tint"],
@@ -973,6 +1029,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
+    hides: APPEARANCE_HIDES,
     scenario: "web › agents failed to load",
     routes: [{ url: "/v1/agents", status: 500, body: {} }],
     ready: ["Couldn't load this server's harnesses and agents."],
@@ -980,6 +1037,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
+    hides: APPEARANCE_HIDES,
     scenario: "web › in a Databricks embed",
     embedded: true,
     setup: () =>

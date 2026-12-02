@@ -20,12 +20,12 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import httpx
 import yaml
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.exc import StatementError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
@@ -89,6 +89,7 @@ from omnigent.server import (
     session_live_state,
     session_pull_requests,
     shutdown_state,
+    spaces,
     workflows,
 )
 from omnigent.server.auth import (
@@ -103,12 +104,16 @@ from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
     RunnerBackgroundTitleGenerator,
 )
+from omnigent.server.background_session_titles import (
+    install_coordinator as install_background_title_coordinator,
+)
 from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
 from omnigent.server.feature_flags import (
     DeploymentGate,
     Feature,
     FeatureFlags,
     deployment_gate_enabled,
+    factory_enabled,
     harness_install_enabled,
     resolve_feature_flags,
 )
@@ -165,6 +170,7 @@ from omnigent.server.routes.sessions import (
     set_server_runner_router,
 )
 from omnigent.server.routes.sharing import create_sharing_router
+from omnigent.server.routes.space_permissions import stores_space_grants
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.server.routes.usage import create_usage_router
 from omnigent.server.routes.user_settings import create_user_settings_router
@@ -191,6 +197,8 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
+from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
+from omnigent.spaces.accounts import DeletedAccountSpaces
 from omnigent.stores import (
     AgentStore,
     ArtifactStore,
@@ -212,8 +220,13 @@ from omnigent.stores.policy_store import PolicyStore
 from omnigent.stores.preference_store import PreferenceStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
 from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store.access import (
+    DefaultProjectAccessProvider,
+    ProjectAccessProvider,
+)
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.dispatch import ScheduledTaskDispatchStore
+from omnigent.stores.space_store import SpaceStore
 from omnigent.stores.user_settings_store import (
     open_user_settings_store,
     session_owner_title_instructions,
@@ -317,12 +330,17 @@ class ServerInfoResponse(BaseModel):
     automations_enabled: bool = False
     # Whether agents can post to this caller's Inbox (``/v1/inbox/items``).
     inbox_items_available: bool = False
+    # Whether ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded
+    # batches; a caller repeats it with the returned cursor until that is null.
+    inbox_mark_all_read: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
     dictation_available: bool
     # Scheduled tasks accept the optional random-worktree base ref.
     scheduled_task_worktrees: bool = True
+    # Scheduled tasks accept ``notifications``; older servers reject the field.
+    scheduled_task_notifications: bool = True
     # The archive PATCH accepts ``delete_worktree``; older servers reject it.
     archive_worktree_cleanup: bool = True
     # GET /v1/sessions accepts ``search_scope``; older servers ignore it.
@@ -330,6 +348,9 @@ class ServerInfoResponse(BaseModel):
     # PATCH stores the ``omnigent.muted`` label per viewer; older servers would
     # store it as an ordinary label every collaborator sees.
     session_mute: bool = True
+    # POST /v1/sessions stores an ``omnigent.muted`` label the same way; older
+    # servers would create the session unmuted, with a stray label.
+    session_create_mute: bool = True
     # GET /v1/sessions/projects reports ``config.muted``; older servers drop it,
     # so a saved project mute would never read back.
     project_mute: bool = True
@@ -346,8 +367,14 @@ class ServerInfoResponse(BaseModel):
     scheduled_task_source_sessions: bool = True
     # Scheduled tasks accept ``mcp_services``; older servers reject it.
     scheduled_task_mcp_services: bool = True
+    # Scheduled tasks accept ``workflow_id`` and ``workflow_details`` and write the prompt
+    # that runs the saved workflow; older servers reject them.
+    scheduled_task_workflow_id: bool = True
     # Connected hosts and continued sandbox sessions accept ten-minute schedules.
     scheduled_task_subhour: bool = True
+    # A sandbox that starts a new session each run also accepts ten-minute schedules;
+    # older servers require an hour.
+    scheduled_task_subhour_new_sandbox: bool = True
     # Scheduled tasks accept an explicit ``COUNT=1`` rule that fires once, such as
     # a reminder, and ``first_run_at``. Needs the database scheduler and the
     # ``one_time_automations`` release feature; absent on older servers.
@@ -358,6 +385,10 @@ class ServerInfoResponse(BaseModel):
     # ``POST /v1/sessions/{id}/timers`` saves sys_timer_set timers as scheduled tasks,
     # which needs the database scheduler; absent on older servers.
     session_timers: bool = False
+    # A ``/loop`` timer replaces the running loop in its session and
+    # ``DELETE /v1/sessions/{id}/timers?origin=loop`` stops it; absent on older servers.
+    session_loops: bool = False
+    session_loop_creation: bool = False
     automation_trigger_poll_minutes: int = 10
     # Longest session message this server delivers; older servers omit it and
     # deliver at most 8,000 characters.
@@ -420,6 +451,28 @@ class ServerInfoResponse(BaseModel):
     # ``GET /v1/workflows/shared`` lists those shared with the caller: needs
     # ``workflows`` and a store that keeps workflow grants.
     workflow_sharing: bool = False
+    # /v1/spaces, with the ``spaces`` feature and a space store; absent on older
+    # servers, which clients treat as unsupported.
+    spaces: bool = False
+    # Spaces can be shared through ``/v1/spaces/{id}/permissions``: needs
+    # ``spaces`` and a store that keeps space grants.
+    space_sharing: bool = False
+    # POST /v1/spaces/{id}/copy makes a copy; needs ``spaces``. Absent on older servers,
+    # which clients treat as unsupported.
+    space_copy: bool = False
+    # Spaces can be shared "Can use as template" and made from under New space
+    # (/v1/spaces/templates, /v1/spaces/{id}/from-template): needs ``space_sharing``.
+    # Absent on older servers, which clients treat as unsupported.
+    space_templates: bool = False
+    # Share modes and template links; absent on older servers, which offer neither.
+    space_template_links: bool = False
+    # The server can list the spaces shared with a viewer; without it, "Shared with you"
+    # holds the spaces the viewer has opened. Absent on older servers (clients treat it as
+    # listing).
+    space_shared_listing: bool = True
+    # The server can have spaces shared with the caller at all (Shared with you); absent on
+    # older servers, where space_sharing says it.
+    space_shared_list: bool = False
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
@@ -446,6 +499,12 @@ class ServerInfoResponse(BaseModel):
     # ``POST /v1/scheduled-tasks/{id}/clone`` copies an automation under a new ID, on
     # the database scheduler (``automations_v2``) only; absent on older servers.
     scheduled_task_clone: bool = False
+    # Scheduled tasks accept ``max_retries`` above 0. Needs the database scheduler and
+    # the ``automation_retries`` release feature; absent on older servers.
+    scheduled_task_retries: bool = False
+    # The ``overlap_mode`` values scheduled tasks accept; more than ``allow`` needs the
+    # ``automation_overlap_mode`` release feature. Empty on older servers.
+    scheduled_task_overlap_modes: list[str] = Field(default_factory=list)
     # Session PATCH and project create check the agent tool's calling session;
     # absent on older servers, where moves must not run.
     session_move_source_checks: bool = False
@@ -1949,6 +2008,9 @@ def create_app(
     host_session_recovery: DeploymentGate = False,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
+    space_store: SpaceStore | None = None,
+    space_access: SpaceAccess | None = None,
+    project_access_provider: ProjectAccessProvider | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -1992,6 +2054,13 @@ def create_app(
         automation access without deleting saved tasks.
     :param preference_store: Optional shared-preference API; no launcher adoption.
     :param memory_store: Optional long-term memory backend; mounts ``/v1/memory`` when set.
+    :param space_store: Where spaces are kept; mounts ``/v1/spaces`` when set. The
+        routes and the ``sys_space_*`` tools also need the ``spaces`` release feature.
+    :param space_access: Who may do what with a space; ``None`` gives the owner
+        everything and everyone else their space grants in ``permission_store``.
+    :param project_access_provider: Project access beyond ownership (levels, shares and
+        project-derived session access), consulted only while ``factory`` is on for the
+        caller. ``None`` uses the default, which gives the owner MANAGE and shares nothing.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -2156,6 +2225,7 @@ def create_app(
         load_branding_snapshot,
         load_picker_curation,
         load_server_config,
+        read_only_code_hosts,
         session_title_instructions,
     )
 
@@ -2164,6 +2234,7 @@ def create_app(
     picker_curation = load_picker_curation(resolved_server_config)
     title_instructions = session_title_instructions(resolved_server_config)
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
+    read_only_hosts = read_only_code_hosts(resolved_server_config)
     resolved_feature_flags = feature_flags or resolve_feature_flags()
     if harness_install is None:
         app_harness_install: bool | Callable[[], bool] = resolved_feature_flags.enabled(
@@ -2454,6 +2525,14 @@ def create_app(
                 otel_publisher=server_metrics_otel,
             )
         )
+        # A deleted account's space cleanup noted while spaces were off goes on once they
+        # are on, without waiting for the next account deletion or registration.
+        deleted_account_spaces = getattr(app_inst.state, "deleted_account_spaces", None)
+        if deleted_account_spaces is not None and app_inst.state.spaces_available():
+            try:
+                await asyncio.to_thread(deleted_account_spaces.resume)
+            except Exception:
+                _logger.exception("Space cleanup of deleted accounts deferred at startup")
         # Runner ``runner_last_seen`` is refreshed per-tunnel from each
         # runner tunnel's ping loop (``runner_tunnel._ping_loop``), inside
         # that handler's ``workspace_scope`` — not from a lifespan sweep,
@@ -2470,6 +2549,7 @@ def create_app(
                 build_busy_until,
                 build_on_fire,
                 build_run_now,
+                build_session_busy,
             )
 
             fire_deps = FireDeps(
@@ -2509,6 +2589,7 @@ def create_app(
                 executor = ClaimedRunExecutor(
                     fire_deps, fire_identity=dispatch_hooks.fire_identity
                 )
+
                 scheduled_task_scheduler = PersistentTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
@@ -2520,6 +2601,7 @@ def create_app(
                     busy_until=(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
+                    session_busy=build_session_busy(fire_deps),
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
                     lease_seconds=dispatch_config.lease_seconds,
@@ -2598,10 +2680,12 @@ def create_app(
                 await managed_sandbox_reaper.start()
 
         session_pull_requests.install_refresher(pull_request_refresher)
+        install_background_title_coordinator(background_title_coordinator)
         try:
             with monitor_event_loop():
                 yield
         finally:
+            install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()
             if scheduler_start_retry is not None:
@@ -2655,7 +2739,21 @@ def create_app(
         else None
     )
 
-    app = FastAPI(title="Omnigent Server", lifespan=_lifespan)
+    from omnigent.server.agent_session_scope import AgentSessionScope
+
+    agent_scope = AgentSessionScope(
+        conversation_store,
+        permission_store=permission_store,
+        auth_provider=auth_provider,
+    )
+    # This runs on every route that names a session: while Factory is on, an agent can't
+    # reach sessions in another project.
+    app = FastAPI(
+        title="Omnigent Server",
+        lifespan=_lifespan,
+        dependencies=[Depends(agent_scope.dependency())],
+    )
+    app.state.agent_session_scope = agent_scope
     from omnigent.runtime import telemetry
 
     telemetry.instrument_fastapi_app(app)
@@ -2724,6 +2822,11 @@ def create_app(
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
     app.state.feature_flags = resolved_feature_flags
+    app.state.project_access_provider = (
+        project_access_provider
+        if project_access_provider is not None
+        else DefaultProjectAccessProvider()
+    )
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
@@ -2782,11 +2885,24 @@ def create_app(
             return False
         return all(proactive_agent_settings_store.read(user_id))
 
+    def factory_enabled_for(_owner_id: str | None) -> bool:
+        """Whether Factory is on for the user *_owner_id*.
+
+        Embedded deployments may turn flags on per user, so call this as that user:
+        in their request, or in their identity scope for background work.
+        *_owner_id* is unused here.
+        """
+        return factory_enabled(app.state.feature_flags)
+
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
+    app.state.factory_enabled_for = factory_enabled_for
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
+    app.state.spaces_available = lambda: (
+        space_store is not None and app.state.feature_flags.enabled(Feature.SPACES)
+    )
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
@@ -2806,6 +2922,18 @@ def create_app(
     # and creating them waits until every scheduler on the database does.
     app.state.one_time_automations_enabled = automations_v2_enabled and (
         resolved_feature_flags.enabled(Feature.ONE_TIME_AUTOMATIONS)
+    )
+    # Saving retries waits until every scheduler on the database applies the retry rules.
+    app.state.automation_retries_enabled = automations_v2_enabled and (
+        resolved_feature_flags.enabled(Feature.AUTOMATION_RETRIES)
+    )
+    # Saving an overlap mode waits until every scheduler on the database follows it.
+    app.state.automation_overlap_mode_enabled = automations_v2_enabled and (
+        resolved_feature_flags.enabled(Feature.AUTOMATION_OVERLAP_MODE)
+    )
+    # Queuing waits, in turn, until every one of them holds a queued run back.
+    app.state.automation_overlap_queue_enabled = app.state.automation_overlap_mode_enabled and (
+        resolved_feature_flags.enabled(Feature.AUTOMATION_OVERLAP_QUEUE)
     )
 
     app.state.scheduled_task_store = scheduled_task_store
@@ -4134,6 +4262,8 @@ def create_app(
         current_harness_install_enabled = harness_install_enabled(app.state.harness_install)
         frontend_features = app.state.feature_flags.frontend_dict()
         frontend_features[Feature.HARNESS_INSTALL.value] = current_harness_install_enabled
+        # The flag alone doesn't mount the space routes; the web reads this to show spaces.
+        frontend_features[Feature.SPACES.value] = app.state.spaces_available()
         # installable_harnesses: the exact harness ids the install route accepts
         # (bare ids + native spellings resolving to an npm-installable family),
         # so the SPA offers setup only where it will succeed and never has to
@@ -4186,9 +4316,11 @@ def create_app(
                 "installable_harnesses": installable_harnesses,
                 "dictation_available": dictation_available,
                 "scheduled_task_worktrees": True,
+                "scheduled_task_notifications": True,
                 "archive_worktree_cleanup": True,
                 "session_search_scope": True,
                 "session_mute": True,
+                "session_create_mute": True,
                 "project_mute": True,
                 "session_list_scoped_archives": True,
                 "scripted_sessions": app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS),
@@ -4217,6 +4349,32 @@ def create_app(
                 "workflows": workflows_available,
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
+                "spaces": app.state.spaces_available(),
+                "space_sharing": app.state.spaces_available()
+                and stores_space_grants(permission_store),
+                "space_copy": app.state.spaces_available(),
+                "space_templates": app.state.spaces_available()
+                and stores_space_grants(permission_store),
+                # Share modes, template links and collection defaults (/v1/spaces/templates/
+                # {id}, .../use, /v1/spaces/{id}/share-mode).
+                "space_template_links": app.state.spaces_available()
+                and (
+                    stores_space_grants(permission_store)
+                    or not isinstance(
+                        getattr(app.state, "space_access", None), PermissionStoreSpaceAccess
+                    )
+                ),
+                "space_shared_listing": getattr(app.state, "space_access", None) is None
+                or app.state.space_access.lists_shared,
+                # Something can reach the viewer as shared: grants in the permission store, or
+                # a deployment's own access rules.
+                "space_shared_list": app.state.spaces_available()
+                and (
+                    stores_space_grants(permission_store)
+                    or not isinstance(
+                        getattr(app.state, "space_access", None), PermissionStoreSpaceAccess
+                    )
+                ),
                 "session_title_instructions": user_settings_store is not None,
                 "admin_view": admin_view_supported,
                 "filesystem_attachments": {
@@ -4231,7 +4389,21 @@ def create_app(
                 "scheduled_task_shared_with_me": automation_sharing,
                 "scheduled_task_clone": automations_enabled
                 and bool(app.state.scheduled_task_dispatch_enabled),
+                "scheduled_task_retries": automations_enabled
+                and bool(app.state.automation_retries_enabled),
+                "scheduled_task_overlap_modes": [
+                    mode
+                    for mode, enabled in (
+                        ("allow", True),
+                        ("skip", app.state.automation_overlap_mode_enabled),
+                        ("queue", app.state.automation_overlap_queue_enabled),
+                    )
+                    if enabled and (automations_enabled or mode == "allow")
+                ],
                 "session_timers": bool(app.state.session_timers_enabled),
+                "session_loops": scheduled_task_store is not None,
+                "session_loop_creation": bool(app.state.session_timers_enabled)
+                and app.state.feature_flags.enabled(Feature.SESSION_LOOPS),
                 "session_move_source_checks": True,
                 "session_organize_source_checks": True,
                 "session_archive_runner_checks": True,
@@ -4239,6 +4411,7 @@ def create_app(
                 "memory": app.state.memory_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
+                "inbox_mark_all_read": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "branding": branding_snapshot.config(),
@@ -4333,6 +4506,7 @@ def create_app(
         create_sessions_router(
             conversation_store,
             agent_store,
+            read_only_code_hosts=read_only_hosts,
             file_store=file_store,
             artifact_store=artifact_store,
             runner_router=runner_router,
@@ -4607,6 +4781,28 @@ def create_app(
             ),
             prefix="/v1",
             tags=["scheduled_tasks"],
+        )
+    if space_store is not None:
+        resolved_space_access = space_access or PermissionStoreSpaceAccess(
+            space_store, permission_store
+        )
+        app.state.space_access = resolved_space_access
+        # Deleting an account deletes its spaces, which live outside the database.
+        if account_store is not None and hasattr(account_store, "attach_spaces"):
+            app.state.deleted_account_spaces = DeletedAccountSpaces(
+                space_store, resolved_space_access, enabled=app.state.spaces_available
+            )
+            account_store.attach_spaces(app.state.deleted_account_spaces)
+        app.include_router(
+            spaces.create_spaces_router(
+                space_store,
+                resolved_space_access,
+                conversation_store=conversation_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
+            prefix="/v1",
+            tags=["spaces"],
         )
     if memory_store is not None:
         app.include_router(

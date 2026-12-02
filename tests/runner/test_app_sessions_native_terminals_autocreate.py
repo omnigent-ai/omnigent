@@ -70,7 +70,10 @@ from omnigent.runner.app import (
     _publish_terminal_pending,
     _terminal_lookup_miss_log_state,
 )
-from omnigent.runner.native.orchestration import _build_pi_native_args
+from omnigent.runner.native.orchestration import (
+    _build_pi_native_args,
+    _codex_own_memory_launch,
+)
 from omnigent.runner.resource_registry import (
     CLAUDE_NATIVE_TERMINAL_ROLE,
     KIRO_NATIVE_TERMINAL_ROLE,
@@ -78,9 +81,9 @@ from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
 )
 from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope
-from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
+from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
-from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
+from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY, SIDE_CHAT_LABEL_KEY
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.managed_mcp import expand_entry_value
 from tests._helpers.pi_native import seed_pi_own_login_catalog
@@ -1505,6 +1508,20 @@ def _stub_kiro_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("omnigent.runner.app._kiro_native_launch_config", _fake_launch_config)
 
 
+def _init_body(session_id: str, agent_id: str, instructions: str | None) -> dict[str, Any]:
+    """A create-session body whose envelope carries *instructions*, or leaves the field out."""
+    envelope: dict[str, Any] = {
+        "protocol_version": 2,
+        "server_version": "1.0",
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "snapshot": {"created_at": 1, "updated_at": 1},
+    }
+    if instructions is not None:
+        envelope["session_instructions"] = instructions
+    return {"session_id": session_id, "agent_id": agent_id, "session_init": envelope}
+
+
 def _stub_devin_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import omnigent.harnesses.devin_native.bridge as bridge
     import omnigent.harnesses.devin_native.main as main
@@ -1515,7 +1532,7 @@ def _stub_devin_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, latest_instructions: dict[str, str]
 ) -> None:
     from omnigent.harnesses.devin_native import bridge
     from omnigent.runner.native import orchestration
@@ -1541,14 +1558,17 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
             raise _TerminalLaunchCaptured
 
     rule = workspace / ".windsurf" / "rules" / "omnigent-agent-instructions.md"
-    for session_id, authored in (
-        ("plain-session", None),
-        ("authored-session", "Follow the authored role."),
-        ("fallback-session", "Follow the other role."),
+    for session_id, authored, session_instructions in (
+        ("plain-session", None, None),
+        ("instructed-session", None, "Follow the project's guidance."),
+        ("authored-session", "Follow the authored role.", None),
+        ("fallback-session", "Follow the other role.", None),
     ):
         spec = AgentSpec(
             spec_version=1, name="devin", executor=ExecutorSpec(), instructions=authored
         )
+        if session_instructions:
+            latest_instructions[session_id] = session_instructions
         with pytest.raises(_TerminalLaunchCaptured):
             await orchestration._auto_create_devin_terminal(
                 session_id, Registry(), lambda *_args: None, server_client=None, agent_spec=spec
@@ -1561,6 +1581,8 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
             if session_id == "fallback-session"
             else WORKSPACE_IMAGE_INSTRUCTION
         )
+        if session_instructions:
+            expected += f"\n\n{session_instructions}"
         assert preamble == expected
         if authored is None:
             assert not rule.exists()
@@ -1917,6 +1939,147 @@ async def test_auto_create_native_terminal_inherits_agent_sandbox(
     )
     assert launched_sandbox.type == "none"
     assert captured["parent_os_env"] is agent_os_env
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["no-provider", "provider"])
+@pytest.mark.asyncio
+async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
+    registered: bool, monkeypatch: pytest.MonkeyPatch, latest_instructions: dict[str, str]
+) -> None:
+    """The first launch and a re-created terminal both add the latest init's text.
+
+    A later envelope without the field, as sent after a failed provider read, keeps
+    the text. An explicit "" clears it, and deleting the session removes it. An init
+    that joins one already in progress still applies its own text or clear.
+    """
+    from omnigent.runner.native import orchestration
+
+    async def _no_memory(*_args: object, workspace: object = None) -> None:
+        return None
+
+    monkeypatch.setattr(orchestration, "memory_startup_guidance", _no_memory)
+    native_spec = AgentSpec(
+        spec_version=1,
+        name="pi_code",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "pi-native"}),
+    )
+
+    resolver_calls = 0
+    fail_init = False
+    release_init: asyncio.Event | None = None
+    init_paused = asyncio.Event()
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        nonlocal resolver_calls
+        del agent_id, session_id
+        resolver_calls += 1
+        if release_init is not None:
+            init_paused.set()
+            await release_init.wait()
+        if fail_init:
+            raise ValueError("Synthetic shared initialization failure")
+        return native_spec
+
+    composed: list[str] = []
+
+    async def _fake_launch(ctx: Any) -> SessionResourceView:
+        # Build the instructions the way the Pi launcher does for this session.
+        composed.append(
+            await orchestration._native_startup_instructions(ctx.agent_spec, None, ctx.session_id)
+        )
+        return SessionResourceView(
+            id="terminal_pi_main", type="terminal", session_id=ctx.session_id, name="pi:main"
+        )
+
+    monkeypatch.setattr("omnigent.runner.native._launch_pi", _fake_launch)
+    session_id, agent_id = "c4b1e6f2a9d84e0b8f3a7c5d2e1b9a60", "9a3f0c1e7b2d4e6f8a0b1c2d3e4f5a6b"
+    text = "Project guidance." if registered else None
+    plain = orchestration._native_startup_instructions_from_spec(native_spec)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        terminal_registry=TerminalRegistry(),
+    )
+
+    async def init(instructions: str | None) -> None:
+        response = await client.post(
+            "/v1/sessions", json=_init_body(session_id, agent_id, instructions)
+        )
+        assert response.status_code == 201, response.text
+
+    async def init_joined_by(
+        joined_instructions: str | None, *, mismatched_field: str | None = None
+    ) -> None:
+        # The first init saves its text and then waits in spec resolution, while a
+        # second init for the same session joins it instead of starting its own.
+        nonlocal release_init
+        release_init = asyncio.Event()
+        init_paused.clear()
+        calls_before = resolver_calls
+        compositions_before = len(composed)
+        first = asyncio.create_task(
+            client.post("/v1/sessions", json=_init_body(session_id, agent_id, text))
+        )
+        await init_paused.wait()
+        joined_body = _init_body(session_id, agent_id, joined_instructions)
+        if mismatched_field is not None:
+            joined_body["session_init"][mismatched_field] = "a" * 32
+        joined = asyncio.create_task(client.post("/v1/sessions", json=joined_body))
+        await asyncio.sleep(0)
+        release_init.set()
+        release_init = None
+        responses = await asyncio.gather(first, joined)
+        if fail_init:
+            assert responses[0].status_code != 201, responses[0].text
+            assert responses[1].status_code == responses[0].status_code
+        else:
+            assert [response.status_code for response in responses] == [201, 201]
+        if not fail_init:
+            assert len(composed) - compositions_before == 1
+            assert composed[-1] == f"{plain}\n\n{text}"
+        assert resolver_calls - calls_before == 1, "the second init did not join the first"
+
+    async def relaunch() -> str:
+        # The fake launch registers no terminal, so this call launches again, as when
+        # the Terminal view re-creates a terminal, or after an idle terminal was closed.
+        response = await client.post(
+            f"/v1/sessions/{session_id}/resources/terminals",
+            json={"terminal": "pi", "session_key": "main", "ensure_native_terminal": True},
+        )
+        assert response.status_code == 200, response.text
+        return composed[-1]
+
+    async with _runner_client(app) as client:
+        await init(text)
+        assert composed == [f"{plain}\n\n{text}" if text else plain]
+        assert await relaunch() == composed[0]
+        if registered:
+            await init(None)
+            assert await relaunch() == composed[0]
+            await init("")
+            assert latest_instructions == {}
+            assert await relaunch() == plain
+            await init(text)
+            assert latest_instructions == {session_id: text}
+            await init_joined_by("")
+            assert latest_instructions == {}
+            assert await relaunch() == plain
+            await init_joined_by("Updated guidance.")
+            assert latest_instructions == {session_id: "Updated guidance."}
+            assert await relaunch() == f"{plain}\n\nUpdated guidance."
+            await init_joined_by(None)
+            assert latest_instructions == {session_id: text}
+            assert await relaunch() == composed[0]
+            for mismatched_field in ("session_id", "agent_id", "sub_agent_name"):
+                await init_joined_by("Rejected guidance.", mismatched_field=mismatched_field)
+                assert latest_instructions == {session_id: text}, mismatched_field
+            fail_init = True
+            await init_joined_by("Rejected guidance.")
+            assert latest_instructions == {session_id: text}
+            deleted = await client.delete(f"/v1/sessions/{session_id}")
+            assert deleted.status_code < 300, deleted.text
+            assert latest_instructions == {}
 
 
 @pytest.mark.parametrize("terminal_name", ["goose", "hermes", "kiro", "qwen"])
@@ -2583,6 +2746,287 @@ async def test_auto_create_claude_terminal_turns_its_own_memory_off_with_omnigen
     )
 
     assert captured["spec"].env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("server_memory", "spec_memory", "offered"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+    ids=["memory-on", "server-memory-off", "agent-memory-off"],
+)
+async def test_auto_create_claude_terminal_offers_its_own_notes_on_the_first_launch_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server_memory: bool,
+    spec_memory: bool,
+    offered: bool,
+) -> None:
+    """Claude Code's existing notes are offered once, and only while its auto memory is off."""
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "omnigent-data"))
+    note = tmp_path / "claude-config" / "projects" / "-home-me-repo" / "memory" / "role.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("---\nname: role\ntype: user\n---\nBody.\n")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder",
+        _no_op_forwarder,
+    )
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": server_memory})
+        if request.url.path == "/v1/memory/entries":
+            return httpx.Response(200, json={"entries": [], "next_page_token": None})
+        return httpx.Response(200, json={"labels": {}})
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+    agent_spec = AgentSpec(
+        spec_version=1,
+        name="claude-agent",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+        tool_groups=ToolGroupsConfig(memory=spec_memory),
+    )
+
+    prompts: list[str] = []
+    for _ in range(2):
+        captured: dict[str, Any] = {}
+        await _auto_create_claude_terminal(
+            "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+            _RecordingClaudeRegistry(captured),
+            lambda _sid, _evt: None,
+            server_client=fake_client,
+            agent_spec=agent_spec,
+        )
+        args = captured["spec"].args
+        prompts.append(args[args.index("--append-system-prompt") + 1])
+
+    offers = [("Claude Code's own memory" in prompt) for prompt in prompts]
+    assert offers == ([True, False] if offered else [False, False])
+
+
+@pytest.mark.asyncio
+async def test_auto_create_claude_terminal_keeps_the_offer_for_a_retry_after_a_failed_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A launch refused before Claude starts leaves the offer for the next launch, once."""
+    from omnigent.harnesses.claude_native.bridge import ClaudeNativeHookInterpreterMismatchError
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "omnigent-data"))
+    note = tmp_path / "claude-config" / "projects" / "-home-me-repo" / "memory" / "role.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("---\nname: role\ntype: user\n---\nBody.\n")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder",
+        _no_op_forwarder,
+    )
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration.resolve_cli_binary",
+        lambda _name: tmp_path / "claude",
+    )
+    refusals = [ClaudeNativeHookInterpreterMismatchError("Windows-native claude")]
+
+    def _validate(_binary: Path) -> None:
+        if refusals:
+            raise refusals.pop()
+
+    monkeypatch.setattr(
+        claude_native_bridge, "validate_claude_hook_interpreter_compatibility", _validate
+    )
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": True})
+        if request.url.path == "/v1/memory/entries":
+            return httpx.Response(200, json={"entries": [], "next_page_token": None})
+        return httpx.Response(200, json={"labels": {}})
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+    agent_spec = AgentSpec(
+        spec_version=1,
+        name="claude-agent",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+        tool_groups=ToolGroupsConfig(memory=True),
+    )
+    offers = tmp_path / "omnigent-data" / "memory-import-offers"
+
+    async def _launch() -> dict[str, Any]:
+        captured: dict[str, Any] = {}
+        await _auto_create_claude_terminal(
+            "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+            _RecordingClaudeRegistry(captured),
+            lambda _sid, _evt: None,
+            server_client=fake_client,
+            agent_spec=agent_spec,
+        )
+        return captured
+
+    with pytest.raises(ClaudeNativeHookInterpreterMismatchError):
+        await _launch()
+    assert list(offers.iterdir()) == []
+
+    prompts = []
+    for _ in range(2):
+        args = (await _launch())["spec"].args
+        prompts.append(args[args.index("--append-system-prompt") + 1])
+    assert [("Claude Code's own memory" in prompt) for prompt in prompts] == [True, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["wrapper-config-dir", "wrapper-unsets-memory-off", "child"])
+async def test_auto_create_claude_terminal_offers_the_notes_of_the_launched_claude_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """
+    The offer follows the launch Claude actually gets, and only a top-level session spends it.
+
+    An ``env`` wrapper's ``CLAUDE_CONFIG_DIR`` is offered and marked, not the runner's;
+    a wrapper that unsets the memory-off variable leaves auto memory on, so no offer;
+    a child session (here linked only by its parent id) makes no offer and no marker.
+    """
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "runner-config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "omnigent-data"))
+    wrapped = tmp_path / "wrapped-config"
+    for config_dir in (tmp_path / "runner-config", wrapped):
+        note = config_dir / "projects" / "-home-me-repo" / "memory" / "role.md"
+        note.parent.mkdir(parents=True)
+        note.write_text("---\nname: role\ntype: user\n---\nBody.\n")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder",
+        _no_op_forwarder,
+    )
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "env"
+    )
+    wrapper_args = (
+        ["-u", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", f"CLAUDE_CONFIG_DIR={wrapped}"]
+        if case == "wrapper-unsets-memory-off"
+        else [f"CLAUDE_CONFIG_DIR={wrapped}"]
+    )
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_args",
+        lambda _harness, cli_args, cfg=None: [*wrapper_args, "claude", *cli_args],
+    )
+    snapshot: dict[str, Any] = {"labels": {}}
+    if case == "child":
+        snapshot["parent_session_id"] = "conv_parent"
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": True})
+        if request.url.path == "/v1/memory/entries":
+            return httpx.Response(200, json={"entries": [], "next_page_token": None})
+        return httpx.Response(200, json=snapshot)
+
+    captured: dict[str, Any] = {}
+    await _auto_create_claude_terminal(
+        "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=httpx.AsyncClient(
+            base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+        ),
+        agent_spec=AgentSpec(
+            spec_version=1,
+            name="claude-agent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+            tool_groups=ToolGroupsConfig(memory=True),
+        ),
+    )
+
+    args = captured["spec"].args
+    prompt = args[args.index("--append-system-prompt") + 1]
+    assert str(tmp_path / "runner-config") not in prompt
+    offers = tmp_path / "omnigent-data" / "memory-import-offers"
+    if case == "wrapper-config-dir":
+        assert json.dumps(str(wrapped)) in prompt
+        assert len(list(offers.iterdir())) == 1
+    else:
+        assert "Claude Code's own memory" not in prompt
+        assert not offers.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("server_memory", "spec_memory", "overrides"),
+    [(True, True, ["features.memories=false"]), (False, True, []), (True, False, [])],
+    ids=["memory-on", "server-memory-off", "agent-memory-off"],
+)
+async def test_codex_launch_turns_its_own_memory_off_and_offers_its_notes_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server_memory: bool,
+    spec_memory: bool,
+    overrides: list[str],
+) -> None:
+    """Codex's own memory goes off, and its notes are offered, only with Omnigent memory on."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "omnigent-data"))
+    notes = tmp_path / "codex-home" / "memories" / "MEMORY.md"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("# Task Group: repo\n")
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={"memory": server_memory})
+        ),
+    )
+    agent_spec = AgentSpec(
+        spec_version=1,
+        name="codex-agent",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "codex-native"}),
+        tool_groups=ToolGroupsConfig(memory=spec_memory),
+    )
+
+    launches = [await _codex_own_memory_launch(agent_spec, fake_client) for _ in range(2)]
+
+    assert [launch[0] for launch in launches] == [overrides, overrides]
+    offers = ["Codex's own memory" in (launch[1] or "") for launch in launches]
+    assert offers == ([True, False] if overrides else [False, False])
+
+
+@pytest.mark.asyncio
+async def test_a_codex_child_launch_leaves_the_offer_to_its_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child's memory still goes off, but the offer waits for a top-level launch."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "omnigent-data"))
+    notes = tmp_path / "codex-home" / "memories" / "MEMORY.md"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("# Task Group: repo\n")
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server",
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"memory": True})),
+    )
+    agent_spec = AgentSpec(
+        spec_version=1,
+        name="codex-agent",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "codex-native"}),
+        tool_groups=ToolGroupsConfig(memory=True),
+    )
+
+    child = await _codex_own_memory_launch(agent_spec, fake_client, offer=False)
+    parent = await _codex_own_memory_launch(agent_spec, fake_client)
+
+    assert child == (["features.memories=false"], None)
+    assert "Codex's own memory" in (parent[1] or "")
 
 
 @pytest.mark.asyncio
@@ -3422,9 +3866,11 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         bridge_dir: Path,
         resume_copy: bool = False,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path | None:
         """Record the resume id and cost and optionally provide a transcript."""
         assert not resume_copy
+        assert reference_boundary is None
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)
         del client, session_id, workspace
         synth_calls.append(external_session_id)
@@ -3584,9 +4030,11 @@ async def test_auto_create_claude_terminal_resumes_a_copy_while_a_background_job
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
         assert resume_copy
+        assert reference_boundary is None
         del client, session_id, workspace, bridge_dir
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"
@@ -3652,9 +4100,11 @@ async def test_auto_create_claude_terminal_resumes_in_place_when_the_registry_ch
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
         assert not resume_copy
+        assert reference_boundary is None
         del client, session_id, workspace, bridge_dir
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"
@@ -3681,13 +4131,22 @@ async def test_auto_create_claude_terminal_resumes_in_place_when_the_registry_ch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("side_chat", [False, True], ids=["fork", "side-chat"])
 @pytest.mark.parametrize("source_transcript", ["missing", "unreadable", "available"])
 async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     source_transcript: str,
+    side_chat: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A fork rebuilds missing local history and resumes it in the chosen directory."""
+    """
+    A fork rebuilds missing local history and resumes it in the chosen directory.
+
+    A side chat's copied history is marked as reference only, once and right
+    after it, on its first launch, when a relaunch reuses the local transcript,
+    and when a relaunch rebuilds its own turns. A rebuild after compaction keeps
+    no note after the side chat's own instructions.
+    """
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.claude_native import main as claude_native
@@ -3739,6 +4198,17 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
 
     history_requests: list[str] = []
     patched_ids: list[str] = []
+    history_items: list[dict[str, Any]] = [
+        {
+            # A side chat's copied items share its id's leading characters.
+            "id": session_id[:12] + "0" * 20,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Remember the recovery context."}],
+        }
+    ]
+
+    history_unavailable = False
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "PATCH":
@@ -3748,21 +4218,259 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
             return httpx.Response(200, json={})
         assert request.url.path == f"/v1/sessions/{session_id}/items"
         history_requests.append(request.url.path)
-        return httpx.Response(
-            200,
-            json={
-                "data": [
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": [
-                            {"type": "input_text", "text": "Remember the recovery context."}
-                        ],
-                    }
-                ],
-                "has_more": False,
-            },
+        if history_unavailable:
+            return httpx.Response(500, json={"error": {"code": "internal_error"}})
+        return httpx.Response(200, json={"data": history_items, "has_more": False})
+
+    labels = {
+        "omnigent.fork.source_external_session_id": source_uuid,
+        "omnigent.fork.carry_history": "1",
+    }
+    if side_chat:
+        labels[SIDE_CHAT_LABEL_KEY] = "1"
+
+    async def launch(external_session_id: str | None) -> Any:
+        captured: dict[str, Any] = {}
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8000"
+        ) as client:
+            await _auto_create_claude_terminal(
+                session_id,
+                _RecordingClaudeRegistry(captured),
+                lambda _sid, _evt: None,
+                server_client=client,
+                session_init=RunnerSessionInitEnvelope(
+                    protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+                    server_version="test",
+                    session_id=session_id,
+                    agent_id="agent",
+                    snapshot=RunnerSessionInitSnapshot(
+                        created_at=0,
+                        updated_at=0,
+                        workspace=str(workspace),
+                        external_session_id=external_session_id,
+                        labels=labels,
+                    ),
+                ),
+                auth_token_factory=lambda: None,
+                resolve_launch_config=AsyncMock(return_value=None),
+            )
+            await asyncio.sleep(0)
+        return captured["spec"]
+
+    spec = await launch(None)
+    assert spec.os_env.cwd == str(workspace)
+    assert "--resume" in spec.args
+    resume_id = spec.args[spec.args.index("--resume") + 1]
+    assert resume_id != source_uuid
+    assert patched_ids == [resume_id]
+    transcript = claude_native._claude_project_dir_for_cwd(workspace) / f"{resume_id}.jsonl"
+    records = [json.loads(line) for line in transcript.read_text(encoding="utf-8").splitlines()]
+    assert records and all(record["cwd"] == str(workspace) for record in records)
+    assert all(record["sessionId"] == resume_id for record in records)
+    assert "Remember the recovery context." in transcript.read_text(encoding="utf-8")
+    assert bool(history_requests) is (source_transcript != "available")
+    assert forwarder.call_args.kwargs["start_at_end"] is True
+    # The forwarder starts past the whole synthesized prefix — the clone plus
+    # its boundary record on the clone path — so the boundary is never posted
+    # back as a new item. Measuring before the boundary write makes this fail.
+    assert forwarder.call_args.kwargs["start_at_offset"] == transcript.stat().st_size
+    if source_transcript != "missing":
+        assert source_path.read_text(encoding="utf-8") == source_text + "\n"
+
+    def transcript_texts() -> list[tuple[str, bool]]:
+        lines = transcript.read_text(encoding="utf-8").splitlines()
+        return [
+            (record["message"]["content"], record.get("isMeta") is True)
+            for record in map(json.loads, lines)
+            if "message" in record
+        ]
+
+    copied = [("Remember the recovery context.", False)]
+    boundary = [(SIDE_REFERENCE_ONLY_INSTRUCTIONS, True)] if side_chat else []
+    assert transcript_texts() == copied + boundary
+    if source_transcript == "available":
+        # The clone is the parent's records plus exactly one appended boundary
+        # record, chained onto the parent's leaf ("source-message") so a
+        # resumed conversation walks parent history, then boundary, then the
+        # side chat's own turns. The record carries the stable uuid both
+        # transcript paths derive for this side chat.
+        expected_boundary_uuid = claude_native._synthetic_claude_transcript_uuid(
+            session_id=session_id,
+            external_session_id=resume_id,
+            item=claude_native._side_chat_reference_boundary_item(
+                SIDE_REFERENCE_ONLY_INSTRUCTIONS
+            ),
+            index=0,
         )
+        boundary_records = [
+            record
+            for record in map(json.loads, transcript.read_text(encoding="utf-8").splitlines())
+            if record.get("uuid") == expected_boundary_uuid
+        ]
+        if side_chat:
+            assert len(boundary_records) == 1
+            assert boundary_records[0]["parentUuid"] == "source-message"
+            assert boundary_records[0]["sessionId"] == resume_id
+            assert boundary_records[0]["cwd"] == str(workspace)
+            assert boundary_records[0]["message"] == {
+                "role": "user",
+                "content": SIDE_REFERENCE_ONLY_INSTRUCTIONS,
+            }
+        else:
+            assert boundary_records == []
+
+    # Without server history, the relaunch resumes the local transcript as it is.
+    local_texts = transcript_texts()
+    history_unavailable = True
+    spec = await launch(resume_id)
+    history_unavailable = False
+    assert spec.args[spec.args.index("--resume") + 1] == resume_id
+    assert transcript_texts() == local_texts
+
+    history_items.append(
+        {
+            "id": "fb499e6b60525e56af49eff99a44dedf",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Hi"}],
+        }
+    )
+    spec = await launch(resume_id)
+    assert spec.args[spec.args.index("--resume") + 1] == resume_id
+    assert transcript_texts() == [*copied, *boundary, ("Hi", False)]
+
+    summary = "Summary of the conversation so far."
+    history_items += [
+        {
+            "id": "cmp_side_chat",
+            "type": "compaction",
+            "token_count": 10,
+            "compacted_messages": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": summary}],
+                }
+            ],
+        },
+        {
+            "id": "b2e5c4f9a0d1e3f5a7b9c1d3e5f7a9b1",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Now list the files."}],
+        },
+    ]
+    spec = await launch(resume_id)
+    assert spec.args[spec.args.index("--resume") + 1] == resume_id
+    assert transcript_texts() == [(summary, False), ("Now list the files.", False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "clone_outcome", ["declined", "raised", "empty-history"], ids=["declined", "raised", "fresh"]
+)
+async def test_auto_create_claude_side_chat_never_resumes_unfenced_history(
+    clone_outcome: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A side chat whose clone cannot carry the boundary falls back, never resumes raw.
+
+    When the boundary placement is declined (the parent transcript holds no
+    conversation to fence off) or raises (a failed write), the clone is
+    discarded — no file is published — and the item-history rebuild inserts
+    the boundary instead. With no history to rebuild either, the session
+    launches fresh rather than resuming inherited history unfenced.
+    """
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.claude_native import main as claude_native
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitSnapshot,
+    )
+
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    workspace = tmp_path / "chosen-workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    monkeypatch.setattr(
+        claude_native_bridge, "ensure_claude_workspace_trusted", lambda *a, **k: None
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(orchestration, "resolve_cli_binary", lambda _: None)
+    monkeypatch.setattr("omnigent.config.load_effective_config", lambda **_: {})
+    forwarder = AsyncMock()
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", forwarder
+    )
+
+    source_path = tmp_path / "projects" / "old-workspace" / f"{source_uuid}.jsonl"
+    source_path.parent.mkdir(parents=True)
+    if clone_outcome in ("declined", "empty-history"):
+        # Bookkeeping-only rows: no chained record, so the clone is declined.
+        source_path.write_text(
+            json.dumps({"type": "summary", "leafUuid": "abc"})
+            + "\n"
+            + json.dumps({"type": "api-request", "request": {}})
+            + "\n",
+            encoding="utf-8",
+        )
+    else:
+        source_path.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": "source-message",
+                    "parentUuid": None,
+                    "cwd": "/missing-workspace",
+                    "sessionId": source_uuid,
+                    "message": {"role": "user", "content": "Remember the recovery context."},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        if clone_outcome == "raised":
+            import click
+
+            def broken_append(self: object, *args: object, **kwargs: object) -> None:
+                raise click.ClickException("boundary write exploded")
+
+            monkeypatch.setattr(
+                claude_native._SideChatCloneBoundaryScan, "append_to", broken_append
+            )
+
+    history_items: list[dict[str, Any]] = (
+        []
+        if clone_outcome == "empty-history"
+        else [
+            {
+                # A side chat's copied items share its id's leading characters.
+                "id": session_id[:12] + "0" * 20,
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Remember the recovery context."}],
+            }
+        ]
+    )
+    patched_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            external_id = json.loads(request.content).get("external_session_id")
+            if external_id:
+                patched_ids.append(external_id)
+            return httpx.Response(200, json={})
+        assert request.url.path == f"/v1/sessions/{session_id}/items"
+        return httpx.Response(200, json={"data": history_items, "has_more": False})
 
     captured: dict[str, Any] = {}
     async with httpx.AsyncClient(
@@ -3782,9 +4490,11 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
                     created_at=0,
                     updated_at=0,
                     workspace=str(workspace),
+                    external_session_id=None,
                     labels={
                         "omnigent.fork.source_external_session_id": source_uuid,
                         "omnigent.fork.carry_history": "1",
+                        SIDE_CHAT_LABEL_KEY: "1",
                     },
                 ),
             ),
@@ -3792,22 +4502,180 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
             resolve_launch_config=AsyncMock(return_value=None),
         )
         await asyncio.sleep(0)
-
     spec = captured["spec"]
-    assert spec.os_env.cwd == str(workspace)
+
+    if clone_outcome == "empty-history":
+        # Nothing inherited and nothing owned: launch fresh, never --resume.
+        assert "--resume" not in spec.args
+        assert patched_ids == []
+        return
+
+    # The clone was discarded, so the item-history rebuild inserted the boundary.
     assert "--resume" in spec.args
     resume_id = spec.args[spec.args.index("--resume") + 1]
     assert resume_id != source_uuid
     assert patched_ids == [resume_id]
     transcript = claude_native._claude_project_dir_for_cwd(workspace) / f"{resume_id}.jsonl"
-    records = [json.loads(line) for line in transcript.read_text(encoding="utf-8").splitlines()]
-    assert records and all(record["cwd"] == str(workspace) for record in records)
-    assert all(record["sessionId"] == resume_id for record in records)
-    assert "Remember the recovery context." in transcript.read_text(encoding="utf-8")
-    assert bool(history_requests) is (source_transcript != "available")
-    assert forwarder.call_args.kwargs["start_at_end"] is True
-    if source_transcript != "missing":
-        assert source_path.read_text(encoding="utf-8") == source_text + "\n"
+    texts = [
+        (record["message"]["content"], record.get("isMeta") is True)
+        for record in map(json.loads, transcript.read_text(encoding="utf-8").splitlines())
+        if "message" in record
+    ]
+    assert texts == [
+        ("Remember the recovery context.", False),
+        (SIDE_REFERENCE_ONLY_INSTRUCTIONS, True),
+    ]
+    # No half-written clone was published alongside the rebuilt transcript.
+    project_dir = claude_native._claude_project_dir_for_cwd(workspace)
+    assert [path.name for path in project_dir.glob("*.jsonl")] == [f"{resume_id}.jsonl"]
+    assert not list(project_dir.glob("*.tmp"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "history_kind",
+    ["empty-message", "hidden-instruction"],
+    ids=["empty-message", "hidden-instruction"],
+)
+async def test_auto_create_claude_side_chat_boundary_follows_copied_history_that_reaches_the_model(
+    history_kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The rebuild's boundary follows copied history that reaches the model.
+
+    The clone is declined (a bookkeeping-only parent), so the rebuild decides.
+    An empty copied message produces no record at all: nothing is resumable
+    and the session launches fresh. A hidden instruction still reaches the
+    model, so the rebuilt transcript carries the boundary between it and the
+    side chat's own greeting.
+    """
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.claude_native import main as claude_native
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitSnapshot,
+    )
+
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    workspace = tmp_path / "chosen-workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    monkeypatch.setattr(
+        claude_native_bridge, "ensure_claude_workspace_trusted", lambda *a, **k: None
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(orchestration, "resolve_cli_binary", lambda _: None)
+    monkeypatch.setattr("omnigent.config.load_effective_config", lambda **_: {})
+    forwarder = AsyncMock()
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", forwarder
+    )
+
+    # A bookkeeping-only parent declines the clone, so the rebuild decides.
+    source_path = tmp_path / "projects" / "old-workspace" / f"{source_uuid}.jsonl"
+    source_path.parent.mkdir(parents=True)
+    source_path.write_text(
+        json.dumps({"type": "summary", "leafUuid": "abc"})
+        + "\n"
+        + json.dumps({"type": "api-request", "request": {}})
+        + "\n",
+        encoding="utf-8",
+    )
+    copied_text = (
+        "" if history_kind == "empty-message" else "Use the parent's skill to run the checks."
+    )
+    copied_item: dict[str, Any] = {
+        "id": session_id[:12] + "0" * 20,
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": copied_text}],
+    }
+    if history_kind == "hidden-instruction":
+        copied_item["is_meta"] = True
+        history_items = [
+            copied_item,
+            {
+                "id": "fb499e6b60525e56af49eff99a44dedf",
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Hi"}],
+            },
+        ]
+    else:
+        history_items = [copied_item]
+    patched_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            external_id = json.loads(request.content).get("external_session_id")
+            if external_id:
+                patched_ids.append(external_id)
+            return httpx.Response(200, json={})
+        assert request.url.path == f"/v1/sessions/{session_id}/items"
+        return httpx.Response(200, json={"data": history_items, "has_more": False})
+
+    captured: dict[str, Any] = {}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8000"
+    ) as client:
+        await _auto_create_claude_terminal(
+            session_id,
+            _RecordingClaudeRegistry(captured),
+            lambda _sid, _evt: None,
+            server_client=client,
+            session_init=RunnerSessionInitEnvelope(
+                protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+                server_version="test",
+                session_id=session_id,
+                agent_id="agent",
+                snapshot=RunnerSessionInitSnapshot(
+                    created_at=0,
+                    updated_at=0,
+                    workspace=str(workspace),
+                    external_session_id=None,
+                    labels={
+                        "omnigent.fork.source_external_session_id": source_uuid,
+                        "omnigent.fork.carry_history": "1",
+                        SIDE_CHAT_LABEL_KEY: "1",
+                    },
+                ),
+            ),
+            auth_token_factory=lambda: None,
+            resolve_launch_config=AsyncMock(return_value=None),
+        )
+        await asyncio.sleep(0)
+    spec = captured["spec"]
+
+    if history_kind == "empty-message":
+        # No record came of the copied history: nothing to resume, launch fresh.
+        assert "--resume" not in spec.args
+        assert patched_ids == []
+        return
+
+    # The hidden instruction is fenced: the boundary separates it from the
+    # side chat's own greeting.
+    assert "--resume" in spec.args
+    resume_id = spec.args[spec.args.index("--resume") + 1]
+    assert patched_ids == [resume_id]
+    transcript = claude_native._claude_project_dir_for_cwd(workspace) / f"{resume_id}.jsonl"
+    texts = [
+        (record["message"]["content"], record.get("isMeta") is True)
+        for record in map(json.loads, transcript.read_text(encoding="utf-8").splitlines())
+        if "message" in record
+    ]
+    assert texts == [
+        ("Use the parent's skill to run the checks.", False),
+        (SIDE_REFERENCE_ONLY_INSTRUCTIONS, True),
+        ("Hi", False),
+    ]
 
 
 @pytest.mark.asyncio
@@ -3852,9 +4720,11 @@ async def test_auto_create_claude_terminal_cold_resume_fallback_uses_pre_wipe_br
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path:
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)
         assert not resume_copy
+        assert reference_boundary is None
         del client, session_id, workspace
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"
@@ -5174,7 +6044,13 @@ class _AntigravitySnapshotServerClient:
             return _Response({"labels": labels})
         # The session snapshot: non-None so the host-spawn check reports the
         # session needs a terminal, and carries the same labels.
-        return _Response({"id": "2d1b1a96e3e08f2cd43c0cc4b695ac5d", "labels": labels})
+        return _Response(
+            {
+                "id": "2d1b1a96e3e08f2cd43c0cc4b695ac5d",
+                "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
+                "labels": labels,
+            }
+        )
 
 
 _ANTIGRAVITY_AUTO_CREATE_SCENARIOS = [
@@ -5300,6 +6176,7 @@ async def test_create_session_antigravity_auto_create_guard_skips_rotation_targe
         :returns: None.
         """
         del resource_registry, publish_event
+        assert _kwargs.get("agent_spec") == native_spec
         created.append(session_id)
 
     monkeypatch.setattr(

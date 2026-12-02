@@ -64,6 +64,15 @@ export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   keywords: ["sessions", "sub-agents", "subagents", "workspace", "panel", "side by side"],
 });
 
+export const HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY = settingsEntry({
+  id: "hold-notifications-for-background-work",
+  section: "general",
+  label: "Wait for background work before notifying",
+  description:
+    "Don't notify about a finished turn, or mark the session unread, while its background tasks, sub-agents or MCP tasks are still running. Approvals and questions still notify.",
+  keywords: ["notifications", "unread", "badge", "background tasks", "sub-agents", "mcp", "quiet"],
+});
+
 export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
   id: "terminal-clipboard",
   section: "general",
@@ -120,6 +129,23 @@ export const BROWSER_AGENT_TOOLS_ENTRY = settingsEntry({
   description:
     "Let agents go back and forward, reload, manage tabs, hover, right-click, double-click, drag, scroll, press keys, and use dropdowns and checkboxes in the in-app browser. New sessions use this setting. Turning it off also stops these actions in existing sessions on this device.",
   keywords: ["browser", "agent", "tools", "tabs", "hover", "scroll", "desktop"],
+});
+
+export const TRUSTED_REMOTE_HOSTS_ENTRY = settingsEntry({
+  id: "trusted-remote-hosts",
+  section: "general",
+  available: (availability) => availability.inAppBrowser,
+  label: "Trusted remote hosts for localhost previews",
+  description:
+    "Remote hosts whose sessions may open localhost pages in the in-app browser. Trust stays in place until removed; a host id is stable across restarts, so only a brand-new host needs a new entry.",
+  keywords: ["trusted", "remote", "host", "localhost", "preview", "sandbox", "desktop"],
+  parts: {
+    remove: "Remove trusted host",
+    add: "Trust host",
+    serverUrl: "Server URL",
+    hostId: "Host ID",
+  },
+  nameTemplates: { remove: { before: "Remove trusted host " } },
 });
 
 export const PROACTIVE_AGENT_ENTRY = settingsEntry({
@@ -219,12 +245,14 @@ export const GENERAL_SETTINGS = [
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   ADMIN_VIEW_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
   BROWSER_AGENT_TOOLS_ENTRY,
+  TRUSTED_REMOTE_HOSTS_ENTRY,
   PROACTIVE_AGENT_ENTRY,
 
   GLOBAL_SHORTCUT_ENTRY,

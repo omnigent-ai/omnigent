@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState, type ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -52,12 +52,37 @@ vi.mock("./FilesPageViewer", () => ({
     captured.viewer = props;
     return (
       <div data-testid="file-viewer">
-        {props.toolbarLeading}
+        {props.toolbarTrailing}
         {props.path}
       </div>
     );
   },
 }));
+// The session's PR page route; null (classic) unless a test gives one.
+const pageRoute = vi.hoisted(() => ({
+  value: null as { route: "direct" | "server"; key: string } | null | "loading",
+  asked: 0,
+}));
+vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
+  usePullRequestPageRoute: () => {
+    pageRoute.asked += 1;
+    return pageRoute.value;
+  },
+}));
+// Pull Requests v2: off unless a test turns it on.
+const pullRequestsV2 = vi.hoisted(() => ({ on: false }));
+vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestsV2.on }));
+const newPage = vi.hoisted(() => ({ props: null as Record<string, unknown> | null, loads: 0 }));
+// The factory runs when the page's module is first imported, which `loads` counts.
+vi.mock("./PullRequestPlaceView", () => {
+  newPage.loads += 1;
+  return {
+    PullRequestPlaceView: (props: Record<string, unknown>) => {
+      newPage.props = props;
+      return <div data-testid="new-pull-request-place" />;
+    },
+  };
+});
 vi.mock("@/shell/PullRequestPanel", () => ({
   PullRequestPanel: (props: ComponentProps<typeof PullRequestPanel>) => {
     captured.list = props;
@@ -174,11 +199,24 @@ const pressToggleChord = (target: Element | Window = window) =>
 
 beforeEach(() => {
   pageWidth.value = null;
+  pageRoute.value = null;
+  pageRoute.asked = 0;
+  pullRequestsV2.on = false;
+  newPage.props = null;
   window.localStorage.clear();
   for (const key of Object.keys(captured) as (keyof typeof captured)[]) captured[key] = null;
   usePaletteCommandsStore.setState({ groups: {} });
 });
 afterEach(cleanup);
+
+// First in the file, before any test could import the page.
+describe("with Pull Requests v2 off", () => {
+  it("loads none of the new pull request page", () => {
+    renderView({ kind: "pulls" });
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+    expect(newPage.loads).toBe(0);
+  });
+});
 
 describe("Files tab", () => {
   it("shows the tree beside an Open a file state until a file is chosen", () => {
@@ -212,6 +250,13 @@ describe("Files tab", () => {
       { place: { kind: "files", path: "src/c.ts" } },
       { opener: "user", disposition: "new" },
     );
+    // A breadcrumb pick steps the same tab, through the navigation its unsaved-edit guard holds.
+    onNavigate.mockClear();
+    captured.viewer!.onOpenFile!("src/d.ts");
+    expect(onNavigate.mock.calls).toEqual([
+      [{ kind: "files", path: "src/d.ts" }, { replace: false }],
+    ]);
+    expect(onOpen).toHaveBeenCalledTimes(1);
   });
 
   it("shows the file at its cited lines and opens its changes there for Show changes", () => {
@@ -248,6 +293,15 @@ describe("Files tab", () => {
     expect(captured.viewer!.position).toBe(citation);
     expect(captured.viewer!.registerLeaveGuard).toBe(registerLeaveGuard);
     expect(captured.viewer!.commentId).toBe("c1");
+  });
+
+  it("opens a comment's thread in the same tab, as a comment link does", () => {
+    const { onNavigate } = renderView({ kind: "files", path: "a.ts" });
+    captured.viewer!.onOpenComment!("c1");
+    expect(onNavigate).toHaveBeenCalledWith(
+      { kind: "files", path: "a.ts", comment: "c1" },
+      { replace: false },
+    );
   });
 
   it("gives the file's viewer the session's permission level, so a viewer can't edit", () => {
@@ -340,31 +394,21 @@ describe("Files tab", () => {
     expect(screen.getAllByRole("button", { name: "Hide Files Tree" })).toHaveLength(1);
   });
 
-  it("sorts the tree and shows hidden files from the toolbar's options", async () => {
+  it("keeps the tree's options in the tree's own header, not the toolbar", () => {
     const { fileSettings } = renderView({ kind: "files", path: "a.ts" });
-    const options = () =>
-      within(screen.getByTestId("file-viewer")).getByRole("button", { name: "Files tree options" });
-    await userEvent.click(options());
-    expect(screen.getByRole("menuitemradio", { name: "Last edited" })).toBeChecked();
-    await userEvent.click(screen.getByRole("menuitemradio", { name: "Size" }));
+    expect(
+      within(screen.getByTestId("file-viewer")).queryByRole("button", {
+        name: /^Tree options/,
+      }),
+    ).toBeNull();
+    act(() => captured.tree!.onSortChange("size"));
     expect(fileSettings.onSortChange).toHaveBeenCalledWith("size");
     expect(captured.tree!.sort).toBe("size");
-
-    await userEvent.click(options());
-    expect(screen.getByRole("menuitemradio", { name: "Size" })).toBeChecked();
-    const showHidden = screen.getByRole("menuitemcheckbox", { name: "Show hidden files" });
-    expect(showHidden).not.toBeChecked();
-    await userEvent.click(showHidden);
-    expect(fileSettings.onShowHiddenChange).toHaveBeenCalledWith(true);
-    expect(captured.tree!.showHidden).toBe(true);
-    await userEvent.click(options());
-    expect(screen.getByRole("menuitemcheckbox", { name: "Show hidden files" })).toBeChecked();
-    await userEvent.keyboard("{Escape}");
   });
 
   it("shows hidden files when an all-hidden workspace's tree asks", () => {
     const { fileSettings } = renderView({ kind: "files", path: "a.ts" });
-    act(() => captured.tree!.onShowHidden!());
+    act(() => captured.tree!.onShowHiddenChange(true));
     expect(fileSettings.onShowHiddenChange).toHaveBeenCalledTimes(1);
     expect(fileSettings.onShowHiddenChange).toHaveBeenCalledWith(true);
     expect(captured.tree!.showHidden).toBe(true);
@@ -373,7 +417,6 @@ describe("Files tab", () => {
   it("leaves the options to ⌘K while the tree is hidden", async () => {
     renderView({ kind: "files", path: "a.ts" });
     await userEvent.click(screen.getByRole("button", { name: "Hide Files Tree" }));
-    expect(screen.queryByRole("button", { name: "Files tree options" })).toBeNull();
     expect(registeredPaletteCommands().some((row) => row.id === "files-tree-hidden")).toBe(true);
   });
 
@@ -382,7 +425,6 @@ describe("Files tab", () => {
     renderView({ kind: "files", path: "a.ts" });
     await userEvent.click(screen.getByRole("button", { name: "Show Files Tree" }));
     expect(screen.getByRole("dialog", { name: "Workspace files" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Files tree options" })).toBeNull();
     expect(registeredPaletteCommands().some((row) => row.id === "files-tree-hidden")).toBe(true);
   });
 
@@ -421,16 +463,10 @@ describe("Files tab", () => {
     ]);
   });
 
-  it("shows git-ignored files from the options and ⌘K, off by default and kept per device", async () => {
+  it("shows git-ignored files from the tree and ⌘K, off by default and kept per device", () => {
     renderView({ kind: "files", path: "a.ts" });
     expect(captured.tree!.showIgnored).toBe(false);
-    const options = () =>
-      within(screen.getByTestId("file-viewer")).getByRole("button", { name: "Files tree options" });
-
-    await userEvent.click(options());
-    const showIgnored = screen.getByRole("menuitemcheckbox", { name: "Show git-ignored files" });
-    expect(showIgnored).not.toBeChecked();
-    await userEvent.click(showIgnored);
+    act(() => captured.tree!.onShowIgnoredChange(true));
     expect(captured.tree!.showIgnored).toBe(true);
     expect(window.localStorage.getItem("omnigent:files-tree-show-ignored")).toBe("true");
 
@@ -441,10 +477,11 @@ describe("Files tab", () => {
     expect(window.localStorage.getItem("omnigent:files-tree-show-ignored")).not.toBe("true");
   });
 
-  it("shows git-ignored files when a tree with nothing else asks", () => {
-    renderView({ kind: "files", path: "a.ts" });
-    act(() => captured.tree!.onShowIgnored!());
-    expect(captured.tree!.showIgnored).toBe(true);
+  it("gives the tree's ⌘K commands to the keyboard target only, while both trees stay on screen", () => {
+    renderView({ kind: "files", path: "a.ts" }, { keyboardTarget: false });
+    expect(captured.tree).toMatchObject({ active: true, commandsActive: false });
+    renderView({ kind: "files", path: "b.ts" }, { keyboardTarget: true });
+    expect(captured.tree).toMatchObject({ active: true, commandsActive: true });
   });
 
   it("leaves ⌘K and ⇧⌘E to the keyboard target when two Files places are on screen", () => {
@@ -454,6 +491,70 @@ describe("Files tab", () => {
     pressToggleChord();
     expect(screen.getAllByRole("button", { name: "Show Files Tree" })).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: "Hide Files Tree" })).toHaveLength(1);
+  });
+});
+
+describe("which pull request page a tab shows", () => {
+  const PULL = {
+    kind: "pull",
+    url: "https://github.com/acme/app/pull/7",
+    view: "summary",
+  } as const;
+
+  beforeEach(() => {
+    pullRequestsV2.on = true;
+  });
+
+  it.each([
+    ["the session's pull requests", { kind: "pulls" } as const],
+    ["one pull request", PULL],
+  ])("shows the new page for %s where the session's route serves it", async (_label, place) => {
+    pageRoute.value = { route: "server", key: "server:conv_1" };
+    renderView(place);
+    expect(await screen.findByTestId("new-pull-request-place")).toBeInTheDocument();
+    expect(newPage.props).toMatchObject({ conversationId: "conv_1", place, active: true });
+    expect(screen.queryByTestId("pull-request-list")).toBeNull();
+    expect(screen.queryByTestId("pull-request-page")).toBeNull();
+  });
+
+  it.each([
+    ["the session's pull requests", { kind: "pulls" } as const, "pull-request-list"],
+    ["one pull request", PULL, "pull-request-page"],
+  ])("shows the classic page for %s without such a route", async (_label, place, classic) => {
+    renderView(place);
+    expect(await screen.findByTestId(classic)).toBeInTheDocument();
+    expect(screen.queryByTestId("new-pull-request-place")).toBeNull();
+  });
+
+  it.each([
+    ["the session's pull requests", { kind: "pulls" } as const, "pull-request-list"],
+    ["one pull request", PULL, "pull-request-page"],
+  ])(
+    "shows the classic page for %s with Pull Requests v2 off, without asking for a route",
+    (_label, place, classic) => {
+      pullRequestsV2.on = false;
+      for (const route of [
+        { route: "server", key: "server:conv_1" } as const,
+        "loading" as const,
+      ]) {
+        pageRoute.value = route;
+        renderView(place);
+        expect(screen.getByTestId(classic)).toBeInTheDocument();
+        expect(screen.queryByTestId("new-pull-request-place")).toBeNull();
+        cleanup();
+      }
+      expect(pageRoute.asked).toBe(0);
+    },
+  );
+
+  it("shows neither page while the route is being decided", async () => {
+    pageRoute.value = "loading";
+    renderView(PULL);
+    // The lazy view's Suspense fallback looks the same; wait until the loaded view asks the route.
+    await waitFor(() => expect(pageRoute.asked).toBeGreaterThan(0));
+    expect(screen.getByTestId("workspace-pull-request-place")).toBeEmptyDOMElement();
+    expect(screen.queryByTestId("pull-request-page")).toBeNull();
+    expect(screen.queryByTestId("new-pull-request-place")).toBeNull();
   });
 });
 
@@ -569,12 +670,28 @@ describe("Changes tab", () => {
     await screen.findByTestId("changes-review");
     expect(captured.review?.comparison).toEqual(saved);
     const typed = { kind: "typed", base: "main", head: "" } as const;
-    captured.review!.onComparisonShown!(typed, { step: true });
+    captured.review!.onComparisonShown!(typed, { step: true, root: null });
     expect(view.onNavigate).toHaveBeenCalledWith(
       { kind: "changes", path: "a.go", comparison: typed },
       { replace: false },
     );
+    // A worktree's review records its folder with the comparison.
+    captured.review!.onComparisonShown!(typed, { step: true, root: "/repo/.worktrees/wt" });
+    expect(view.onNavigate).toHaveBeenLastCalledWith(
+      { kind: "changes", path: "a.go", comparison: typed, comparisonRoot: "/repo/.worktrees/wt" },
+      { replace: false },
+    );
     expect(onNavigate).not.toHaveBeenCalled();
+    cleanup();
+
+    // A visit recorded in a worktree hands the review that folder, and a workspace visit none.
+    renderView({ kind: "changes", comparison: typed, comparisonRoot: "/repo/.worktrees/wt" });
+    await screen.findByTestId("changes-review");
+    expect(captured.review?.comparisonRoot).toBe("/repo/.worktrees/wt");
+    cleanup();
+    renderView({ kind: "changes", comparison: typed });
+    await screen.findByTestId("changes-review");
+    expect(captured.review?.comparisonRoot).toBeNull();
   });
 
   it("opens a file from the review's tree in a Diffs tab of its own, keeping the range", async () => {

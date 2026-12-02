@@ -14,6 +14,7 @@ from omnigent.server.feature_flags import (
     FeatureDefinition,
     FeatureFlags,
     FeatureIntent,
+    factory_enabled,
     harness_install_enabled,
     resolve_effective_features,
     resolve_feature_flags,
@@ -52,15 +53,18 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workspace_content_search": True,
         "grid_sessions_display_ui": True,
         "automations_v2": True,
+        "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
         "chat_composer_codemirror": False,
         "workflows": False,
         "session_overview": False,
         "project_kanban": True,
+        "vega_lite_charts": False,
         "project_repository_creation": True,
         "quick_pick_palette": False,
         "workspace_sidebar_v2": False,
+        "spaces": False,
         "session_orchestration": True,
         "sibling_sessions": True,
         "codex_plan_at_launch": True,
@@ -70,6 +74,8 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "sidebar_saved_views": False,
         "floating_panes": False,
         "shared_session_updates_socket": False,
+        "pull_requests_v2": False,
+        "factory": False,
     }
 
 
@@ -169,7 +175,15 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     )
 
 
-@pytest.mark.parametrize("override", ["custom_agents_settings_ui", "-custom_agents_settings_ui"])
+@pytest.mark.parametrize(
+    "override",
+    [
+        "custom_agents_settings_ui",
+        "-custom_agents_settings_ui",
+        "gadgets",
+        "-gadgets",
+    ],
+)
 def test_retired_feature_is_ignored_with_warning(
     override: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -178,6 +192,13 @@ def test_retired_feature_is_ignored_with_warning(
 
     assert flags == resolve_feature_flags({FEATURES_ENV_VAR: "usage_page"})
     assert f"{override} has been retired" in caplog.text
+
+
+def test_retired_gadgets_flag_never_touches_spaces() -> None:
+    """The retired name's ``-gadgets`` kill switch doesn't disable ``spaces``."""
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "spaces,-gadgets"})
+
+    assert flags.enabled(Feature.SPACES)
 
 
 def test_removed_harness_install_variable_fails_with_migration_hint() -> None:
@@ -238,6 +259,18 @@ def test_workspace_sidebar_v2_is_an_opt_in_frontend_feature() -> None:
 
     assert flags.enabled(Feature.WORKSPACE_SIDEBAR_V2)
     assert flags.frontend_dict()["workspace_sidebar_v2"] is True
+
+
+def test_pull_requests_v2_is_opt_in_and_does_not_follow_workspace_sidebar_v2() -> None:
+    # The new sidebar rolls out on its own; the new pull request page waits for its own flag.
+    assert resolve_feature_flags({}).frontend_dict()["pull_requests_v2"] is False
+    sidebar_only = resolve_feature_flags({FEATURES_ENV_VAR: "workspace_sidebar_v2"})
+    assert sidebar_only.frontend_dict()["pull_requests_v2"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "workspace_sidebar_v2,pull_requests_v2"})
+
+    assert flags.enabled(Feature.PULL_REQUESTS_V2)
+    assert flags.frontend_dict()["pull_requests_v2"] is True
 
 
 def test_shared_session_updates_socket_is_an_opt_in_frontend_feature() -> None:
@@ -431,3 +464,33 @@ def test_memory_is_opt_in_and_backend_only() -> None:
     assert not resolve_feature_flags({}).enabled(Feature.MEMORY)
     assert resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).enabled(Feature.MEMORY)
     assert "memory" not in resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).frontend_dict()
+
+
+def test_factory_is_off_by_default_and_frontend_visible() -> None:
+    flags = resolve_feature_flags({})
+
+    assert not flags.enabled(Feature.FACTORY)
+    assert not factory_enabled(flags)
+    assert flags.frontend_dict()["factory"] is False
+
+
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [("factory", True), ("factory,-factory", False), ("-factory", False)],
+)
+def test_factory_resolves_from_the_environment(override: str, enabled: bool) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.FACTORY) is enabled
+    assert factory_enabled(flags) is enabled
+    assert flags.frontend_dict()["factory"] is enabled
+
+
+def test_factory_gate_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
+    class Failing(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            raise RuntimeError("rollout service unavailable")
+
+    with caplog.at_level(logging.WARNING):
+        assert not factory_enabled(Failing())
+    assert "factory gate failed" in caplog.text

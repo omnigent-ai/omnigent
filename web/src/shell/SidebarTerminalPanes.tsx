@@ -8,6 +8,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useTerminalPaneHotkeys } from "@/hooks/useTerminalPaneHotkeys";
 import { terminalDisplayLabel, terminalTabKey, useTerminals } from "@/hooks/useTerminals";
 import { TERMINAL_PANE, TERMINAL_SURFACE } from "@/lib/paneSurfaces";
+import { cn } from "@/lib/utils";
 import {
   groupKeys,
   groupOfTerminal,
@@ -38,6 +39,7 @@ import {
 import { readTerminalGroups, updateTerminalGroups, useTerminalGroups } from "./terminalGroupsStore";
 import { currentTerminalListGeneration, useTerminalListGeneration } from "./terminalListGeneration";
 import { usePaneKeyboardOwner } from "./usePaneKeyboardOwner";
+import { usePaneShellExit } from "./paneShellExit";
 import { useTerminalPaneActions } from "./terminalPaneActions";
 import { unzoomPane, useZoomedPaneKey } from "./terminalPaneZoom";
 import { NO_MAIN_SPLIT_MEMBERS, useMainOwnedTerminalKeys } from "./terminalPlacement";
@@ -58,6 +60,13 @@ export interface SidebarTerminalPanesProps {
   onFocusShell?: (shellKey: string) => void;
   /** The shells of the main view's split where that view shows it; they never mount here. */
   mainSplitMembers?: ReadonlySet<string>;
+  /**
+   * Whether the host floats its panes here, as its own floating-panes gate decides: a grid's or a
+   * drawer's sidebar keeps flush panes even with floating panes on.
+   */
+  floatingCards?: boolean;
+  /** Whether the shown panes are floating cards, so the host can drop its own card around them. */
+  onCardsChange?: (carded: boolean) => void;
 }
 
 /** The sidebar's shell groups as it shows them, and the shells the main view owns. */
@@ -93,6 +102,8 @@ export function SidebarTerminalPanes({
   autoFocusKey,
   onFocusShell,
   mainSplitMembers = NO_MAIN_SPLIT_MEMBERS,
+  floatingCards = false,
+  onCardsChange,
 }: SidebarTerminalPanesProps) {
   const { terminals, listCompleteAt, isFetching } = useTerminals(conversationId);
   const listGeneration = useTerminalListGeneration(conversationId, terminals.length);
@@ -210,6 +221,8 @@ export function SidebarTerminalPanes({
       focusSplitPane(target, shownKey);
     }
   }, [target, shownKey, savedFocus, selectionMoved, requestedMember]);
+  // The sidebar removes no ended pane, so the keyboard never needs handing on.
+  const observePaneShell = usePaneShellExit(target, false, () => null);
   const actions = useTerminalPaneActions(target, terminals, {
     measureSizing: () => domCellSizing(panesRef.current),
   });
@@ -285,6 +298,13 @@ export function SidebarTerminalPanes({
           commands: () => paneCommands(paneKey),
         }
       : undefined;
+  // Where the host floats its panes, a split's panes are cards on the backdrop, as in the main
+  // view; a lone shell stays flush in the sidebar's card. Told before paint, so the two cards never show together.
+  const carded = floatingCards && shownPanesOf(split, shownKey).length > 1;
+  const latestCardsChange = useRef(onCardsChange);
+  latestCardsChange.current = onCardsChange;
+  useLayoutEffect(() => latestCardsChange.current?.(carded), [carded]);
+  useLayoutEffect(() => () => latestCardsChange.current?.(false), []);
   const mounted = [...new Set([...(shownKey ? [shownKey] : []), ...mountedKeys])].filter(
     (key) => key === shownKey || !mainOwned.has(key),
   );
@@ -293,7 +313,14 @@ export function SidebarTerminalPanes({
   return (
     <div
       ref={hostRef}
-      className="flex h-full min-h-0 flex-col"
+      data-pane-cards={carded ? "" : undefined}
+      className={cn(
+        "flex h-full min-h-0 flex-col",
+        // The cards float a small margin from the window's right and bottom edges, as the main
+        // view's split does; their own gap keeps them off the chat's card.
+        carded &&
+          "pr-[calc(var(--pane-gap)-var(--pane-cell-gap))] pb-[calc(var(--pane-gap)-var(--pane-cell-gap))]",
+      )}
       {...{ [TERMINAL_FOCUS_SURFACE_ATTRIBUTE]: terminalFocusSurfaceId(conversationId, "rail") }}
     >
       <SplitPanesLayout
@@ -311,6 +338,7 @@ export function SidebarTerminalPanes({
           )
         }
         panesRef={panesRef}
+        cards={carded}
         zoomedKey={zoomedKey}
         onUnzoom={(key) => {
           unzoomPane(target);
@@ -375,7 +403,11 @@ export function SidebarTerminalPanes({
                 pendingFocus && focusRecipient === paneKey ? pendingFocus.id : undefined
               }
               onFocusRequestTaken={(id) => settleTerminalFocus(conversationId, "rail", id)}
-              onStateChange={(state) => setTerminalConnectionState(terminal.id, state)}
+              onStateChange={(state) => {
+                setTerminalConnectionState(terminal.id, state);
+                // A reconnect here clears a mark another surface left; only the main view removes.
+                observePaneShell(paneKey, state);
+              }}
               onActivity={() => markTerminalActive(terminal.id)}
             />
           );

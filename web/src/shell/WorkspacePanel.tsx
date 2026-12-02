@@ -18,6 +18,7 @@ import {
   type ComponentType,
   type CSSProperties,
   type ReactElement,
+  type ReactNode,
   type Ref,
   type RefObject,
   lazy,
@@ -73,6 +74,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { BrowserPane } from "@/components/BrowserPane/BrowserPane";
 import { browserViewId, useBrowserTabs } from "@/hooks/useBrowserTabs";
 import { useInertRef } from "@/hooks/useInertRef";
+import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "./WorkspaceMaskPlaceholder";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
 import { useSideChats } from "@/hooks/useSideChats";
@@ -80,6 +82,8 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useQuery } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { MobilePanelDrawer } from "./MobilePanelDrawer";
+import { useFloatingPanesShown } from "./useFloatingPanes";
+import { WorkspaceRailEdgeHandle, WorkspaceRailGutterHandle } from "./WorkspaceRailResizeHandle";
 import { SUBAGENT_TAB_FALLBACK_LABEL, SubagentTabPane, useSubagentTabLabels } from "./SubagentTab";
 import { type SubagentPanelOpener, SubagentPanelOpenerContext } from "./subagentPanelOpener";
 import { SideChatPane } from "@/components/chat/SideChatPane";
@@ -91,6 +95,7 @@ import { subagentSessionIdFromTab } from "@/lib/subagentTabs";
 import { useSessionAgent } from "@/hooks/useAgents";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import {
+  findAgentTerminal,
   terminalDisplayLabel,
   terminalTabKey,
   useCreateTerminal,
@@ -115,6 +120,7 @@ import { PullRequestPanel } from "./PullRequestPanel";
 import type { ChangedSort } from "./FlatFileList";
 import { SubagentsPanel } from "./SubagentsPanel";
 import { useTerminalStatuses } from "./useTerminalStatuses";
+import { useTerminalFirst } from "./TerminalFirstContext";
 import type { RightRailTab } from "./railTabs";
 import {
   WORKSPACE_PANEL_TABS,
@@ -122,6 +128,14 @@ import {
   workspacePanelTabPresentation,
 } from "./workspacePanelTabs";
 import { Button } from "../components/ui/button";
+import {
+  SpaceFullScreenSlot,
+  SpaceMobileDrawer,
+  type SpaceRailNewItem,
+  SpaceRailTabStrip,
+  useSpaceRailTabState,
+} from "@/spaces/ui/SpaceRailTabs";
+import { SpaceOpenSessionButton } from "@/spaces/ui/SpaceOpenSessionButton";
 
 const TerminalView = lazy(() =>
   import("@/components/blocks/TerminalView").then((m) => ({ default: m.TerminalView })),
@@ -359,6 +373,8 @@ function shellConnectState(liveness: SessionLiveness | undefined): ShellConnectS
   }
 }
 
+const NO_EXTRA_ITEMS: readonly SpaceRailNewItem[] = [];
+
 function NewTabMenu({
   conversationId,
   panels,
@@ -367,6 +383,7 @@ function NewTabMenu({
   onOpenBrowser,
   onOpen,
   onOpenSideChat,
+  extraItems = NO_EXTRA_ITEMS,
   onCreateStart,
   onCreateError,
   liveness,
@@ -383,6 +400,8 @@ function NewTabMenu({
   /** Open a new side chat (a fork of this conversation) as a rail tab. Absent
    *  when the session can't host one (e.g. Codex uses its typed `/side`). */
   onOpenSideChat?: () => void;
+  /** More tabs to open, after Side chat, such as a new space. */
+  extraItems?: readonly SpaceRailNewItem[];
   /** Called when a shell create is initiated (before the POST resolves), so
    *  the shell can be focused as soon as its tab appears in the list. */
   onCreateStart?: () => void;
@@ -412,7 +431,14 @@ function NewTabMenu({
   // declare a non-empty ``terminals:`` block.
   const declaredTerminals = agent?.terminals ?? [];
   const canOpenShell = declaredTerminals.length > 0;
-  if (!canOpenShell && !onOpenBrowser && !onOpenSideChat && panels.length === 0) return null;
+  if (
+    !canOpenShell &&
+    !onOpenBrowser &&
+    !onOpenSideChat &&
+    extraItems.length === 0 &&
+    panels.length === 0
+  )
+    return null;
 
   // The remembered shell, or the first declared type. Used only when shell
   // access is available; the menu can also contain just built-in pages.
@@ -515,9 +541,10 @@ function NewTabMenu({
             </DropdownMenuItem>
           );
         })}
-        {panels.length > 0 && (onOpenBrowser || onOpenSideChat || canOpenShell) && (
-          <DropdownMenuSeparator />
-        )}
+        {panels.length > 0 &&
+          (onOpenBrowser || onOpenSideChat || extraItems.length > 0 || canOpenShell) && (
+            <DropdownMenuSeparator />
+          )}
         {onOpenBrowser && (
           <DropdownMenuItem onSelect={onOpenBrowser} className="cursor-pointer">
             <GlobeIcon className="size-4" />
@@ -534,6 +561,12 @@ function NewTabMenu({
             Side chat
           </DropdownMenuItem>
         )}
+        {extraItems.map(({ key, label, icon: Icon, onSelect }) => (
+          <DropdownMenuItem key={key} onSelect={onSelect} className="cursor-pointer">
+            <Icon className="size-4" />
+            {label}
+          </DropdownMenuItem>
+        ))}
         {canOpenShell &&
           (multipleShells ? (
             // Several types → a single "Shell (default)" row that launches the
@@ -893,11 +926,55 @@ export function RailTerminalView({
 }
 
 /**
+ * A side chat follows the main view's Chat/Terminal choice: in Terminal view it
+ * shows its own agent terminal when it has one. The chat stays mounted behind it
+ * so drafts, queued sends, and a seeded first question survive the switch.
+ */
+function SideChatSurface({
+  childId,
+  terminalReadOnly,
+  children,
+}: {
+  childId: string;
+  terminalReadOnly: boolean;
+  children: ReactNode;
+}) {
+  const terminalFirst = useTerminalFirst();
+  const followTerminal =
+    terminalFirst?.isTerminalFirst === true &&
+    terminalFirst.view === "terminal" &&
+    !terminalFirst.isShellView &&
+    !childId.startsWith("pending:");
+  const { terminals } = useTerminals(followTerminal ? childId : null);
+  const agentTerminal = followTerminal ? findAgentTerminal(terminals) : null;
+  const chatRef = useInertRef<HTMLDivElement>(agentTerminal !== null);
+  return (
+    <div data-testid="side-chat-surface" className="flex min-h-0 flex-1 flex-col">
+      <div
+        ref={chatRef}
+        className={cn("flex min-h-0 flex-1 flex-col", agentTerminal !== null && "hidden")}
+      >
+        {children}
+      </div>
+      {agentTerminal !== null && (
+        <RailTerminalView
+          conversationId={childId}
+          terminalKey={terminalTabKey(agentTerminal)}
+          readOnly={terminalReadOnly}
+          autoFocus={false}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
  * Props for {@link WorkspacePanel}. All state lives in AppShell; this
  * component is a pure view. Handlers wrap the AppShell setters so the
  * shell keeps single-source-of-truth over file/terminal/panel state.
  */
 interface WorkspacePanelProps {
+  browserActive?: boolean;
   /** Keep the panel and its viewers inside an independently scoped grid workspace. */
   contained?: boolean;
   /** Whether app-wide workspace hotkeys act here; a grid sets it on its selected cell. */
@@ -913,6 +990,12 @@ interface WorkspacePanelProps {
   width: number;
   /** Whether the panel is closed/collapsed (hides it from keyboard nav + assistive tech). */
   inert?: boolean;
+  /**
+   * Hide the panel's contents behind a placeholder while a warm session switch
+   * is pending, so the outgoing session's tabs, file and tree never show under
+   * the incoming session's header. Purely visual: the tree stays mounted.
+   */
+  masked?: boolean;
   /** Visual presence state; false collapses the panel. */
   open?: boolean;
   /** Animate this open/close transition; false keeps width changes immediate. */
@@ -1006,6 +1089,12 @@ interface WorkspacePanelProps {
   maximized: boolean;
   /** Toggle the rail's maximized state. */
   onToggleMaximized: () => void;
+  /** Maximizes the rail and leaves the sidebar open, for a space opened from the sidebar. */
+  onMaximizeKeepingSidebar?: () => void;
+  /** Whether the sidebar is open, for a full screen space's bar. */
+  sidebarOpen?: boolean;
+  /** Opens the sidebar from a full screen space's bar. */
+  onOpenSidebar?: (peek?: boolean) => void;
   /** Viewer's permission level (gates edit affordances). */
   permissionLevel: number | null;
   /** Changed-files sort order, shared with the viewer's prev/next order. */
@@ -1105,6 +1194,7 @@ interface ReturnPoint {
  */
 function WorkspacePanelImpl({
   conversationId,
+  browserActive = true,
   contained = false,
   keyboardTarget = !contained,
   sessionHarness,
@@ -1113,6 +1203,7 @@ function WorkspacePanelImpl({
   width,
   handleProps,
   inert,
+  masked = false,
   open = true,
   animateVisibility = false,
   resizing = false,
@@ -1152,6 +1243,9 @@ function WorkspacePanelImpl({
   onCloseTerminals,
   maximized,
   onToggleMaximized,
+  onMaximizeKeepingSidebar,
+  sidebarOpen,
+  onOpenSidebar,
   permissionLevel,
   filesPanelSort,
   onSortChange,
@@ -1173,6 +1267,23 @@ function WorkspacePanelImpl({
   const sideChats = useSideChats(conversationId);
   const mobileViewport = useIsMobileViewport();
   const isMobile = mobileViewport && !contained;
+  // The spaces shown beside the session, as tabs after its side chats.
+  const spaceRail = useSpaceRailTabState(conversationId, {
+    readOnly: pending || !isEditorLevel(permissionLevel),
+    showing: rightRailTab === "space" && selectedFilePath === null && selectedTerminalKey === null,
+    onShow: () => onRightRailTabChange("space"),
+    onReveal,
+    maximized,
+    onMaximizedChange: (next, options) => {
+      if (next === maximized) return;
+      if (next && options?.keepSidebar && onMaximizeKeepingSidebar) onMaximizeKeepingSidebar();
+      else onToggleMaximized();
+    },
+    // Phones have no rail: a requested space covers the session in its own drawer.
+    mobile: isMobile,
+    routed: !contained,
+  });
+  const floatingPanes = useFloatingPanesShown();
   const activeView = resolveWorkspaceActiveView(
     {
       rightRailTab,
@@ -1180,6 +1291,7 @@ function WorkspacePanelImpl({
       selectedTerminalKey,
       selectedBrowserId: browsers.selected,
       selectedSideChatId: sideChats.selected,
+      selectedSpaceKey: spaceRail.selected,
     },
     {
       terminalPresent: (key) => openTerminals.includes(key),
@@ -1191,12 +1303,16 @@ function WorkspacePanelImpl({
       mobile: isMobile,
     },
   );
-  const { browserSelected, sideChatSelected } = activeView;
+  const { browserSelected, sideChatSelected, spaceSelected } = activeView;
   const terminalShown = activeView.terminalKey !== null;
+  // In full screen a space shows alone: the strip holds its controls and Open session.
+  const spaceFullScreen = maximized && spaceSelected;
+  const [spaceToolbar, setSpaceToolbar] = useState<HTMLElement | null>(null);
+  const fullScreenLabel = maximized ? "Exit full screen" : "Full screen";
   const returnPointRef = useRef<ReturnPoint | null>(null);
-  // Tabs the user is closing, by strip key, mapped to whether the rail hides if their
-  // departure leaves no open tabs. Entries go once their tab leaves or its close fails.
-  const closeIntentsRef = useRef(new Map<string, boolean>());
+  // Shells the user confirmed closing, by strip key, so a slow kill isn't requested again.
+  // Entries go once their tab leaves or the kill fails.
+  const closeIntentsRef = useRef(new Set<string>());
   // The latest returnFrom, so a close that finishes later uses the tabs open by then.
   const returnFromRef = useRef<(point: ReturnPoint) => void>(() => {});
   // Bumped when the session changes or this rail unmounts, so late work can tell it left.
@@ -1216,11 +1332,9 @@ function WorkspacePanelImpl({
     target: "address" | "page";
   } | null>(null);
   const clearBrowserFocus = useCallback(() => setBrowserFocus(null), []);
-  const closeBrowserTab = async (tabId: string, hideWhenLast = true) => {
+  const closeBrowserTab = async (tabId: string) => {
     const viewId = browserViewId(conversationId, tabId);
     if (closingBrowserViews.has(viewId)) return;
-    const intentKey = `browser:${tabId}`;
-    closeIntentsRef.current.set(intentKey, hideWhenLast);
     closingBrowserViews.add(viewId);
     const order = nextCloseOrder();
     const returnPoint = returnPointRef.current?.tabId === tabId ? returnPointRef.current : null;
@@ -1233,15 +1347,11 @@ function WorkspacePanelImpl({
         },
       });
       if (result === "failed") {
-        closeIntentsRef.current.delete(intentKey);
         toast.error("Couldn't close browser tab. Try again.");
         return;
       }
       // "kept": an agent navigation reused the tab, so nothing closed.
-      if (result === "kept") {
-        closeIntentsRef.current.delete(intentKey);
-        return;
-      }
+      if (result === "kept") return;
       rememberClosedTab(conversationId, { kind: "browser", url }, order);
       // Switching tabs while the close was pending forgot the point; don't undo that switch.
       if (returnPoint && returnPointRef.current === returnPoint) returnFromRef.current(returnPoint);
@@ -1512,6 +1622,7 @@ function WorkspacePanelImpl({
     chatTabLabels[tabId] = subagentTabLabels[tabId] ?? `Side chat ${++sideChatNumber}`;
   }
   const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef);
+  const maskPlaceholderRef = useMaskFocusPark(masked, railRef);
   const selectedSideChat = sideChats.selected;
   const selectedSubagentId =
     selectedSideChat === null ? null : subagentSessionIdFromTab(selectedSideChat);
@@ -1527,23 +1638,28 @@ function WorkspacePanelImpl({
       );
     }
     return (
-      <SideChatPane
+      <SideChatSurface
         key={selectedSideChat}
         childId={selectedSideChat}
-        selectionParentId={
-          (isMobile ? mobileSideChatsOpen : open && sideChatSelected) ? conversationId : undefined
-        }
-        onStart={(text) => startPendingSideChat(selectedSideChat, text)}
-        pendingHarness={sideChatHarness}
-      />
+        terminalReadOnly={!isOwnerLevel(permissionLevel)}
+      >
+        <SideChatPane
+          childId={selectedSideChat}
+          selectionParentId={
+            (isMobile ? mobileSideChatsOpen : open && sideChatSelected) ? conversationId : undefined
+          }
+          onStart={(text) => startPendingSideChat(selectedSideChat, text)}
+          pendingHarness={sideChatHarness}
+        />
+      </SideChatSurface>
     );
   };
   const selectedSideChatPane = renderSelectedSideChatPane();
-  const closeSideChat = (childId: string, hideWhenLast = true) =>
-    stopSideChat(childId, () => {
-      closeIntentsRef.current.set(`sidechat:${childId}`, hideWhenLast);
-      sideChats.close(childId);
-    });
+  const closeSpace = (key: string) => {
+    if (spaceRail.canClose) spaceRail.close(key);
+  };
+  const spaceStripState = { ...spaceRail, close: (key: string) => closeSpace(key) };
+  const closeSideChat = (childId: string) => stopSideChat(childId, () => sideChats.close(childId));
 
   // Closing the file on screen asks its viewer first, which confirms before
   // dropping edits it hasn't saved. Other file tabs have no mounted editor.
@@ -1552,8 +1668,7 @@ function WorkspacePanelImpl({
   // identity each render and thrash the effect's add/remove cycle.
   // Closes a file tab without asking its viewer about unsaved edits.
   const closeFileNow = useCallback(
-    (path: string, hideWhenLast = true) => {
-      closeIntentsRef.current.set(`file:${path}`, hideWhenLast);
+    (path: string) => {
       rememberClosedTab(conversationId, { kind: "file", path });
       onCloseFile(path);
     },
@@ -1573,8 +1688,7 @@ function WorkspacePanelImpl({
   const handleCloseTab = useCallback(() => {
     if (selectedFilePath !== null) closeFile(selectedFilePath);
   }, [closeFile, selectedFilePath]);
-  const closePanel = (tab: DefaultWorkspaceTab, hideWhenLast = true) => {
-    closeIntentsRef.current.set(tab, hideWhenLast);
+  const closePanel = (tab: DefaultWorkspaceTab) => {
     rememberClosedTab(conversationId, { kind: "panel", tab });
     onClosePanel(tab);
   };
@@ -1605,13 +1719,13 @@ function WorkspacePanelImpl({
   const unpinnedTabs = availablePanels.filter((tab) => !pinnedTabs.includes(tab));
   const visibleOpenPanels = openPanels.filter((tab) => unpinnedTabs.includes(tab));
   // Shells close only once the user confirms and their kill succeeds.
-  const shellCloseCallbacks = (keys: string[], hideWhenLast: boolean): ShellCloseCallbacks => ({
+  const shellCloseCallbacks = (keys: string[]): ShellCloseCallbacks => ({
     onConfirmed: () => {
-      for (const key of keys) closeIntentsRef.current.set(key, hideWhenLast);
+      for (const key of keys) closeIntentsRef.current.add(key);
     },
     onFailed: (key) => closeIntentsRef.current.delete(key),
   });
-  const closeTerminal = (key: string) => onCloseTerminal(key, shellCloseCallbacks([key], true));
+  const closeTerminal = (key: string) => onCloseTerminal(key, shellCloseCallbacks([key]));
   const activePanelRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     scrollTabIntoView(activePanelRef.current);
@@ -1622,49 +1736,31 @@ function WorkspacePanelImpl({
     ...openTerminals,
     ...(showBrowserTab ? browsers.tabs : []).map((tabId) => `browser:${tabId}`),
     ...sideChats.tabs.map((childId) => `sidechat:${childId}`),
+    ...spaceRail.tabs.map((tab) => `space:${tab.key}`),
   ];
   const openTabCount = openTabKeys.length;
   const openTabsSignature = JSON.stringify(openTabKeys);
-  // Closing the last open tab hides the rail rather than falling back to a fixed page, but
-  // only when every tab that just left was closed by the user with hiding allowed. Tabs
-  // leaving any other way (a session switch, an agent closing its shell) keep the rail.
+  // Forget confirmed shell closes once their tab leaves or the session changes.
   const previousTabsRef = useRef({ conversationId, signature: openTabsSignature });
-  // Shells whose close hid the rail. A shell closed while still launching leaves the strip
-  // before its kill is sent; if that kill fails the shell is listed again, still running,
-  // and the rail comes back to show it. Any other tab opening ends the wait.
-  const hiddenForShellsRef = useRef<string[]>([]);
   useEffect(() => {
     const previous = previousTabsRef.current;
     previousTabsRef.current = { conversationId, signature: openTabsSignature };
-    const intents = closeIntentsRef.current;
     if (previous.conversationId !== conversationId) {
-      intents.clear();
-      hiddenForShellsRef.current = [];
+      closeIntentsRef.current.clear();
       return;
     }
     const current: string[] = JSON.parse(openTabsSignature);
-    const before: string[] = JSON.parse(previous.signature);
-    const added = current.filter((key) => !before.includes(key));
-    if (added.length > 0) {
-      const shellReturned = added.some((key) => hiddenForShellsRef.current.includes(key));
-      hiddenForShellsRef.current = [];
-      if (shellReturned) onReveal?.();
+    for (const key of JSON.parse(previous.signature) as string[]) {
+      if (!current.includes(key)) closeIntentsRef.current.delete(key);
     }
-    const removed = before.filter((key) => !current.includes(key));
-    if (removed.length === 0) return;
-    const hide = current.length === 0 && removed.every((key) => intents.get(key) === true);
-    for (const key of removed) intents.delete(key);
-    if (hide && onHide) {
-      hiddenForShellsRef.current = removed.filter((key) => key.startsWith("terminal:"));
-      onHide();
-    }
-  }, [conversationId, openTabsSignature, onHide, onReveal]);
+  }, [conversationId, openTabsSignature]);
   const showOpenTabs =
     !pending &&
     (visibleOpenPanels.length > 0 ||
       openFiles.length > 0 ||
       openTerminals.length > 0 ||
       sideChats.tabs.length > 0 ||
+      spaceRail.tabs.length > 0 ||
       (showBrowserTab && browsers.tabs.length > 0));
   const newTabMenu = (menuAlign: "start" | "end") => (
     <NewTabMenu
@@ -1674,6 +1770,7 @@ function WorkspacePanelImpl({
       onOpenBrowser={showBrowserTab ? addBrowserFromMenu : undefined}
       onOpen={noteMenuOrigin}
       onOpenSideChat={onNewSideChat}
+      extraItems={spaceRail.newItems}
       onOpenTerminal={openTerminalTab}
       onCreateStart={onShellCreateStart}
       onCreateError={onShellCreateFailed}
@@ -1681,15 +1778,8 @@ function WorkspacePanelImpl({
       menuAlign={menuAlign}
     />
   );
-  const effectiveHandleProps = pending
-    ? {
-        ...handleProps,
-        onMouseDown: undefined,
-        onKeyDown: undefined,
-        "aria-disabled": true,
-        tabIndex: -1,
-      }
-    : handleProps;
+  // Floating panes leave a gutter beside the rail; dragging it resizes the rail too.
+  const gutterHandle = floatingPanes && !contained && !maximized;
   const shortcutFor = (tab: RightRailTab) => {
     const index = visiblePermanentTabs.findIndex((candidate) => candidate === tab);
     return index === -1 ? undefined : String(index + 1);
@@ -1720,7 +1810,9 @@ function WorkspacePanelImpl({
   useEffect(() => {
     if (
       ((rightRailTab === "browser" && browsers.selected === null) ||
-        (rightRailTab === "sidechat" && sideChats.selected === null)) &&
+        (rightRailTab === "sidechat" && sideChats.selected === null) ||
+        // A saved space tab waits for the session's spaces before it counts as gone.
+        (rightRailTab === "space" && spaceRail.selected === null && !spaceRail.loading)) &&
       selectedFilePath === null &&
       selectedTerminalKey === null
     ) {
@@ -1730,6 +1822,8 @@ function WorkspacePanelImpl({
     rightRailTab,
     browsers.selected,
     sideChats.selected,
+    spaceRail.selected,
+    spaceRail.loading,
     selectedFilePath,
     selectedTerminalKey,
     browserFallbackTab,
@@ -1789,6 +1883,13 @@ function WorkspacePanelImpl({
         sideChats.select(childId);
         onRightRailTabChange("sidechat");
       },
+      disabled: false,
+    })),
+    ...spaceRail.tabs.map((tab) => ({
+      key: `space:${tab.key}`,
+      label: tab.label,
+      active: spaceSelected && spaceRail.selected === tab.key,
+      select: () => spaceRail.select(tab.key),
       disabled: false,
     })),
   ];
@@ -1856,6 +1957,8 @@ function WorkspacePanelImpl({
         handleCloseTab();
       } else if (scopeView === "sidechat" && sideChats.selected !== null) {
         void closeSideChat(sideChats.selected);
+      } else if (scopeView === "space" && spaceRail.selected !== null) {
+        closeSpace(spaceRail.selected);
       } else if (scopeView === "browser" && browsers.selected !== null) {
         void closeBrowserTab(browsers.selected);
       } else if (openPanel !== undefined) {
@@ -1927,19 +2030,18 @@ function WorkspacePanelImpl({
   // Tabs that "Close other tabs" and "Close all tabs" close, in strip order. Shells
   // kill their processes, so they close together after one confirmation.
   const canCloseShells = isEditorLevel(permissionLevel);
-  // `closeNow` takes whether the rail may hide once the batch leaves no open tabs.
   const bulkClosableTabs: {
     key: string;
-    closeNow: (hideWhenLast: boolean) => void;
+    closeNow: () => void;
     shell?: true;
   }[] = [
     ...visibleOpenPanels.map((tab) => ({
       key: tab,
-      closeNow: (hide: boolean) => closePanel(tab, hide),
+      closeNow: () => closePanel(tab),
     })),
     ...openFiles.map((path) => ({
       key: `file:${path}`,
-      closeNow: (hide: boolean) => closeFileNow(path, hide),
+      closeNow: () => closeFileNow(path),
     })),
     // A confirmed shell close stays recorded until its tab leaves, so a slow kill isn't
     // requested again.
@@ -1948,11 +2050,15 @@ function WorkspacePanelImpl({
       .map((key) => ({ key, closeNow: () => {}, shell: true as const })),
     ...(showBrowserTab ? browsers.tabs : []).map((tabId) => ({
       key: `browser:${tabId}`,
-      closeNow: (hide: boolean) => void closeBrowserTab(tabId, hide),
+      closeNow: () => void closeBrowserTab(tabId),
     })),
     ...sideChats.tabs.map((childId) => ({
       key: `sidechat:${childId}`,
-      closeNow: (hide: boolean) => void closeSideChat(childId, hide),
+      closeNow: () => void closeSideChat(childId),
+    })),
+    ...(spaceRail.canClose ? spaceRail.tabs : []).map((tab) => ({
+      key: `space:${tab.key}`,
+      closeNow: () => closeSpace(tab.key),
     })),
   ];
   // The tab a bulk close keeps, selected once the closed tabs (and any file viewer among
@@ -1966,21 +2072,17 @@ function WorkspacePanelImpl({
     const option = panelOptionsRef.current.find((candidate) => candidate.key === pendingSelectKey);
     if (option && !option.active) option.select();
   }, [pendingSelectKey]);
-  // Closes every bulk-closable tab except `keepKey`, which is then shown. Only Close all
-  // (no keeper) may hide the rail: a kept pinned page leaves no open tab but stays shown.
+  // Closes every bulk-closable tab except `keepKey`, which is then shown.
   const closeTabsExcept = (keepKey: string | null) => {
     const closing = bulkClosableTabs.filter((tab) => tab.key !== keepKey);
     if (closing.length === 0) return;
-    const hideWhenLast = keepKey === null;
     const commit = () => {
       const shellKeys: string[] = [];
       for (const tab of closing) {
         if (tab.shell) shellKeys.push(tab.key);
-        else tab.closeNow(hideWhenLast);
+        else tab.closeNow();
       }
-      if (shellKeys.length > 0) {
-        onCloseTerminals(shellKeys, shellCloseCallbacks(shellKeys, hideWhenLast));
-      }
+      if (shellKeys.length > 0) onCloseTerminals(shellKeys, shellCloseCallbacks(shellKeys));
       setPendingSelectKey(keepKey);
     };
     // The file on screen confirms unsaved edits once for the whole batch.
@@ -2088,6 +2190,7 @@ function WorkspacePanelImpl({
       aria-label="Workspace"
       ref={railInertRef}
       aria-hidden={!open}
+      tabIndex={-1}
       // The resize hook can starve the rail to width 0 while it stays mounted;
       // marking it collapsed keeps index.css's safe-area padding off it so a
       // zero-width rail can't paint a ghost bg-card strip on native shells.
@@ -2113,6 +2216,8 @@ function WorkspacePanelImpl({
       className={cn(
         "workspace-panel-motion @container/rail relative z-40 hidden md:flex md:min-h-0 md:flex-col md:overflow-hidden md:border-l md:border-border md:bg-card",
         maximized ? "md:absolute md:inset-0" : "md:shrink-0",
+        // A full screen space meets the window's edge with the sidebar closed.
+        spaceFullScreen && !sidebarOpen && "md:border-l-0",
         contained &&
           "flex min-h-0 flex-col overflow-hidden border-l border-border bg-card shrink-0",
         contained && maximized && "absolute inset-0",
@@ -2131,17 +2236,20 @@ function WorkspacePanelImpl({
     >
       <div
         data-workspace-panel-inner
-        className="relative flex h-full min-h-0 shrink-0 flex-col"
+        className={cn(
+          "relative flex h-full min-h-0 shrink-0 flex-col",
+          // Skips rendering the subtree without discarding it, so a warm switch
+          // never shows the outgoing session's contents but pays no full recalc.
+          masked && "[content-visibility:hidden]",
+        )}
         style={{ width: maximized ? "100%" : width }}
       >
         {/* Left-edge horizontal resize handle — suppressed while maximized. */}
         {!maximized && (
-          <div
-            {...effectiveHandleProps}
-            className={cn(
-              "absolute inset-y-0 left-0 z-10 w-1 cursor-col-resize hover:bg-primary/30 active:bg-primary/50 transition-colors",
-              pending && "cursor-default hover:bg-transparent active:bg-transparent",
-            )}
+          <WorkspaceRailEdgeHandle
+            handleProps={handleProps}
+            pending={pending}
+            bare={gutterHandle}
           />
         )}
         {/* The default nav tab comes first; the remaining tabs keep their relative order. */}
@@ -2153,7 +2261,7 @@ function WorkspacePanelImpl({
           tabIndex={-1}
           className="workspace-tab-strip shrink-0 flex items-center overflow-x-hidden border-b border-border px-2 py-3"
         >
-          {visiblePermanentTabs.length > 0 && (
+          {!spaceFullScreen && visiblePermanentTabs.length > 0 && (
             <Tabs
               className={cn("shrink-0", showOpenTabs && "@max-[400px]/rail:hidden")}
               // Soft tabs own their highlight. A vanished shell falls back to a
@@ -2164,6 +2272,7 @@ function WorkspacePanelImpl({
                   : selectedFilePath !== null ||
                       browserSelected ||
                       sideChatSelected ||
+                      spaceSelected ||
                       terminalShown
                     ? "__tab__"
                     : (rightRailTab ?? "__empty__")
@@ -2177,7 +2286,7 @@ function WorkspacePanelImpl({
             </Tabs>
           )}
           {/* The divider follows the fixed panel icons' visibility. */}
-          {visiblePermanentTabs.length > 0 && (
+          {!spaceFullScreen && visiblePermanentTabs.length > 0 && (
             <div
               aria-hidden
               className={cn(
@@ -2186,7 +2295,7 @@ function WorkspacePanelImpl({
               )}
             />
           )}
-          {showOpenTabs && (
+          {!spaceFullScreen && showOpenTabs && (
             <>
               {/* Open tabs fill the space before the pinned trailing controls. */}
               <WorkspaceTabsScroller tabCount={openTabCount}>
@@ -2267,16 +2376,25 @@ function WorkspacePanelImpl({
                     />
                   );
                 })}
+                <SpaceRailTabStrip state={spaceStripState} active={spaceSelected} />
               </WorkspaceTabsScroller>
             </>
           )}
           {/* With no open tabs, "+" sits right after the nav tabs. */}
-          {!pending && !showOpenTabs && newTabMenu("start")}
+          {!pending && !spaceFullScreen && !showOpenTabs && newTabMenu("start")}
+          {/* A full screen space fills the bar with its own controls. */}
+          {spaceFullScreen && (
+            <SpaceFullScreenSlot
+              onToolbar={setSpaceToolbar}
+              sidebarOpen={sidebarOpen}
+              onOpenSidebar={onOpenSidebar}
+            />
+          )}
           {/* The picker and fullscreen toggle form the trailing control group,
             pinned right outside the scrolling viewport; "+" joins it once tabs exist. */}
           <div className="ml-auto flex shrink-0 items-center gap-1 pl-1">
-            {showOpenTabs && newTabMenu("end")}
-            {panelOptions.length > 0 && (
+            {!spaceFullScreen && showOpenTabs && newTabMenu("end")}
+            {!spaceFullScreen && panelOptions.length > 0 && (
               <DropdownMenu
                 onOpenChange={(isOpen) => {
                   if (isOpen) markPickerKeyboard();
@@ -2348,28 +2466,38 @@ function WorkspacePanelImpl({
                 </DropdownMenuContent>
               </DropdownMenu>
             )}
-            <WorkspaceTabTooltip
-              label={maximized ? "Exit full screen" : "Full screen"}
-              // Escape exits full screen only from a file; other tabs keep Escape for themselves.
-              shortcut={fileViewerInFront && maximized && !isMobile ? [ESC_KEY] : undefined}
-            >
-              <Button
-                type="button"
-                variant="ghost"
-                aria-label={maximized ? "Exit full screen" : "Full screen"}
-                aria-pressed={maximized}
-                onClick={onToggleMaximized}
-                disabled={pending}
-                size="icon-xs"
-                className="flex size-6 text-muted-foreground hover:text-foreground"
+            {spaceFullScreen ? (
+              // Leaving a full screen space shows its session, so the button shows the session's
+              // harness, with its composer controls in a popover.
+              <SpaceOpenSessionButton
+                sessionId={conversationId}
+                onOpenSession={onToggleMaximized}
+                className="text-muted-foreground hover:text-foreground"
+              />
+            ) : (
+              <WorkspaceTabTooltip
+                label={fullScreenLabel}
+                // Escape exits full screen only from a file; other tabs keep Escape for themselves.
+                shortcut={fileViewerInFront && maximized && !isMobile ? [ESC_KEY] : undefined}
               >
-                {maximized ? (
-                  <MinimizeIcon className="size-4" />
-                ) : (
-                  <MaximizeIcon className="size-4" />
-                )}
-              </Button>
-            </WorkspaceTabTooltip>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  aria-label={fullScreenLabel}
+                  aria-pressed={maximized}
+                  onClick={onToggleMaximized}
+                  disabled={pending}
+                  size="icon-xs"
+                  className="flex size-6 text-muted-foreground hover:text-foreground"
+                >
+                  {maximized ? (
+                    <MinimizeIcon className="size-4" />
+                  ) : (
+                    <MaximizeIcon className="size-4" />
+                  )}
+                </Button>
+              </WorkspaceTabTooltip>
+            )}
           </div>
         </div>
         {/* Single content slot: an open shell or file tab, else the selected tab's view. */}
@@ -2389,6 +2517,7 @@ function WorkspacePanelImpl({
               frontTerminalKey,
               sideChats.selected,
               browsers.viewId,
+              spaceRail.selected,
             ])}
           >
             {/* Phones use AppShell's drawer instead; one mounted panel keeps the input state single-owner. */}
@@ -2479,6 +2608,15 @@ function WorkspacePanelImpl({
                   sort={filesPanelSort}
                 />
               </ResponsiveViewerSlot>
+            ) : scopeView === "space" && spaceRail.selected !== null ? (
+              // Phones show the space in its drawer; the hidden rail keeps only the
+              // selection for a return to desktop, so the space never runs twice.
+              isMobile ? null : (
+                spaceRail.render(spaceRail.selected, {
+                  fullScreen: spaceFullScreen,
+                  toolbar: spaceFullScreen ? spaceToolbar : null,
+                })
+              )
             ) : scopeView === "sidechat" ? (
               // A side chat: a forked child conversation streamed here in its own
               // scoped surface, beside the still-active main chat. Phones show it
@@ -2491,7 +2629,7 @@ function WorkspacePanelImpl({
                 key={browsers.viewId}
                 conversationId={browsers.viewId!}
                 agentBrowser={browsers.agentBrowser}
-                active={open}
+                active={open && browserActive}
                 focus={browserFocus?.viewId === browsers.viewId ? browserFocus.target : null}
                 onFocused={clearBrowserFocus}
                 className="min-h-0 flex-1"
@@ -2523,11 +2661,21 @@ function WorkspacePanelImpl({
           </RenderErrorBoundary>
         </div>
       </div>
+      {masked && <WorkspaceMaskPlaceholder ref={maskPlaceholderRef} />}
     </aside>
   );
   return (
     <>
       {rail}
+      {isMobile && <SpaceMobileDrawer state={spaceRail} />}
+      {gutterHandle && (
+        <WorkspaceRailGutterHandle
+          onMouseDown={handleProps.onMouseDown}
+          pending={pending}
+          railWidth={width}
+          shown={open}
+        />
+      )}
       {/* The rail is `hidden` on phones, so the drawer renders beside it. A
         portal to the body would escape the embed's scoped styles. */}
       {isMobile && (
