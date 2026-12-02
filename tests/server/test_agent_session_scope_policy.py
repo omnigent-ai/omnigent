@@ -179,6 +179,43 @@ def test_operation_table(policy, actor, target, expected, operation, index):
     assert status == expected[index]
 
 
+@pytest.mark.parametrize("shape", ["allowed", "foreign", "overflow", "cycle"])
+def test_subtree_mutation_checks_every_node_with_a_bounded_walk(policy, monkeypatch, shape):
+    from omnigent.server import agent_session_scope
+
+    scope, sessions, store, connection, create = policy
+    monkeypatch.setattr(agent_session_scope, "_MAX_MUTATION_SUBTREE", 3)
+    root = sessions["peer"]
+    child = create("child", "P", parent=root.id)
+    grandchild = create("grandchild", "Q" if shape == "foreign" else "P", parent=child.id)
+    tree = {root.id: [child.id], child.id: [grandchild.id]}
+    if shape == "overflow":
+        tree[root.id] = [child.id, grandchild.id, create("extra", "P").id]
+    elif shape == "cycle":
+        tree[child.id] = [root.id]
+    queried = []
+
+    def children(parent_id, *, limit):
+        queried.append(parent_id)
+        assert 1 <= limit <= 3
+        return [(child_id, 1) for child_id in tree.get(parent_id, [])][:limit]
+
+    store.list_child_conversation_ids_page.side_effect = children
+    try:
+        scope.require_subtree(connection("named"), root.id)
+        status = 200
+    except OmnigentError as exc:
+        status = exc.http_status
+    assert status == {"allowed": 200, "foreign": 404, "overflow": 403, "cycle": 403}[shape]
+    assert len(queried) <= 3
+    if shape == "allowed":
+        assert queried == [root.id, child.id, grandchild.id]
+    queried.clear()
+    for actor in ("person", "named_unfiled"):
+        scope.require_subtree(connection(actor), root.id)
+    assert queried == []
+
+
 @pytest.mark.parametrize(
     "actor,target,status",
     [

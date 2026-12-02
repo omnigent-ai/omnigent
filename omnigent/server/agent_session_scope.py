@@ -9,6 +9,7 @@ The scope only removes reach; each route still enforces its ordinary permissions
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -34,6 +35,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.util.uuid import normalize_uuid
 
 _MAX_LINEAGE = 32
+_MAX_MUTATION_SUBTREE = 256
 SessionOperation = Literal["read", "change", "own"]
 
 
@@ -212,6 +214,28 @@ class AgentSessionScope:
             )
         ):
             raise OmnigentError("This agent cannot change that session", code=ErrorCode.FORBIDDEN)
+
+    def require_subtree(self, connection: HTTPConnection, session_id: str) -> None:
+        """Check every affected node before a scoped agent starts recursive deletion."""
+        if not agent_scope_enabled(connection) or self.source(connection) is None:
+            return
+        seen = {session_id}
+        pending = deque([session_id])
+        while pending:
+            parent_id = pending.popleft()
+            self.require(connection, parent_id)
+            remaining = _MAX_MUTATION_SUBTREE - len(seen)
+            children = self._conversations.list_child_conversation_ids_page(
+                parent_id, limit=remaining + 1
+            )
+            if len(children) > remaining or any(child_id in seen for child_id, _ in children):
+                raise OmnigentError(
+                    "The session subtree could not be fully authorized",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            for child_id, _ in children:
+                seen.add(child_id)
+                pending.append(child_id)
 
     def require_automation(
         self,
