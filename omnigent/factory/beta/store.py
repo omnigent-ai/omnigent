@@ -743,11 +743,25 @@ class SqlAlchemyBetaFactoryStore:
                 .where(*pk)
                 .with_for_update()
             ).first()
-            lease = (_opened(found[1]) if found is not None else None) or {}
+            lease = _opened(found[1]) if found is not None else None
+            reason = None
+            if not isinstance(lease, dict):
+                reason = "payload is not a readable object"
+            elif lease.get("v") != 1:
+                reason = "unsupported version"
+            elif not isinstance(lease.get("holder"), str):
+                reason = "holder is not a string"
+            elif not isinstance(lease.get("state"), dict):
+                reason = "state is not an object"
             held = found is not None and found.lease_until is not None and found.lease_until > now
-            if held and lease.get("holder") != holder:
+            if held and (reason is not None or lease is None or lease["holder"] != holder):
                 return None
-            saved = lease.get("state", {}) if state is None else state
+            if found is not None and reason is not None:
+                # Repair the row on acquisition, so later renewals do not log it again.
+                _logger.warning("Discarding saved state for beta lease %s: %s", name, reason)
+            saved = lease["state"] if reason is None and lease is not None else {}
+            if state is not None:
+                saved = state
             payload = {"v": 1, "holder": holder, "state": saved}
             if found is not None:
                 session.execute(
