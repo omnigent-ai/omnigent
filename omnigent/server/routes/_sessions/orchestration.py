@@ -76,6 +76,7 @@ from omnigent.host.frames import (
 from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.llms.context_window import resolve_effective_context_window
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
@@ -146,6 +147,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -428,6 +430,7 @@ from omnigent.server.schemas import (
     SessionStatusEvent,
     SessionUsageEvent,
 )
+from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_mcp_selection import (
     mcp_selection_for,
     session_mcp_services,
@@ -1336,7 +1339,10 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
     :returns: A copy with the pin and sandbox-repo families collapsed to their
         canonical bare keys.
     """
-    from omnigent.stores.conversation_store import FAMILY_PIN_LABEL_PREFIX
+    from omnigent.stores.conversation_store import (
+        FAMILY_PIN_LABEL_PREFIX,
+        LOOP_TIMER_LABEL_PREFIX,
+    )
 
     my_key = pinned_label_key(user_id)
     my_pin = labels.get(my_key)
@@ -1346,6 +1352,8 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         k: v
         for k, v in labels.items()
         if not k.startswith(FAMILY_PIN_LABEL_PREFIX)
+        # Server-owned and per user: a client copying its labels must never carry one.
+        and not k.startswith(LOOP_TIMER_LABEL_PREFIX)
         and not k.startswith(PROFILE_LABEL_PREFIX)
         and k != PINNED_LABEL_KEY
         and not k.startswith(f"{PINNED_LABEL_KEY}.")
@@ -3705,6 +3713,16 @@ async def _persist_external_conversation_item_unlocked(
                 and match_method != "fifo_fallback"
             ):
                 item = item.model_copy(update={"created_by": drained.created_by})
+            # A text match also keeps what sent the message, e.g. a /loop run's origin.
+            if (
+                drained.origin is not None
+                and isinstance(item.data, MessageData)
+                and item.data.origin is None
+                and match_method != "fifo_fallback"
+            ):
+                item = item.model_copy(
+                    update={"data": item.data.model_copy(update={"origin": drained.origin})}
+                )
             # A web client that sends stable_id gets store-level idempotency:
             # use it directly as the item id so the append is a no-op on retry.
             # source_id from the forwarder takes precedence when both are set.
@@ -4271,7 +4289,9 @@ async def _settle_undelivered_native_input(
     item = NewConversationItem(
         type="message",
         response_id=response_id or generate_task_id(),
-        data=MessageData(role="user", content=drained.content, user_authored=True),
+        data=MessageData(
+            role="user", content=drained.content, user_authored=True, origin=drained.origin
+        ),
         created_by=drained.created_by,
         stable_id=drained.stable_id
         or uuid.uuid5(
@@ -4465,7 +4485,9 @@ def _build_skipped_native_items(
             NewConversationItem(
                 type="message",
                 response_id=turn_id,
-                data=MessageData(role="user", content=skipped.content, user_authored=True),
+                data=MessageData(
+                    role="user", content=skipped.content, user_authored=True, origin=skipped.origin
+                ),
                 created_by=skipped.created_by,
                 stable_id=uuid.uuid5(
                     uuid.NAMESPACE_URL,
@@ -5709,9 +5731,18 @@ async def _bind_and_launch_managed_runner(
         elif snapshot is None:
             conv = conversation_store.set_host_id(session_id, managed.host_id, managed.workspace)
         else:
-            conversation_store.bind_profiled_host(
-                session_id, managed.host_id, managed.workspace, snapshot
-            )
+            try:
+                conversation_store.bind_profiled_host(
+                    session_id,
+                    managed.host_id,
+                    managed.workspace,
+                    snapshot,
+                    expected_runner_id=held_runner_id,
+                )
+            except ValueError as exc:
+                if held_runner_id is None:
+                    raise
+                raise _SessionReboundDuringProvision from exc
             conv = conversation_store.get_conversation(session_id)
             if conv is None:
                 raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
@@ -5912,9 +5943,12 @@ async def _maybe_relaunch_managed_sandbox(
     the first message kicks the background relaunch, concurrent and
     later messages rendezvous on the same entry (the check-then-begin
     below has no ``await`` between check and begin, so it is atomic on
-    the event loop). A previously FAILED attempt's retained entry is
-    replaced — every new message retries. Unattended callers instead
-    back off after failures (:meth:`ManagedLaunchTracker.unattended_backoff`).
+    the event loop). A message that was already deciding when a launch
+    began joins it too, even after it succeeded
+    (:meth:`ManagedLaunchTracker.watch`). A previously FAILED attempt's
+    retained entry is replaced — every new message retries. Unattended
+    callers instead back off after failures
+    (:meth:`ManagedLaunchTracker.unattended_backoff`).
 
     :param session_id: Session/conversation identifier.
     :param conv: The session row (``host_id`` set; caller guards).
@@ -5942,34 +5976,37 @@ async def _maybe_relaunch_managed_sandbox(
         return False
     if conv.host_id is None:
         return False
-    host = await asyncio.to_thread(host_store.get_host, conv.host_id)
-    if host is None or host.sandbox_provider is None:
-        return False
-    if host_is_live(host):
-        host_registry = getattr(app_state, "host_registry", None)
-        host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
-        if not (host_resume_supported(host, sandbox_config) and host_conn is None):
-            # The host row still reads live (status online with a fresh
-            # heartbeat). For non-resumable providers or a live local tunnel,
-            # avoid replacing a healthy workspace and let normal unavailable
-            # handling surface the transient. Resumable managed hosts are the
-            # exception: an idle-paused VM can leave a fresh DB row while this
-            # process has no usable tunnel, so the first post-idle message must
-            # attempt a wake immediately.
+    # Opened before the first await: a launch that succeeds leaves the tracker, so
+    # only the watch tells "no launch" from "one finished while this request waited".
+    with tracker.watch(session_id) as watch:
+        host = await asyncio.to_thread(host_store.get_host, conv.host_id)
+        if host is None or host.sandbox_provider is None:
             return False
-    launch = tracker.get(session_id)
-    if launch is None or launch.settled.is_set():
-        if unattended:
-            _raise_if_unattended_relaunch_backing_off(tracker, session_id)
-        await _raise_if_managed_wake_misses_host_tunnel(
-            conv=conv, host=host, request=request, app_state=app_state
-        )
-        if keyed_wake is None:
-            keyed_wake = _managed_wake_is_keyed(conv, request)
-        # The guard can wait on the provider, so another request may have kicked a
-        # wake meanwhile; join it rather than replace its tracker entry.
-        launch = tracker.get(session_id)
-    if launch is None or launch.settled.is_set():
+        if host_is_live(host):
+            host_registry = getattr(app_state, "host_registry", None)
+            host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
+            if not (host_resume_supported(host, sandbox_config) and host_conn is None):
+                # The host row still reads live (status online with a fresh
+                # heartbeat). For non-resumable providers or a live local tunnel,
+                # avoid replacing a healthy workspace and let normal unavailable
+                # handling surface the transient. Resumable managed hosts are the
+                # exception: an idle-paused VM can leave a fresh DB row while this
+                # process has no usable tunnel, so the first post-idle message must
+                # attempt a wake immediately.
+                return False
+        launch = watch.joinable()
+        if launch is None:
+            if unattended:
+                _raise_if_unattended_relaunch_backing_off(tracker, session_id)
+            await _raise_if_managed_wake_misses_host_tunnel(
+                conv=conv, host=host, request=request, app_state=app_state
+            )
+            if keyed_wake is None:
+                keyed_wake = _managed_wake_is_keyed(conv, request)
+            # The guard can wait on the provider, so another request may have kicked a
+            # wake meanwhile; join it, even once it has finished, rather than start another.
+            launch = watch.joinable()
+    if launch is None:
         # A resumable managed host whose sandbox merely idle-stopped is WOKEN
         # in place (resume: same sandbox + workspace volume) rather than
         # relaunched onto a fresh empty sandbox — same gate the wake itself
@@ -6561,6 +6598,7 @@ async def _may_edit_side_chat_source(
 async def _recover_side_chat_runner_via_source(
     side_chat: Conversation,
     *,
+    request: Any = None,
     app_state: Any,
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
@@ -6583,6 +6621,8 @@ async def _recover_side_chat_runner_via_source(
     source_id = _side_chat_source_id(side_chat)
     if source_id is None:
         return None, side_chat
+    if request is not None:
+        await require_session_scope(request, source_id)
     native_side_chat = _is_codex_native_subagent(side_chat)
     source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
     if source is None:
@@ -7306,10 +7346,13 @@ async def _ensure_runner_session_initialized(
 
             resp = await runner_client.post(
                 "/v1/sessions",
-                json=build_runner_session_init_payload(
+                json=await with_session_instructions(
+                    build_runner_session_init_payload(
+                        conv,
+                        server_version=VERSION,
+                        suppress_recovery_turn=suppress_recovery_turn,
+                    ),
                     conv,
-                    server_version=VERSION,
-                    suppress_recovery_turn=suppress_recovery_turn,
                 ),
                 timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
             )
@@ -7639,6 +7682,22 @@ async def _persist_native_terminal_failure(
     return consumed.id
 
 
+def _host_launch_failure_message(host_error: str | None, host_error_code: str) -> str:
+    """The reason shown when a host categorically refused to launch the session's runner.
+
+    :param host_error: The host's refusal text, when it is safe to show.
+    :param host_error_code: Allowlisted structured host failure category.
+    """
+    if host_error:
+        return host_error
+    if host_error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE:
+        return (
+            "the agent's harness is not configured on the selected host — "
+            f"run `{cli_invocation()} setup`"
+        )
+    return "The session workspace no longer exists on the selected host."
+
+
 async def _persist_host_launch_failure_turn(
     session_id: str,
     conv: Conversation,
@@ -7685,16 +7744,10 @@ async def _persist_host_launch_failure_turn(
         _WORKSPACE_MISSING_ERROR_CODE,
     }:
         raise ValueError(f"unsafe host launch error code: {host_error_code!r}")
-    fallback_message = (
-        "the agent's harness is not configured on the selected host — "
-        f"run `{cli_invocation()} setup`"
-        if host_error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE
-        else "The session workspace no longer exists on the selected host."
-    )
     error = ErrorData(
         source="execution",
         code=host_error_code,
-        message=host_error if host_error else fallback_message,
+        message=_host_launch_failure_message(host_error, host_error_code),
     )
     turn_id = generate_task_id()
     user_item = _build_new_item(body, turn_id, created_by=created_by)
@@ -9175,7 +9228,7 @@ async def _stamp_routing_decision_label(
     if decision_id is None:
         return
     try:
-        await asyncio.to_thread(
+        await to_thread_joined(
             conversation_store.set_labels,
             session_id,
             {ROUTING_DECISION_LABEL_KEY: decision_id},
@@ -9562,7 +9615,12 @@ async def _dispatch_session_event_to_runner_impl(
                 created_by=created_by,
                 failure_context=ensure_outcome.failure_context,
             )
-            return _SessionEventDispatchResult(item_id=item_id, pending_id=None, accepted=False)
+            return _SessionEventDispatchResult(
+                item_id=item_id,
+                pending_id=None,
+                accepted=False,
+                rejected=ensure_outcome.error.message,
+            )
         if ensure_outcome.policy_notice is not None:
             # Terminal is up but policy enforcement is off (fail-open). Post
             # a durable, non-fatal banner; the user message still forwards.
@@ -9576,6 +9634,10 @@ async def _dispatch_session_event_to_runner_impl(
         # back on any failure/cancellation so a message the TUI never
         # received doesn't replay as a ghost.
         content = body.data.get("content")
+        # What sent the message when no human typed it (a /loop run), restored onto
+        # the mirror the transcript sends back, as created_by is.
+        raw_origin = body.data.get("origin")
+        message_origin = raw_origin if isinstance(raw_origin, str) else None
         raw_stable_id = body.data.get("stable_id")
         web_stable_id = (
             raw_stable_id
@@ -9648,6 +9710,7 @@ async def _dispatch_session_event_to_runner_impl(
                 created_by=created_by,
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
+                origin=message_origin,
             )
             if queues_message
             else None
@@ -9957,6 +10020,7 @@ async def _settle_orphaned_running_rows(
     host_store: HostStore | None,
     may_settle: Callable[[Conversation], bool],
     host_session_recoverer: HostSessionRecoverer | None = None,
+    request: Request | None = None,
 ) -> None:
     """
     Settle rows whose persisted ``running`` outlived their runner, before a read.
@@ -9984,6 +10048,17 @@ async def _settle_orphaned_running_rows(
         and not runner_seen_is_fresh(conv.runner_last_seen)
         and may_settle(conv)
     ]
+    if request is not None:
+        changeable = []
+        for conv in suspects:
+            try:
+                await require_session_scope(request, conv.id)
+            except OmnigentError as exc:
+                if exc.code not in (ErrorCode.FORBIDDEN, ErrorCode.NOT_FOUND):
+                    raise
+            else:
+                changeable.append(conv)
+        suspects = changeable
     if not suspects:
         return
     liveness = await asyncio.to_thread(liveness_lookup, [conv.id for conv in suspects])
@@ -13150,6 +13225,9 @@ async def _create_session_from_existing_agent(
     created_by: Conversation | None = None,
     launched_by_scheduled_task_id: str | None = None,
     mute_launched_session: bool = False,
+    on_persisted: (
+        Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
+    ) = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -13190,6 +13268,10 @@ async def _create_session_from_existing_agent(
         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
     :param mute_launched_session: Whether that automation's notifications are off, so
         the worker starts muted for ``user_id``.
+    :param on_persisted: Told the inserted session's id, its conversation and a
+        coroutine function removing a worktree made for it, right after the insert.
+        The caller then undoes a create that fails or is cancelled, so this
+        function leaves that cleanup to it.
     :returns: The newly created session snapshot, its conversation row, and
         the request body after project defaults were applied.
     :raises OmnigentError: 404 if no agent matches ``body.agent_id``;
@@ -13965,6 +14047,27 @@ async def _create_session_from_existing_agent(
             agent_for_user, agent_store, artifact_store, agent, user_id
         )
 
+    async def remove_created_worktree() -> None:
+        # Gate on created_worktree_path, NOT git_branch: only a worktree Omnigent
+        # created here may be force-removed. An existing worktree bound via
+        # workspace_branch also sets git_branch but is the user's — never destroy it.
+        if (
+            created_worktree_path is not None
+            and body.host_id is not None
+            and git_branch is not None
+        ):
+            await _remove_session_worktree_best_effort(
+                host_id=body.host_id,
+                worktree_path=created_worktree_path,
+                branch=git_branch,
+                # A recreated worktree checked out a pre-existing branch — remove
+                # the directory but keep the user's branch (and its unpushed commits).
+                delete_branch=body.git is None or not body.git.existing_branch,
+                host_registry=getattr(request.app.state, "host_registry", None),
+                reason="create-rollback",
+            )
+
+    persisted: Conversation | None = None
     try:
         # Include spec-seeded defaults before create; overflow must not leave a session.
         encode_session_overrides(
@@ -13997,14 +14100,15 @@ async def _create_session_from_existing_agent(
                 harness_override=harness_override,
                 **snapshot_kwargs,
             )
+            persisted = conv
+            if on_persisted is not None:
+                on_persisted(conv.id, conv, remove_created_worktree)
             if workflow is not None:
-                try:
-                    await initialize_workflow_plan(
-                        conversation_store, conv, workflow, user_id=user_id
-                    )
-                except Exception:
-                    await conversation_store.delete_conversation(conv.id)
-                    raise
+                # Joined like the create's other writes: the journal entry and its marker
+                # land before an undo after a cancellation.
+                await await_joined(
+                    initialize_workflow_plan(conversation_store, conv, workflow, user_id=user_id)
+                )
             if body.sibling_source_id is not None:
                 from omnigent.server.session_families import complete_sibling_creation
 
@@ -14019,46 +14123,28 @@ async def _create_session_from_existing_agent(
                 ) or conv
             await record_profile(request, conv.id, sandbox_profile, conversation_store)
     except NameAlreadyExistsError as exc:
-        if (
-            created_worktree_path is not None
-            and body.host_id is not None
-            and git_branch is not None
-        ):
-            await _remove_session_worktree_best_effort(
-                host_id=body.host_id,
-                worktree_path=created_worktree_path,
-                branch=git_branch,
-                # A recreated worktree checked out a pre-existing branch —
-                # remove the directory but keep the user's branch (and its
-                # unpushed commits).
-                delete_branch=body.git is None or not body.git.existing_branch,
-                host_registry=getattr(request.app.state, "host_registry", None),
-                reason="create-rollback",
-            )
+        await remove_created_worktree()
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
     except Exception:
+        if persisted is not None and on_persisted is not None:
+            # The caller's undo removes the session and its worktree.
+            raise
+        # A step after the insert failed, so leave no session behind for a retry to
+        # duplicate.
+        if persisted is not None:
+            try:
+                await conversation_store.delete_conversation(persisted.id)
+            except Exception:  # noqa: BLE001 — best effort; the create's own error propagates
+                _logger.warning(
+                    "Failed to delete conversation during failed create: session=%s",
+                    persisted.id,
+                    exc_info=True,
+                )
         # Broad catch is intentional: ANY create_conversation failure
         # (integrity error, name clash, ...) must trigger orphan-worktree
         # cleanup before the error propagates. We re-raise unchanged
-        # below, so nothing is swallowed. Gate on created_worktree_path,
-        # NOT git_branch: only a worktree Omnigent created here may be
-        # force-removed. An existing worktree bound via workspace_branch
-        # also sets git_branch but is the user's — never destroy it.
-        if (
-            created_worktree_path is not None
-            and body.host_id is not None
-            and git_branch is not None
-        ):
-            await _remove_session_worktree_best_effort(
-                host_id=body.host_id,
-                worktree_path=created_worktree_path,
-                branch=git_branch,
-                # Same branch-preservation rule as the NameAlreadyExists
-                # rollback above: never -D a pre-existing branch.
-                delete_branch=body.git is None or not body.git.existing_branch,
-                host_registry=getattr(request.app.state, "host_registry", None),
-                reason="create-rollback",
-            )
+        # below, so nothing is swallowed.
+        await remove_created_worktree()
         raise
 
     # The create request has no conv id in its URL, so the path-based
@@ -14205,7 +14291,8 @@ async def _create_session_from_existing_agent(
                 _build_new_item(item, "seed", created_by=_attribution_user(user_id))
                 for item in body.initial_items
             ]
-            await asyncio.to_thread(conversation_store.append, conv.id, new_items)
+            # Joined, so a create undone after a cancellation deletes these items too.
+            await to_thread_joined(conversation_store.append, conv.id, new_items)
         else:
             await _ensure_runner_relay_ready(
                 conv.id,
@@ -14223,20 +14310,25 @@ async def _create_session_from_existing_agent(
                     event=item,
                     enabled=background_session_titles_enabled(request.headers),
                 )
-                await _dispatch_session_event_to_runner(
-                    conv.id,
-                    conv,
-                    item,
-                    conversation_store,
-                    runner_client,
-                    agent_name=agent.name,
-                    file_store=file_store,
-                    artifact_store=artifact_store,
-                    created_by=_attribution_user(user_id),
-                    runner_router=runner_router,
-                    host_store=getattr(request.app.state, "host_store", None),
-                    background_titles_enabled=background_session_titles_enabled(request.headers),
-                    agent_revision=mcp_selection_revision(agent.bundle_location, conv.labels),
+                # Joined, so the dispatched item lands before an undo after a cancellation.
+                await await_joined(
+                    _dispatch_session_event_to_runner(
+                        conv.id,
+                        conv,
+                        item,
+                        conversation_store,
+                        runner_client,
+                        agent_name=agent.name,
+                        file_store=file_store,
+                        artifact_store=artifact_store,
+                        created_by=_attribution_user(user_id),
+                        runner_router=runner_router,
+                        host_store=getattr(request.app.state, "host_store", None),
+                        background_titles_enabled=background_session_titles_enabled(
+                            request.headers
+                        ),
+                        agent_revision=mcp_selection_revision(agent.bundle_location, conv.labels),
+                    )
                 )
                 if pending_background_title is not None:
                     pending_background_title.schedule(expected_seed_title=conv.title)
@@ -15905,6 +15997,7 @@ __all__ = [
     "_handle_mcp_tools_call",
     "_heal_subagent_runner_binding_via_parent",
     "_hold_native_ask_gate",
+    "_host_launch_failure_message",
     "_is_native_terminal_session",
     "_kick_managed_relaunch",
     "_kick_managed_wake",

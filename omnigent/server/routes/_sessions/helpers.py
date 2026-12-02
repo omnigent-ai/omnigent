@@ -83,6 +83,7 @@ from omnigent.harness_plugins import (
 )
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
 from omnigent.host.frames import RUNNER_LOG_TAIL_HEADING
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import (
@@ -131,6 +132,7 @@ from omnigent.server._elicitation_registry import (
     _harness_pre_resolved_elicitations,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
@@ -332,6 +334,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     ToolOutputDeltaEvent,
 )
+from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.spec.types import (
@@ -3477,9 +3480,9 @@ def _publish_external_conversation_item(
 
     :param session_id: Session/conversation identifier.
     :param item: Persisted conversation item.
-    :param cleared_pending_id: For a native user message, the id of the
-        optimistic pending-input entry the caller drained for it (so
-        clients drop that bubble by id), or ``None``. The drain happens
+    :param cleared_pending_id: For a native user message or slash command,
+        the id of the optimistic pending-input entry the caller drained for
+        it (so clients drop that bubble by id), or ``None``. The drain happens
         at the persist site — see :func:`_persist_external_conversation_item`
         — because it also folds the entry's file blocks into the durable
         item before append.
@@ -3504,6 +3507,10 @@ def _publish_external_conversation_item(
     payload = event.model_dump()
     if message_id is not None:
         payload["message_id"] = message_id
+    if item.type == _SLASH_COMMAND_TYPE:
+        # A command has no consumed receipt, so its item names the queued entry it
+        # settles: ``None`` when no client queued it (typed in the terminal).
+        payload["cleared_pending_id"] = cleared_pending_id
     session_stream.publish(session_id, payload)
 
 
@@ -6104,6 +6111,23 @@ def _publish_interrupted(session_id: str, response_id: str | None = None) -> Non
         if isinstance(data, dict):
             data.pop("response_id", None)
     session_stream.publish(session_id, payload)
+
+
+async def _stop_superseded_loops(session_id: str, conversation_store: ConversationStore) -> None:
+    """Retire loops after a move without making its success depend on loop cleanup."""
+    from omnigent.stores.conversation_store import LOOP_TIMER_SUPERSEDED_LABEL_KEY
+
+    try:
+        await asyncio.to_thread(
+            conversation_store.set_labels, session_id, {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"}
+        )
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Failed to stop loops after moving session %s; stop them in the old session",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
 
 
 def _publish_session_superseded(
@@ -9181,7 +9205,7 @@ async def _emit_server_routing_decision(
         data=parsed_data,
     )
     try:
-        persisted = await asyncio.to_thread(conversation_store.append, session_id, [routing_item])
+        persisted = await to_thread_joined(conversation_store.append, session_id, [routing_item])
         persisted_id: str | None = persisted[0].id if persisted else None
     except Exception:  # noqa: BLE001
         _logger.exception(
@@ -9220,11 +9244,16 @@ class _SessionEventDispatchResult:
         ``"pending_a1b2c3"`` — surfaced to the sender so it can adopt
         the id and dedupe against the snapshot. ``None`` for non-native
         events (already persisted, so no separate pending entry).
+    :param rejected: Why the session could not take the message, when its
+        native terminal definitively cannot start: the message is consumed
+        into a failed turn and nothing will deliver it. Told to the sender,
+        which otherwise reads the reply as a send that went through.
     """
 
     item_id: str | None
     pending_id: str | None
     accepted: bool = True
+    rejected: str | None = None
 
 
 def _extract_persistent_item_from_sse(
@@ -10791,6 +10820,13 @@ async def _stream_live_events(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
                 validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
+                if event_type == "session.child_session.updated":
+                    try:
+                        await require_session_scope(request, event["child_session_id"], "read")
+                    except OmnigentError as error:
+                        if error.code == ErrorCode.NOT_FOUND:
+                            continue
+                        raise
                 yield _format_sse(event_type, validated.model_dump())
     except session_stream.SubscriberOverflowError:
         _logger.warning(
@@ -11737,8 +11773,8 @@ def _reject_server_reserved_label_seed(
 
     :param labels: The client-supplied label mapping, or ``None``.
     :param at_creation: Whether a session is being created, when a continuation
-        (a native ``/clear`` replacement) may carry its predecessor's browser-tool
-        label.
+        may carry its predecessor's browser-tool label and copied loop labels
+        are discarded.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
@@ -11763,6 +11799,7 @@ def _reject_server_reserved_label_seed(
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
+        LOOP_TIMER_LABEL_PREFIX,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
@@ -11776,6 +11813,14 @@ def _reject_server_reserved_label_seed(
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
+    for key in list(labels):
+        if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+            if not at_creation:
+                raise OmnigentError(
+                    "Loop labels are server-internal", code=ErrorCode.INVALID_INPUT
+                )
+            # Native /clear may copy loop labels exposed by an older server.
+            del labels[key]
     if any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels):
         raise OmnigentError(
             "Scheduled run labels are server-internal", code=ErrorCode.INVALID_INPUT
@@ -12222,10 +12267,13 @@ async def _notify_runner_of_bundled_child(
             if conversation is not None:
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
-                body = build_runner_session_init_payload(
+                body = await with_session_instructions(
+                    build_runner_session_init_payload(
+                        conversation,
+                        server_version=VERSION,
+                        suppress_recovery_turn=True,
+                    ),
                     conversation,
-                    server_version=VERSION,
-                    suppress_recovery_turn=True,
                 )
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
             # The runner falls back to fetching the row.
@@ -13631,6 +13679,7 @@ __all__ = [
     "_start_managed_launch_task",
     "_stop_session_host_runner",
     "_stop_session_via_runner",
+    "_stop_superseded_loops",
     "_stored_file_to_resource",
     "_stream_live_events",
     "_structured_ask_user_question",

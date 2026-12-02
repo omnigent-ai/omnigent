@@ -195,6 +195,16 @@ class SqlAgent(OmnigentBase):
         for template agents, single-user mode, and rows created before this
         column existed (an unowned session-scoped agent is admin-only to
         mutate).
+    :param project_id: The project a project-scoped agent belongs to, or
+        ``None`` for a personal or server agent. Only Factory code uses it, and
+        some databases don't have the column yet, so ordinary agent queries
+        must never name it. The column is deferred: agent reads don't select
+        it, Factory code loads it with ``undefer``, and reading it without
+        loading it raises an error instead of running another query. It has no
+        default, and ``evaluates_none()`` leaves it out of an INSERT when it
+        isn't set; otherwise SQLAlchemy writes an explicit NULL for every
+        nullable column without a default. Setting it, even to ``None``, still
+        writes it.
     """
 
     __tablename__ = "agents"
@@ -222,6 +232,12 @@ class SqlAgent(OmnigentBase):
     # the owner; NULL for server agents and pre-migration rows (an unowned
     # user agent is admin-only).
     created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # The project a project-scoped agent belongs to; NULL for a personal or server
+    # agent. Relates to ``projects.id`` with no database foreign key. Ordinary
+    # agent queries never name it; see the class docstring.
+    project_id: Mapped[str | None] = mapped_column(
+        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
         CheckConstraint("kind IN (1, 2)", name="ck_agents_kind"),
@@ -241,6 +257,17 @@ class SqlAgent(OmnigentBase):
             "workspace_id",
             "kind",
             "created_by",
+            "created_at",
+            "id",
+        ),
+        # One owner's agents split by project, each newest first: personal agents
+        # (``project_id IS NULL``) and one project's agents.
+        Index(
+            "ix_agents_owner_project_created",
+            "workspace_id",
+            "kind",
+            "created_by",
+            "project_id",
             "created_at",
             "id",
         ),
@@ -1042,10 +1069,22 @@ class SqlProjectTicket(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
+    # Future lane filters. Keep unset columns out of ordinary reads and inserts
+    # until the schema and the service that maintains these values are deployed.
+    owner_id: Mapped[str | None] = mapped_column(
+        String(256).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+    assignee_id: Mapped[str | None] = mapped_column(
+        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+    kind: Mapped[str | None] = mapped_column(
+        String(64).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+
     __table_args__ = (
         *sqlite_value_checks(
             "project_tickets",
-            text_chars={"stage_id": 64, "requested_by": 256},
+            text_chars={"stage_id": 64, "requested_by": 256, "owner_id": 256, "kind": 64},
             binary_bytes={
                 "title": PROJECT_TICKET_TITLE_MAX_STORED_BYTES,
                 "description": PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES,
@@ -1053,7 +1092,7 @@ class SqlProjectTicket(OmnigentBase):
                 "related_ids": PROJECT_TICKET_RELATED_IDS_MAX_STORED_BYTES,
                 "latest_update": PROJECT_TICKET_LATEST_UPDATE_MAX_STORED_BYTES,
             },
-            uuids=("project_id", "id"),
+            uuids=("project_id", "id", "assignee_id"),
             integers=(
                 "workspace_id",
                 "comment_count",
@@ -1069,6 +1108,33 @@ class SqlProjectTicket(OmnigentBase):
             "ix_project_tickets_stage",
             "workspace_id",
             "project_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_project_tickets_owner",
+            "workspace_id",
+            "project_id",
+            "owner_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_project_tickets_assignee",
+            "workspace_id",
+            "project_id",
+            "assignee_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_project_tickets_kind",
+            "workspace_id",
+            "project_id",
+            "kind",
             "stage_id",
             "created_at",
             "id",
@@ -1178,11 +1244,21 @@ class SqlProjectTicketSession(OmnigentBase):
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    __table_args__ = sqlite_value_checks(
-        "project_ticket_sessions",
-        binary_bytes={"involvement": PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES},
-        uuids=("project_id", "ticket_id", "session_id"),
-        integers=("workspace_id", "created_at"),
+    __table_args__ = (
+        Index(
+            "ix_project_ticket_sessions_created",
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "created_at",
+            "session_id",
+        ),
+        *sqlite_value_checks(
+            "project_ticket_sessions",
+            binary_bytes={"involvement": PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES},
+            uuids=("project_id", "ticket_id", "session_id"),
+            integers=("workspace_id", "created_at"),
+        ),
     )
 
 
@@ -1194,9 +1270,12 @@ class SqlProjectIdentity(OmnigentBase):
     The project's Lead is the row with a reserved ``id``, so the primary key allows
     at most one Lead per project.
 
+    :param instructions: What this role does in this project. Guidance for the
+        agent in every project belongs with the agent, not here.
     :param session_overrides: Sparse JSON overlay on ``projects.config`` for this
         role's sessions, using that column's key vocabulary, or NULL to inherit
         every project default. Read and written whole, never filtered in SQL.
+    :param agent_id: The agent definition the role runs, or NULL for the project default.
     :param active_session_id: The one session currently working as this role, or NULL.
     :param created_by_session_id: The agent session that created the role, or NULL
         for one the owner made, which agents may not edit.
@@ -1229,6 +1308,8 @@ class SqlProjectIdentity(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
+    agent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+
     __table_args__ = (
         *sqlite_value_checks(
             "project_identities",
@@ -1237,7 +1318,7 @@ class SqlProjectIdentity(OmnigentBase):
                 "instructions": PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES,
                 "session_overrides": PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES,
             },
-            uuids=("project_id", "id", "active_session_id", "created_by_session_id"),
+            uuids=("project_id", "id", "active_session_id", "created_by_session_id", "agent_id"),
             integers=("workspace_id", "created_at", "updated_at"),
         ),
         # A project's roles in creation order.
@@ -2021,6 +2102,11 @@ class SqlScheduledTask(OmnigentBase):
         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
     :param notifications: Whether the sessions the task's runs start notify its
         owner; ``False`` starts them muted. Defaults to ``True``.
+    :param max_retries: How many times a run whose startup failed is started
+        again. Defaults to ``0``, which never retries.
+    :param overlap_mode: What a due occurrence does while the task's previous
+        run is still going: start anyway (1, the default), be skipped (2) or
+        wait in a queue (3).
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
@@ -2115,6 +2201,10 @@ class SqlScheduledTask(OmnigentBase):
     notifications: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=true()
     )
+    # Defaults keep existing tasks, and servers that omit these, on today's behavior.
+    max_retries: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
+    # Stable int code: allow=1, skip=2, queue=3.
+    overlap_mode: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
     created_at: Mapped[int] = mapped_column(BigInteger)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
@@ -2124,6 +2214,11 @@ class SqlScheduledTask(OmnigentBase):
         CheckConstraint("session_mode IN (1, 2)", name="ck_scheduled_tasks_session_mode"),
         CheckConstraint("kind IN (1, 2, 3)", name="ck_scheduled_tasks_task_kind"),
         CheckConstraint("smart_routing IN (1, 2)", name="ck_scheduled_tasks_smart_routing"),
+        CheckConstraint("overlap_mode IN (1, 2, 3)", name="ck_scheduled_tasks_overlap_mode"),
+        # SQLite stores any value in a SMALLINT column, so it could hold a long string.
+        CheckConstraint(
+            "typeof(max_retries) = 'integer'", name="ck_scheduled_tasks_max_retries_integer"
+        ).ddl_if(callable_=_on_sqlite_family),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
         Index(
@@ -2178,6 +2273,14 @@ class SqlScheduledTaskRun(OmnigentBase):
     :param error_code: Short failure classification (e.g. ``"timeout"``,
         ``"rate_limited"``) for future retryable-vs-terminal retry logic;
         ``None`` unless ``status = 'failed'``.
+    :param trigger_kind: What started the run, as a stable int code: its
+        schedule (1), a Run now request (2) or a retry of an earlier run (3).
+        It repeats the prefix of ``trigger_key`` as an integer an index can
+        seek. ``None`` on a run recorded by a release without this column.
+    :param prompt_dispatch: Whether the run's prompt has left the executor that
+        claimed it, as a stable int code: not started (1) or started (2).
+        ``None`` on a run claimed by a release that doesn't record it, which
+        proves nothing either way.
     """
 
     __tablename__ = "scheduled_task_runs"
@@ -2217,11 +2320,19 @@ class SqlScheduledTaskRun(OmnigentBase):
     # "rate_limited") for future retry logic. Bounded plain string, not a blob;
     # no CHECK constraint (no code taxonomy defined yet).
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Stable int code: schedule=1, manual=2, retry=3.
+    trigger_kind: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    # Stable int code: not_started=1, started=2.
+    prompt_dispatch: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
 
     __table_args__ = (
         CheckConstraint(
             "status IN (1, 2, 3, 4, 5, 6)",
             name="ck_scheduled_task_runs_dispatch_status",
+        ),
+        CheckConstraint("trigger_kind IN (1, 2, 3)", name="ck_scheduled_task_runs_trigger_kind"),
+        CheckConstraint(
+            "prompt_dispatch IN (1, 2)", name="ck_scheduled_task_runs_prompt_dispatch"
         ),
         UniqueConstraint(
             "workspace_id",
@@ -2260,6 +2371,17 @@ class SqlScheduledTaskRun(OmnigentBase):
             "workspace_id",
             "conversation_id",
             "status",
+            "id",
+        ),
+        # Seeks a task's runs of one status and kind, such as its waiting retry, and
+        # the ones of them scheduled after a given time, without reading its history.
+        Index(
+            "ix_scheduled_task_runs_task_status",
+            "workspace_id",
+            "scheduled_task_id",
+            "status",
+            "trigger_kind",
+            "scheduled_at",
             "id",
         ),
     )
