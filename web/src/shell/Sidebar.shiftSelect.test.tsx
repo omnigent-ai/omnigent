@@ -6,7 +6,7 @@ vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 // Tests for shift-click range selection in the sidebar's multi-session mode.
 // Covers the pure range computation helper and the integrated click behavior.
 
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import type { Conversation } from "@/hooks/useConversations";
 import type * as IdentityModule from "@/lib/identity";
 import { ARIA_MOD_KEY } from "@/components/KeyboardShortcut";
@@ -18,6 +18,7 @@ vi.mock("@/hooks/useSessionNumberHotkeys", async (importOriginal) => ({
   useSessionNumberHotkeys: vi.fn(),
 }));
 import { writeProjectFolderCollapse } from "@/lib/projectFolderPaginationPreferences";
+import { usePaletteCommandsStore } from "@/store/paletteCommands";
 
 // ── Pure unit tests ─────────────────────────────────────────────────────────
 import { computeShiftSelectRange } from "./Sidebar";
@@ -57,16 +58,23 @@ describe("computeShiftSelectRange", () => {
 
 // ── Integration tests ───────────────────────────────────────────────────────
 
-const { projectsMock, conversationsRef, projectSessionsMock, bulkArchiveMock, bulkMoveMock } =
-  vi.hoisted(() => ({
-    projectsMock: [] as string[],
-    conversationsRef: {
-      current: [] as { id: string; labels?: Record<string, string>; archived?: boolean }[],
-    },
-    projectSessionsMock: { current: {} as Record<string, unknown[]> },
-    bulkArchiveMock: { mutate: vi.fn() },
-    bulkMoveMock: { mutate: vi.fn() },
-  }));
+const {
+  projectsMock,
+  conversationsRef,
+  projectSessionsMock,
+  bulkArchiveMock,
+  bulkMoveMock,
+  pinSessionsMock,
+} = vi.hoisted(() => ({
+  projectsMock: [] as string[],
+  conversationsRef: {
+    current: [] as { id: string; labels?: Record<string, string>; archived?: boolean }[],
+  },
+  projectSessionsMock: { current: {} as Record<string, unknown[]> },
+  bulkArchiveMock: { mutate: vi.fn() },
+  bulkMoveMock: { mutate: vi.fn() },
+  pinSessionsMock: vi.fn((_ids: readonly string[]) => Promise.resolve()),
+}));
 
 vi.mock("@/hooks/useConversations", async () => {
   const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
@@ -78,6 +86,7 @@ vi.mock("@/hooks/useConversations", async () => {
       isError: false,
     }),
     useBulkMoveToProject: () => ({ mutate: bulkMoveMock.mutate, isPending: false, isError: false }),
+    usePinSessions: () => pinSessionsMock,
     useProjects: () => ({ data: projectsMock.map((name: string) => ({ id: `p_${name}`, name })) }),
     useProjectSessions: (project: string, enabled: boolean) => {
       const override = projectSessionsMock.current[project];
@@ -143,6 +152,7 @@ beforeEach(() => {
   useConvMock.mockReset();
   bulkArchiveMock.mutate.mockReset();
   bulkMoveMock.mutate.mockReset();
+  pinSessionsMock.mockClear();
   localStorage.clear();
   projectsMock.length = 0;
   projectSessionsMock.current = {};
@@ -338,6 +348,38 @@ describe("Sidebar shift-click selection", () => {
     const [{ ids, archived }] = bulkArchiveMock.mutate.mock.calls[0];
     expect(archived).toBe(true);
     expect([...ids].sort()).toEqual(["p1", "p2", "p3"]);
+  });
+
+  it.each([
+    ["the bar's Pin", () => fireEvent.click(screen.getByTestId("bulk-pin"))],
+    [
+      "⌘K's Pin selected",
+      () => {
+        const pin = Object.values(usePaletteCommandsStore.getState().groups)
+          .flatMap((group) => group.commands)
+          .find((candidate) => candidate.label === "Pin selected");
+        act(() => pin?.run());
+      },
+    ],
+  ])("pins projects-scope sessions in the folders' order from %s", async (_, pin) => {
+    projectsMock.push("Alpha", "Beta");
+    // Beta's session is in the global window; Alpha's comes only from its folder's query.
+    mockConversations([conv("b0", { labels: { omni_project: "Beta" } })]);
+    projectSessionsMock.current["Alpha"] = [conv("a0", { labels: { omni_project: "Alpha" } })];
+    localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify(["Alpha", "Beta"]));
+    renderSidebar({ features: { quick_pick_palette: true } });
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project list actions" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByTestId("projects-select-sessions"));
+    fireEvent.click(await screen.findByRole("link", { name: "b0" }));
+    fireEvent.click(screen.getByRole("link", { name: "a0" }));
+    await waitFor(() => expect(screen.getByText("2 selected")).toBeInTheDocument());
+    pin();
+
+    expect(pinSessionsMock.mock.calls).toEqual([[["a0", "b0"]]]);
   });
 
   it.each([

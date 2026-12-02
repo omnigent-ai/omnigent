@@ -1069,7 +1069,8 @@ plain `uv run pytest`, which starts a private server for the test.
 - **`pin`:**
   `tests/e2e_ui/sessions/test_sidebar_pin_unpin.py::test_unpin_moves_session_back_to_recent`
 - **`pin`, bulk selection:** coverage in
-  `web/src/shell/Sidebar.selectionPaletteCommands.test.tsx` and
+  `web/src/shell/Sidebar.selectionPaletteCommands.test.tsx`,
+  `web/src/shell/Sidebar.shiftSelect.test.tsx` (project folders) and
   `web/src/hooks/useConversations.test.ts`, without a browser test.
   Select two sessions, choose Pin in the selection bar, and expect both under
   Pinned in their list order and selection mode to close.

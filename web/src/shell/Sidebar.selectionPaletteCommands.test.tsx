@@ -25,11 +25,19 @@ const writes = vi.hoisted(() => ({
 }));
 vi.mock("@/hooks/useConversations", async () => {
   const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
+  const { useMutation } = await import("@tanstack/react-query");
+  const { PIN_WRITE_MUTATION_KEY } = await import("@/lib/sessionListCache");
   return {
     ...conversationHooksMock(),
     useBulkMoveToProject: () => writes.move,
     useBulkArchiveConversations: () => writes.archive,
-    usePinSessions: () => writes.pin,
+    usePinSessions: () => {
+      const { mutateAsync } = useMutation({
+        mutationKey: PIN_WRITE_MUTATION_KEY,
+        mutationFn: (write: Promise<void>) => write,
+      });
+      return (ids: readonly string[]) => mutateAsync(writes.pin(ids));
+    },
     useProjects: () => ({ data: [{ id: "p1", name: "Payments", icon: null }] }),
   };
 });
@@ -148,6 +156,28 @@ describe("Sidebar selection in ⌘K", () => {
     fireEvent.click(screen.getByRole("link", { name: /Beta/ }));
     expectCommandsMatchBar();
     expect(isCommandAvailable(command("Archive selected").availability)).toBe(true);
+  });
+
+  it.each([
+    ["no pin slot is left", { ...sidebarConfig, pinCap: 0 }, () => {}],
+    [
+      "a pin is saving",
+      undefined,
+      () => {
+        writes.pin.mockReturnValueOnce(new Promise(() => {}));
+        fireEvent.click(screen.getByRole("link", { name: /Gamma/ }));
+        fireEvent.click(screen.getByTestId("bulk-pin"));
+        startSelecting();
+      },
+    ],
+  ])("greys Pin in the bar and ⌘K when %s", async (_, config, setUp) => {
+    renderSidebar({ features: QUICK_PICK, config });
+    await screen.findByRole("link", { name: /Alpha/ });
+    startSelecting();
+    setUp();
+    fireEvent.click(screen.getByRole("link", { name: /Alpha/ }));
+    await waitFor(() => expect(screen.getByTestId("bulk-pin")).toBeDisabled());
+    expectCommandsMatchBar();
   });
 
   it("greys the actions while a bulk change is saving, as the bar's buttons are", async () => {

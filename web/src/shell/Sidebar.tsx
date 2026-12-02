@@ -3581,15 +3581,18 @@ function ConversationList({
     [folderConversations],
   );
 
-  // The projects-scope selection pool: the folders' own rendered rows (the
-  // authoritative, possibly-out-of-window set) unioned with the global-derived
-  // membership as a fallback for folders that haven't reported yet. Deduped by
+  // The projects-scope selection pool, in list order: each folder's own rendered
+  // rows (the authoritative, possibly-out-of-window set), then its global-derived
+  // membership as a fallback for a folder that hasn't reported yet. Deduped by
   // id. This backs the bulk-action bar, the shift-select range, and the
   // stranding guard so all three agree on what's selectable.
   const projectSessionPool = useMemo(() => {
     const byId = new Map<string, Conversation>();
     for (const group of sections.projectGroups) {
-      for (const c of group.conversations) byId.set(c.id, c);
+      const folderRows = folderConversations.get(group.name)?.conversations ?? [];
+      for (const c of [...folderRows, ...group.conversations]) {
+        if (!byId.has(c.id)) byId.set(c.id, c);
+      }
     }
     for (const { conversations } of folderConversations.values()) {
       for (const c of conversations) byId.set(c.id, c);
