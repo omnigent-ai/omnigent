@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from omnigent.factory import role_guidance
 from omnigent.factory.project_settings import factory_settings
 from omnigent.runtime.instructions_notice import defuse_tags
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -95,4 +96,5 @@ class FactoryInstructionsProvider:
             identity = self._runtime.identities.get_identity(project.id, identity_id)
             if identity is not None:
                 blocks.append(identity_block(identity.name, identity.instructions))
+                blocks.append(role_guidance.for_identity(identity))
         return "\n\n".join(blocks) or None

@@ -259,11 +259,12 @@ async def test_the_factory_provider_answers_only_active_projects(
     text = response.json()["instructions"]
     touched = {table for table in _FACTORY_TABLES if any(table in s for s in statements)}
     if features and opted_in:
-        mandate, identity = text.split("\n\n## ")
+        mandate, identity, guidance = text.split("\n\n## ", 2)
         assert mandate.startswith("## Project mandate") and "Ship weekly." in mandate
         assert identity.startswith("Project identity: Reviewer")
         assert "for this project only" in identity and "never widen it" in identity
-        assert "Review every PR." in identity and "Omnigent may later send" in identity
+        assert "Review every PR." in identity
+        assert guidance.startswith("Working on tickets") and "Omnigent may later send" in guidance
         assert touched == {"project_identities"} and opened == {"projects", "identities"}
         return
     assert text is None and touched == set()
