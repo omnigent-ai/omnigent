@@ -1069,10 +1069,22 @@ class SqlProjectTicket(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
+    # Future lane filters. Keep unset columns out of ordinary reads and inserts
+    # until the schema and the service that maintains these values are deployed.
+    owner_id: Mapped[str | None] = mapped_column(
+        String(256).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+    assignee_id: Mapped[str | None] = mapped_column(
+        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+    kind: Mapped[str | None] = mapped_column(
+        String(64).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+
     __table_args__ = (
         *sqlite_value_checks(
             "project_tickets",
-            text_chars={"stage_id": 64, "requested_by": 256},
+            text_chars={"stage_id": 64, "requested_by": 256, "owner_id": 256, "kind": 64},
             binary_bytes={
                 "title": PROJECT_TICKET_TITLE_MAX_STORED_BYTES,
                 "description": PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES,
@@ -1080,7 +1092,7 @@ class SqlProjectTicket(OmnigentBase):
                 "related_ids": PROJECT_TICKET_RELATED_IDS_MAX_STORED_BYTES,
                 "latest_update": PROJECT_TICKET_LATEST_UPDATE_MAX_STORED_BYTES,
             },
-            uuids=("project_id", "id"),
+            uuids=("project_id", "id", "assignee_id"),
             integers=(
                 "workspace_id",
                 "comment_count",
@@ -1100,6 +1112,33 @@ class SqlProjectTicket(OmnigentBase):
             "created_at",
             "id",
         ),
+        Index(
+            "ix_project_tickets_owner",
+            "workspace_id",
+            "project_id",
+            "owner_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_project_tickets_assignee",
+            "workspace_id",
+            "project_id",
+            "assignee_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_project_tickets_kind",
+            "workspace_id",
+            "project_id",
+            "kind",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
     )
 
 
@@ -1107,8 +1146,8 @@ class SqlProjectTicketEvent(OmnigentBase):
     """
     SQLAlchemy model for the ``project_ticket_events`` table.
 
-    One entry in a ticket's activity. Its content is immutable; the delivery worker
-    updates ``notification_state`` and the payload's reserved handoff metadata.
+    One entry in a ticket's append-only activity. Only ``notification_state``
+    changes after insert, as the delivery worker hands the event to its readers.
 
     :param position: The event's order within its ticket, from 0.
     :param kind: Event kind code, owned by the ticket store.
