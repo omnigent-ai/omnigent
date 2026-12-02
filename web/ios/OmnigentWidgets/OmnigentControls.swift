@@ -8,7 +8,7 @@ struct NewSessionControl: ControlWidget {
 
   var body: some ControlWidgetConfiguration {
     StaticControlConfiguration(kind: Self.kind) {
-      ControlWidgetButton(action: OpenOmnigentIntent(destination: .newSession)) {
+      ControlWidgetButton(action: OpenNewSessionIntent()) {
         Label("New Session", systemImage: "plus.bubble")
       }
     }
@@ -23,7 +23,7 @@ struct InboxControl: ControlWidget {
 
   var body: some ControlWidgetConfiguration {
     StaticControlConfiguration(kind: Self.kind) {
-      ControlWidgetButton(action: OpenOmnigentIntent(destination: .inbox)) {
+      ControlWidgetButton(action: OpenInboxIntent()) {
         Label("Omnigent Inbox", systemImage: "tray")
       }
     }

@@ -3,7 +3,7 @@ import SwiftUI
 import WidgetKit
 
 /// One-tap ways into Omnigent, like other assistant apps' launchers, but each button
-/// also says what's waiting behind it. The buttons run `OpenOmnigentIntent`: a small
+/// also says what's waiting behind it. The buttons run page intents: a small
 /// widget opens only one link, but it can hold several intent buttons.
 struct QuickActionsWidget: Widget {
   static let kind = "ai.omnigent.ios.widget.quick-actions"
@@ -45,7 +45,7 @@ struct QuickActionsView: View {
   var body: some View {
     if family == .systemMedium {
       VStack(spacing: 10) {
-        Button(intent: OpenOmnigentIntent(destination: .newSession)) {
+        Button(intent: OpenNewSessionIntent()) {
           HStack {
             Image(systemName: "sparkles")
             Text("Ask Omnigent…").foregroundStyle(.secondary)
@@ -93,7 +93,7 @@ struct QuickActionButton: View {
   let action: QuickAction
 
   var body: some View {
-    Button(intent: OpenOmnigentIntent(destination: action.destination)) {
+    Button(intent: action.destination.pageIntent) {
       VStack(spacing: 4) {
         Image(systemName: action.symbol)
           .font(.title3)

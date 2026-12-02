@@ -223,9 +223,12 @@ open.
 register, so only its own widgets can produce one. It names a page and an id but
 never a server: the app opens the page on the server the summary came from, and
 only if that server is still the current one or a recent one. The public
-`omnigent://` deep links below are unchanged. Controls and App Shortcuts run
-`OpenOmnigentIntent` in the app's process instead of using a link, and so do the
-Omnigent Shortcuts widget's buttons, since a small widget can open only one link.
+`omnigent://` deep links below are unchanged. Controls, App Shortcuts and the
+Omnigent Shortcuts widget's buttons (a small widget can open only one link) run an
+App Intent in the app's process instead of using a link. Controls and widget buttons
+use one parameterless intent per page (`OpenInboxIntent` and so on), because an enum
+parameter set in the widget extension arrives in the app as its default; App
+Shortcuts, declared in the app, use `OpenOmnigentIntent`.
 
 ### Manual verification
 

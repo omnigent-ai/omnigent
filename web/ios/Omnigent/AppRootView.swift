@@ -121,7 +121,7 @@ struct AppRootView: View {
         handleDeepLink(url)
       }
     }
-    // A control, Siri or a shortcut ran `OpenOmnigentIntent`.
+    // A widget button, a control, Siri or a shortcut ran an Omnigent page intent.
     .onReceive(WidgetRouteInbox.shared.routes) { route in
       openWidgetRoute(route)
       WidgetRouteInbox.shared.consume(route)

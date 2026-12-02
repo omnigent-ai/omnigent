@@ -55,3 +55,67 @@ struct OpenOmnigentIntent: AppIntent {
     return .result()
   }
 }
+
+// Widget buttons and controls name one page each, with no parameter. Their intent
+// runs in the app's process, rebuilt from the widget extension's copy of the type,
+// and an enum parameter set in the extension arrives there as its default, so a
+// parameterized `OpenOmnigentIntent` would open a new session from every button.
+// App Shortcuts are declared in the app itself and keep `OpenOmnigentIntent`.
+
+@MainActor
+private func openPage(_ destination: OmnigentDestination) -> some IntentResult {
+  WidgetRouteInbox.shared.pending = destination.route
+  return .result()
+}
+
+struct OpenNewSessionIntent: AppIntent {
+  static let title: LocalizedStringResource = "New Omnigent Session"
+  static let openAppWhenRun = true
+  static let isDiscoverable = false
+  static let destination = OmnigentDestination.newSession
+
+  @MainActor
+  func perform() async throws -> some IntentResult { openPage(Self.destination) }
+}
+
+struct OpenInboxIntent: AppIntent {
+  static let title: LocalizedStringResource = "Open Omnigent Inbox"
+  static let openAppWhenRun = true
+  static let isDiscoverable = false
+  static let destination = OmnigentDestination.inbox
+
+  @MainActor
+  func perform() async throws -> some IntentResult { openPage(Self.destination) }
+}
+
+struct OpenAutomationsIntent: AppIntent {
+  static let title: LocalizedStringResource = "Open Omnigent Automations"
+  static let openAppWhenRun = true
+  static let isDiscoverable = false
+  static let destination = OmnigentDestination.automations
+
+  @MainActor
+  func perform() async throws -> some IntentResult { openPage(Self.destination) }
+}
+
+struct OpenActiveTasksIntent: AppIntent {
+  static let title: LocalizedStringResource = "Open Omnigent Task Plan"
+  static let openAppWhenRun = true
+  static let isDiscoverable = false
+  static let destination = OmnigentDestination.activeTasks
+
+  @MainActor
+  func perform() async throws -> some IntentResult { openPage(Self.destination) }
+}
+
+extension OmnigentDestination {
+  /// The parameterless intent a widget button or control runs to open this page.
+  var pageIntent: any AppIntent {
+    switch self {
+    case .newSession: return OpenNewSessionIntent()
+    case .inbox: return OpenInboxIntent()
+    case .automations: return OpenAutomationsIntent()
+    case .activeTasks: return OpenActiveTasksIntent()
+    }
+  }
+}

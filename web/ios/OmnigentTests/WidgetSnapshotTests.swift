@@ -265,6 +265,16 @@ final class WidgetSnapshotTests: XCTestCase {
     subscription.cancel()
   }
 
+  func testEachPageHasItsOwnParameterlessIntent() {
+    XCTAssertTrue(OmnigentDestination.newSession.pageIntent is OpenNewSessionIntent)
+    XCTAssertTrue(OmnigentDestination.inbox.pageIntent is OpenInboxIntent)
+    XCTAssertTrue(OmnigentDestination.automations.pageIntent is OpenAutomationsIntent)
+    XCTAssertTrue(OmnigentDestination.activeTasks.pageIntent is OpenActiveTasksIntent)
+    XCTAssertEqual(OpenInboxIntent.destination.route, .inbox)
+    XCTAssertEqual(OpenAutomationsIntent.destination.route, .automations)
+    XCTAssertEqual(OpenNewSessionIntent.destination.route, .newSession)
+  }
+
   func testPublicDeepLinksStillRejectWidgetPaths() {
     XCTAssertNil(DeepLink.parse(URL(string: "omnigent://localhost:8000/inbox")!))
     XCTAssertNil(DeepLink.parse(WidgetRoute.inbox.url))
