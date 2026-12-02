@@ -4267,6 +4267,21 @@ async def _handle_event(
             forwarder_state.note_child_model(
                 child_thread_id, params["thread"].get("model"), source="started"
             )
+            owner = forwarder_state.pricing_owner
+            parent_id = (
+                owner._child_parents.get(child_thread_id)
+                if isinstance(owner, NativeCodexPricingOwner)
+                else None
+            )
+            if parent_id is not None:
+                await _ensure_child_session(
+                    client,
+                    parent_session_id=parent_id,
+                    parent_thread_id=_parent_thread_id_from_started_event(event),
+                    child_thread_id=child_thread_id,
+                    item=_codex_child_name_data(child_thread_id, params["thread"]),
+                    forwarder_state=forwarder_state,
+                )
             _queue_child_model_sync(client, forwarder_state, child_thread_id)
         return
     if method == _CODEX_MCP_STARTUP_STATUS_METHOD:

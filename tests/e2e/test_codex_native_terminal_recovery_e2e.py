@@ -24,6 +24,7 @@ import pytest
 import yaml
 
 from omnigent._wrapper_labels import (
+    CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
     CODEX_NATIVE_WRAPPER_VALUE,
     UI_MODE_LABEL_KEY,
     UI_MODE_TERMINAL_VALUE,
@@ -101,16 +102,23 @@ def _wait_for_pane_text(socket: str, text: str) -> None:
 
 @pytest.mark.timeout(240)
 @pytest.mark.parametrize(
-    ("first_entrypoint", "rotate_session", "rotation_command", "gate_admission"),
+    (
+        "first_entrypoint",
+        "rotate_session",
+        "rotation_command",
+        "gate_admission",
+        "spawn_native_child",
+    ),
     [
-        pytest.param("terminal", False, None, False, id="terminal"),
-        pytest.param("web", False, None, False, id="web"),
-        pytest.param("terminal", True, "/new", False, id="terminal-rotate"),
-        pytest.param("web", True, "/new", False, id="web-rotate"),
-        pytest.param("terminal", True, "/clear", False, id="terminal-clear"),
-        pytest.param("web", True, "/clear", False, id="web-clear"),
-        pytest.param("terminal", True, "/new", True, id="terminal-pending-new"),
-        pytest.param("terminal", True, "/clear", True, id="terminal-pending-clear"),
+        pytest.param("terminal", False, None, False, False, id="terminal"),
+        pytest.param("web", False, None, False, False, id="web"),
+        pytest.param("terminal", True, "/new", False, False, id="terminal-rotate"),
+        pytest.param("web", True, "/new", False, False, id="web-rotate"),
+        pytest.param("terminal", True, "/clear", False, False, id="terminal-clear"),
+        pytest.param("web", True, "/clear", False, False, id="web-clear"),
+        pytest.param("terminal", True, "/new", True, False, id="terminal-pending-new"),
+        pytest.param("terminal", True, "/clear", True, False, id="terminal-pending-clear"),
+        pytest.param("web", False, None, False, True, id="native-child"),
     ],
 )
 def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
@@ -119,6 +127,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
     rotate_session: bool,
     rotation_command: str | None,
     gate_admission: bool,
+    spawn_native_child: bool,
     record_property,
 ) -> None:
     """Real runner admission and the first native hook publish before model work."""
@@ -136,6 +145,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
         FRESH_TOKEN,
         _FakeGateway,
         _FakeGatewayHandler,
+        _sse_text_response,
     )
 
     request_contexts = []
@@ -144,6 +154,9 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
     store = None
     stack = None
     bridge_dir = None
+    main_thread_id = None
+    spawn_sent = threading.Event()
+    spawn_prompt = "Use the native spawn_agent tool to start one fresh child and finish."
 
     def current_context(target_session_id: str | None = None):
         target_session_id = target_session_id or session_id
@@ -170,7 +183,21 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                 payload.get("client_metadata") or {}
             ).get("thread_id"):
                 target_session_id = observed_bridge.session_id
-            context_id = current_context(target_session_id)
+            native_thread_id = (payload.get("client_metadata") or {}).get("thread_id")
+            if spawn_native_child and native_thread_id and native_thread_id != main_thread_id:
+                children = store.list_conversations(
+                    kind="sub_agent", parent_conversation_id=session_id, limit=100
+                ).data
+                matches = [
+                    child.id
+                    for child in children
+                    if child.labels.get(CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY)
+                    == native_thread_id
+                ]
+                target_session_id = matches[0] if len(matches) == 1 else None
+            context_id = (
+                current_context(target_session_id) if target_session_id is not None else None
+            )
             request_details.append(
                 {
                     "context_id": context_id,
@@ -195,6 +222,51 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                 }
             )
 
+        def do_POST(self) -> None:
+            if not spawn_native_child:
+                super().do_POST()
+                return
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self._observe_request(body)
+            auth = self.headers.get("Authorization", "")
+            self.server.auth_headers_seen.append(auth)
+            assert auth == f"Bearer {FRESH_TOKEN}"
+            payload = json.loads(body)
+            if (
+                (payload.get("client_metadata") or {}).get("thread_id") == main_thread_id
+                and spawn_prompt in body.decode()
+                and not spawn_sent.is_set()
+            ):
+                candidates = []
+                for tool in payload.get("tools", []):
+                    namespace = tool.get("name") if tool.get("type") == "namespace" else None
+                    definitions = tool.get("tools", []) if namespace else [tool]
+                    for definition in definitions:
+                        if definition.get("name") == "spawn_agent":
+                            candidates.append((namespace, definition))
+                assert len(candidates) == 1, payload.get("tools")
+                namespace, definition = candidates[0]
+                assert "fork_context" in definition["parameters"]["properties"]
+                call = {
+                    "type": "function_call",
+                    "id": "fc-native-pricing-child",
+                    "call_id": "native-pricing-child",
+                    "name": definition["name"],
+                    "arguments": json.dumps(
+                        {"message": "Reply with a greeting.", "fork_context": False}
+                    ),
+                }
+                if namespace:
+                    call["namespace"] = namespace
+                spawn_sent.set()
+                record_property(
+                    "native_child_spawn_tool",
+                    json.dumps({"name": definition["name"], "namespace": namespace}),
+                )
+                self._send(200, "text/event-stream", _sse_text_response("", native_items=[call]))
+                return
+            self._send(200, "text/event-stream", _sse_text_response("gateway says hello"))
+
     gateway = _FakeGateway()
     gateway.RequestHandlerClass = ObserveBeforeResponse
     thread = threading.Thread(target=gateway.serve_forever, daemon=True)
@@ -207,6 +279,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
         (source_home / "config.toml").write_text(
             "analytics.enabled=false\nfeedback.enabled=false\nfeatures.plugins=false\n"
             'otel.metrics_exporter="none"\ncheck_for_update_on_startup=false\n'
+            + ("features.multi_agent=true\n" if spawn_native_child else "")
         )
         config_home = tmp_path / "config"
         config_home.mkdir()
@@ -316,6 +389,7 @@ main()
                     / bridge_dir_for_bridge_id(session_id).name
                 )
                 state = _wait_for(lambda: read_bridge_state(bridge_dir), "fresh TUI thread")
+                main_thread_id = state.thread_id
                 record_property("native_first_thread_id", state.thread_id)
                 assert current_context() is None, "a thread ID must not fabricate a zero baseline"
                 original_pid = _app_server_pid(state.socket_path)
@@ -444,6 +518,74 @@ main()
                 record_property("native_first_request_details", json.dumps(request_details))
                 record_property("native_first_primary_model", "mock-model")
                 record_property("native_fresh_tui_observations", json.dumps(observations))
+                if spawn_native_child:
+                    submit("web", spawn_prompt, session_id)
+
+                    def priced_child():
+                        children = store.list_conversations(
+                            kind="sub_agent", parent_conversation_id=session_id, limit=100
+                        ).data
+                        matches = [
+                            child
+                            for child in children
+                            if child.labels.get(CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY)
+                            and child.session_usage
+                            and child.session_usage.get("input_tokens") == 1
+                        ]
+                        return matches[0] if len(matches) == 1 else None
+
+                    child = _wait_for(priced_child, "actual native child first-turn accounting")
+                    child_thread_id = child.labels[CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY]
+                    assert child_thread_id != state.thread_id and child.id != session_id
+                    assert child.runner_id == stack.runner_id
+                    assert child.agent_id == store.get_conversation(session_id).agent_id
+                    assert child.session_usage["output_tokens"] == 1
+                    assert child.session_usage["total_cost_usd"] == pytest.approx(0.000018)
+                    child_context = current_context(child.id)
+                    assert child_context is not None and child_context != context_id
+                    child_requests = [
+                        row
+                        for row in request_details
+                        if row["native_thread_id"] == child_thread_id
+                    ]
+                    assert len(child_requests) == 1
+                    assert child_requests[0]["observed_session_id"] == child.id
+                    assert child_requests[0]["context_id"] == child_context
+                    assert store.launch_pricing.get(session_id, child_context) is None
+                    assert store.launch_pricing.get(child.id, context_id) is None
+                    child_record = store.launch_pricing.get(child.id, child_context)
+                    assert child_record is not None
+                    child_artifact = json.loads(
+                        LocalArtifactStore(str(stack.artifact_location)).get(
+                            child_record.artifact_key
+                        )
+                    )
+                    assert child_artifact["baseline"] == artifact["baseline"]
+                    assert child_artifact["identity"] == artifact["identity"]
+
+                    def parent_settled():
+                        parent_requests = [
+                            row
+                            for row in request_details
+                            if row["native_thread_id"] == state.thread_id
+                        ]
+                        current = read_bridge_state(bridge_dir)
+                        own = accounted(len(parent_requests))
+                        return own if own and current and current.active_turn_id is None else None
+
+                    own = _wait_for(parent_settled, "native parent accounting after delegation")
+                    assert own["input_tokens"] >= 4
+                    assert own["output_tokens"] == own["input_tokens"]
+                    assert own["total_cost_usd"] == pytest.approx(own["input_tokens"] * 0.000018)
+                    assert current_context() == context_id
+                    assert _app_server_pid(state.socket_path) == original_pid
+                    record_property("native_child_session_id", child.id)
+                    record_property("native_child_thread_id", child_thread_id)
+                    record_property("native_child_context_id", child_context)
+                    record_property("native_child_usage", json.dumps(child.session_usage))
+                    record_property("native_child_parent_usage", json.dumps(own))
+                    record_property("native_child_requests", json.dumps(child_requests))
+                    record_property("native_child_actual_ledger_verified", "true")
                 if rotate_session:
                     original_session_id = session_id
                     original_context_id = context_id

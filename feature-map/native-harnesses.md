@@ -1165,7 +1165,14 @@ Cross-harness journeys:
   and terminal arguments retain ordinary startup while their admission is open.
   `tests/e2e/test_codex_native_terminal_recovery_e2e.py::test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero`
   covers a first message typed in the native terminal or sent from Chat, then a
-  follow-up after configured rates change. Reset variants continue through a
+  follow-up after configured rates change. The native-child variant then asks
+  Codex to spawn a fresh child on the same native process. Its first request
+  must have a separate admitted session and context, retain the launch rates,
+  and leave the parent's context unchanged. A trusted child-start notification
+  must agree with the original connection's non-fork, empty, idle creation
+  event before a zero boundary is accepted. Forks still need their own raw
+  counter boundary. This added child journey requires hosted acceptance;
+  component checks alone do not establish it. Reset variants continue through a
   native `/new` or `/clear` and a first message in either entry point: the replacement has
   its own session admission and context, while the same native process keeps
   its original rates. Its fresh boundary requires the native notification for

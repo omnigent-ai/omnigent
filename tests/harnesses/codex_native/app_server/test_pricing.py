@@ -797,7 +797,9 @@ def _complete_initial_zero() -> dict:
     return event
 
 
-def _admit_initial_pricing(owner, client, *, bind_primary: bool = True):
+def _admit_initial_pricing(
+    owner, client, *, bind_primary: bool = True, agent_id: str | None = None
+):
     from uuid import uuid4
 
     import httpx
@@ -815,7 +817,9 @@ def _admit_initial_pricing(owner, client, *, bind_primary: bool = True):
     assert not pricing.native_reporting_available("session")
     pricing.bind_admission("session", uuid4().hex)
     assert pricing.native_reporting_available("session")
-    pricing.prepare_native("session", owner, reserve_sequence=Mock(return_value=2**32))
+    pricing.prepare_native(
+        "session", owner, reserve_sequence=Mock(return_value=2**32), agent_id=agent_id
+    )
     if bind_primary:
         owner.bind_primary_thread("owned")
         owner.bind_primary_thread("foreign")
@@ -1416,3 +1420,312 @@ async def test_cancelled_initial_probe_cleans_up_and_cannot_change_its_boundary(
     assert resumed_owner._baselines["owned"] is None
     await client.publish_initial_pricing()
     server.post.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "completed",
+        "pending-admission",
+        "fork",
+        "missing-fork",
+        "history",
+        "missing-history",
+        "active",
+        "foreign-parent",
+        "foreign-provider",
+        "missing-provider",
+        "changed-file",
+        "untrusted-hook",
+        "wrong-event",
+        "wrong-hook-id",
+        "async",
+        "wrong-path",
+        "failed-hook",
+        "no-birth",
+        "hook-payload",
+        "nonzero-before-hook",
+        "unknown-baseline",
+        "legacy",
+        "retired",
+        "parent-lifetime",
+        "child-lifetime",
+        "new-process",
+        "wrong-confirmation-provider",
+        "no-admitter",
+    ],
+)
+async def test_child_creation_requires_native_birth_and_the_trusted_lifecycle(
+    owned_server, resumed_owner, native_connection, fault: str | None
+) -> None:
+    from uuid import uuid4
+
+    import httpx
+
+    from omnigent._wrapper_labels import CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
+    from omnigent.runner.session_init_protocol import SESSION_INIT_PROTOCOL_VERSION
+
+    client, websocket = native_connection
+    pricing, server, parent_context = _admit_initial_pricing(
+        resumed_owner, client, agent_id=None if fault == "no-admitter" else "agent"
+    )
+    resumed_owner.note_fresh_thread("owned")
+    parent_binding = resumed_owner.confirm_thread(
+        "owned", {"result": {"thread": {"id": "owned", "modelProvider": "omnigent_provider"}}}
+    )
+    assert await resumed_owner.publish_thread(parent_binding) == parent_context
+    registration = _clear_hook_registration(owned_server)
+    child_registration = {
+        **registration,
+        "key": registration["key"].replace(":session_start:", ":subagent_start:"),
+        "eventName": "subagentStart",
+        "matcher": None,
+        "displayOrder": 10,
+        "trustStatus": "untrusted" if fault == "untrusted-hook" else "trusted",
+    }
+    owned_server.initial_pricing_hook = True
+    await owned_server._bind_clear_pricing_hook(
+        SimpleNamespace(
+            request=AsyncMock(
+                return_value={
+                    "result": {
+                        "data": [
+                            {
+                                "cwd": str(owned_server.cwd),
+                                "hooks": [registration, child_registration],
+                            }
+                        ]
+                    }
+                }
+            )
+        )
+    )
+    assert (resumed_owner._child_start_hook is not None) is (fault != "untrusted-hook")
+    child_id, thread_id, child_context = "child-session", "native-child", uuid4().hex
+    response_body = {
+        "queued": False,
+        "child_session_id": child_id,
+        "session_init": {
+            "protocol_version": SESSION_INIT_PROTOCOL_VERSION,
+            "server_version": "0.6.0.dev0",
+            "session_id": child_id,
+            "agent_id": "agent",
+            "launch_pricing_admission_id": uuid4().hex,
+            "snapshot": {
+                "created_at": 1,
+                "updated_at": 1,
+                "parent_session_id": "session",
+                "labels": {CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: thread_id},
+            },
+        },
+    }
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class AdmissionClient(_RecordingClient):
+        async def post(self, url, *, json, timeout=None):
+            result = await super().post(url, json=json, timeout=timeout)
+            if json["type"] == "external_codex_subagent_start":
+                entered.set()
+                if fault == "pending-admission":
+                    await release.wait()
+                return httpx.Response(
+                    202,
+                    json=response_body,
+                    request=httpx.Request("POST", "https://server.test" + url),
+                )
+            return result
+
+    posts = AdmissionClient()
+    state = forwarder._CodexForwarderState(
+        parent_session_id="session", pricing_owner=resumed_owner
+    )
+    parent_usage = forwarder._SessionUsageCoalescer(posts, "session", pricing_owner=resumed_owner)
+    tracker = forwarder._CodexElicitationTaskTracker()
+    birth = {
+        "method": "thread/started",
+        "params": {
+            "thread": {
+                "id": thread_id,
+                "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "owned"}}},
+                "forkedFromId": None,
+                "modelProvider": "omnigent_provider",
+                "turns": [],
+                "status": {"type": "idle"},
+            }
+        },
+    }
+    thread = birth["params"]["thread"]
+    if fault == "fork":
+        thread["forkedFromId"] = "owned"
+    elif fault == "missing-fork":
+        thread.pop("forkedFromId")
+    elif fault == "history":
+        thread["turns"] = [{"id": "inherited", "status": "completed"}]
+    elif fault == "missing-history":
+        thread.pop("turns")
+    elif fault == "active":
+        thread["status"] = {"type": "active", "activeFlags": []}
+    elif fault == "foreign-parent":
+        thread["source"]["subAgent"]["thread_spawn"]["parent_thread_id"] = "foreign"
+    elif fault == "foreign-provider":
+        thread["modelProvider"] = "foreign"
+    elif fault == "missing-provider":
+        thread.pop("modelProvider")
+
+    async def receive(event):
+        await websocket.responses.put(json.dumps(event))
+        async with asyncio.timeout(1):
+            observed = await anext(client.iter_events())
+        assert observed == event
+        return observed
+
+    admission_task = None
+    try:
+        if fault != "no-birth":
+            observed = await receive(birth)
+            admission_task = asyncio.create_task(
+                forwarder._handle_event(
+                    posts,
+                    session_id="session",
+                    bridge_dir=owned_server.bridge_dir,
+                    event=observed,
+                    usage_coalescer=parent_usage,
+                    elicitation_tracker=tracker,
+                    expected_thread_id="owned",
+                    forwarder_state=state,
+                )
+            )
+            if fault == "pending-admission":
+                async with asyncio.timeout(1):
+                    await entered.wait()
+                assert child_id not in resumed_owner._session_publishers
+            else:
+                await admission_task
+        if fault == "changed-file":
+            (owned_server.codex_home / "hooks.json").write_text("{}")
+        elif fault == "nonzero-before-hook":
+            await receive(_usage_event(thread_id, (1, 0, 1), (1, 0, 1)))
+        elif fault == "unknown-baseline":
+            capture = resumed_owner.begin_resume_usage(thread_id)
+            resumed_owner.finish_resume_usage(capture, None)
+        elif fault == "legacy":
+            assert resumed_owner.usage_context_for_frame(child_id, thread_id, None) == "legacy"
+        elif fault == "retired":
+            resumed_owner.retire()
+        elif fault == "parent-lifetime":
+            pricing.forget_session("session")
+        elif fault == "child-lifetime":
+            pricing.forget_session(child_id)
+        elif fault == "new-process":
+            resumed_owner.process = SimpleNamespace(returncode=None)
+
+        event = _clear_started(child_registration, thread_id)
+        event["params"]["run"]["eventName"] = "subagentStart"
+        event["params"]["run"]["id"] = event["params"]["run"]["id"].replace(
+            "session-start:", "subagent-start:"
+        )
+        if fault == "completed":
+            event["method"] = "hook/completed"
+            event["params"]["run"]["status"] = "completed"
+        elif fault == "wrong-event":
+            event["params"]["run"]["eventName"] = "sessionStart"
+        elif fault == "wrong-hook-id":
+            event["params"]["run"]["id"] = "another-hook"
+        elif fault == "async":
+            event["params"]["run"]["executionMode"] = "async"
+        elif fault == "wrong-path":
+            event["params"]["run"]["sourcePath"] = "/another/hooks.json"
+        elif fault == "failed-hook":
+            event["method"] = "hook/completed"
+            event["params"]["run"]["status"] = "failed"
+        elif fault == "hook-payload":
+            event = {"hook_event_name": "SubagentStart", "session_id": thread_id}
+        await receive(event)
+        witnessed = fault in {
+            None,
+            "completed",
+            "pending-admission",
+            "child-lifetime",
+            "wrong-confirmation-provider",
+        }
+        assert (
+            resumed_owner._baselines.get(thread_id) == NativeCodexUsageBaseline(0, 0, 0)
+        ) is witnessed
+        assert (
+            resumed_owner._publisher_session == "session"
+            and resumed_owner._primary_thread_id == "owned"
+        )
+        server.post.assert_awaited_once()
+
+        async def reply(raw):
+            requested = json.loads(raw)["params"]["threadId"]
+            await _send_resume_reply(
+                websocket,
+                raw,
+                {
+                    "thread": {"id": requested},
+                    "modelProvider": "foreign"
+                    if fault == "wrong-confirmation-provider"
+                    else "omnigent_provider",
+                },
+                [],
+            )
+
+        websocket.send = reply
+        server.post.return_value = httpx.Response(
+            200,
+            json={"context_id": child_context},
+            request=httpx.Request("POST", "https://server.test"),
+        )
+        publish = asyncio.create_task(client.publish_initial_pricing())
+        if fault == "pending-admission":
+            async with asyncio.timeout(1):
+                while not resumed_owner._child_admissions.get(thread_id):
+                    await asyncio.sleep(0)
+            assert not publish.done()
+            server.post.assert_awaited_once()
+            release.set()
+            await admission_task
+        await publish
+        accepted = fault in {None, "completed", "pending-admission"}
+        assert server.post.await_count == (2 if accepted else 1)
+        if fault == "retired":
+            assert not resumed_owner.is_current(parent_binding)
+        else:
+            assert resumed_owner._confirmations["owned"] is parent_binding
+        if not accepted:
+            assert not any(
+                c.session_id == child_id for c in resumed_owner._usage_contexts.values()
+            )
+            return
+        report = server.post.await_args.kwargs["json"]
+        assert server.post.await_args.args == (f"/v1/sessions/{child_id}/launch-pricing",)
+        assert report["baseline"] == NativeCodexUsageBaseline(0, 0, 0).as_report()
+        assert report["identity"]["rates"]["input_per_million"] == 7
+        usage = _usage_event(thread_id, (8, 2, 3), (8, 2, 3))
+        usage["params"]["tokenUsage"]["total"]["cacheWriteInputTokens"] = 1
+        observed = await receive(usage)
+        await forwarder._handle_event(
+            posts,
+            session_id="session",
+            bridge_dir=owned_server.bridge_dir,
+            event=observed,
+            usage_coalescer=parent_usage,
+            elicitation_tracker=tracker,
+            expected_thread_id="owned",
+            forwarder_state=state,
+        )
+        data = posts.posts[-1][1]["data"]
+        assert posts.posts[-1][0] == f"/v1/sessions/{child_id}/events"
+        assert data["launch_pricing_context_id"] == child_context != parent_context
+        assert data["cumulative_input_tokens"] == 8
+        assert data["cumulative_cache_read_input_tokens"] == 2
+        assert data["cumulative_output_tokens"] == 3
+        assert data["cumulative_cache_creation_input_tokens"] == 1
+    finally:
+        release.set()
+        if admission_task is not None:
+            await admission_task
+        await tracker.close()
+        await state.close_child_streams()

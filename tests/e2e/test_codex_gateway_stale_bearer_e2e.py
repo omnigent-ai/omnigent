@@ -93,7 +93,7 @@ class _FakeGatewayHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def _sse_text_response(text: str) -> bytes:
+def _sse_text_response(text: str, *, native_items: list[dict[str, Any]] | None = None) -> bytes:
     """Minimal Responses-API SSE stream: created -> message -> completed."""
     message_item = {
         "id": "msg-1",
@@ -102,11 +102,12 @@ def _sse_text_response(text: str) -> bytes:
         "status": "completed",
         "content": [{"type": "output_text", "text": text}],
     }
+    output = [message_item] if native_items is None else native_items
     completed = {
         "id": "resp-1",
         "object": "response",
         "status": "completed",
-        "output": [message_item],
+        "output": output,
         "usage": {
             "input_tokens": 1,
             "input_tokens_details": None,
@@ -117,7 +118,7 @@ def _sse_text_response(text: str) -> bytes:
     }
     events: list[tuple[str, dict[str, Any]]] = [
         ("response.created", {"response": {"id": "resp-1"}}),
-        ("response.output_item.done", {"item": message_item}),
+        *(("response.output_item.done", {"item": item}) for item in output),
         ("response.completed", {"response": completed}),
     ]
     return "".join(

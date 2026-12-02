@@ -1391,6 +1391,37 @@ class CodexAppServerClient:
             owner.bind_primary_thread(thread_id)
 
     async def publish_initial_pricing(self) -> None:
+        """Publish independently admitted native children and the original thread."""
+        await self._publish_child_initial_pricing()
+        await self._publish_primary_initial_pricing()
+
+    async def _publish_child_initial_pricing(self) -> None:
+        owner = self._pricing_owner
+        if not isinstance(owner, NativeCodexPricingOwner) or self._ws is None:
+            return
+        try:
+            async with asyncio.timeout(3.0), self._initial_pricing_lock:
+                for thread_id in tuple(owner._child_births):
+                    if owner._baselines.get(thread_id) is None:
+                        continue
+                    session_id = await owner.wait_for_child_session(thread_id)
+                    if session_id is None:
+                        continue
+                    binding = owner._confirmations.get(thread_id)
+                    if owner._usage_modes.get((session_id, thread_id)) == "legacy" or (
+                        binding is not None and binding.invocation_id in owner._usage_contexts
+                    ):
+                        continue
+                    response = await self.request(
+                        "thread/resume", {"threadId": thread_id, "excludeTurns": False}
+                    )
+                    binding = owner.confirm_thread(thread_id, response)
+                    if binding is not None:
+                        await owner.publish_thread(binding)
+        except Exception:  # noqa: BLE001 - optional accounting cannot block a turn
+            _logger.warning("Native child pricing unavailable; retaining legacy accounting")
+
+    async def _publish_primary_initial_pricing(self) -> None:
         """Confirm a controlled fresh boundary or observe complete zero counters."""
         owner = self._pricing_owner
         _logger.debug(
@@ -1481,6 +1512,11 @@ class CodexAppServerClient:
                     await self.request(
                         "thread/resume", {"threadId": thread_id, "excludeTurns": False}
                     )
+                for child_thread_id in tuple(owner._child_births):
+                    if owner._live() and child_thread_id != thread_id:
+                        await self.request(
+                            "thread/resume", {"threadId": child_thread_id, "excludeTurns": False}
+                        )
         except Exception:  # noqa: BLE001 - optional accounting cannot block a turn
             _logger.warning("Native pricing subscription unavailable; retaining legacy accounting")
 
@@ -3362,8 +3398,13 @@ class CodexNativeAppServer:
                 )
                 is not None
             ]
-            if self.pricing_owner is owner and owner._live() and len(matches) == 1:
-                owner._fresh_start_hook = matches[0]
+            if self.pricing_owner is owner and owner._live():
+                session_hooks = [hook for hook in matches if hook.event_name == "sessionStart"]
+                child_hooks = [hook for hook in matches if hook.event_name == "subagentStart"]
+                if len(session_hooks) == 1:
+                    owner._fresh_start_hook = session_hooks[0]
+                if len(child_hooks) == 1:
+                    owner._child_start_hook = child_hooks[0]
         except Exception:  # noqa: BLE001 - optional accounting cannot block startup
             _logger.warning(
                 "Native clear pricing witness unavailable; retaining legacy accounting"
@@ -3831,6 +3872,13 @@ def _codex_policy_hooks_settings(
                 "hooks": [
                     _codex_initial_pricing_hook(bridge_dir, python_executable, prepare_only=True)
                 ],
+            }
+        ]
+        hooks["SubagentStart"] = [
+            {
+                "hooks": [
+                    _codex_initial_pricing_hook(bridge_dir, python_executable, prepare_only=True)
+                ]
             }
         ]
     return {"hooks": hooks}

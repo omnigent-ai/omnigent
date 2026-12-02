@@ -292,24 +292,34 @@ class NativeCodexUsageEvent(dict[str, object]):
 
 @dataclass(frozen=True)
 class NativeCodexFreshStartHook:
-    """The native registry's trusted handler matching only new or cleared threads."""
+    """The native registry's trusted, unchanged thread-start handler."""
 
     path: Path
     digest: bytes = field(repr=False)
     order: int
+    event_name: Literal["sessionStart", "subagentStart"] = "sessionStart"
 
     @classmethod
     def capture(
         cls, path: Path, registration: Mapping[str, object], command: str
     ) -> NativeCodexFreshStartHook | None:
+        event_name = registration.get("eventName")
+        if event_name == "sessionStart":
+            group_name, key_name = "SessionStart", "session_start"
+            matcher = NATIVE_CODEX_FRESH_START_MATCHER
+        elif event_name == "subagentStart":
+            group_name, key_name = "SubagentStart", "subagent_start"
+            matcher = None
+        else:
+            return None
         try:
             data = path.read_bytes()
             payload = json.loads(data)
-            groups = payload["hooks"]["SessionStart"]
+            groups = payload["hooks"][group_name]
             handler = groups[0]["hooks"][0]
             if (
                 not isinstance(handler, dict)
-                or groups[0]["matcher"] != NATIVE_CODEX_FRESH_START_MATCHER
+                or groups[0].get("matcher") != matcher
                 or len(groups[0]["hooks"]) != 1
                 or handler.get("type") != "command"
                 or handler.get("command") != command
@@ -320,12 +330,11 @@ class NativeCodexFreshStartHook:
             return None
         order = registration.get("displayOrder")
         if (
-            registration.get("key") != f"{path}:session_start:0:0"
-            or registration.get("eventName") != "sessionStart"
+            registration.get("key") != f"{path}:{key_name}:0:0"
             or registration.get("handlerType") != "command"
             or registration.get("sourcePath") != str(path)
             or registration.get("source") != "user"
-            or registration.get("matcher") != NATIVE_CODEX_FRESH_START_MATCHER
+            or registration.get("matcher") != matcher
             or registration.get("command") != command
             or registration.get("async") is not False
             or registration.get("enabled") is not True
@@ -334,7 +343,7 @@ class NativeCodexFreshStartHook:
             or order < 0
         ):
             return None
-        return cls(path, hashlib.sha256(data).digest(), order)
+        return cls(path, hashlib.sha256(data).digest(), order, event_name)
 
     def thread_from_event(self, message: Mapping[str, object]) -> str | None:
         status = {"hook/started": "running", "hook/completed": "completed"}.get(
@@ -347,11 +356,12 @@ class NativeCodexFreshStartHook:
         if not isinstance(params, dict) or not isinstance(run, dict):
             return None
         thread_id = params.get("threadId")
+        prefix = "session-start" if self.event_name == "sessionStart" else "subagent-start"
         if (
             not isinstance(thread_id, str)
             or not thread_id
-            or run.get("id") != f"session-start:{self.order}:{self.path}"
-            or run.get("eventName") != "sessionStart"
+            or run.get("id") != f"{prefix}:{self.order}:{self.path}"
+            or run.get("eventName") != self.event_name
             or run.get("handlerType") != "command"
             or run.get("executionMode") != "sync"
             or run.get("scope") != "thread"
@@ -420,6 +430,14 @@ class NativeCodexPricingOwner:
     _fresh_start_hook: NativeCodexFreshStartHook | None = field(
         default=None, init=False, repr=False
     )
+    _child_start_hook: NativeCodexFreshStartHook | None = field(
+        default=None, init=False, repr=False
+    )
+    _child_births: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
+    _child_parents: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _child_admissions: dict[str, asyncio.Event] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _observed_nonzero_threads: set[str] = field(default_factory=set, init=False, repr=False)
     _pending_rotation_thread_id: str | None = field(default=None, init=False, repr=False)
     _rotation_ready: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
@@ -446,6 +464,8 @@ class NativeCodexPricingOwner:
         self._session_publishers.clear()
         self._prepare_session = None
         self._admit_child = None
+        for event in self._child_admissions.values():
+            event.set()
         self._primary_thread_ready.set()
         self._pending_rotation_thread_id = None
         self._rotation_ready.set()
@@ -579,10 +599,32 @@ class NativeCodexPricingOwner:
         response: Mapping[str, object],
     ) -> bool:
         """Consume only the runner's original server-admission callback."""
-        return bool(
+        admitted = bool(
             self._live()
             and self._admit_child is not None
             and self._admit_child(parent_session_id, child_session_id, thread_id, response)
+        )
+        if admitted:
+            self._child_admissions.setdefault(thread_id, asyncio.Event()).set()
+        return admitted
+
+    async def wait_for_child_session(self, thread_id: str) -> str | None:
+        """A child model hook waits for its own server-admitted publisher."""
+        if thread_id not in self._child_births or not self._live():
+            return None
+        event = self._child_admissions.setdefault(thread_id, asyncio.Event())
+        try:
+            async with asyncio.timeout(_ROTATION_ADMISSION_WAIT_S):
+                await event.wait()
+        except TimeoutError:
+            return None
+        session_id = self._thread_sessions.get(thread_id)
+        return (
+            session_id
+            if self._live()
+            and session_id is not None
+            and self._session_publisher_current(session_id)
+            else None
         )
 
     def activate_rotated_session(self, session_id: str, thread_id: str) -> bool:
@@ -730,11 +772,12 @@ class NativeCodexPricingOwner:
         ):
             return None
         if (
-            self._publisher_live()
-            and self._publisher_session == session_id
+            self._live()
+            and self._session_publisher_current(session_id)
+            and self._thread_sessions.get(thread_id) == session_id
             and frame is not None
             and frame.owner is self
-            and frame.thread_id == thread_id == self._primary_thread_id
+            and frame.thread_id == thread_id
             and frame.raw == NativeCodexUsageBaseline(0, 0, 0)
             and (
                 thread_id not in self._baselines
@@ -753,6 +796,8 @@ class NativeCodexPricingOwner:
 
     def observe_fresh_start(self, message: JsonObject) -> None:
         """Native matcher selection proves creation; hook HTTP input supplies no authority."""
+        if self._live() and self._admit_child is not None:
+            self._observe_child_start(message)
         if self._live() and self._fresh_start_hook is not None:
             thread_id = self._fresh_start_hook.thread_from_event(message)
             if (
@@ -765,6 +810,56 @@ class NativeCodexPricingOwner:
                 _logger.debug(
                     "Native clear pricing witness: observed creation for thread=%s", thread_id
                 )
+
+    def _observe_child_start(self, message: JsonObject) -> None:
+        from omnigent.harnesses.codex_native.forwarder import (
+            _parent_thread_id_from_started_event,
+        )
+
+        if message.get("method") == "thread/started":
+            params = message.get("params")
+            thread = params.get("thread") if isinstance(params, dict) else None
+            parent_thread_id = _parent_thread_id_from_started_event(message)
+            parent_id = self._thread_sessions.get(parent_thread_id or "")
+            if (
+                not isinstance(thread, dict)
+                or parent_id is None
+                or not self._session_publisher_current(parent_id)
+            ):
+                return
+            thread_id = thread.get("id")
+            if (
+                isinstance(thread_id, str)
+                and thread_id
+                and thread_id != parent_thread_id
+                and self._matches_thread(thread_id, {"result": {"thread": thread}})
+            ):
+                self._child_parents.setdefault(thread_id, parent_id)
+                self._child_births.setdefault(
+                    thread_id,
+                    "forkedFromId" in thread
+                    and thread["forkedFromId"] is None
+                    and thread.get("turns") == []
+                    and thread.get("status") == {"type": "idle"},
+                )
+            return
+        thread_id = (
+            self._child_start_hook.thread_from_event(message)
+            if self._child_start_hook is not None
+            else None
+        )
+        if (
+            thread_id is not None
+            and self._child_births.get(thread_id) is True
+            and self._session_publisher_current(self._child_parents[thread_id])
+            and thread_id not in self._baselines
+            and thread_id not in self._observed_nonzero_threads
+            and not any(key[1] == thread_id for key in self._usage_modes)
+        ):
+            self.note_fresh_thread(thread_id)
+            _logger.debug(
+                "Native child pricing witness: observed fresh creation for thread=%s", thread_id
+            )
 
     def begin_resume_usage(self, thread_id: str) -> NativeCodexResumeUsageCapture | None:
         """Retain the first boundary across later subscriptions to the same producer."""

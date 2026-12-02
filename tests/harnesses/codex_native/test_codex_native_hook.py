@@ -1516,6 +1516,7 @@ def test_initial_pricing_hook_is_optional_and_preserves_policy_and_routing(tmp_p
     )
     initial = on["hooks"].pop("PreModelRequest")
     cleared = on["hooks"].pop("SessionStart")
+    child = on["hooks"].pop("SubagentStart")
     assert on == off
     assert len(initial) == len(initial[0]["hooks"]) == 1
     assert " initial-pricing " in initial[0]["hooks"][0]["command"]
@@ -1523,6 +1524,7 @@ def test_initial_pricing_hook_is_optional_and_preserves_policy_and_routing(tmp_p
     prepared = {**initial[0]["hooks"][0]}
     prepared["command"] += " --prepare-only"
     assert cleared == [{"matcher": "^(startup|clear)$", "hooks": [prepared]}]
+    assert child == [{"hooks": [prepared]}]
 
 
 def test_route_turn_is_not_registered_for_a_session_that_cannot_route(
