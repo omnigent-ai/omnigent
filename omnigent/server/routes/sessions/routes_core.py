@@ -1639,7 +1639,10 @@ def register_core_routes(
         :param delete_branch: Whether the branch was created for this session.
         :returns: The unbound session, or ``None`` when it was left bound.
         """
-        from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+        from omnigent.server.routes._host_worktree import (
+            WORKTREE_ROOT_LABEL_KEY,
+            recorded_worktree_root,
+        )
 
         if workspace is None or branch is None:
             return None
@@ -1653,17 +1656,28 @@ def register_core_routes(
                     workspace,
                 ):
                     return None
+                root = recorded_worktree_root(
+                    workspace, current.labels.get(WORKTREE_ROOT_LABEL_KEY)
+                )
+                # The picker lists the new worktree while the launch is pending, so
+                # another session may have attached to it.
+                if root is None or await asyncio.to_thread(
+                    conversation_store.has_other_live_session_in_workspace,
+                    host_id=host_id,
+                    workspace=root,
+                    exclude_conversation_id=session_id,
+                    include_subdirectories=True,
+                    include_archived=True,
+                ):
+                    return None
                 if not await _remove_session_worktree_best_effort(
                     host_id=host_id,
-                    worktree_path=workspace,
+                    worktree_path=root,
                     branch=branch,
                     delete_branch=delete_branch,
                     host_registry=getattr(request.app.state, "host_registry", None),
                     reason="launch-rollback",
-                    conversation_store=conversation_store,
                     host_store=getattr(request.app.state, "host_store", None),
-                    exclude_conversation_id=session_id,
-                    expected_root_fingerprint=current.labels.get(WORKTREE_ROOT_LABEL_KEY),
                 ):
                     return None
                 unbound = await asyncio.to_thread(

@@ -886,6 +886,35 @@ async def test_inline_create_keeps_binding_until_worktree_is_removed(
     assert cap.remove[1].delete_branch is True
 
 
+async def test_inline_create_refused_launch_keeps_worktree_another_session_uses(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A session that attached to the new worktree keeps it on the host."""
+    cap = register_host(launch_status="failed")
+    worktree_path = f"{_SOURCE_REPO}-worktrees/feature-shared"
+    agent = await create_test_agent(client, name="wt-shared-launch-fail-agent")
+    attached = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": worktree_path,
+            "git": {"branch_name": "feature/shared", "existing_worktree": True},
+        },
+    )
+    assert attached.status_code == 201, attached.text
+
+    resp = await _create_in_new_worktree(
+        client, "wt-shared-refused-agent", {"branch_name": "feature/shared"}
+    )
+
+    assert resp.status_code == 201, resp.text
+    assert cap.remove == []
+    assert _binding(db_uri, resp.json()["id"]) == (_HOST_ID, worktree_path, "feature/shared")
+
+
 async def test_inline_create_launch_failure_keeps_existing_worktree(
     register_host: RegisterHost,
     client: httpx.AsyncClient,
