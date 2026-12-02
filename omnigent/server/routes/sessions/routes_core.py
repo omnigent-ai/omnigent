@@ -5556,6 +5556,32 @@ def register_core_routes(
                 conversation_store=conversation_store,
             )
         assert base_agent is not None
+        from omnigent.factory.role_launch import (
+            require_role_labels,
+            require_role_launch_flags,
+            role_permission_args,
+            role_relaunch_args,
+            role_requires_approval,
+        )
+
+        approval_required = role_requires_approval(source.labels)
+        if approval_required:
+            require_role_launch_flags(body.terminal_launch_args)
+            require_role_labels(source.labels)
+            if body.codex_bypass_sandbox:
+                raise OmnigentError(
+                    "A Factory role's fork can't skip approval", code=ErrorCode.INVALID_INPUT
+                )
+            from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
+            from omnigent.runtime import get_agent_cache
+
+            await asyncio.to_thread(
+                require_cached_agent_keeps_approval,
+                agent_cache or get_agent_cache(),
+                base_agent,
+                "This role's fork",
+                sub_agent_name=source.sub_agent_name if continue_source else None,
+            )
 
         if source.inference_snapshot is not None and switching_agent:
             from omnigent.harness_aliases import canonicalize_harness
@@ -5811,6 +5837,32 @@ def register_core_routes(
                 fresh_launch_args = fresh_launch_args[1:]
             if fresh_launch_args != source.terminal_launch_args:
                 override_launch_args, launch_args_set = fresh_launch_args, True
+
+        if approval_required:
+            from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+            effective_target = dataclasses.replace(
+                source,
+                agent_id=base_agent.id,
+                sub_agent_name=source.sub_agent_name if continue_source else None,
+                harness_override=source.harness_override if continue_source else None,
+            )
+            harness = continuation_harness or await asyncio.to_thread(
+                _resolve_harness,
+                effective_target,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+            override_launch_args = role_permission_args(harness, None)
+            if not switching_agent:
+                override_launch_args = role_relaunch_args(
+                    harness or "", source.labels, source.terminal_launch_args
+                )
+                mode = source.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+                if mode is not None:
+                    override_launch_args = role_permission_args(harness, mode)
+            launch_args_set = True
+            extra_labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
 
         # Side chats use the source for shared-runner routing and stay hidden
         # from the sidebar while appearing in the Workspace rail.

@@ -1164,6 +1164,20 @@ async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_pe
     assert lead.status_code == 201, lead.text
     started = SqlAlchemyConversationStore(db_uri).get_conversation(lead.json()["id"])
     assert started is not None and started.terminal_launch_args is None
+    for source_id, expected_args in (
+        (owned.json()["id"], ["--permission-mode", "auto"]),
+        (lead.json()["id"], None),
+    ):
+        fork = await client.post(f"/v1/sessions/{source_id}/fork", json={}, headers=HEADERS)
+        assert fork.status_code == 201, fork.text
+        saved = SqlAlchemyConversationStore(db_uri).get_conversation(fork.json()["id"])
+        assert saved is not None
+        assert saved.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+        assert saved.terminal_launch_args == expected_args
+        refused = await client.post(
+            f"/v1/sessions/{source_id}/fork", json={"agent_id": BYPASS_AGENT_ID}, headers=HEADERS
+        )
+        assert refused.status_code == 400, refused.text
 
 
 #: Session edits that would skip approval, one per way to ask.
