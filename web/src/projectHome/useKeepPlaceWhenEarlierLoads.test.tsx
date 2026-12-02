@@ -1,11 +1,12 @@
 import { useRef } from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useKeepPlaceWhenEarlierLoads } from "./useKeepPlaceWhenEarlierLoads";
 
-// jsdom has no layout: items are 50 px tall and the list starts 200 px into the scroller.
-const LIST_TOP = 200;
+// jsdom has no layout: items are 50 px tall and the list starts 200 px into the scroller,
+// unless a test moves it.
 const ITEM_HEIGHT = 50;
+let listTop = 200;
 let keepPlace: () => void = () => {};
 
 function List({ items }: { items: string[] }) {
@@ -31,14 +32,15 @@ function rect(top: number, height: number): DOMRect {
 }
 
 beforeEach(() => {
+  listTop = 200;
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
     this: HTMLElement,
   ) {
     const scrolled = scroller().scrollTop;
     if (this.dataset.testid === "scroller") return rect(0, 500);
-    if (this.tagName === "OL") return rect(LIST_TOP - scrolled, ITEM_HEIGHT * this.children.length);
+    if (this.tagName === "OL") return rect(listTop - scrolled, ITEM_HEIGHT * this.children.length);
     const index = [...(this.parentElement?.children ?? [])].indexOf(this);
-    return rect(LIST_TOP + index * ITEM_HEIGHT - scrolled, ITEM_HEIGHT);
+    return rect(listTop + index * ITEM_HEIGHT - scrolled, ITEM_HEIGHT);
   });
 });
 
@@ -54,6 +56,12 @@ function scrollTo(top: number) {
     configurable: true,
   });
   Object.defineProperty(scroller(), "clientHeight", { value: 500, configurable: true });
+}
+
+/** Scrolls the way a reader does, with the scroll events that report it. */
+function readerScrollsTo(top: number) {
+  scrollTo(top);
+  fireEvent.scroll(scroller());
 }
 
 describe("useKeepPlaceWhenEarlierLoads", () => {
@@ -81,15 +89,36 @@ describe("useKeepPlaceWhenEarlierLoads", () => {
   it("lets the list grow while the reader is above it", () => {
     // At the very top, e.g. reading the title when the ticket opens.
     const view = render(<List items={["d", "e", "f"]} />);
-    scrollTo(0);
+    readerScrollsTo(0);
     keepPlace();
     view.rerender(<List items={["a", "b", "c", "d", "e", "f"]} />);
     expect(scroller().scrollTop).toBe(0);
-    // Scrolled a little, with the list's top in the lower part of the view.
-    scrollTo(20);
+    // Scrolled down a little, with the list's top in the lower part of the view.
+    readerScrollsTo(20);
     keepPlace();
     view.rerender(<List items={["z", "a", "b", "c", "d", "e", "f"]} />);
     expect(scroller().scrollTop).toBe(20);
+  });
+
+  it("keeps the place of a reader scrolling up, wherever the list's top is", () => {
+    const view = render(<List items={["d", "e", "f", "g", "h", "i", "j"]} />);
+    readerScrollsTo(400);
+    // One long step up leaves the list's top 180 px down a 500 px view, below its upper third.
+    readerScrollsTo(20);
+    keepPlace();
+    view.rerender(<List items={["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]} />);
+    expect(scroller().scrollTop).toBe(170);
+    expect(screen.getByText("d").getBoundingClientRect().top).toBe(180);
+  });
+
+  it("leaves the scroll alone while the list is still below the view", () => {
+    listTop = 700;
+    const view = render(<List items={["d", "e", "f"]} />);
+    readerScrollsTo(150);
+    readerScrollsTo(100);
+    keepPlace();
+    view.rerender(<List items={["a", "b", "c", "d", "e", "f"]} />);
+    expect(scroller().scrollTop).toBe(100);
   });
 
   it("leaves the scroll alone when nothing earlier rendered", () => {

@@ -4,6 +4,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
@@ -1736,8 +1737,9 @@ function ActivityPageLoader({
   loadMore: () => unknown;
 }) {
   const which = query.loadsOlder ? "earlier" : "more";
-  // A null root watches the viewport, which also clips the panel's own scroll box.
-  const viewport = useRef<HTMLElement | null>(null);
+  // The panel's own scroll box clips this edge, so it is the observer's root; the margin then
+  // starts the next page before the reader gets there. When the page scrolls, it stays null.
+  const scrollBox = useRef<HTMLElement | null>(null);
   const failed = query.isFetchNextPageError;
   // One page loads by itself until the reader scrolls again, so a ticket opened with this edge
   // in view doesn't page through its whole history, and then refresh every page, on its own.
@@ -1747,7 +1749,7 @@ function ActivityPageLoader({
     hasMore: query.hasNextPage,
     isFetching: query.isFetching,
     fetchMore: loadMore,
-    scrollRoot: viewport,
+    scrollRoot: scrollBox,
     budget,
     limit: 1,
     scopeKey: String(scrolls),
@@ -1755,10 +1757,14 @@ function ActivityPageLoader({
     pauseAfterError: true,
   });
   const { hasNextPage } = query;
-  useEffect(() => {
+  // Runs before the observer's effect, which reads the root.
+  useLayoutEffect(() => {
     const sentinel = sentinelRef.current;
-    if (!sentinel) return;
-    const scroller: HTMLElement | Window = nearestScrollParent(sentinel) ?? window;
+    scrollBox.current = sentinel && nearestScrollParent(sentinel);
+  }, [sentinelRef, hasNextPage, failed]);
+  useEffect(() => {
+    if (!sentinelRef.current) return;
+    const scroller: HTMLElement | Window = scrollBox.current ?? window;
     const allowAnother = () => {
       if (budget.current.count === 0) return;
       budget.current.count = 0;
