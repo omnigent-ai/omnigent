@@ -3479,7 +3479,9 @@ class TestStreamEventStreaming(unittest.TestCase):
 
         _run(_t())
 
-    def _interrupt_query_then_follow_up(self, *, compacts: bool):
+    def _interrupt_query_then_follow_up(
+        self, *, compacts: bool, replace_before_unwind: bool = False
+    ):
         """Interrupt a running query, optionally after a CLI compaction, then send a follow-up."""
         from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
@@ -3488,6 +3490,8 @@ class TestStreamEventStreaming(unittest.TestCase):
         disconnect = AsyncMock()
         interrupt_calls: list[object] = []
         query_started = asyncio.Event()
+        unwind_released = asyncio.Event()
+        retired = []
 
         class _ResultMessage:
             def __init__(self, session_id, result, usage=None):
@@ -3507,6 +3511,7 @@ class TestStreamEventStreaming(unittest.TestCase):
                 async def connect(self):
                     connect_calls.append(self)
                     self.result_ready = asyncio.Event()
+                    self.disconnected = False
 
                 async def query(self, prompt, session_id="default"):
                     queries.append(prompt)
@@ -3518,6 +3523,8 @@ class TestStreamEventStreaming(unittest.TestCase):
                     if compacts and len(queries) == 1:
                         yield _SystemMessage()
                     await self.result_ready.wait()
+                    if replace_before_unwind and len(queries) == 1:
+                        await unwind_released.wait()
                     # The interrupted query reports the usage of its model calls; the
                     # first follow-up ends without assistant text.
                     yield _ResultMessage(
@@ -3533,6 +3540,7 @@ class TestStreamEventStreaming(unittest.TestCase):
                     self.result_ready.set()
 
                 async def disconnect(self):
+                    self.disconnected = True
                     await disconnect()
 
         async def _t():
@@ -3540,24 +3548,59 @@ class TestStreamEventStreaming(unittest.TestCase):
             history = [
                 {"role": "user", "content": "Write a long essay.", "session_id": "session-a"}
             ]
-            with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
+            first_turn = None
+            try:
+                with patch(
+                    "omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK
+                ):
 
-                async def _collect(messages):
-                    return [e async for e in executor.run_turn(messages, [], "")]
+                    async def _collect(messages):
+                        return [e async for e in executor.run_turn(messages, [], "")]
 
-                first_turn = asyncio.create_task(_collect(history))
-                await query_started.wait()
-                self.assertTrue(await executor.interrupt_session("session-a"))
-                self.assertTrue(await executor.interrupt_session("session-a"))
-                first_events = await first_turn
+                    early_follow_up = []
+                    first_turn = asyncio.create_task(_collect(history))
+                    await query_started.wait()
+                    self.assertTrue(await executor.interrupt_session("session-a"))
+                    self.assertTrue(await executor.interrupt_session("session-a"))
+                    if replace_before_unwind:
+                        original = executor._clients.pop("session-a")
+                        retired.append(original)
+                        history.extend(
+                            [
+                                {"role": "user", "content": INTERRUPTION_MARKER_TEXT},
+                                {
+                                    "role": "user",
+                                    "content": "Summarize instead.",
+                                    "session_id": "session-a",
+                                },
+                            ]
+                        )
+                        early_follow_up.append(await _collect(list(history)))
+                        unwind_released.set()
+                    first_events = await first_turn
 
-                history.append({"role": "user", "content": INTERRUPTION_MARKER_TEXT})
-                follow_up_events = []
-                for text in ("Summarize instead.", "Thanks."):
-                    history.append({"role": "user", "content": text, "session_id": "session-a"})
-                    follow_up_events.append(await _collect(list(history)))
-            await asyncio.gather(*executor._cancel_close_tasks)
-            return first_events, follow_up_events
+                    if not replace_before_unwind:
+                        history.append({"role": "user", "content": INTERRUPTION_MARKER_TEXT})
+                    follow_up_events = early_follow_up
+                    remaining = (
+                        ("Thanks.",)
+                        if replace_before_unwind
+                        else ("Summarize instead.", "Thanks.")
+                    )
+                    for text in remaining:
+                        history.append(
+                            {"role": "user", "content": text, "session_id": "session-a"}
+                        )
+                        follow_up_events.append(await _collect(list(history)))
+                await asyncio.gather(*executor._cancel_close_tasks)
+                return first_events, follow_up_events
+            finally:
+                unwind_released.set()
+                if first_turn is not None and not first_turn.done():
+                    first_turn.cancel()
+                    await asyncio.gather(first_turn, return_exceptions=True)
+                for state in retired:
+                    await state.client.disconnect()
 
         first_events, follow_up_events = _run(_t())
         return first_events, follow_up_events, queries, connect_calls, interrupt_calls, disconnect
@@ -3591,26 +3634,31 @@ class TestStreamEventStreaming(unittest.TestCase):
     @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_interrupted_query_that_compacted_replays_history_in_new_client(self):
         """A compaction the server never received is not resumed; the next turn replays history."""
-        first_events, follow_up_events, queries, connect_calls, _, _ = (
-            self._interrupt_query_then_follow_up(compacts=True)
-        )
+        for replace_before_unwind in (False, True):
+            with self.subTest(replace_before_unwind=replace_before_unwind):
+                first_events, follow_up_events, queries, connect_calls, _, _ = (
+                    self._interrupt_query_then_follow_up(
+                        compacts=True, replace_before_unwind=replace_before_unwind
+                    )
+                )
 
-        self.assertIsInstance(first_events[-1], TurnCancelled)
-        self.assertEqual(len(connect_calls), 2)
-        self.assertIsNotNone(first_events[-1].runtime_connection)
-        self.assertIsNotNone(follow_up_events[0][-1].runtime_connection)
-        self.assertNotEqual(
-            first_events[-1].runtime_connection.id,
-            follow_up_events[0][-1].runtime_connection.id,
-        )
-        self.assertIs(
-            follow_up_events[0][-1].runtime_connection,
-            follow_up_events[1][-1].runtime_connection,
-        )
-        self.assertIn("Conversation so far:", queries[1])
-        self.assertIn("Write a long essay.", queries[1])
-        self.assertNotIn(INTERRUPTION_MARKER_TEXT, queries[2])
-        self.assertIsInstance(follow_up_events[-1][-1], TurnComplete)
+                self.assertIsInstance(first_events[-1], TurnCancelled)
+                self.assertEqual(len(connect_calls), 2)
+                self.assertFalse(connect_calls[1].disconnected)
+                self.assertIsNotNone(first_events[-1].runtime_connection)
+                self.assertIsNotNone(follow_up_events[0][-1].runtime_connection)
+                self.assertNotEqual(
+                    first_events[-1].runtime_connection.id,
+                    follow_up_events[0][-1].runtime_connection.id,
+                )
+                self.assertIs(
+                    follow_up_events[0][-1].runtime_connection,
+                    follow_up_events[1][-1].runtime_connection,
+                )
+                self.assertIn("Conversation so far:", queries[1])
+                self.assertIn("Write a long essay.", queries[1])
+                self.assertNotIn(INTERRUPTION_MARKER_TEXT, queries[2])
+                self.assertIsInstance(follow_up_events[-1][-1], TurnComplete)
 
     @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_interrupt_session_closes_when_interrupt_fails(self):
