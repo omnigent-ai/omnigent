@@ -28,6 +28,7 @@ from omnigent.inner.codex_harness import _build_codex_executor
 from omnigent.inner.executor import ExecutorError, TurnComplete
 from omnigent.onboarding.provider_config import FamilyConfig, ModelPricingConfig, ProviderEntry
 from omnigent.runner.launch_pricing import RunnerLaunchPricing
+from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.runtime.workflow import _build_codex_spawn_env
 from omnigent.spec.types import AgentSpec, ApiKeyAuth, ExecutorSpec
 from tests.e2e._codex_loopback_resume import clean_codex_env
@@ -201,6 +202,7 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
     )
     pricing = RunnerLaunchPricing(accounting_client)
     pricing.bind_admission(session_id, admission_id)
+    process_order = HarnessProcessManager(tmp_parent=tmp_path / "process-order")
     try:
         for phase, expected_input_rate, expected_output_rate in (
             ("fresh", 7, 11),
@@ -278,6 +280,9 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                         json.dumps(shape(tomllib.loads("\n".join(launch.config_overrides)))),
                     )
                 assert owner is not None, "actual startup config did not match the selected source"
+                pricing.prepare_native(
+                    session_id, owner, reserve_sequence=process_order.reserve_pricing_sequence
+                )
                 client = CodexAppServerClient(app_server.socket_path, client_name="native-pricing")
                 await client.connect()
                 if thread_id is None:
@@ -302,6 +307,7 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                         pricing_owner=owner,
                     )
                     assert client is not None
+                    assert len(publications) == 2, "resume must publish before new model work"
                     response = await client.request(
                         "thread/resume", {"threadId": thread_id, "excludeTurns": True}
                     )
@@ -319,9 +325,7 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                 assert binding.identity.rates.input_per_million == expected_input_rate
                 assert binding.identity.rates.output_per_million == expected_output_rate
                 process_sequence = (1 if phase == "fresh" else 2) * 2**32
-                context_id = await pricing.context_for_native(
-                    session_id, owner, binding, process_sequence=process_sequence
-                )
+                context_id = await owner.publish_thread(binding)
                 assert context_id is not None
                 publication = publications[-1]
                 assert publication == {
@@ -370,6 +374,7 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                         )
                         == context_id
                     )
+                    assert await owner.publish_thread(binding) == context_id
                     assert original_identity.rates.input_per_million == 7
                 assert phase_usage
                 observations.append(
@@ -389,6 +394,7 @@ async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
                         await client.close()
                 await app_server.close()
             assert owner.confirm_thread(thread_id, response) is None
+            assert await owner.publish_thread(binding) is None
             assert (
                 await pricing.context_for_native(
                     session_id, owner, binding, process_sequence=process_sequence

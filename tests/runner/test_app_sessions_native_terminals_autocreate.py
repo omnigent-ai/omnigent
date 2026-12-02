@@ -6034,6 +6034,7 @@ async def test_create_session_codex_envelope_avoids_reads_and_overlaps_recovery(
     )
     terminal_started = asyncio.Event()
     launch_configs: list[Any] = []
+    pricing_preparers: list[Any] = []
 
     async def _recording_auto_create(
         session_id: str,
@@ -6042,6 +6043,7 @@ async def test_create_session_codex_envelope_avoids_reads_and_overlaps_recovery(
         **kwargs: Any,
     ) -> SessionResourceView:
         del resource_registry, publish_event
+        pricing_preparers.append(kwargs["prepare_codex_pricing"])
         launch_configs.append(
             await _codex_native_launch_config(
                 session_id=session_id,
@@ -6146,6 +6148,8 @@ async def test_create_session_codex_envelope_avoids_reads_and_overlaps_recovery(
 
     assert ensured.status_code == 200, ensured.text
     assert len(launch_configs) == 2
+    assert len(pricing_preparers) == 2
+    assert callable(pricing_preparers[0]) and pricing_preparers[0] is pricing_preparers[1]
     assert launch_configs[1].model_override == "gpt-5.4"
     assert launch_configs[1].external_session_id == "thread_current"
     assert launch_configs[1].terminal_launch_args == ["--config", "approval_policy=never"]

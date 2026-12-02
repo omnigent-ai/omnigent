@@ -5560,19 +5560,23 @@ async def _resume_codex_thread_with_pricing(
         return await client.request("thread/resume", params)
     capture = pricing_owner.begin_resume_usage(thread_id)
     if capture is None:
-        return await client.request("thread/resume", params)
-    with client.observe_events(capture.observe):
         response = await client.request("thread/resume", params)
-        result = response.get("result")
-        thread = result.get("thread") if isinstance(result, dict) else None
-        baseline = (
-            await capture.wait()
-            if pricing_owner.confirm_thread(thread_id, response) is not None
-            and isinstance(thread, dict)
-            and thread.get("status") == {"type": "idle"}
-            else None
-        )
-        pricing_owner.finish_resume_usage(capture, baseline)
+    else:
+        with client.observe_events(capture.observe):
+            response = await client.request("thread/resume", params)
+            result = response.get("result")
+            thread = result.get("thread") if isinstance(result, dict) else None
+            baseline = (
+                await capture.wait()
+                if pricing_owner.confirm_thread(thread_id, response) is not None
+                and isinstance(thread, dict)
+                and thread.get("status") == {"type": "idle"}
+                else None
+            )
+            pricing_owner.finish_resume_usage(capture, baseline)
+    binding = pricing_owner.confirm_thread(thread_id, response)
+    if binding is not None:
+        await pricing_owner.publish_thread(binding)
     return response
 
 

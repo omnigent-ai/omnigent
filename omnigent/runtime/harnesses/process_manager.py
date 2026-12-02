@@ -693,6 +693,17 @@ class HarnessProcessManager:
         """
         self._on_harness_respawn = hook
 
+    def reserve_pricing_sequence(self, conversation_id: str) -> int | None:
+        """Reserve one SDK or native producer slot without reusing retired process order."""
+        if self._shutting_down or not conversation_id:
+            return None
+        sequence = self._launch_sequences.get(conversation_id, 0)
+        if sequence >= 2**31 - 1:
+            return None
+        sequence += 1
+        self._launch_sequences[conversation_id] = sequence
+        return sequence * 2**32
+
     @property
     def instance_dir(self) -> Path:
         """
@@ -1462,12 +1473,11 @@ class HarnessProcessManager:
                 timeout=httpx.Timeout(5.0, read=None),
             )
             if native_coding_agent_for_harness(harness) is None:
-                sequence = self._launch_sequences.get(conversation_id, 0) + 1
-                self._launch_sequences[conversation_id] = sequence
-                if sequence < 2**31:
+                sequence = self.reserve_pricing_sequence(conversation_id)
+                if sequence is not None:
                     client.launch_pricing_invocation = HarnessInvocation(
                         id=uuid.uuid4().hex,
-                        sequence=sequence * 2**32,
+                        sequence=sequence,
                         identity=(
                             env.pricing_identity
                             if isinstance(env, LaunchEnvironment)

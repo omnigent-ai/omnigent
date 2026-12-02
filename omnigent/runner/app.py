@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.harnesses.codex_native.pricing import NativeCodexPricingOwner
     from omnigent.inner.claude_model_access import ClaudeModelAccess
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.tool_dispatch import UnknownSessionWorkspace
@@ -1474,6 +1475,12 @@ def create_runner_app(
 
     launch_pricing = RunnerLaunchPricing(server_client)
     app.state.launch_pricing = launch_pricing
+
+    def _prepare_codex_pricing(session_id: str, owner: NativeCodexPricingOwner) -> None:
+        if process_manager is not None:
+            launch_pricing.prepare_native(
+                session_id, owner, reserve_sequence=process_manager.reserve_pricing_sequence
+            )
 
     from omnigent.runner.logging_context import RunnerLogContextMiddleware
 
@@ -3530,6 +3537,7 @@ def create_runner_app(
                 event_dispatcher=getattr(app.state, "runner_event_dispatcher", None),
                 ensure_comment_relay=_ensure_comment_relay_started,
                 rebind_bridge=_rebind_claude_bridge,
+                prepare_codex_pricing=_prepare_codex_pricing,
             )
             _launch_pre: Callable[[bool], Awaitable[PreLaunchResult]] | None = None
             _launch_build: (
@@ -9331,6 +9339,7 @@ def create_runner_app(
         _opencode_terminal_ensure_locks=_opencode_terminal_ensure_locks,
         _pi_terminal_ensure_locks=_pi_terminal_ensure_locks,
         _publish_event=_publish_event,
+        prepare_codex_pricing=_prepare_codex_pricing,
         _qwen_terminal_ensure_locks=_qwen_terminal_ensure_locks,
         _rebind_claude_bridge=_rebind_claude_bridge,
         _record_session_claude_launch_config=_record_session_claude_launch_config,

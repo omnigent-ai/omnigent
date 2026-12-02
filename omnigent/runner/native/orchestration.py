@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         CodexNativeAppServer,
     )
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.harnesses.codex_native.pricing import NativeCodexPricingPreparer
     from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
     from omnigent.harnesses.opencode_native.client import OpenCodeClient
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
@@ -5506,6 +5507,7 @@ async def _auto_create_codex_terminal(
     server_client: httpx.AsyncClient | None = None,
     session_init: RunnerSessionInitEnvelope | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
+    prepare_codex_pricing: NativeCodexPricingPreparer | None = None,
 ) -> SessionResourceView:
     """
     Auto-create a Codex terminal for a codex-native session.
@@ -6174,6 +6176,15 @@ async def _auto_create_codex_terminal(
 
     app_server.listen_url = codex_ws_url
     await app_server.start()
+    try:
+        if prepare_codex_pricing is not None and app_server.pricing_owner is not None:
+            prepare_codex_pricing(session_id, app_server.pricing_owner)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await app_server.close()
+        await _shutdown_session_router_async(session_id, _codex_router)
+        await _shutdown_session_turn_router_async(session_id, _codex_turn_router)
+        raise
     _AUTO_CODEX_APP_SERVERS[session_id] = app_server
     _AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
 
@@ -11162,6 +11173,7 @@ class NativeLaunchContext:
     resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None
+    prepare_codex_pricing: NativeCodexPricingPreparer | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -11311,6 +11323,7 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
             server_client=ctx.server_client,
             session_init=ctx.session_init,
             ensure_comment_relay=ctx.ensure_comment_relay,
+            prepare_codex_pricing=ctx.prepare_codex_pricing,
         )
 
     try:

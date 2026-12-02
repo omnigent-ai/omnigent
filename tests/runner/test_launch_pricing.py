@@ -7,7 +7,7 @@ import hashlib
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import httpx
@@ -749,6 +749,113 @@ def native_producer():
     binding = owner.confirm_thread("owned", response)
     assert binding is not None and binding.usage_baseline is not None
     return owner, binding, response
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "reconnect",
+        "disable",
+        "forget",
+        "new-lifetime",
+        "new-publisher",
+        "foreign-session",
+        "exit",
+        "retire",
+        "process",
+        "candidate",
+        "server-lost",
+    ],
+)
+async def test_prepared_native_publisher_keeps_one_slot_and_original_lifetime(
+    native_producer, change: str
+) -> None:
+    owner, binding, _ = native_producer
+    context_id = uuid4().hex
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    server.post.return_value = httpx.Response(
+        200,
+        json={"context_id": context_id},
+        request=httpx.Request("POST", "https://server.test/launch-pricing"),
+    )
+    pricing = RunnerLaunchPricing(server)
+    reserve = Mock(return_value=3 * 2**32)
+    pricing.prepare_native("session", owner, reserve_sequence=reserve)
+    reserve.assert_not_called()
+    pricing.bind_admission("session", uuid4().hex)
+    pricing.prepare_native("session", owner, reserve_sequence=reserve)
+    pricing.prepare_native("session", owner, reserve_sequence=reserve)
+    reserve.assert_called_once_with("session")
+    assert await owner.publish_thread(binding) == context_id
+    assert server.post.await_args.kwargs["json"]["sequence"] == 3 * 2**32 + binding.sequence
+
+    if change == "reconnect":
+        pricing.bind_admission("session", uuid4().hex)
+    elif change == "disable":
+        pricing.bind_admission("session", None)
+    elif change in {"forget", "new-lifetime", "new-publisher"}:
+        pricing.forget_session("session")
+        if change == "new-publisher":
+            pricing = RunnerLaunchPricing(server)
+        if change != "forget":
+            pricing.bind_admission("session", uuid4().hex)
+    elif change == "foreign-session":
+        pricing.bind_admission("foreign", uuid4().hex)
+        pricing.prepare_native("foreign", owner, reserve_sequence=reserve)
+    elif change == "exit":
+        owner.process.returncode = 0
+    elif change == "retire":
+        owner.retire()
+    elif change == "process":
+        owner.process = SimpleNamespace(returncode=None)
+    elif change == "candidate":
+        owner.candidate = replace(owner.candidate)
+    elif change == "server-lost":
+        pricing._server_client = None
+    pricing.prepare_native("session", owner, reserve_sequence=reserve)
+    assert await owner.publish_thread(binding) == (
+        context_id if change in {"none", "reconnect", "foreign-session"} else None
+    )
+    reserve.assert_called_once_with("session")
+    server.post.assert_awaited_once()
+
+
+@pytest.mark.parametrize("sequence", [None, 0, True, 1, 2**32 + 1, 2**63])
+async def test_native_preparation_rejects_unavailable_or_invalid_slots(
+    native_producer, sequence: object
+) -> None:
+    owner, binding, _ = native_producer
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    reserve = Mock(return_value=sequence)
+    pricing = RunnerLaunchPricing(None)
+    pricing.bind_admission("session", uuid4().hex)
+    pricing.prepare_native("session", owner, reserve_sequence=reserve)
+    reserve.assert_not_called()
+    pricing = RunnerLaunchPricing(server)
+    pricing.bind_admission("session", uuid4().hex)
+    pricing.prepare_native("session", owner, reserve_sequence=reserve)
+    assert await owner.publish_thread(binding) is None
+    reserve.assert_called_once_with("session")
+    server.post.assert_not_awaited()
+    assert not pricing._native_process_sequences
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_optional_native_publication_preserves_failures_and_cancellation(
+    native_producer, cancel: bool
+) -> None:
+    owner, binding, _ = native_producer
+    publish = AsyncMock(
+        side_effect=asyncio.CancelledError() if cancel else RuntimeError("offline")
+    )
+    owner.prepare_publisher(lambda: publish)
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await owner.publish_thread(binding)
+    else:
+        assert await owner.publish_thread(binding) is None
+    publish.assert_awaited_once_with(binding)
 
 
 @pytest.mark.parametrize("first_result", ["accepted", "timeout", "unsupported", "malformed"])

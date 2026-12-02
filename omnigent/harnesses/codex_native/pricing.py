@@ -8,7 +8,7 @@ import json
 import logging
 import shlex
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -20,6 +20,9 @@ if TYPE_CHECKING:
     from omnigent.onboarding.provider_config import ProviderEntry
 
 _logger = logging.getLogger(__name__)
+
+type NativeCodexPricingPublisher = Callable[[NativeCodexThreadPricing], Awaitable[str | None]]
+type NativeCodexPricingPreparer = Callable[[str, NativeCodexPricingOwner], None]
 
 
 def _provider_authority(value: object) -> bytes | None:
@@ -240,6 +243,7 @@ class NativeCodexPricingOwner:
     )
     _initial_process: _OwnedProcess = field(init=False, repr=False)
     _initial_candidate: NativeCodexPricingCandidate = field(init=False, repr=False)
+    _publisher: NativeCodexPricingPublisher | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._initial_process = self.process
@@ -257,6 +261,27 @@ class NativeCodexPricingOwner:
         """Fence new confirmations before asynchronous process teardown begins."""
         self._retired = True
         self._confirmations.clear()
+        self._publisher = None
+
+    def prepare_publisher(self, factory: Callable[[], NativeCodexPricingPublisher | None]) -> None:
+        """Reserve a publisher once for this process, including across reconnects."""
+        if self._live() and self._publisher is None:
+            self._publisher = factory()
+
+    async def publish_thread(self, binding: NativeCodexThreadPricing) -> str | None:
+        """Only the original live producer may use its session-bound publisher."""
+        if (
+            not self.is_current(binding)
+            or binding.usage_baseline is None
+            or self._publisher is None
+        ):
+            return None
+        try:
+            context_id = await self._publisher(binding)
+        except (RuntimeError, TypeError, ValueError):
+            _logger.warning("Native launch pricing unavailable; retaining legacy accounting")
+            return None
+        return context_id if self.is_current(binding) else None
 
     def note_fresh_thread(self, thread_id: str) -> None:
         """Only a controlled fresh launch proves zero, never an unrecognized resume."""

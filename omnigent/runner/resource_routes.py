@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.codex_native.pricing import NativeCodexPricingPreparer
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.terminals.registry import TerminalListEntry, TerminalRegistry
 
@@ -183,6 +184,7 @@ def register_resource_routes(
     resource_registry: SessionResourceRegistry,
     server_client: httpx.AsyncClient,
     terminal_registry: TerminalRegistry | None,
+    prepare_codex_pricing: NativeCodexPricingPreparer | None = None,
 ) -> ResourceRoutes:
     """Register the ``/v1/sessions/{id}/resources/...`` routes on *app*.
 
@@ -443,6 +445,7 @@ def register_resource_routes(
                 event_dispatcher=getattr(app.state, "runner_event_dispatcher", None),
                 ensure_comment_relay=_ensure_comment_relay_started,
                 rebind_bridge=_rebind_claude_bridge,
+                prepare_codex_pricing=prepare_codex_pricing,
             )
             _ensure_build: (
                 Callable[[NativeLaunchContext], Awaitable[NativeLaunchContext]] | None

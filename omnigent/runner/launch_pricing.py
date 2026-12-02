@@ -17,6 +17,7 @@ from omnigent.launch_pricing import HarnessInvocation, RuntimePricingReceipt
 if TYPE_CHECKING:
     from omnigent.harnesses.codex_native.pricing import (
         NativeCodexPricingOwner,
+        NativeCodexPricingPublisher,
         NativeCodexThreadPricing,
     )
 
@@ -136,6 +137,45 @@ class RunnerLaunchPricing:
             identity=invocation.identity,
         )
         return await self._context_for_invocation(session_id, connected)
+
+    def prepare_native(
+        self,
+        session_id: str,
+        owner: NativeCodexPricingOwner,
+        *,
+        reserve_sequence: Callable[[str], int | None],
+    ) -> None:
+        """Bind one process-order slot and the current session lifetime before model work."""
+        from omnigent.harnesses.codex_native.pricing import NativeCodexPricingOwner
+
+        lifetime = self._lifetimes.get(session_id)
+        if (
+            not isinstance(owner, NativeCodexPricingOwner)
+            or self._server_client is None
+            or self._admissions.get(session_id) is None
+            or lifetime is None
+        ):
+            return
+
+        def prepare() -> NativeCodexPricingPublisher | None:
+            process_sequence = reserve_sequence(session_id)
+            if (
+                type(process_sequence) is not int
+                or not 0 < process_sequence < 2**63
+                or process_sequence % 2**32
+            ):
+                return None
+
+            async def publish(binding: NativeCodexThreadPricing) -> str | None:
+                if self._lifetimes.get(session_id) is not lifetime:
+                    return None
+                return await self.context_for_native(
+                    session_id, owner, binding, process_sequence=process_sequence
+                )
+
+            return publish
+
+        owner.prepare_publisher(prepare)
 
     async def context_for_native(
         self,

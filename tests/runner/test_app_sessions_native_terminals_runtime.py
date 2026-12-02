@@ -497,6 +497,7 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
         "provider_profile",
         "codex_args_only",
         "app_server_version",
+        "preparation_failure",
     ),
     [
         pytest.param(
@@ -508,6 +509,7 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
             None,
             False,
             version if version is None else (0, 153, 1),
+            False,
             id=f"{version}-{'cancel' if cancel_launch else 'launch'}-"
             f"{'envelope' if use_envelope else 'legacy'}",
         )
@@ -529,10 +531,20 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
             "configured-workspace",
             False,
             (0, 153, 1),
+            False,
             id="configured-provider",
         ),
         pytest.param(
-            (0, 154, 0), [], True, False, True, None, True, (0, 154, 0), id="configured-codex-args"
+            (0, 154, 0),
+            [],
+            True,
+            False,
+            True,
+            None,
+            True,
+            (0, 154, 0),
+            False,
+            id="configured-codex-args",
         ),
         pytest.param(
             (0, 153, 1),
@@ -543,7 +555,20 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
             None,
             False,
             (0, 154, 0),
+            False,
             id="older-wrapper-newer-app-server",
+        ),
+        pytest.param(
+            (0, 154, 0),
+            [],
+            True,
+            False,
+            True,
+            None,
+            False,
+            (0, 154, 0),
+            True,
+            id="pricing-preparation-failure",
         ),
     ],
 )
@@ -560,6 +585,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     provider_profile: str | None,
     codex_args_only: bool,
     app_server_version: tuple[int, int, int] | None,
+    preparation_failure: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
@@ -694,6 +720,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         codex_path = "/opt/codex/bin/codex"
         # Known wrappers can differ; unknown versions retain the server's fallback.
         codex_cli_version = app_server_version
+        pricing_owner = object()
 
         def __init__(self) -> None:
             """:returns: None."""
@@ -720,6 +747,16 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             self.closed = True
 
     app_server = _FakeCodexAppServer()
+    prepared: list[tuple[str, object]] = []
+
+    def _prepare_pricing(sid: str, owner: Any) -> None:
+        assert app_server.started and not app_server.closed
+        assert sid == session_id and owner is app_server.pricing_owner
+        assert not preload_calls and not launched_specs
+        prepared.append((sid, owner))
+        if preparation_failure:
+            raise RuntimeError("pricing preparation failed")
+
     build_calls: list[dict[str, Any]] = []
     resolve_calls: list[dict[str, Any]] = []
     real_resolve_launch = codex_app_mod.resolve_native_codex_launch
@@ -869,6 +906,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         :returns: None.
         """
         assert relay_ready, "MCP relay must precede thread resume"
+        assert prepared == [(session_id, app_server.pricing_owner)]
         assert codex_native_bridge.read_bridge_state(bridge_dir) is None, (
             "stale bridge state must be cleared until the new app-server has "
             "loaded the resume thread"
@@ -951,18 +989,32 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     monkeypatch.setattr(orchestration, "_shutdown_session_router_async", stop_subagent_router)
     monkeypatch.setattr(orchestration, "_shutdown_session_turn_router_async", stop_turn_router)
 
+    async def launch() -> SessionResourceView:
+        return await _auto_create_codex_terminal(
+            session_id,
+            _FakeResourceRegistry(),  # type: ignore[arg-type]
+            lambda _sid, event: published_events.append(event),
+            agent_spec=agent_spec,
+            server_client=_SnapshotServerClient(),  # type: ignore[arg-type]
+            session_init=session_init,
+            ensure_comment_relay=_ensure_relay,
+            prepare_codex_pricing=_prepare_pricing,
+        )
+
     try:
+        if preparation_failure:
+            with pytest.raises(RuntimeError, match="pricing preparation failed"):
+                await launch()
+            assert app_server.closed and not retained_client.closed
+            assert prepared == [(session_id, app_server.pricing_owner)]
+            assert not preload_calls and not launched_specs and not forward_calls
+            assert session_id not in runner_app_mod._AUTO_CODEX_APP_SERVERS
+            stop_subagent_router.assert_awaited_once_with(session_id, subagent_router)
+            stop_turn_router.assert_awaited_once_with(session_id, turn_router)
+            return
         if cancel_launch or plan_rejected:
             with pytest.raises(RuntimeError if plan_rejected else asyncio.CancelledError):
-                await _auto_create_codex_terminal(
-                    session_id,
-                    _FakeResourceRegistry(),  # type: ignore[arg-type]
-                    lambda _sid, event: published_events.append(event),
-                    agent_spec=agent_spec,
-                    server_client=_SnapshotServerClient(),  # type: ignore[arg-type]
-                    session_init=session_init,
-                    ensure_comment_relay=_ensure_relay,
-                )
+                await launch()
             assert retained_client.closed is retain_subscription
             assert app_server.closed
             assert not forward_calls
@@ -977,15 +1029,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             if rotated:
                 assert not session_dir.exists()
             return
-        terminal_view = await _auto_create_codex_terminal(
-            session_id,
-            _FakeResourceRegistry(),  # type: ignore[arg-type]
-            lambda _sid, event: published_events.append(event),
-            agent_spec=agent_spec,
-            server_client=_SnapshotServerClient(),  # type: ignore[arg-type]
-            session_init=session_init,
-            ensure_comment_relay=_ensure_relay,
-        )
+        terminal_view = await launch()
         await asyncio.sleep(0)
         remembered_dir = orchestration._AUTO_CODEX_BRIDGE_DIRS.get(session_id)
     finally:
@@ -993,6 +1037,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
 
     assert terminal_view.id == "terminal_codex_main"
+    assert prepared == [(session_id, app_server.pricing_owner)]
     assert app_server.started is True
     expected_codex_home = codex_native_bridge.codex_home_for_bridge_dir(bridge_dir)
     assert app_server.codex_home == expected_codex_home

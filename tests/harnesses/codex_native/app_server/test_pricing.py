@@ -511,6 +511,8 @@ async def test_resume_seed_survives_replay_without_consuming_or_tagging_usage(
     resumed_owner, native_connection
 ) -> None:
     client, websocket = native_connection
+    publisher = AsyncMock(return_value="retained-context")
+    resumed_owner.prepare_publisher(lambda: publisher)
     initial = _usage_event("owned", (23, 7, 5), (1, 0, 1))
     initial["params"]["tokenUsage"]["total"]["cacheWriteInputTokens"] = 6
     batches = [
@@ -535,6 +537,8 @@ async def test_resume_seed_survives_replay_without_consuming_or_tagging_usage(
             client, "owned", {"threadId": "owned", "excludeTurns": True}, resumed_owner
         )
     first = resumed_owner.confirm_thread("owned", response)
+    publisher.assert_awaited_once_with(first)
+    assert publisher.await_args.args[0].usage_baseline is not None
     assert first.usage_baseline.as_report() == {
         "input_tokens": 23,
         "cache_read_input_tokens": 7,
@@ -545,6 +549,8 @@ async def test_resume_seed_survives_replay_without_consuming_or_tagging_usage(
         client, "owned", {"threadId": "owned", "excludeTurns": True}, resumed_owner
     )
     assert resumed_owner.confirm_thread("owned", response) == first
+    assert publisher.await_count == 2
+    assert all(call.args[0] is first for call in publisher.await_args_list)
     assert failed_observer.call_count == 1
     assert not client._event_observers
     assert [client._events.get_nowait()["params"]["threadId"] for _ in range(3)] == [
@@ -583,6 +589,8 @@ async def test_unproven_resume_seed_stays_unknown_after_a_later_fresh_claim(
     resumed_owner, native_connection, fault: str
 ) -> None:
     client, websocket = native_connection
+    publisher = AsyncMock()
+    resumed_owner.prepare_publisher(lambda: publisher)
     result = {
         "thread": {"id": "owned", "status": {"type": "idle"}},
         "modelProvider": "omnigent_provider",
@@ -621,6 +629,7 @@ async def test_unproven_resume_seed_stays_unknown_after_a_later_fresh_claim(
     assert resumed_owner._baselines["owned"] is None
     assert resumed_owner.begin_resume_usage("owned") is None
     assert not client._event_observers
+    publisher.assert_not_awaited()
 
 
 @pytest.mark.parametrize("change", ["exit", "retire", "process", "candidate"])
