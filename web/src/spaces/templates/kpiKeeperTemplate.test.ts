@@ -579,22 +579,23 @@ describe("kpi keeper template", () => {
   });
 
   it("writes ignore and dismiss straight to the change record", async () => {
-    let releaseIgnore!: () => void;
-    const ignoreGate = new Promise<void>((resolve) => {
-      releaseIgnore = resolve;
+    let releaseDismiss!: () => void;
+    const dismissGate = new Promise<void>((resolve) => {
+      releaseDismiss = resolve;
     });
-    const { load, writes, requests, ready, deliverActions } = startKeeper({
-      replaceHook: async (name, id, value, replace, options) => {
-        if (
-          name === "changes" &&
-          id === "r1" &&
-          (value as { status?: string }).status === "ignored"
-        ) {
-          await ignoreGate;
-        }
-        return replace(id, value, options);
-      },
-    });
+    const { load, writes, requests, failing, ready, collection, listeners, deliverActions } =
+      startKeeper({
+        replaceHook: async (name, id, value, replace, options) => {
+          if (
+            name === "changes" &&
+            id === "r2" &&
+            (value as { status?: string }).status === "dismissed"
+          ) {
+            await dismissGate;
+          }
+          return replace(id, value, options);
+        },
+      });
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       watches: { w1: WATCHING },
@@ -637,15 +638,44 @@ describe("kpi keeper template", () => {
     deliverActions([{ id: "a2", action: "investigate_change", status: "done" }]);
     await waitFor(() => expectDisabled("r2", "Dismiss", false));
     expectDisabled("r1", "Ignore", false);
+    // The first triage write fails; Retry appears while nothing has been written.
+    failing.changes = 1;
     button("Ignore")?.click();
-    await waitFor(() => expect(button("Dismiss")?.disabled).toBe(true));
-    // The deferred dismissal does not write while the sibling triage write is in flight.
-    button("Dismiss")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(writes).toHaveLength(0);
+    // A linked, unanswered task arrives: Retry must re-check the triage guards too.
+    const linked = await collection("tasks").create(
+      {
+        watch_id: "w1",
+        change_id: "r1",
+        title: "How should this change be triaged?",
+        kind: "investigate",
+        status: "needs_input",
+        ask: "Investigate this change, a known cause, or ignore it?",
+      },
+      { id: "t1" },
+    );
+    listeners.tasks?.({ status: "live", items: [linked], nextCursor: null } as never);
+    writes.splice(0); // the test's own task write is not the page's doing
+    await waitFor(() => expectDisabled("r1", "Ignore", true));
+    expectDisabled("r1", "Dismiss", true);
+    button("Retry")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answer or reject its open task first."),
+    );
     await new Promise((resolve) => {
       setTimeout(resolve, 50);
     });
     expect(writes).toHaveLength(0);
-    releaseIgnore();
+    // Resolving the task (not unlinking it) unblocks the retry, which then succeeds.
+    const skipped = await collection("tasks").replace("t1", {
+      ...(linked.value as Record<string, unknown>),
+      status: "skipped",
+    });
+    listeners.tasks?.({ status: "live", items: [skipped], nextCursor: null } as never);
+    writes.splice(0);
+    await waitFor(() => expectDisabled("r1", "Ignore", false));
+    button("Retry")?.click();
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0]).toMatchObject({
       collection: "changes",
@@ -653,10 +683,19 @@ describe("kpi keeper template", () => {
       value: { status: "ignored" },
     });
     expect(requests).toHaveLength(2); // only the two investigations were requested
+    // One triage write at a time: a pending dismissal keeps the sibling control off.
     const dismiss = [...document.querySelectorAll("button")].find(
       (candidate) => candidate.textContent?.trim() === "Dismiss",
     ) as HTMLButtonElement;
     dismiss.click();
+    // While the dismissal write is in flight the change's other control is locked.
+    await waitFor(() => expect(changeButton("r2", "Saving…")).toBeDefined());
+    expect(changeButton("r2", "Investigate")?.disabled).toBe(true);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    expect(writes).toHaveLength(1);
+    releaseDismiss();
     await waitFor(() => expect(writes).toHaveLength(2));
     expect(writes[1]).toMatchObject({
       collection: "changes",
@@ -757,10 +796,12 @@ describe("kpi keeper template", () => {
     expect(writes).toHaveLength(0);
     // The pending approval is retired first; then the dismissal goes through and
     // retires the question: it leaves Waiting on you and cannot be answered.
-    const skipped = await collection("tasks").replace("t1", {
-      ...WAITING_TASK,
-      status: "skipped",
-    });
+    const linked = (await collection("tasks").get("t1")) as {
+      value: Record<string, unknown> | undefined;
+    };
+    if (!linked.value) throw new Error("The linked task vanished.");
+    const skipped = await collection("tasks").replace("t1", { ...linked.value, status: "skipped" });
+    expect(skipped.value).toMatchObject({ change_id: "r1", status: "skipped" });
     listeners.tasks?.({ status: "live", items: [skipped], nextCursor: null } as never);
     await waitFor(() => expect(button("Dismiss")?.disabled).toBe(false));
     writes.splice(0); // the test's own skip write is not the page's doing
@@ -943,9 +984,11 @@ describe("kpi keeper template", () => {
     },
   );
 
-  it("keeps its polling within the space bridge's request budget", () => {
-    // Worst-case reads per rolling minute: every collection's first-page poll, each
-    // continuation walk's extra pages, and the action-progress watches.
+  it("keeps its steady-state polling within the space bridge's request budget", () => {
+    // Steady-state configuration guard, not a strict rolling-window maximum: it leaves
+    // out the immediate poll when a tracked watch is recreated and bursts that cross a
+    // minute boundary. Counts every collection's first-page poll, each continuation
+    // walk's extra pages, and the action-progress watches.
     const minute = 60000;
     const poll = /const POLL_INTERVAL_MS = \{([^}]*)\}/.exec(KPI_KEEPER_HTML)?.[1] ?? "";
     const intervals = Object.fromEntries(
@@ -958,12 +1001,36 @@ describe("kpi keeper template", () => {
     const firstPages = Object.values(intervals).reduce((sum, ms) => sum + minute / ms, 0);
     const walks = Object.keys(intervals).length * (minute / walkEveryMs) * extraPages;
     // Action progress: one general watch plus tracked batches of at most 20 IDs each
-    // (modeled at up to 40 open actions), all at the kit's polling interval.
-    const progressInterval = Number(/intervalMs: (\d+)/.exec(SPACE_INTERACTION_HELPERS)?.[1]);
+    // (modeled at up to 40 open actions). Take the fastest interval the kit declares
+    // for any progress watch, so a quicker general watch cannot be missed.
+    const progressInterval = Math.min(
+      ...[...SPACE_INTERACTION_HELPERS.matchAll(/intervalMs: (\d+)/g)].map((match) =>
+        Number(match[1]),
+      ),
+    );
     const progress = (1 + Math.ceil(40 / 20)) * (minute / progressInterval);
     expect(Math.round(firstPages + walks + progress)).toBeLessThanOrEqual(180);
     // The watched KPI itself keeps the fastest first-page poll.
     expect(intervals.watches).toBe(Math.min(...Object.values(intervals)));
+  });
+
+  it("offers investigation only on a running, owned watch", async () => {
+    const { load, listeners, ready, collection } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: { ...WATCHING, stage: "paused" } }, changes: { r1: NEW_CHANGE } });
+    await waitFor(() => expect(button("Investigate")).toBeDefined());
+    expect(button("Investigate")?.disabled).toBe(true);
+    expect(document.body.textContent).toContain("Resume the watch to investigate.");
+    const paused = await collection("watches").replace("w1", WATCHING);
+    listeners.watches?.({ status: "live", items: [paused], nextCursor: null } as never);
+    await waitFor(() => expect(button("Investigate")?.disabled).toBe(false));
+    const copied = await collection("watches").replace("w1", {
+      ...WATCHING,
+      owner_space_id: "source-space",
+    });
+    listeners.watches?.({ status: "live", items: [copied], nextCursor: null } as never);
+    await waitFor(() => expect(button("Investigate")?.disabled).toBe(true));
+    expect(document.body.textContent).toContain("Resume the watch to investigate.");
   });
 
   it("shows an example watch in a template preview, with its controls off", async () => {
@@ -1090,6 +1157,12 @@ describe("kpi keeper revision", () => {
           max: 50,
         }),
         expect.objectContaining({
+          name: "retained_tasks",
+          kind: "max_records",
+          collection: "tasks",
+          max: 100,
+        }),
+        expect.objectContaining({
           name: "open_suggestions",
           kind: "max_records",
           collection: "suggestions",
@@ -1200,6 +1273,7 @@ describe("kpi keeper revision", () => {
       /Merging, deploying, rolling back, changing a feature flag[^.]*`needs_approval`/,
     );
     expect(investigating).toMatch(/never mark a change `ignored` or `dismissed` yourself/i);
+    expect(investigating).toMatch(/never leave it `investigating` without a worker/);
     expect(guide).toMatch(/never fabricate or estimate a point/);
     expect(guide).toMatch(/candidate causes found in the correlation window/);
     const investigate = KPI_KEEPER_REVISION.actions?.find(
@@ -1213,6 +1287,10 @@ describe("kpi keeper revision", () => {
     expect(text).toMatch(/The loop creates the worker session with sys_session_create/);
     expect(text).toMatch(/investigates read-only/);
     expect(text).toMatch(/owner-to-loop-to-worker route of respond_to_task/);
+    expect(text).toMatch(
+      /If the relay cannot be delivered[^.]*return the\s+change to `new`[^.]*Resume the watch/,
+    );
+    expect(text).toMatch(/never leave it `investigating` without a worker/);
     expect(text).toMatch(/fix pull request is allowed/);
     expect(text).toMatch(/changing shared, staging or production systems need a/);
     expect(text).toMatch(/`needs_approval` task/);
