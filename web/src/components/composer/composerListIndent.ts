@@ -89,6 +89,43 @@ function followingMarker(marker: string): string {
   return isOrderedMarker(marker) ? `${Number.parseInt(marker, 10) + 1}${marker.at(-1)}` : marker;
 }
 
+interface CodeRange {
+  start: number;
+  end: number;
+  /** The content column of the list item holding the code. */
+  containerColumn: number;
+}
+
+/** The code blocks inside *item*, whose prefix in *value* is *prefix*. */
+function codeRangesWithin(value: string, item: MarkdownNode, prefix: ListItemPrefix): CodeRange[] {
+  const ranges: CodeRange[] = [];
+  const visit = (node: MarkdownNode, containerColumn: number) => {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (node.type === "code" && start !== undefined && end !== undefined) {
+      ranges.push({ start, end, containerColumn });
+      return;
+    }
+    for (const child of node.children ?? []) {
+      const column =
+        child.type === "listItem"
+          ? (linePrefix(value, child)?.contentColumn ?? containerColumn)
+          : containerColumn;
+      visit(child, column);
+    }
+  };
+  visit(item, prefix.contentColumn);
+  return ranges;
+}
+
+/** The leading whitespace of *line* up to *column*, the indentation its list containers own. */
+function structuralIndent(line: string, column: number): string {
+  const indent = leadingWhitespace(line);
+  let length = 0;
+  while (length < indent.length && columnAfter(indent.slice(0, length)) < column) length += 1;
+  return indent.slice(0, length);
+}
+
 /** The list item whose marker starts at *offset*, with its list and that list's parent. */
 function listItemAt(root: MarkdownNode, offset: number): PlacedListItem | null {
   const visit = (node: MarkdownNode, parent: MarkdownNode): PlacedListItem | null => {
@@ -194,12 +231,20 @@ export function composerListIndentEdit(
   const rewritten = listItemPrefix(prefix + line.slice(item.prefixLength))!;
   const columnShift = rewritten.contentColumn - item.contentColumn;
   const minimumColumn = prefix.length - prefix.trimStart().length + 1;
+  const codeRanges = codeRangesWithin(parsed, placed.item, item);
+  let bodyLineStart = lineEnd + 1 + placeholder.length;
   const body = value
     .slice(lineEnd + 1, bodyEnd)
     .split("\n")
     .map((bodyLine) => {
+      const offset = bodyLineStart;
+      bodyLineStart += bodyLine.length + 1;
       if (!bodyLine.trim()) return bodyLine;
-      const indent = leadingWhitespace(bodyLine);
+      // In code, only the lists' indentation moves; the whitespace after it is code.
+      const code = codeRanges.find((range) => offset > range.start && offset < range.end);
+      const indent = code
+        ? structuralIndent(bodyLine, code.containerColumn)
+        : leadingWhitespace(bodyLine);
       const column = Math.max(minimumColumn, columnAfter(indent) + columnShift);
       return " ".repeat(column) + bodyLine.slice(indent.length);
     });

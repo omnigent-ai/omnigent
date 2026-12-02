@@ -44,6 +44,16 @@ describe("composerListIndentEdit", () => {
       "  - a\n    - b|\n\n      more\n\nnext",
     ],
     ["numbered item whose marker narrows", "1. a\n10. b|\n    - c", "1. a\n   1. b|\n      - c"],
+    [
+      "item with code, keeping the code's tabs",
+      "- a\n- b|\n  ```make\n  all:\n  \techo hi\n  ```",
+      "- a\n  - b|\n    ```make\n    all:\n    \techo hi\n    ```",
+    ],
+    [
+      "item whose child holds code",
+      "- a\n- b|\n  - c\n    ```\n    \tx\n    ```",
+      "- a\n  - b|\n    - c\n      ```\n      \tx\n      ```",
+    ],
   ])("nests a %s", (_case, draft, expected) => {
     expect(press(draft)).toBe(expected);
   });
@@ -69,6 +79,11 @@ describe("composerListIndentEdit", () => {
     ["a bullet into a numbered parent list", "1. a\n   - b|", "1. a\n2. b|"],
     ["tab-indented item", "- a\n\t- b|", "- a\n- b|"],
     ["blank item under a paragraph", "  - a\n    - |", "  - a\n  - |"],
+    [
+      "item with code, keeping the code's tabs",
+      "- a\n  - b|\n    ```make\n    all:\n    \techo hi\n    ```",
+      "- a\n- b|\n  ```make\n  all:\n  \techo hi\n  ```",
+    ],
     [
       "item with its children",
       "  - a\n    - b|\n      - c\n  - d",

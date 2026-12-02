@@ -1,3 +1,5 @@
+import { undo } from "@codemirror/commands";
+import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -47,11 +49,13 @@ function Harness({
   initial = "",
   dictating = false,
   autoFocus = false,
+  lock,
 }: {
   engine: ComposerInputEngine;
   initial?: string;
   dictating?: boolean;
   autoFocus?: boolean;
+  lock?: "readOnly" | "disabled";
 }) {
   const [value, setValue] = useState(initial);
   return (
@@ -63,6 +67,7 @@ function Harness({
         "aria-label": "Message the agent",
         value,
         autoFocus,
+        ...(lock ? { [lock]: true } : {}),
         onChange: (event) => setValue(event.currentTarget.value),
       }}
       actions={{ leading: null, trailing: null }}
@@ -624,4 +629,37 @@ describe("list indentation on each engine", () => {
       expect(target.selectionStart).toBe(draft.length);
     },
   );
+
+  it.each([
+    ["textarea", "readOnly"],
+    ["textarea", "disabled"],
+    ["codemirror", "readOnly"],
+    ["codemirror", "disabled"],
+  ] as const)("leaves Tab to the browser in a %s that is %s", async (engine, lock) => {
+    await loadedCodeMirror();
+    const draft = "  - blah\n  - child";
+    render(<Harness engine={engine} initial={draft} lock={lock} />);
+    const input = composerInput();
+    expect(engineOf(input)).toBe(engine);
+    const target = composerTargetOf(input)!;
+    act(() => target.setSelectionRange(draft.length, draft.length));
+
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
+    expect(target.value).toBe(draft);
+    expect(target.selectionStart).toBe(draft.length);
+  });
+
+  it("undoes a CodeMirror indent that moves an item's children in one step", async () => {
+    await loadedCodeMirror();
+    const draft = "- a\n- b\n  - c";
+    render(<Harness engine="codemirror" initial={draft} />);
+    const input = composerInput();
+    const target = composerTargetOf(input)!;
+    act(() => target.setSelectionRange(7, 7));
+
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
+    expect(target.value).toBe("- a\n  - b\n    - c");
+    act(() => void undo(EditorView.findFromDOM(input)!));
+    expect(target.value).toBe(draft);
+  });
 });

@@ -352,7 +352,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   item's own nested lines move with it, and the caret and focus stay put. Tab
   on a list's first item, Shift+Tab on a top-level item, and either key outside
   a list (including list-like lines in code) keep their usual meaning (focus,
-  or the permission-mode step). An open slash or "@" menu takes Tab first.
+  or the permission-mode step). An open slash or "@" menu takes Tab first. A
+  question card's custom answer shares the composer's list handling, including
+  indentation.
 - `focus-hotkey`: Ctrl+Shift+L focuses the in-session message box from anywhere
   in the session view (not on mobile).
 - `new-session-hotkey`: ⌘+Shift+O on macOS or Ctrl+Shift+O on Windows/Linux
@@ -734,7 +736,8 @@ and show as plain `@name` text, not as pills. It also shows the session's host,
 permission mode (switchable by the owner), and the same model and effort picker as
 the full-screen composer, which changes only that session (Smart Routing too, where
 eligible). Shift+Tab in the cell's composer steps that session's mode too, even with
-the "@" picker open; side chats and subagent tabs keep Shift+Tab for focus.
+the "@" picker open, unless it outdents a nested list item; side chats and subagent
+tabs keep Shift+Tab for focus.
 Switch the host from the cell's host menu when you can edit the session. The model picker
 is hidden along with the composer for a viewer who can't edit the session. It is
 inert while the session is unreachable or structurally read-only, such as a Claude
@@ -1152,7 +1155,7 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_submit_with_mod_enter_persists_and_is_the_only_send_gesture`,
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`
 - **`list-formatting`, both composers:** browser-level coverage for
-  indentation only, in
+  indentation in the existing-session chat composer only, in
   `tests/browser_ui/chat/test_composer_list_indent.py` (Tab off a list moves
   focus; Tab nests, Shift+Tab outdents, and the sent text keeps the nesting).
   Otherwise the list cases in `web/src/components/composer/ChatComposer.test.tsx`
