@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -49,6 +51,7 @@ from omnigent.entities.conversation import (
     ResourceEventData,
     SlashCommandData,
 )
+from tests.budgets import budget
 
 
 @pytest.fixture(autouse=True)
@@ -669,6 +672,15 @@ def test_migration_head_is_shared_across_database_uris(
         return load(script)
 
     monkeypatch.setattr(ScriptDirectory, "get_current_head", count_load)
+
+    callers_ready = Barrier(8, timeout=budget(10.0))
+
+    def read_head(index: int) -> str:
+        callers_ready.wait()
+        return _get_head_db_revision(f"sqlite:///concurrent-{index}.db")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(read_head, range(8))) == ["shared_head"] * 8
 
     assert _get_head_db_revision("sqlite:///first.db") == "shared_head"
     config.set_main_option("script_location", str(location / ".." / location.name))

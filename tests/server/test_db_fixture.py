@@ -49,8 +49,11 @@ def released_store_checks() -> Iterator[list[weakref.ReferenceType[object]]]:
 def test_database_teardown_releases_cached_store(
     released_store_checks: list[weakref.ReferenceType[object]],
     db_uri: str,
+    _worker_db_uri: str,
     cached_store_module: ModuleType,
 ) -> None:
+    if _worker_db_uri:
+        pytest.skip("External database caches are released at worker teardown.")
     store = _open_cached_store(cached_store_module, db_uri)
     released_store_checks.append(weakref.ref(store))
 
