@@ -568,6 +568,7 @@ const PAGE_SCRIPT = `
   // A request with an unknown outcome must be resolved using its original operation ID.
   const unresolved = new Map();
   const unresolvedTargets = new Map();
+  const unresolvedRequests = new Map();
   const unresolvedAnswers = new Map();
   const errs = new Map();
   const drafts = {};
@@ -585,7 +586,7 @@ const PAGE_SCRIPT = `
   }
 
   function setLocal(name, doc) { fresh.set(name + "/" + doc.id, { doc, until: Date.now() + 15000 }); live[name].set(doc.id, doc); if (name === "climbs") invalidatePreStartRetries(live.climbs); scheduleRender(); }
-  function setDeleted(name, id) { fresh.set(name + "/" + id, { doc: null, until: Date.now() + 15000 }); live[name].delete(id); if (name === "climbs") invalidatePreStartRetries(live.climbs); scheduleRender(); }
+  function setDeleted(name, id) { fresh.set(name + "/" + id, { doc: null, until: Date.now() + 15000 }); live[name].delete(id); if (name === "climbs") { retireObservedTarget(id); invalidatePreStartRetries(live.climbs); } scheduleRender(); }
 
   function applySnapshot(name, items, complete) {
     const known = Object.fromEntries(live[name]);
@@ -600,7 +601,7 @@ const PAGE_SCRIPT = `
       const inc = map.get(id);
       if (!inc || inc.updatedAt < f.doc.updatedAt) map.set(id, f.doc);
     }
-    if (name === "climbs") invalidatePreStartRetries(map);
+    if (name === "climbs") { for (const id of map.keys()) retireObservedTarget(id); invalidatePreStartRetries(map); }
     if (name === "tasks") {
       for (const [id, sent] of sentAnswers) {
         const d = map.get(id);
@@ -644,6 +645,32 @@ const PAGE_SCRIPT = `
       trackWatches.push(client.agent.watch((s) => mergeActions(s.items), { actionIds: tracked.slice(i, i + 20), intervalMs: 2500 }));
     }
   }
+  function stableParams(value) {
+    if (Array.isArray(value)) return value.map(stableParams);
+    if (!value || typeof value !== "object") return value;
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, stableParams(value[key])]));
+  }
+  function reconcileUnresolved(items) {
+    let changed = false;
+    for (const [key, request] of unresolvedRequests) {
+      const current = theClimb();
+      if (!current || current.id !== request.binding.targetId || (current.createdAt || null) !== request.binding.createdAt) continue;
+      const match = (items || []).some((item) => {
+        const at = Date.parse(item.requestedAt || item.requested_at || "");
+        const itemParams = item.params || {};
+        // New requests have a unique ID; legacy requests require a post-send timestamp.
+        const sameId = request.requestId ? itemParams.request_id === request.requestId : !itemParams.request_id && isFinite(at) && at >= request.startedAt;
+        return ["done", "failed", "cancelled", "finished_unreported", "interrupted"].includes(item.status)
+          && item.action === request.name && sameId && !request.seen.has(item.id)
+          && JSON.stringify(stableParams(itemParams)) === request.params;
+      });
+      if (!match) continue;
+      unresolved.delete(key); unresolvedTargets.delete(key); unresolvedRequests.delete(key);
+      errs.set(key, { message: "The earlier request finished. Review the current plan before continuing." });
+      changed = true;
+    }
+    return changed;
+  }
   function mergeActions(items) {
     let changed = false, finished = false;
     for (const it of items || []) {
@@ -663,6 +690,7 @@ const PAGE_SCRIPT = `
       if (index !== -1) recent.splice(index, 1);
     }
     if (finished) watchTracked();
+    if (reconcileUnresolved(items)) changed = true;
     if (changed) scheduleRender();
   }
   try { client.agent.watch((s) => mergeActions(s.items), { intervalMs: 4000 }); } catch (_) {}
@@ -736,6 +764,8 @@ const PAGE_SCRIPT = `
     }
     const binding = preStart ? originalBinding || preStartBinding(key, theClimb()) : null;
     const targetId = binding && binding.targetId;
+    if (preStart && !retrying) params = Object.assign({}, params, { request_id: randomId("request") });
+    const attempt = preStart ? unresolvedRequests.get(key) || { name, params: JSON.stringify(stableParams(params)), requestId: params.request_id || null, startedAt: Date.now(), seen: new Set(actions.keys()), binding } : null;
     busy.add(lock); errs.delete(key); scheduleRender();
     let receipt;
     try {
@@ -743,7 +773,7 @@ const PAGE_SCRIPT = `
       actions.set(receipt.actionId, { id: receipt.actionId, status: "pending", action: name, params, summary: null, sessionIds: [] });
       track(receipt.actionId);
       if (pending && (!answer || pending.get(key)?.question === question)) pending.delete(key);
-      if (preStart) unresolvedTargets.delete(key);
+      if (preStart) { unresolvedTargets.delete(key); unresolvedRequests.delete(key); }
     } catch (error) {
       const current = answer && live.tasks.get(params.task_id);
       if (answer && (!current || taskQuestion(current.value) !== question)) { questionChanged(params.task_id, question); return null; }
@@ -756,14 +786,18 @@ const PAGE_SCRIPT = `
       if (uncertain) {
         pending.set(key, answer ? { taskId: params.task_id, question, operationId: operationId || null } : operationId || null);
         if (preStart && !unresolvedTargets.has(key)) unresolvedTargets.set(key, targetId);
+        if (preStart && !unresolvedRequests.has(key)) unresolvedRequests.set(key, attempt);
       }
       const next = preStart ? "discarding the target" : "answering this task again";
       const message = uncertain ? "The request may have been accepted. " + (operationId ? "Retry to check its outcome before " + next + "." : "Its outcome cannot be verified here; check action progress before leaving.") : isGate(error) ? msg(error) : "Could not send the request: " + msg(error);
       errs.set(key, { question, binding, gate: isGate(error), message, retry: !uncertain || operationId ? () => act(key, name, params, operationId, onAccepted, true, question, binding) : null });
-      if (preStart) invalidatePreStartRetries(live.climbs);
+      if (preStart) {
+        invalidatePreStartRetries(live.climbs);
+        if (reconcileUnresolved([...actions.values()])) scheduleRender();
+      }
       return null;
     } finally { busy.delete(lock); scheduleRender(); }
-    if (onAccepted) await onAccepted();
+    if (onAccepted && (!preStart || samePreStartBinding(key, binding, theClimb()))) await onAccepted();
     return receipt;
   }
   async function run(key, fn, prefix, lock, question) {
@@ -781,15 +815,29 @@ const PAGE_SCRIPT = `
     }
     finally { busy.delete(lock); scheduleRender(); }
   }
+  function retireObservedTarget(id) {
+    for (const key of Object.keys(pendingCreates)) {
+      const pending = pendingCreates[key];
+      if ((key === "own" || key.startsWith("pick:")) && pending.id === id) {
+        pending.observed = true;
+        delete pendingCreates[key];
+        errs.delete(key);
+      }
+    }
+  }
   // A retry must reuse the exact request if the earlier create might have landed.
   async function createPending(name, key) {
     const pending = pendingCreates[key];
     try {
-      const doc = await cols[name].create(pending.value, { idempotencyKey: pending.id });
-      delete pendingCreates[key];
+      const options = { idempotencyKey: pending.id };
+      if (name === "climbs") options.id = pending.id;
+      const doc = await cols[name].create(pending.value, options);
+      if (pending.observed) return null;
+      if (pendingCreates[key] === pending) delete pendingCreates[key];
       return doc;
     } catch (error) {
-      if (!pending.uncertain && definitelyRejected(error)) delete pendingCreates[key];
+      if (pending.observed) return null;
+      if (!pending.uncertain && definitelyRejected(error) && pendingCreates[key] === pending) delete pendingCreates[key];
       else {
         pending.uncertain = true;
         throw new Error("The earlier create may have succeeded. Retry to check the earlier request first. " + msg(error));
@@ -899,6 +947,44 @@ const PAGE_SCRIPT = `
   const primaryOf = (c) => { const all = mine("series", c); return all.find((s) => s.value.role === "primary") || all[0] || null; };
   function taskQuestion(value) {
     return JSON.stringify([value.status, value.title || "", value.kind || "", value.ask || "", value.detail || "", value.options || [], value.asked_at || ""]);
+  }
+  function questionDigest(value) {
+    const input = unescape(encodeURIComponent(value));
+    const length = Math.ceil((input.length + 9) / 64) * 64;
+    const bytes = new Uint8Array(length);
+    for (let i = 0; i < input.length; i++) bytes[i] = input.charCodeAt(i);
+    bytes[input.length] = 128;
+    const bits = input.length * 8;
+    for (let i = 0; i < 8; i++) bytes[length - 1 - i] = Math.floor(bits / Math.pow(256, i)) & 255;
+    const k = [
+      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+    ];
+    const state = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+    for (let offset = 0; offset < length; offset += 64) {
+      const words = new Uint32Array(64);
+      for (let i = 0; i < 16; i++) { const at = offset + i * 4; words[i] = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; }
+      for (let i = 16; i < 64; i++) {
+        const x = words[i - 15], y = words[i - 2];
+        words[i] = (words[i - 16] + (rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3)) + words[i - 7] + (rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10))) >>> 0;
+      }
+      let [a,b,c,d,e,f,g,h] = state;
+      for (let i = 0; i < 64; i++) {
+        const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + words[i]) >>> 0;
+        const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      const next = [a,b,c,d,e,f,g,h];
+      for (let i = 0; i < 8; i++) state[i] = (state[i] + next[i]) >>> 0;
+    }
+    return state.map((part) => part.toString(16).padStart(8, "0")).join("");
   }
   function answerLock(key, question) { return key + ":" + question; }
   function answerOf(t) { const sent = sentAnswers.get(t.id); return sent && sent.question === taskQuestion(t.value) ? sent.response : null; }
@@ -1062,9 +1148,10 @@ const PAGE_SCRIPT = `
         const desc = (drafts["own-desc"] || "").trim();
         if (desc) value.description = desc;
       }
-      if (!pendingCreates[key]) pendingCreates[key] = { value: JSON.parse(JSON.stringify(value)), id: "pick-" + Math.random().toString(36).slice(2) };
+      if (!pendingCreates[key]) pendingCreates[key] = { value: JSON.parse(JSON.stringify(value)), id: randomId("pick") };
       value = pendingCreates[key].value;
       const doc = await createPending("climbs", key);
+      if (!doc) return;
       setLocal("climbs", doc);
       if (!sugg) {
         if ((drafts["own-title"] || "").trim() === value.title) drafts["own-title"] = "";
@@ -1090,6 +1177,18 @@ const PAGE_SCRIPT = `
       h("div", { class: "sugg-list" }, open.concat(tried, picked).map(suggestionCard)),
     ];
   }
+  async function hasClimb() {
+    let cursor = null;
+    const seen = new Set();
+    for (let pages = 0; pages < 10; pages++) {
+      const page = await cols.climbs.list(cursor ? { limit: 1, cursor } : { limit: 1 });
+      if ((page.items || []).length) return true;
+      if (!page.nextCursor) return false;
+      if (seen.has(page.nextCursor)) throw new Error("Could not verify whether a target exists. Try again.");
+      seen.add(page.nextCursor); cursor = page.nextCursor;
+    }
+    throw new Error("Could not verify whether a target exists. Try again.");
+  }
   function suggestionCard(s) {
     const v = s.value, key = "pick:" + s.id, dkey = "dis:" + s.id;
     const picking = busy.has("own") || [...busy].some((k) => k.startsWith("pick:")) || targetCreatePending() || suggestionRecoveryBusy();
@@ -1099,8 +1198,7 @@ const PAGE_SCRIPT = `
     const offerAgain = () => {
       if (targetCreatePending() || suggestionRecoveryBusy() || busy.has("own") || [...busy].some((key) => key.startsWith("pick:"))) return;
       return run(offerKey, async () => {
-        const current = await cols.climbs.list({ limit: 1 });
-        if ((current.items || []).length) throw new Error("A target already exists; reopen it before changing this suggestion.");
+        if (await hasClimb()) throw new Error("A target already exists; reopen it before changing this suggestion.");
         if (targetCreatePending() || busy.has("own") || [...busy].some((key) => key.startsWith("pick:"))) throw new Error("Wait for the target request to finish first.");
         await mutate("suggestions", s.id, (x) => { if (x.status !== "picked") return null; x.status = "saved"; x.updated_at = nowIso(); return x; });
       });
@@ -1274,8 +1372,7 @@ const PAGE_SCRIPT = `
         await cols.climbs.delete(c.id, { ifVersion: cur.version });
       } else if (!attempted) throw new Error("This target was already deleted.");
       setDeleted("climbs", c.id);
-      const remaining = await cols.climbs.list({ limit: 1 });
-      if ((remaining.items || []).length) throw new Error("Another target exists; its suggestions were left alone.");
+      if (await hasClimb()) throw new Error("Another target exists; its suggestions were left alone.");
       for (const s of [...live.suggestions.values()]) {
         if (s.value.status !== "picked") continue;
         await mutate("suggestions", s.id, (x) => { if (x.status !== "picked") return null; x.status = status; x.updated_at = nowIso(); return x; });
@@ -1446,10 +1543,10 @@ const PAGE_SCRIPT = `
     const first = document.getElementById(v.status === "needs_approval" ? "approve-" + t.id : (v.options || []).length ? "opt-" + t.id + "-0" : "resp-" + t.id);
     if (first && !first.disabled) first.focus({ preventScroll: true });
   }
-  function newAnswerId() {
+  function randomId(prefix) {
     const bytes = new Uint8Array(16);
     document.defaultView.crypto.getRandomValues(bytes);
-    return "answer-" + Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return prefix + "-" + Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
   }
   function sameAnswer(existing, response) {
     return existing.answer_id ? existing.answer_id === response.answer_id : existing.decision === response.decision && (existing.text || "") === response.text;
@@ -1468,10 +1565,10 @@ const PAGE_SCRIPT = `
   async function respondTask(t, decision, text) {
     const key = "resp:" + t.id;
     const question = taskQuestion(t.value);
-    const response = { decision, text: text || "", answer_id: newAnswerId(), at: nowIso() };
+    const response = { decision, text: text || "", answer_id: randomId("answer"), at: nowIso() };
     const by = viewerName(); if (by) response.by = by;
     // Request first (the host accepts an action only right after the click), then record the answer.
-    await act(key + ":a", "respond_to_task", { task_id: t.id, decision, text: text || "", asked_at: t.value.asked_at || "", answer_id: response.answer_id }, undefined, async () => {
+    await act(key + ":a", "respond_to_task", { task_id: t.id, decision, text: text || "", asked_at: t.value.asked_at || "", answer_id: response.answer_id, question: questionDigest(question) }, undefined, async () => {
       const current = live.tasks.get(t.id);
       if (current && adoptAnswer(t, question, response, current)) return;
       if (!current || taskQuestion(current.value) !== question) { questionChanged(t.id, question); return; }
@@ -1693,7 +1790,7 @@ const PAGE_SCRIPT = `
         if (!pendingCreates[createKey]) {
           const title = (drafts["hyp-new"] || "").trim();
           if (!title) throw new Error("Describe the idea first.");
-          pendingCreates[createKey] = { value: { climb_id: c.id, title, status: "proposed", source: "user", order: Date.now(), updated_at: nowIso() }, id: "hyp-" + Math.random().toString(36).slice(2) };
+          pendingCreates[createKey] = { value: { climb_id: c.id, title, status: "proposed", source: "user", order: Date.now(), updated_at: nowIso() }, id: randomId("hyp") };
         }
         const pending = pendingCreates[createKey];
         const doc = await createPending("hypotheses", createKey);
@@ -1777,7 +1874,7 @@ ${PAGE_BODY}
 export const HILL_CLIMBER_GUIDE = [
   "# Hill climber",
   "",
-  "Each Hill climber space works on exactly one hill climb: one target metric, pushed in its good direction by trying changes and keeping the ones that help. For another target, the person creates another space from the Hill climber template. Keep this one about its target.",
+  "Each Hill climber works on one target metric, trying changes and keeping wins. Create another Hill climber for a different target.",
   "",
   "## Single-owner climb",
   "",
@@ -1819,7 +1916,7 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "## Waiting on the person",
   "",
-  'A task with status `needs_approval`, `needs_input`, or `blocked` and no `response` shows in the page\'s highlighted "Waiting on you" panel, and a `planned` climb shows "Plan waiting for your go". Fill `ask` (Markdown: exactly what you will do, the question, or what is blocked and how to unblock it). For `needs_input` and `blocked`, give up to 8 `options` such as nudging someone, proceeding another approved way, or skipping; the person can also type free text. Set `asked_at` to a new ISO 8601 UTC timestamp whenever writing a new `ask` or `options`, changing the title, kind or detail of a waiting question, moving a task into `needs_approval`, `needs_input` or `blocked`, or removing `response` to ask again; use a distinct timestamp for each question. When they answer, the page requests `respond_to_task` with a unique `answer_id`, then conditionally writes `response` (`{decision: approve|reject|answer, text, answer_id, at, by}`). Before forwarding or acting, read the task and, if it still waits and has no response, write this response via sys_space_records with `if_version` (SDK `ifVersion`); on conflict, re-read and check again. Act only when nonempty `response.answer_id` equals `params.answer_id`, or when a legacy response has no `answer_id` and its decision and text match. If another answer won, do not forward or act. Repeated delivery after the task moved on is a no-op. Move the task on once you act (status `todo`, `running`, `skipped`, ...). To ask again on the same task, remove `response` first, or create a new task.',
+  'A task with status `needs_approval`, `needs_input`, or `blocked` and no `response` shows in the page\'s highlighted "Waiting on you" panel, and a `planned` climb shows "Plan waiting for your go". Fill `ask` (Markdown: exactly what you will do, the question, or what is blocked and how to unblock it). For `needs_input` and `blocked`, give up to 8 `options` such as nudging someone, proceeding another approved way, or skipping; the person can also type free text. Set `asked_at` to a new ISO 8601 UTC timestamp whenever writing a new `ask` or `options`, changing the title, kind or detail of a waiting question, moving a task into `needs_approval`, `needs_input` or `blocked`, or removing `response` to ask again; use a distinct timestamp for each question. For question identity, compute the SHA-256 lowercase hex digest of UTF-8 `JSON.stringify([status, title || "", kind || "", ask || "", detail || "", options || [], asked_at || ""])`, using compact JSON and unescaped Unicode. Reject an answer if only one `asked_at` is present, if both present timestamps differ, if a supplied `question` digest differs, or if both timestamps are absent and the digest is absent or differs. The loop and worker repeat this check before acting. When they answer, the page requests `respond_to_task` with a unique `answer_id`, then conditionally writes `response` (`{decision: approve|reject|answer, text, answer_id, at, by}`). Before forwarding or acting, read the task and, if it still waits and has no response, write this response via sys_space_records with `if_version` (SDK `ifVersion`); on conflict, re-read and check again. Act only when nonempty `response.answer_id` equals `params.answer_id`, or when a legacy response has no `answer_id` and its decision and text match. If another answer won, do not forward or act. Repeated delivery after the task moved on is a no-op. Move the task on once you act (status `todo`, `running`, `skipped`, ...). To ask again on the same task, remove `response` first, or create a new task.',
   "",
   "## Running the climb",
   "",
@@ -1980,11 +2077,11 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         "new ones and set stage `planned`. params.context is extra information from the person: take it " +
         "into account and add a `feedback` entry (kind `agent`) saying what it changed. Summary: the verdict " +
         "in one sentence, plus the plan's summary or the main blocker. Split the investigation across " +
-        "subagents when that is faster.",
+        "subagents when that is faster. Ignore params.request_id; it identifies the request.",
       params: {
         type: "object",
         additionalProperties: false,
-        properties: { context: text(4000) },
+        properties: { context: text(4000), request_id: id(100) },
       },
     },
     {
@@ -1994,12 +2091,12 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         "Revise `plan` (increment its revision), and `metric`, `feasibility` and the proposed `hypotheses` " +
         "as needed. Keep stage `planned`, or set `not_feasible` with reasons if the feedback shows it cannot " +
         "be done. Append a `feedback` entry of kind `agent` that says briefly what changed. Do not start " +
-        "climbing. Summary: what changed.",
+        "climbing. Summary: what changed. Ignore params.request_id; it identifies the request.",
       params: {
         type: "object",
         additionalProperties: false,
         required: ["feedback"],
-        properties: { feedback: text(4000) },
+        properties: { feedback: text(4000), request_id: id(100) },
       },
     },
     {
@@ -2024,12 +2121,13 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         "is reviewed, merged, rolled out and measured where the metric lives, as the guide's \"Shipping a " +
         'win" section says; the loop drives it there and asks the person when it needs them. Run independent hypotheses in ' +
         "parallel through subagents or child sessions whenever you can, as the guide's \"Working in " +
-        'parallel" section says. Summary: what the loop does first.',
+        'parallel" section says. Summary: what the loop does first. Ignore params.request_id.',
       params: {
         type: "object",
         additionalProperties: false,
         properties: {
           note: text(4000),
+          request_id: id(100),
           climb_id: id(100),
           plan_revision: { type: "number", minimum: 1 },
         },
@@ -2043,16 +2141,17 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         "loop or cancel its timers. Read the task; if nonempty response.answer_id equals params.answer_id, " +
         "remove only that response using `if_version`; re-read on conflict and leave other responses alone. " +
         "Report `done`: 'Only the person who started the climb can answer it from their own space session.' " +
-        "Before writing or forwarding, read the task: if both " +
-        "params.asked_at and its current asked_at are set and differ, the answer was to an earlier " +
-        "question. Leave the task waiting, add nothing to it and report `done`: 'That answer was to an " +
-        "earlier question; the task asks again.' If either timestamp is absent, proceed as before. " +
+        "Before acting, reject if params has asked_at but the task does not, or the task has asked_at but " +
+        "params does not; also reject if both asked_at values differ or a supplied question digest differs. " +
+        "When both timestamps are absent, require params.question to " +
+        "match the question digest in the guide. Leave the task waiting, add nothing to it and report `done`: " +
+        "'That answer was to an earlier question; the task asks again.' " +
         "Before forwarding or acting, if the task waits without a response, write decision, text and " +
         "answer_id via sys_space_records with `if_version` (SDK `ifVersion`); on conflict re-read. Act only if nonempty " +
         "response.answer_id equals params.answer_id, or a legacy response has no answer_id and its " +
         "decision and text match the params. Otherwise report `done`: 'That question was already answered.' " +
         "A repeat after the task moved on is a no-op. Send the task ID and answer to the loop session " +
-        "with sys_session_send, including asked_at and answer_id; the loop relays it to the worker, and " +
+        "with sys_session_send, including asked_at, question and answer_id; the loop relays it to the worker, and " +
         "both recheck the question and authoritative response before acting. " +
         "Do not send directly to the task's session: it may be a grandchild. Only the owner may restart its " +
         "ended child; a send refusal is not proof it ended. If sending says it is not this session's child, " +
@@ -2065,6 +2164,7 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         properties: {
           task_id: id(100),
           asked_at: time,
+          question: text(64),
           answer_id: id(100),
           decision: oneOf("approve", "reject", "answer"),
           text: text(4000),

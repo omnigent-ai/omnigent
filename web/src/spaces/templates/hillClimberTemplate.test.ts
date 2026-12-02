@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -77,6 +79,7 @@ function gateRefusal() {
     new Error("Omnigent runs an action only right after a click in the space."),
     {
       code: "PERMISSION_DENIED",
+      operationId: "gate-operation",
     },
   );
 }
@@ -349,13 +352,91 @@ describe("hill climber template", () => {
       },
     });
     // Requested right after the create, before the suggestion is marked picked.
-    expect(requests).toEqual([{ action: "evaluate_climb", params: {}, writesBefore: 1 }]);
+    expect(requests).toEqual([
+      { action: "evaluate_climb", params: { request_id: expect.any(String) }, writesBefore: 1 },
+    ]);
     expect(writes[1]).toMatchObject({
       collection: "suggestions",
       op: "replace",
       id: "g1",
       value: { status: "picked" },
     });
+  });
+
+  it("retires a lost target create once its record is observed and permits a fresh target", async () => {
+    const attempts: { id?: string; key?: string; title: string }[] = [];
+    let committed: TemplateDoc | undefined;
+    const { load, listeners, requests, ready } = startClimber({
+      createHook: async (name, value, options, create) => {
+        if (name !== "climbs") return create(value, options);
+        attempts.push({
+          id: options.id,
+          key: options.idempotencyKey,
+          title: (value as { title: string }).title,
+        });
+        const result = await create(value, options);
+        if (!committed) {
+          committed = result;
+          throw Object.assign(new Error("receipt lost"), {
+            code: "DEADLINE_EXCEEDED",
+            operationId: options.idempotencyKey,
+          });
+        }
+        return result;
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ suggestions: { g1: SUGGESTION } });
+    await waitFor(() => expect(button("Climb this")).toBeDefined());
+    button("Climb this")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(committed).toBeDefined();
+    listeners.climbs?.({ status: "live", items: [committed!], nextCursor: null } as never);
+    await waitFor(() => expect(button("Pick a different target")).toBeDefined());
+    button("Pick a different target")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Discard")?.click();
+    await waitFor(() => expect(document.querySelector("#own-title")).not.toBeNull());
+    typeInto("#own-title", "A fresh target");
+    expect(button("Climb this target")?.disabled).toBe(false);
+    expect(attempts[0].id).toBe(attempts[0].key);
+    expect(attempts[0].id).toBeTruthy();
+    button("Climb this target")?.click();
+    await waitFor(() => expect(attempts).toHaveLength(2));
+    expect(attempts[1].title).toBe("A fresh target");
+    expect(attempts[1].key).not.toBe(attempts[0].key);
+    expect(attempts[1].id).not.toBe(attempts[0].id);
+    await waitFor(() => expect(requests).toHaveLength(1));
+  });
+
+  it("does not resurrect a discarded target when its create receipt arrives late", async () => {
+    let committed: TemplateDoc | undefined;
+    let release: ((doc: TemplateDoc) => void) | undefined;
+    const { load, listeners, writes, requests, ready } = startClimber({
+      createHook: async (name, value, options, create) => {
+        if (name !== "climbs") return create(value, options);
+        committed = await create(value, options);
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ suggestions: { g1: SUGGESTION } });
+    await waitFor(() => expect(button("Climb this")).toBeDefined());
+    button("Climb this")?.click();
+    await waitFor(() => expect(committed).toBeDefined());
+    listeners.climbs?.({ status: "live", items: [committed!], nextCursor: null } as never);
+    await waitFor(() => expect(button("Pick a different target")).toBeDefined());
+    button("Pick a different target")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Discard")?.click();
+    await waitFor(() => expect(document.querySelector("#own-title")).not.toBeNull());
+    release?.(committed!);
+    await waitFor(() => expect(button("Climb this target")?.disabled).toBe(false));
+    expect(requests).toHaveLength(0);
+    expect(writes.filter((write) => write.collection === "suggestions")).toHaveLength(0);
+    expect(document.body.textContent).toContain("What should get better?");
   });
 
   it("shows the conversation in its own card with the latest 3 entries, and all after Show all", async () => {
@@ -459,7 +540,11 @@ describe("hill climber template", () => {
     button("Go: start climbing")?.click();
 
     expect(requests).toEqual([
-      { action: "start_climb", params: { climb_id: "c1", plan_revision: 1 }, writesBefore: 0 },
+      {
+        action: "start_climb",
+        params: { climb_id: "c1", plan_revision: 1, request_id: expect.any(String) },
+        writesBefore: 0,
+      },
     ]);
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0]).toMatchObject({
@@ -476,7 +561,11 @@ describe("hill climber template", () => {
     await waitFor(() => expect(button("Go: start climbing")).toBeDefined());
     button("Go: start climbing")?.click();
     expect(requests).toEqual([
-      { action: "start_climb", params: { climb_id: "c1" }, writesBefore: 0 },
+      {
+        action: "start_climb",
+        params: { climb_id: "c1", request_id: expect.any(String) },
+        writesBefore: 0,
+      },
     ]);
   });
 
@@ -522,9 +611,12 @@ describe("hill climber template", () => {
     });
 
     expect(requests.map((request) => request.params)).toEqual([
-      { feedback: "Use 5 runs, not 3" },
-      { feedback: "Use 5 runs, not 3" },
+      { feedback: "Use 5 runs, not 3", request_id: expect.any(String) },
+      { feedback: "Use 5 runs, not 3", request_id: expect.any(String) },
     ]);
+    expect((requests[0].params as { request_id: string }).request_id).not.toBe(
+      (requests[1].params as { request_id: string }).request_id,
+    );
     // The second, identical note was not appended.
     expect(writes).toHaveLength(1);
   });
@@ -881,6 +973,60 @@ describe("hill climber template", () => {
     });
   });
 
+  it("sends the SHA-256 digest of the exact legacy question content", async () => {
+    const { load, requests, ready } = startClimber();
+    const task = {
+      ...WAITING_TASK,
+      ask: "Approve **café**?",
+      detail: "🙂 detail",
+      options: ["yes", "no"],
+    };
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, tasks: { t1: task } });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    button("Approve")?.click();
+    const question = JSON.stringify([
+      task.status,
+      task.title,
+      task.kind,
+      task.ask,
+      task.detail,
+      task.options,
+      "",
+    ]);
+    const expected = createHash("sha256").update(question, "utf8").digest("hex");
+    expect((requests[0].params as { question: string }).question).toBe(expected);
+  });
+
+  it.each([0, 1, 31, 55, 56, 64, 127, 4000])(
+    "hashes a multibyte question of length %i",
+    async (length) => {
+      const { load, requests, ready } = startClimber();
+      const task = {
+        ...WAITING_TASK,
+        ask: "é".repeat(length),
+        detail: "🙂",
+        options: ["yes", "no"],
+      };
+      await waitFor(() => expect(ready()).toBe(true));
+      await load({ climbs: { c1: CLIMBING }, tasks: { t1: task } });
+      await waitFor(() => expect(button("Approve")).toBeDefined());
+      button("Approve")?.click();
+      const question = JSON.stringify([
+        task.status,
+        task.title,
+        task.kind,
+        task.ask,
+        task.detail,
+        task.options,
+        "",
+      ]);
+      expect((requests[0].params as { question: string }).question).toBe(
+        createHash("sha256").update(question, "utf8").digest("hex"),
+      );
+    },
+  );
+
   it("interlocks conflicting task answers until an uncertain approval is retried", async () => {
     const options: ({ idempotencyKey?: string } | undefined)[] = [];
     const { load, writes, requests, ready } = startClimber({
@@ -921,6 +1067,9 @@ describe("hill climber template", () => {
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(options).toEqual([undefined, { idempotencyKey: "answer-op" }]);
     expect(requests).toHaveLength(2);
+    expect((requests[0].params as { question: string }).question).toBe(
+      (requests[1].params as { question: string }).question,
+    );
     const answerId = (requests[0].params as { answer_id: string }).answer_id;
     expect(answerId).toBeTruthy();
     expect(requests.map((entry) => entry.params)).toEqual([
@@ -930,6 +1079,7 @@ describe("hill climber template", () => {
         text: "Proceed",
         asked_at: "2026-11-01T10:00:00Z",
         answer_id: answerId,
+        question: expect.stringMatching(/^[a-f0-9]{64}$/),
       },
       {
         task_id: "t1",
@@ -937,6 +1087,7 @@ describe("hill climber template", () => {
         text: "Proceed",
         asked_at: "2026-11-01T10:00:00Z",
         answer_id: answerId,
+        question: expect.stringMatching(/^[a-f0-9]{64}$/),
       },
     ]);
     expect(writes[0]).toMatchObject({
@@ -1198,6 +1349,7 @@ describe("hill climber template", () => {
           text: "Use default",
           asked_at: "",
           answer_id: expect.any(String),
+          question: expect.stringMatching(/^[a-f0-9]{64}$/),
         },
         writesBefore: 0,
       },
@@ -1253,6 +1405,7 @@ describe("hill climber template", () => {
           text: "I will nudge the reviewer",
           asked_at: "",
           answer_id: expect.any(String),
+          question: expect.stringMatching(/^[a-f0-9]{64}$/),
         },
         writesBefore: 0,
       },
@@ -1296,6 +1449,9 @@ describe("hill climber template", () => {
       button("Retry")?.click();
       await waitFor(() => expect(writes).toHaveLength(1));
       expect(options).toEqual([undefined, { idempotencyKey: "blocked-op" }]);
+      expect((requests[0].params as { question: string }).question).toBe(
+        (requests[1].params as { question: string }).question,
+      );
       const answerId = (requests[0].params as { answer_id: string }).answer_id;
       expect(answerId).toBeTruthy();
       expect(requests.map((r) => r.params)).toEqual([
@@ -1305,6 +1461,7 @@ describe("hill climber template", () => {
           text: "Try another path",
           asked_at: "",
           answer_id: answerId,
+          question: expect.stringMatching(/^[a-f0-9]{64}$/),
         },
         {
           task_id: "t1",
@@ -1312,6 +1469,7 @@ describe("hill climber template", () => {
           text: "Try another path",
           asked_at: "",
           answer_id: answerId,
+          question: expect.stringMatching(/^[a-f0-9]{64}$/),
         },
       ]);
       expect(writes[0]).toMatchObject({
@@ -1378,6 +1536,7 @@ describe("hill climber template", () => {
           text: "",
           asked_at: "",
           answer_id: expect.any(String),
+          question: expect.stringMatching(/^[a-f0-9]{64}$/),
         },
         writesBefore: 0,
       },
@@ -1586,6 +1745,9 @@ describe("hill climber template", () => {
     button("Retry")?.click();
     await waitFor(() => expect(requests).toHaveLength(2));
     expect(options).toEqual([undefined, { idempotencyKey: "eval-op" }]);
+    expect((requests[1].params as { request_id: string }).request_id).toBe(
+      (requests[0].params as { request_id: string }).request_id,
+    );
     finishActions();
     await waitFor(() => expect(button("Go: start climbing")?.disabled).toBe(false));
   });
@@ -1617,6 +1779,181 @@ describe("hill climber template", () => {
     );
     expect(button("Retry")).toBeUndefined();
     expect(requests).toHaveLength(1);
+  });
+
+  it("reconciles a lost revision receipt from matching terminal progress after the plan changes", async () => {
+    const { load, listeners, requests, writes, actionWatches, ready } = startClimber({
+      request: () =>
+        Promise.reject(
+          Object.assign(new Error("timeout"), { code: "DEADLINE_EXCEEDED", operationId: "rev-op" }),
+        ),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(document.querySelector("#fb-plan")).not.toBeNull());
+    typeInto("#fb-plan", "Feedback for revision 1");
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    listeners.climbs?.({
+      status: "live",
+      items: [
+        { id: "c1", version: "v2", value: { ...PLANNED, plan: { ...PLANNED.plan, revision: 2 } } },
+      ],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Plan · revision 2"));
+    expect(button("Go: start climbing")?.disabled).toBe(true);
+    const watch = actionWatches.find((entry) => !entry.options.actionIds && !entry.disposed)!;
+    const emit = (params: unknown, requestedAt: string, status = "done") =>
+      watch.listener({
+        status: "live",
+        items: [{ id: "rev-result", action: "revise_plan", params, status, requestedAt }],
+      });
+    const original = requests[0].params as { feedback: string; request_id: string };
+    const future = new Date(Date.now() + 1000).toISOString();
+    emit({ ...original, feedback: "unrelated" }, future);
+    expect(button("Go: start climbing")?.disabled).toBe(true);
+    emit({ ...original, request_id: "another-request" }, future);
+    expect(button("Go: start climbing")?.disabled).toBe(true);
+    emit({ feedback: original.feedback }, future);
+    expect(button("Go: start climbing")?.disabled).toBe(true);
+    emit(original, "", "running");
+    expect(button("Go: start climbing")?.disabled).toBe(true);
+    emit(original, "", "not_found");
+    expect(button("Go: start climbing")?.disabled).toBe(true);
+    emit(original, "");
+    await waitFor(() => expect(button("Go: start climbing")?.disabled).toBe(false));
+    expect(original.request_id).toBeTruthy();
+    expect(button("Revise plan with feedback")?.disabled).toBe(false);
+    expect(button("Pick a different target")?.disabled).toBe(false);
+    expect(writes).toHaveLength(0);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("does not reconcile matching terminal progress against a different target", async () => {
+    const { load, listeners, requests, actionWatches, ready } = startClimber({
+      request: () =>
+        Promise.reject(
+          Object.assign(new Error("timeout"), { code: "DEADLINE_EXCEEDED", operationId: "rev-op" }),
+        ),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(document.querySelector("#fb-plan")).not.toBeNull());
+    typeInto("#fb-plan", "Same feedback");
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    listeners.climbs?.({
+      status: "live",
+      items: [{ id: "c2", version: "v2", value: PLANNED }],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("different target or plan"));
+    const watch = actionWatches.find((entry) => !entry.options.actionIds && !entry.disposed)!;
+    watch.listener({
+      status: "live",
+      items: [
+        {
+          id: "other",
+          action: "revise_plan",
+          params: requests[0].params,
+          status: "done",
+          requestedAt: new Date(Date.now() + 1000).toISOString(),
+        },
+      ],
+    });
+    expect(button("Go: start climbing")?.disabled).toBe(true);
+  });
+
+  it("uses post-request terminal progress only for an ID-less legacy operation", async () => {
+    const htmlOverride = HILL_CLIMBER_HTML.replace(
+      'if (preStart && !retrying) params = Object.assign({}, params, { request_id: randomId("request") });',
+      "",
+    );
+    expect(htmlOverride).not.toBe(HILL_CLIMBER_HTML);
+    const { load, listeners, requests, actionWatches, ready } = startClimber({
+      htmlOverride,
+      request: () =>
+        Promise.reject(
+          Object.assign(new Error("timeout"), {
+            code: "DEADLINE_EXCEEDED",
+            operationId: "legacy-op",
+          }),
+        ),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(document.querySelector("#fb-plan")).not.toBeNull());
+    typeInto("#fb-plan", "Legacy feedback");
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(requests[0].params).toEqual({ feedback: "Legacy feedback" });
+    listeners.climbs?.({
+      status: "live",
+      items: [
+        { id: "c1", version: "v2", value: { ...PLANNED, plan: { ...PLANNED.plan, revision: 2 } } },
+      ],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Plan · revision 2"));
+    const watch = actionWatches.find((entry) => !entry.options.actionIds && !entry.disposed)!;
+    const emit = (id: string, params: unknown, requestedAt: string) =>
+      watch.listener({
+        status: "live",
+        items: [{ id, action: "revise_plan", params, status: "done", requestedAt }],
+      });
+    emit("old", requests[0].params, "2020-01-01T00:00:00Z");
+    emit(
+      "new-format",
+      { feedback: "Legacy feedback", request_id: "another" },
+      new Date(Date.now() + 1000).toISOString(),
+    );
+    expect(button("Go: start climbing")?.disabled).toBe(true);
+    emit("legacy", requests[0].params, new Date(Date.now() + 1000).toISOString());
+    await waitFor(() => expect(button("Go: start climbing")?.disabled).toBe(false));
+  });
+
+  it("does not save old feedback if a revision changes while its recovery receipt is pending", async () => {
+    let resolveRetry: ((receipt: { actionId: string }) => void) | undefined;
+    let calls = 0;
+    const { load, listeners, writes, requests, ready } = startClimber({
+      request: () => {
+        calls += 1;
+        return calls === 1
+          ? Promise.reject(
+              Object.assign(new Error("timeout"), {
+                code: "DEADLINE_EXCEEDED",
+                operationId: "rev-op",
+              }),
+            )
+          : new Promise((resolve) => {
+              resolveRetry = resolve;
+            });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(document.querySelector("#fb-plan")).not.toBeNull());
+    typeInto("#fb-plan", "Old feedback");
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    button("Retry")?.click();
+    await waitFor(() => expect(resolveRetry).toBeDefined());
+    listeners.climbs?.({
+      status: "live",
+      items: [
+        { id: "c1", version: "v2", value: { ...PLANNED, plan: { ...PLANNED.plan, revision: 2 } } },
+      ],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Plan · revision 2"));
+    resolveRetry?.({ actionId: "a2" });
+    await waitFor(() => expect(document.body.textContent).toContain("Revising the plan"));
+    expect(requests).toHaveLength(2);
+    expect((requests[1].params as { request_id: string }).request_id).toBe(
+      (requests[0].params as { request_id: string }).request_id,
+    );
+    expect(writes).toHaveLength(0);
   });
 
   it("does not retry a refused revision while Go is pending or the climb is running", async () => {
@@ -1653,7 +1990,7 @@ describe("hill climber template", () => {
   });
 
   it("removes a refused revision retry when its target is discarded and replaced", async () => {
-    const { load, listeners, requests, finishActions, ready } = startClimber({
+    const { load, listeners, requests, writes, finishActions, ready } = startClimber({
       request: (action) =>
         action === "revise_plan"
           ? Promise.reject(gateRefusal())
@@ -1678,7 +2015,13 @@ describe("hill climber template", () => {
     finishActions();
     listeners.climbs?.({
       status: "live",
-      items: [{ id: "x", version: "v9", value: { ...PLANNED, title: "Target B" } }],
+      items: [
+        {
+          id: writes.find((write) => write.collection === "climbs")!.id,
+          version: "v9",
+          value: { ...PLANNED, title: "Target B" },
+        },
+      ],
       nextCursor: null,
     } as never);
     await waitFor(() => expect(document.body.textContent).toContain("Target B"));
@@ -1965,7 +2308,13 @@ describe("hill climber template", () => {
       if (scenario.form === "target") {
         expect(attempts[1].value.description).toBe("Context B");
         await waitFor(() =>
-          expect(requests).toEqual([{ action: "evaluate_climb", params: {}, writesBefore: 1 }]),
+          expect(requests).toEqual([
+            {
+              action: "evaluate_climb",
+              params: { request_id: expect.any(String) },
+              writesBefore: 1,
+            },
+          ]),
         );
       }
     },
@@ -2180,10 +2529,29 @@ describe("hill climber template", () => {
     await load({ suggestions: { g1: { ...SUGGESTION, status: "picked" } } });
     await waitFor(() => expect(button("Offer again")).toBeDefined());
     pages.climbs = {
-      "": { items: [{ id: "c2", version: "v1", value: PLANNED }], nextCursor: null },
+      "": { items: [], nextCursor: "p2" },
+      p2: { items: [{ id: "c2", version: "v1", value: PLANNED }], nextCursor: null },
     };
     button("Offer again")?.click();
     await waitFor(() => expect(document.body.textContent).toContain("A target already exists"));
+    expect(writes).toHaveLength(0);
+  });
+
+  it("leaves an orphan suggestion unchanged when target pagination cannot finish", async () => {
+    const { load, writes, pages, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ suggestions: { g1: { ...SUGGESTION, status: "picked" } } });
+    await waitFor(() => expect(button("Offer again")).toBeDefined());
+    pages.climbs = Object.fromEntries(
+      Array.from({ length: 10 }, (_, index) => [
+        index ? `p${index}` : "",
+        { items: [], nextCursor: `p${index + 1}` },
+      ]),
+    );
+    button("Offer again")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Could not verify whether a target exists"),
+    );
     expect(writes).toHaveLength(0);
   });
 
@@ -2200,7 +2568,8 @@ describe("hill climber template", () => {
     button("Discard")?.click();
     await waitFor(() => expect(button("Retry")).toBeDefined());
     pages.climbs = {
-      "": { items: [{ id: "c2", version: "v1", value: PLANNED }], nextCursor: null },
+      "": { items: [], nextCursor: "p2" },
+      p2: { items: [{ id: "c2", version: "v1", value: PLANNED }], nextCursor: null },
     };
     button("Retry")?.click();
     await waitFor(() => expect(document.body.textContent).toContain("Another target exists"));
@@ -2277,6 +2646,15 @@ describe("hill climber revision", () => {
     const properties = action?.params?.properties as Record<string, unknown>;
     expect(properties.climb_id).toEqual({ type: "string", minLength: 1, maxLength: 100 });
     expect(properties.plan_revision).toEqual({ type: "number", minimum: 1 });
+    for (const name of ["evaluate_climb", "revise_plan", "start_climb"]) {
+      const params = HILL_CLIMBER_REVISION.actions?.find((item) => item.name === name)?.params;
+      expect((params?.properties as Record<string, unknown> | undefined)?.request_id).toEqual({
+        type: "string",
+        minLength: 1,
+        maxLength: 100,
+      });
+      expect(params?.required ?? []).not.toContain("request_id");
+    }
     expect(action?.params?.required ?? []).not.toContain("climb_id");
     expect(action?.params?.required ?? []).not.toContain("plan_revision");
     expect(action?.description).toMatch(
@@ -2293,9 +2671,13 @@ describe("hill climber revision", () => {
     expect(action).toMatch(/task ID and answer to the loop session/);
     expect(action).toMatch(/loop relays it to the worker/);
     expect(action).toMatch(/Do not send directly to the task's session/);
-    expect(action).toMatch(/params\.asked_at[^.]*current asked_at[^.]*differ/);
+    expect(action).toMatch(/params has asked_at but the task does not/i);
+    expect(action).toMatch(/task has asked_at but params does not/i);
+    expect(action).toMatch(/both[^.]*asked_at[^.]*differ/i);
+    expect(action).toMatch(
+      /both timestamps are absent, require params\.question to match the question digest/i,
+    );
     expect(action).toMatch(/Leave the task waiting, add nothing to it and report `done`/);
-    expect(action).toMatch(/If either timestamp is absent, proceed as before/);
     expect(action).toMatch(/ifVersion/);
     expect(action).toMatch(/response\.answer_id[^.]*params\.answer_id/);
     expect(action).toMatch(/before forwarding or acting/i);
@@ -2320,6 +2702,11 @@ describe("hill climber revision", () => {
       maxLength: 100,
     });
     expect(params?.required).not.toContain("answer_id");
+    expect((params?.properties as Record<string, unknown> | undefined)?.question).toEqual({
+      type: "string",
+      maxLength: 64,
+    });
+    expect(params?.required).not.toContain("question");
     expect(HILL_CLIMBER_REVISION.guide).toMatch(/response\.answer_id[^.]*params\.answer_id/);
     expect(HILL_CLIMBER_REVISION.guide).toMatch(/Set `asked_at` to a new ISO 8601 UTC timestamp/);
     expect(HILL_CLIMBER_REVISION.guide).toMatch(/removing `response` to ask again/);
