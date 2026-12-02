@@ -36,6 +36,7 @@ from omnigent.db.utils import (
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.ticket_store import DELETE_BATCH, Page
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.server.scheduled.harness_settings import launch_args_approval_skipping_mode
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 #: The Lead's reserved id. Its version digit is 0, so no generated (uuid4) id equals it.
@@ -172,7 +173,13 @@ def _overrides(overrides: Mapping[str, Any]) -> str | None:
             raise _invalid("terminal_launch_args must be a list of strings")
         elif value is None:
             raise _invalid(f"omit {key} to inherit the project's setting")
-    if overrides.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES:
+    if (
+        overrides.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES
+        or launch_args_approval_skipping_mode(
+            overrides.get("terminal_launch_args", []), split_equals=True
+        )
+        is not None
+    ):
         raise _invalid("an identity's sessions can't use a mode that skips approval")
     if not overrides:
         return None
@@ -486,14 +493,19 @@ class SqlAlchemyProjectIdentityStore:
         actor_user_id: str | None,
         by_agent: bool = False,
     ) -> bool:
-        """Retire one identity, the Lead included. Only the owner may, and an agent
-        (*by_agent*) only one an agent created.
+        """Retire a non-Lead identity. Only the owner may, and an agent
+        (*by_agent*) only one an agent created. The Lead remains until project deletion.
 
         :returns: ``False`` when it was already gone.
         """
         key = self._key(project_id, identity_id)
         if key is None:
             return False
+
+        if key[2] == LEAD_IDENTITY_UUID:
+            raise OmnigentError(
+                "The Lead can only be removed when its project is deleted", code=ErrorCode.CONFLICT
+            )
 
         def write(session: Session) -> bool:
             require_active_account(session, actor_user_id)

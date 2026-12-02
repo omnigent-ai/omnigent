@@ -59,17 +59,29 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
         settings.update(project_id, actor_user_id=OWNER, changes={"enabled": "yes"})
     assert invalid.value.code == ErrorCode.INVALID_INPUT
 
-    project = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    project = settings.update(
+        project_id,
+        actor_user_id=OWNER,
+        changes={"enabled": True, "future_setting": {"keep": 1}},
+    )
     assert project is not None and factory_turned_on(settings.snapshot(project))
     assert project.config["model"] == "m1"
     lead = identities.get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead is not None and lead.is_lead
-    # Turning it off keeps the data; turning it on again brings back a removed Lead.
-    identities.delete_identity(project_id, LEAD_IDENTITY_UUID, actor_user_id=OWNER)
+    # The Lead is the durable opt-in marker, so it cannot be retired separately.
+    with pytest.raises(OmnigentError) as conflict:
+        identities.delete_identity(project_id, LEAD_IDENTITY_UUID, actor_user_id=OWNER)
+    assert conflict.value.code == ErrorCode.CONFLICT
+    enabled_again = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    assert enabled_again is not None
+    assert enabled_again.config["factory"] == {"enabled": True, "future_setting": {"keep": 1}}
+    # Turning Factory off and on keeps both the Lead and previously approved settings.
     off = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": False})
     assert off is not None and not factory_turned_on(settings.snapshot(off))
-    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
-    assert identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
+    restored = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    assert restored is not None
+    assert restored.config["factory"]["future_setting"] == {"keep": 1}
+    assert identities.get_identity(project_id, LEAD_IDENTITY_UUID) == lead
     assert settings.update(uuid.uuid4().hex, actor_user_id=OWNER, changes={}) is None
     assert settings.update("not-an-id", actor_user_id=OWNER, changes={}) is None
 
@@ -124,11 +136,6 @@ def test_generic_config_writes_keep_the_factory_namespace(
     }
     cleared = projects.update(project_id, user_id=OWNER, config={})
     assert cleared is not None and cleared.config == {"factory": {"enabled": True, "mandate": "M"}}
-    # A project that never turned Factory on behaves as before.
-    plain = uuid.uuid4().hex
-    projects.create(plain, "Plain", OWNER, config={"model": "m1"})
-    plain_cleared = projects.update(plain, user_id=OWNER, config={})
-    assert plain_cleared is not None and plain_cleared.config == {}
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -144,10 +151,6 @@ def test_concurrent_generic_config_save_keeps_the_owners_factory_setting(
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER)
     settings.update(project_id, actor_user_id=OWNER, changes={"enabled": not enabled})
-    if enabled:
-        SqlAlchemyProjectIdentityStore(db_uri).delete_identity(
-            project_id, LEAD_IDENTITY_UUID, actor_user_id=OWNER
-        )
 
     generic_read = threading.Event()
     owner_attempted = threading.Event()

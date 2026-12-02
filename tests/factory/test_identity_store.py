@@ -27,6 +27,10 @@ OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
 # Owner-only because they pick the host, checkout and MCP credentials that run as the owner.
 PLACEMENT_AND_TOOL_OVERRIDES: dict[str, Any] = {
+    "agent_id": "agent-1",
+    "harness": "claude-native",
+    "permission_mode": "plan",
+    "terminal_launch_args": ["--verbose"],
     "host_id": "host-1",
     "workspace": "/srv/board",
     "base_branch": "release",
@@ -91,10 +95,18 @@ def test_the_lead_is_one_reserved_row_that_inherits_every_default(
             by_agent=by_agent,
             instructions="Take over.",
         )
-    _refused(ErrorCode.FORBIDDEN, store.delete_identity, project, lead.id, actor_user_id=MANAGER)
-    assert store.delete_identity(project, lead.id, actor_user_id=OWNER) is True
+    for actor, by_agent in ((OWNER, False), (MANAGER, False), (OWNER, True), (MANAGER, True)):
+        _refused(
+            ErrorCode.CONFLICT,
+            store.delete_identity,
+            project,
+            lead.id,
+            actor_user_id=actor,
+            by_agent=by_agent,
+        )
+    assert store.get_identity(project, lead.id) == charter
     _refused(ErrorCode.FORBIDDEN, store.ensure_lead, project, actor_user_id=MANAGER)
-    assert store.ensure_lead(project, actor_user_id=OWNER).instructions == ""
+    assert store.ensure_lead(project, actor_user_id=OWNER).instructions == "Ship the beta."
     _refused(ErrorCode.NOT_FOUND, store.ensure_lead, uuid.uuid4().hex, actor_user_id=OWNER)
 
 
@@ -157,6 +169,50 @@ def test_identities_have_unique_names_and_a_bounded_count(
 def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_owner(
     store: SqlAlchemyProjectIdentityStore, project: str
 ) -> None:
+    safe = {"permission_mode": "plan", "terminal_launch_args": ["--verbose"]}
+    existing = store.create_identity(
+        project, actor_user_id=OWNER, name="Safe arguments", session_overrides=safe
+    )
+    assert existing.session_overrides == safe
+    for args in (
+        ["--permission-mode", "bypassPermissions"],
+        ["--dangerously-skip-permissions"],
+        ["--permission-mode=bypassPermissions"],
+        ["--permission-mode", "dontAsk"],
+        ["--yolo"],
+        ["--ask-for-approval=never"],
+        ["--dangerously-bypass-approvals-and-sandbox"],
+        ["--permission-mode", "dangerous"],
+    ):
+        for overrides in (
+            {"terminal_launch_args": args},
+            {"permission_mode": "plan", "terminal_launch_args": args},
+        ):
+            _refused(
+                ErrorCode.INVALID_INPUT,
+                store.create_identity,
+                project,
+                actor_user_id=OWNER,
+                name="Bypass arguments",
+                session_overrides=overrides,
+            )
+            _refused(
+                ErrorCode.INVALID_INPUT,
+                store.update_identity,
+                project,
+                existing.id,
+                actor_user_id=OWNER,
+                session_overrides=overrides,
+            )
+            assert store.get_identity(project, existing.id) == existing
+    replaced = store.update_identity(
+        project,
+        existing.id,
+        actor_user_id=OWNER,
+        session_overrides={**safe, "terminal_launch_args": ["--permission-mode=plan"]},
+    )
+    assert replaced is not None
+    assert replaced.session_overrides["terminal_launch_args"] == ["--permission-mode=plan"]
     for overrides in (
         {"icon": "x"},
         {"factory": {}},
@@ -218,7 +274,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
 
 def test_only_model_effort_cost_and_routing_are_open_to_managers() -> None:
     assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
-    assert set(PLACEMENT_AND_TOOL_OVERRIDES) <= OWNER_ONLY_OVERRIDE_KEYS
+    assert set(PLACEMENT_AND_TOOL_OVERRIDES) == OWNER_ONLY_OVERRIDE_KEYS
 
 
 @pytest.mark.parametrize(("key", "value"), sorted(PLACEMENT_AND_TOOL_OVERRIDES.items()))
@@ -247,6 +303,26 @@ def test_a_manager_cant_set_placement_or_tool_overrides(
         actor_user_id=MANAGER,
         session_overrides={key: value},
     )
+    replacement = {
+        "agent_id": "agent-2",
+        "harness": "codex-native",
+        "permission_mode": "default",
+        "terminal_launch_args": ["--permission-mode", "plan"],
+        "host_id": "host-2",
+        "workspace": "/srv/other",
+        "base_branch": "main",
+        "use_worktree": False,
+        "mcp_services": ["other"],
+    }[key]
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.update_identity,
+        project,
+        placed.id,
+        actor_user_id=MANAGER,
+        session_overrides={key: replacement},
+    )
+    assert store.get_identity(project, placed.id) == placed
     # Clearing the owner's choice is a change too.
     _refused(
         ErrorCode.FORBIDDEN,
@@ -340,10 +416,12 @@ def test_listing_pages_by_creation_and_deletes_run_in_batches(
     db_uri: str,
 ) -> None:
     monkeypatch.setattr(identity_store, "DELETE_BATCH", 2)
+    monkeypatch.setattr(identity_store, "now_epoch", lambda: 1_800_000_000)
     made = [store.ensure_lead(project, actor_user_id=OWNER)] + [
         store.create_identity(project, actor_user_id=OWNER, name=f"Role {index}")
         for index in range(4)
     ]
+    assert {identity.created_at for identity in made} == {1_800_000_000}
     expected = sorted(made, key=lambda identity: (identity.created_at, identity.id))
     pages, cursor = [], None
     while True:
@@ -393,6 +471,7 @@ def test_listing_pages_by_creation_and_deletes_run_in_batches(
         assert store.delete_project_identities(project) == 5
     finally:
         sa.event.remove(store._engine, "after_cursor_execute", record_batch)
+    assert store.get_identity(project, LEAD_IDENTITY_UUID) is None
     assert batch_limits == [2, 2, 2]
     assert batch_sizes == [2, 2, 1]
     assert store.list_identities(project).items == []
