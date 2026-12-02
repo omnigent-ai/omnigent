@@ -42,7 +42,7 @@ from typing import Any, Generic, TypeVar
 
 import zstandard
 from sqlalchemy import LargeBinary, delete, select, tuple_, type_coerce, update
-from sqlalchemy.exc import IntegrityError, StatementError
+from sqlalchemy.exc import IntegrityError, OperationalError, StatementError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
@@ -1017,7 +1017,15 @@ class SqlAlchemyBetaFactoryStore:
                 dropped.append(item)
             elif row.attempts >= spec.max_attempts:
                 # Its last claim's lease ran out with no ack or retry.
-                self._dead_letter(spec, item, attempts_used=row.attempts)
+                try:
+                    self._dead_letter(spec, item, attempts_used=row.attempts)
+                except OperationalError as exc:
+                    _logger.warning(
+                        "Deferred dead letter for beta work item %s of queue %s (%s)",
+                        item.id,
+                        item.queue,
+                        type(exc).__name__,
+                    )
             else:
                 items.append(item)
         if dropped:
