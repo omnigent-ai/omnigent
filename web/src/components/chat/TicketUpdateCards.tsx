@@ -17,7 +17,11 @@ import { getTicket, getTicketStages, type TicketStage } from "@/lib/projectTicke
 import type { TicketUpdateCard, TicketUpdateMessage } from "@/lib/ticketUpdateMessage";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
-import { projectHomePath, ticketPanelSearch } from "@/projectHome/projectHomeNavigation";
+import {
+  projectHomePath,
+  RETURN_ON_TICKET_CLOSE_STATE,
+  ticketPanelSearch,
+} from "@/projectHome/projectHomeNavigation";
 import { TicketStageBadge } from "@/projectHome/TicketStageAppearance";
 
 // Transcript cards read the board's cache; they don't poll like the board does.
@@ -157,6 +161,8 @@ function TicketLink({
     return (
       <Link
         to={href}
+        // Closing the ticket comes back to this chat.
+        state={RETURN_ON_TICKET_CLOSE_STATE}
         data-testid="ticket-update-card"
         aria-label={`Open ticket: ${title}`}
         className={cn(className, "group/ticket-card transition-colors hover:bg-muted/60")}

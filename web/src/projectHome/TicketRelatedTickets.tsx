@@ -1,7 +1,7 @@
 import { CornerDownRightIcon, LinkIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { Link } from "@/lib/routing";
+import { Link, useSearchParams } from "@/lib/routing";
 import { ticketPanelSearch } from "./projectHomeNavigation";
 import { TicketError, TicketStageIcon } from "./TicketControls";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
@@ -17,6 +17,8 @@ export function TicketRelatedTickets({
   const configuration = useTicketStages(projectId);
   const stageFor = (id: string) => configuration.data?.stages.find((stage) => stage.id === id);
   const related = useRelatedTickets(projectId, ticketId);
+  // Moving to a related ticket keeps the board's tab and filters for when it closes.
+  const [searchParams] = useSearchParams();
   const tickets = related.data?.pages.flatMap((page) => page.data) ?? [];
   if (related.isSuccess && tickets.length === 0 && !related.hasNextPage) return null;
   return (
@@ -29,7 +31,7 @@ export function TicketRelatedTickets({
           {tickets.map((ticket) => (
             <li key={ticket.id}>
               <Link
-                to={ticketPanelSearch(ticket.id)}
+                to={ticketPanelSearch(ticket.id, searchParams)}
                 aria-label={`${ticket.title} — ${stageFor(ticket.stage_id)?.name ?? ticket.stage_id}`}
                 className="flex min-w-0 flex-1 items-center gap-3 rounded-sm p-3 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
               >
@@ -74,6 +76,7 @@ export function TicketFollowUps({
   const configuration = useTicketStages(projectId);
   const stages = configuration.data?.stages ?? [];
   const related = useRelatedTickets(projectId, ticket.id);
+  const [searchParams] = useSearchParams();
   const completedAt = ticket.final_update?.created_at;
   if (completedAt === undefined || stages.at(-1)?.id !== ticket.stage_id) return null;
   const followUps = (related.data?.pages.flatMap((page) => page.data) ?? []).filter(
@@ -86,7 +89,7 @@ export function TicketFollowUps({
       {followUps.map((followUp) => (
         <Link
           key={followUp.id}
-          to={ticketPanelSearch(followUp.id)}
+          to={ticketPanelSearch(followUp.id, searchParams)}
           className="flex min-w-0 items-center gap-2 rounded-md border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-sm hover:bg-sky-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <CornerDownRightIcon aria-hidden className="size-4 shrink-0 text-sky-600" />

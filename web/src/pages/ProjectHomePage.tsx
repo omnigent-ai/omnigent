@@ -6,6 +6,7 @@ import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
 import {
   Link,
+  useLocation,
   useNavigate,
   useParams,
   useReplaceSearchParams,
@@ -23,6 +24,7 @@ import {
   useProjectComposerStore,
 } from "@/projectHome/ProjectHomeHeader";
 import {
+  closedPanelSearch,
   PROJECT_PANEL_PERSONA_PARAM,
   PROJECT_PANEL_SESSION_PARAM,
   PROJECT_FILES_TAB,
@@ -34,6 +36,7 @@ import {
   PROJECT_TAB_PARAM,
   isLegacyOrchestratorLink,
   projectHomePath,
+  returnsOnTicketClose,
   ticketPanelSearch,
   ticketSelectionIds,
 } from "@/projectHome/projectHomeNavigation";
@@ -244,19 +247,19 @@ function ProjectHomeContent({
   const personaName = persona?.name ?? "Team member";
   const isNewTicket = useNewTicketsOnOpen(projectId, panelTicketId);
   useMarkProjectTicketsSeen(projectId, tickets && !hideBoard);
+  const { state: locationState } = useLocation();
   const closePanel = useCallback(() => {
     setTicketExpanded(false);
-    const next = new URLSearchParams(searchParams);
-    next.delete(PROJECT_PANEL_SESSION_PARAM);
-    next.delete(PROJECT_PANEL_PERSONA_PARAM);
-    next.delete("ticket");
-    next.delete("orchestrator");
-    next.delete("agent");
-    next.delete("view");
+    // A ticket opened from another page, such as the Inbox, closes back to that page.
+    if (searchParams.has("ticket") && returnsOnTicketClose(locationState)) {
+      navigate(-1);
+      return;
+    }
+    const next = closedPanelSearch(searchParams, { hasHome });
     if (orchestrator) {
       navigate(`${projectHomePath(linkRef)}${next.size ? `?${next}` : ""}`, { replace: true });
     } else replaceSearchParams(next);
-  }, [searchParams, replaceSearchParams, orchestrator, navigate, linkRef]);
+  }, [searchParams, locationState, hasHome, replaceSearchParams, orchestrator, navigate, linkRef]);
   const { panelWidth, handleProps } = useResizablePanel(
     hasPanel,
     SESSION_PANEL_DEFAULT_WIDTH_VW,

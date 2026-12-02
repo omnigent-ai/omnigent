@@ -524,9 +524,10 @@ describe("ProjectNewSessionButton", () => {
 describe("New ticket from anywhere on the project page", () => {
   it.each(["summary", "rules"])("opens the form on the Board from the %s tab", (tab) => {
     renderNavigation("board", true, false, true, `?tab=${tab}`);
+    // An open ticket shows the Board; the tab stays so closing the form returns to it.
     expect(screen.getByRole("link", { name: "New ticket" })).toHaveAttribute(
       "href",
-      "/projects/Billing%20%26%20Payments?ticket=new",
+      `/projects/Billing%20%26%20Payments?tab=${tab}&ticket=new`,
     );
   });
 
@@ -584,7 +585,7 @@ describe("New ticket from anywhere on the project page", () => {
     await pressOverlayOver("New ticket", "link");
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByTestId("location")).toHaveTextContent(
-      /^\/projects\/Billing%20%26%20Payments\?ticket=new$/,
+      /^\/projects\/Billing%20%26%20Payments\?tab=summary&ticket=new$/,
     );
   });
 
@@ -600,7 +601,7 @@ describe("New ticket from anywhere on the project page", () => {
     await pressOverlayOver("New ticket", "link");
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByTestId("location")).toHaveTextContent(
-      /^\/projects\/Billing%20%26%20Payments\?ticket=new$/,
+      /^\/projects\/Billing%20%26%20Payments\?tab=summary&ticket=new$/,
     );
   });
 

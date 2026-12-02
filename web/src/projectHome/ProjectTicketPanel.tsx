@@ -1524,6 +1524,19 @@ function commentMentions(payload: Record<string, unknown>): PersonaMention[] {
   ];
 }
 
+/** Opens another ticket in the panel, keeping the board's tab and filters. */
+function RelatedTicketLink({ ticketId }: { ticketId: string }) {
+  const [searchParams] = useSearchParams();
+  return (
+    <Link
+      to={ticketPanelSearch(ticketId, searchParams)}
+      className="text-foreground hover:underline"
+    >
+      View ticket
+    </Link>
+  );
+}
+
 function ActivityChange({ event }: { event: TicketEvent }) {
   if (event.kind === "created") return <>created this ticket</>;
   if (event.kind === "output") {
@@ -1549,12 +1562,7 @@ function ActivityChange({ event }: { event: TicketEvent }) {
         {event.payload.action === "attach"
           ? "linked a related ticket"
           : "unlinked a related ticket"}{" "}
-        <Link
-          to={ticketPanelSearch(event.payload.related_ticket_id)}
-          className="text-foreground hover:underline"
-        >
-          View ticket
-        </Link>
+        <RelatedTicketLink ticketId={event.payload.related_ticket_id} />
       </>
     );
   if (event.payload.cleared_by_comment === true) return <>cleared Needs response by commenting</>;

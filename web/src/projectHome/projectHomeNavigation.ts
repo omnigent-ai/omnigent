@@ -55,6 +55,8 @@ export function projectHomeView(
   search: URLSearchParams,
   { hasHome = false }: { hasHome?: boolean } = {},
 ): ProjectHomeView {
+  // The ticket panel lives on the board; the tab says where to go once it closes.
+  if (search.has("ticket")) return "board";
   const tab = search.get(PROJECT_TAB_PARAM);
   if (tab === PROJECT_SUMMARY_TAB) return "summary";
   if (tab === PROJECT_FILES_TAB) return "files";
@@ -106,9 +108,8 @@ export function ticketBatchSearch(ticketIds: readonly string[]): string {
 
 export function ticketPanelSearch(ticketId: string, search = new URLSearchParams()): string {
   const next = new URLSearchParams(search);
+  // The tab stays, so closing the ticket returns to the tab it was opened from.
   next.set("ticket", ticketId);
-  // The panel lives on the Board, so a ticket opened from Summary or Rules shows the Board.
-  next.delete(PROJECT_TAB_PARAM);
   // A scroll target belongs to the ticket it was opened for.
   next.delete(TICKET_ASK_PARAM);
   next.delete(PROJECT_PANEL_SESSION_PARAM);
@@ -116,6 +117,44 @@ export function ticketPanelSearch(ticketId: string, search = new URLSearchParams
   next.delete("orchestrator");
   next.delete("agent");
   return `?${next}`;
+}
+
+/** The side panel's parameters, which closing it removes. */
+const PANEL_PARAMS = [
+  "ticket",
+  TICKET_ASK_PARAM,
+  PROJECT_PANEL_SESSION_PARAM,
+  PROJECT_PANEL_PERSONA_PARAM,
+  "orchestrator",
+  "agent",
+  "view",
+];
+
+/**
+ * The project home's search once its side panel closes, keeping the view's own filters.
+ * Closing a ticket shows the Board rather than Home, even if its link named no tab.
+ */
+export function closedPanelSearch(
+  search: URLSearchParams,
+  { hasHome }: { hasHome: boolean },
+): URLSearchParams {
+  const next = new URLSearchParams(search);
+  for (const key of PANEL_PARAMS) next.delete(key);
+  if (search.has("ticket") && projectHomeView(next, { hasHome }) === "home")
+    next.set(PROJECT_TAB_PARAM, PROJECT_BOARD_TAB);
+  return next;
+}
+
+/** Router state for a link that opens a ticket from another page, so closing it goes back there. */
+export const RETURN_ON_TICKET_CLOSE_STATE = { returnOnTicketClose: true } as const;
+
+/** Whether the current page came from a link carrying `RETURN_ON_TICKET_CLOSE_STATE`. */
+export function returnsOnTicketClose(state: unknown): boolean {
+  return (
+    typeof state === "object" &&
+    state !== null &&
+    (state as Record<string, unknown>).returnOnTicketClose === true
+  );
 }
 
 /**

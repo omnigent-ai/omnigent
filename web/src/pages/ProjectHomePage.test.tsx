@@ -1,15 +1,23 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import {
+  Link,
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  type InitialEntry,
+} from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProjectHomePage } from "./ProjectHomePage";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { writePanelSizePreference } from "@/lib/panelSizePreferences";
 import { useProjectComposerStore } from "@/projectHome/ProjectHomeHeader";
+import { RETURN_ON_TICKET_CLOSE_STATE } from "@/projectHome/projectHomeNavigation";
 import type { ProjectSummary } from "@/hooks/useConversations";
 import type * as ProjectSummaryModule from "@/projectHome/ProjectSummary";
 
-const mocks = vi.hoisted(() => ({ isMobile: false, ticketsEnabled: false }));
+const mocks = vi.hoisted(() => ({ isMobile: false, ticketsEnabled: false, hasHome: false }));
 const originalInnerWidth = window.innerWidth;
 
 vi.mock(import("@/hooks/useIsMobileViewport"), async (importOriginal) => ({
@@ -47,12 +55,38 @@ vi.mock("@/projectHome/ProjectOrchestrator", () => ({
     </>
   ),
 }));
-vi.mock("@/projectHome/ProjectTicketBoard", () => ({
-  ProjectTicketBoard: () => (
-    <div data-testid="ticket-board">
-      <Link to="?ticket=ticket-1">Open ticket ticket-1</Link>
-    </div>
-  ),
+vi.mock("@/projectHome/ProjectTicketBoard", async () => {
+  const routing = await import("@/lib/routing");
+  const { ticketPanelSearch } = await import("@/projectHome/projectHomeNavigation");
+  // Like a real card, this link keeps the board's tab and filters.
+  function BoardCard() {
+    const [search] = routing.useSearchParams();
+    return (
+      <routing.Link to={ticketPanelSearch("ticket-3", search)}>Board card ticket-3</routing.Link>
+    );
+  }
+  return {
+    ProjectTicketBoard: () => (
+      <div data-testid="ticket-board">
+        <Link to="?ticket=ticket-1">Open ticket ticket-1</Link>
+        <BoardCard />
+      </div>
+    ),
+  };
+});
+vi.mock(import("@/projectHome/projectHomeFile"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  useProjectHomeSetting: () => ({
+    homePageId: mocks.hasHome ? "home-file" : null,
+    canChoose: false,
+    setHomePage: vi.fn(),
+    saving: false,
+  }),
+  useProjectHomeFile: () =>
+    mocks.hasHome
+      ? { status: "loading" as const, file: null }
+      : { status: "none" as const, file: null },
+  ProjectHomePageView: () => <p>Home body</p>,
 }));
 vi.mock("@/projectHome/ProjectTicketPanel", () => ({
   ProjectTicketPanel: ({
@@ -120,14 +154,16 @@ function LocationProbe() {
   return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
 }
 
-function renderPage(entry: string, projects?: ProjectSummary[]) {
+function renderPage(entry: string | InitialEntry[], projects?: ProjectSummary[]) {
   // The page reads project data through React Query, as in the app.
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   if (projects) client.setQueryData(["projects"], projects);
+  const entries = typeof entry === "string" ? [entry] : entry;
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[entry]}>
+      <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
         <Routes>
+          <Route path="/inbox" element={<output data-testid="inbox">Inbox</output>} />
           <Route path="/projects/:projectName" element={<ProjectHomePage />} />
           <Route
             path="/projects/:projectName/orchestrator"
@@ -148,6 +184,7 @@ beforeEach(() => {
   Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1440 });
   mocks.isMobile = false;
   mocks.ticketsEnabled = false;
+  mocks.hasHome = false;
   writePanelSizePreference("projectSessionPanelWidthPx", null);
   resetSharedWidthStoreForTesting();
   useProjectComposerStore.setState({ open: false });
@@ -298,6 +335,64 @@ describe("ProjectHomePage tickets", () => {
     expect(screen.getByTestId("location")).toHaveTextContent("?ticket=ticket-1");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("complementary")).toBeNull();
+  });
+
+  describe("closing a ticket on a project with a Home page", () => {
+    beforeEach(() => {
+      mocks.ticketsEnabled = true;
+      mocks.hasHome = true;
+    });
+
+    it("stays on the Board, keeping its grouping and filters", () => {
+      renderPage("/projects/Payments?tab=board&group=kind&needs_you=1");
+      const board = screen.getByTestId("ticket-board");
+      fireEvent.click(screen.getByRole("link", { name: "Board card ticket-3" }));
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        /^\/projects\/Payments\?tab=board&group=kind&needs_you=1&ticket=ticket-3$/,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Close ticket ticket-3" }));
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        /^\/projects\/Payments\?tab=board&group=kind&needs_you=1$/,
+      );
+      // The same board stays mounted, so its scroll position and search carry over.
+      expect(screen.getByTestId("ticket-board")).toBe(board);
+      expect(screen.getByRole("button", { name: "Group: Kind" })).toBeInTheDocument();
+      expectBoardTabs();
+      expect(screen.queryByText("Home body")).toBeNull();
+    });
+
+    it("returns to the tab the ticket was opened from", () => {
+      renderPage("/projects/Payments?tab=summary&ticket=ticket-1");
+      expect(screen.getByRole("complementary", { name: "Ticket details" })).toBeVisible();
+      expectBoardTabs();
+      fireEvent.click(screen.getByRole("button", { name: "Close ticket ticket-1" }));
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        /^\/projects\/Payments\?tab=summary$/,
+      );
+      expect(screen.getByText("Summary body")).toBeInTheDocument();
+    });
+
+    it("falls back to the Board for a link that names no tab", () => {
+      renderPage("/projects/Payments?ticket=ticket-1&ask=3");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments\?tab=board$/);
+      expect(screen.getByTestId("ticket-board")).toBeVisible();
+      expect(screen.queryByText("Home body")).toBeNull();
+    });
+
+    it("goes back to the Inbox when the Inbox opened it", () => {
+      renderPage([
+        "/inbox",
+        {
+          pathname: "/projects/Payments",
+          search: "?ticket=ticket-1",
+          state: RETURN_ON_TICKET_CLOSE_STATE,
+        },
+      ]);
+      fireEvent.click(screen.getByRole("button", { name: "Close ticket ticket-1" }));
+      expect(screen.getByTestId("inbox")).toBeInTheDocument();
+      expect(screen.getByTestId("location")).toHaveTextContent(/^\/inbox$/);
+    });
   });
 
   it("resets expansion when closing or switching tickets", () => {

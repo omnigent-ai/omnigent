@@ -101,6 +101,7 @@ import type { SessionTicket, TicketRequest } from "@/lib/ticketRequestsApi";
 import { markTicketSeen } from "@/lib/projectTicketsApi";
 import { answerReceiptLine } from "@/projectHome/answerReceipt";
 import {
+  RETURN_ON_TICKET_CLOSE_STATE,
   TICKET_ASK_PARAM,
   projectHomePath,
   ticketPanelSearch,
@@ -858,7 +859,11 @@ export function InboxPage() {
               <CheckIcon className="size-3.5" /> Mark read
             </Button>
             <Button asChild size="xs" className={PRIMARY_ACTION}>
-              <Link to={ticketLocation(item, item.ask_position)} componentId="inbox.ticket_cc.open">
+              <Link
+                to={ticketLocation(item, item.ask_position)}
+                state={RETURN_ON_TICKET_CLOSE_STATE}
+                componentId="inbox.ticket_cc.open"
+              >
                 Open ticket <ArrowRightIcon className="size-3.5" />
               </Link>
             </Button>
@@ -900,7 +905,11 @@ export function InboxPage() {
           </p>
           <InboxActions>
             <Button asChild size="xs" className={PRIMARY_ACTION}>
-              <Link to={ticketLocation(item)} componentId="inbox.ticket_triage.open">
+              <Link
+                to={ticketLocation(item)}
+                state={RETURN_ON_TICKET_CLOSE_STATE}
+                componentId="inbox.ticket_triage.open"
+              >
                 Open ticket <ArrowRightIcon className="size-3.5" />
               </Link>
             </Button>
@@ -934,7 +943,11 @@ export function InboxPage() {
           </p>
           <InboxActions>
             <Button asChild size="xs" className={PRIMARY_ACTION}>
-              <Link to={ticketLocation(item, item.ask_position)} componentId="inbox.answered.open">
+              <Link
+                to={ticketLocation(item, item.ask_position)}
+                state={RETURN_ON_TICKET_CLOSE_STATE}
+                componentId="inbox.answered.open"
+              >
                 Open ticket <ArrowRightIcon className="size-3.5" />
               </Link>
             </Button>
@@ -977,7 +990,11 @@ export function InboxPage() {
           <p className="text-sm text-muted-foreground">{waitingOn}</p>
           <InboxActions>
             <Button asChild size="xs" className={PRIMARY_ACTION}>
-              <Link to={ticketLocation(item, item.ask_position)} componentId="inbox.ticket.open">
+              <Link
+                to={ticketLocation(item, item.ask_position)}
+                state={RETURN_ON_TICKET_CLOSE_STATE}
+                componentId="inbox.ticket.open"
+              >
                 Open ticket <ArrowRightIcon className="size-3.5" />
               </Link>
             </Button>
@@ -1836,7 +1853,10 @@ function SuggestionLinks({ item }: { item: Suggestion }) {
   );
 }
 
-/** Board route with the ticket's panel open, scrolled to activity *askPosition* when given. */
+/**
+ * Board route with the ticket's panel open, scrolled to activity *askPosition* when given.
+ * Links to it carry `RETURN_ON_TICKET_CLOSE_STATE`, so closing the ticket returns here.
+ */
 function ticketLocation(
   ticket: Pick<SessionTicket, "project_id" | "ticket_id">,
   askPosition?: number | null,
@@ -1871,6 +1891,7 @@ function OpenTicketButton({
     >
       <Link
         to={ticketLocation(ticket)}
+        state={RETURN_ON_TICKET_CLOSE_STATE}
         aria-disabled={disabled}
         title={ticket.title}
         onClick={(event) => {

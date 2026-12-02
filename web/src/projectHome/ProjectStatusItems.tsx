@@ -1,6 +1,6 @@
 import { formatLines } from "@/lib/projectStatusApi";
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "@/lib/routing";
+import { Link, useSearchParams } from "@/lib/routing";
 import { Badge } from "@/components/ui/badge";
 import {
   Dialog,
@@ -292,6 +292,8 @@ function ItemTable({
 
 function ItemLink({ row, projectName }: { row: ProjectStatusItem; projectName: string }) {
   const projectRef = useProjectRef(projectName);
+  // Keeps the Summary tab in the link, so closing the ticket returns to it.
+  const [searchParams] = useSearchParams();
   const className = "min-w-0 wrap-anywhere text-foreground underline-offset-4 hover:underline";
   if (row.kind === "pull_request" && row.url)
     return (
@@ -307,7 +309,10 @@ function ItemLink({ row, projectName }: { row: ProjectStatusItem; projectName: s
       </Link>
     );
   return (
-    <Link to={`${projectHomePath(projectRef)}${ticketPanelSearch(row.id)}`} className={className}>
+    <Link
+      to={`${projectHomePath(projectRef)}${ticketPanelSearch(row.id, searchParams)}`}
+      className={className}
+    >
       {row.title || "Untitled ticket"}
     </Link>
   );

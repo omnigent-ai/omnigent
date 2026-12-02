@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { parseAskPosition } from "./useTicketAsk";
 import {
+  closedPanelSearch,
   PROJECT_PANEL_SESSION_PARAM,
+  RETURN_ON_TICKET_CLOSE_STATE,
+  returnsOnTicketClose,
   TICKET_ASK_PARAM,
   projectHomePath,
   projectHomeView,
@@ -123,5 +126,41 @@ describe("projectHomeView", () => {
     expect(view("", false)).toBe("board");
     expect(view("tab=board", false)).toBe("board");
     expect(view("tab=summary", false)).toBe("summary");
+  });
+
+  it("shows the board while a ticket is open from another tab", () => {
+    expect(view("tab=summary&ticket=t1", true)).toBe("board");
+    expect(view("tab=files&folder=f1&ticket=t1", false)).toBe("board");
+  });
+});
+
+describe("closing the side panel", () => {
+  const closed = (search: string, hasHome: boolean) =>
+    closedPanelSearch(new URLSearchParams(search), { hasHome }).toString();
+
+  it("keeps the tab a ticket was opened from, with its filters", () => {
+    const opened = ticketPanelSearch("t1", new URLSearchParams("tab=board&group=kind&needs_you=1"));
+    expect(opened).toBe("?tab=board&group=kind&needs_you=1&ticket=t1");
+    expect(closed(opened.slice(1), true)).toBe("tab=board&group=kind&needs_you=1");
+    expect(closed("tab=summary&ticket=t1", true)).toBe("tab=summary");
+    expect(closed("tab=files&folder=f1&ticket=t1", true)).toBe("tab=files&folder=f1");
+  });
+
+  it("falls back to the Board, not Home, for a ticket link without a tab", () => {
+    expect(closed(`ticket=t1&${TICKET_ASK_PARAM}=3`, true)).toBe("tab=board");
+    // Without a Home page, a bare link already shows the Board.
+    expect(closed("ticket=t1", false)).toBe("");
+  });
+
+  it("leaves other panels' views alone", () => {
+    // The Lead's chat opened from Home still closes back to Home.
+    expect(closed("orchestrator=1", true)).toBe("");
+    expect(closed(`${PROJECT_PANEL_SESSION_PARAM}=s1&tab=board`, true)).toBe("tab=board");
+  });
+
+  it("recognizes only the return marker as a request to go back", () => {
+    expect(returnsOnTicketClose(RETURN_ON_TICKET_CLOSE_STATE)).toBe(true);
+    for (const state of [null, undefined, "returnOnTicketClose", { returnOnTicketClose: "yes" }])
+      expect(returnsOnTicketClose(state)).toBe(false);
   });
 });

@@ -16,6 +16,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
+import { RETURN_ON_TICKET_CLOSE_STATE } from "@/projectHome/projectHomeNavigation";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { InboxPage } from "./InboxPage";
 import { useWhatsNewStore } from "@/components/WhatsNew";
@@ -209,12 +210,15 @@ function renderPage(
   return { ...result, rerenderPage: () => result.rerender(tree()) };
 }
 
-let lastLocation = { pathname: "", search: "" };
+let lastLocation: { pathname: string; search: string; state?: unknown } = {
+  pathname: "",
+  search: "",
+};
 
 /** Records where the page navigated, e.g. to the new-session composer. */
 function LocationProbe() {
   const location = useLocation();
-  lastLocation = { pathname: location.pathname, search: location.search };
+  lastLocation = { pathname: location.pathname, search: location.search, state: location.state };
   return null;
 }
 
@@ -2285,5 +2289,8 @@ describe("untriaged tickets", () => {
     expect(card).toHaveTextContent("The banner stays after the sync finishes.");
     const open = within(card).getByRole("link", { name: /Open ticket/ });
     expect(open.getAttribute("href")).toContain("ticket_1");
+    // The link marks the visit, so closing the ticket comes back to the Inbox.
+    fireEvent.click(open);
+    expect(lastLocation.state).toEqual(RETURN_ON_TICKET_CLOSE_STATE);
   });
 });
