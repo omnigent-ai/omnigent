@@ -5,7 +5,7 @@ from __future__ import annotations
 import builtins
 from typing import cast
 
-from sqlalchemy import CursorResult, and_, asc, case, desc, or_, select, update
+from sqlalchemy import CursorResult, and_, asc, case, desc, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -643,13 +643,13 @@ class SqlAlchemyAgentStore(AgentStore):
                 ).scalar_one_or_none()
                 if cursor_at is None:
                     raise StaleCursorError(after)
-                # The non-strict bound makes the index seek start at the cursor.
                 stmt = stmt.where(
-                    SqlAgent.created_at <= cursor_at,
-                    or_(
-                        SqlAgent.created_at < cursor_at,
-                        and_(SqlAgent.created_at == cursor_at, SqlAgent.id < after),
-                    ),
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlAgent.created_at, SqlAgent.id),
+                        (cursor_at, after),
+                        descending=True,
+                    )
                 )
             stmt = stmt.order_by(desc(SqlAgent.created_at), desc(SqlAgent.id))
             rows = list(session.execute(stmt.limit(_USER_AGENT_READ_CAP + 1)).scalars())
