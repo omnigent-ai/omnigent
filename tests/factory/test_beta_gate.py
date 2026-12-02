@@ -18,6 +18,8 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.statements import recorded_statements
 from tests.factory.conftest import FakeClock
 
+pytestmark = pytest.mark.usefixtures("_beta_registry")
+
 ALICE = "alice@example.com"
 
 

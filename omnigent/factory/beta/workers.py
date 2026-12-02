@@ -74,9 +74,9 @@ class _Run:
         self.stopped = self.stopped or saved is None
         return saved
 
-    def finish(self) -> None:
+    def finish(self, *, completed: bool = False) -> None:
         with workspace_scope(DEFAULT_WORKSPACE_ID):
-            self._store.release_lease(self._lease, self._holder)
+            self._store.release_lease(self._lease, self._holder, completed=completed)
 
     def out_of_time(self) -> bool:
         self.stopped = self.stopped or self._monotonic() >= self._deadline
@@ -156,7 +156,8 @@ def run_purge(
                     break
             steps = pending
     finally:
-        run.finish()
+        # A run that stops early keeps its lease's cursor, so the next run resumes there.
+        run.finish(completed=not run.stopped)
     return run.deleted
 
 
@@ -170,8 +171,7 @@ def run_sweep(
 ) -> int:
     """One leased pass deleting the beta rows of projects that no longer exist.
 
-    Each page of projects is checked against ``projects``, and each missing project's
-    rows go as a project delete removes them, cleaners first. The cursor is saved in the
+    Each page of projects is checked against ``projects``. The cursor is saved in the
     lease once a page's projects are cleared, so the next run resumes there; a
     finished walk starts over. A separate primary-key walk removes orphaned queue
     rows, including projects with no documents or events. Returns rows deleted.
@@ -182,6 +182,7 @@ def run_sweep(
     state = run.renew()
     if state is None:
         return 0
+    completed = False
     try:
         cursor = state.get("cursor")
         if cursor is not None:
@@ -225,8 +226,9 @@ def run_sweep(
         while state.get("projects_complete") is True and not run.out_of_time():
             run.batch(partial(store.sweep_queue, state), state=state)
             if state.get("queue_complete"):
-                run.renew({"cursor": None})
+                # A finished walk deletes its lease, so the next run starts over.
+                completed = True
                 break
     finally:
-        run.finish()
+        run.finish(completed=completed)
     return run.deleted

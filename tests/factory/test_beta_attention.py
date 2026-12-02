@@ -98,7 +98,7 @@ def test_ttl_purge_frees_the_entry(
 ) -> None:
     assert store.put_attention(project, None, "session", "message", "completed", generation=1)
     clock.now += 31 * 86400
-    assert store._purge_documents() == 1
+    assert store.purge_steps()[0]().deleted == 1
     assert store.get_doc(_scope(store, None), "attention", "session") is None
     assert store.put_attention(project, None, "session", "message", "completed", generation=1)
 

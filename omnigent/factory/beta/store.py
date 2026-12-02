@@ -41,7 +41,7 @@ from functools import partial
 from typing import Any, Generic, TypeVar
 
 import zstandard
-from sqlalchemy import LargeBinary, delete, select, tuple_, type_coerce, update
+from sqlalchemy import LargeBinary, case, delete, or_, select, tuple_, type_coerce, update
 from sqlalchemy.exc import IntegrityError, OperationalError, StatementError
 from sqlalchemy.orm import Session
 
@@ -53,13 +53,17 @@ from omnigent.db.beta_factory_models import (
     SqlBetaFactoryQueue,
 )
 from omnigent.db.db_models import (
+    DEFAULT_WORKSPACE_ID,
     SqlPreference,
     SqlProject,
     current_workspace_id,
 )
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, open_envelope
 from omnigent.db.keyset import keyset_after
-from omnigent.db.preference_rows import insert_preference_row_if_missing, upsert_preference_row
+from omnigent.db.preference_rows import (
+    insert_preference_row_if_missing,
+    upsert_preference_row,
+)
 from omnigent.db.utils import (
     create_small_pool_engine,
     make_named_managed_session_maker,
@@ -115,8 +119,10 @@ MAX_DELAY_SECONDS = 7 * 86_400
 #: Dead letters one project keeps, and for how long.
 DEAD_LETTER_CAP = 1_000
 DEAD_LETTER_TTL_DAYS = 7
-#: Age after which events of a stream this server doesn't know are purged.
+#: Events of streams no longer registered are purged after this many days.
 UNKNOWN_STREAM_TTL_DAYS = 90
+#: Retain an interrupted worker's resume state for at most this long without renewal.
+WORKER_LEASE_RETENTION_SECONDS = 7 * 86_400
 #: Most projects one deleted-project page checks.
 SWEEP_PAGE_MAX = 100
 
@@ -128,7 +134,8 @@ _DAY_SECONDS = 86_400
 #: What reading a damaged row raises: ValueError for a bad envelope, JSON or UTF-8,
 #: ZstdError for a corrupt compression frame, the missing-cipher error for encrypted
 #: data, and RecursionError for JSON nested too deeply to parse.
-_UNREADABLE = (ValueError, zstandard.ZstdError, EnvelopeCipherUnavailableError, RecursionError)
+_TEMPORARY = (EnvelopeCipherUnavailableError,)
+_UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError, *_TEMPORARY)
 
 # Keyed by the item's queue code, then its id.
 _DEAD_LETTERS = DocKind(
@@ -423,6 +430,33 @@ def _log_skipped(error: Exception, project: str, row: str) -> None:
     )
 
 
+def _log_cipher_unavailable(error: Exception, project: str, row: str) -> None:
+    _logger.warning(
+        "Left a beta row in place while the cipher is unavailable in workspace %d, "
+        "project %s: %s (%s)",
+        current_workspace_id(),
+        project,
+        row,
+        type(error).__name__,
+    )
+
+
+def _counter_value(stored: bytes | None, workspace: int, project: str, key: bytes) -> int:
+    """Read a counter without treating an unreadable value as zero."""
+    try:
+        payload = _payload(stored) if stored is not None else {"v": 1, "n": 0}
+        return max(0, int(payload.get("n", 0)))
+    except (*_UNREADABLE, TypeError, OverflowError) as error:
+        _logger.warning(
+            "Skipped an unreadable beta counter in workspace %d, project %s: %s (%s)",
+            workspace,
+            project,
+            key.hex(),
+            type(error).__name__,
+        )
+        raise BetaUnreadableCounterError(workspace, project) from error
+
+
 def _opened_lease(stored: bytes) -> dict[str, Any] | None:
     lease = _opened(stored)
     if (
@@ -638,8 +672,16 @@ class SqlAlchemyBetaFactoryStore:
         def write(session: Session) -> bool:
             counter_pk = _doc_pk(workspace, scope, COUNTER_KIND_CODE, spec.code.to_bytes(2, "big"))
             counter = session.execute(
-                select(table.payload).where(*counter_pk).with_for_update()
+                select(type_coerce(table.payload, LargeBinary))
+                .where(*counter_pk)
+                .with_for_update()
             ).first()
+            count = _counter_value(
+                None if counter is None else counter[0],
+                workspace,
+                scope,
+                spec.code.to_bytes(2, "big"),
+            )
             if counter is None:
                 self._count(session, workspace, scope, spec, 0, now)
             pk = _doc_pk(workspace, scope, spec.code, key)
@@ -657,7 +699,7 @@ class SqlAlchemyBetaFactoryStore:
                     "too many attention writes for this user",
                     retry_after_seconds=_retry_after(spec.writes_per_second),
                 )
-            if found is None and counter is not None and counter.payload.get("n", 0) >= spec.cap:
+            if found is None and counter is not None and count >= spec.cap:
                 oldest = session.execute(
                     select(table.doc_key)
                     .where(
@@ -681,7 +723,7 @@ class SqlAlchemyBetaFactoryStore:
                 "status": status,
                 "generation": generation,
             }
-            self._upsert(session, workspace, scope, spec, key, now, lambda _: payload)
+            self._upsert(session, workspace, scope, spec, key, now, payload)
             return True
 
         return self._write("put_attention", write)
@@ -796,7 +838,9 @@ class SqlAlchemyBetaFactoryStore:
         granted = self._limits.count((workspace, project, spec.code, day), spec.day_cap, granted)
         if granted < len(payloads):
             _logger.warning(
-                "Dropped %d beta %s events over this pod's limits", len(payloads) - granted, stream
+                "Dropped %d beta %s events over this pod's limits",
+                len(payloads) - granted,
+                stream,
             )
         kept = payloads[:granted]
 
@@ -883,8 +927,16 @@ class SqlAlchemyBetaFactoryStore:
         tables: tuple[tuple[Any, tuple[Any, ...], tuple[Any, ...]], ...] = (
             (
                 SqlBetaFactoryEvent,
-                (SqlBetaFactoryEvent.stream, SqlBetaFactoryEvent.day, SqlBetaFactoryEvent.id),
-                (SqlBetaFactoryEvent.stream, SqlBetaFactoryEvent.day, SqlBetaFactoryEvent.id),
+                (
+                    SqlBetaFactoryEvent.stream,
+                    SqlBetaFactoryEvent.day,
+                    SqlBetaFactoryEvent.id,
+                ),
+                (
+                    SqlBetaFactoryEvent.stream,
+                    SqlBetaFactoryEvent.day,
+                    SqlBetaFactoryEvent.id,
+                ),
             ),
             (
                 SqlBetaFactoryDoc,
@@ -928,7 +980,10 @@ class SqlAlchemyBetaFactoryStore:
         :returns: How many *kind* documents went; callers loop until it returns 0.
         """
         project, workspace = _project(project_id), current_workspace_id()
-        source, reverse = _doc_kind(kind, project), _doc_kind(reverse_kind, WORKSPACE_SCOPE)
+        source, reverse = (
+            _doc_kind(kind, project),
+            _doc_kind(reverse_kind, WORKSPACE_SCOPE),
+        )
         docs, now = SqlBetaFactoryDoc, int(self._clock())
         batch = (
             select(*_DOC_COLUMNS)
@@ -964,18 +1019,22 @@ class SqlAlchemyBetaFactoryStore:
     # ── Queue ───────────────────────────────────────────────────────────────
 
     def enqueue(
-        self, queue: str, project_id: str, payload: dict[str, Any], *, delay_seconds: int = 0
+        self,
+        queue: str,
+        project_id: str,
+        payload: dict[str, Any],
+        *,
+        delay_seconds: int = 0,
     ) -> str | None:
         """Add a work item, due after *delay_seconds*; its id, or ``None`` when gated off.
 
-        :raises BetaStoreError: When the delay exceeds seven days.
         :raises BetaRateLimitError: When this pod's rate for (project, queue) is spent.
         :raises BetaValueTooLargeError: When the stored payload is too large.
         """
         project, spec = _project(project_id), _queue(queue)
-        _require_version(payload)
         if delay_seconds > MAX_DELAY_SECONDS:
             raise BetaStoreError("a queue item can be delayed by at most seven days")
+        _require_version(payload)
         if not self._gate(project):
             return None
         workspace = current_workspace_id()
@@ -1010,8 +1069,9 @@ class SqlAlchemyBetaFactoryStore:
 
         A claim extends an item's ``due_at`` to the end of its lease, so it comes back
         if it isn't acked or retried in time. Claims run per workspace, through the due
-        index. Items for projects whose gate is closed, or whose payload can't be
-        read, are dropped; items past their attempts become dead letters.
+        index. Items for projects whose gate is closed, or whose payload is corrupt,
+        are dropped; items past their attempts become dead letters. If the cipher is
+        unavailable, the item stays unchanged and the claim stops there.
         """
         spec, workspace, now = _queue(queue), current_workspace_id(), int(self._clock())
         table, until = SqlBetaFactoryQueue, now + spec.lease_seconds
@@ -1030,37 +1090,54 @@ class SqlAlchemyBetaFactoryStore:
             .with_for_update(skip_locked=True)
         )
 
-        def write(session: Session) -> list[tuple[QueueItem, bool]]:
-            items = []
-            for row in list(session.execute(due)):
+        def write(session: Session) -> list[tuple[Any, dict[str, Any] | None, bool]]:
+            opened: list[tuple[Any, dict[str, Any] | None, bool]] = []
+            for row in session.execute(due):
                 try:
                     payload = _payload(row[3])
+                except EnvelopeCipherUnavailableError as error:
+                    _logger.warning(
+                        "Left a beta row in place while the cipher is unavailable "
+                        "in workspace %d, project %s: %s (%s)",
+                        current_workspace_id(),
+                        row.project_id,
+                        f"{queue} queue item {row.id}",
+                        type(error).__name__,
+                    )
+                    break
                 except _UNREADABLE as error:
                     _log_skipped(error, row.project_id, f"{queue} queue item {row.id}")
-                    session.execute(delete(table).where(*scope, table.id == row.id))
-                    continue
+                    payload = None
                 exhausted = row.attempts >= spec.max_attempts
-                attempts = row.attempts if exhausted else row.attempts + 1
+                opened.append((row, payload, exhausted))
+            if opened:
                 session.execute(
                     update(table)
-                    .where(*scope, table.id == row.id)
-                    .values(lease_until=until, due_at=until, attempts=attempts)
-                )
-                items.append(
-                    (
-                        QueueItem(
-                            queue, row.id, row.project_id, payload, attempts, row.created_at
+                    .where(*scope, table.id.in_([row.id for row, _, _ in opened]))
+                    .values(
+                        lease_until=until,
+                        due_at=until,
+                        attempts=case(
+                            (table.attempts < spec.max_attempts, table.attempts + 1),
+                            else_=table.attempts,
                         ),
-                        exhausted,
                     )
                 )
-            return items
+            return opened
 
-        items = []
-        for item, exhausted in self._write("claim_work", write):
+        items, dropped = [], []
+        for row, payload, exhausted in self._write("claim_work", write):
+            item = QueueItem(
+                queue,
+                row.id,
+                row.project_id,
+                payload or {},
+                row.attempts if exhausted else row.attempts + 1,
+                row.created_at,
+            )
             try:
-                if not self._gate(item.project_id):
-                    self.ack(item)
+                if payload is None or not self._gate(row.project_id):
+                    dropped.append(item)
                 elif exhausted:
                     # Its last claim's lease ran out with no ack or retry.
                     self._dead_letter(spec, item)
@@ -1073,21 +1150,29 @@ class SqlAlchemyBetaFactoryStore:
                     item.queue,
                     type(exc).__name__,
                 )
+        if dropped:
+            try:
+                self._drop(spec.code, dropped)
+            except OperationalError as exc:
+                # Their leases run out, so a later claim drops them again.
+                _logger.warning(
+                    "Deferred cleanup for beta work items %s of queue %s (%s)",
+                    ", ".join(item.id for item in dropped),
+                    queue,
+                    type(exc).__name__,
+                )
         return items
 
     def ack(self, item: QueueItem) -> bool:
-        """Delete a finished item only if its claim is still current.
-
-        Returns whether it was deleted.
-        """
-        return self._drop(_queue(item.queue).code, item.id, item.attempts) > 0
+        """Delete a finished item; whether it was still queued."""
+        return self._drop(_queue(item.queue).code, [item]) > 0
 
     def retry(self, item: QueueItem) -> None:
         """Make a failed item due again after a doubling backoff, or a dead letter once
-        it has used its attempts. A stale claim leaves a newer claim unchanged."""
+        it has used its attempts."""
         spec = _queue(item.queue)
         if not self._gate(item.project_id):
-            self._drop(spec.code, item.id, item.attempts)
+            self._drop(spec.code, [item])
             return
         if item.attempts >= spec.max_attempts:
             self._dead_letter(spec, item)
@@ -1095,21 +1180,27 @@ class SqlAlchemyBetaFactoryStore:
         workspace, now = current_workspace_id(), int(self._clock())
         delay = min(BACKOFF_MAX_SECONDS, spec.backoff_seconds * 2 ** max(0, item.attempts - 1))
         table = SqlBetaFactoryQueue
-        pk = (table.workspace_id == workspace, table.queue == spec.code, table.id == item.id)
+        pk = (
+            table.workspace_id == workspace,
+            table.queue == spec.code,
+            table.id == item.id,
+            table.attempts == item.attempts,
+        )
 
         def write(session: Session) -> None:
-            session.execute(
-                update(table)
-                .where(*pk, table.attempts == item.attempts)
-                .values(due_at=now + delay, lease_until=None)
-            )
+            session.execute(update(table).where(*pk).values(due_at=now + delay, lease_until=None))
 
         self._write("retry_work", write)
 
     # ── Worker leases ───────────────────────────────────────────────────────
 
     def acquire_lease(
-        self, name: str, holder: str, seconds: int, *, state: dict[str, Any] | None = None
+        self,
+        name: str,
+        holder: str,
+        seconds: int,
+        *,
+        state: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Take or renew the worker lease *name* for *seconds*.
 
@@ -1119,6 +1210,8 @@ class SqlAlchemyBetaFactoryStore:
         :param state: Replaces the saved state when given.
         :returns: The saved state when *holder* now holds the lease, else ``None``.
         """
+        if state is not None and not isinstance(state, dict):
+            raise BetaStoreError("worker lease state must be a dict")
         now, pk = int(self._clock()), _lease_pk(name)
         values = {"lease_until": now + seconds, "due_at": now + seconds}
 
@@ -1169,16 +1262,21 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("acquire_worker_lease", write)
 
-    def release_lease(self, name: str, holder: str) -> None:
-        """Give up the worker lease *name* if *holder* holds it, keeping its saved state."""
+    def release_lease(self, name: str, holder: str, *, completed: bool = False) -> None:
+        """Release an owned lease; delete completed work, otherwise keep its resume state."""
         pk = _lease_pk(name)
 
         def write(session: Session) -> None:
             found = session.execute(
                 select(_RAW_QUEUE_PAYLOAD).where(*pk).with_for_update()
             ).first()
-            if found is not None and (_opened(found[0]) or {}).get("holder") == holder:
-                session.execute(update(SqlBetaFactoryQueue).where(*pk).values(lease_until=None))
+            if found is not None and (_opened_lease(found[0]) or {}).get("holder") == holder:
+                if completed:
+                    session.execute(delete(SqlBetaFactoryQueue).where(*pk))
+                else:
+                    session.execute(
+                        update(SqlBetaFactoryQueue).where(*pk).values(lease_until=None)
+                    )
 
         self._write("release_worker_lease", write)
 
@@ -1188,12 +1286,17 @@ class SqlAlchemyBetaFactoryStore:
         """The purge's steps; each call deletes up to :data:`DELETE_BATCH` expired rows.
 
         Expired documents first, then each registered stream's events past its TTL,
-        one stream per step, then all events past the longest retention period.
-        Runs across workspaces; callers must hold the global purge lease.
+        one stream per step, then all events past the longest retention period, then
+        abandoned worker leases. Runs across workspaces; callers must hold the global
+        purge lease, which sits in ``DEFAULT_WORKSPACE_ID`` (0) so that every pod
+        contends for the same one.
         Not gated: retention runs while Factory is off.
         """
         longest = max(
-            (UNKNOWN_STREAM_TTL_DAYS, *(stream.ttl_days for stream in EVENT_STREAMS.values()))
+            (
+                UNKNOWN_STREAM_TTL_DAYS,
+                *(stream.ttl_days for stream in EVENT_STREAMS.values()),
+            )
         )
         state = _DocumentPurgeState(after=_purge_cursor(after))
         return [
@@ -1203,16 +1306,60 @@ class SqlAlchemyBetaFactoryStore:
                 for stream in EVENT_STREAMS.values()
             ),
             partial(self._purge_events, None, longest),
+            self._purge_worker_leases,
         ]
+
+    def _purge_worker_leases(self) -> int:
+        """Delete abandoned default-workspace leases through the queue's due-time index."""
+        leases, now = SqlBetaFactoryQueue, int(self._clock())
+        scope = (
+            leases.workspace_id == DEFAULT_WORKSPACE_ID,
+            leases.queue == LEASE_QUEUE_CODE,
+        )
+        batch = (
+            select(leases.id, leases.lease_until)
+            .where(*scope, leases.due_at < now - WORKER_LEASE_RETENTION_SECONDS)
+            .order_by(leases.due_at, leases.id)
+            .limit(DELETE_BATCH)
+            .with_for_update(skip_locked=True)
+        )
+
+        def write(session: Session) -> int:
+            # Renewal updates due_at and lease_until together under the same row lock.
+            ids = [
+                row.id
+                for row in session.execute(batch)
+                if row.lease_until is None or row.lease_until <= now
+            ]
+            if ids:
+                session.execute(delete(leases).where(*scope, leases.id.in_(ids)))
+            return len(ids)
+
+        return self._write("purge_worker_leases", write)
 
     def _purge_documents(self, state: _DocumentPurgeState) -> PurgeBatch:
         """Delete a batch of expired documents and move their counters down with them."""
         docs, now = SqlBetaFactoryDoc, int(self._clock())
         key = (docs.workspace_id, docs.project_id, docs.kind, docs.doc_key)
+        remaining = docs.__table__.alias("remaining_documents")
+        has_documents = (
+            select(1)
+            .where(
+                remaining.c.workspace_id == docs.workspace_id,
+                remaining.c.project_id == docs.project_id,
+                remaining.c.kind != COUNTER_KIND_CODE,
+            )
+            .exists()
+        )
+        # Keep counters until their scope's documents are gone. A rewrite between
+        # purge batches must still find its document counted under the caps.
         expiry_key = (docs.expires_day, *key)
         batch = (
             select(*expiry_key)
-            .where(docs.expires_day < day_of(now))
+            .where(
+                docs.expires_day < day_of(now),
+                or_(docs.kind != COUNTER_KIND_CODE, ~has_documents),
+            )
             .order_by(*expiry_key)
             .limit(DELETE_BATCH)
             .with_for_update(skip_locked=True)
@@ -1233,7 +1380,9 @@ class SqlAlchemyBetaFactoryStore:
                     # A bad owner's counters must not roll back healthy owners in this page.
                     with session.begin_nested():
                         session.execute(delete(docs).where(tuple_(*key).in_(rows)))
-                        for code, count in sorted(Counter(row[2] for row in rows).items()):
+                        # An expired counter row goes without moving any counter.
+                        counted = [row for row in rows if row[2] != COUNTER_KIND_CODE]
+                        for code, count in sorted(Counter(row[2] for row in counted).items()):
                             self._move_counter(
                                 session,
                                 workspace,
@@ -1243,9 +1392,16 @@ class SqlAlchemyBetaFactoryStore:
                                 None,
                                 now,
                             )
-                        self._move_counter(
-                            session, workspace, project, _TOTAL_KEY, -len(rows), None, now
-                        )
+                        if counted:
+                            self._move_counter(
+                                session,
+                                workspace,
+                                project,
+                                _TOTAL_KEY,
+                                -len(counted),
+                                None,
+                                now,
+                            )
                 except BetaUnreadableCounterError:
                     state.excluded.add((workspace, project))
                 else:
@@ -1258,24 +1414,20 @@ class SqlAlchemyBetaFactoryStore:
         return result
 
     def _purge_events(self, stream: int | None, ttl_days: int) -> int:
-        """Delete old events of one stream, or every stream when *stream* is None."""
+        """Delete a batch of events older than *ttl_days*, of one stream or of any."""
         events = SqlBetaFactoryEvent
-        key = (events.day, events.workspace_id, events.project_id, events.stream, events.id)
-        batch = (
-            select(*key)
-            .prefix_with(_HINT, dialect="mysql")
-            .where(events.day < day_of(self._clock()) - ttl_days)
-            .limit(DELETE_BATCH)
+        key = (
+            events.day,
+            events.workspace_id,
+            events.project_id,
+            events.stream,
+            events.id,
         )
-
-        if stream is None:
-            # The day-led index also covers streams unknown to this server.
-            batch = batch.order_by(*key)
-        else:
-            # Keep each registered stream on the stream-led index.
-            batch = batch.where(events.stream == stream).order_by(
-                events.day, events.workspace_id, events.project_id, events.id
-            )
+        batch = select(*key).prefix_with(_HINT, dialect="mysql")
+        batch = batch.where(events.day < day_of(self._clock()) - ttl_days)
+        if stream is not None:
+            batch = batch.where(events.stream == stream)
+        batch = batch.order_by(*key).limit(DELETE_BATCH)
 
         def write(session: Session) -> int:
             rows = [tuple(row) for row in session.execute(batch)]
@@ -1364,10 +1516,8 @@ class SqlAlchemyBetaFactoryStore:
             rows = list(session.execute(batch.with_for_update(skip_locked=True)))
             owners: defaultdict[int, set[str]] = defaultdict(set)
             for row in rows:
-                if row.queue != LEASE_QUEUE_CODE and row.project_id not in (
-                    WORKSPACE_SCOPE,
-                    USER_SCOPE,
-                ):
+                # Reserved scopes have no project row, so they are never orphaned.
+                if row.queue != LEASE_QUEUE_CODE and not is_reserved_scope(row.project_id):
                     owners[row.workspace_id].add(row.project_id)
             missing: set[tuple[int, str]] = set()
             for workspace, projects in sorted(owners.items()):
@@ -1437,12 +1587,22 @@ class SqlAlchemyBetaFactoryStore:
         self._count(session, workspace, project, spec, 1, now)
         session.add(
             SqlBetaFactoryDoc(
-                workspace_id=workspace, project_id=project, kind=spec.code, doc_key=key, **values
+                workspace_id=workspace,
+                project_id=project,
+                kind=spec.code,
+                doc_key=key,
+                **values,
             )
         )
 
     def _count(
-        self, session: Session, workspace: int, project: str, spec: DocKind, delta: int, now: int
+        self,
+        session: Session,
+        workspace: int,
+        project: str,
+        spec: DocKind,
+        delta: int,
+        now: int,
     ) -> None:
         """Move the (project, kind) and project counters by *delta*, refusing to pass a cap.
 
@@ -1475,18 +1635,9 @@ class SqlAlchemyBetaFactoryStore:
         user = scope_of(project) is Scope.USER
         if user and found is None and delta < 0:
             return
-        try:
-            payload = _payload(found[0]) if found is not None else {"v": 1, "n": 0}
-            count = max(0, int(payload.get("n", 0))) + delta
-        except (*_UNREADABLE, TypeError, OverflowError) as error:
-            _logger.warning(
-                "Skipped an unreadable beta counter in workspace %d, project %s: %s (%s)",
-                workspace,
-                project,
-                key.hex(),
-                type(error).__name__,
-            )
-            raise BetaUnreadableCounterError(workspace, project) from error
+        count = (
+            _counter_value(None if found is None else found[0], workspace, project, key) + delta
+        )
         if cap is not None and delta > 0 and count > cap:
             limit = "total" if key == _TOTAL_KEY else _limit_name(int.from_bytes(key, "big"))
             raise BetaCapError(limit, cap)
@@ -1495,7 +1646,7 @@ class SqlAlchemyBetaFactoryStore:
             if delta >= 0:
                 expires = day_of(now) + _USER_SCOPE_TTL_DAYS
             elif found is not None:
-                expires = found[1]
+                expires = found.expires_day
         values = {
             "payload": {"v": 1, "n": max(0, count)},
             "updated_at": now,
@@ -1514,11 +1665,8 @@ class SqlAlchemyBetaFactoryStore:
             )
         )
 
-    def _drop(self, code: int, item_id: str, generation: int) -> int:
-        """Delete an item only while its claimed generation is current.
-
-        Returns how many rows were deleted.
-        """
+    def _drop(self, code: int, items: list[QueueItem]) -> int:
+        """Delete this workspace's items only while their claimed generation matches."""
         table, workspace = SqlBetaFactoryQueue, current_workspace_id()
 
         def write(session: Session) -> int:
@@ -1526,24 +1674,27 @@ class SqlAlchemyBetaFactoryStore:
                 delete(table).where(
                     table.workspace_id == workspace,
                     table.queue == code,
-                    table.id == item_id,
-                    table.attempts == generation,
+                    tuple_(table.id, table.attempts).in_(
+                        [(item.id, item.attempts) for item in items]
+                    ),
                 )
             )
             return int(getattr(result, "rowcount", 0))
 
         return self._write("drop_work", write)
 
-    def _dead_letter(
-        self, spec: WorkQueue, item: QueueItem, *, generation: int | None = None
-    ) -> None:
-        """Replace an item that ran out of attempts with a dead-letter document.
+    def _dead_letter(self, spec: WorkQueue, item: QueueItem) -> None:
+        """Replace exhausted work with a dead letter, retaining it during cipher outages.
 
-        The item is dropped instead when its counter cannot be read, its project's dead
-        letters are full, or it won't fit."""
-        generation = item.attempts if generation is None else generation
+        Drop the item if its counter is damaged, its dead letters are full, or it is too large.
+        """
         workspace, now = current_workspace_id(), int(self._clock())
-        letter = {"v": 1, "queue": item.queue, "attempts": item.attempts, "item": item.payload}
+        letter = {
+            "v": 1,
+            "queue": item.queue,
+            "attempts": item.attempts,
+            "item": item.payload,
+        }
         table, key = SqlBetaFactoryQueue, f"{spec.code}:{item.id}".encode()
 
         def write(session: Session) -> None:
@@ -1552,7 +1703,7 @@ class SqlAlchemyBetaFactoryStore:
                     table.workspace_id == workspace,
                     table.queue == spec.code,
                     table.id == item.id,
-                    table.attempts == generation,
+                    table.attempts == item.attempts,
                 )
             )
             if not getattr(result, "rowcount", 0):
@@ -1561,14 +1712,28 @@ class SqlAlchemyBetaFactoryStore:
 
         try:
             self._write("dead_letter_work", write)
-        except (BetaUnreadableCounterError, BetaCapError, BetaValueTooLargeError) as exc:
+        except (
+            BetaUnreadableCounterError,
+            BetaCapError,
+            BetaValueTooLargeError,
+        ) as exc:
+            if isinstance(exc.__cause__, EnvelopeCipherUnavailableError):
+                _log_cipher_unavailable(
+                    exc.__cause__, item.project_id, f"{item.queue} queue item {item.id}"
+                )
+                return
             _logger.warning(
                 "Dropped beta work item %s of queue %s without a dead letter (%s)",
                 item.id,
                 item.queue,
                 type(exc).__name__,
             )
-            self._drop(spec.code, item.id, generation)
+            self._drop(spec.code, [item])
+        except (EnvelopeCipherUnavailableError, StatementError) as exc:
+            error = exc.orig if isinstance(exc, StatementError) else exc
+            if not isinstance(error, EnvelopeCipherUnavailableError):
+                raise
+            _log_cipher_unavailable(error, item.project_id, f"{item.queue} queue item {item.id}")
 
     def _write(self, operation: str, callback: Callable[[Session], _T]) -> _T:
         """Run a write transaction, replaying once a lost race to insert the same new key."""

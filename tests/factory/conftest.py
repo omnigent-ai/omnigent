@@ -21,7 +21,7 @@ from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from tests.factory._beta_helpers import FakeClock
 
 #: Test kinds' keys: short readable tokens, so the tests read plainly.
-TEST_KEY = key_format(external_id("test_key", "[0-9A-Za-z_.:-]+", "k"))
+TEST_KEY = key_format(external_id("test_key", r"\S+", "k"))
 
 
 @pytest.fixture
