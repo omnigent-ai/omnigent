@@ -61,6 +61,7 @@ from omnigent.factory.responder import (
 )
 from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.ticket_store import (
+    HANDOFF_SETTLEMENT_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_DIGEST,
     NOTIFICATION_HANDOFF_PENDING,
@@ -257,18 +258,34 @@ class FactoryNotifications:
         self, workspace_id: int, project_id: str, events: Sequence[TicketEvent]
     ) -> bool:
         with workspace_scope(workspace_id):
+            again = False
+            ready = []
+            for event in events:
+                if event.payload.get(HANDOFF_SETTLEMENT_PAYLOAD_KEY, {}).get("done") is False:
+                    try:
+                        complete = await asyncio.to_thread(
+                            self._runtime.tickets.settle_awaiting, event
+                        )
+                    except Exception:
+                        _logger.exception("Could not settle ticket handoffs for %s", event.id)
+                        complete = False
+                    if not complete:
+                        again = True
+                        continue
+                ready.append(event)
+            if not ready:
+                return again
             project = await asyncio.to_thread(self._runtime.project, project_id)
             if project is None:
-                await self._settle_all(events, NOTIFICATION_SKIPPED)
-                return False
+                await self._settle_all(ready, NOTIFICATION_SKIPPED)
+                return again
             # The scope may read the owner's account, so it's built off the event loop.
             owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
             with owner_scope:
                 if not await asyncio.to_thread(self._runtime.project_active, project):
-                    await self._settle_all(events, NOTIFICATION_SKIPPED)
-                    return False
-                again = False
-                for event in events:
+                    await self._settle_all(ready, NOTIFICATION_SKIPPED)
+                    return again
+                for event in ready:
                     try:
                         state = await self._event(project, event)
                     except Exception:

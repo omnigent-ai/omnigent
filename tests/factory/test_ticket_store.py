@@ -918,7 +918,9 @@ def test_writes_racing_a_delete_leave_nothing_behind(
     assert store.ticket_sessions(project, ticket.id).items == []
 
 
-def test_every_listing_query_is_limited(store: SqlAlchemyProjectTicketStore, project: str) -> None:
+def test_every_listing_query_is_limited(
+    store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Each read either names a full primary key or carries a LIMIT."""
     ticket = _create(store, project, "Bounded")
     session_id = uuid.uuid4().hex
@@ -944,6 +946,76 @@ def test_every_listing_query_is_limited(store: SqlAlchemyProjectTicketStore, pro
         store.pending_notifications((NOTIFICATION_PENDING, NOTIFICATION_QUEUED) * 10)
     selects = _selects(statements) + _selects(outbox)
     assert selects and all("LIMIT" in statement.upper() for statement in selects)
+
+    # Presence must not decrypt history; settlement resumes after one bounded page.
+    monkeypatch.setattr(ticket_store, "EVENT_PAGE_MAX", 3)
+    other = uuid.uuid4().hex
+    comments = [
+        store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON)
+        for _ in range(8)
+    ]
+    for event in comments[1:]:
+        assert event is not None
+        store.set_notification_state(
+            event,
+            ticket_store.NOTIFICATION_HANDOFF_PENDING,
+            worker_session_ids=[session_id, other],
+        )
+        store.set_notification_state(event, ticket_store.NOTIFICATION_AWAITING_WORKER)
+    with _statements(store) as presence:
+        assert store.awaiting_worker(project, ticket.id, session_id=session_id)
+        assert not store.awaiting_worker(project, ticket.id, session_id=uuid.uuid4().hex)
+    assert len(_selects(presence)) == 2
+    assert all("project_ticket_events" not in query for query in _selects(presence))
+    # Preserve assignment identity through rerouting and an intervening reply.
+    store.set_notification_state(
+        comments[-1], ticket_store.NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[other]
+    )
+    written = store.edit_ticket(
+        project,
+        ticket.id,
+        actor=EventActor(session_id=session_id),
+        edit=lambda *_: TicketChange(comment={"audience": "human"}),
+        settle_handoff_session=session_id,
+    )
+    assert written is not None
+    reply = written[1][0]
+    assert not store.awaiting_worker(project, ticket.id, session_id=session_id)
+    assert store.awaiting_worker(project, ticket.id, session_id=other)
+    store.set_notification_state(
+        comments[-1],
+        ticket_store.NOTIFICATION_HANDOFF_PENDING,
+        worker_session_ids=[session_id, other],
+    )
+    assert not store.awaiting_worker(project, ticket.id, session_id=session_id)
+    # An older event first delivered after the reply remains a new handoff.
+    store.set_notification_state(
+        comments[0], ticket_store.NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[session_id]
+    )
+    store.set_notification_state(comments[0], ticket_store.NOTIFICATION_AWAITING_WORKER)
+    assert store.awaiting_worker(project, ticket.id, session_id=session_id)
+    calls = 0
+    while True:
+        with _statements(store) as settlement:
+            complete = store.settle_awaiting(reply)
+        scans = [query for query in _selects(settlement) if " LIMIT " in query.upper()]
+        assert len(scans) == 1
+        updates = [
+            query for query in settlement if query.startswith("UPDATE project_ticket_events")
+        ]
+        assert len(updates) <= 4
+        calls += 1
+        if complete:
+            break
+        assert calls < 5
+    assert calls == 4
+    assert store.settle_awaiting(reply)
+    assert store.awaiting_worker(project, ticket.id, session_id=session_id)
+    assert store.awaiting_worker(project, ticket.id, session_id=other)
+    store.set_notification_state(comments[0], NOTIFICATION_SKIPPED)
+    assert not store.awaiting_worker(project, ticket.id, session_id=session_id)
+    assert store.delete_ticket(project, ticket.id)
+    assert not store.awaiting_worker(project, ticket.id)
 
 
 @pytest.fixture(autouse=True)

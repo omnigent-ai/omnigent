@@ -63,6 +63,7 @@ from omnigent.factory.signoffs import (
 from omnigent.factory.stages import Stage, Stages, project_stages
 from omnigent.factory.ticket_store import (
     HANDOFF_PAYLOAD_KEY,
+    HANDOFF_SETTLEMENT_PAYLOAD_KEY,
     INBOX_SETTLED_PAYLOAD_KEY,
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
@@ -359,7 +360,8 @@ def event_view(event: TicketEvent, roles: Roles) -> dict[str, Any]:
     payload = {
         key: value
         for key, value in event.payload.items()
-        if key not in (HANDOFF_PAYLOAD_KEY, INBOX_SETTLED_PAYLOAD_KEY)
+        if key
+        not in (HANDOFF_PAYLOAD_KEY, HANDOFF_SETTLEMENT_PAYLOAD_KEY, INBOX_SETTLED_PAYLOAD_KEY)
     }
     changes = payload.get("changes")
     if isinstance(changes, dict) and isinstance(changes.get("labels"), list):
@@ -773,6 +775,7 @@ def update_ticket(
             ticket_key,
             actor=caller.actor,
             edit=edit,
+            settle_handoff_session=caller.source_session_id,
             lock_project=stage_id is not None or final,
             latest_kind=ASK_EVENT if explicit else _answerable(caller, posted, audience),
         )
@@ -780,14 +783,9 @@ def update_ticket(
         raise _ticket_not_found()
     ticket, events = written
     commented = next((event for event in events if event.kind == "comment"), None)
-    if answering and commented is not None and commented.payload.get("audience") == "human":
+    if commented is not None and HANDOFF_SETTLEMENT_PAYLOAD_KEY in commented.payload:
         assert caller.source_session_id is not None
-        factory.tickets.settle_awaiting(
-            caller.project.id,
-            ticket.id,
-            session_id=caller.source_session_id,
-            before=commented.position,
-        )
+        factory.tickets.settle_awaiting(commented)
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     _fan_out(
         factory,
@@ -859,6 +857,7 @@ def comment_on_ticket(
             ticket_id,
             actor=caller.actor,
             edit=edit,
+            settle_handoff_session=caller.source_session_id,
             lock_project=final,
             latest_kind=_answerable(caller, posted, audience),
         )
@@ -866,14 +865,9 @@ def comment_on_ticket(
         raise _ticket_not_found()
     ticket, events = written
     [event] = [event for event in events if event.kind == "comment"]
-    if answering and event.payload.get("audience") == "human":
+    if HANDOFF_SETTLEMENT_PAYLOAD_KEY in event.payload:
         assert caller.source_session_id is not None
-        factory.tickets.settle_awaiting(
-            caller.project.id,
-            ticket.id,
-            session_id=caller.source_session_id,
-            before=event.position,
-        )
+        factory.tickets.settle_awaiting(event)
     _fan_out(factory, caller, ticket, outcome[0], cc=cc, cc_position=event.position)
     roles = _roles_for(factory, caller.project, [ticket.labels])
     return {"ticket": _with_ask(factory, caller, ticket), "comment": event_view(event, roles)}

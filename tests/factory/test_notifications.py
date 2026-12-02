@@ -41,6 +41,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.stages import REVIEW_STAGE_SETTING
 from omnigent.factory.ticket_store import (
+    HANDOFF_SETTLEMENT_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_DIGEST,
     NOTIFICATION_HANDOFF_PENDING,
@@ -522,6 +523,82 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
     assert replies == ["human"]
     assert board.states(project, ticket)[-2] == NOTIFICATION_QUEUED
     assert not board.factory.tickets.awaiting_worker(project.id, ticket)
+    assert audience(worker) == "agents"
+
+    # Reply persistence resets presence even if cleanup crashes before its first page.
+    from omnigent.factory import ticket_store
+
+    monkeypatch.setattr(ticket_store, "EVENT_PAGE_MAX", 3)
+    for _ in range(5):
+        event = board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="comment",
+            payload={"text": "Follow up."},
+            actor=EventActor(user_id=OWNER),
+        )
+        assert event is not None
+        board.factory.tickets.set_notification_state(
+            event, NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[worker]
+        )
+        board.factory.tickets.set_notification_state(event, NOTIFICATION_AWAITING_WORKER)
+    settle = board.factory.tickets.settle_awaiting
+
+    def interrupted_cleanup(event: Any) -> bool:
+        raise RuntimeError("Cleanup interrupted after reply persistence")
+
+    monkeypatch.setattr(board.factory.tickets, "settle_awaiting", interrupted_cleanup)
+    with pytest.raises(RuntimeError, match="Cleanup interrupted"):
+        audience(worker, "All answered.")
+    assert not board.factory.tickets.awaiting_worker(project.id, ticket)
+    assert audience(worker) == "agents"
+    # A fresh worker resumes durable pages even after the delivery age limit.
+    monkeypatch.setattr(board.factory.tickets, "settle_awaiting", settle)
+    restarted = FactoryNotifications(board.factory, board.sent, clock=lambda: 10**12)
+    if interrupted:
+        board.flag_off.add(OWNER)
+    for _ in range(20):
+        if not await restarted.run_pass():
+            break
+    else:
+        pytest.fail("Handoff cleanup did not finish")
+    events = []
+    after = None
+    while True:
+        page = board.factory.tickets.list_events(project.id, ticket, after=after)
+        events.extend(page.items)
+        after = page.next_cursor
+        if after is None:
+            break
+    progress = [
+        event.payload[HANDOFF_SETTLEMENT_PAYLOAD_KEY]
+        for event in events
+        if HANDOFF_SETTLEMENT_PAYLOAD_KEY in event.payload
+    ]
+    assert progress and all(item["done"] for item in progress)
+    assert NOTIFICATION_AWAITING_WORKER not in [event.notification_state for event in events]
+
+    board.flag_off.clear()
+    delayed = board.factory.tickets.append_event(
+        project.id, ticket, kind="comment", payload={}, actor=EventActor(user_id=OWNER)
+    )
+    assert delayed is not None
+    edit = board.factory.tickets.edit_ticket
+
+    def handoff_before_reply(*args: Any, **kwargs: Any) -> Any:
+        board.factory.tickets.set_notification_state(
+            delayed, NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[worker]
+        )
+        return edit(*args, **kwargs)
+
+    # Explicit human replies also settle a handoff that arrived after the default read.
+    monkeypatch.setattr(board.factory.tickets, "edit_ticket", handoff_before_reply)
+    response = tickets.comment_on_ticket(
+        board.factory, board.agent(project, worker), ticket, text="Answered.", audience="human"
+    )
+    monkeypatch.setattr(board.factory.tickets, "edit_ticket", edit)
+    assert HANDOFF_SETTLEMENT_PAYLOAD_KEY not in response["comment"]["payload"]
+    assert not board.factory.tickets.awaiting_worker(project.id, ticket, session_id=worker)
     assert audience(worker) == "agents"
 
 

@@ -24,6 +24,7 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlProjectTicket,
     SqlProjectTicketEvent,
+    SqlProjectTicketHandoff,
     SqlProjectTicketSession,
     current_workspace_id,
 )
@@ -59,6 +60,8 @@ NOTIFICATION_ESCALATED = 5
 # A worker may answer during delivery; keep the handoff retryable until it settles.
 NOTIFICATION_HANDOFF_PENDING = 6
 HANDOFF_PAYLOAD_KEY = "notification_handoff"
+HANDOFF_SETTLEMENT_PAYLOAD_KEY = "notification_handoff_settlement"
+HANDOFF_RECIPIENTS_MAX = 100
 INBOX_SETTLED_PAYLOAD_KEY = "inbox_settled"
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
@@ -561,6 +564,7 @@ class SqlAlchemyProjectTicketStore:
         edit: TicketEdit,
         lock_project: bool = False,
         latest_kind: str | None = None,
+        settle_handoff_session: str | None = None,
     ) -> tuple[Ticket, list[TicketEvent]] | None:
         """Apply the change *edit* chooses from the locked ticket, with its events, at once.
 
@@ -569,6 +573,8 @@ class SqlAlchemyProjectTicketStore:
         until this commits. With *latest_kind*, the ticket's latest event of that kind
         is read under the ticket's lock and passed too. A stage move on its own, and a
         comment that belongs to it, may use the events :data:`STAGE_MOVE_RESERVE` keeps.
+        A human-facing comment with *settle_handoff_session* advances that recipient's
+        reply generation in the same transaction; history cleanup resumes separately.
 
         :returns: The ticket and the events recorded, or ``None`` when the ticket (or,
             with *lock_project*, its project) is missing.
@@ -619,6 +625,12 @@ class SqlAlchemyProjectTicketStore:
                 events.append(
                     _append(session, row, "comment", change.comment, actor, stage_move=with_move)
                 )
+            if (
+                settle_handoff_session is not None
+                and change.comment is not None
+                and change.comment.get("audience") == "human"
+            ):
+                _begin_handoff_settlement(session, key, events[-1], settle_handoff_session)
             events += [
                 _append(session, row, kind, payload, actor) for kind, payload in change.events
             ]
@@ -740,40 +752,75 @@ class SqlAlchemyProjectTicketStore:
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return False
-        with self._session("select_ticket_awaiting_worker") as session:
-            return any(
-                session_id is None
-                or session_id in row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("pending", [])
-                for row in _awaiting_events(session, key)
+        stmt = select(SqlProjectTicketHandoff.session_id).where(
+            *_child_filter(SqlProjectTicketHandoff, key),
+            SqlProjectTicketHandoff.pending_count > 0,
+        )
+        if session_id is not None:
+            stmt = stmt.where(
+                SqlProjectTicketHandoff.session_id == _require_id(session_id, "session")
             )
+        with self._session("select_ticket_awaiting_worker") as session:
+            return session.scalar(stmt.limit(1)) is not None
 
-    def settle_awaiting(
-        self, project_id: str, ticket_id: str, *, session_id: str, before: int
-    ) -> int:
-        """A responder's human-facing reply settles only its earlier handoffs."""
-        key = self._ticket_key(project_id, ticket_id)
-        if key is None:
-            return 0
+    def settle_awaiting(self, reply: TicketEvent) -> bool:
+        """Settle one bounded history page; the reply stores progress across restarts.
 
-        def write(session: Session) -> int:
-            settled = 0
-            for row in _awaiting_events(session, key, before=before, lock=True):
-                recipients = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("pending", [])
-                if session_id not in recipients:
+        Returns whether cleanup is complete. Presence changes atomically with the reply,
+        independently of how many pages its metadata cleanup needs.
+        """
+        key = (reply.workspace_id, reply.project_id, reply.ticket_id)
+
+        def write(session: Session) -> bool:
+            if session.get(SqlProjectTicket, key, with_for_update=True) is None:
+                return True
+            marker = session.get(SqlProjectTicketEvent, (*key, reply.id), with_for_update=True)
+            if marker is None:
+                return True
+            progress = marker.payload.get(HANDOFF_SETTLEMENT_PAYLOAD_KEY)
+            if progress is None or progress["done"]:
+                return True
+            rows = list(
+                session.scalars(
+                    select(SqlProjectTicketEvent)
+                    .where(
+                        *_child_filter(SqlProjectTicketEvent, key),
+                        SqlProjectTicketEvent.position > progress["after"],
+                        SqlProjectTicketEvent.position < marker.position,
+                    )
+                    .order_by(SqlProjectTicketEvent.position, SqlProjectTicketEvent.id)
+                    .limit(EVENT_PAGE_MAX)
+                    .with_for_update()
+                )
+            )
+            recipient = progress["session_id"]
+            for row in rows:
+                handoff = row.payload.get(HANDOFF_PAYLOAD_KEY, {})
+                pending = handoff.get("pending", [])
+                assigned = handoff.get("assigned", {})
+                if recipient not in pending or assigned[recipient] > progress["generation"]:
                     continue
-                remaining = [recipient for recipient in recipients if recipient != session_id]
-                answered = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("answered", [])
+                remaining = [item for item in pending if item != recipient]
                 row.payload = {
                     **row.payload,
                     HANDOFF_PAYLOAD_KEY: {
+                        **handoff,
                         "pending": remaining,
-                        "answered": [*answered, session_id],
+                        "answered": [*handoff.get("answered", []), recipient],
                     },
                 }
-                if not remaining:
+                if not remaining and row.notification_state == NOTIFICATION_AWAITING_WORKER:
                     row.notification_state = NOTIFICATION_QUEUED
-                settled += 1
-            return settled
+            done = len(rows) < EVENT_PAGE_MAX
+            marker.payload = {
+                **marker.payload,
+                HANDOFF_SETTLEMENT_PAYLOAD_KEY: {
+                    **progress,
+                    "after": rows[-1].position if rows else progress["after"],
+                    "done": done,
+                },
+            }
+            return done
 
         return run_write_transaction(self._session_immediate, "settle_ticket_awaiting", write)
 
@@ -876,7 +923,17 @@ class SqlAlchemyProjectTicketStore:
             for expected_state in expected_states:
                 _require_state(expected_state)
 
+        if worker_session_ids is not None:
+            worker_session_ids = list(
+                dict.fromkeys(_require_id(item, "session") for item in worker_session_ids)
+            )
+            if len(worker_session_ids) > HANDOFF_RECIPIENTS_MAX:
+                raise TicketStoreError("too many handoff recipients")
+        key = (event.workspace_id, event.project_id, event.ticket_id)
+
         def write(session: Session) -> bool:
+            if session.get(SqlProjectTicket, key, with_for_update=True) is None:
+                return False
             row = session.get(
                 SqlProjectTicketEvent,
                 (event.workspace_id, event.project_id, event.ticket_id, event.id),
@@ -886,19 +943,16 @@ class SqlAlchemyProjectTicketStore:
                 expected_states is not None and row.notification_state not in expected_states
             ):
                 return False
-            if worker_session_ids is not None:
-                if state != NOTIFICATION_HANDOFF_PENDING:
-                    raise TicketStoreError("worker sessions require a pending handoff")
-                answered = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("answered", [])
-                # Replies made during delivery survive a retry or a change of responder.
-                row.payload = {
-                    **row.payload,
-                    HANDOFF_PAYLOAD_KEY: {
-                        "pending": [item for item in worker_session_ids if item not in answered],
-                        "answered": answered,
-                    },
-                }
-            row.notification_state = state
+            if worker_session_ids is not None and state != NOTIFICATION_HANDOFF_PENDING:
+                raise TicketStoreError("worker sessions require a pending handoff")
+            _update_handoff(session, key, row, state, worker_session_ids)
+            row.notification_state = (
+                NOTIFICATION_QUEUED
+                if state == NOTIFICATION_AWAITING_WORKER
+                and HANDOFF_PAYLOAD_KEY in row.payload
+                and not row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("pending")
+                else state
+            )
             return True
 
         return run_write_transaction(
@@ -1111,6 +1165,7 @@ class SqlAlchemyProjectTicketStore:
 _CHILDREN = (
     (SqlProjectTicketEvent, SqlProjectTicketEvent.id),
     (SqlProjectTicketSession, SqlProjectTicketSession.session_id),
+    (SqlProjectTicketHandoff, SqlProjectTicketHandoff.session_id),
 )
 
 
@@ -1170,40 +1225,77 @@ def _latest_event_query(key: tuple[int, str, str], kind: str) -> Any:
     )
 
 
-def _awaiting_events(
-    session: Session, key: tuple[int, str, str], *, before: int | None = None, lock: bool = False
-):
-    """Walk each delivery-state index range in bounded position pages."""
-    for state in (NOTIFICATION_AWAITING_WORKER, NOTIFICATION_HANDOFF_PENDING):
-        after = -1
-        while True:
-            stmt = select(SqlProjectTicketEvent).where(
-                *_awaiting_filter(key),
-                SqlProjectTicketEvent.notification_state == state,
-                SqlProjectTicketEvent.position > after,
-            )
-            if before is not None:
-                stmt = stmt.where(SqlProjectTicketEvent.position < before)
-            stmt = stmt.order_by(SqlProjectTicketEvent.position).limit(EVENT_PAGE_MAX)
-            if lock:
-                stmt = stmt.with_for_update()
-            rows = list(session.scalars(stmt))
-            yield from rows
-            if len(rows) < EVENT_PAGE_MAX:
-                break
-            after = rows[-1].position
+def _handoff_recipient(
+    session: Session, key: tuple[int, str, str], recipient: str
+) -> SqlProjectTicketHandoff:
+    row = session.get(SqlProjectTicketHandoff, (*key, recipient), with_for_update=True)
+    if row is None:
+        row = SqlProjectTicketHandoff(
+            workspace_id=key[0],
+            project_id=key[1],
+            ticket_id=key[2],
+            session_id=recipient,
+            generation=0,
+            pending_count=0,
+        )
+        session.add(row)
+    return row
 
 
-def _awaiting_filter(key: tuple[int, str, str]) -> tuple[Any, ...]:
-    workspace_id, project, ticket = key
-    return (
-        SqlProjectTicketEvent.notification_state.in_(
-            (NOTIFICATION_AWAITING_WORKER, NOTIFICATION_HANDOFF_PENDING)
-        ),
-        SqlProjectTicketEvent.workspace_id == workspace_id,
-        SqlProjectTicketEvent.project_id == project,
-        SqlProjectTicketEvent.ticket_id == ticket,
-    )
+def _begin_handoff_settlement(
+    session: Session, key: tuple[int, str, str], reply: SqlProjectTicketEvent, recipient: str
+) -> None:
+    state = _handoff_recipient(session, key, _require_id(recipient, "session"))
+    reply.payload = {
+        **reply.payload,
+        HANDOFF_SETTLEMENT_PAYLOAD_KEY: {
+            "session_id": recipient,
+            "generation": state.generation,
+            "after": -1,
+            "done": state.pending_count == 0,
+        },
+    }
+    state.generation += 1
+    state.pending_count = 0
+
+
+def _update_handoff(
+    session: Session,
+    key: tuple[int, str, str],
+    event: SqlProjectTicketEvent,
+    state: int,
+    recipients: Sequence[str] | None,
+) -> None:
+    handoff = event.payload.get(HANDOFF_PAYLOAD_KEY, {})
+    assigned = dict(handoff.get("assigned", {}))
+    previous = handoff.get("pending", [])
+    wanted = previous if recipients is None else recipients
+    if state not in (NOTIFICATION_HANDOFF_PENDING, NOTIFICATION_AWAITING_WORKER):
+        wanted = []
+    if len(set(assigned) | set(wanted)) > HANDOFF_RECIPIENTS_MAX:
+        raise TicketStoreError("too many handoff recipients")
+    pending = []
+    answered = list(handoff.get("answered", []))
+    for recipient in dict.fromkeys([*previous, *wanted]):
+        receipt = _handoff_recipient(session, key, recipient)
+        generation = assigned.setdefault(recipient, receipt.generation)
+        current = generation == receipt.generation
+        was_pending = recipient in previous and current
+        is_pending = recipient in wanted and current
+        receipt.pending_count += int(is_pending) - int(was_pending)
+        if is_pending:
+            pending.append(recipient)
+        elif not current and recipient not in answered:
+            answered.append(recipient)
+    if assigned:
+        event.payload = {
+            **event.payload,
+            HANDOFF_PAYLOAD_KEY: {
+                "pending": pending,
+                "answered": answered,
+                "assigned": assigned,
+            },
+        }
 
 
 def _check_kinds(kinds: Iterable[str]) -> None:
