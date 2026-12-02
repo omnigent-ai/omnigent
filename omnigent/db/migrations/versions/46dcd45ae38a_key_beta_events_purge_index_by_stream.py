@@ -1,0 +1,134 @@
+"""Stage a stream-led beta events purge index.
+
+Revision ID: 46dcd45ae38a
+Revises: b6331f2646e7
+
+Add ix_beta_factory_events_purge_by_stream for bounded per-stream purges. Keep
+ix_beta_factory_events_purge with its original day-led columns. Schema and
+application releases can deploy independently; the purge is correct with either
+index. PostgreSQL builds the new index concurrently.
+
+The day-led index remains visible on every engine: the all-stream fallback still
+needs it to purge unknown or retired streams. The stream-led index supplements it
+for each registered stream's own retention window. Downgrade drops only the new
+index; neither direction changes data or the purge query.
+
+Each DDL step checks the current schema before running, including visibility and
+PostgreSQL index validity, so an unstamped or interrupted attempt can be retried.
+On CockroachDB, each step is committed on its own because earlier table/index
+changes may still be pending in the caller's transaction.
+
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import sqlalchemy as sa
+from alembic import op
+
+revision: str = "46dcd45ae38a"
+down_revision: str | None = "b6331f2646e7"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+_TABLE = "beta_factory_events"
+_OLD_INDEX = "ix_beta_factory_events_purge"
+_NEW_INDEX = "ix_beta_factory_events_purge_by_stream"
+_COLUMNS = ["stream", "day", "workspace_id", "project_id", "id"]
+
+
+def _publish_schema_changes() -> None:
+    """Publish CockroachDB DDL before another schema step needs it."""
+    bind = op.get_bind()
+    if bind.dialect.name == "cockroachdb":
+        # The migration caller owns the transaction, so commit and reopen it.
+        bind.commit()
+        bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+
+
+def _set_old_visibility(visible: bool) -> None:
+    """Change visibility only when the old index exists and needs changing."""
+    bind = op.get_bind()
+    dialect = bind.dialect.name
+    if dialect not in ("mysql", "cockroachdb"):
+        return
+    if not sa.inspect(bind).has_index(_TABLE, _OLD_INDEX):
+        return
+    if dialect == "mysql":
+        current = bind.execute(
+            sa.text(
+                "SELECT IS_VISIBLE FROM information_schema.statistics "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table "
+                "AND INDEX_NAME = :name LIMIT 1"
+            ),
+            {"table": _TABLE, "name": _OLD_INDEX},
+        ).scalar_one()
+        if (current == "YES") == visible:
+            return
+        state = "VISIBLE" if visible else "INVISIBLE"
+        op.execute(f"ALTER TABLE {_TABLE} ALTER INDEX {_OLD_INDEX} {state}")
+    else:
+        current = bind.execute(
+            sa.text(
+                f"SELECT visible FROM [SHOW INDEXES FROM {_TABLE}] "
+                "WHERE index_name = :name LIMIT 1"
+            ),
+            {"name": _OLD_INDEX},
+        ).scalar_one()
+        if bool(current) == visible:
+            return
+        state = "VISIBLE" if visible else "NOT VISIBLE"
+        op.execute(f"ALTER INDEX {_TABLE}@{_OLD_INDEX} {state}")
+    _publish_schema_changes()
+
+
+def _postgres_index() -> tuple[bool, str] | None:
+    return (
+        op.get_bind()
+        .execute(
+            sa.text(
+                "SELECT i.indisvalid, n.nspname FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name"
+            ),
+            {"table": _TABLE, "name": _NEW_INDEX},
+        )
+        .tuples()
+        .one_or_none()
+    )
+
+
+def upgrade() -> None:
+    """Add the stream index and retain the all-stream index's visibility."""
+    _publish_schema_changes()
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        # Inspect inside the block so the read cannot start an unowned transaction.
+        with op.get_context().autocommit_block():
+            index = _postgres_index()
+            if index is not None and not index[0]:
+                op.drop_index(
+                    _NEW_INDEX, table_name=_TABLE, schema=index[1], postgresql_concurrently=True
+                )
+            if index is None or not index[0]:
+                op.create_index(_NEW_INDEX, _TABLE, _COLUMNS, postgresql_concurrently=True)
+    elif not sa.inspect(bind).has_index(_TABLE, _NEW_INDEX):
+        op.create_index(_NEW_INDEX, _TABLE, _COLUMNS)
+        _publish_schema_changes()
+    _set_old_visibility(True)
+
+
+def downgrade() -> None:
+    """Restore the original index's visibility before removing the replacement."""
+    _publish_schema_changes()
+    _set_old_visibility(True)
+    # A downgrade may run in a caller-owned transaction that Alembic cannot commit.
+    if op.get_bind().dialect.name == "postgresql":
+        index = _postgres_index()
+        if index is not None:
+            op.drop_index(_NEW_INDEX, table_name=_TABLE, schema=index[1])
+    elif sa.inspect(op.get_bind()).has_index(_TABLE, _NEW_INDEX):
+        op.drop_index(_NEW_INDEX, table_name=_TABLE)
+        _publish_schema_changes()
