@@ -971,6 +971,12 @@ export function pullRequestInfoQueryOptions(
   });
 }
 
+/** The session's GitHub info as another view cached it; it never reads it itself. */
+export function useCachedPullRequestInfo(rawConversationId: string | undefined) {
+  const context = usePullRequestQueryContext(rawConversationId);
+  return useQuery({ ...pullRequestInfoQueryOptions(context), enabled: false });
+}
+
 /**
  * Reads the shared GitHub-info entry without refetching on mount or focus. An empty
  * entry still loads, with the context's retries; a failed one waits for another

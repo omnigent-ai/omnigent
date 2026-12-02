@@ -48,6 +48,7 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", () => ({
     error: null,
   }),
   useUpdateSessionPr: () => ({ mutateAsync: vi.fn() }),
+  useCachedPullRequestInfo: () => ({ error: null }),
 }));
 vi.mock("@/newPullRequestPage/hooks/useSessionPullRequests", async (importOriginal) => ({
   ...(await importOriginal<typeof UseSessionPullRequestsModule>()),

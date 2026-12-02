@@ -175,7 +175,8 @@ describe("AppShellOverlays pull request link picker", () => {
       workspace_sidebar_v2: true,
       pull_requests_v2: true,
     });
-    expect(await findByTestId("pull-request-link-overlays")).toBeTruthy();
+    // The session in view reaches the picker, which ⌘K links a PR to.
+    expect((await findByTestId("pull-request-link-overlays")).dataset.session).toBe("c1");
     expect([...loaded]).toEqual(["PullRequestLinkOverlays"]);
   });
 

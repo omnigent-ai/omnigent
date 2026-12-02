@@ -1,14 +1,17 @@
-// The "Link a pull request" picker and its ⌘K command, mounted once with Pull Requests v2.
-// The Pull Requests list's header button and ⌘K open the picker for the session in view.
-// ⌘K offers it only where the session shows the new page: a session whose host doesn't serve
-// the page's methods shows the classic one, which reads its PRs through other queries.
+// ⌘K offers the command only where the session shows the new page: the classic page reads its
+// PRs through other queries, which a link made here wouldn't refresh.
 
 import { GitPullRequestIcon } from "lucide-react";
 import { useMemo } from "react";
 
 import type { Conversation } from "@/hooks/useConversations";
+import { useCachedPullRequestInfo } from "@/newPullRequestPage/hooks/usePullRequests";
 import { usePullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
-import { type PaletteCommand, usePaletteCommands } from "@/store/paletteCommands";
+import {
+  type CommandAvailability,
+  type PaletteCommand,
+  usePaletteCommands,
+} from "@/store/paletteCommands";
 import {
   LINK_PULL_REQUEST_COMMAND_LABEL,
   LINK_PULL_REQUEST_KEYWORDS,
@@ -17,6 +20,7 @@ import {
 
 import { AttachPullRequestDialog } from "../AttachPullRequestDialog";
 import { useLinkPullRequestAvailability } from "../linkPullRequestAvailability";
+import { useLinkNeedsHostReason } from "./useLinkNeedsHostReason";
 
 export const LINK_PULL_REQUEST_PALETTE_SOURCE = "pull-request-link";
 
@@ -37,7 +41,17 @@ export function PullRequestLinkOverlays({
 }
 
 function LinkPullRequestPaletteCommand({ sessionId }: { sessionId: string }) {
-  const availability = useLinkPullRequestAvailability(sessionId);
+  const access = useLinkPullRequestAvailability(sessionId);
+  // As the panel's Link a PR does: edit access first, then whether the host can verify the link.
+  // The cached info only adds a failed read's offline signal; ⌘K reads nothing itself.
+  const hostReason = useLinkNeedsHostReason(sessionId, useCachedPullRequestInfo(sessionId));
+  const availability = useMemo<CommandAvailability>(
+    () =>
+      access.available === false || hostReason === null
+        ? access
+        : { available: false, reason: hostReason },
+    [access, hostReason],
+  );
   // The same route check as the page itself, so the command follows the page that shows.
   const route = usePullRequestPageRoute(sessionId);
   const showsNewPage = route !== null && route !== "loading";
