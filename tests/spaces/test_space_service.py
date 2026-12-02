@@ -940,6 +940,241 @@ def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> No
     assert restored["value"]["status"] == "saved"
 
 
+def test_ci_doctor_rule_guard_accepts_budgeted_records(spaces: Fixture) -> None:
+    # Mirrors the template's rules in ciDoctorTemplate.ts, including the unique_test rule:
+    # the guard serializes its space-wide index together with every pending write, so the
+    # template budgets records at 16,384 bytes instead of the kit's 26,624. A populated
+    # watch at the retained_tests cap, plus a boundary-sized task answer shaped by the
+    # task schema's own field limits, must fit MAX_GUARD_BYTES with operation metadata.
+    collections = {
+        "checks": {"type": "object", "properties": {"title": {"type": "string"}}},
+        "suggestions": {"type": "object", "properties": {"status": {"type": "string"}}},
+        "tests": {
+            "type": "object",
+            "properties": {
+                "check_id": {"type": "string"},
+                "test_id": {"type": "string"},
+                "open": {"type": "boolean"},
+            },
+        },
+        "tasks": {
+            "type": "object",
+            "properties": {
+                "check_id": {"type": "string"},
+                "test_record_id": {"type": "string"},
+            },
+        },
+        "series": {"type": "object", "properties": {"check_id": {"type": "string"}}},
+    }
+    rules = [
+        {"name": "one_check", "kind": "max_records", "collection": "checks", "max": 1},
+        {
+            "name": "open_tests",
+            "kind": "max_records",
+            "collection": "tests",
+            "max": 25,
+            "where": {"open": True},
+        },
+        {"name": "retained_tests", "kind": "max_records", "collection": "tests", "max": 100},
+        {
+            "name": "unique_test",
+            "kind": "unique",
+            "collection": "tests",
+            "fields": ["check_id", "test_id"],
+        },
+        {
+            "name": "some_suggestions",
+            "kind": "max_records",
+            "collection": "suggestions",
+            "max": 30,
+            "where": {"status": "open"},
+        },
+        {
+            "name": "retained_suggestions",
+            "kind": "max_records",
+            "collection": "suggestions",
+            "max": 100,
+        },
+        *[
+            {
+                "name": rule_name,
+                "kind": "reference",
+                "collection": collection,
+                "field": "check_id",
+                "target": "checks",
+                "on_delete": "cascade",
+            }
+            for rule_name, collection in (
+                ("test_check", "tests"),
+                ("task_check", "tasks"),
+                ("series_check", "series"),
+            )
+        ],
+        {
+            "name": "task_test",
+            "kind": "reference",
+            "collection": "tasks",
+            "field": "test_record_id",
+            "target": "tests",
+            "on_delete": "unset",
+        },
+    ]
+    service = SpaceService(spaces.store, spaces.access, SpaceViewer("😀" * 256))
+    app = service.create("Synthetic CI watch")
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": collections,
+            "constraints": rules,
+        },
+    )
+    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+
+    def size(value: object) -> int:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+    check_id = "c" * 64
+    rpc(
+        service,
+        app,
+        "create",
+        collection="checks",
+        id=check_id,
+        value={"title": "service-web default-branch CI", "stage": "watching"},
+        operation_id="c" * 128,
+    )
+    # Fill the uniqueness index to the retained cap, with the record IDs the page's
+    # randomId("test") generates: "test-" plus 32 hexadecimal characters.
+    tracked_id = "test-" + "0" * 32
+    for index in range(100):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="tests",
+            id=f"test-{index:032x}",
+            value={
+                "check_id": check_id,
+                "test_id": f"pkg.module.TestCase{index}",
+                "open": False,
+            },
+            operation_id=f"t-{index}",
+        )
+    # Free one slot (which also frees its uniqueness entry), then add a test record at
+    # every field limit, far below the template's budget.
+    leaving = rpc(
+        service,
+        app,
+        "get",
+        collection="tests",
+        id=f"test-{99:032x}",
+    )
+    rpc(
+        service,
+        app,
+        "delete",
+        collection="tests",
+        id=f"test-{99:032x}",
+        if_version=leaving["version"],
+        operation_id="t-delete",
+    )
+    maxed = {
+        "check_id": check_id,
+        "test_id": "t" * 300,
+        "title": "t" * 300,
+        "kind": "flaky",
+        "status": "fixed",
+        "open": False,
+        "occurrences": 9,
+        "first_seen_commit": "c" * 200,
+        "culprit_commit": "c" * 200,
+        "pr": "p" * 600,
+        "owner": "o" * 200,
+        "note": "n" * 2000,
+        "result": "r" * 2000,
+        "updated_at": "2026-12-02T00:00:00Z",
+    }
+    assert size(maxed) < 16384
+    saved = rpc(
+        service,
+        app,
+        "create",
+        collection="tests",
+        id="test-" + "f" * 32,
+        value=maxed,
+        operation_id="e" * 128,
+    )
+    assert saved["value"] == maxed
+    # A boundary-sized task answer at the template's 16,384-byte budget, with each field
+    # within the task schema's limits.
+    task_value = {
+        "check_id": check_id,
+        "test_record_id": tracked_id,
+        "title": "Merge the roll-up fix",
+        "kind": "fix",
+        "status": "needs_approval",
+        "ask": "a" * 4000,
+        "detail": "d" * 4000,
+        "result": "r" * 4000,
+        "response": {
+            "decision": "approve",
+            "text": "",
+            "answer_id": "answer-" + "a" * 32,
+            "at": "2026-12-02T00:00:00Z",
+            "by": "b" * 200,
+        },
+        "updated_at": "2026-12-02T00:00:00Z",
+    }
+    task_value["response"]["text"] = "x" * (16384 - size(task_value))
+    assert size(task_value) == 16384
+    assert len(task_value["response"]["text"]) <= 4000
+    answered = rpc(
+        service,
+        app,
+        "create",
+        collection="tasks",
+        id="task-" + "a" * 32,
+        value=task_value,
+        operation_id="k" * 128,
+    )
+    assert answered["value"] == task_value
+    # The guard still refuses a record that cannot fit beside the index at all.
+    series_value = {
+        "check_id": check_id,
+        "name": "Flake rate",
+        "unit": "%",
+        "direction": "lower",
+        "points": [],
+    }
+    while size(series_value) < 30720:
+        series_value["points"].append({"value": 1, "label": "l" * 200, "note": "n" * 300})
+    assert 30720 < size(series_value) < 32768
+    with pytest.raises(CapacityExceeded, match="too large"):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="series",
+            id="s" * 64,
+            value=series_value,
+            operation_id="s" * 128,
+        )
+    # The uniqueness index still refuses a duplicate while holding this history.
+    with pytest.raises(ConstraintViolation):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="tests",
+            id="test-" + "e" * 32,
+            value={"check_id": check_id, "test_id": "pkg.module.TestCase0", "open": False},
+            operation_id="dup",
+        )
+
+
 def test_rule_state_is_bounded_by_its_bytes_not_a_record_count(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -21,11 +21,6 @@ import {
 
 const COLLECTIONS = ["checks", "suggestions", "tests", "tasks", "series"] as const;
 type Records = Partial<Record<(typeof COLLECTIONS)[number], Record<string, unknown>>>;
-interface WriteOptions {
-  ifVersion?: string;
-  idempotencyKey?: string;
-}
-
 const SUGGESTION = {
   title: "service-web default-branch CI",
   status: "open",
@@ -102,69 +97,29 @@ function gateRefusal() {
 function startDoctor({
   preview = false,
   refuseRequests = false,
-  fastWalks = false,
-  request,
-  htmlOverride,
   createHook,
-  replaceHook,
 }: {
   preview?: boolean;
   /** Every action request is refused, as when the click that sent it was too long ago. */
   refuseRequests?: boolean;
-  /** Shorten page-walk pacing so a test can exercise a subsequent poll. */
-  fastWalks?: boolean;
-  htmlOverride?: string;
   createHook?: (
     name: string,
     value: unknown,
     options: { id?: string; idempotencyKey?: string },
     create: (value: unknown, options: { id?: string }) => Promise<TemplateDoc>,
   ) => Promise<TemplateDoc>;
-  replaceHook?: (
-    name: string,
-    id: string,
-    value: unknown,
-    replace: (id: string, value: unknown, options?: WriteOptions) => Promise<TemplateDoc>,
-    options?: WriteOptions,
-  ) => Promise<TemplateDoc>;
-  request?: (
-    action: string,
-    options: { idempotencyKey?: string } | undefined,
-  ) => Promise<{ actionId: string }>;
 } = {}) {
-  const { listeners, writes, pages, failing, collection: rawCollection } = recordingCollections();
+  const { listeners, writes, failing, collection: rawCollection } = recordingCollections();
   const deletions: { collection: string; id: string }[] = [];
-  const deleteOptions: (WriteOptions | undefined)[] = [];
   const deleted = new Set<string>();
-  const conflicts: { collection: string; id: string }[] = [];
-  let revision = 1;
   const collection = (name: string) => {
     const inner = rawCollection(name);
-    const checkVersion = async (id: string, options?: WriteOptions) => {
-      const current = deleted.has(name + "/" + id) ? null : await inner.get(id);
-      if (options?.ifVersion && current?.version !== options.ifVersion) {
-        conflicts.push({ collection: name, id });
-        throw Object.assign(new Error("version conflict"), { code: "CONFLICT" });
-      }
-    };
-    const checkedReplace = async (id: string, value: unknown, options?: WriteOptions) => {
-      await checkVersion(id, options);
-      const result = await inner.replace(id, value);
-      result.version = `v${++revision}`;
-      return result;
-    };
     return {
       ...inner,
       create: (value: unknown, options: { id?: string; idempotencyKey?: string } = {}) =>
         createHook ? createHook(name, value, options, inner.create) : inner.create(value, options),
-      replace: (id: string, value: unknown, options?: WriteOptions) =>
-        replaceHook
-          ? replaceHook(name, id, value, checkedReplace, options)
-          : checkedReplace(id, value, options),
       get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
-      delete: async (id: string, options?: WriteOptions) => {
-        deleteOptions.push(options);
-        await checkVersion(id, options);
+      delete: async (id: string) => {
         const result = await inner.delete();
         deletions.push({ collection: name, id });
         deleted.add(name + "/" + id);
@@ -173,7 +128,7 @@ function startDoctor({
     };
   };
   let actionListener: TemplateListener | null = null;
-  const watchOptions: { actionIds?: string[]; intervalMs?: number }[] = [];
+  const watchOptions: { actionIds?: string[] }[] = [];
   const client = {
     context: {
       app: { id: "app1", name: "CI doctor" },
@@ -188,16 +143,12 @@ function startDoctor({
     data: { collection },
     navigation: { openSession: () => Promise.resolve({ opened: true }) },
     agent: {
-      request: (action: string, params: unknown, options?: { idempotencyKey?: string }) => {
+      request: (action: string, params: unknown) => {
         requests.push({ action, params, writesBefore: writes.length });
-        if (request) return request(action, options);
         if (refuseRequests) return Promise.reject(gateRefusal());
         return Promise.resolve({ actionId: `a${requests.length}`, delivery: "sent" });
       },
-      watch: (
-        listener: TemplateListener,
-        options: { actionIds?: string[]; intervalMs?: number },
-      ) => {
+      watch: (listener: TemplateListener, options: { actionIds?: string[] }) => {
         watchOptions.push(options);
         actionListener = listener;
         return {
@@ -208,14 +159,7 @@ function startDoctor({
     },
   };
   const requests: { action: string; params: unknown; writesBefore: number }[] = [];
-  const sourceHtml = htmlOverride ?? CI_DOCTOR_HTML;
-  const html = fastWalks
-    ? sourceHtml.replace(
-        "walkEveryMs: 12000, walkDelayMs: index * 300",
-        "walkEveryMs: 1, walkDelayMs: 0",
-      )
-    : sourceHtml;
-  bootTemplatePage(html, client);
+  bootTemplatePage(CI_DOCTOR_HTML, client);
 
   /** Stores the records so the page can read them back, then sends its first snapshots. */
   const load = async (records: Records = {}) => {
@@ -251,13 +195,8 @@ function startDoctor({
     writes,
     requests,
     deletions,
-    deleteOptions,
-    conflicts,
-    pages,
     failing,
     listeners,
-    collection,
-    watchOptions,
     finishActions,
     ready: () => COLLECTIONS.every((name) => listeners[name] !== undefined),
   };
@@ -553,7 +492,7 @@ describe("ci doctor template", () => {
       typeInto("#fb-plan", notes[index]);
       button("Revise plan with feedback")?.click();
       await waitFor(() => expect(writes).toHaveLength(index + 1));
-      expect(jsonBytes(writes[index].value)).toBeLessThanOrEqual(26624);
+      expect(jsonBytes(writes[index].value)).toBeLessThanOrEqual(16384);
       const feedback = (writes[index].value as { feedback: { text: string }[] }).feedback;
       expect(feedback.at(-1)?.text).toBe(notes[index]);
       await waitFor(() => expect(requests).toHaveLength(index + 1));
@@ -693,7 +632,7 @@ describe("ci doctor template", () => {
     button("Dismiss")?.click();
     await waitFor(() =>
       expect(document.body.textContent).toContain(
-        "Dismiss this test? The next pass will not re-sight it.",
+        "Dismiss this test? It stays in the history, and the next pass will not re-sight it.",
       ),
     );
     button("Dismiss")?.click();
@@ -739,7 +678,7 @@ describe("ci doctor template", () => {
     expect(button("Dismiss")?.disabled).toBe(true);
     button("Dismiss")?.click();
     expect(document.body.textContent).not.toContain(
-      "Dismiss this test? The next pass will not re-sight it.",
+      "Dismiss this test? It stays in the history, and the next pass will not re-sight it.",
     );
     expect(writes).toHaveLength(0);
   });
@@ -961,15 +900,27 @@ describe("ci doctor revision", () => {
       /`open` mirrors the status[^.]*first five, false for the last three[^.]*set both fields together/,
     );
     expect(guide).toMatch(/at most 25 open/);
-    expect(guide).toMatch(
-      /delete the oldest `fixed`, `wont_fix` and `dismissed` records as needed/,
-    );
+    expect(guide).toMatch(/delete the oldest `fixed` and `wont_fix` records as needed/);
     expect(guide).toMatch(/never delete a record with a task waiting on the person/i);
+    expect(guide).toMatch(/never a `dismissed` record[^.]*only memory its test is off the table/);
+    expect(guide).toMatch(/retained dismissals fill the cap[^.]*ask the person which to forget/);
     expect(guide).toMatch(
       /A test the person dismisses stays `dismissed`[^.]*never reopen or re-sight it/,
     );
     expect(guide).toMatch(/Close its open tasks first[^.]*answered or withdrawn/);
     expect(guide).toMatch(/rule `unique_test`[^.]*duplicate is refused/);
+    expect(guide).toMatch(/within 16,384 UTF-8 bytes[^.]*not the kit's 26,624/);
+    expect(guide).toMatch(/`unique_test` index[^.]*100-record cap/);
+    expect(guide).toMatch(
+      /delete the oldest `done`, `failed` and `skipped` tasks as needed[^.]*linked to an open test/,
+    );
+    expect(CI_DOCTOR_REVISION.constraints).toContainEqual(
+      expect.objectContaining({ name: "retained_tests" }),
+    );
+    const retained = CI_DOCTOR_REVISION.constraints?.find((item) => item.name === "retained_tests");
+    expect(retained?.message ?? "").toMatch(
+      /oldest fixed or wont_fix records[^.]*ask the person before deleting a dismissal/,
+    );
   });
 
   it("routes task answers through the loop and waits on the person for its calls", () => {
@@ -1060,7 +1011,7 @@ describe("ci doctor revision", () => {
     expect(pass).toMatch(/flaky failures over runs/);
     expect(pass).toMatch(/drive opened pull requests through review and CI to merge-ready/);
     expect(pass).toMatch(/Never mark a test `fixed` without a green run showing it/);
-    expect(guide).toMatch(/has no quarantine mechanism[^.]*say so in the pass summary/i);
+    expect(guide).toMatch(/[Ww]ith no quarantine mechanism[^.]*say so in the pass summary/);
     const start = CI_DOCTOR_REVISION.actions?.find(
       (action) => action.name === "start_doctoring",
     )?.description;
