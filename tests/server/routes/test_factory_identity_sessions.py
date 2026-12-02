@@ -1004,6 +1004,8 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     host_id = None
+    original_id = None
+    explicit_agent = {}
     if native:
         host_id = _online_host(client._transport.app, monkeypatch)
         SqlAlchemyProjectIdentityStore(db_uri).update_identity(
@@ -1016,9 +1018,31 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
                 "workspace": "/work/reviewer",
             },
         )
+    else:
+        uploaded = await client.post(
+            "/v1/sessions",
+            data={"metadata": "{}"},
+            files={
+                "bundle": (
+                    "agent.tar.gz",
+                    bundle_files(
+                        {
+                            "config.yaml": _spec("mutable-role", "harness: claude-sdk"),
+                        }
+                    ),
+                    "application/gzip",
+                )
+            },
+            headers=HEADERS,
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        original_id = uploaded.json()["session_id"]
+        original = SqlAlchemyConversationStore(db_uri).get_conversation(original_id)
+        assert original is not None
+        explicit_agent = {"agent_id": original.agent_id}
     started = await client.post(
         "/v1/sessions",
-        json={"project_id": project_id, "project_identity_id": identity_id},
+        json={"project_id": project_id, "project_identity_id": identity_id, **explicit_agent},
         headers=HEADERS,
     )
     assert started.status_code == 201, started.text
@@ -1044,6 +1068,36 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         role, json={"terminal_launch_args": ["--verbose"]}, headers=HEADERS
     )
     assert refused.status_code == 400, refused.text
+
+    if original_id is not None:
+        contents = await client.get(f"{role}/agent/contents", headers=HEADERS)
+        assert contents.status_code == 200, contents.text
+        changed_bundle = bundle_files(
+            {
+                "config.yaml": _spec("mutable-role", AGENT_SPECS[SDK_BYPASS_AGENT_ID][1]),
+            }
+        )
+        # Existing role sessions retain their invariant after the feature is disabled.
+        monkeypatch.setattr(
+            client._transport.app.state,
+            "feature_flags",
+            resolve_feature_flags({"OMNIGENT_FEATURES": ""}),
+        )
+        refused = await client.put(
+            f"{role}/agent",
+            files={"bundle": ("agent.tar.gz", changed_bundle, "application/gzip")},
+            headers=HEADERS,
+        )
+        assert refused.status_code == 400, refused.text
+        changed = await client.put(
+            f"/v1/sessions/{original_id}/agent",
+            files={"bundle": ("agent.tar.gz", changed_bundle, "application/gzip")},
+            headers=HEADERS,
+        )
+        assert changed.status_code == 200, changed.text
+        refused = await client.get(f"{role}/agent/contents", headers=HEADERS)
+        assert refused.status_code == 400, refused.text
+        assert "skipping approval" in refused.text
 
 
 @pytest.mark.parametrize("features", ["factory", ""], ids=["factory-on", "factory-off"])
