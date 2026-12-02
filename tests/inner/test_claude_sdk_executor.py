@@ -8986,3 +8986,332 @@ async def test_disabled_mcp_sdk_init_reports_loaded_server(tmp_path, monkeypatch
         finally:
             await executor.close()
     assert ("mcp_disabled_server_not_applied server=fixture" in caplog.text) == bool(active)
+
+
+# ---------------------------------------------------------------------------
+# Auto mode's safety check: retry a call denied only because it was unavailable
+# ---------------------------------------------------------------------------
+
+_READ_TOOL = {
+    "name": "sys_os_read",
+    "description": "Read a file",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+}
+
+
+_DENIAL_REASONS = {
+    "unavailable": "Classifier unavailable",
+    "stage2_error": "Stage 2 classifier error - blocking based on stage 1 assessment",
+    "blocked": "Reads secrets",
+}
+
+
+def _safety_check_sdk(
+    *queries: list[str],
+    hook_started: asyncio.Event | None = None,
+    interrupt_fails: bool = False,
+):
+    """A scripted CLI that gates each ``sys_os_read`` call on the next verdict of its query.
+
+    ``"allow"`` runs the call through the Omnigent MCP tool. A denial verdict (see
+    ``_DENIAL_REASONS``) denies it as auto mode does, running the ``PermissionDenied``
+    hooks; the model calls the tool again only when one of them answers ``retry``.
+    """
+    import claude_agent_sdk as real_sdk
+
+    class _ResultMessage:
+        def __init__(self, result):
+            self.session_id = "claude-session"
+            self.result = result
+            self.usage = None
+
+    class FakeSDK(_sdk_types(), _SDKTools):
+        AssistantMessage = real_sdk.AssistantMessage
+        UserMessage = real_sdk.UserMessage
+        ResultMessage = _ResultMessage
+        TextBlock = real_sdk.TextBlock
+        ThinkingBlock = real_sdk.ThinkingBlock
+        ToolUseBlock = real_sdk.ToolUseBlock
+        ToolResultBlock = real_sdk.ToolResultBlock
+        HookMatcher = real_sdk.HookMatcher
+        clients: list = []
+
+        class ClaudeSDKClient(_SDKClient):
+            def __init__(self, options, transport=None):
+                super().__init__(options, transport)
+                self.queries = 0
+                self.interrupt_calls = 0
+                self.interrupted = asyncio.Event()
+                FakeSDK.clients.append(self)
+
+            async def query(self, prompt, session_id="default"):
+                self.queries += 1
+                self.interrupted.clear()
+
+            async def interrupt(self):
+                self.interrupt_calls += 1
+                if interrupt_fails:
+                    raise RuntimeError("interrupt failed")
+                self.interrupted.set()
+
+            async def _denied(self, call_id, reason):
+                payload = {
+                    "hook_event_name": "PermissionDenied",
+                    "tool_name": "mcp__omnigent__sys_os_read",
+                    "tool_input": {"path": "notes.txt"},
+                    "tool_use_id": call_id,
+                    "reason": reason,
+                }
+                retry = False
+                for matcher in self.options.hooks.get("PermissionDenied", []):
+                    for hook in matcher.hooks:
+                        if hook_started is not None:
+                            hook_started.set()
+                        output = await hook(payload, call_id, {"signal": None})
+                        retry = retry or output.get("hookSpecificOutput", {}).get("retry", False)
+                return retry
+
+            async def receive_response(self):
+                # The scripted ``sdk.tool`` stores the handler as a class attribute.
+                read = vars(type(self.options.mcp_servers["omnigent"]["tools"][0]))["handler"]
+                text = "Stopping here."
+                for step, verdicts in enumerate(queries[self.queries - 1]):
+                    # A tuple is one model step calling the tool several times; the CLI
+                    # sends each call as its own message and checks them in turn.
+                    verdicts = verdicts if isinstance(verdicts, tuple) else (verdicts,)
+                    retry = False
+                    for index, verdict in enumerate(verdicts):
+                        call_id = f"toolu_{self.queries}_{step}_{index}"
+                        arguments = {
+                            "path": "other.txt" if verdict == "allow_other" else "notes.txt"
+                        }
+                        yield real_sdk.AssistantMessage(
+                            content=[
+                                real_sdk.ToolUseBlock(
+                                    call_id, "mcp__omnigent__sys_os_read", arguments
+                                )
+                            ],
+                            model="claude-test",
+                            message_id=f"msg_{self.queries}_{step}",
+                        )
+                        if verdict.startswith("allow"):
+                            output = await read(arguments)
+                            yield real_sdk.UserMessage(
+                                content=[
+                                    real_sdk.ToolResultBlock(call_id, output["content"], False)
+                                ]
+                            )
+                            text = "The file says hello."
+                            continue
+                        reason = _DENIAL_REASONS[verdict]
+                        retry = await self._denied(call_id, reason) or retry
+                        yield real_sdk.UserMessage(
+                            content=[real_sdk.ToolResultBlock(call_id, f"Denied: {reason}", True)]
+                        )
+                        text = "Stopping here."
+                    if self.interrupted.is_set() or (text == "Stopping here." and not retry):
+                        break
+                if not self.interrupted.is_set():
+                    yield real_sdk.AssistantMessage(
+                        content=[real_sdk.TextBlock(text)], model="claude-test"
+                    )
+                yield _ResultMessage(None)
+
+    return FakeSDK
+
+
+def _safety_check_executor(max_retries=2, backoff_base_s=0.001):
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.spec.types import RetryPolicy
+
+    executor = ClaudeSDKExecutor(
+        permission_mode="auto",
+        retry_policy=RetryPolicy(
+            max_retries=max_retries, backoff_base_s=backoff_base_s, jitter=False
+        ),
+    )
+    executor._tool_executor = AsyncMock(return_value={"content": "hello"})
+    executor._tool_retry_notifier = Mock()
+    return executor
+
+
+async def _safety_check_turns(executor, fake_sdk, turns=1):
+    """Run *turns* turns of one session, returning each turn's events."""
+    history = []
+    results = []
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        try:
+            for _ in range(turns):
+                history.append({"role": "user", "content": "Read notes.txt", "session_id": "s"})
+                results.append(
+                    [event async for event in executor.run_turn(list(history), [_READ_TOOL], "")]
+                )
+        finally:
+            await asyncio.gather(*executor._cancel_close_tasks)
+            await executor.close()
+    return results
+
+
+async def _safety_check_turn(executor, fake_sdk):
+    [events] = await _safety_check_turns(executor, fake_sdk)
+    return events
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize("denial", ["unavailable", "stage2_error"])
+async def test_unavailable_safety_check_is_retried_and_the_call_runs_once(denial) -> None:
+    executor = _safety_check_executor()
+    fake_sdk = _safety_check_sdk([denial, "allow"])
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_executor.assert_awaited_once_with("sys_os_read", {"path": "notes.txt"})
+    executor._tool_retry_notifier.assert_called_once()
+    tool_name, attempt, max_attempts, _delay, code, message = (
+        executor._tool_retry_notifier.call_args.args
+    )
+    assert (tool_name, attempt, max_attempts, code) == (
+        "mcp__omnigent__sys_os_read",
+        2,
+        3,
+        "safety_check_unavailable",
+    )
+    assert "safety check" in message
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "The file says hello."
+    assert fake_sdk.clients[0].interrupt_calls == 0
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_safety_check_retries_reset_once_the_check_answers() -> None:
+    # Within a query: the denied tool running again restores the retry budget.
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk(["unavailable", "allow", "unavailable", "allow"])
+    events = await _safety_check_turn(executor, fake_sdk)
+    assert isinstance(events[-1], TurnComplete)
+    assert executor._tool_executor.await_count == 2
+    assert executor._tool_retry_notifier.call_count == 2
+
+    # Another call running proves nothing about the denied one.
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk(["unavailable", "allow_other", "unavailable"])
+    events = await _safety_check_turn(executor, fake_sdk)
+    assert isinstance(events[-1], ExecutorError)
+    executor._tool_executor.assert_awaited_once_with("sys_os_read", {"path": "other.txt"})
+
+    # Across queries: the next turn starts with a fresh budget.
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk(["unavailable", "blocked"], ["unavailable", "allow"])
+    first, second = await _safety_check_turns(executor, fake_sdk, turns=2)
+    assert isinstance(first[-1], TurnComplete)
+    assert isinstance(second[-1], TurnComplete)
+    executor._tool_executor.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize("interrupt_fails", [False, True])
+async def test_exhausted_safety_check_retries_stop_the_turn_with_an_explanation(
+    interrupt_fails,
+) -> None:
+    from omnigent.inner.claude_sdk_executor import CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE
+
+    executor = _safety_check_executor(max_retries=2)
+    fake_sdk = _safety_check_sdk(["unavailable"] * 5, interrupt_fails=interrupt_fails)
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_executor.assert_not_awaited()
+    assert executor._tool_retry_notifier.call_count == 2
+    assert fake_sdk.clients[0].interrupt_calls == 1
+    error = events[-1]
+    assert isinstance(error, ExecutorError)
+    assert error.code == CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE
+    assert "after 2 retries" in error.message
+    assert "mcp__omnigent__sys_os_read did not run" in error.message
+    # The denial's advice to switch to read-only tools does not apply here.
+    assert "read-only Omnigent tools need the same check" in error.message
+    assert "retry" in error.remediation
+    assert error.preserve_session
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_safety_check_policy_denial_is_final() -> None:
+    executor = _safety_check_executor()
+    fake_sdk = _safety_check_sdk(["blocked", "allow"])
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_executor.assert_not_awaited()
+    executor._tool_retry_notifier.assert_not_called()
+    assert fake_sdk.clients[0].interrupt_calls == 0
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "Stopping here."
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_interrupt_during_safety_check_backoff_cancels_the_retry() -> None:
+    executor = _safety_check_executor(max_retries=3, backoff_base_s=600.0)
+    hook_started = asyncio.Event()
+    fake_sdk = _safety_check_sdk(["unavailable", "allow"], hook_started=hook_started)
+
+    turn = asyncio.create_task(_safety_check_turn(executor, fake_sdk))
+    await asyncio.wait_for(hook_started.wait(), timeout=5)
+    await asyncio.sleep(0)
+    assert await executor.interrupt_session("s")
+    events = await asyncio.wait_for(turn, timeout=5)
+
+    executor._tool_executor.assert_not_awaited()
+    executor._tool_retry_notifier.assert_called_once()
+    assert isinstance(events[-1], TurnCancelled)
+
+
+async def test_parallel_safety_check_denials_share_one_retry_round() -> None:
+    import claude_agent_sdk as sdk
+
+    from omnigent.inner.claude_sdk_executor import _ClaudeClientState
+
+    executor = _safety_check_executor(max_retries=1, backoff_base_s=0.05)
+    options = sdk.ClaudeAgentOptions()
+    executor._clients["s"] = _ClaudeClientState(
+        client=SimpleNamespace(options=options, interrupt=AsyncMock()), model=None
+    )
+    executor._install_safety_check_retry_hook(sdk, options, "s")
+    hook = options.hooks["PermissionDenied"][0].hooks[0]
+
+    def denial(call_id):
+        payload = {"tool_name": "mcp__omnigent__sys_os_read", "reason": "Classifier unavailable"}
+        return hook(payload, call_id, {"signal": None})
+
+    outputs = await asyncio.gather(denial("toolu_a"), denial("toolu_b"))
+
+    retry = {"hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": True}}
+    assert outputs == [retry, retry]
+    executor._tool_retry_notifier.assert_called_once()
+    assert executor._clients["s"].safety_check_retries == 1
+    # A denial after the round's backoff, from a step the stream has not shown yet,
+    # starts a new round rather than joining the finished one for free.
+    assert await denial("toolu_c") == {}
+    assert executor._clients["s"].safety_check_failure is not None
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_calls_denied_in_turn_within_one_step_share_one_retry_round() -> None:
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk([("unavailable", "unavailable"), ("allow", "allow")])
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_retry_notifier.assert_called_once()
+    assert executor._tool_executor.await_count == 2
+    assert isinstance(events[-1], TurnComplete)
+
+
+async def test_safety_check_retry_hook_is_only_installed_in_auto_mode() -> None:
+    import claude_agent_sdk as sdk
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    for mode, installed in (("auto", True), ("default", False), ("bypassPermissions", False)):
+        options = sdk.ClaudeAgentOptions()
+        ClaudeSDKExecutor(permission_mode=mode)._install_safety_check_retry_hook(sdk, options, "s")
+        assert bool((options.hooks or {}).get("PermissionDenied")) is installed
