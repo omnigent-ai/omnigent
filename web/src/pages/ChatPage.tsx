@@ -28,6 +28,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -4004,6 +4005,8 @@ function ComposerImpl(
 
   // Mobile reserves the overlay height in the transcript's trailing padding.
   const composerFormRef = useRef<HTMLFormElement>(null);
+  // Whether an input method is composing in the composer, for its popover's Escape.
+  const formComposingRef = useRef(false);
   const measureComposerOverlayRef = useRef<(() => boolean) | null>(null);
   // Auto-grow the textarea from 1 row up to 10 rows, then let it scroll.
   // The onGrowth pin re-locks the transcript bottom in the same task as the
@@ -4635,10 +4638,18 @@ function ComposerImpl(
       onSubmit={handleSubmit}
       // Over a full screen gadget, Escape from any of the composer's own controls closes its
       // popover; the editor and the composer's menus take Escape first.
+      onCompositionStart={() => {
+        formComposingRef.current = true;
+      }}
+      onCompositionEnd={() => {
+        formComposingRef.current = false;
+      }}
       onKeyDown={
         onEscape
           ? (event) => {
               if (event.key !== "Escape" || event.defaultPrevented) return;
+              // An Escape that cancels IME composition stays with the input method.
+              if (isImeCompositionKeyEvent(event, formComposingRef.current)) return;
               if (
                 !(event.target instanceof Node) ||
                 !composerFormRef.current?.contains(event.target)

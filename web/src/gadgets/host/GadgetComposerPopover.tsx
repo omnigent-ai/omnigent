@@ -168,7 +168,9 @@ function PopoverFrame({
  */
 export function GadgetDraftBadge({ sessionId }: { sessionId: string }) {
   const gadgetId = useGadgetRailRequest((state) => state.fullScreenGadgetId);
-  const open = useGadgetComposerDock((state) => state.open && state.sessionId === sessionId);
+  const open = useGadgetComposerDock(
+    (state) => state.open && state.sessionId === sessionId && state.gadgetId === gadgetId,
+  );
   const { quotes, any } = useSessionDraftSummary(sessionId);
   if (gadgetId === null || open || !any) return null;
   return (

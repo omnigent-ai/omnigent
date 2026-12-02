@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { stubIOSKeyboard } from "@/test/iosKeyboard";
 import {
   openGadgetComposerDock,
   resetGadgetComposerDock,
@@ -19,27 +20,6 @@ vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => devic
 
 const sessionId = "conv_story";
 
-/** The iOS app's keyboard frame, as `MobilePanelDrawer.test.tsx` stubs it; returns a setter. */
-function stubIOSKeyboard(): (keyboardHeight: number) => void {
-  let keyboardHeight = 0;
-  const listeners = new Set<() => void>();
-  vi.stubGlobal("innerWidth", 390);
-  vi.stubGlobal("innerHeight", 844);
-  vi.stubGlobal("visualViewport", Object.assign(new EventTarget(), { height: 844, offsetTop: 0 }));
-  vi.stubGlobal("omnigentNative", {
-    kind: "ios",
-    getKeyboardViewport: () => ({ width: 390, height: 844 - keyboardHeight }),
-    onKeyboardViewportChanged: (callback: () => void) => {
-      listeners.add(callback);
-      return () => listeners.delete(callback);
-    },
-  });
-  return (height) =>
-    act(() => {
-      keyboardHeight = height;
-      for (const listener of listeners) listener();
-    });
-}
 const anchor = { x: 40, y: 60, width: 120, height: 18 };
 
 function renderPopover() {
@@ -187,6 +167,15 @@ describe("the session's composer over a full screen gadget", () => {
 });
 
 describe("the draft badge on the Open session button", () => {
+  it("shows for this gadget while another gadget's dock is open beside the same session", () => {
+    fillScreen();
+    act(() => setSessionDraft(sessionId, { text: "Earlier note", files: [] }));
+    // A dock left open for another gadget, whose popover is gone.
+    act(() => openGadgetComposerDock(sessionId, "g_other", anchor));
+    render(<GadgetDraftBadge sessionId={sessionId} />);
+    expect(screen.getByRole("button", { name: "Draft" })).toBeInTheDocument();
+  });
+
   it("shows the closed composer's draft and reopens it where it was", () => {
     fillScreen();
     render(<GadgetDraftBadge sessionId={sessionId} />);

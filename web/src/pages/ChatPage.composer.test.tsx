@@ -560,11 +560,23 @@ describe("Composer over a full screen gadget", () => {
       expect(props.onStop).not.toHaveBeenCalled();
       expect(textarea()).toHaveValue("half a reply");
 
+      // An Escape that cancels IME composition doesn't close it; one after it does.
+      fireEvent.compositionStart(textarea());
+      fireEvent.keyDown(textarea(), { key: "Escape" });
+      fireEvent.keyDown(textarea(), { key: "Escape", isComposing: true });
+      fireEvent.keyDown(textarea(), { key: "Escape", keyCode: 229 });
+      expect(onEscape).toHaveBeenCalledOnce();
+      fireEvent.compositionEnd(textarea());
+      fireEvent.keyDown(textarea(), { key: "Escape", keyCode: 229 });
+      expect(onEscape).toHaveBeenCalledOnce();
+      fireEvent.keyDown(textarea(), { key: "Escape" });
+      expect(onEscape).toHaveBeenCalledTimes(2);
+
       // From one of the composer's buttons too.
       const button = within(popover).getAllByRole("button")[0]!;
       button.focus();
       fireEvent.keyDown(button, { key: "Escape" });
-      expect(onEscape).toHaveBeenCalledTimes(2);
+      expect(onEscape).toHaveBeenCalledTimes(3);
       expect(props.onStop).not.toHaveBeenCalled();
 
       // An Escape something in the composer already took doesn't close it.
@@ -575,7 +587,7 @@ describe("Composer over a full screen gadget", () => {
       });
       handled.preventDefault();
       button.dispatchEvent(handled);
-      expect(onEscape).toHaveBeenCalledTimes(2);
+      expect(onEscape).toHaveBeenCalledTimes(3);
     } finally {
       popover.remove();
     }
