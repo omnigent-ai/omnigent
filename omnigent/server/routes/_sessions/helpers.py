@@ -3135,6 +3135,13 @@ async def _persist_external_permission_mode_change(
             f"{sorted(_CLAUDE_NATIVE_READABLE_PERMISSION_MODES)}; got {mode!r}",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.factory.role_launch import role_permission_args, role_relaunch_args
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    if PROJECT_IDENTITY_LABEL_KEY in conv.labels:
+        role_permission_args("claude-native", mode)
+        role_relaunch_args("claude-native", conv.labels, conv.terminal_launch_args)
+
     # Legacy forwarders omit provenance; their reports may be passive startup
     # observations, so only explicitly observed transitions add a launch flag.
     initial_observation = body.data.get("initial_observation", True)
@@ -3186,6 +3193,16 @@ async def _persist_external_codex_approval_mode_change(
             "or data.approval_mode",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.factory.role_launch import role_permission_args, role_relaunch_args
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    if PROJECT_IDENTITY_LABEL_KEY in conv.labels:
+        if raw_mode is not None:
+            role_permission_args("codex-native", raw_mode)
+        role_relaunch_args("codex-native", conv.labels, conv.terminal_launch_args)
+        if raw_args is not None:
+            role_relaunch_args("codex-native", conv.labels, raw_args)
+
     if raw_args is not None:
         if not isinstance(raw_args, list):
             raise OmnigentError(

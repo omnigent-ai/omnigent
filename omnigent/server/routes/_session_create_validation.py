@@ -133,6 +133,10 @@ async def resolve_project_session_create(
         )
         identity_id, identity_updates = start.identity_id, start.fields
         identity_active = start.active_session_id
+        from omnigent.factory.role_launch import require_role_launch_flags
+
+        require_role_launch_flags(project.config.get("terminal_launch_args"))
+        require_role_launch_flags(getattr(body, "terminal_launch_args", None))
     else:
         identity_id = None
     updates: dict[str, Any] = dict(identity_updates)

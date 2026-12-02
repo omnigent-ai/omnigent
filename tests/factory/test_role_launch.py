@@ -1,0 +1,105 @@
+"""Factory role modes remain explicit across creation, reports and restarts."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from omnigent.errors import OmnigentError
+from omnigent.factory.role_launch import (
+    require_role_launch_flags,
+    role_permission_args,
+    role_relaunch_args,
+)
+from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+ROLE = {PROJECT_IDENTITY_LABEL_KEY: "reviewer"}
+
+
+@pytest.mark.parametrize("harness", [agent.harness for agent in NATIVE_CODING_AGENTS])
+def test_native_default_is_explicit_or_refused(harness: str) -> None:
+    if harness in {"claude-native", "codex-native"}:
+        args = role_permission_args(harness, None)
+        assert args
+        assert role_relaunch_args(harness, ROLE, args) == args
+        assert role_relaunch_args(harness, ROLE, None) == args
+    else:
+        with pytest.raises(OmnigentError, match="explicit"):
+            role_permission_args(harness, None)
+
+
+@pytest.mark.parametrize(
+    ("harness", "mode"),
+    [
+        ("claude-native", "acceptEdits"),
+        ("codex-native", "read-only"),
+        ("cursor-native", "ask"),
+        ("devin-native", "smart"),
+    ],
+)
+def test_stored_safe_modes_round_trip(harness: str, mode: str) -> None:
+    args = role_permission_args(harness, mode)
+    assert args == PERMISSION_LAUNCH_ARGS[harness][mode]
+    assert role_relaunch_args(harness, ROLE, args) == args
+
+
+@pytest.mark.parametrize(
+    "flag", ["--yes", "--auto-approve", "--trust-all-tools", "--plugin-dir", "--agents"]
+)
+def test_user_flags_are_refused_at_start_and_relaunch(flag: str) -> None:
+    with pytest.raises(OmnigentError, match="launch args"):
+        require_role_launch_flags([flag])
+    with pytest.raises(OmnigentError, match="launch args"):
+        role_relaunch_args("claude-native", ROLE, ["--permission-mode", "default", flag])
+    assert role_relaunch_args("claude-native", {}, [flag]) == [flag]
+
+
+def test_sdk_has_no_native_flags() -> None:
+    assert role_permission_args("claude-sdk", None) is None
+    assert role_permission_args("claude-sdk", "acceptEdits") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+async def test_rejected_permission_reports_write_nothing(harness: str) -> None:
+    from omnigent.entities.conversation import Conversation
+    from omnigent.server.routes._sessions.helpers import (
+        _persist_external_codex_approval_mode_change,
+        _persist_external_permission_mode_change,
+    )
+    from omnigent.server.schemas import SessionEventInput
+
+    args = role_permission_args(harness, None)
+    session = Conversation(
+        id="role-session",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="role-session",
+        agent_id="agent",
+        labels=ROLE,
+        terminal_launch_args=args,
+    )
+    store = Mock()
+    if harness == "claude-native":
+        persist = _persist_external_permission_mode_change
+        event = SessionEventInput(
+            type="external_permission_mode_change",
+            data={
+                "permission_mode": "bypassPermissions",
+                "initial_observation": False,
+            },
+        )
+    else:
+        persist = _persist_external_codex_approval_mode_change
+        event = SessionEventInput(
+            type="external_codex_approval_mode_change",
+            data={
+                "approval_mode": "full-access",
+                "terminal_launch_args": ["--sandbox", "danger-full-access"],
+            },
+        )
+    with pytest.raises(OmnigentError, match="skips approval"):
+        await persist(session.id, session, event, store)
+    assert store.mock_calls == []
+    assert role_relaunch_args(harness, ROLE, session.terminal_launch_args) == args
