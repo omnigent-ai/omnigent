@@ -13,6 +13,7 @@ import {
   jsonBytes,
   recordingCollections,
   schemaKeywords,
+  type TemplateListener,
   type TemplateDoc,
 } from "./templateTestKit";
 
@@ -180,6 +181,7 @@ function startKeeper({
   };
   /** Each request, with how many records the page had written before it. */
   const requests: { action: string; params: unknown; writesBefore: number }[] = [];
+  let actionListener: TemplateListener | null = null;
   const client = {
     context: {
       app: { id: "app1", name: "Docs keeper" },
@@ -199,7 +201,10 @@ function startKeeper({
         if (request) return request(action, options);
         return Promise.resolve({ actionId: `a${requests.length}`, delivery: "sent" });
       },
-      watch: () => ({ dispose: () => undefined, refresh: () => undefined }),
+      watch: (listener: TemplateListener) => {
+        actionListener = listener;
+        return { dispose: () => undefined, refresh: () => undefined };
+      },
     },
   };
   bootTemplatePage(DOCS_KEEPER_HTML, client);
@@ -221,12 +226,24 @@ function startKeeper({
       listeners[name]?.({ status: "live", items: seeded[index], nextCursor: null } as never),
     );
   };
+  /** Reports every requested action done, so a follow-up click is not held by an open one. */
+  const finishActions = () =>
+    actionListener?.({
+      status: "live",
+      items: requests.map((entry, index) => ({
+        id: `a${index + 1}`,
+        action: entry.action,
+        params: entry.params,
+        status: "done",
+      })),
+    } as never);
   return {
     load,
     writes,
     requests,
     listeners,
     collection,
+    finishActions,
     ready: () => COLLECTIONS.every((name) => listeners[name] !== undefined),
   };
 }
@@ -237,6 +254,12 @@ const button = (label: string) =>
   ) as HTMLButtonElement | undefined;
 
 const byId = (elementId: string) => document.getElementById(elementId) as HTMLElement;
+
+function typeInto(selector: string, value: string) {
+  const field = document.querySelector(selector) as HTMLTextAreaElement;
+  field.value = value;
+  field.dispatchEvent(new Event("input"));
+}
 
 afterEach(async () => {
   document.body.replaceChildren();
@@ -413,7 +436,7 @@ describe("docs keeper template", () => {
   });
 
   it("dismisses an open item after confirmation, and offers no Dismiss while its doc PR is open", async () => {
-    const { load, writes, collection, ready } = startKeeper();
+    const { load, writes, collection, listeners, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       keepers: { k1: ACTIVE },
@@ -442,9 +465,36 @@ describe("docs keeper template", () => {
       expect(document.body.textContent).toContain("Its doc pull request is now open"),
     );
     expect(writes.length).toBe(refused);
-    // With the record back as displayed, dismissing the same item goes through.
+    // With the record back as displayed, a linked open question still refuses dismissal.
     await collection("items").replace("i2", ITEM_DRAFTING);
+    const question = {
+      keeper_id: "k1",
+      item_id: "i2",
+      title: "Decide the pagination default",
+      kind: "docs_update",
+      status: "needs_input",
+      ask: "Which default should the docs show?",
+      options: ["Keep 20", "Use 100"],
+    };
+    await collection("tasks").create(question, { id: "t9" });
+    listeners.tasks?.({
+      status: "live",
+      items: [await collection("tasks").get("t9")],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
     button("Dismiss")?.click(); // reopen the confirmation
+    await waitFor(() => expect(document.body.textContent).toContain("Dismiss this item?"));
+    const refusedQuestion = writes.length;
+    button("Dismiss")?.click(); // confirm
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("It still has an open question"),
+    );
+    expect(writes.length).toBe(refusedQuestion);
+    // Answering the question unblocks the dismissal.
+    button("Keep 20")?.click();
+    await waitFor(() => expect(writes.some((w) => w.collection === "tasks")).toBe(true));
+    button("Dismiss")?.click();
     await waitFor(() => expect(document.body.textContent).toContain("Dismiss this item?"));
     const allowed = writes.length;
     button("Dismiss")?.click(); // confirm
@@ -454,6 +504,52 @@ describe("docs keeper template", () => {
       id: "i2",
       value: { status: "dismissed", open: false, pr_open: false },
     });
+  });
+
+  it("refuses to dismiss a drift with an open question, and hides a dismissed parent's question", async () => {
+    const { load, writes, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      keepers: { k1: ACTIVE },
+      drifts: { d1: DRIFT },
+      tasks: {
+        t2: DRIFT_TASK,
+        // The loop dismissed this item; its linked question must not dispatch work.
+        t3: {
+          keeper_id: "k1",
+          item_id: "i9",
+          title: "Pick the export defaults",
+          kind: "docs_update",
+          status: "needs_input",
+          ask: "Which defaults?",
+        },
+      },
+      items: { i9: { ...ITEM_DRAFTING, source_pr: "#470", status: "dismissed", open: false } },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    // The dismissed parent's question is hidden from Waiting on you (it stays in the task list).
+    const panel = document.querySelector('section[aria-label="Waiting on you"]') as HTMLElement;
+    expect(panel.textContent).not.toContain("Pick the export defaults");
+    expect(panel.textContent).toContain("Decide what to do with the removed --watch flag");
+    // The flagged drift's Dismiss lives in the Drift card (the question's own Dismiss option
+    // in Waiting on you comes first in the DOM and must not be hit). Re-query the card each
+    // time: a click re-renders and replaces the old nodes.
+    const driftDismiss = () => {
+      const card = [...document.querySelectorAll(".card")].find(
+        (candidate) => candidate.querySelector("h3")?.textContent === "Drift",
+      ) as HTMLElement;
+      return [...card.querySelectorAll("button")].find(
+        (candidate) => candidate.textContent === "Dismiss",
+      ) as HTMLButtonElement;
+    };
+    expect(driftDismiss()).toBeDefined();
+    driftDismiss().click();
+    await waitFor(() => expect(document.body.textContent).toContain("Dismiss this finding?"));
+    driftDismiss().click(); // confirm
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("It still has an open question"),
+    );
+    expect(writes).toHaveLength(0);
   });
 
   it("blocks dismissing an item while its merge approval is unsent or unresolved", async () => {
@@ -508,59 +604,88 @@ describe("docs keeper template", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("renders a planned keeper's Docs set card without [object placeholders", async () => {
-    const { load, ready } = startKeeper();
+  it("sends successful plan feedback and go bound to the keeper and revision", async () => {
+    const { load, writes, requests, finishActions, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
     await load({ keepers: { k1: PLANNED } });
-    await waitFor(() => expect(document.body.textContent).toContain("Docs set"));
-    expect(document.body.textContent).toContain("One per source PR, at most 5 open");
-    expect(document.body.textContent).not.toContain("[object");
-    expect(document.body.textContent).toContain("A pass every day");
-    expect(document.body.textContent).toContain("Every day");
-    expect(document.body.textContent).not.toContain("1 day");
+    await waitFor(() => expect(button("Revise plan with feedback")).toBeDefined());
+    typeInto("#fb-plan", "Run runbooks first");
+    button("Revise plan with feedback")?.click();
+    // The request carries the viewed keeper and revision, and precedes any record write.
+    expect(requests[0]).toMatchObject({
+      action: "revise_plan",
+      params: {
+        feedback: "Run runbooks first",
+        keeper_id: "k1",
+        plan_revision: 1,
+        request_id: expect.any(String),
+      },
+      writesBefore: 0,
+    });
+    await waitFor(() => expect(writes.length).toBe(1));
+    expect(writes[0]).toMatchObject({ collection: "keepers", id: "k1", op: "replace" });
+    const revised = writes[0].value as { feedback: { text: string; kind: string }[] };
+    expect(revised.feedback.at(-1)).toMatchObject({ text: "Run runbooks first", kind: "feedback" });
+    finishActions(); // the revise action completes; Go is no longer held by an open action
+    await waitFor(() => expect(button("Go: keep these docs current")?.disabled).toBe(false));
+    button("Go: keep these docs current")?.click();
+    await waitFor(() => expect(requests.length).toBe(2));
+    expect(requests[1]).toMatchObject({
+      action: "start_keeper",
+      // The feedback draft was cleared by the revise save, so Go carries no note.
+      params: { keeper_id: "k1", plan_revision: 1, request_id: expect.any(String) },
+      writesBefore: 1,
+    });
+    await waitFor(() => expect(writes.length).toBe(2));
+    const gone = writes[1].value as { feedback: { text: string; kind: string }[] };
+    expect(gone.feedback.at(-1)).toMatchObject({ text: "Go", kind: "go" });
   });
 
-  it("bounds the pass cadence to the timer limit", async () => {
-    const plan = (
-      DOCS_KEEPER_REVISION.collections.keepers as { properties: Record<string, unknown> }
-    ).properties.plan as { properties: Record<string, unknown> };
-    expect((plan.properties as Record<string, unknown>).cadence_interval_s).toEqual({
-      type: "number",
-      minimum: 120,
-      maximum: 1000000,
-    });
-    // At the ceiling the plan still renders; one second over it renders no schedule.
-    const atLimit = startKeeper();
-    await waitFor(() => expect(atLimit.ready()).toBe(true));
-    await atLimit.load({
-      keepers: { k1: { ...PLANNED, plan: { ...PLANNED.plan, cadence_interval_s: 1000000 } } },
-    });
-    await waitFor(() =>
-      expect(document.body.textContent).toContain("A pass every 1000000 seconds"),
-    );
-    document.body.replaceChildren();
-    await new Promise((resolve) => {
-      setTimeout(resolve, 30);
-    });
-    const overLimit = startKeeper();
-    await waitFor(() => expect(overLimit.ready()).toBe(true));
-    await overLimit.load({
-      keepers: { k1: { ...PLANNED, plan: { ...PLANNED.plan, cadence_interval_s: 1000001 } } },
-    });
-    await waitFor(() => expect(document.body.textContent).toContain("Docs set"));
-    expect(document.body.textContent).not.toContain("A pass every");
-  });
-
-  it("names sub-day cadences in natural units", async () => {
+  // The planned card's cadence and doc PR wording, over one input matrix. Schema bounds are
+  // asserted at the revision layer (see the caps test).
+  it.each([
+    [
+      "renders a planned keeper's Docs set card without [object placeholders",
+      86400,
+      (text: string) => {
+        expect(text).toContain("One per source PR, at most 5 open");
+        expect(text).not.toContain("[object");
+        expect(text).toContain("A pass every day");
+        expect(text).toContain("Every day");
+        expect(text).not.toContain("1 day");
+      },
+    ],
+    [
+      "names sub-day cadences in natural units",
+      43200,
+      (text: string) => {
+        expect(text).toContain("Every 12 hours");
+        expect(text).toContain("A pass every 12 hours");
+      },
+    ],
+    [
+      "renders the timer limit's boundary cadences",
+      1000000,
+      (text: string) => {
+        expect(text).toContain("A pass every 1000000 seconds");
+      },
+    ],
+    [
+      "renders no schedule above the timer limit",
+      1000001,
+      (text: string) => {
+        expect(text).toContain("Docs set");
+        expect(text).not.toContain("A pass every");
+      },
+    ],
+  ])("%s", async (_name, cadence, assertions) => {
     const { load, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
-      keepers: {
-        k1: { ...PLANNED, plan: { ...PLANNED.plan, cadence_interval_s: 43200 } },
-      },
+      keepers: { k1: { ...PLANNED, plan: { ...PLANNED.plan, cadence_interval_s: cadence } } },
     });
-    await waitFor(() => expect(document.body.textContent).toContain("Every 12 hours"));
-    expect(document.body.textContent).toContain("A pass every 12 hours");
+    await waitFor(() => expect(document.body.textContent).toContain("Docs set"));
+    assertions(document.body.textContent ?? "");
   });
 
   it("shows an example queue in a template preview, with its controls off", async () => {
@@ -660,6 +785,14 @@ describe("docs keeper revision", () => {
     expect(DOCS_KEEPER_ITEM_SCHEMA.properties.pr_open).toEqual({ type: "boolean" });
     expect(DOCS_KEEPER_ITEM_SCHEMA.required).toContain("open");
     expect(DOCS_KEEPER_ITEM_SCHEMA.required).toContain("pr_open");
+    const planSchema = (
+      DOCS_KEEPER_REVISION.collections.keepers as { properties: Record<string, unknown> }
+    ).properties.plan as { properties: Record<string, unknown> };
+    expect((planSchema.properties as Record<string, unknown>).cadence_interval_s).toEqual({
+      type: "number",
+      minimum: 120,
+      maximum: 1000000,
+    });
   });
 
   it("binds go and plan feedback to the keeper and plan revision", () => {
@@ -685,7 +818,35 @@ describe("docs keeper revision", () => {
     expect(action?.description).toMatch(/ifVersion/);
     const revise = DOCS_KEEPER_REVISION.actions?.find((item) => item.name === "revise_plan");
     expect(revise?.description).toMatch(/keeper_id or params\.plan_revision[^.]*does not match/);
-    expect(revise?.description).toMatch(/conflict re-read and re-check the binding/);
+    expect(revise?.description).toMatch(/conflict re-read and re-check the binding and the stage/);
+    // An answer for a dismissed or finished record must do no work.
+    const respond = DOCS_KEEPER_REVISION.actions?.find((item) => item.name === "respond_to_task");
+    expect(respond?.description).toMatch(
+      /If its item or drift is dismissed[^.]*finished[^.]*do no work[^.]*record was dismissed/,
+    );
+    const guideText = DOCS_KEEPER_REVISION.guide ?? "";
+    expect(guideText).toMatch(
+      /The page refuses to dismiss a record that still has an open question; answer it first/,
+    );
+    expect(guideText).toMatch(
+      /A question whose item or drift is dismissed or finished is hidden and refused: do no work for it/,
+    );
+    // A delayed planning request must refuse once the keeper is past planning.
+    const evaluate = DOCS_KEEPER_REVISION.actions?.find((item) => item.name === "evaluate_target");
+    for (const text of [evaluate?.description ?? "", revise?.description ?? ""]) {
+      expect(text).toMatch(/stage has moved past planning/);
+      expect(text).toMatch(/already running; pause or stop it first/);
+    }
+    expect(evaluate?.description).toMatch(
+      /Re-check the stage after any conditional-write conflict/,
+    );
+    const guide = DOCS_KEEPER_REVISION.guide ?? "";
+    expect(guide).toMatch(
+      /A delayed `evaluate_target` or `revise_plan` re-checks the stage after reading/,
+    );
+    expect(guide).toMatch(
+      /past planning, change nothing and report `done` that it is already running/,
+    );
   });
 
   it("has the space session own the pass schedule and the hourly stall check", () => {
@@ -696,16 +857,10 @@ describe("docs keeper revision", () => {
     );
     expect(schedules).toMatch(/sys_timer_set using the plan's `cadence_interval_s`, `repeat` true/);
     expect(schedules).toMatch(/never to the loop/);
-    expect(schedules).toMatch(/refuses the interval \(under 120 seconds\)/);
+    expect(schedules).toMatch(/refuses the interval \(under 120 seconds or over 1,000,000\)/);
     expect(schedules).toMatch(/do not pretend a schedule exists/);
     expect(schedules).toMatch(/cancel both timers \(sys_timer_cancel\) and clear both timer IDs/);
-    const stall = guide.slice(
-      guide.indexOf("## Checking for stalls"),
-      guide.indexOf("## Working in parallel"),
-    );
-    expect(stall).toMatch(/sys_timer_set with `seconds` 3600, `repeat` true/);
-    expect(stall).toMatch(/the loop session must not own it/);
-    expect(stall).toMatch(/paused, stopped or done[^.]*cancel the timer/);
+    // Generic stall-check wording is covered by the shared kit's tests.
     const start = DOCS_KEEPER_REVISION.actions?.find((action) => action.name === "start_keeper");
     expect(start?.description).toMatch(/in this session and not the loop session, set both timers/);
     const control = DOCS_KEEPER_REVISION.actions?.find(
@@ -749,6 +904,11 @@ describe("docs keeper revision", () => {
     expect(guide).toMatch(/`active`[^.]*`paused`[^.]*feedback[^.]*status_note/i);
     expect(guide).toMatch(/`merge`[^.]*doc pull request[^.]*`blocked`[^.]*`ask`[^.]*options/i);
     expect(guide).toMatch(/same space[^.]*non-owner[^.]*refuse/i);
+    // Every copied open PR gets a decision, and the adopted copy stays paused until Resume.
+    expect(guide).toMatch(
+      /Every open doc pull request on a copied item or drift needs the same decision[^.]*`note`/,
+    );
+    expect(guide).toMatch(/The adopted copy stays `paused`; a pass runs only after Resume/);
   });
 
   it("drives each doc PR to merge-ready and waits for approval before merging", () => {
