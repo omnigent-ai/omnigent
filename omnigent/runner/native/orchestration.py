@@ -9413,6 +9413,8 @@ class _ClaudeSessionLaunchMetadata:
     #: The session is a child (sub-agent, worker or side chat) whose replies its
     #: parent receives, so one-time user offers are left to top-level sessions.
     has_parent: bool = False
+    #: A side chat resumes its parent's transcript, which is reference context only.
+    side_chat: bool = False
 
 
 def _claude_launch_metadata_from_envelope(
@@ -9423,6 +9425,7 @@ def _claude_launch_metadata_from_envelope(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
     )
 
     snapshot = session_init.snapshot
@@ -9446,6 +9449,7 @@ def _claude_launch_metadata_from_envelope(
         fork_carry_history=snapshot.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=snapshot.own_cost_usd,
         has_parent=bool(snapshot.parent_session_id),
+        side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
 
 
@@ -9459,6 +9463,7 @@ async def _load_legacy_claude_launch_metadata(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
     )
 
     try:
@@ -9515,6 +9520,7 @@ async def _load_legacy_claude_launch_metadata(
         fork_carry_history=labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
+        side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -9870,6 +9876,10 @@ async def _auto_create_claude_terminal(
     # hook, and the executor's prompt inject waits on the same boot, so a
     # ``stat`` taken later routinely skips the freshly-injected message.
     resume_prefix_bytes: int | None = None
+    from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+
+    # A side chat's copied parent history is reference context only.
+    reference_boundary = SIDE_REFERENCE_ONLY_INSTRUCTIONS if launch_metadata.side_chat else None
     if server_client is not None and session_external_id is not None:
         from omnigent.harnesses.claude_native.main import (
             _claude_resume_session_id,
@@ -9889,6 +9899,7 @@ async def _auto_create_claude_terminal(
                 bridge_dir=bridge_dir,
                 resume_copy=resume_session_id != session_external_id,
                 resume_cost_usd=launch_metadata.resume_cost_usd,
+                reference_boundary=reference_boundary,
             )
             if _transcript is not None:
                 resume_external_session_id = resume_session_id
@@ -9910,7 +9921,10 @@ async def _auto_create_claude_terminal(
         # dir/worktree. Only viable when the source transcript exists on
         # THIS host; otherwise the stored-item fallback below rebuilds it.
         # See designs/FORK_SESSION_UX.md.
-        from omnigent.harnesses.claude_native.main import _clone_claude_transcript
+        from omnigent.harnesses.claude_native.main import (
+            _clone_claude_transcript,
+            _SideChatCloneBoundary,
+        )
 
         our_uuid = str(uuid.uuid4())
         _clone_workspace = Path(workspace).resolve()
@@ -9919,6 +9933,19 @@ async def _auto_create_claude_terminal(
                 source_external_session_id=fork_source_external_id,
                 target_external_session_id=our_uuid,
                 clone_workspace=_clone_workspace,
+                # The clone carries the boundary record itself, written before
+                # the file is published. When it cannot be placed the clone is
+                # not written, so the item-history rebuild below takes over and
+                # inherited history is never resumed unfenced.
+                side_chat_boundary=(
+                    _SideChatCloneBoundary(
+                        omnigent_session_id=session_id,
+                        text=reference_boundary,
+                        bridge_dir=bridge_dir,
+                    )
+                    if reference_boundary
+                    else None
+                ),
             )
         except Exception:  # best-effort; fall back to stored items
             _cloned = None
@@ -9941,6 +9968,8 @@ async def _auto_create_claude_terminal(
         if _cloned is not None:
             # Resume our OWN clone (plain --resume, no --fork-session).
             resume_external_session_id = our_uuid
+            # Measured with the boundary already inside the clone, so the
+            # forwarder starts past it and never posts it back as a new item.
             resume_prefix_bytes = _measured_prefix_bytes(_cloned)
             # Record the assigned id now so Omnigent reflects the clone's own
             # Claude session immediately, and a later relaunch resumes it
@@ -9981,6 +10010,7 @@ async def _auto_create_claude_terminal(
                 external_session_id=our_uuid,
                 workspace=_clone_workspace,
                 bridge_dir=bridge_dir,
+                reference_boundary=reference_boundary,
             )
         except Exception:  # best-effort; launch fresh on failure
             _built = None
