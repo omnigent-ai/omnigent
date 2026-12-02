@@ -14,7 +14,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identities, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.asks import ASK_RESPONDERS_MAX, route_ask
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.mentions import mentioned_people
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -148,6 +148,9 @@ def _working_as(db_uri: str, project_id: str, identity_id: str) -> str:
     conversation = SqlAlchemyConversationStore(db_uri).create_conversation(
         title="work", agent_id=agent_id, project_id=project_id, labels=labels
     )
+    SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+        project_id, identity_id, conversation.id
+    )
     return conversation.id
 
 
@@ -185,6 +188,12 @@ def test_only_the_reviewer_the_owner_chose_approves(
     ):
         _refused(lambda caller=caller: _add(factory, caller, ticket, approved="f" * 40))
     reviewer = _as(chosen, OWNER, session=_working_as(db_uri, project.id, named["id"]))
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.update_conversation(reviewer.source_session_id, archived=True)
+    replacement = _as(chosen, OWNER, session=_working_as(db_uri, project.id, named["id"]))
+    conversations.update_conversation(reviewer.source_session_id, archived=False)
+    _refused(lambda: _add(factory, reviewer, ticket, approved="e" * 40))
+    reviewer = replacement
     _add(factory, reviewer, ticket, approved="f" * 40)
     assert _labels(factory, project, ticket)["approved"] == "f" * 40
     # Its session still can't give the sign-offs that need a person.
@@ -268,6 +277,15 @@ def test_risk_and_kind_change_only_with_who_decides_what_a_ticket_owes(
         _refused(
             lambda caller=caller, edit=edit: tickets.update_ticket(factory, caller, ticket, **edit)
         )
+    assert _labels(factory, project, ticket) == {"kind": "feature", "risk": "auth"}
+    previous = reviewer
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.update_conversation(previous.source_session_id, archived=True)
+    reviewer = _as(chosen, OWNER, session=_working_as(db_uri, project.id, checker["id"]))
+    conversations.update_conversation(previous.source_session_id, archived=False)
+    _refused(
+        lambda: tickets.update_ticket(factory, previous, ticket, remove_labels=["risk", "kind"])
+    )
     assert _labels(factory, project, ticket) == {"kind": "feature", "risk": "auth"}
     # The reviewer may drop the risk and the kind; the Lead and a Manager may set the kind.
     tickets.update_ticket(factory, reviewer, ticket, remove_labels=["risk", "kind"])

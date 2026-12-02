@@ -872,7 +872,19 @@ class FactoryRuntime:
         conversation = self._sessions.get_conversation(session_id)
         if conversation is None or parse_id(conversation.project_id) != parse_id(project_id):
             return None
-        return identity_key(conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY))
+        identity_id = identity_key(conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY))
+        if (
+            identity_id is None
+            or conversation.archived
+            or is_session_closed(conversation.labels, conversation.title)
+        ):
+            return None
+        identity = self.identities.get_identity(project_id, identity_id)
+        return (
+            identity_id
+            if identity is not None and identity.active_session_id == session_id
+            else None
+        )
 
     def shared_projects(
         self, user_id: str | None, project_ids: Sequence[str] | None = None
