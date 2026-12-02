@@ -181,7 +181,7 @@ async def test_the_gateway_serves_factory_tools_and_asks_the_gate_on_every_call(
     assert called.json()["result"]["content"] == [{"type": "text", "text": "2 tickets"}]
     assert tools.calls == [(session_id, "sys_ticket_list", {"open": True}, {"run_as": ALICE})]
     other_runner = {RUNNER_TUNNEL_TOKEN_HEADER: "another-runner"}
-    assert (await _rpc(client, session_id, "tools/list", **other_runner)).status_code == 403
+    assert (await _rpc(client, session_id, "tools/list", **other_runner)).status_code == 404
     # Turning the project off takes effect on the next call, without a reconnect.
     project = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert project is not None and project.project_id is not None
@@ -243,10 +243,22 @@ async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
         _record_daily_cost(conversation, 0.25, conversations)
         session_hooks.notify_turn_end(session_id, "completed")
         assert session_hooks.flush_session_hooks()
-    assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+    factory_reads = [
+        statement
+        for statement in statements
+        if any(table in statement for table in FACTORY_TABLES)
+    ]
     if not open_gate:
-        assert events == []
+        assert events == [] and factory_reads == []
         return
+    # An active project checks its Lead witness by the complete identity key.
+    assert factory_reads
+    for statement in factory_reads:
+        assert statement.lstrip().startswith("SELECT") and "FROM project_identities" in statement
+        where = statement.split("WHERE", 1)[-1]
+        assert all(
+            f"project_identities.{key} =" in where for key in ("workspace_id", "project_id", "id")
+        )
     cost, turn = events
     assert (cost.conversation.id, cost.owner_id, cost.delta_usd) == (session_id, None, 0.25)
     assert (turn.conversation.id, turn.status) == (session_id, "completed")
