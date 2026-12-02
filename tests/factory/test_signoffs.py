@@ -226,9 +226,12 @@ def test_the_reviewers_name_and_instructions_are_the_owners_to_change(
                 factory, caller, made["id"], **change
             )
         )
-    # Its run settings stay a Manager's, and the owner in person may rename it.
+    # All protected-role edits, including run settings, require the owner in person.
     overrides = {"session_overrides": {"model": "m2"}}
-    identities.update_identity(factory, _as(chosen, MANAGER), made["id"], **overrides)
+    _refused(
+        lambda: identities.update_identity(factory, _as(chosen, MANAGER), made["id"], **overrides)
+    )
+    identities.update_identity(factory, _as(chosen, OWNER), made["id"], **overrides)
     renamed = identities.update_identity(factory, _as(chosen, OWNER), made["id"], name="Reviewer")
     assert renamed["name"] == "Reviewer" and renamed["reviewer"] is True
     # Deleting it clears the choice.

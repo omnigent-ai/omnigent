@@ -430,7 +430,9 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
             session_id = (await create_test_session(client))["id"]
             SqlAlchemyConversationStore(db_uri).set_conversation_project(session_id, project)
             with recorded_statements(db_uri) as statements:
-                session_hooks.notify_turn_end(session_id, "completed")
+                session_hooks.notify_stored_turn_end(
+                    session_id, "completed", SqlAlchemyConversationStore(db_uri)
+                )
                 assert session_hooks.flush_session_hooks()
                 # The worker runs on this loop; give it time to read the outbox.
                 for _ in range(50):
