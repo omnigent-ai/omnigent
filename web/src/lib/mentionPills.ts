@@ -11,7 +11,13 @@ export function mentionPillMarkdown(mention: SentMention): string {
     const label = `@${mention.title}`.replace(MARKDOWN_SPECIAL_RE, "\\$&");
     const sub = mention.isSubagent ? "yes" : "no";
     // A fragment href survives link hardening untouched; the id rides in the title.
-    return `[${label}](#mention "${MENTION_TITLE_PREFIX}session:${sub}:${mention.id}")`;
+    let title = "";
+    try {
+      title = `:title=${encodeURIComponent(mention.title)}`;
+    } catch {
+      // An unpaired surrogate cannot be URI-encoded; keep the pill readable.
+    }
+    return `[${label}](#mention "${MENTION_TITLE_PREFIX}session:${sub}:${mention.id}${title}")`;
   }
   const label = `@${mention.path}`.replace(MARKDOWN_SPECIAL_RE, "\\$&");
   return `[${label}](#mention "${MENTION_TITLE_PREFIX}file:${encodeURIComponent(mention.path)}")`;
@@ -19,14 +25,25 @@ export function mentionPillMarkdown(mention: SentMention): string {
 
 /** What a mention link's title encodes, or ``null`` for an ordinary link. */
 export type MentionPillTarget =
-  | { kind: "session"; id: string; isSubagent: boolean }
+  | { kind: "session"; id: string; isSubagent: boolean; title?: string }
   | { kind: "file"; path: string; isDir: boolean; lineSpan?: string };
 
 export function parseMentionPillTitle(title: unknown): MentionPillTarget | null {
   if (typeof title !== "string" || !title.startsWith(MENTION_TITLE_PREFIX)) return null;
   const rest = title.slice(MENTION_TITLE_PREFIX.length);
-  const session = /^session:(yes|no):([A-Za-z0-9_:-]+)$/.exec(rest);
-  if (session) return { kind: "session", id: session[2], isSubagent: session[1] === "yes" };
+  const session = /^session:(yes|no):([A-Za-z0-9_:-]+?)(?::title=([^:]*))?$/.exec(rest);
+  if (session) {
+    try {
+      return {
+        kind: "session",
+        id: session[2],
+        isSubagent: session[1] === "yes",
+        ...(session[3] !== undefined ? { title: decodeURIComponent(session[3]) } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
   if (!rest.startsWith("file:")) return null;
   let raw: string;
   try {

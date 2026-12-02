@@ -5649,6 +5649,7 @@ function NewChatLandingContent({
     setMentionedSessions,
     attachSession,
     mentionTokens,
+    clipboardMentions,
     handleTokenBackspace,
     handleKeyDown: handleMentionKeyDown,
     dismiss: dismissMention,
@@ -7647,6 +7648,7 @@ function NewChatLandingContent({
                 value: message,
                 ...highlight.input,
                 mentionTokens,
+                clipboardMentions,
                 onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
                 onChange: (e) => {
                   slashCompletion.onSelectionChange(e.currentTarget);

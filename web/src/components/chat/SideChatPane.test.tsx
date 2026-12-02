@@ -3557,6 +3557,43 @@ describe("side-chat composer engine", () => {
   beforeEach(() => resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule));
   afterEach(() => resetCodeMirrorComposerLoadForTests());
 
+  it("pastes and sends a tagged session from an empty grid-cell draft", async () => {
+    clearSessionDrafts();
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+    const bridge = renderHook(() => useSharedSessionDraft(childId));
+    renderPane(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { chat_composer_codemirror: true } }}
+      >
+        <SideChatPane childId={childId} fullSession gridComposer={{}} />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(document.querySelector('[data-composer-engine="codemirror"]')).not.toBeNull(),
+    );
+    const editor = screen.getByTestId("side-chat-input");
+    const data: Record<string, string> = {
+      "text/plain": "Ask @Planning",
+      "text/html":
+        'Ask <span data-omnigent-token="@Planning" data-omnigent-mention="[Session: &quot;Planning&quot; id=s_one subagent=no]">@Planning</span>',
+    };
+    fireEvent.paste(editor, {
+      clipboardData: { items: [], getData: (type: string) => data[type] ?? "" },
+    });
+    expect(editor.querySelector('[data-testid="composer-mention-token"]')).toHaveTextContent(
+      "@Planning",
+    );
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      `Ask [Session: "Planning" id=s_one subagent=no]\n\n${SESSION_MENTION_HINT}`,
+      "agent_side",
+      undefined,
+      { pinnedConversationId: childId },
+    );
+    bridge.unmount();
+    clearSessionDrafts();
+  });
+
   it("writes in CodeMirror and sends a typed question when the flag is on", async () => {
     renderPane(withFlag(true));
     await waitFor(() =>

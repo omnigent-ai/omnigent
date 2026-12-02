@@ -511,6 +511,7 @@ export function ComposerEngineInput({
     inputId,
     className,
     mentionTokens,
+    clipboardMentions,
     commandToken,
     autoFocus,
     ...rest
@@ -537,6 +538,7 @@ export function ComposerEngineInput({
         inputId={inputId}
         heightMode={heightMode}
         mentionTokens={mentionTokens}
+        clipboardMentions={clipboardMentions}
         commandToken={commandToken}
         autoFocus={autoFocusOnMount}
         onKeyDown={handleKeyDown}

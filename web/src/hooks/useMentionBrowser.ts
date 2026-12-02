@@ -1,5 +1,6 @@
 import { type RefObject, useEffect, useRef, useState } from "react";
 import type {
+  ComposerInputProps,
   ComposerKeyboardEvent,
   ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
@@ -9,6 +10,7 @@ import {
   fileMentionToken,
   findMentionTokens,
   mentionTokenAtCaret,
+  mergeTaggedDrafts,
   newFileMentionToken,
   NO_SESSION_MENTIONS,
   SESSION_MENTION_CAP,
@@ -19,6 +21,7 @@ import {
   type TaggedMentions,
 } from "@/lib/composerMentions";
 import { composerAttachmentKey } from "@/store/chatStore";
+import { insertComposerText } from "@/lib/composerText";
 import type { WorkspaceFile } from "@/hooks/useWorkspaceChangedFiles";
 
 const NO_FILE_ENTRIES: WorkspaceFile[] = [];
@@ -102,6 +105,7 @@ export interface MentionBrowser {
   attachSession: (session: SessionMention) => void;
   /** Tokens of everything tagged so far, for highlighting and Backspace. */
   mentionTokens: string[];
+  clipboardMentions: NonNullable<ComposerInputProps["clipboardMentions"]>;
   /** Backspace at or inside a token deletes it whole; returns true when it did. */
   handleTokenBackspace: (e: ComposerKeyboardEvent) => boolean;
   /** Handle a key event for the open menu; returns true when it consumed it. */
@@ -394,6 +398,19 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     setMentionedSessions,
     attachSession,
     mentionTokens,
+    clipboardMentions: {
+      mentions: { files: mentionedItems, sessions: mentionedSessions },
+      paste: (target, draft) => {
+        const merged = mergeTaggedDrafts(
+          { files: mentionedItems, sessions: mentionedSessions },
+          draft,
+        );
+        if (!insertComposerText(target, merged.text)) return false;
+        setMentionedItems(merged.mentions?.files ?? []);
+        setMentionedSessions(merged.mentions?.sessions ?? []);
+        return true;
+      },
+    },
     handleTokenBackspace,
     handleKeyDown,
     dismiss,

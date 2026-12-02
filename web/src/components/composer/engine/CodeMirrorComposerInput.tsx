@@ -33,6 +33,12 @@ import {
 } from "react";
 
 import { cn } from "@/lib/utils";
+import { clipboardFiles } from "@/lib/attachments";
+import {
+  copyMentionSelection,
+  copySelectedTranscriptChip,
+  readMentionClipboard,
+} from "@/lib/composerMentionClipboard";
 
 import type {
   ComposerEditorSurface,
@@ -474,8 +480,46 @@ function CodeMirrorComposer({
                 latest.current.onKeyDown?.(composerEvent);
                 return keyEvent.defaultPrevented;
               },
-              paste(pasteEvent) {
+              copy(copyEvent, editor) {
+                const clipboard = copyEvent.clipboardData;
+                const mentions = latest.current.clipboardMentions?.mentions;
+                const { from, to } = editor.state.selection.main;
+                const selection = editor.contentDOM.ownerDocument.getSelection();
+                if (
+                  !clipboard ||
+                  !mentions ||
+                  from === to ||
+                  !selection?.anchorNode ||
+                  !selection.focusNode ||
+                  !editor.contentDOM.contains(selection.anchorNode) ||
+                  !editor.contentDOM.contains(selection.focusNode)
+                )
+                  return false;
+                if (
+                  !copyMentionSelection(clipboard, editor.state.doc.toString(), from, to, mentions)
+                )
+                  return false;
+                copyEvent.preventDefault();
+                return true;
+              },
+              paste(pasteEvent, editor) {
                 if (!pasteEvent.clipboardData) return false;
+                const clipboard = pasteEvent.clipboardData;
+                const mentionClipboard = latest.current.clipboardMentions;
+                if (
+                  mentionClipboard &&
+                  !editor.state.readOnly &&
+                  clipboardFiles(clipboard).length === 0
+                ) {
+                  const draft = readMentionClipboard(
+                    clipboard.getData("text/plain"),
+                    clipboard.getData("text/html"),
+                  );
+                  if (draft && mentionClipboard.paste(surfaceRef.current!, draft)) {
+                    pasteEvent.preventDefault();
+                    return true;
+                  }
+                }
                 latest.current.onPaste?.({
                   clipboardData: pasteEvent.clipboardData,
                   currentTarget: surfaceRef.current!,
@@ -540,12 +584,14 @@ function CodeMirrorComposer({
       latest.current.onScroll?.(event());
     };
     view.scrollDOM.addEventListener("scroll", onScroll, { passive: true });
+    document.addEventListener("copy", copySelectedTranscriptChip);
     const surface = createSurface(view);
     viewRef.current = view;
     surfaceRef.current = surface;
     const unregister = environment.registerSurface(surface);
     return () => {
       unregister();
+      document.removeEventListener("copy", copySelectedTranscriptChip);
       view.scrollDOM.removeEventListener("scroll", onScroll);
       view.destroy();
       viewRef.current = null;

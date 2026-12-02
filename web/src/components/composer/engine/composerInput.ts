@@ -3,6 +3,7 @@
 // works the same whether the editable surface is today's <textarea> or another editor.
 
 import type { Ref } from "react";
+import type { TaggedMentions } from "@/lib/composerMentions";
 
 /**
  * An editable surface that isn't a <textarea>. It mirrors the textarea API the composer uses,
@@ -152,6 +153,14 @@ export interface ComposerInputProps {
   inputId?: string;
   /** Tagged @-mention tokens to present as one unit, such as "@README.md". */
   mentionTokens?: readonly string[];
+  /** Tagged draft data used only by the CodeMirror clipboard. */
+  clipboardMentions?: {
+    mentions: TaggedMentions;
+    paste: (
+      target: ComposerTextTarget,
+      draft: { text: string; mentions: TaggedMentions },
+    ) => boolean;
+  };
   /** Leading command to tint, such as "/context"; a `{token, start}` pins it to an offset. */
   commandToken?: string | ComposerTokenAt | null;
   onChange?: (event: ComposerInputEvent) => void;

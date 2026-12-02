@@ -171,6 +171,8 @@ import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { BubbleView } from "@/components/chat/chatBubbleParts";
 
 function composerProps(overrides: Partial<Parameters<typeof Composer>[0]> = {}) {
   return {
@@ -1051,6 +1053,164 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     cleanup();
     resetCodeMirrorComposerLoadForTests();
     vi.restoreAllMocks();
+  });
+
+  function clipboard(initial: Record<string, string> = {}) {
+    const data = { ...initial };
+    return {
+      items: [],
+      getData: (mimeType: string) => data[mimeType] ?? "",
+      setData: (mimeType: string, value: string) => {
+        data[mimeType] = value;
+      },
+    };
+  }
+
+  it("pastes selected transcript clipboard chips into the editor and sends their markers", async () => {
+    useChatStore.setState({ conversationId: "conv_clipboard_transcript" });
+    const onSend = vi.fn();
+    const marker = '[Session: "Planning session" id=s_one subagent=yes]';
+    renderWithTooltips(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <QueryClientProvider client={new QueryClient()}>
+          <BubbleView
+            bubble={{
+              kind: "user",
+              itemId: "one",
+              content: [
+                {
+                  type: "input_text",
+                  text: `Ask ${marker} about [Attached: src/a.ts].\n\n${SESSION_MENTION_HINT}`,
+                },
+              ],
+            }}
+          />
+          <Composer {...composerProps({ onSend })} />
+        </QueryClientProvider>
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
+    );
+    const paragraph = screen.getByTestId("user-message-content").querySelector("p")!;
+    const range = document.createRange();
+    range.selectNodeContents(paragraph);
+    const selected = document.createElement("div");
+    selected.append(range.cloneContents());
+    const data = clipboard({ "text/plain": range.toString(), "text/html": selected.innerHTML });
+    const editor = screen.getByLabelText("Message the agent");
+    fireEvent.paste(editor, { clipboardData: data });
+    expect(tokens()).toEqual(["@Planning session", "@src/a.ts"]);
+    fireEvent.submit(editor.closest("form")!);
+    expect(onSend).toHaveBeenCalledWith(
+      `Ask ${marker} about [Attached: src/a.ts].\n\n${SESSION_MENTION_HINT}`,
+      undefined,
+    );
+  });
+
+  it("copies a selected CodeMirror clipboard chip as readable text and restores it on paste", async () => {
+    useChatStore.setState({ conversationId: "conv_clipboard_composer" });
+    renderWithTooltips(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <Composer {...composerProps()} />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
+    );
+    const editor = screen.getByLabelText("Message the agent");
+    const target = composerTargetOf(editor)!;
+    act(() => insertComposerText(target, "@"));
+    fireEvent.click(screen.getByTitle("Attach readme.md"));
+    act(() => {
+      target.focus();
+      target.setSelectionRange(0, "@readme.md".length);
+    });
+    const data = clipboard();
+    fireEvent.copy(editor, { clipboardData: data });
+    expect(data.getData("text/plain")).toBe("@readme.md");
+    expect(data.getData("text/html")).toContain("[Attached: readme.md]");
+    act(() => target.setSelectionRange(target.value.length, target.value.length));
+    fireEvent.paste(editor, { clipboardData: data });
+    expect(tokens()).toEqual(["@readme.md", "@readme.md"]);
+  });
+
+  it("copies just the transcript chip label with its metadata", async () => {
+    useChatStore.setState({ conversationId: "conv_clipboard_chip" });
+    renderWithTooltips(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <QueryClientProvider client={new QueryClient()}>
+          <BubbleView
+            bubble={{
+              kind: "user",
+              itemId: "one",
+              content: [
+                {
+                  type: "input_text",
+                  text: `[Session: "Planning session" id=s_one subagent=no]\n\n${SESSION_MENTION_HINT}`,
+                },
+              ],
+            }}
+          />
+          <Composer {...composerProps()} />
+        </QueryClientProvider>
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
+    );
+    const label = screen.getByTestId("mention-pill").querySelector("span")!;
+    const range = document.createRange();
+    range.selectNodeContents(label);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const data = clipboard();
+    fireEvent.copy(document.body, { clipboardData: data });
+    selection.removeAllRanges();
+    expect(data.getData("text/plain")).toBe("@Planning session");
+    fireEvent.paste(screen.getByLabelText("Message the agent"), { clipboardData: data });
+    expect(tokens()).toEqual(["@Planning session"]);
+  });
+
+  it("keeps ordinary external HTML clipboard paste as plain text", async () => {
+    useChatStore.setState({ conversationId: "conv_clipboard_plain" });
+    renderWithTooltips(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <Composer {...composerProps()} />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
+    );
+    const editor = screen.getByLabelText("Message the agent");
+    fireEvent.paste(editor, {
+      clipboardData: clipboard({
+        "text/plain": "@Planning plain",
+        "text/html": "<b>@Planning plain</b>",
+      }),
+    });
+    expect(composerTargetOf(editor)!.value).toBe("@Planning plain");
+    expect(tokens()).toEqual([]);
+  });
+
+  it("leaves rich clipboard data as plain text when the CodeMirror flag is off", () => {
+    useChatStore.setState({ conversationId: "conv_clipboard_legacy" });
+    renderWithTooltips(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { chat_composer_codemirror: false } }}
+      >
+        <Composer {...composerProps()} />
+      </CapabilitiesProvider>,
+    );
+    const input = textarea();
+    const html =
+      '<span data-omnigent-token="@Planning" data-omnigent-mention="[Session: &quot;Planning&quot; id=s_one subagent=no]">@Planning</span>';
+    fireEvent.paste(input, {
+      clipboardData: clipboard({ "text/plain": "@Planning", "text/html": html }),
+    });
+    expect(input.value).toBe("@Planning");
+    expect(tokens()).toEqual([]);
   });
 
   it("shows an attached file as a pill inside the editor", async () => {

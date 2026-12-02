@@ -110,6 +110,26 @@ describe("CodeMirrorComposerInput", () => {
     expect(target().value).toBe("draft");
   });
 
+  it("leaves clipboard files to the existing paste handler even when rich text is present", () => {
+    const onPaste = vi.fn((event: ComposerPasteEvent) => event.preventDefault());
+    const paste = vi.fn();
+    const { content } = mount({
+      onPaste,
+      clipboardMentions: { mentions: { files: [], sessions: [] }, paste },
+    });
+    const file = new File(["image"], "image.png", { type: "image/png" });
+    const clipboardData = {
+      items: [{ kind: "file", getAsFile: () => file }],
+      getData: (type: string) =>
+        type === "text/plain"
+          ? "@Plan"
+          : '<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_1 subagent=no]">@Plan</span>',
+    };
+    fireEvent.paste(content, { clipboardData });
+    expect(onPaste).toHaveBeenCalledTimes(1);
+    expect(paste).not.toHaveBeenCalled();
+  });
+
   it("reports focus and blur", () => {
     const onFocus = vi.fn();
     const onBlur = vi.fn();
