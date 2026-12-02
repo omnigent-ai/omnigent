@@ -940,12 +940,37 @@ async def test_review_routes_worker_and_reviewer_and_binds_approval_to_a_commit(
     assert approved.status_code == 200
     await settle()
 
+    # A commit in a second repository gets its own approval, which only the Reviewer sets.
+    docs = "e" * 40
+    both = [*approve, {"key": "approved-docs", "value": docs}]
+    worker_docs = await project_client.patch(path, json={"labels": both}, headers=as_worker)
+    assert worker_docs.status_code == 403
+    malformed_docs = [*approve, {"key": "approved-docs", "value": "abc"}]
+    bad_docs = await project_client.patch(
+        path, json={"labels": malformed_docs}, headers=as_reviewer
+    )
+    assert bad_docs.status_code == 400
+    two_repos = await project_client.patch(path, json={"labels": both}, headers=as_reviewer)
+    assert two_repos.status_code == 200, two_repos.text
+    await settle()
+    # Reporting the other repository's approved commit, as when landing it, keeps `approved`.
+    await project_client.post(
+        f"{path}/comments", json={"text": f"Landed docs {docs} on main"}, headers=as_worker
+    )
+    await settle()
+    kept_both = (await project_client.get(path)).json()
+    assert {"key": "approved", "value": second} in kept_both["labels"]
+
     await project_client.post(
         f"{path}/comments", json={"text": f"One more commit {third}"}, headers=as_worker
     )
     await settle()
     after = (await project_client.get(path)).json()
-    assert {label["key"]: label.get("value") for label in after["labels"]} == {"risk": "migration"}
+    # A new commit clears `approved`; the other repository's approval stays for the Reviewer.
+    assert {label["key"]: label.get("value") for label in after["labels"]} == {
+        "risk": "migration",
+        "approved-docs": docs,
+    }
     notes = (await project_client.get(f"{path}/events", params={"kind": "comment"})).json()
     assert any("Approval cleared" in event["payload"]["text"] for event in notes["data"])
 

@@ -9,9 +9,12 @@ import pytest
 from omnigent.errors import OmnigentError
 from omnigent.server.persona_mentions import Mention
 from omnigent.server.ticket_review import (
+    approval_keys,
     check_approval_change,
     find_reviewer,
+    is_approval_label,
     is_reviewer_session,
+    other_repository_approvals,
     superseding_sha,
     to_reviewer_message,
 )
@@ -47,6 +50,31 @@ def test_a_different_sha_supersedes_the_approval_and_round_three_escalates() -> 
     ticket = {"id": "t", "title": "T"}
     assert "escalate" not in to_reviewer_message(ticket, "fixed", "w", rounds=2)
     assert "round 3 without approval" in to_reviewer_message(ticket, "fixed", "w", rounds=3)
+
+
+def test_another_repositorys_approved_commit_keeps_the_approval_and_a_new_one_clears_it() -> None:
+    labels = [
+        {"key": "approved", "value": SHA_A},
+        {"key": "approved-docs", "value": SHA_B},
+        {"key": "approved-notes", "value": "not a sha"},
+        {"key": "risk", "value": "review rules"},
+    ]
+    assert [
+        key for key in ("approved", "approved-docs", "approved-", "risk") if is_approval_label(key)
+    ] == ["approved", "approved-docs"]
+    assert approval_keys(labels, [{"key": "approved-site"}]) == [
+        "approved",
+        "approved-docs",
+        "approved-notes",
+        "approved-site",
+    ]
+    others = other_repository_approvals(labels)
+    assert others == {SHA_B}
+    # Landing or reporting the docs repository's approved commit keeps `approved`.
+    assert superseding_sha(f"Landed docs {SHA_B} on main", SHA_A, others) is None
+    # Any other commit could be a new head in the approved commit's repository.
+    newer = "c" * 40
+    assert superseding_sha(f"New head {newer}", SHA_A, others) == newer
 
 
 def test_only_a_ticket_before_landing_can_have_its_approval_superseded() -> None:

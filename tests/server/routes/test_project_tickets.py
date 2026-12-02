@@ -2080,6 +2080,9 @@ async def test_the_owner_sees_a_one_click_sign_off_and_taking_it_answers_the_ask
     [
         {"key": "approved", "value": "a" * 40},
         {"key": "approved", "value": "not-a-sha"},
+        # Another repository's approval is gated the same way.
+        {"key": "approved-docs", "value": "a" * 40},
+        {"key": "approved-docs", "value": "not-a-sha"},
         {"key": "risk-ok"},
         {"key": "product-ok"},
         {"key": "owner-ok"},
@@ -2112,7 +2115,7 @@ async def test_a_new_ticket_meets_the_same_label_rules_as_an_edit(project_client
             (400, 400),
             (403, 403),
         ), (caller, filed.text, edited.text)
-        if label == {"key": "approved", "value": "a" * 40}:
+        if label["key"].startswith("approved") and label["value"] == "a" * 40:
             assert filed.status_code == (403 if caller == "worker" else 201), caller
 
 

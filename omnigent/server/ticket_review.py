@@ -4,7 +4,9 @@ The review stage is the project's own (see
 :func:`omnigent.entities.project_ticket.review_stage_id`), whatever its ID or name.
 Traffic goes through server-delivered ticket turns, never agent-to-agent messages.
 Approval is bound to one commit: only the Reviewer's session may set ``approved``,
-and a new head from anyone else clears it until the approved commit has landed.
+and a new head from anyone else clears it until the approved commit has landed. A ticket
+with commits in other repositories approves each of those under its own key, such as
+``approved-docs``, so reporting one of them doesn't replace ``approved``.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from omnigent.server.product_approval import KIND_LABEL, KINDS, PRODUCT_OK_LABEL
 
 REVIEWER_NAME = "Reviewer"
 APPROVED_LABEL = "approved"
+# Approves a commit in a repository other than the ticket's main one, e.g. ``approved-docs``.
+REPOSITORY_APPROVAL_PREFIX = f"{APPROVED_LABEL}-"
 RISK_LABEL = "risk"
 # Rounds after which the Reviewer is reminded to escalate instead of iterating.
 ESCALATE_AFTER_ROUNDS = 3
@@ -47,6 +51,39 @@ def label_value(labels: Iterable[dict[str, Any]] | None, key: str) -> str | None
             value = label.get("value")
             return value if isinstance(value, str) else ""
     return None
+
+
+def is_approval_label(key: Any) -> bool:
+    """Whether *key* is ``approved`` or another repository's, such as ``approved-docs``."""
+    return key == APPROVED_LABEL or (
+        isinstance(key, str)
+        and key.startswith(REPOSITORY_APPROVAL_PREFIX)
+        and len(key) > len(REPOSITORY_APPROVAL_PREFIX)
+    )
+
+
+def approval_keys(*label_lists: Iterable[dict[str, Any]] | None) -> list[str]:
+    """The approval label keys in any of *label_lists*, sorted."""
+    return sorted(
+        {
+            label["key"]
+            for labels in label_lists
+            for label in labels or ()
+            if is_approval_label(label.get("key"))
+        }
+    )
+
+
+def other_repository_approvals(labels: Iterable[dict[str, Any]] | None) -> set[str]:
+    """The commits the ticket approves in other repositories, from ``approved-<repo>`` labels."""
+    return {
+        value
+        for label in labels or ()
+        if label.get("key") != APPROVED_LABEL
+        and is_approval_label(label.get("key"))
+        and isinstance(value := label.get("value"), str)
+        and _SHA.fullmatch(value)
+    }
 
 
 def is_reviewer_session(conversation: Any, reviewer: Mention | None) -> bool:
@@ -84,16 +121,23 @@ def check_approval_change(
         )
 
 
-def superseding_sha(text: str | None, approved: str | None) -> str | None:
+def superseding_sha(
+    text: str | None, approved: str | None, other_approvals: Iterable[str] = ()
+) -> str | None:
     """The branch head a worker's text reports, when it differs from the approved SHA.
 
     The first full SHA is the head; later ones are usually the base or history,
-    and restating the approved SHA keeps the approval. Landing still checks the tip.
+    and restating the approved SHA keeps the approval. So does naming a commit the
+    ticket approves in another repository (*other_approvals*), such as landing it.
+    The server can't tell an unapproved commit's repository, so any other SHA counts.
+    Landing still checks the tip.
     """
     if not text or not approved:
         return None
     match = _SHA.search(text)
-    return match.group(0) if match and match.group(0) != approved else None
+    if match is None or match.group(0) == approved or match.group(0) in set(other_approvals):
+        return None
+    return match.group(0)
 
 
 def approval_can_be_superseded(
@@ -176,7 +220,9 @@ def reviewer_handoff_message(
         "Review it under your persona's rules. Post findings as one ticket comment, each "
         "marked blocking or non-blocking. When nothing blocks, set the label "
         f"`{APPROVED_LABEL}` = the full SHA you reviewed with sys_ticket_update, keeping other "
-        f"labels; add `{RISK_LABEL}` = <area> for auth or permissions, who can approve or sign "
+        f"labels. Approve a commit in a repository other than the ticket's main one as "
+        f"`{REPOSITORY_APPROVAL_PREFIX}<repo>` instead, so it doesn't replace that approval. "
+        f"Add `{RISK_LABEL}` = <area> for auth or permissions, who can approve or sign "
         "off, deleting user data, the Mandate or review rules, or another major security issue. "
         f"Migrations and performance work alone don't need it. {_ROUTING_NOTE}"
     )

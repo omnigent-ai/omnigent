@@ -111,10 +111,13 @@ from omnigent.server.ticket_review import (
     APPROVED_LABEL,
     RouteLimiter,
     approval_can_be_superseded,
+    approval_keys,
     check_approval_change,
     find_reviewer,
+    is_approval_label,
     is_reviewer_session,
     label_value,
+    other_repository_approvals,
     reviewer_handoff_message,
     superseding_sha,
     to_reviewer_message,
@@ -648,13 +651,13 @@ def create_project_tickets_router(
         - ``owner-ok``: the owner only, never an agent.
         - ``risk-ok``: the owner or any product approver, the requester included.
         - ``product-ok``: a product approver only, never an agent.
-        - ``approved``: people other than the owner are refused (the Reviewer's session
-          is checked separately).
+        - ``approved`` and other repositories' ``approved-<repo>``: people other than the
+          owner are refused (the Reviewer's session is checked separately).
         - ``kind``: the orchestrator, the Reviewer, the owner or a product approver,
           so a worker or member can't relabel a feature as a fix.
         """
         keys = (
-            APPROVED_LABEL,
+            *approval_keys(before_labels, after_labels),
             RISK_OK_LABEL,
             github_pr_intake.OWNER_OK_LABEL,
             product_approval.PRODUCT_OK_LABEL,
@@ -725,7 +728,9 @@ def create_project_tickets_router(
                 product_approval.risk_ok_refusal(project), code=ErrorCode.FORBIDDEN
             )
         owner_only = [
-            key for key in changed if key in (APPROVED_LABEL, github_pr_intake.OWNER_OK_LABEL)
+            key
+            for key in changed
+            if is_approval_label(key) or key == github_pr_intake.OWNER_OK_LABEL
         ]
         if owner_only and project.user_id != who.user_id:
             raise OmnigentError(
@@ -742,22 +747,26 @@ def create_project_tickets_router(
     ) -> tuple[PersonaMentionTargets, Any, Mention, bool] | None:
         """Refuse an approval that only the Reviewer or the owner may give.
 
+        Every approval counts: ``approved`` and another repository's ``approved-<repo>``.
         Creating a ticket goes through this too, with no labels before, so a ticket
         can't start out approved by anyone else.
 
-        :returns: The review context when the approval changes, else ``None``.
+        :returns: The review context when an approval changes, else ``None``.
         """
-        approved_after = label_value(after_labels, APPROVED_LABEL)
-        approved_before = label_value(before_labels, APPROVED_LABEL)
-        if approved_after is None or approved_after == approved_before:
-            return None
-        context = await review_context(request, project_id, who)
-        check_approval_change(
-            approved_before,
-            approved_after,
-            author_session_id=who.session_id,
-            author_is_reviewer=context is not None and context[3],
-        )
+        context = None
+        for key in approval_keys(before_labels, after_labels):
+            approved_after = label_value(after_labels, key)
+            approved_before = label_value(before_labels, key)
+            if approved_after is None or approved_after == approved_before:
+                continue
+            if context is None:
+                context = await review_context(request, project_id, who)
+            check_approval_change(
+                approved_before,
+                approved_after,
+                author_session_id=who.session_id,
+                author_is_reviewer=context is not None and context[3],
+            )
         return context
 
     async def review_context(
@@ -806,7 +815,11 @@ def create_project_tickets_router(
         in_review = review_stage is not None and ticket.get("stage_id") == review_stage
         entered_review = in_review and previous_stage_id != review_stage
         approved = label_value(ticket.get("labels"), APPROVED_LABEL)
-        newer = None if author_is_reviewer else superseding_sha(text, approved)
+        newer = (
+            None
+            if author_is_reviewer
+            else superseding_sha(text, approved, other_repository_approvals(ticket.get("labels")))
+        )
         if newer is not None:
             assert approved is not None
             stage_ids = [stage["id"] for stage in board["stages"]]
@@ -839,7 +852,9 @@ def create_project_tickets_router(
                                 "carries the approval; re-review is optional and doesn't "
                                 "count as a review round."
                                 if rebase_only
-                                else "The Reviewer re-reviews it."
+                                else "The Reviewer re-reviews it. If it's a commit in another "
+                                "repository, the Reviewer approves it as "
+                                f"`{APPROVED_LABEL}-<repo>` and restores this approval."
                             )
                         ),
                     ),
