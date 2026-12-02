@@ -27,7 +27,6 @@ import {
   PlusIcon,
   XIcon,
 } from "lucide-react";
-import { create } from "zustand";
 import { RunningDot } from "@/components/RunningDot";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -63,6 +62,7 @@ import { type BoardCardFilter, matchesCardFilter, NEEDS_INPUT_PARAM } from "./bo
 import { STALLED_PARAM } from "./ticketStall";
 import { TicketCardStatus, TicketCardStatusSpace } from "./TicketCardStatus";
 import { ticketPanelSearch } from "./projectHomeNavigation";
+import { usePhoneLaneStore } from "./phoneLaneStore";
 import { needsWhom } from "./ticketWaitingOn";
 import { collapsedLanes, useContentWidth, useLanePreferences } from "./boardLaneLayout";
 import {
@@ -78,18 +78,6 @@ import {
 const NO_TICKET_FILTER: string[] = [];
 const NOT_NEW = () => false;
 
-interface PhoneLaneState {
-  /** The lane each project's phone board shows, by project ID. */
-  lanes: Record<string, string>;
-  setLane: (projectId: string, stageId: string) => void;
-}
-
-/** A phone's picked lane, kept per project while the app is open, so coming back restores it. */
-export const usePhoneLaneStore = create<PhoneLaneState>((set) => ({
-  lanes: {},
-  setLane: (projectId, stageId) =>
-    set((state) => ({ lanes: { ...state.lanes, [projectId]: stageId } })),
-}));
 // Whether a card is new since the viewer last opened the board (see useNewTicketsOnOpen).
 const NewTicketContext = createContext<(ticket: ProjectTicket) => boolean>(NOT_NEW);
 
@@ -197,11 +185,11 @@ function TicketBoard({
       ),
     [],
   );
-  const chosenLane =
-    usePhoneLaneStore((state) => (projectId ? state.lanes[projectId] : null)) ?? null;
+  const laneKey = projectId ? `tickets:${projectId}` : null;
+  const chosenLane = usePhoneLaneStore((state) => (laneKey ? state.lanes[laneKey] : null)) ?? null;
   const setLane = usePhoneLaneStore((state) => state.setLane);
   const setChosenLane = (stageId: string) => {
-    if (projectId) setLane(projectId, stageId);
+    if (laneKey) setLane(laneKey, stageId);
   };
   const stageIds = configuration.data?.stages.map((stage) => stage.id) ?? [];
   const projectEmpty = stageIds.length > 0 && stageIds.every((id) => laneCounts[id] === 0);
