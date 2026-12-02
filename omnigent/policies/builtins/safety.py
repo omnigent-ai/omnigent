@@ -649,7 +649,7 @@ def scheduled_task_update_approval_reason(
             runs_unchecked = "the task's agent's default permission mode couldn't be checked"
         elif default not in PERSON_APPROVAL_PERMISSION_MODES:
             runs_unchecked = (
-                f"the task's runs use its agent's default, {_clip(default)}, "
+                f"the task's runs use its agent's default, {_clip(str(default))}, "
                 "where no person approves each action"
             )
         else:

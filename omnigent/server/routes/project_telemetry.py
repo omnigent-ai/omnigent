@@ -618,7 +618,7 @@ def create_project_telemetry_router(
 
             answering = (project.config or {}).get(ANSWERING_ROLE_CONFIG_KEY)
             slack_role = {}
-            if any(item.id == answering for item in identities):
+            if isinstance(answering, str) and any(item.id == answering for item in identities):
                 slack_role = {"slack_member": identity_member_key(answering)}
             spend_rows, spend_parts = credit_roles(
                 spend_rows, parents, lambda ids: members(project, ids), **slack_role

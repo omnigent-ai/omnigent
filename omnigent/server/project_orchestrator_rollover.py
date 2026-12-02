@@ -479,8 +479,9 @@ async def build_handoff(
     human_asks: list[str] = []
     for row in open_rows:
         labels = _label_text(row)
+        stage = row.get("stage_id")
         ticket_lines.append(
-            f"- `{row['id']}` [{names.get(row.get('stage_id'), row.get('stage_id'))}] "
+            f"- `{row['id']}` [{names.get(stage, stage) if isinstance(stage, str) else stage}] "
             f"{_clip(row.get('title', ''), 120)}"
             + (f" — labels: {_clip(labels, 240)}" if labels else "")
             + (
