@@ -14,7 +14,7 @@ const deps = desktopDepsAvailable();
 const RECORD_HANDOFFS = path.join(__dirname, "fixtures", "recordExternalHandoffs.cjs");
 const RECORDING = Boolean(process.env.OMNIGENT_DESKTOP_RECORD_DIR);
 const SCHEME = "com-okta-authenticator:";
-// Chrome shows its external-app prompt within about a second.
+// Generous margin over Chrome's ~1s external-app prompt so a slow CI runner still sees it.
 const HANDOFF_WINDOW_MS = 10_000;
 
 const pause = () =>
@@ -147,7 +147,7 @@ async function handoffsOf(electronApp, handlerLog) {
   const osHandler = fs.existsSync(handlerLog)
     ? fs.readFileSync(handlerLog, "utf8").split("\n").filter(Boolean)
     : [];
-  return [...osHandler, ...app.openExternal, ...app.messageBoxes];
+  return { launched: [...osHandler, ...app.openExternal], prompts: app.messageBoxes };
 }
 
 async function clickHandoffs({ desktop, handlerLog }, url, launch) {
@@ -168,11 +168,12 @@ async function clickHandoffs({ desktop, handlerLog }, url, launch) {
   );
   const clickUrl = `${SCHEME}/deviceChallenge?challengeRequest=${launch}-click`;
   const deadline = Date.now() + HANDOFF_WINDOW_MS;
-  let handoffs = [];
+  let handoffs = { launched: [], prompts: [] };
+  const asked = () => handoffs.prompts.some((entry) => entry.includes(clickUrl));
   while (Date.now() < deadline) {
     // oxlint-disable-next-line no-await-in-loop -- poll until the handoff window closes.
     handoffs = await handoffsOf(electronApp, handlerLog);
-    if (handoffs.some((entry) => entry.includes(clickUrl))) break;
+    if (asked()) break;
     // oxlint-disable-next-line no-await-in-loop -- poll interval.
     await new Promise((resolve) => {
       setTimeout(resolve, 250);
@@ -181,18 +182,18 @@ async function clickHandoffs({ desktop, handlerLog }, url, launch) {
   await pause();
   return {
     launch,
-    handedOff: handoffs.some((entry) => entry.includes(clickUrl)),
-    handoffs,
+    prompted: asked(),
+    ...handoffs,
     pageUrl: await browserPage(electronApp, "location.href"),
   };
 }
 
-function assertEveryClickHandedOff(results) {
+function assertEveryClickAsks(results) {
   console.log(`Open Okta Verify clicks: ${JSON.stringify(results)}`);
   assert.deepEqual(
-    results.map(({ launch, handedOff }) => ({ launch, handedOff })),
-    results.map(({ launch }) => ({ launch, handedOff: true })),
-    "each click hands the com-okta-authenticator: URL to the OS or prompts for it",
+    results.map(({ launch, prompted, launched }) => ({ launch, prompted, launched })),
+    results.map(({ launch }) => ({ launch, prompted: true, launched: [] })),
+    "each click asks to open the com-okta-authenticator: URL, and nothing opens unanswered",
   );
 }
 
@@ -226,7 +227,7 @@ describe(
             // oxlint-disable-next-line no-await-in-loop -- one page at a time.
             results.push(await clickHandoffs(context, url, launch));
           }
-          assertEveryClickHandedOff(results);
+          assertEveryClickAsks(results);
         }),
     );
 
@@ -246,7 +247,7 @@ describe(
             // oxlint-disable-next-line no-await-in-loop -- one page at a time.
             results.push(await clickHandoffs(context, url, launch));
           }
-          assertEveryClickHandedOff(results);
+          assertEveryClickAsks(results);
         }),
     );
   },

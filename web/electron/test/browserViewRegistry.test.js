@@ -773,7 +773,7 @@ describe("browserViewRegistry — app links a page opens", () => {
   }
 
   it("asks the user to open a frame's or page's app link without loading it", async () => {
-    const { registry, fire, requests } = makeAppLinkRegistry();
+    const { registry, fire, emit, requests } = makeAppLinkRegistry();
     const frameLaunch = fire("will-frame-navigate", OKTA_VERIFY, {
       isMainFrame: false,
       initiator: { origin: "https://login.example" },
@@ -789,13 +789,18 @@ describe("browserViewRegistry — app links a page opens", () => {
     assert.equal(request.signal.aborted, false);
 
     registry.get("conv").view.webContents.getURL = () => "https://login.example/verify";
+    fire("will-navigate", "zoommtg://example.com/join");
+    await settle();
+    assert.equal(requests.length, 1, "a page asks once until the user acts");
+
+    emit("input-event", {}, { type: "mouseDown" });
     const opaqueLaunch = fire("will-redirect", "zoommtg://example.com/join", {
       initiator: { origin: "null" },
     });
     assert.equal(opaqueLaunch.prevented, true);
-    fire("will-navigate", "zoommtg://example.com/join");
     await settle();
-    assert.equal(requests.length, 1, "a page asks once until the user acts");
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].origin, null, "an opaque origin does not name the tab's page");
   });
 
   it("names the tab's page when no frame started the navigation", async () => {
@@ -822,7 +827,7 @@ describe("browserViewRegistry — app links a page opens", () => {
     assert.deepEqual(requests, []);
   });
 
-  it("asks again after a click, key press or new document, closing the unanswered prompt", async () => {
+  it("asks again only after the user's click or key press, closing the unanswered prompt", async () => {
     const { registry, fire, emit, requests } = makeAppLinkRegistry();
     const launch = async () => {
       fire("will-frame-navigate", OKTA_VERIFY, { isMainFrame: false });
@@ -846,6 +851,9 @@ describe("browserViewRegistry — app links a page opens", () => {
 
     emit("did-navigate", {}, "https://login.example/next");
     assert.equal(requests[3].signal.aborted, true, "a new document closes the old prompt");
+    await launch();
+    assert.equal(requests.length, 4, "a new document alone does not allow another prompt");
+    emit("input-event", {}, { type: "mouseDown" });
     await launch();
     assert.equal(requests.length, 5);
     registry.close("conv");

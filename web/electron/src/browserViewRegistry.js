@@ -426,7 +426,8 @@ function createBrowserViewRegistry({
     entry.externalProtocolPrompt = { controller, closed };
   }
 
-  // Like Chrome, a page needs a new document or the user's click or key press to ask again.
+  // Like Chrome, a page asks again only after the user's own click or key press;
+  // navigations, including the agent's and a page's own reloads, never re-arm it.
   function attachExternalProtocolArming(entry) {
     const wc = entry.view && entry.view.webContents;
     if (!wc || typeof wc.on !== "function") return;
@@ -439,7 +440,6 @@ function createBrowserViewRegistry({
     });
     wc.on("did-navigate", () => {
       entry.externalProtocolPrompt?.controller.abort();
-      entry.externalProtocolArmed = true;
     });
   }
 
