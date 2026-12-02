@@ -20,7 +20,7 @@ import { projectRef, resolveProjectRef } from "@/projectHome/projectRoute";
 import { cn } from "@/lib/utils";
 import {
   projectNewSessionPath,
-  useProjectBoardSearchStore,
+  useProjectBoardSearch,
   useProjectComposerStore,
 } from "@/projectHome/ProjectHomeHeader";
 import {
@@ -212,10 +212,8 @@ function ProjectHomeContent({
   const composerOpen = useProjectComposerStore((state) => state.open) && !isMobile;
   const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
   useEffect(() => () => setComposerOpen(false), [setComposerOpen]);
-  const searchQuery = useProjectBoardSearchStore((state) => state.query);
-  const setSearchQuery = useProjectBoardSearchStore((state) => state.setQuery);
-  // Each project starts unfiltered.
-  useEffect(() => () => setSearchQuery(""), [projectName, setSearchQuery]);
+  // Kept per project, so coming back from a session shows the same matches.
+  const [searchQuery, setSearchQuery] = useProjectBoardSearch(projectName);
 
   // Saved session-panel links redirect to the normal session on every viewport.
   const [searchParams] = useSearchParams();

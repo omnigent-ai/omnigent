@@ -3,11 +3,12 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ProjectTicketBoard } from "./ProjectTicketBoard";
+import { ProjectTicketBoard, usePhoneLaneStore } from "./ProjectTicketBoard";
 import { ProjectOrchestratorPanel, ProjectTicketPanel } from "./ProjectTicketPanel";
 import { TicketCommentBody } from "./TicketCommentBody";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useIsPhoneViewport } from "@/hooks/useIsPhoneViewport";
 import { fetchConversationById } from "@/hooks/useOpenSessionRow";
 import { conversation } from "@/test/sidebarMockHelpers";
 import type { ProjectTicket, TicketChanges, TicketEvent } from "@/lib/projectTicketsApi";
@@ -51,6 +52,7 @@ vi.mock("@/shell/NewChatDialog", () => ({
 }));
 vi.mock("@/hooks/useOpenSessionRow", () => ({ fetchConversationById: vi.fn() }));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn(() => false) }));
+vi.mock("@/hooks/useIsPhoneViewport", () => ({ useIsPhoneViewport: vi.fn(() => false) }));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "local" }));
 vi.mock("@/lib/projectTicketsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof api>()),
@@ -134,6 +136,8 @@ beforeEach(() => {
   capabilities.eventsBefore = true;
   vi.mocked(api.getTicketStages).mockResolvedValue(structuredClone(api.DEFAULT_TICKET_STAGES));
   vi.mocked(useIsMobileViewport).mockReturnValue(false);
+  vi.mocked(useIsPhoneViewport).mockReturnValue(false);
+  usePhoneLaneStore.setState({ lanes: {} });
   vi.mocked(fetchConversationById).mockImplementation(async (id) =>
     id === "orchestrator"
       ? conversation(id, { title: "Main", agent_name: "maestro", harness: "claude-sdk" })
@@ -399,6 +403,24 @@ describe("Ticket comment previews", () => {
 });
 
 describe("Project ticket board", () => {
+  it("keeps a phone's picked lane when the reader comes back to the board", async () => {
+    vi.mocked(useIsMobileViewport).mockReturnValue(true);
+    vi.mocked(useIsPhoneViewport).mockReturnValue(true);
+    const first = renderBoard(
+      <ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />,
+    );
+    const done = await screen.findByTestId("ticket-lane-tab-done");
+    await userEvent.click(done);
+    expect(done).toHaveAttribute("data-state", "active");
+    // Leaving for a session unmounts the board; coming back mounts a new one.
+    first.unmount();
+    renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
+    expect(await screen.findByTestId("ticket-lane-tab-done")).toHaveAttribute(
+      "data-state",
+      "active",
+    );
+  });
+
   it("overlays deduplicated circular agent icons without changing ticket navigation", async () => {
     ticket.agents = [
       { agent_name: "claude-native-ui", harness: "claude-native" },

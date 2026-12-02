@@ -189,7 +189,7 @@ beforeEach(() => {
   mocks.projectsLoading = false;
   mocks.projectsError = null;
   useProjectComposerStore.setState({ open: false });
-  useProjectBoardSearchStore.setState({ query: "" });
+  useProjectBoardSearchStore.setState({ queries: {} });
   vi.clearAllMocks();
   vi.mocked(ticketsApi.getTicketSummary).mockResolvedValue({
     needs_response_count: 3,
@@ -430,19 +430,33 @@ describe("ProjectHomeTitle", () => {
 });
 
 describe("ProjectBoardSearch", () => {
+  it("keeps each project's text when its board comes back", () => {
+    const first = render(<ProjectBoardSearch projectName="Shipping" />);
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter sessions" }), {
+      target: { value: "retry" },
+    });
+    first.unmount();
+    // Another project starts empty, and the first one's text comes back with its board.
+    const other = render(<ProjectBoardSearch projectName="Billing" />);
+    expect(screen.getByRole("searchbox", { name: "Filter sessions" })).toHaveValue("");
+    other.unmount();
+    render(<ProjectBoardSearch projectName="Shipping" />);
+    expect(screen.getByRole("searchbox", { name: "Filter sessions" })).toHaveValue("retry");
+  });
+
   it("shares its text with the board, clears it, and is left off phones", () => {
-    const { unmount } = render(<ProjectBoardSearch />);
+    const { unmount } = render(<ProjectBoardSearch projectName="Shipping" />);
     fireEvent.change(screen.getByRole("searchbox", { name: "Filter sessions" }), {
       target: { value: "login" },
     });
-    expect(useProjectBoardSearchStore.getState().query).toBe("login");
+    expect(useProjectBoardSearchStore.getState().queries.Shipping).toBe("login");
     fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
-    expect(useProjectBoardSearchStore.getState().query).toBe("");
+    expect(useProjectBoardSearchStore.getState().queries.Shipping).toBe("");
     expect(screen.queryByRole("button", { name: "Clear filter" })).toBeNull();
     unmount();
 
     mocks.isMobile = true;
-    render(<ProjectBoardSearch />);
+    render(<ProjectBoardSearch projectName="Shipping" />);
     expect(screen.queryByRole("searchbox")).toBeNull();
   });
 });

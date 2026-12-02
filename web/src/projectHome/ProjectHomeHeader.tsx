@@ -10,7 +10,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { create } from "zustand";
 import { ProjectLandingIcon } from "@/components/ProjectIconPicker";
 import { Button } from "@/components/ui/button";
@@ -59,15 +59,31 @@ export const useProjectComposerStore = create<ProjectComposerState>((set) => ({
 }));
 
 interface ProjectBoardSearchState {
-  query: string;
-  setQuery: (query: string) => void;
+  /** Each project's search, by project name. */
+  queries: Record<string, string>;
+  setQuery: (projectName: string, query: string) => void;
 }
 
-/** The project home's card filter; the header's search box and the page share it. */
+/**
+ * The project home's card filter; the header's search box and the page share it. Each
+ * project keeps its own while the app is open, so coming back from a session restores it.
+ */
 export const useProjectBoardSearchStore = create<ProjectBoardSearchState>((set) => ({
-  query: "",
-  setQuery: (query) => set({ query }),
+  queries: {},
+  setQuery: (projectName, query) =>
+    set((state) => ({ queries: { ...state.queries, [projectName]: query } })),
 }));
+
+/** *projectName*'s board search and its setter. */
+export function useProjectBoardSearch(projectName: string): [string, (query: string) => void] {
+  const query = useProjectBoardSearchStore((state) => state.queries[projectName] ?? "");
+  const setStoredQuery = useProjectBoardSearchStore((state) => state.setQuery);
+  const setQuery = useCallback(
+    (next: string) => setStoredQuery(projectName, next),
+    [projectName, setStoredQuery],
+  );
+  return [query, setQuery];
+}
 
 function useProjectHomeConfig(projectName: string) {
   const { isLoading: projectsLoading, error: projectsError } = useProjects();
@@ -130,7 +146,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
         </ProjectBoardActions>
       ) : (
         <>
-          <ProjectBoardSearch />
+          <ProjectBoardSearch projectName={projectName} />
           <ProjectNewSessionButton projectName={projectName} />
         </>
       )}
@@ -328,10 +344,9 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
 }
 
 /** Filters the board to matching cards. Desktop only; the phone header has no room. */
-export function ProjectBoardSearch() {
+export function ProjectBoardSearch({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
-  const query = useProjectBoardSearchStore((state) => state.query);
-  const setQuery = useProjectBoardSearchStore((state) => state.setQuery);
+  const [query, setQuery] = useProjectBoardSearch(projectName);
   const inputRef = useRef<HTMLInputElement>(null);
   if (isMobile) return null;
   return (
