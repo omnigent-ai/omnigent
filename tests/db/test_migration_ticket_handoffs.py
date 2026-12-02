@@ -78,6 +78,10 @@ def test_handoff_migration_recovers_and_preserves_recipient_state(
                 (3, "e" * 32, 1),
             )
         ]
+        recipient_rows = sa.select(_TABLE).order_by(_TABLE.c.workspace_id, _TABLE.c.session_id)
+        expected_rows = sorted(
+            recipients, key=lambda recipient: (recipient["workspace_id"], recipient["session_id"])
+        )
         with engine.begin() as connection:
             connection.execute(_TABLE.insert(), recipients)
         with pytest.raises(sa.exc.IntegrityError), engine.begin() as connection:
@@ -108,16 +112,16 @@ def test_handoff_migration_recovers_and_preserves_recipient_state(
                 {"revision": _PREVIOUS},
             )
         _migrate_on_one_connection(engine, _REVISION)
+        with engine.connect() as connection:
+            assert connection.execute(recipient_rows).mappings().all() == expected_rows
         _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
         with engine.connect() as connection:
-            assert (
-                connection.execute(sa.select(sa.func.count()).select_from(_TABLE)).scalar_one()
-                == 4
-            )
+            assert connection.execute(recipient_rows).mappings().all() == expected_rows
         assert _get_current_db_revision(engine) == _PREVIOUS
         _migrate_on_one_connection(engine, _REVISION)
         with engine.connect() as connection:
             assert connection.execute(query).one() == ("e" * 32, 1)
+            assert connection.execute(recipient_rows).mappings().all() == expected_rows
     finally:
         _migrate_on_one_connection(engine, "head")
 
