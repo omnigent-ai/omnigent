@@ -200,6 +200,19 @@ export interface SpaceInitContext {
   colorScheme: "light" | "dark";
   /** A template preview: data lives in memory and actions are off. Older hosts omit it. */
   preview?: boolean;
+  /** Watch reads an earlier frame of this app made in the same context; see `spaceWatchCache`. */
+  cachedReads?: SpaceCachedRead[];
+}
+
+/** A `data.v1.list` first page, in the SDK's shape, that a watch read before. */
+export interface SpaceCachedRead {
+  method: "data.v1.list";
+  params: { collection: string; limit?: number };
+  result: { items: unknown[]; nextCursor: string | null };
+  /** When the host read it (ISO 8601). */
+  readAt: string;
+  /** When the frame must stop using it (ISO 8601). */
+  expiresAt: string;
 }
 
 export interface SpaceInitMessage {
@@ -215,6 +228,8 @@ export interface SpaceRequestMessage {
   method: SpaceMethod;
   params: Record<string, unknown>;
   deadlineMs: number;
+  /** Set by a watch's poll: the host may keep this read's result for a later frame. */
+  watch?: true;
 }
 
 export interface SpaceCancelMessage {
@@ -400,7 +415,7 @@ export function parseFrameMessage(data: unknown): FrameMessageParseResult {
   if (data.kind !== "request") {
     return { ok: false, reason: "unknown message kind", requestId };
   }
-  const allowed = ["v", "kind", "id", "method", "params", "deadlineMs"];
+  const allowed = ["v", "kind", "id", "method", "params", "deadlineMs", "watch"];
   if (Object.keys(data).some((key) => !allowed.includes(key))) {
     return { ok: false, reason: "unexpected request fields", requestId };
   }
@@ -409,6 +424,9 @@ export function parseFrameMessage(data: unknown): FrameMessageParseResult {
   }
   if (!isPlainObject(data.params)) {
     return { ok: false, reason: "params must be an object", requestId };
+  }
+  if (data.watch !== undefined && data.watch !== true) {
+    return { ok: false, reason: "watch must be true when present", requestId };
   }
   if (
     (data.method === "data.v1.create" || data.method === "data.v1.replace") &&
@@ -429,6 +447,7 @@ export function parseFrameMessage(data: unknown): FrameMessageParseResult {
       method: data.method,
       params: data.params,
       deadlineMs,
+      ...(data.watch === true ? { watch: true as const } : {}),
     },
   };
 }

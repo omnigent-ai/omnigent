@@ -73,6 +73,12 @@ export interface OmnigentWatchSnapshot<T extends JsonValue = JsonValue> {
   /** Time of the last successful read (ISO 8601), or null before the first one. */
   updatedAt: string | null;
   error: OmnigentError | null;
+  /**
+   * True on a first snapshot built from the page an earlier load of this app read: `status` is
+   * `live` and `updatedAt` is when that page was read. A fresh read is already running and
+   * replaces it. Do not create or change records because something is missing from it.
+   */
+  cached?: boolean;
 }
 
 export interface OmnigentWatchOptions {
@@ -103,7 +109,8 @@ export interface OmnigentCollection<T extends JsonValue = JsonValue> {
   delete: (id: string, options: OmnigentConditionalOptions) => Promise<OmnigentDeletedDocument>;
   /**
    * Polls the first page every `intervalMs` and calls `listener` with each snapshot, starting with
-   * `loading`: `collection.watch((snapshot) => render(snapshot.items), { intervalMs: 2000 })`.
+   * `loading`, or with a `live` one marked `cached` when an earlier load read this page:
+   * `collection.watch((snapshot) => render(snapshot.items), { intervalMs: 2000 })`.
    * It is not an async iterator.
    */
   watch: (
