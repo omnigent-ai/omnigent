@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObje
 import { Minimize2Icon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
+import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
   closeGadgetComposerDock,
@@ -64,6 +65,8 @@ function PopoverFrame({
 }) {
   const anchor = useGadgetComposerDock((state) => state.anchor);
   const isMobile = useIsMobileViewport();
+  // On iOS the docked keyboard covers the bottom of the layout; the sheet sits above it.
+  const keyboardInset = useIOSNativeKeyboardInset(isMobile);
   const parked = useConversationEntryState(sessionId).failedUploads.length > 0;
   const frameRef = useRef<HTMLDivElement>(null);
   const [area, setArea] = useState({ width: 0, height: 0 });
@@ -126,7 +129,9 @@ function PopoverFrame({
       }}
       style={
         isMobile
-          ? undefined
+          ? keyboardInset > 0
+            ? { bottom: keyboardInset }
+            : undefined
           : { left: position.left, top: position.top, width: Math.min(WIDTH, area.width - 16) }
       }
       className={cn(

@@ -4036,7 +4036,8 @@ function ComposerImpl(
       measureComposerOverlayRef.current = null;
       surface.style.removeProperty("--session-composer-height");
     };
-  }, [isMobile]);
+    // Showing over a full screen gadget moves the form to a new node; measure that one.
+  }, [isMobile, portalTarget]);
   // The hook measures on every keystroke, but growth only changes at line
   // wraps: skip the spacer re-measure and transcript pin while the box rests
   // at an unchanged height.
@@ -4632,6 +4633,22 @@ function ComposerImpl(
     <form
       ref={composerFormRef}
       onSubmit={handleSubmit}
+      // Over a full screen gadget, Escape from any of the composer's own controls closes its
+      // popover; the editor and the composer's menus take Escape first.
+      onKeyDown={
+        onEscape
+          ? (event) => {
+              if (event.key !== "Escape" || event.defaultPrevented) return;
+              if (
+                !(event.target instanceof Node) ||
+                !composerFormRef.current?.contains(event.target)
+              )
+                return;
+              event.preventDefault();
+              onEscape();
+            }
+          : undefined
+      }
       className={cn(
         "chat-composer-form relative px-6 pb-[max(20px,env(safe-area-inset-bottom))]",
         isMobile && "z-20 px-4 pb-[max(16px,env(safe-area-inset-bottom))]",

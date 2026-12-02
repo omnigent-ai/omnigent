@@ -528,6 +528,9 @@ describe("Composer over a full screen gadget", () => {
       fireEvent.change(textarea(), { target: { value: "Make it bars" } });
       fireEvent.keyDown(textarea(), { key: "Enter" });
       expect(props.onSend).toHaveBeenCalledOnce();
+      const [sentText, , sentReply] = vi.mocked(props.onSend).mock.calls[0]!;
+      expect(sentText).toBe("> Signups climbed\n\nMake it bars");
+      expect(sentReply?.quotes).toEqual([{ before: "", text: "Signups climbed" }]);
       view.rerender(<Composer {...props} ref={ref} portalTarget={target} />);
 
       expect(popover.querySelector("textarea")).toBeNull();
@@ -544,15 +547,38 @@ describe("Composer over a full screen gadget", () => {
   });
 
   it("closes its popover on Escape instead of stopping the turn, keeping the draft", () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
     const onEscape = vi.fn();
     const props = composerProps({ isWorking: true, onEscape });
-    render(<Composer {...props} />);
-    fireEvent.change(textarea(), { target: { value: "half a reply" } });
+    render(<Composer {...props} portalTarget={popover} />);
+    try {
+      fireEvent.change(textarea(), { target: { value: "half a reply" } });
 
-    fireEvent.keyDown(textarea(), { key: "Escape" });
-    expect(onEscape).toHaveBeenCalledOnce();
-    expect(props.onStop).not.toHaveBeenCalled();
-    expect(textarea()).toHaveValue("half a reply");
+      fireEvent.keyDown(textarea(), { key: "Escape" });
+      expect(onEscape).toHaveBeenCalledOnce();
+      expect(props.onStop).not.toHaveBeenCalled();
+      expect(textarea()).toHaveValue("half a reply");
+
+      // From one of the composer's buttons too.
+      const button = within(popover).getAllByRole("button")[0]!;
+      button.focus();
+      fireEvent.keyDown(button, { key: "Escape" });
+      expect(onEscape).toHaveBeenCalledTimes(2);
+      expect(props.onStop).not.toHaveBeenCalled();
+
+      // An Escape something in the composer already took doesn't close it.
+      const handled = new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      handled.preventDefault();
+      button.dispatchEvent(handled);
+      expect(onEscape).toHaveBeenCalledTimes(2);
+    } finally {
+      popover.remove();
+    }
   });
 
   it("shows its host, permission and harness controls only in the Open session menu", () => {
@@ -971,6 +997,29 @@ describe("Composer growth layout", () => {
     expect(onGrowth).toHaveBeenCalledOnce();
     act(notifyResize);
     expect(onGrowth).toHaveBeenCalledOnce();
+
+    // Shown over a full screen gadget and back, it measures the form it now renders.
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    onTestFinished(() => popover.remove());
+    const props = composerProps({ onViewportShrinkPinScroll: onGrowth });
+    view.rerender(
+      <div data-chat-surface data-testid="chat-surface">
+        <Composer {...props} portalTarget={popover} />
+      </div>,
+    );
+    expect(surface.style.getPropertyValue("--session-composer-height")).toBe("");
+    view.rerender(
+      <div data-chat-surface data-testid="chat-surface">
+        <Composer {...props} portalTarget={null} />
+      </div>,
+    );
+    expect(surface.style.getPropertyValue("--session-composer-height")).toBe("112px");
+    height = 160;
+    act(notifyResize);
+    expect(surface.style.getPropertyValue("--session-composer-height")).toBe("160px");
+
+    disconnect.mockClear();
     view.unmount();
     expect(disconnect).toHaveBeenCalledOnce();
     expect(surface.style.getPropertyValue("--session-composer-height")).toBe("");

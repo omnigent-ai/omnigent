@@ -18,6 +18,28 @@ vi.mock("@/hooks/useConversationEntryState", () => ({
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => device.mobile }));
 
 const sessionId = "conv_story";
+
+/** The iOS app's keyboard frame, as `MobilePanelDrawer.test.tsx` stubs it; returns a setter. */
+function stubIOSKeyboard(): (keyboardHeight: number) => void {
+  let keyboardHeight = 0;
+  const listeners = new Set<() => void>();
+  vi.stubGlobal("innerWidth", 390);
+  vi.stubGlobal("innerHeight", 844);
+  vi.stubGlobal("visualViewport", Object.assign(new EventTarget(), { height: 844, offsetTop: 0 }));
+  vi.stubGlobal("omnigentNative", {
+    kind: "ios",
+    getKeyboardViewport: () => ({ width: 390, height: 844 - keyboardHeight }),
+    onKeyboardViewportChanged: (callback: () => void) => {
+      listeners.add(callback);
+      return () => listeners.delete(callback);
+    },
+  });
+  return (height) =>
+    act(() => {
+      keyboardHeight = height;
+      for (const listener of listeners) listener();
+    });
+}
 const anchor = { x: 40, y: 60, width: 120, height: 18 };
 
 function renderPopover() {
@@ -40,6 +62,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   resetGadgetComposerDock();
   resetGadgetRailRequests();
   clearSessionDrafts();
@@ -146,12 +169,20 @@ describe("the session's composer over a full screen gadget", () => {
     );
   });
 
-  it("is a sheet along the bottom on a phone", () => {
+  it("is a sheet along the bottom on a phone, above the iOS keyboard", () => {
+    const setKeyboardHeight = stubIOSKeyboard();
     fillScreen();
     device.mobile = true;
     renderPopover();
     act(() => openGadgetComposerDock(sessionId, "g1", anchor));
-    expect(screen.getByRole("dialog").className).toContain("fixed inset-x-0 bottom-0");
+    const sheet = screen.getByRole("dialog");
+    expect(sheet.className).toContain("fixed inset-x-0 bottom-0");
+    expect(sheet.style.bottom).toBe("");
+
+    setKeyboardHeight(336);
+    expect(sheet.style.bottom).toBe("336px");
+    setKeyboardHeight(0);
+    expect(sheet.style.bottom).toBe("");
   });
 });
 
