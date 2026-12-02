@@ -34,6 +34,23 @@ describe("the chat pane's Chat/Terminal switch host", () => {
     releaseChatPaneViewToggleHost("session-b", first);
   });
 
+  it("never lets a fallback claim outrank another strip's, whichever claimed last", () => {
+    const paneRow = document.createElement("span");
+    const chatRow = document.createElement("span");
+    claimChatPaneViewToggleHost("session-d", chatRow, { fallback: true });
+    expect(hostOf("session-d")).toBe(chatRow);
+    claimChatPaneViewToggleHost("session-d", paneRow);
+    expect(hostOf("session-d")).toBe(paneRow);
+    // The chat row remounting, as a closed split brings it back, still yields to the pane row.
+    releaseChatPaneViewToggleHost("session-d", chatRow);
+    claimChatPaneViewToggleHost("session-d", chatRow, { fallback: true });
+    expect(hostOf("session-d")).toBe(paneRow);
+    releaseChatPaneViewToggleHost("session-d", paneRow);
+    expect(hostOf("session-d")).toBe(chatRow);
+    releaseChatPaneViewToggleHost("session-d", chatRow);
+    expect(hostOf("session-d")).toBeNull();
+  });
+
   it("releases from a ref callback only the element that callback claimed", () => {
     const { result: terminalRef } = renderHook(() => useChatPaneViewToggleHostRef("session-c"));
     const { result: chatRef } = renderHook(() => useChatPaneViewToggleHostRef("session-c"));

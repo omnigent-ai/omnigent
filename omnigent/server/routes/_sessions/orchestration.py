@@ -428,6 +428,7 @@ from omnigent.server.schemas import (
     SessionStatusEvent,
     SessionUsageEvent,
 )
+from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_mcp_selection import (
     mcp_selection_for,
     session_mcp_services,
@@ -7306,10 +7307,13 @@ async def _ensure_runner_session_initialized(
 
             resp = await runner_client.post(
                 "/v1/sessions",
-                json=build_runner_session_init_payload(
+                json=await with_session_instructions(
+                    build_runner_session_init_payload(
+                        conv,
+                        server_version=VERSION,
+                        suppress_recovery_turn=suppress_recovery_turn,
+                    ),
                     conv,
-                    server_version=VERSION,
-                    suppress_recovery_turn=suppress_recovery_turn,
                 ),
                 timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
             )

@@ -5,6 +5,17 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { FileBreadcrumbs } from "./FileBreadcrumbs";
 import { FileViewerContext } from "./FileViewerContext";
 import { rememberBrowseLocation, rememberedBrowseLocation } from "./filesPane/browseLocations";
+import type * as ServerOriginModule from "@/lib/serverOrigin";
+import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
+import type { ServerInfo } from "@/lib/capabilities";
+import { useFileActionStore } from "./fileCommands/fileActionStore";
+
+// A remote server where the owner may share, as Share file needs.
+vi.mock("@/lib/serverOrigin", async (importOriginal) => ({
+  ...(await importOriginal<typeof ServerOriginModule>()),
+  isCurrentServerLocal: () => false,
+}));
+const SHARING_SERVER = { single_user: false, sharing_mode: "on" } as unknown as ServerInfo;
 
 const { copyText } = vi.hoisted(() => ({ copyText: vi.fn(() => Promise.resolve()) }));
 vi.mock("@/lib/clipboard", () => ({ copyText }));
@@ -288,18 +299,29 @@ describe("FileBreadcrumbs segment menu", () => {
   function renderInWorkspace(path: string) {
     const context = repoViewerContext();
     // The menu's file actions read the session's host and code links through queries.
+    const client = new QueryClient();
+    // The owner's session, whose workspace files are shared.
+    client.setQueryData(["session", "conv_1"], {
+      id: "conv_1",
+      permissionLevel: 4,
+      parentSessionId: null,
+      workspace: "/repo",
+      shareWorkspaceFiles: true,
+    });
     render(
-      <QueryClientProvider client={new QueryClient()}>
-        <FileViewerContext.Provider value={context}>
-          <TooltipProvider>
-            <FileBreadcrumbs
-              conversationId="conv_1"
-              path={path}
-              workspaceName="repo"
-              onOpenFile={vi.fn()}
-            />
-          </TooltipProvider>
-        </FileViewerContext.Provider>
+      <QueryClientProvider client={client}>
+        <CapabilitiesContext.Provider value={SHARING_SERVER}>
+          <FileViewerContext.Provider value={context}>
+            <TooltipProvider>
+              <FileBreadcrumbs
+                conversationId="conv_1"
+                path={path}
+                workspaceName="repo"
+                onOpenFile={vi.fn()}
+              />
+            </TooltipProvider>
+          </FileViewerContext.Provider>
+        </CapabilitiesContext.Provider>
       </QueryClientProvider>,
     );
     return screen.getByRole("navigation", { name: "File path" });
@@ -310,6 +332,22 @@ describe("FileBreadcrumbs segment menu", () => {
     const breadcrumbs = renderInWorkspace("src/viewer.ts");
     fireEvent.contextMenu(within(breadcrumbs).getByRole("button", { name: segment }));
     expect(menuItems()).toEqual(expect.arrayContaining(["Copy path", "Copy relative path"]));
+    // A folder can't be shared; the file shares itself, by its workspace path.
+    if (segment === "src") {
+      expect(menuItems()).not.toContain("Share file");
+      return;
+    }
+    useFileActionStore.setState({ pending: [] });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Share file" }));
+    expect(useFileActionStore.getState().pending).toEqual([
+      expect.objectContaining({
+        command: "share",
+        target: expect.objectContaining({
+          relativePath: "src/viewer.ts",
+          conversationId: "conv_1",
+        }),
+      }),
+    ]);
   });
 
   it("roots the Files tree at a folder segment, but not at the folder it already shows", () => {

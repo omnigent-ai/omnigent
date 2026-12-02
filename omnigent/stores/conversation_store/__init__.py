@@ -2302,9 +2302,11 @@ class ConversationStore(ABC):
     def list_conversations_by_runner_id(
         self,
         runner_id: str,
+        *,
+        limit: int | None = None,
     ) -> list[Conversation]:
         """
-        Return all conversations bound to the given ``runner_id``.
+        Return the conversations bound to the given ``runner_id``.
 
         Used by the runner tunnel's connect/disconnect callbacks to
         find the sessions pinned to a specific runner. Implementations
@@ -2316,6 +2318,8 @@ class ConversationStore(ABC):
 
         :param runner_id: Runner identifier, e.g.
             ``"runner_token_a1b2c3d4..."``.
+        :param limit: The maximum number of conversations to return, taking the first
+            ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
         :returns: List of :class:`Conversation` entities with
             ``runner_id`` matching the given value.
         """

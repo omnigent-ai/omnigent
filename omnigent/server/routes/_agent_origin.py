@@ -1,8 +1,18 @@
-"""Bind an agent's request to the session and runner it came from."""
+"""Verify which session and runner an agent's request comes from.
+
+A runner marks the requests it sends for an agent's tools with its headers: the
+session the agent runs in (``X-Omnigent-Orchestration-Source``) and the runner's
+tunnel token. The headers alone prove nothing, so :func:`resolve_agent_origin`
+checks them and reports only what verifies. Limits on what an agent may do build on
+it; :func:`require_agent_origin` is the one that refuses unverified agent requests.
+"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from fastapi import Request
+from starlette.requests import HTTPConnection
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -10,7 +20,157 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, bind_host_is
 from omnigent.server.routes.runner_tunnel import _expected_runner_id_from_headers
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores import ConversationStore, PermissionStore
+from omnigent.stores.conversation_store import Conversation
 from omnigent.util.uuid import normalize_uuid
+
+# A request that carries only a runner token is checked against at most this many of the
+# runner's sessions.
+MAX_RUNNER_SESSIONS = 50
+
+
+@dataclass(frozen=True)
+class AgentOrigin:
+    """What a request's runner headers verify.
+
+    An agent's request that verifies nothing has no ``session_ids``. A limit on
+    agents must then let it reach none of its person's sessions, never all of them.
+    """
+
+    #: Whether runner headers mark the request as an agent's.
+    is_agent: bool
+    #: The caller's sessions the request verifiably comes from.
+    session_ids: frozenset[str] = frozenset()
+    #: The runner those sessions are bound to; ``None`` until a session verifies.
+    runner_id: str | None = None
+    #: What a named source session lacked, e.g. ``"an owned source session"``.
+    missing: str | None = None
+    #: Whether the token's runner hosts more sessions than are checked. If it does, no
+    #: session is verified, rather than an arbitrary subset of them.
+    overflow: bool = False
+
+
+def is_agent_connection(connection: HTTPConnection) -> bool:
+    """Whether a runner's headers mark the request as an agent's; reads no store."""
+    return (
+        ORCHESTRATION_SOURCE_HEADER in connection.headers
+        or RUNNER_TUNNEL_TOKEN_HEADER in connection.headers
+    )
+
+
+def resolve_agent_origin(
+    connection: HTTPConnection,
+    *,
+    owner: str | None,
+    auth_provider: AuthProvider | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> AgentOrigin:
+    """Verify the session and runner an agent's request claims to come from.
+
+    - A named source session counts when the caller owns it (anyone does with auth
+      off), the runner token is authorized, and the session is bound to that token's
+      runner. A loopback caller may omit the token, or send one off the allow-list,
+      unless the session is bound to a token's runner.
+    - Without a named session, a runner token speaks for the caller's sessions bound
+      to its runner. A runner with more than :data:`MAX_RUNNER_SESSIONS` sessions
+      reports an overflow instead.
+    - Anything else verifies no session.
+
+    The token-only answer may name several sessions. A limit that restricts agents
+    may use it: it restricts the call if any of those sessions would be restricted,
+    or if the answer overflows. A limit that grants an agent more must require a
+    single verified source session (the header path) and never accept the
+    token-only answer.
+
+    :param connection: The incoming request or websocket.
+    :param owner: The calling user, e.g. ``"alice@example.com"``.
+    :param auth_provider: The server's auth provider; ``None`` when auth is off.
+    :param conversation_store: Store the sessions are loaded from.
+    :param permission_store: Store used to confirm the caller owns them.
+    :returns: The verified origin. Without runner headers, it isn't an agent's and
+        nothing is read.
+    """
+    if not is_agent_connection(connection):
+        return AgentOrigin(is_agent=False)
+    auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
+
+    def owned(session_id: str) -> Conversation | None:
+        if owner is None or permission_store is None:
+            return None
+        try:
+            return require_owned_session(session_id, owner, conversation_store, permission_store)
+        except OmnigentError:
+            return None
+
+    if ORCHESTRATION_SOURCE_HEADER not in connection.headers:
+        try:
+            runner_id = _token_runner(connection)
+        except ValueError:
+            return AgentOrigin(is_agent=True)
+        if runner_id is None:
+            # An allow-listed token authorizes any runner, so it names none of them.
+            return AgentOrigin(is_agent=True)
+        bound = conversation_store.list_conversations_by_runner_id(
+            runner_id, limit=MAX_RUNNER_SESSIONS + 1
+        )
+        if len(bound) > MAX_RUNNER_SESSIONS:
+            return AgentOrigin(is_agent=True, overflow=True)
+        session_ids = frozenset(
+            session.id for session in bound if auth_off or owned(session.id) is not None
+        )
+        return AgentOrigin(
+            is_agent=True, session_ids=session_ids, runner_id=runner_id if session_ids else None
+        )
+
+    source_id = (connection.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
+    if not source_id or (not auth_off and permission_store is None):
+        return AgentOrigin(is_agent=True, missing="a source session")
+    # One local user owns every session with auth off; the runner binding is still checked.
+    source = (
+        conversation_store.get_conversation(normalize_uuid(source_id) or source_id)
+        if auth_off
+        else owned(source_id)
+    )
+    if source is None:
+        missing = "a source session" if auth_off else "an owned source session"
+        return AgentOrigin(is_agent=True, missing=missing)
+    try:
+        expected_runner_id = _token_runner(connection)
+    except ValueError:
+        return AgentOrigin(is_agent=True, missing="an authorized runner token")
+    if (
+        not source.runner_id
+        or (expected_runner_id is not None and expected_runner_id != source.runner_id)
+        or (
+            RUNNER_TUNNEL_TOKEN_HEADER not in connection.headers
+            and source.runner_id.startswith("runner_token_")
+        )
+    ):
+        return AgentOrigin(is_agent=True, missing="the source session's bound runner")
+    return AgentOrigin(
+        is_agent=True, session_ids=frozenset({source.id}), runner_id=source.runner_id
+    )
+
+
+def _token_runner(connection: HTTPConnection) -> str | None:
+    """The runner the tunnel token binds to; ``None`` when it authorizes any runner.
+
+    :raises ValueError: When the token is missing, empty or not authorized, except
+        that a loopback caller may omit it or send one off the allow-list.
+    """
+    is_loopback = connection.client is not None and bind_host_is_loopback(connection.client.host)
+    allowed_tokens = connection.app.state.runner_tunnel_tokens
+    try:
+        expected_runner_id = _expected_runner_id_from_headers(
+            connection.headers, allowed_tunnel_tokens=allowed_tokens
+        )
+    except ValueError:
+        if not is_loopback:
+            raise
+        expected_runner_id = _expected_runner_id_from_headers(connection.headers)
+    if expected_runner_id is None and allowed_tokens is None and not is_loopback:
+        raise ValueError("runner tunnel token is required")
+    return expected_runner_id
 
 
 def require_agent_origin(
@@ -44,54 +204,14 @@ def require_agent_origin(
     auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
     if not required and (auth_off or ORCHESTRATION_SOURCE_HEADER not in request.headers):
         return None
-    if auth_off:
-        # One local user owns every session; the runner binding is still checked.
-        source = conversation_store.get_conversation(normalize_uuid(source_id) or source_id)
-        if source is None:
-            raise OmnigentError(f"{action} require a source session", code=ErrorCode.FORBIDDEN)
-    else:
-        if not source_id or permission_store is None:
-            raise OmnigentError(f"{action} require a source session", code=ErrorCode.FORBIDDEN)
-        try:
-            source = require_owned_session(
-                source_id,
-                owner,
-                conversation_store,
-                permission_store,
-            )
-        except OmnigentError as exc:
-            raise OmnigentError(
-                f"{action} require an owned source session",
-                code=ErrorCode.FORBIDDEN,
-            ) from exc
-    is_loopback = request.client is not None and bind_host_is_loopback(request.client.host)
-    allowed_tokens = request.app.state.runner_tunnel_tokens
-    try:
-        try:
-            expected_runner_id = _expected_runner_id_from_headers(
-                request.headers, allowed_tunnel_tokens=allowed_tokens
-            )
-        except ValueError:
-            if not is_loopback:
-                raise
-            expected_runner_id = _expected_runner_id_from_headers(request.headers)
-        if expected_runner_id is None and allowed_tokens is None and not is_loopback:
-            raise ValueError("runner tunnel token is required")
-    except ValueError as exc:
-        raise OmnigentError(
-            f"{action} require an authorized runner token",
-            code=ErrorCode.FORBIDDEN,
-        ) from exc
-    if (
-        not source.runner_id
-        or (expected_runner_id is not None and expected_runner_id != source.runner_id)
-        or (
-            RUNNER_TUNNEL_TOKEN_HEADER not in request.headers
-            and source.runner_id.startswith("runner_token_")
-        )
-    ):
-        raise OmnigentError(
-            f"{action} require the source session's bound runner",
-            code=ErrorCode.FORBIDDEN,
-        )
-    return source.id
+    origin = resolve_agent_origin(
+        request,
+        owner=owner,
+        auth_provider=auth_provider,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+    )
+    if origin.missing is not None:
+        raise OmnigentError(f"{action} require {origin.missing}", code=ErrorCode.FORBIDDEN)
+    (verified_id,) = origin.session_ids
+    return verified_id

@@ -2915,6 +2915,82 @@ def test_describe_returns_the_guide_and_rules_without_the_source(gadgets: Fixtur
     assert "gadget skill" in described["next_steps"]
 
 
+REFRESH_AUTOMATION = {
+    "name": "Refresh the board",
+    "prompt": "Refresh the board's cards as the guide describes.",
+    "schedule": "FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0",
+}
+
+
+def test_a_suggested_automation_reaches_viewers_agents_and_later_revisions(
+    gadgets: Fixture,
+) -> None:
+    owner = gadgets.service()
+    app = owner.create("Synthetic automated board")
+    revision = owner.create_revision(
+        app["id"],
+        {
+            "html": "<main>Synthetic automated board</main>",
+            "sdk_version": 1,
+            "collections": CARDS,
+            "automation": {**REFRESH_AUTOMATION, "name": "  Refresh the board  "},
+        },
+    )
+    app = owner.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+    gadgets.access.share(app, 2, READ)
+    viewer = gadgets.service(2)
+    assert viewer.content(app["id"])["automation"] == REFRESH_AUTOMATION
+    assert owner.describe(app["id"])["automation"] == REFRESH_AUTOMATION
+    assert owner.get_revision(app["id"])["automation"] == REFRESH_AUTOMATION
+    # A revision built from another keeps its automation unless it gives a new one.
+    edited = owner.create_revision(
+        app["id"],
+        {
+            "base_revision_id": revision["id"],
+            "edits": [{"old": "Synthetic automated board", "new": "Synthetic board"}],
+        },
+    )
+    assert owner.get_revision(app["id"], edited["id"])["automation"] == REFRESH_AUTOMATION
+
+
+def test_a_revision_without_an_automation_suggests_none(gadgets: Fixture) -> None:
+    service = gadgets.service()
+    app = publish_board(service)
+    assert service.content(app["id"])["automation"] is None
+    assert service.describe(app["id"])["automation"] is None
+
+
+@pytest.mark.parametrize(
+    "automation",
+    [
+        "Refresh",
+        {"name": "Refresh", "prompt": "Refresh it.", "when": "daily"},
+        {"name": "", "prompt": "Refresh it."},
+        {"name": "x" * 201, "prompt": "Refresh it."},
+        {"name": "Refresh", "prompt": "   "},
+        {"name": "Refresh", "prompt": "x" * 4001},
+        {"name": "Refresh", "prompt": "Refresh it.", "schedule": "every monday"},
+        {"name": "Refresh", "prompt": "Refresh it.", "schedule": 7},
+        {"name": "Refresh", "prompt": "Refresh it.", "schedule": "FREQ=INVALID"},
+        {"name": "Refresh", "prompt": "Refresh it.", "schedule": "BYHOUR=8"},
+        {"name": "Refresh", "prompt": "Refresh it.", "schedule": "FREQ=DAILY;BYHOUR=99"},
+    ],
+)
+def test_an_invalid_automation_is_refused_at_upload(gadgets: Fixture, automation: object) -> None:
+    service = gadgets.service()
+    app = service.create("Synthetic automated board")
+    with pytest.raises(InvalidInput):
+        service.create_revision(
+            app["id"],
+            {
+                "html": "<main>Synthetic automated board</main>",
+                "sdk_version": 1,
+                "collections": CARDS,
+                "automation": automation,
+            },
+        )
+
+
 # --- Gadget actions and gadget sessions -------------------------------------------------------
 
 RUN_CARD_ACTION = {

@@ -326,7 +326,6 @@ ${GADGET_KIT_HELPERS}
     finished_unreported: 'Your gadget session stopped before it reported.',
     interrupted: 'It stopped before it finished.',
   };
-  var RESTORE_TEXT = { pending: 'Create your gadget session, and it goes back.', running: 'Going back to the previous look…' };
 
   var client = null;
   // Shown on the control that asked for the gadget session while that session is being created.
@@ -477,7 +476,7 @@ ${GADGET_KIT_HELPERS}
 
   function windowDays() { return Number($('window').value) || 7; }
   function textFor(name) {
-    return name === 'build_story' ? BUILD_TEXT : name === 'refresh_data' ? REFRESH_TEXT : name === 'restore_look' ? RESTORE_TEXT : FIND_TEXT;
+    return name === 'build_story' ? BUILD_TEXT : name === 'refresh_data' ? REFRESH_TEXT : FIND_TEXT;
   }
 
   // Resolves whether the request reached the gadget session (or New session).
@@ -531,17 +530,6 @@ ${GADGET_KIT_HELPERS}
     var textValue = entry ? entry.text : action && words[action.status] ? words[action.status] + failedWhy : '';
     var label = (entry && entry.label) || (action && action.params && (action.params.title || action.params.request)) || '';
     return { action: action, open: open, undelivered: undelivered, working: working, requested: requested, text: textValue, label: label, since: openSince[name] };
-  }
-
-  // The revision Back to the previous look returns to, when the page knows it.
-  function previousRevision() {
-    var layout = layoutValue();
-    if (!layout || !client) return '';
-    return layout.revision_id === client.context.revisionId ? layout.previous_revision_id || '' : '';
-  }
-  function requestRestore() {
-    var revision = previousRevision();
-    request('restore_look', revision ? { revision_id: revision } : {});
   }
 
   function openSession(sessionId) {
@@ -787,7 +775,6 @@ ${GADGET_KIT_HELPERS}
     button.disabled = (refresh.open && !refresh.undelivered) || refreshStarting;
     button.toggleAttribute('aria-busy', refreshStarting);
     button.textContent = refresh.open ? 'Refreshing…' : refreshStarting ? STARTING_TEXT : refresh.undelivered ? 'Create my gadget session' : 'Refresh data';
-    $('weekly').hidden = button.hidden;
   }
 
   function stages(listId, now) {
@@ -862,7 +849,6 @@ ${GADGET_KIT_HELPERS}
     box.replaceChildren();
     box.removeAttribute('data-kind');
     var layout = layoutValue();
-    var restore = runState('restore_look');
     var parts = [];
     if (value && value.example) {
       parts.push(el('span', { text: 'An example. Your gadget session writes your story from your data and designs this page for it.' }));
@@ -874,13 +860,6 @@ ${GADGET_KIT_HELPERS}
       var changed = layout.change_note ? ' · ' + clause(layout.change_note) + (layout.changed_at ? ', ' + ago(layout.changed_at) : '') : '';
       parts.push(el('span', {}, ['Look: ', el('b', { text: layout.structure }), changed]));
     }
-    if (restore.open) {
-      parts.push(el('span', { class: 'spinner', 'aria-hidden': 'true' }));
-      parts.push(el('span', { text: 'Going back to the previous look…' }));
-    } else if (canAct && value && !value.example && (viewFailure || customView)) {
-      parts.push(el('button', { type: 'button', id: 'restore', class: 'quiet', 'data-omnigent-requires': 'action', text: 'Back to the previous look', on: { click: requestRestore } }));
-    }
-    if (restore.action && !restore.open && restore.action.status === 'failed') parts.push(el('span', { text: 'Could not go back' + (restore.action.summary ? ': ' + restore.action.summary : '') }));
     box.hidden = parts.length === 0;
     parts.forEach(function (part) { box.appendChild(part); });
   }
@@ -1031,12 +1010,6 @@ ${GADGET_KIT_HELPERS}
     schedule();
   }
 
-  function automate(name, prompt, rule) {
-    client.navigation.newAutomation({ name: name, prompt: prompt, schedule: rule }).catch(function (error) {
-      notice('Could not open Automations: ' + message(error), 'error');
-    });
-  }
-
   function start() {
     if (started) return;
     started = true;
@@ -1057,10 +1030,6 @@ ${GADGET_KIT_HELPERS}
     $('custom-go').addEventListener('click', submitCustom);
     $('custom-text').addEventListener('keydown', function (event) {
       if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submitCustom(); }
-    });
-    $('weekly').addEventListener('click', function () {
-      var name = client.context.app.name;
-      automate('Refresh ' + name, 'Load the gadget skill and follow it. Without the gadget skill or sys_gadget_* tools, say the host of this session does not support gadgets yet, name what is missing, and stop. Refresh the data of the gadget "' + name + '" (gadget_id ' + client.context.app.id + ') as its guide describes under Refreshing.', 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0');
     });
     if (window.ResizeObserver) {
       new ResizeObserver(function () {
@@ -1140,7 +1109,6 @@ const KIT_BODY = `
       </label>
       <button type="button" id="find" class="quiet" data-omnigent-requires="action" hidden>Suggest others</button>
       <button type="button" id="refresh" class="primary" data-omnigent-requires="action" hidden>Refresh data</button>
-      <button type="button" id="weekly" class="link-button" data-omnigent-requires="action" hidden>Refresh every Monday</button>
     </div>
   </div>
   <p id="headline" class="headline" hidden></p>
@@ -1206,7 +1174,7 @@ const KIT_BODY = `
           <div class="layers">
             <div class="layer"><svg viewBox="0 0 26 26" aria-hidden="true"><circle cx="13" cy="13" r="9" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2"/></svg><div><b>Story ideas</b> come from your gadget session. It reads your recent sessions (their titles, journals and last messages, not whole transcripts) for data work and suggests stories, each citing the sessions it came from.</div></div>
             <div class="layer"><svg viewBox="0 0 26 26" aria-hidden="true"><path d="M4 20 L10 13 L15 16 L22 6" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round"/></svg><div><b>The story</b> is built from real data. Your gadget session gathers it with its own tools, writes the numbers and charts into this gadget’s records and says where they come from. <b>Refresh data</b> gathers them again.</div></div>
-            <div class="layer"><svg viewBox="0 0 26 26" aria-hidden="true"><rect x="5" y="5" width="16" height="16" rx="3" fill="none" stroke="var(--accent)" stroke-width="2"/><path d="M5 12 H21 M12 12 V21" stroke="var(--accent)" stroke-width="2"/></svg><div><b>The page</b> is designed for your story. Your gadget session designs it after writing the story and changes it only when the story needs it, saying what changed. <b>Back to the previous look</b> undoes a change.</div></div>
+            <div class="layer"><svg viewBox="0 0 26 26" aria-hidden="true"><rect x="5" y="5" width="16" height="16" rx="3" fill="none" stroke="var(--accent)" stroke-width="2"/><path d="M5 12 H21 M12 12 V21" stroke="var(--accent)" stroke-width="2"/></svg><div><b>The page</b> is designed for your story. Your gadget session designs it after writing the story and changes it only when the story needs it, saying what changed. Ask it for an earlier look to go back.</div></div>
           </div>
           <h3>Personal</h3>
           <ul><li>The story comes from your own sessions and data. Anyone you share this gadget with sees it, so share it only when that is fine.</li></ul>
@@ -1217,7 +1185,7 @@ const KIT_BODY = `
             <li>Ask your gadget session, in its chat: <span class="ask">“Add a breakdown by region.”</span></li>
             <li><span class="ask">“Explain the biggest change this week.”</span></li>
             <li><span class="ask">“Make it a one-screen summary with a big headline number.”</span></li>
-            <li>Once a story is built, <b>Refresh every Monday</b> keeps its numbers fresh on their own.</li>
+            <li>To keep its numbers fresh on their own, choose <b>Create automation</b> in this gadget’s ⋯ menu.</li>
           </ul>
         </div>
       </div>
@@ -1345,11 +1313,11 @@ export const DATA_STORY_GUIDE = [
   "",
   "## Refreshing",
   "",
-  "Refresh data requests `refresh_data`. Run the story's `sources` again, replace the `series` records and the numbers in the `story` record (the headline, and words that quote numbers), set `refreshed_at`, and keep section IDs so the page updates in place. Do not change the design. Say what moved in the action's summary.",
+  "Refresh data requests `refresh_data`, and an automation from the gadget's menu asks for the same. Run the story's `sources` again, replace the `series` records and the numbers in the `story` record (the headline, and words that quote numbers), set `refreshed_at`, and keep section IDs so the page updates in place. Do not change the design. Say what moved in the action's summary.",
   "",
   "## Restoring",
   "",
-  'Back to the previous look requests `restore_look`, with `revision_id` when the page knows it. Publish that revision (or `layout.previous_revision_id`) with `if_version`, then update `layout`: `revision_id` the restored one, `previous_revision_id` the one you left, `change_note` "Back to the previous look", and the left look added to `history`. Do the same on your own when `render_reports` says the published design failed.',
+  'When `render_reports` says the published design failed, or the person asks for an earlier look, publish `layout.previous_revision_id` (or the `history` entry they name) with `if_version`, then update `layout`: `revision_id` the restored one, `previous_revision_id` the one you left, `change_note` "Back to the previous look", and the left look added to `history`.',
   "",
   "## Customizing",
   "",
@@ -1435,16 +1403,10 @@ export const DATA_STORY_REVISION: CreateGadgetRevisionRequest = {
         "as the guide's Refreshing section says, without changing the design.",
       params: { type: "object", additionalProperties: false, properties: {} },
     },
-    {
-      name: "restore_look",
-      description:
-        "Publish the previous design again, as the guide's Restoring section says: params.revision_id, else the " +
-        "layout record's previous_revision_id, then update the layout record.",
-      params: {
-        type: "object",
-        additionalProperties: false,
-        properties: { revision_id: { type: "string", minLength: 32, maxLength: 32 } },
-      },
-    },
   ],
+  automation: {
+    name: "Refresh the story",
+    prompt: "Refresh the data as the guide describes under Refreshing.",
+    schedule: "FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0",
+  },
 };

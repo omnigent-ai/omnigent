@@ -92,7 +92,7 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
 )
 
 # Same posture for the scheduled-task tools in SCHEDULED_TASK_APPROVAL_TOOLS, except in a
-# session whose own mode doesn't ask a person (see _required_approval_specs).
+# session whose harness doesn't ask a person (see _required_approval_specs).
 # Listing and deleting tasks stay ungated.
 _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__ask_on_scheduled_task_change",
@@ -103,8 +103,8 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     ),
 )
 
-# Where the session's own mode doesn't ask a person: the same malformed changes
-# are refused, and the rest run without the review.
+# Where the session's harness doesn't ask a person: the same malformed changes
+# are refused, and most valid ones run without the review.
 _CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__check_scheduled_task_change",
     on=None,
@@ -127,8 +127,8 @@ def _required_approval_specs(
     """
     The approval guards appended to *conversation*'s engine.
 
-    Adding a policy always asks. A session whose own mode doesn't ask a person, one
-    that skips approval or runs in Claude Code's auto mode, gets the scheduled-task
+    Adding a policy always asks. A session whose harness doesn't ask a person, in a
+    mode that skips approval, in an automatic mode, or in Pi, gets the scheduled-task
     check instead of the review, so malformed changes are still refused.
 
     :param conversation: The refreshed conversation row, or ``None`` when there is none.

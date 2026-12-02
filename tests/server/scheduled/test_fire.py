@@ -3736,6 +3736,7 @@ async def test_only_a_sandbox_session_whose_launch_failed_unbound_is_replaced(
 
     assert store.released == ([(task.id, "conv_prev")] if released else [])
     assert continued.session_id == (None if released else "conv_prev")
+    assert deps.conversation_store.deleted == (["conv_prev"] if released else [])
 
 
 @pytest.mark.asyncio
