@@ -1199,6 +1199,7 @@ class SqlProjectIdentity(OmnigentBase):
     :param session_overrides: Sparse JSON overlay on ``projects.config`` for this
         role's sessions, using that column's key vocabulary, or NULL to inherit
         every project default. Read and written whole, never filtered in SQL.
+    :param agent_id: The agent definition the role runs, or NULL for the project default.
     :param active_session_id: The one session currently working as this role, or NULL.
     :param created_by_session_id: The agent session that created the role, or NULL
         for one the owner made, which agents may not edit.
@@ -1231,6 +1232,8 @@ class SqlProjectIdentity(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
+    agent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+
     __table_args__ = (
         *sqlite_value_checks(
             "project_identities",
@@ -1239,7 +1242,7 @@ class SqlProjectIdentity(OmnigentBase):
                 "instructions": PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES,
                 "session_overrides": PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES,
             },
-            uuids=("project_id", "id", "active_session_id", "created_by_session_id"),
+            uuids=("project_id", "id", "active_session_id", "created_by_session_id", "agent_id"),
             integers=("workspace_id", "created_at", "updated_at"),
         ),
         # A project's roles in creation order.
