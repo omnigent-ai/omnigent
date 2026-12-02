@@ -5796,6 +5796,7 @@ async def _bind_and_launch_managed_runner(
             await _note_workspace_reset_on_recreate(session_id, conversation_store)
         _publish_sandbox_status(session_id, "connecting")
         runner_id: str | None = None
+        runner_launch_acknowledged = False
         host_conn = host_registry.get(managed.host_id) if host_registry is not None else None
         if host_conn is None and held_runner_id is not None:
             # The host's replica starts the runner, and only once none is bound,
@@ -5816,6 +5817,7 @@ async def _bind_and_launch_managed_runner(
                         **({"replace_move_claim": True} if held_runner_id is not None else {}),
                     )
                     runner_id = launch_attempt.runner_id
+                    runner_launch_acknowledged = launch_attempt.acknowledged
                     reason = (
                         launch_attempt.error or "harness not configured on the sandbox host"
                         if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE
@@ -5846,6 +5848,7 @@ async def _bind_and_launch_managed_runner(
                 settle_failure=False,
                 conversation_store=conversation_store,
                 host_id=managed.host_id,
+                acknowledged=runner_launch_acknowledged,
             )
             if not connected:
                 reason = "managed runner did not connect after launch"
@@ -7183,6 +7186,7 @@ async def _run_managed_wake(
             tracker.fail(session_id, "session not found after wake")
             return
         runner_id: str | None = None
+        runner_launch_acknowledged = False
         host_conn = host_registry.get(host_id) if host_registry is not None else None
         if host_registry is not None and host_conn is None:
             # resume_managed_host waits on cross-replica host-store liveness, not
@@ -7239,12 +7243,14 @@ async def _run_managed_wake(
                 _publish_sandbox_status(session_id, "failed", reason)
                 return
             runner_id = launch_attempt.runner_id
+            runner_launch_acknowledged = launch_attempt.acknowledged
         if runner_id is not None and tunnel_registry is not None:
             connected = await _wait_for_managed_runner_tunnel(
                 session_id,
                 runner_id,
                 tunnel_registry,
                 tracker,
+                acknowledged=runner_launch_acknowledged,
             )
             if not connected:
                 return

@@ -4049,6 +4049,88 @@ async def test_managed_wake_fails_when_runner_never_reconnects(
     assert stages[-1] == ("failed", "managed runner did not connect after launch")
 
 
+@pytest.mark.parametrize("acknowledged", [True, False])
+async def test_managed_wake_waits_longer_for_a_runner_the_host_spawned(
+    monkeypatch: pytest.MonkeyPatch,
+    acknowledged: bool,
+) -> None:
+    """A woken host's confirmed runner gets the message relaunch's connect budget."""
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+
+    session_id = "6d0c1f9e2b7a4c58a3e1f0b9d2c7e416"
+    conv = SimpleNamespace(
+        id=session_id,
+        labels={},
+        host_id="9e4b2c7d1a0f4e6b8c3d5a7f1e2b9c04",
+        workspace="/root/workspace",
+        agent_id=None,
+        sub_agent_name=None,
+        inference_snapshot=None,
+    )
+    tracker = ManagedLaunchTracker()
+    tracker.begin(session_id)
+    # A successful wake is forgotten once it settles, so hold the entry.
+    launch = tracker.get(session_id)
+    assert launch is not None
+    stages: list[tuple[str, str | None]] = []
+    timeouts: list[float] = []
+    # The spawned runner connects just after the base budget, still retrying a
+    # slow tunnel handshake on a busy server.
+    runner_connects_after_s = sessions_module._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S * 1.2
+
+    async def _resume_noop(*_args: object, **_kwargs: object) -> None:
+        pass
+
+    async def _launch_runner(*_args: object, **_kwargs: object) -> object:
+        return sessions_module._HostLaunchAttempt(
+            runner_id="runner_slow_handshake", acknowledged=acknowledged
+        )
+
+    class _HostRegistry:
+        def get(self, _host_id: str) -> object:
+            return object()
+
+    class _TunnelRegistry:
+        async def wait_for_runner(self, _runner_id: str, *, timeout_s: float) -> object | None:
+            timeouts.append(timeout_s)
+            return object() if timeout_s >= runner_connects_after_s else None
+
+    monkeypatch.setattr("omnigent.server.managed_hosts.resume_managed_host", _resume_noop)
+    monkeypatch.setattr(sessions_module, "_launch_runner_on_host", _launch_runner)
+    monkeypatch.setattr(
+        sessions_module,
+        "_publish_sandbox_status",
+        lambda _sid, stage, error=None, details=None: stages.append((stage, error)),
+    )
+
+    await sessions_module._run_managed_wake(
+        session_id=session_id,
+        conv=conv,  # type: ignore[arg-type]
+        sandbox_config=ManagedSandboxDeployment.single(
+            ManagedSandboxConfig(
+                server_url="https://managed-test.example.com",
+                launcher_factory=lambda: FakeSandboxLauncher(),
+                token_ttl_s=3600,
+            )
+        ),
+        tracker=tracker,
+        conversation_store=SimpleNamespace(get_conversation=lambda _sid: conv),
+        host_store=SimpleNamespace(),
+        host_registry=_HostRegistry(),  # type: ignore[arg-type]
+        tunnel_registry=_TunnelRegistry(),  # type: ignore[arg-type]
+    )
+
+    assert timeouts == [routes_events._relaunch_connect_timeout_s(acknowledged=acknowledged)]
+    assert launch.settled.is_set()
+    if acknowledged:
+        assert launch.error is None
+        assert stages[-1] == ("ready", None)
+    else:
+        assert launch.error == "managed runner did not connect after launch"
+        assert stages[-1] == ("failed", "managed runner did not connect after launch")
+
+
 @pytest.mark.parametrize("replaced", [False, True])
 @pytest.mark.parametrize("started_sandbox_id", [None, "microvm-real"])
 async def test_managed_launch_fails_when_runner_never_connects(
@@ -4228,6 +4310,86 @@ async def test_managed_launch_waits_for_runner_a_message_relaunched(
     assert remaining.host_id == managed.host_id
     assert remaining.runner_id == "runner_message_relaunch"
     assert host_store.get_host(managed.host_id) is not None
+    assert fake.terminated == []
+
+
+async def test_managed_launch_waits_longer_for_a_runner_the_host_spawned(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh sandbox's confirmed runner gets the longer budget before any rollback."""
+    from omnigent.server.managed_hosts import launch_managed_host
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+
+    host_store = HostStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation()
+    fake = FakeSandboxLauncher(
+        on_host_start=lambda invocation: host_store.upsert_on_connect(
+            host_id=invocation.host_id,
+            name=invocation.host_name,
+            user_id=RESERVED_USER_LOCAL,
+        ),
+    )
+    config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://managed-test.example.com",
+            launcher_factory=lambda: fake,
+            token_ttl_s=3600,
+        )
+    )
+    managed = await launch_managed_host(
+        config=config, owner=RESERVED_USER_LOCAL, host_store=host_store
+    )
+    tracker = ManagedLaunchTracker()
+    tracker.begin(conv.id)
+    launch = tracker.get(conv.id)
+    assert launch is not None
+    stages: list[tuple[str, str | None]] = []
+    timeouts: list[float] = []
+    runner_connects_after_s = sessions_module._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S * 1.2
+
+    async def _launch_runner(launched: Conversation, *_args: object, **_kwargs: object) -> object:
+        conversations.replace_runner_id(launched.id, "runner_slow_handshake")
+        return sessions_module._HostLaunchAttempt(
+            runner_id="runner_slow_handshake", acknowledged=True
+        )
+
+    class _HostRegistry:
+        def get(self, _host_id: str) -> object:
+            return object()
+
+    class _TunnelRegistry:
+        async def wait_for_runner(self, _runner_id: str, *, timeout_s: float) -> object | None:
+            timeouts.append(timeout_s)
+            return object() if timeout_s >= runner_connects_after_s else None
+
+    monkeypatch.setattr(sessions_module, "_launch_runner_on_host", _launch_runner)
+    monkeypatch.setattr(
+        sessions_module,
+        "_publish_sandbox_status",
+        lambda _sid, stage, error=None, details=None: stages.append((stage, error)),
+    )
+
+    await sessions_module._bind_and_launch_managed_runner(
+        session_id=conv.id,
+        managed=managed,
+        sandbox_config=config,
+        tracker=tracker,
+        conversation_store=conversations,
+        host_store=host_store,
+        host_registry=_HostRegistry(),  # type: ignore[arg-type]
+        tunnel_registry=_TunnelRegistry(),  # type: ignore[arg-type]
+    )
+
+    assert timeouts == [routes_events._relaunch_connect_timeout_s(acknowledged=True)]
+    assert launch.settled.is_set()
+    assert launch.error is None
+    assert stages[-1] == ("ready", None)
+    remaining = conversations.get_conversation(conv.id)
+    assert remaining is not None
+    assert remaining.host_id == managed.host_id
     assert fake.terminated == []
 
 
