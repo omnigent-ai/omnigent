@@ -672,8 +672,9 @@ with a handoff from a previous orchestrator, re-read the board before acting.
   them to act.
 - A person's comment on a ticket goes to one agent, which answers it on the
   ticket: the identities it @mentions; else the session whose open needs-human
-  ask or latest comment it answers; else the `assignee`, the active linked worker
-  or the Reviewer. You see it in a digest once that agent replies. It wakes you
+  ask it answers; else you, a role or a linked session whose latest comment it
+  answers; else the `assignee`, the active linked worker or the Reviewer. A fork
+  or side chat a person made of you or a role passes it on to the real session. You see it in a digest once that agent replies. It wakes you
   urgently when it @mentions you, answers your own ask or latest comment, the
   ticket has no worker that can be woken, or none replied in time; then answer it
   or hand it to a worker. Don't answer comments routed to someone else.
