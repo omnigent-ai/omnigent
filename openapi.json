@@ -1,6 +1,27 @@
 {
   "components": {
     "schemas": {
+      "AcceptProjectTransferRequest": {
+        "description": "Body for `POST /v1/projects/{project_id}/transfer/{transfer_id}/accept`.",
+        "properties": {
+          "new_name": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project's name in the new owner's projects. Needed only when they already own a project with its current name.",
+            "title": "New Name"
+          }
+        },
+        "title": "AcceptProjectTransferRequest",
+        "type": "object"
+      },
       "AddCommentRequest": {
         "description": "Request body for `POST /sessions/{id}/comments`.",
         "properties": {
@@ -6645,6 +6666,39 @@
         "title": "NativeUsageBaseline",
         "type": "object"
       },
+      "OfferProjectTransferRequest": {
+        "description": "Body for `POST /v1/projects/{project_id}/transfer`; the owner, in person, only.",
+        "properties": {
+          "keep_old_owner_approver": {
+            "default": false,
+            "description": "Keep the owner on the product-approver list.",
+            "title": "Keep Old Owner Approver",
+            "type": "boolean"
+          },
+          "old_owner_role": {
+            "default": "manager",
+            "description": "What the owner becomes on acceptance: `\"manager\"` (default) or `\"leave\"` to drop out of the project.",
+            "enum": [
+              "manager",
+              "leave"
+            ],
+            "title": "Old Owner Role",
+            "type": "string"
+          },
+          "user_id": {
+            "description": "The member to hand the project to, as listed in its shares.",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id"
+        ],
+        "title": "OfferProjectTransferRequest",
+        "type": "object"
+      },
       "OpenFileRequest": {
         "additionalProperties": false,
         "description": "A workspace-relative file to show, without reading or modifying it.",
@@ -11414,6 +11468,11 @@
           "project_tickets": {
             "default": false,
             "title": "Project Tickets",
+            "type": "boolean"
+          },
+          "project_transfers": {
+            "default": false,
+            "title": "Project Transfers",
             "type": "boolean"
           },
           "public_sharing_enabled": {
@@ -25185,6 +25244,30 @@
         ]
       }
     },
+    "/v1/project-transfers": {
+      "get": {
+        "description": "Open ownership offers made to the caller, newest first.",
+        "operationId": "list_project_transfer_offers_v1_project_transfers_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Project Transfer Offers V1 Project Transfers Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Project Transfer Offers",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/v1/projects": {
       "get": {
         "description": "List the caller's projects.\n\nWithout `limit` or `after` this returns every project in the\ncaller's display order, as the sidebar needs. With either, it returns\none creation-ordered page.\n\n**Returns:** `{\"object\": \"list\", \"data\": [...]}`, plus `first_id`, `last_id` and `has_more` for a page.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated in multi-user mode, 400 for an unknown `after`.",
@@ -31432,6 +31515,283 @@
         "summary": "Summarize Ticket",
         "tags": [
           "project tickets"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/transfer": {
+      "get": {
+        "description": "The open ownership offer, for its owner and its recipient only.\n\n`transfer` is `null` when there is none or the caller is neither. For the\nrecipient, `accept_blockers` lists what must change first: `no_host`\n(connect your own Omnigent host) or `name_taken` (choose a new name).",
+        "operationId": "get_project_transfer_v1_projects__project_id__transfer_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Project Transfer V1 Projects  Project Id  Transfer Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Project Transfer",
+        "tags": [
+          "projects"
+        ]
+      },
+      "post": {
+        "description": "Offer the project to one of its members. The owner, in person, only.\n\nThe offer lasts 7 days. The member accepts or declines it in the app.",
+        "operationId": "offer_project_transfer_v1_projects__project_id__transfer_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OfferProjectTransferRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Offer Project Transfer V1 Projects  Project Id  Transfer Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Offer Project Transfer",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/transfer/{transfer_id}/accept": {
+      "post": {
+        "description": "Accept an open offer and become the project's owner. Only its recipient.\n\nNeeds a connected Omnigent host of the caller's own, unless the project runs\non managed hosts, so the project's Lead and roles have somewhere to run.\nAccepting again after a handover was interrupted finishes it.",
+        "operationId": "accept_project_transfer_v1_projects__project_id__transfer__transfer_id__accept_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "transfer_id",
+            "required": true,
+            "schema": {
+              "title": "Transfer Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AcceptProjectTransferRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Accept Project Transfer V1 Projects  Project Id  Transfer  Transfer Id  Accept Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Accept Project Transfer",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/transfer/{transfer_id}/decline": {
+      "post": {
+        "description": "Decline an open offer. Only the member it was made to.",
+        "operationId": "decline_project_transfer_v1_projects__project_id__transfer__transfer_id__decline_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "transfer_id",
+            "required": true,
+            "schema": {
+              "title": "Transfer Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Decline Project Transfer V1 Projects  Project Id  Transfer  Transfer Id  Decline Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decline Project Transfer",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/transfer/{transfer_id}/withdraw": {
+      "post": {
+        "description": "Withdraw an open offer. Only the owner who made it.",
+        "operationId": "withdraw_project_transfer_v1_projects__project_id__transfer__transfer_id__withdraw_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "transfer_id",
+            "required": true,
+            "schema": {
+              "title": "Transfer Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Withdraw Project Transfer V1 Projects  Project Id  Transfer  Transfer Id  Withdraw Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Withdraw Project Transfer",
+        "tags": [
+          "projects"
         ]
       }
     },

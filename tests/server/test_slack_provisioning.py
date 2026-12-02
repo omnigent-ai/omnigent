@@ -28,6 +28,7 @@ from omnigent.server.scheduled.rrule import validate_rrule
 from omnigent.server.scheduled.slack_trigger import project_slack_trigger
 from omnigent.server.schemas import GrantPermissionRequest
 from omnigent.server.slack_provisioning import (
+    PREVIOUS_OWNER_LINK,
     AutomationClient,
     SlackAutomationConfig,
     SlackProvisioner,
@@ -666,6 +667,22 @@ def test_missing_or_mismatched_connection_needs_reconnect(db_uri: str) -> None:
         "needs_reconnect"
     )
     assert service.calls == []
+
+
+def test_a_link_set_up_by_a_previous_owner_never_uses_their_sign_in(db_uri: str) -> None:
+    """After a handover, nothing reaches the automation service with the old owner's login."""
+    store, service, provisioner, project, binding = _setup(db_uri)
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    calls = len(service.calls)
+    handed_over = SimpleNamespace(**{**vars(project), "user_id": "new.owner@example.com"})
+
+    retried = _run(provisioner.provision(handed_over, active, actor_user_id=None))
+    assert retried.state == "needs_reconnect" and retried.last_error == PREVIOUS_OWNER_LINK
+    paused = _run(provisioner.pause(handed_over, retried, actor_user_id=None))
+    assert paused.state == "disabled"
+    _run(provisioner.remove(handed_over, paused, actor_user_id=None))
+    assert "automation_orphaned" in [entry.action for entry in store.audit(project.id)]
+    assert len(service.calls) == calls
 
 
 def test_undeletable_watcher_is_audited(db_uri: str) -> None:

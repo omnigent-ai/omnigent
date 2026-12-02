@@ -37,6 +37,7 @@ import httpx
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.models.model_fallbacks import SLACK_WATCHER_MODELS
 from omnigent.server.slack_watcher_prompt import DEFAULT_WORKER_MODEL, watcher_prompt
+from omnigent.stores.project_store.access import same_user_id
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
@@ -205,6 +206,13 @@ MISSING_AUTOMATION_URL = (
 
 class AutomationAuthError(Exception):
     """The owner's connection was refused; they need to reconnect."""
+
+
+# Why a link set up by a previous owner does nothing until the new owner links it again.
+PREVIOUS_OWNER_LINK = (
+    "This Slack link was set up by the project's previous owner. Unlink it, then link the "
+    "channel again with your own sign-in."
+)
 
 
 class AutomationError(Exception):
@@ -476,8 +484,13 @@ class SlackProvisioner:
     async def _credential(self, project: Project, binding: SlackBinding) -> str | ViaHost:
         """How to reach the automation API as the owner: their Lead's host, else a token.
 
-        :raises AutomationAuthError: neither is available.
+        :raises AutomationAuthError: neither is available, or the link was set up by
+            someone who no longer owns the project, whose sign-in must never be used.
         """
+        if project.user_id is not None and not same_user_id(
+            binding.owner_user_id, project.user_id
+        ):
+            raise AutomationAuthError(PREVIOUS_OWNER_LINK)
         via_host = await self._lead_host(project, binding.owner_user_id)
         if via_host is not None:
             return via_host

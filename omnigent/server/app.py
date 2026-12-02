@@ -150,6 +150,7 @@ from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_
 from omnigent.server.routes.proactive_agent_settings import (
     create_proactive_agent_settings_router,
 )
+from omnigent.server.routes.project_transfers import create_project_transfers_router
 from omnigent.server.routes.projects import create_projects_router
 from omnigent.server.routes.runner_tunnel import create_runner_tunnel_router
 from omnigent.server.routes.scheduled_task_permissions import scheduled_task_sharing_supported
@@ -315,6 +316,8 @@ class ServerInfoResponse(BaseModel):
     project_description: bool = False
     # Agents propose role personas and Lead charters; the owner approves them on a card.
     project_identity_proposals: bool = False
+    # Owners can hand a project to a member, who accepts it (``/v1/projects/{id}/transfer``).
+    project_transfers: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -4328,6 +4331,7 @@ def create_app(
                 "project_mandate": project_store is not None,
                 "project_description": project_store is not None,
                 "project_identity_proposals": project_store is not None,
+                "project_transfers": project_store is not None,
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
@@ -4825,6 +4829,18 @@ def create_app(
                 artifact_store=artifact_store,
                 inbox_item_store=inbox_item_store,
                 ticket_store=ticket_store,
+            ),
+            prefix="/v1",
+            tags=["projects"],
+        )
+        app.include_router(
+            create_project_transfers_router(
+                project_store,
+                auth_provider=auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                agent_store=agent_store,
+                inbox_item_store=inbox_item_store,
             ),
             prefix="/v1",
             tags=["projects"],

@@ -6710,6 +6710,30 @@ class UpdateProjectShareRequest(BaseModel):
     role: Literal["member", "manager"]
 
 
+class OfferProjectTransferRequest(BaseModel):
+    """Body for ``POST /v1/projects/{project_id}/transfer``; the owner, in person, only.
+
+    :param user_id: The member to hand the project to, as listed in its shares.
+    :param old_owner_role: What the owner becomes on acceptance: ``"manager"``
+        (default) or ``"leave"`` to drop out of the project.
+    :param keep_old_owner_approver: Keep the owner on the product-approver list.
+    """
+
+    user_id: str = Field(min_length=1, max_length=128)
+    old_owner_role: Literal["manager", "leave"] = "manager"
+    keep_old_owner_approver: bool = False
+
+
+class AcceptProjectTransferRequest(BaseModel):
+    """Body for ``POST /v1/projects/{project_id}/transfer/{transfer_id}/accept``.
+
+    :param new_name: The project's name in the new owner's projects. Needed only
+        when they already own a project with its current name.
+    """
+
+    new_name: str | None = Field(default=None, min_length=1, max_length=256)
+
+
 class ProjectList(BaseModel):
     """Response for ``GET /v1/projects``.
 
