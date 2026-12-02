@@ -13526,6 +13526,10 @@ def debug_migrate_accounts_to_oidc(
             click.echo(f"    {table}: {count}")
     else:
         click.echo("  rows changed: none")
+    if report.per_table_at_least:
+        click.echo("  reply authors drained after commit (lower bounds):")
+        for table, count in sorted(report.per_table_at_least.items()):
+            click.echo(f"    {table}: at least {count}")
 
     if report.skipped_missing:
         click.echo(f"  skipped (no user row): {', '.join(report.skipped_missing)}")
