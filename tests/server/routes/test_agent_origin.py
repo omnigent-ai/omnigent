@@ -113,6 +113,8 @@ CASES = [
     _refused("token-runner-source-without-token", _BOUND, token=None, loopback=True),
     _refused("source-without-token", _TOKEN_REFUSED, token=None),
     _refused("empty-token", _TOKEN_REFUSED, token=""),
+    # Ownership is checked before the token, so when both fail, the refusal names ownership.
+    _refused("unowned-source-and-empty-token", _OWNED, grant=None, token=""),
     _refused("token-off-allow-list", _TOKEN_REFUSED, bound="stable", allowed=frozenset({"x"})),
     _refused(
         "allow-list-without-token",
