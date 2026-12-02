@@ -19,6 +19,7 @@ _logger = logging.getLogger(__name__)
 
 NOTICE_LABEL = "Message not delivered"
 # Sends in flight, kept so the event loop does not drop them.
+# custom-lint: disable-next=workspace-scoped-cache -- holds task objects, which are unique
 _sending: set[asyncio.Task[None]] = set()
 
 

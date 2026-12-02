@@ -11,7 +11,8 @@ disable-project-excludes-heuristics = true
 
 python-version = "3.12"
 
-search-path = ["."]
+# The SDK's own directory, so its modules resolve in any checkout or worktree.
+search-path = [".", "sdks/python-client"]
 
 disable-search-path-heuristics = true
 
