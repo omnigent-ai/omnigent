@@ -1083,8 +1083,8 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
             project_id,
             identity_id,
             actor_user_id=ALICE,
+            agent_id=NATIVE_AGENT_ID,
             session_overrides={
-                "agent_id": NATIVE_AGENT_ID,
                 "host_id": host_id,
                 "workspace": "/work/reviewer",
             },

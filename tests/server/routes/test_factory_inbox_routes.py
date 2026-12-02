@@ -182,35 +182,46 @@ async def test_a_failed_inbox_update_doesnt_fail_the_write(
     assert counted == [("cc", 1), ("ask", 1), ("withdraw", 1)]
 
 
+@pytest.mark.parametrize("board_count", [1, 3])
 async def test_the_inbox_rechecks_access_and_reads_a_bounded_set_of_tickets(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, board_count: int
 ) -> None:
     client, project_id, url = board
-    _share(db_uri, project_id, LEVEL_EDIT)
+    project_ids = [project_id]
+    for _ in range(board_count - 1):
+        project_ids.append(await _project(client, db_uri))
     tickets = []
-    for index in range(3):
-        ticket = _ok(await client.post(url, json={"title": f"t{index}"}, headers=AS_ALICE))["id"]
-        await client.post(f"{url}/{ticket}/comments", json={"text": "@bob"}, headers=AS_ALICE)
-        tickets.append(ticket)
+    for project_id in project_ids:
+        _share(db_uri, project_id, LEVEL_EDIT)
+        url = f"/v1/projects/{project_id}/tickets"
+        for index in range(3):
+            ticket = _ok(await client.post(url, json={"title": f"t{index}"}, headers=AS_ALICE))[
+                "id"
+            ]
+            await client.post(f"{url}/{ticket}/comments", json={"text": "@bob"}, headers=AS_ALICE)
+            tickets.append(ticket)
     assert {ticket for _, ticket in await _inbox(client, AS_BOB)} == set(tickets)
     monkeypatch.setattr(inbox, "HUMAN_REQUEST_MAX", 2)
     with recorded_statements(db_uri) as statements:
-        first = _ok(await client.get(INBOX, params={"limit": 1}, headers=AS_BOB))
-        assert len(first["data"]) == 2
+        page = _ok(await client.get(INBOX, params={"limit": board_count}, headers=AS_BOB))
+        assert len(page["data"]) == 2
     assert len([sql for sql in statements if "FROM project_tickets" in sql]) == 2
-    assert first["next_cursor"] is not None
-    # A new earlier board must not displace the unfinished board from its cursor.
+    assert page["next_cursor"] is not None
+    if board_count == 3:
+        assert len(page["next_cursor"]) > 200
+    # A new earlier board must not displace the unfinished boards from their cursor.
     client._transport.app.state.factory.seen.update(BOB, "0" * 32, lambda state, now: None)
-    with recorded_statements(db_uri) as statements:
-        second = _ok(
-            await client.get(INBOX, params={"after": first["next_cursor"]}, headers=AS_BOB)
-        )
-    assert len([sql for sql in statements if "FROM project_tickets" in sql]) == 1
-    assert second["next_cursor"] is None
-    found = [item["ticket_id"] for item in first["data"] + second["data"]]
-    assert len(found) == 3 and set(found) == set(tickets)
-    # A share that's gone takes the board out of the Inbox.
-    _shares(db_uri, project_id, None)
+    found = [item["ticket_id"] for item in page["data"]]
+    while page["next_cursor"] is not None:
+        with recorded_statements(db_uri) as statements:
+            page = _ok(
+                await client.get(INBOX, params={"after": page["next_cursor"]}, headers=AS_BOB)
+            )
+        assert len([sql for sql in statements if "FROM project_tickets" in sql]) <= 2
+        found.extend(item["ticket_id"] for item in page["data"])
+    assert len(found) == len(tickets) and set(found) == set(tickets)
+    for project_id in project_ids:
+        _shares(db_uri, project_id, None)
     assert await _inbox(client, AS_BOB) == []
     for malformed in ("not-a-project", "inbox:[null,42,2,[]]", "inbox:{}"):
         bad = await client.get(INBOX, params={"after": malformed}, headers=AS_BOB)

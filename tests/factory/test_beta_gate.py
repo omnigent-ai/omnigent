@@ -15,8 +15,8 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import BETA_GATE_TTL_SECONDS, FactoryRuntime
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 from tests.factory.conftest import FakeClock
-from tests.factory.test_beta_store import _statements
 
 ALICE = "alice@example.com"
 
@@ -69,14 +69,14 @@ def test_a_project_is_read_once_per_ttl_and_the_flag_asked_every_call(
     runtime: FactoryRuntime, db_uri: str, clock: FakeClock, flag: _Flag
 ) -> None:
     project = _project(db_uri, opted_in=False)
-    with _statements([get_or_create_engine(db_uri)]) as statements:
+    with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
         assert runtime.beta_open(project) is False
         assert runtime.beta_open(project) is False
     assert _project_reads(statements) == 1
     _turn(db_uri, project, on=True)
     assert runtime.beta_open(project) is False
     clock.now += BETA_GATE_TTL_SECONDS
-    with _statements([get_or_create_engine(db_uri)]) as statements:
+    with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
         assert runtime.beta_open(project) is True
         assert runtime.beta_open(project) is True
         # Turning the flag off closes the gate at once, with no read.
@@ -94,7 +94,7 @@ def test_a_missing_or_deleted_project_stays_closed(
     runtime: FactoryRuntime, db_uri: str, clock: FakeClock
 ) -> None:
     missing = uuid.uuid4().hex
-    with _statements([get_or_create_engine(db_uri)]) as statements:
+    with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
         assert runtime.beta_open(missing) is False
         assert runtime.beta_open(missing) is False
     assert _project_reads(statements) == 1
@@ -111,7 +111,7 @@ def test_reserved_scopes_ask_the_flag_for_the_caller_with_no_read(
 ) -> None:
     scope = USER_SCOPE_PREFIX + "a" * 16
     with (
-        _statements([get_or_create_engine(db_uri)]) as statements,
+        recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements,
         account_authority_scope(ALICE, "generation"),
     ):
         assert runtime.beta_open(scope) is True

@@ -278,6 +278,9 @@ def _item(project: Project, ticket: Ticket, reason: str, entry: dict[str, Any]) 
     }
 
 
+REQUEST_CURSOR_MAX_CHARS = 8192
+
+
 def _request_cursor(
     after: str | None,
 ) -> tuple[list[str] | None, str | None, tuple[Any, ...] | None]:
@@ -288,7 +291,7 @@ def _request_cursor(
         if not after.startswith("inbox:"):
             board_cursor_key(after)
             return None, after, None
-        if len(after) > 8192 or not after.startswith("inbox:"):
+        if len(after) > REQUEST_CURSOR_MAX_CHARS or not after.startswith("inbox:"):
             raise ValueError
         boards, next_page, candidate = json.loads(after[6:])
         if (

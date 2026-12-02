@@ -40,8 +40,8 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 from tests.factory.conftest import TEST_KEY
-from tests.factory.test_beta_store import _statements
 from tests.server.helpers import create_test_session
 from tests.server.test_factory_lifecycle import _PilotOnlyFlags
 from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc, _selection
@@ -383,7 +383,9 @@ async def test_closing_the_scoped_gate_at_runtime_stops_every_beta_path(
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
         else:
             app.state.factory_beta_ready = lambda: False
-        with _statements([get_or_create_engine(db_uri), app.state.factory.beta._engine]) as run:
+        with recorded_statements(
+            engines=[get_or_create_engine(db_uri), app.state.factory.beta._engine]
+        ) as run:
             _turn_end(session_id, db_uri)
             assert (await client.get(f"/v1/projects/{project}/beta-sample")).status_code == 404
             assert app.state.factory.beta_open(project) is False
@@ -462,7 +464,7 @@ async def test_gated_off_no_beta_route_tool_or_hook_queries_or_acts(
         for method in sorted(route.methods)
     ]
     assert calls
-    with _statements([engine]) as statements:
+    with recorded_statements(engines=[engine]) as statements:
         for method, path in calls:
             response = await client.request(method, path, json=None if method == "GET" else {})
             assert response.status_code == 404, (method, path)
@@ -472,7 +474,7 @@ async def test_gated_off_no_beta_route_tool_or_hook_queries_or_acts(
     assert [("FROM projects" if "FROM projects" in read else read) for read in reads] == expected
 
     conversations = SqlAlchemyConversationStore(db_uri)
-    with _statements([engine]) as statements:
+    with recorded_statements(engines=[engine]) as statements:
         assert await _selection(client, session_id) == {}
         for method, params in [("tools/list", {})] + [
             ("tools/call", {"name": name, "arguments": {}}) for name in tools.TOOLS

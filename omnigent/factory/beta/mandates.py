@@ -26,6 +26,15 @@ class ProposalInput(BaseModel):
     text: str
 
 
+def _proposal_text(doc: Doc) -> str | None:
+    if doc.payload.get("v") != 1 or not isinstance(doc.payload.get("text"), str):
+        return None
+    try:
+        return validate_mandate(doc.payload["text"])
+    except OmnigentError:
+        return None
+
+
 def proposal_view(doc: Doc) -> dict[str, Any]:
     """A proposal for a person's inbox."""
     return {"id": doc.key, **doc.payload, "updated_at": doc.updated_at}
@@ -104,7 +113,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             limit=limit,
         )
         return {
-            "items": [proposal_view(doc) for doc in page.items],
+            "items": [proposal_view(doc) for doc in page.items if _proposal_text(doc) is not None],
             "next_cursor": page.next_cursor,
         }
 
@@ -117,13 +126,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         def save() -> None:
             runtime = request.app.state.factory
             doc = runtime.beta.get_doc(caller.project.id, "mandate_proposal", proposal_id)
-            if doc is None:
+            if doc is None or (text := _proposal_text(doc)) is None:
                 raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
             project = runtime.settings.update(
                 caller.project.id,
                 actor_user_id=caller.user_id,
                 actor_level=caller.level,
-                changes={"mandate": doc.payload["text"]},
+                changes={"mandate": text},
             )
             if project is None:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)

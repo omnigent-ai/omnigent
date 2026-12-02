@@ -9,8 +9,8 @@ import pytest
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore, day_of
+from tests._helpers.statements import recorded_statements
 from tests.factory.conftest import FakeClock
-from tests.factory.test_beta_store import _statements
 
 
 def _scope(store: SqlAlchemyBetaFactoryStore, user_id: str | None) -> str:
@@ -83,6 +83,6 @@ def test_closed_project_makes_no_attention_statement(
     store: SqlAlchemyBetaFactoryStore, project: str, closed: set[str], db_uri: str
 ) -> None:
     closed.add(project)
-    with _statements([get_or_create_engine(db_uri), store._engine]) as statements:
+    with recorded_statements(engines=[get_or_create_engine(db_uri), store._engine]) as statements:
         assert not store.put_attention(project, "alice", "session", "message", "completed")
     assert statements == []

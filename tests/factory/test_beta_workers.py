@@ -22,8 +22,8 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from omnigent.factory.beta.workers import Pacing, run_purge, run_sweep
+from tests._helpers.statements import recorded_statements
 from tests.factory.conftest import FakeClock
-from tests.factory.test_beta_store import _statements
 
 
 def _docs(db_uri: str, project: str, kind: int, workspace: int = 0) -> dict[bytes, Any]:
@@ -131,7 +131,7 @@ def test_claims_drop_items_of_gated_off_projects(
     kept = store.enqueue("jobs", project, {"v": 1})
     store.enqueue("jobs", other, {"v": 1})
     closed.add(other)
-    with _statements([store._engine]) as statements:
+    with recorded_statements(engines=[store._engine]) as statements:
         assert store.enqueue("jobs", other, {"v": 1}) is None
     assert statements == []
     assert [item.id for item in store.claim("jobs")] == [kept]

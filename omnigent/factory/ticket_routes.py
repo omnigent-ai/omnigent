@@ -302,7 +302,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     @router.get("/factory/requests")
     async def ticket_requests(
         request: Request,
-        after: Cursor = None,
+        after: Annotated[str | None, Query(max_length=inbox.REQUEST_CURSOR_MAX_CHARS)] = None,
         limit: int = Query(default=SEEN_ROWS_PAGE_MAX, ge=1, le=SEEN_ROWS_PAGE_MAX),
     ) -> dict[str, Any]:
         """The caller's Inbox: open asks routed to them and unread cc's, newest first,

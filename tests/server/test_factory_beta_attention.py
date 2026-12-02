@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import replace
 from typing import Any
 
@@ -20,7 +21,7 @@ from omnigent.server import session_hooks
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests.factory.test_beta_store import _statements
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_session
 from tests.server.test_factory_beta import ALICE, BOB, GATED_OFF
 from tests.server.test_factory_beta import make as beta_make
@@ -35,7 +36,7 @@ def _path(project: str) -> str:
 
 @pytest.mark.asyncio
 async def test_propose_list_accept_and_dismiss(make: Any, db_uri: str) -> None:
-    _, client, project, _ = await make("factory", opted_in=True)
+    app, client, project, _ = await make("factory", opted_in=True)
     path = _path(project)
     proposal = await client.post(path, json={"text": "Keep changes small."})
     assert proposal.status_code == 200, proposal.text
@@ -66,6 +67,14 @@ async def test_propose_list_accept_and_dismiss(make: Any, db_uri: str) -> None:
     assert len(found) == 3 and set(found) == expected
     assert (await client.get(path, params={"limit": 0})).status_code == 422
     assert (await client.get(path, params={"after": "invalid"})).status_code == 400
+
+    for payload in ({"v": 1}, {"v": 1, "text": 42}, {"v": 2, "text": "Unknown version"}):
+        bad_key = uuid.uuid4().hex
+        assert app.state.factory.beta.put_doc(project, "mandate_proposal", bad_key, payload)
+        assert (await client.post(f"{path}/{bad_key}/accept")).status_code == 404
+        assert bad_key not in {item["id"] for item in (await client.get(path)).json()["items"]}
+    stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
+    assert stored is not None and stored.config["factory"]["mandate"] == "Keep changes small."
 
 
 @pytest.mark.asyncio
@@ -200,7 +209,7 @@ async def test_turn_end_gate_and_callback_make_no_beta_statements(
     assert conversation is not None
     runtime = app.state.factory
     runtime.start_beta_hooks()
-    with _statements([get_or_create_engine(db_uri)]) as statements:
+    with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
         session_hooks.notify_turn_end(conversation, None, "completed")
         assert session_hooks.flush_session_hooks()
         # Also exercise the callback directly, without relying on the dispatcher.
@@ -253,7 +262,7 @@ async def test_turn_end_uses_event_owner_without_an_account_scope(
     runtime.start_beta_hooks()
     with (
         account_authority_scope(None, None),
-        _statements([get_or_create_engine(db_uri)]) as statements,
+        recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements,
     ):
         session_hooks.notify_turn_end(conversation, ALICE, "completed")
         assert session_hooks.flush_session_hooks()
@@ -278,7 +287,7 @@ async def test_stored_turn_end_flag_off_makes_zero_request_path_statements(
     monkeypatch.setattr(runtime, "_enabled_for", disabled)
     runtime.start_beta_hooks()
     store = SqlAlchemyConversationStore(db_uri)
-    with _statements([get_or_create_engine(db_uri)]) as statements:
+    with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
         session_hooks.notify_stored_turn_end(session_id, "completed", store, owner_id=ALICE)
         assert session_hooks.flush_session_hooks()
     assert statements == []
