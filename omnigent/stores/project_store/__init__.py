@@ -17,15 +17,31 @@ from __future__ import annotations
 import builtins
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal, TypedDict, TypeVar
 
 from omnigent.entities import Project
 from omnigent.entities.project import (
     IdentityProposal,
     MandateProposal,
+    OwnershipTransfer,
     ProjectIdentity,
     ProjectShare,
 )
+
+
+@dataclass(frozen=True)
+class TransferHandover:
+    """What an accepted transfer leaves for the caller to hand over outside its transaction.
+
+    :param old_owner: The previous owner.
+    :param retired_session_ids: The old Lead and role sessions, to archive.
+    :param role_agent_ids: The roles' former project agents, to discard.
+    """
+
+    old_owner: str
+    retired_session_ids: tuple[str, ...] = ()
+    role_agent_ids: tuple[str, ...] = ()
 
 
 class ProjectOrderPreference(TypedDict):
@@ -338,6 +354,97 @@ class ProjectStore(ABC):
 
         The owner may remove anyone; a Manager may remove ordinary members only.
         """
+        raise NotImplementedError
+
+    # -- Ownership transfers: the owner offers the project to a member, who accepts --
+
+    def offer_transfer(
+        self,
+        project_id: str,
+        to_user_id: str,
+        *,
+        user_id: str | None,
+        old_owner_role: str,
+        keep_old_owner_approver: bool,
+    ) -> OwnershipTransfer:
+        """Offer the project to one of its members. Owner-only.
+
+        :param to_user_id: The member to hand it to; they must already have a share.
+        :param old_owner_role: ``"manager"`` or ``"leave"``, applied on acceptance.
+        :param keep_old_owner_approver: Keep the old owner on the product-approver list.
+        :raises OmnigentError: ``NOT_FOUND`` for an unknown project, ``FORBIDDEN`` for
+            anyone but the owner, ``INVALID_INPUT`` when *to_user_id* isn't a member,
+            ``CONFLICT`` while another offer is open.
+        """
+        raise NotImplementedError
+
+    def get_transfer(
+        self, project_id: str, transfer_id: str | None = None, *, user_id: str | None
+    ) -> OwnershipTransfer | None:
+        """Return an offer the caller made or received, or the open one without *transfer_id*.
+
+        An open offer that lapsed, or whose owner or recipient no longer qualifies,
+        reads as ``expired``. Other members see nothing.
+        """
+        raise NotImplementedError
+
+    def list_open_transfers_for(self, *, user_id: str) -> builtins.list[OwnershipTransfer]:
+        """Open offers made to *user_id* that can still be accepted, newest first."""
+        raise NotImplementedError
+
+    def withdraw_transfer(
+        self, project_id: str, transfer_id: str, *, user_id: str | None
+    ) -> OwnershipTransfer:
+        """Withdraw an open offer. Only the owner who made it.
+
+        :raises OmnigentError: ``NOT_FOUND`` for anyone else, ``CONFLICT`` once resolved.
+        """
+        raise NotImplementedError
+
+    def decline_transfer(
+        self, project_id: str, transfer_id: str, *, user_id: str | None
+    ) -> OwnershipTransfer:
+        """Decline an open offer. Only the member it was made to.
+
+        :raises OmnigentError: ``NOT_FOUND`` for anyone else, ``CONFLICT`` once resolved.
+        """
+        raise NotImplementedError
+
+    def accept_transfer(
+        self,
+        project_id: str,
+        transfer_id: str,
+        *,
+        user_id: str,
+        new_name: str | None = None,
+        clear_config_keys: Sequence[str] = (),
+        private_agent_ids: frozenset[str] = frozenset(),
+    ) -> tuple[Project, OwnershipTransfer, TransferHandover]:
+        """Make the recipient the owner, in one transaction with the project row locked.
+
+        Checks that the offer is open, that its maker is still the owner and that the
+        caller is its recipient and still a member. Then it moves ownership, applies
+        the old owner's choices, clears the Lead and role session pointers and the
+        roles' project agents, and records the transfer as accepted.
+
+        :param new_name: The project's name for the new owner, needed when they
+            already own a project with its current name.
+        :param clear_config_keys: Client config keys to drop, such as a default host
+            that belongs to the old owner.
+        :param private_agent_ids: The old owner's private agents; a role using one as
+            its base falls back to the project's default agent.
+        :returns: The project, the accepted transfer, and what the caller still has to
+            hand over outside this transaction.
+        :raises OmnigentError: ``NOT_FOUND`` for anyone but the recipient,
+            ``CONFLICT`` for an offer that is no longer open, ``ALREADY_EXISTS`` when
+            the name is taken in the new owner's projects.
+        """
+        raise NotImplementedError
+
+    def record_transfer_handover(
+        self, project_id: str, transfer_id: str, summary: Mapping[str, Any]
+    ) -> None:
+        """Merge *summary* into an accepted transfer's record of what was handed over."""
         raise NotImplementedError
 
     # -- Identities: named persistent roles, each with one active session --

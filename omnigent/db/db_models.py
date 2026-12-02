@@ -1298,6 +1298,47 @@ class SqlProjectIdentityProposal(OmnigentBase):
     )
 
 
+class SqlProjectOwnershipTransfer(OmnigentBase):
+    """An owner's offer to hand a project to one of its members, kept as its history.
+
+    At most one offer per project is open at a time; the store enforces that
+    with the project row locked. Accepting moves ``projects.user_id`` in the same
+    transaction that marks the row accepted. Resolved rows stay as the record of
+    who handed the project to whom, and when.
+    """
+
+    __tablename__ = "project_ownership_transfers"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    from_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    to_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    # "manager" keeps the old owner as a Manager; "leave" removes them.
+    old_owner_role: Mapped[str] = mapped_column(String(16), nullable=False)
+    keep_old_owner_approver: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=false()
+    )
+    # offered, accepted, declined, withdrawn or expired.
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    resolved_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    resolved_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # What the handover moved and paused, written on acceptance.
+    summary: Mapped[dict[str, Any] | None] = mapped_column(EnvelopedJSON(8191), nullable=True)
+
+    # "Offers waiting for me", for the recipient's Inbox and banner.
+    __table_args__ = (
+        Index(
+            "ix_project_ownership_transfers_recipient",
+            "workspace_id",
+            "to_user_id",
+            "status",
+        ),
+    )
+
+
 class SqlProjectSlackBinding(OmnigentBase):
     """A project's link to one Slack channel, watched by an automation the owner runs.
 

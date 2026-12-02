@@ -237,3 +237,43 @@ class ProjectShare:
     created_at: int
     created_by: str | None
     role: str = "member"
+
+
+# How long an ownership offer stays open before it expires.
+OWNERSHIP_TRANSFER_TTL_SECONDS = 7 * 24 * 60 * 60
+# What the old owner becomes on acceptance: a Manager, or no longer a member.
+OWNERSHIP_TRANSFER_OLD_OWNER_ROLES = ("manager", "leave")
+OWNERSHIP_TRANSFER_STATUSES = ("offered", "accepted", "declined", "withdrawn", "expired")
+
+
+@dataclass(frozen=True)
+class OwnershipTransfer:
+    """An offer to hand a project to one of its members, and what became of it.
+
+    :param id: The transfer's ID (a bare 32-character hex UUID).
+    :param project_id: The project being handed over.
+    :param from_user_id: The owner who made the offer.
+    :param to_user_id: The member it was offered to.
+    :param old_owner_role: ``"manager"`` to keep the old owner as a Manager, or
+        ``"leave"`` to remove them from the project on acceptance.
+    :param keep_old_owner_approver: Whether the old owner stays a product approver.
+    :param status: ``offered``, ``accepted``, ``declined``, ``withdrawn`` or ``expired``.
+    :param created_at: Unix epoch seconds when the offer was made.
+    :param expires_at: Unix epoch seconds after which an open offer lapses.
+    :param resolved_at: When it was accepted, declined, withdrawn or found expired.
+    :param resolved_by: Who resolved it, or ``None`` while open or when it expired.
+    :param summary: What the handover moved and paused, recorded on acceptance.
+    """
+
+    id: str
+    project_id: str
+    from_user_id: str
+    to_user_id: str
+    old_owner_role: str
+    keep_old_owner_approver: bool
+    status: str
+    created_at: int
+    expires_at: int
+    resolved_at: int | None = None
+    resolved_by: str | None = None
+    summary: dict[str, Any] = field(default_factory=dict)

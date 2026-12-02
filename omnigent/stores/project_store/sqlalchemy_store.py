@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import zstandard
-from sqlalchemy import LargeBinary, asc, delete, select, tuple_, type_coerce, update
+from sqlalchemy import LargeBinary, asc, delete, func, select, tuple_, type_coerce, update
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
@@ -22,6 +22,7 @@ from omnigent.db.db_models import (
     SqlProjectIdentity,
     SqlProjectIdentityProposal,
     SqlProjectKpiRevision,
+    SqlProjectOwnershipTransfer,
     SqlProjectRoleKpiRevision,
     SqlProjectShare,
     SqlProjectTicket,
@@ -56,6 +57,8 @@ from omnigent.entities.project import (
     MANDATE_PROPOSAL_MODES,
     MANDATE_PROPOSALS_MAX_PENDING,
     MANDATE_PROPOSALS_MAX_STORED_BYTES,
+    OWNERSHIP_TRANSFER_OLD_OWNER_ROLES,
+    OWNERSHIP_TRANSFER_TTL_SECONDS,
     PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES,
     PROJECT_IDENTITY_MAX_COUNT,
     PROJECT_IDENTITY_SCOPE_MAX_BYTES,
@@ -66,6 +69,7 @@ from omnigent.entities.project import (
     ROLE_SCOPE_MAX_ITEMS,
     IdentityProposal,
     MandateProposal,
+    OwnershipTransfer,
     ProjectIdentity,
     ProjectShare,
     normalize_project_description,
@@ -73,11 +77,13 @@ from omnigent.entities.project import (
 from omnigent.entities.project_routing import LEAD_IDENTITY_ID, choose_router
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.product_approval import APPROVERS_CONFIG_KEY
 from omnigent.server.project_status_cache import invalidate_after_commit
 from omnigent.stores.project_store import (
     RETIRED_ROLES_CONFIG_KEY,
     ProjectOrderPreference,
     ProjectStore,
+    TransferHandover,
 )
 from omnigent.stores.project_store.access import (
     SHARE_ROLES,
@@ -834,6 +840,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 SqlProjectKpiRevision,
                 SqlProjectRoleKpiRevision,
                 SqlProjectIdentityProposal,
+                SqlProjectOwnershipTransfer,
             ):
                 session.execute(
                     delete(model).where(
@@ -1429,6 +1436,376 @@ class SqlAlchemyProjectStore(ProjectStore):
             return True
 
         return run_write_transaction(self._session_immediate, "remove_project_share", write)
+
+    # -- Ownership transfers --
+
+    @staticmethod
+    def _transfer_entity(
+        row: SqlProjectOwnershipTransfer, *, status: str | None = None
+    ) -> OwnershipTransfer:
+        return OwnershipTransfer(
+            id=row.id,
+            project_id=row.project_id,
+            from_user_id=row.from_user_id,
+            to_user_id=row.to_user_id,
+            old_owner_role=row.old_owner_role,
+            keep_old_owner_approver=bool(row.keep_old_owner_approver),
+            status=status or row.status,
+            created_at=row.created_at,
+            expires_at=row.expires_at,
+            resolved_at=row.resolved_at,
+            resolved_by=row.resolved_by,
+            summary=dict(row.summary or {}),
+        )
+
+    @staticmethod
+    def _offer_still_open(
+        session: Session, project: SqlProject, row: SqlProjectOwnershipTransfer, now: int
+    ) -> bool:
+        """Whether an offered row can still be accepted: unexpired, its maker still the
+        owner, and its recipient still a member."""
+        return (
+            row.status == "offered"
+            and row.expires_at > now
+            and row.from_user_id == project.user_id
+            and bool(matching_shares(session, project.workspace_id, project.id, row.to_user_id))
+        )
+
+    def _transfer_row(
+        self, session: Session, project_id: str, transfer_id: str
+    ) -> SqlProjectOwnershipTransfer | None:
+        return session.get(
+            SqlProjectOwnershipTransfer, (current_workspace_id(), project_id, transfer_id)
+        )
+
+    def _lock_project(self, session: Session, project_id: str) -> SqlProject | None:
+        return session.get(SqlProject, (current_workspace_id(), project_id), with_for_update=True)
+
+    def _expire_stale_offers(self, session: Session, project: SqlProject, now: int) -> None:
+        """Mark offered rows that can no longer be accepted as expired."""
+        rows = session.scalars(
+            select(SqlProjectOwnershipTransfer).where(
+                SqlProjectOwnershipTransfer.workspace_id == current_workspace_id(),
+                SqlProjectOwnershipTransfer.project_id == project.id,
+                SqlProjectOwnershipTransfer.status == "offered",
+            )
+        ).all()
+        for row in rows:
+            if not self._offer_still_open(session, project, row, now):
+                row.status = "expired"
+                row.resolved_at = now
+
+    def offer_transfer(
+        self,
+        project_id: str,
+        to_user_id: str,
+        *,
+        user_id: str | None,
+        old_owner_role: str,
+        keep_old_owner_approver: bool,
+    ) -> OwnershipTransfer:
+        if old_owner_role not in OWNERSHIP_TRANSFER_OLD_OWNER_ROLES:
+            raise OmnigentError(
+                "The old owner's role must be manager or leave", code=ErrorCode.INVALID_INPUT
+            )
+
+        def write(session: Session) -> OwnershipTransfer:
+            require_active_account(session, user_id)
+            row = self._lock_project(session, project_id)
+            role = project_role(session, row, user_id)
+            if row is None or role is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            if role != "owner" or user_id is None:
+                raise OmnigentError(
+                    "Only the project owner can hand the project to someone else",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            if same_user_id(to_user_id, row.user_id):
+                raise OmnigentError("You already own this project", code=ErrorCode.INVALID_INPUT)
+            shares = matching_shares(session, current_workspace_id(), project_id, to_user_id)
+            if not shares:
+                raise OmnigentError(
+                    "Share the project with them first; only a member can become its owner",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            now = now_epoch()
+            self._expire_stale_offers(session, row, now)
+            session.flush()
+            open_offer = session.scalar(
+                select(SqlProjectOwnershipTransfer.to_user_id).where(
+                    SqlProjectOwnershipTransfer.workspace_id == current_workspace_id(),
+                    SqlProjectOwnershipTransfer.project_id == project_id,
+                    SqlProjectOwnershipTransfer.status == "offered",
+                )
+            )
+            if open_offer is not None:
+                raise OmnigentError(
+                    f"An offer to {open_offer} is already open; withdraw it first",
+                    code=ErrorCode.CONFLICT,
+                )
+            offer = SqlProjectOwnershipTransfer(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                id=uuid.uuid4().hex,
+                from_user_id=row.user_id,
+                to_user_id=shares[0].user_id,
+                old_owner_role=old_owner_role,
+                keep_old_owner_approver=keep_old_owner_approver,
+                status="offered",
+                created_at=now,
+                expires_at=now + OWNERSHIP_TRANSFER_TTL_SECONDS,
+            )
+            session.add(offer)
+            session.flush()
+            return self._transfer_entity(offer)
+
+        return run_write_transaction(self._session_immediate, "offer_project_transfer", write)
+
+    def get_transfer(
+        self, project_id: str, transfer_id: str | None = None, *, user_id: str | None
+    ) -> OwnershipTransfer | None:
+        with self._session("select_project_transfer") as session:
+            project = session.get(SqlProject, (current_workspace_id(), project_id))
+            if project is None or user_id is None:
+                return None
+            if transfer_id is not None:
+                row = self._transfer_row(session, project_id, transfer_id)
+            else:
+                row = session.scalar(
+                    select(SqlProjectOwnershipTransfer)
+                    .where(
+                        SqlProjectOwnershipTransfer.workspace_id == current_workspace_id(),
+                        SqlProjectOwnershipTransfer.project_id == project_id,
+                        SqlProjectOwnershipTransfer.status == "offered",
+                    )
+                    .order_by(SqlProjectOwnershipTransfer.created_at.desc())
+                    .limit(1)
+                )
+            if row is None:
+                return None
+            if not (
+                same_user_id(row.from_user_id, user_id) or same_user_id(row.to_user_id, user_id)
+            ):
+                return None
+            open_now = self._offer_still_open(session, project, row, now_epoch())
+            if row.status == "offered" and not open_now:
+                if transfer_id is None:
+                    return None
+                return self._transfer_entity(row, status="expired")
+            return self._transfer_entity(row)
+
+    def list_open_transfers_for(self, *, user_id: str) -> builtins.list[OwnershipTransfer]:
+        with self._session("list_project_transfers_for_recipient") as session:
+            rows = session.scalars(
+                select(SqlProjectOwnershipTransfer)
+                .where(
+                    SqlProjectOwnershipTransfer.workspace_id == current_workspace_id(),
+                    func.lower(SqlProjectOwnershipTransfer.to_user_id) == user_id.lower(),
+                    SqlProjectOwnershipTransfer.status == "offered",
+                )
+                .order_by(SqlProjectOwnershipTransfer.created_at.desc())
+                .limit(50)
+            ).all()
+            now = now_epoch()
+            offers = []
+            for row in rows:
+                project = session.get(SqlProject, (current_workspace_id(), row.project_id))
+                if project is not None and self._offer_still_open(session, project, row, now):
+                    offers.append(self._transfer_entity(row))
+            return offers
+
+    def _resolve_open_offer(
+        self,
+        project_id: str,
+        transfer_id: str,
+        *,
+        user_id: str | None,
+        status: str,
+        operation: str,
+    ) -> OwnershipTransfer:
+        """Withdraw (by its maker, still the owner) or decline (by its recipient) an offer."""
+
+        def write(session: Session) -> OwnershipTransfer:
+            require_active_account(session, user_id)
+            project = self._lock_project(session, project_id)
+            row = self._transfer_row(session, project_id, transfer_id)
+            party = None
+            if row is not None:
+                party = row.from_user_id if status == "withdrawn" else row.to_user_id
+            if (
+                project is None
+                or row is None
+                or user_id is None
+                or project_role(session, project, user_id) is None
+                or not same_user_id(party, user_id)
+                or (status == "withdrawn" and project.user_id != user_id)
+            ):
+                raise OmnigentError("Ownership offer not found", code=ErrorCode.NOT_FOUND)
+            now = now_epoch()
+            if not self._offer_still_open(session, project, row, now):
+                raise OmnigentError(
+                    "This ownership offer is no longer open", code=ErrorCode.CONFLICT
+                )
+            row.status = status
+            row.resolved_at = now
+            row.resolved_by = user_id
+            session.flush()
+            return self._transfer_entity(row)
+
+        return run_write_transaction(self._session_immediate, operation, write)
+
+    def withdraw_transfer(
+        self, project_id: str, transfer_id: str, *, user_id: str | None
+    ) -> OwnershipTransfer:
+        return self._resolve_open_offer(
+            project_id,
+            transfer_id,
+            user_id=user_id,
+            status="withdrawn",
+            operation="withdraw_project_transfer",
+        )
+
+    def decline_transfer(
+        self, project_id: str, transfer_id: str, *, user_id: str | None
+    ) -> OwnershipTransfer:
+        return self._resolve_open_offer(
+            project_id,
+            transfer_id,
+            user_id=user_id,
+            status="declined",
+            operation="decline_project_transfer",
+        )
+
+    def accept_transfer(
+        self,
+        project_id: str,
+        transfer_id: str,
+        *,
+        user_id: str,
+        new_name: str | None = None,
+        clear_config_keys: Sequence[str] = (),
+        private_agent_ids: frozenset[str] = frozenset(),
+    ) -> tuple[Project, OwnershipTransfer, TransferHandover]:
+        chosen_name = new_name.strip() if new_name is not None else None
+        if chosen_name is not None and not chosen_name:
+            raise OmnigentError("The new name can't be blank", code=ErrorCode.INVALID_INPUT)
+
+        def write(session: Session) -> tuple[Project, OwnershipTransfer, TransferHandover]:
+            require_active_account(session, user_id)
+            project = self._lock_project(session, project_id)
+            row = self._transfer_row(session, project_id, transfer_id)
+            if (
+                project is None
+                or row is None
+                or project_role(session, project, user_id) is None
+                or not same_user_id(row.to_user_id, user_id)
+            ):
+                raise OmnigentError("Ownership offer not found", code=ErrorCode.NOT_FOUND)
+            now = now_epoch()
+            if not self._offer_still_open(session, project, row, now):
+                raise OmnigentError(
+                    "This ownership offer is no longer open", code=ErrorCode.CONFLICT
+                )
+            name = chosen_name or project.name
+            if self._name_taken(session, user_id=user_id, name=name, exclude_id=project_id):
+                raise OmnigentError(
+                    f"You already have a project named {name!r}; choose a new name to accept",
+                    code=ErrorCode.ALREADY_EXISTS,
+                )
+            old_owner = project.user_id
+            assert old_owner is not None  # An offer is only made on a signed-in owner's project.
+            renamed_from = project.name if name != project.name else None
+            project.name = name
+            project.user_id = user_id
+            for share in matching_shares(session, current_workspace_id(), project_id, user_id):
+                session.delete(share)
+            for share in matching_shares(session, current_workspace_id(), project_id, old_owner):
+                session.delete(share)
+            session.flush()
+            if row.old_owner_role == "manager":
+                session.add(
+                    SqlProjectShare(
+                        workspace_id=current_workspace_id(),
+                        project_id=project_id,
+                        user_id=old_owner,
+                        created_at=now,
+                        created_by=user_id,
+                        role="manager",
+                    )
+                )
+            config = _decode_config(project.config)
+            for key in clear_config_keys:
+                if key not in _SERVER_CONFIG_KEYS:
+                    config.pop(key, None)
+            approvers = [
+                entry
+                for entry in config.get(APPROVERS_CONFIG_KEY) or []
+                if isinstance(entry, str) and not same_user_id(entry.strip(), old_owner)
+            ]
+            if row.keep_old_owner_approver:
+                approvers.append(old_owner)
+            if approvers:
+                config[APPROVERS_CONFIG_KEY] = approvers
+            else:
+                config.pop(APPROVERS_CONFIG_KEY, None)
+            retired_sessions: builtins.list[str] = []
+            current_main = project.main_session_id or project.legacy_orchestrator_session_id
+            if current_main is not None:
+                retired_sessions.append(current_main)
+                # Messages addressed to the old Lead reach the new owner's Lead.
+                retired = [r for r in _retired_ids(project.config) if r != current_main]
+                retired.append(current_main)
+                config = _with_retired(config, retired)
+            project.main_session_id = None
+            project.legacy_orchestrator_session_id = None
+            project.config = _encode_config(config)
+            project.updated_at = now
+            role_agents: builtins.list[str] = []
+            for identity in self._identity_rows(session, project_id):
+                if identity.active_session_id:
+                    retired_sessions.append(identity.active_session_id)
+                    identity.active_session_id = None
+                if identity.project_agent_id:
+                    role_agents.append(identity.project_agent_id)
+                    identity.project_agent_id = None
+                if identity.agent_id in private_agent_ids:
+                    identity.agent_id = None
+            row.status = "accepted"
+            row.resolved_at = now
+            row.resolved_by = user_id
+            row.summary = {
+                "renamed_from": renamed_from,
+                "old_owner_role": row.old_owner_role,
+                "cleared_config_keys": sorted(set(clear_config_keys)),
+                "retired_session_ids": retired_sessions,
+                "role_agent_ids": role_agents,
+                "cleared_private_agent_ids": sorted(private_agent_ids),
+            }
+            session.flush()
+            invalidate_after_commit(session, project_id)
+            return (
+                _to_entity(project),
+                self._transfer_entity(row),
+                TransferHandover(
+                    old_owner=old_owner,
+                    retired_session_ids=tuple(retired_sessions),
+                    role_agent_ids=tuple(role_agents),
+                ),
+            )
+
+        return run_write_transaction(self._session_immediate, "accept_project_transfer", write)
+
+    def record_transfer_handover(
+        self, project_id: str, transfer_id: str, summary: Mapping[str, Any]
+    ) -> None:
+        def write(session: Session) -> None:
+            row = self._transfer_row(session, project_id, transfer_id)
+            if row is None or row.status != "accepted":
+                return
+            row.summary = {**(row.summary or {}), **summary}
+            session.flush()
+
+        run_write_transaction(self._session_immediate, "record_project_transfer_handover", write)
 
     # -- Identities --
 
