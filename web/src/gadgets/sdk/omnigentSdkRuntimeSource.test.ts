@@ -652,6 +652,79 @@ describe("omnigent SDK runtime", () => {
       expect(listRequests()).toHaveLength(requestsAtDispose);
     });
 
+    it("marks watch reads so the host can tell them from one-shot reads", async () => {
+      client.data.collection("cards").watch(() => undefined);
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "data.v1.list", watch: true });
+      void client.data
+        .collection("cards")
+        .list({})
+        .catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastFrameMessage(hostPort)).not.toHaveProperty("watch");
+    });
+
+    describe("with a page cached by an earlier frame", () => {
+      const cachedContext: GadgetInitContext = {
+        ...CONTEXT,
+        cachedReads: [
+          {
+            method: "data.v1.list",
+            params: { collection: "cards", limit: 100 },
+            result: { items: [{ id: "c1" }], nextCursor: "n1" },
+          },
+        ],
+      };
+      beforeEach(async () => {
+        const runtime = loadRuntime();
+        ({ client, hostPort } = await connected(runtime, cachedContext));
+      });
+
+      it("shows it as a cached, still loading snapshot, then replaces it with the fresh read", async () => {
+        client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: true,
+          result: { items: [{ id: "c2" }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(snapshots[0]).toEqual({
+          status: "loading",
+          items: [{ id: "c1" }],
+          nextCursor: "n1",
+          updatedAt: null,
+          error: null,
+          cached: true,
+        });
+        expect(snapshots[1]).toMatchObject({ status: "live", items: [{ id: "c2" }] });
+        expect(snapshots[1]).not.toHaveProperty("cached");
+        expect(listRequests()).toHaveLength(1);
+      });
+
+      it("does not show the cached items as valid when the fresh read fails", async () => {
+        client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: false,
+          error: { code: "PERMISSION_DENIED", message: "no" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(snapshots[1]).toMatchObject({ status: "stale", items: [], nextCursor: null });
+        expect(snapshots[1]).not.toHaveProperty("cached");
+      });
+
+      it("matches only the same collection and limit", () => {
+        client.data.collection("notes").watch((snapshot) => snapshots.push(snapshot));
+        client.data
+          .collection("cards")
+          .watch((snapshot) => snapshots.push(snapshot), { limit: 10 });
+
+        expect(snapshots.map((snapshot) => snapshot.items)).toEqual([[], []]);
+        expect(snapshots.every((snapshot) => !("cached" in snapshot))).toBe(true);
+      });
+    });
+
     it("follows the viewer's action progress, and reads it again at once on refresh", async () => {
       const progressRequests = () =>
         (hostPort.peer?.posted ?? []).filter(

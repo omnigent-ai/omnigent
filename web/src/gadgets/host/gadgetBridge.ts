@@ -4,9 +4,11 @@
 // this only refuses what it can refuse early and never widens what the server allows.
 
 import { GadgetApiError } from "../api/gadgetApi";
+import type { GadgetWatchCache, GadgetWatchCacheContext } from "./gadgetWatchCache";
 import type {
   GadgetCapability,
   GadgetErrorCode,
+  GadgetCachedRead,
   GadgetInitContext,
   GadgetMethod,
   GadgetNavigationDisplay,
@@ -19,6 +21,7 @@ import type {
 } from "../sdk/gadgetProtocol";
 import {
   GADGET_LIMITS,
+  GADGET_MUTATING_METHODS,
   GADGET_METHOD_CAPABILITY,
   GADGET_NAVIGATION_DISPLAYS,
   GADGET_PROTOCOL_VERSION,
@@ -101,6 +104,11 @@ export interface StartGadgetBridgeOptions {
     items: GadgetViewerSession[];
     nextCursor: string | null;
   } | null>;
+  /**
+   * Keeps what the frame's watches read for a later frame, and forgets it when the frame writes
+   * data or a fresh read fails. `context` names everything a later frame must match.
+   */
+  watchCache?: { cache: GadgetWatchCache; context: GadgetWatchCacheContext };
   onRevisionChanged?: () => void;
   onClosed?: (reason: GadgetBridgeCloseReason) => void;
   now?: () => number;
@@ -576,6 +584,22 @@ export function toWireError(error: unknown): GadgetWireError {
   return { code: "INTERNAL", message: "The request failed." };
 }
 
+function isKeptWatchRead(
+  message: GadgetRequestMessage,
+  rpcParams: Record<string, unknown>,
+): boolean {
+  return (
+    message.method === "data.v1.list" && message.watch === true && rpcParams.cursor === undefined
+  );
+}
+
+function keptParams(rpcParams: Record<string, unknown>): GadgetCachedRead["params"] {
+  return {
+    collection: rpcParams.collection as string,
+    ...(rpcParams.limit === undefined ? {} : { limit: rpcParams.limit as number }),
+  };
+}
+
 export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBridge {
   const {
     port,
@@ -586,6 +610,7 @@ export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBrid
     actionProgress,
     onSelection,
     listSessions,
+    watchCache,
     onRevisionChanged,
     onClosed,
   } = options;
@@ -664,6 +689,8 @@ export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBrid
 
   async function run(message: GadgetRequestMessage, controller: AbortController): Promise<void> {
     const timer = setTimeout(() => controller.abort(), message.deadlineMs);
+    let mutated = false;
+    let keptRead: Pick<GadgetCachedRead, "method" | "params"> | null = null;
     // Whether this call still owns its ID: cancelling it frees the ID for a new call.
     const stillCurrent = () => inFlight.get(message.id) === controller;
     try {
@@ -753,21 +780,34 @@ export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBrid
       if (controller.signal.aborted) {
         throw new BridgeError("CANCELLED", "The call was cancelled.");
       }
+      // Only a watch's first page is kept; any write may change what the kept pages hold.
+      const keeping = watchCache && isKeptWatchRead(message, rpcParams) ? watchCache : null;
+      mutated = watchCache !== undefined && GADGET_MUTATING_METHODS.has(message.method);
+      if (mutated) watchCache?.cache.invalidateGadget(watchCache.context);
+      const token = keeping ? keeping.cache.begin(keeping.context) : "";
+      keptRead = keeping ? { method: "data.v1.list", params: keptParams(rpcParams) } : null;
       const result = await callRpc(message.method, rpcParams, controller.signal);
       if (!stillCurrent()) {
         return;
+      }
+      const sdkResult = toSdkResult(message.method, result);
+      if (keeping && keptRead) {
+        const page = sdkResult as GadgetCachedRead["result"];
+        keeping.cache.store(keeping.context, { ...keptRead, result: page }, token);
       }
       respond({
         v: GADGET_PROTOCOL_VERSION,
         kind: "response",
         id: message.id,
         ok: true,
-        result: toSdkResult(message.method, result),
+        result: sdkResult,
       });
     } catch (error) {
       if (!stillCurrent()) {
         return;
       }
+      // A failed fresh read leaves nothing to show for it later.
+      if (keptRead) watchCache?.cache.drop(watchCache.context, keptRead);
       const wireError =
         controller.signal.aborted && !(error instanceof BridgeError)
           ? {
@@ -782,6 +822,8 @@ export function startGadgetBridge(options: StartGadgetBridgeOptions): GadgetBrid
       }
     } finally {
       clearTimeout(timer);
+      // A write may have been applied even when it failed or timed out.
+      if (mutated) watchCache?.cache.invalidateGadget(watchCache.context);
       // A cancelled call's ID can be reused by a new one: leave that one's entry alone.
       if (stillCurrent()) inFlight.delete(message.id);
     }

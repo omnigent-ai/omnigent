@@ -31,6 +31,7 @@ import type {
   GadgetSelection,
 } from "./gadgetBridge";
 import { BridgeError, startGadgetBridge } from "./gadgetBridge";
+import { gadgetWatchCache } from "./gadgetWatchCache";
 import {
   composeGadgetContextPrompt,
   gadgetBoardNewSessionUrl,
@@ -445,10 +446,27 @@ export function GadgetFrame({
         colorScheme: latest.colorScheme === "dark" ? "dark" : "light",
         ...(preview ? { preview: true } : {}),
       };
+      // A preview's data is in memory and a different one each time, so it is never kept.
+      const watchCache = preview
+        ? undefined
+        : {
+            cache: gadgetWatchCache,
+            context: {
+              origin: window.location.origin,
+              viewerId: context.viewer.id,
+              appId: context.app.id,
+              revisionId: context.revisionId,
+              capabilities: context.capabilities,
+              permissions: context.permissions,
+              sessionId: latest.sessionId ?? null,
+            },
+          };
+      const cachedReads = watchCache?.cache.readsFor(watchCache.context) ?? [];
       const channel = new MessageChannel();
       bridgeRef.current = startGadgetBridge({
         port: channel.port1,
-        context,
+        context: cachedReads.length > 0 ? { ...context, cachedReads } : context,
+        watchCache,
         callRpc: (method: GadgetMethod, params: Record<string, unknown>, signal: AbortSignal) =>
           preview
             ? previewRpc(method, params)

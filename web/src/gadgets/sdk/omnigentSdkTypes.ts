@@ -77,6 +77,12 @@ export interface OmnigentWatchSnapshot<T extends JsonValue = JsonValue> {
   /** Time of the last successful read (ISO 8601), or null before the first one. */
   updatedAt: string | null;
   error: OmnigentError | null;
+  /**
+   * Present and true when `items` is the page an earlier load of this app read, shown before
+   * this watch's first read finishes. `status` is still `loading` then and `updatedAt` is null;
+   * treat it as a preview, not as the current data.
+   */
+  cached?: boolean;
 }
 
 export interface OmnigentWatchOptions {

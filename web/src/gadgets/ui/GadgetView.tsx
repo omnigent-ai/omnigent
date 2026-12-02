@@ -19,6 +19,10 @@ import { gadgetErrorMessage, useGadgetNavigate } from "./gadgetNavigation";
 import { GADGETS_KEY } from "./gadgetQueries";
 import { useGadgetComments } from "./useGadgetComments";
 
+// A gadget's frame is recreated when the viewer leaves and returns, so its published content
+// stays cached well past the default 5 minutes. It is keyed by revision, and a publish loads again.
+const GADGET_CONTENT_GC_TIME_MS = 30 * 60 * 1000;
+
 function permissionsKey({ permissions }: Gadget): string {
   return [permissions.read, permissions.write_data, permissions.publish, permissions.manage]
     .map(Number)
@@ -68,6 +72,7 @@ function PublishedGadget({
     queryKey: gadgetContentKey(gadget, revision),
     queryFn: ({ signal }) => getGadgetContent(gadget.id, signal),
     staleTime: Infinity,
+    gcTime: GADGET_CONTENT_GC_TIME_MS,
     placeholderData: previousRevisionOfSameGadget(gadget),
   });
   const [revisionChanged, setRevisionChanged] = useState(false);

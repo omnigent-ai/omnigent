@@ -1,0 +1,130 @@
+import { describe, expect, it } from "vitest";
+
+import type { GadgetCachedRead } from "../sdk/gadgetProtocol";
+import type { GadgetWatchCacheContext } from "./gadgetWatchCache";
+import { createGadgetWatchCache } from "./gadgetWatchCache";
+
+const CONTEXT: GadgetWatchCacheContext = {
+  origin: "https://omnigent.example.com",
+  viewerId: "1001",
+  appId: "app-1",
+  revisionId: "rev-1",
+  capabilities: ["data.read", "data.write"],
+  permissions: { writeData: true, publish: false },
+  sessionId: "session-1",
+};
+
+const read = (collection = "cards", limit = 100, items: unknown[] = []): GadgetCachedRead => ({
+  method: "data.v1.list",
+  params: { collection, limit },
+  result: { items, nextCursor: null },
+});
+
+function stored(cache: ReturnType<typeof createGadgetWatchCache>, entry: GadgetCachedRead) {
+  cache.store(CONTEXT, entry, cache.begin(CONTEXT));
+}
+
+describe("gadget watch cache", () => {
+  it("hands a read back only to the context that made it", () => {
+    const cache = createGadgetWatchCache();
+    stored(cache, read());
+
+    expect(cache.readsFor(CONTEXT)).toEqual([read()]);
+    const others: Partial<GadgetWatchCacheContext>[] = [
+      { sessionId: "session-2" },
+      { sessionId: null },
+      { viewerId: "1002" },
+      { revisionId: "rev-2" },
+      { appId: "app-2" },
+      { origin: "https://other.example.com" },
+      { capabilities: ["data.read"] },
+      { permissions: { writeData: false, publish: false } },
+    ];
+    for (const other of others) {
+      expect(cache.readsFor({ ...CONTEXT, ...other })).toEqual([]);
+    }
+  });
+
+  it("keeps reads with different params apart and replaces a read with the same params", () => {
+    const cache = createGadgetWatchCache();
+    stored(cache, read("cards", 100, [1]));
+    stored(cache, read("cards", 50, [2]));
+    stored(cache, read("notes", 100, [3]));
+    stored(cache, read("cards", 100, [4]));
+
+    expect(cache.readsFor(CONTEXT).map((entry) => entry.result.items)).toEqual([[2], [3], [4]]);
+  });
+
+  it("drops reads older than the lifetime", () => {
+    let time = 0;
+    const cache = createGadgetWatchCache({ ttlMs: 1_000 }, () => time);
+    stored(cache, read());
+    time = 999;
+    expect(cache.readsFor(CONTEXT)).toHaveLength(1);
+    time = 1_000;
+    expect(cache.readsFor(CONTEXT)).toEqual([]);
+    expect(cache.size().entries).toBe(0);
+  });
+
+  it("evicts the least recently used read past the per-gadget cap", () => {
+    const cache = createGadgetWatchCache({ maxEntriesPerGadget: 2 });
+    stored(cache, read("a"));
+    stored(cache, read("b"));
+    cache.readsFor(CONTEXT);
+    stored(cache, read("c"));
+
+    expect(cache.readsFor(CONTEXT).map((entry) => entry.params.collection)).toEqual(["b", "c"]);
+  });
+
+  it("keeps the total under the byte cap, dropping the oldest, and refuses one oversized read", () => {
+    const big = (name: string) => read(name, 100, ["x".repeat(400)]);
+    const cache = createGadgetWatchCache({ maxBytes: 1_100 });
+    stored(cache, big("a"));
+    stored(cache, big("b"));
+    stored(cache, big("c"));
+    expect(cache.size().bytes).toBeLessThanOrEqual(1_100);
+    expect(cache.readsFor(CONTEXT).map((entry) => entry.params.collection)).toEqual(["b", "c"]);
+
+    stored(cache, read("huge", 100, ["y".repeat(2_000)]));
+    expect(cache.readsFor(CONTEXT).map((entry) => entry.params.collection)).toEqual(["b", "c"]);
+  });
+
+  it("forgets one read, or all of a gadget's reads for the viewer in every context", () => {
+    const cache = createGadgetWatchCache();
+    const elsewhere = { ...CONTEXT, sessionId: "session-2" };
+    stored(cache, read("a"));
+    stored(cache, read("b"));
+    cache.store(elsewhere, read("a"), cache.begin(elsewhere));
+    const otherViewer = { ...CONTEXT, viewerId: "1002" };
+    cache.store(otherViewer, read("a"), cache.begin(otherViewer));
+
+    cache.drop(CONTEXT, read("a"));
+    expect(cache.readsFor(CONTEXT).map((entry) => entry.params.collection)).toEqual(["b"]);
+
+    cache.invalidateGadget(CONTEXT);
+    expect(cache.readsFor(CONTEXT)).toEqual([]);
+    expect(cache.readsFor(elsewhere)).toEqual([]);
+    expect(cache.readsFor(otherViewer)).toHaveLength(1);
+  });
+
+  it("ignores a read that started before the gadget was invalidated or the cache cleared", () => {
+    const cache = createGadgetWatchCache();
+    const beforeWrite = cache.begin(CONTEXT);
+    cache.invalidateGadget(CONTEXT);
+    cache.store(CONTEXT, read(), beforeWrite);
+    expect(cache.readsFor(CONTEXT)).toEqual([]);
+
+    const beforeClear = cache.begin(CONTEXT);
+    cache.clear();
+    cache.store(CONTEXT, read(), beforeClear);
+    expect(cache.size()).toEqual({ entries: 0, bytes: 0 });
+  });
+
+  it("empties on clear", () => {
+    const cache = createGadgetWatchCache();
+    stored(cache, read());
+    cache.clear();
+    expect(cache.readsFor(CONTEXT)).toEqual([]);
+    expect(cache.size()).toEqual({ entries: 0, bytes: 0 });
+  });
+});

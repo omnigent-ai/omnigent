@@ -1,0 +1,186 @@
+// Keeps the first page each watch of a gadget read, so a frame created again for the same
+// gadget in the same context (the viewer left its tab or session and came back) can show it at
+// once while its own reads run. Lives in the host: the frame is opaque-origin and destroyed.
+import type { GadgetCachedRead } from "../sdk/gadgetProtocol";
+import { serializedByteLength } from "../sdk/gadgetProtocol";
+
+export const GADGET_WATCH_CACHE_TTL_MS = 30 * 60 * 1000;
+export const GADGET_WATCH_CACHE_MAX_ENTRIES_PER_GADGET = 50;
+export const GADGET_WATCH_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+
+/** Everything a cached read must match: another value in any field is a different context. */
+export interface GadgetWatchCacheContext {
+  /** The server the app talks to. */
+  origin: string;
+  viewerId: string;
+  appId: string;
+  revisionId: string;
+  capabilities: readonly string[];
+  permissions: { writeData: boolean; writeOwnData?: boolean; publish: boolean };
+  /** The session the frame is bound to, or null for the viewer's own gadget session. */
+  sessionId: string | null;
+}
+
+export interface GadgetWatchCacheLimits {
+  ttlMs: number;
+  maxEntriesPerGadget: number;
+  maxBytes: number;
+}
+
+interface Entry {
+  gadgetKey: string;
+  contextKey: string;
+  read: GadgetCachedRead;
+  bytes: number;
+  storedAt: number;
+}
+
+function gadgetKeyOf(context: GadgetWatchCacheContext): string {
+  return JSON.stringify([context.origin, context.viewerId, context.appId]);
+}
+
+function contextKeyOf(context: GadgetWatchCacheContext): string {
+  return JSON.stringify([
+    context.origin,
+    context.viewerId,
+    context.appId,
+    context.revisionId,
+    [...context.capabilities].sort(),
+    [
+      context.permissions.writeData,
+      context.permissions.writeOwnData ?? null,
+      context.permissions.publish,
+    ],
+    context.sessionId,
+  ]);
+}
+
+function paramsKeyOf(method: string, params: Record<string, unknown>): string {
+  return JSON.stringify([
+    method,
+    Object.keys(params)
+      .sort()
+      .map((key) => [key, params[key]]),
+  ]);
+}
+
+export interface GadgetWatchCache {
+  /** The reads kept for this exact context, still within their lifetime. */
+  readsFor: (context: GadgetWatchCacheContext) => GadgetCachedRead[];
+  /** Starts a read: pass the token to `store`, which drops it if the gadget changed meanwhile. */
+  begin: (context: GadgetWatchCacheContext) => string;
+  store: (context: GadgetWatchCacheContext, read: GadgetCachedRead, token: string) => void;
+  /** Forgets one read, for example after its fresh read failed. */
+  drop: (
+    context: GadgetWatchCacheContext,
+    read: Pick<GadgetCachedRead, "method" | "params">,
+  ) => void;
+  /** Forgets everything kept for this gadget and viewer, in every context. */
+  invalidateGadget: (context: GadgetWatchCacheContext) => void;
+  clear: () => void;
+  size: () => { entries: number; bytes: number };
+}
+
+export function createGadgetWatchCache(
+  limits: Partial<GadgetWatchCacheLimits> = {},
+  now: () => number = Date.now,
+): GadgetWatchCache {
+  const { ttlMs, maxEntriesPerGadget, maxBytes } = {
+    ttlMs: GADGET_WATCH_CACHE_TTL_MS,
+    maxEntriesPerGadget: GADGET_WATCH_CACHE_MAX_ENTRIES_PER_GADGET,
+    maxBytes: GADGET_WATCH_CACHE_MAX_BYTES,
+    ...limits,
+  };
+  // Map order is recency: the first entry is the least recently used.
+  const entries = new Map<string, Entry>();
+  const generations = new Map<string, number>();
+  let epoch = 0;
+  let totalBytes = 0;
+
+  const fullKey = (
+    context: GadgetWatchCacheContext,
+    method: string,
+    params: Record<string, unknown>,
+  ) => `${contextKeyOf(context)}\u0000${paramsKeyOf(method, params)}`;
+
+  function remove(key: string): void {
+    const entry = entries.get(key);
+    if (entry) {
+      totalBytes -= entry.bytes;
+      entries.delete(key);
+    }
+  }
+
+  function expired(entry: Entry): boolean {
+    return now() - entry.storedAt >= ttlMs;
+  }
+
+  function evict(gadgetKey: string): void {
+    let ofGadget = [...entries].filter(([, entry]) => entry.gadgetKey === gadgetKey);
+    while (ofGadget.length > maxEntriesPerGadget) {
+      remove(ofGadget[0][0]);
+      ofGadget = ofGadget.slice(1);
+    }
+    while (totalBytes > maxBytes && entries.size > 0) {
+      remove(entries.keys().next().value as string);
+    }
+  }
+
+  return {
+    readsFor(context) {
+      const contextKey = contextKeyOf(context);
+      const reads: GadgetCachedRead[] = [];
+      for (const [key, entry] of [...entries]) {
+        if (entry.contextKey !== contextKey) continue;
+        if (expired(entry)) {
+          remove(key);
+          continue;
+        }
+        // Reading it counts as use.
+        entries.delete(key);
+        entries.set(key, entry);
+        reads.push(entry.read);
+      }
+      return reads;
+    },
+    begin(context) {
+      return `${epoch}:${generations.get(gadgetKeyOf(context)) ?? 0}`;
+    },
+    store(context, read, token) {
+      const gadgetKey = gadgetKeyOf(context);
+      if (`${epoch}:${generations.get(gadgetKey) ?? 0}` !== token) return;
+      const bytes = serializedByteLength(read);
+      if (bytes === undefined || bytes > maxBytes) return;
+      const key = fullKey(context, read.method, read.params);
+      remove(key);
+      entries.set(key, {
+        gadgetKey,
+        contextKey: contextKeyOf(context),
+        read,
+        bytes,
+        storedAt: now(),
+      });
+      totalBytes += bytes;
+      evict(gadgetKey);
+    },
+    drop(context, read) {
+      remove(fullKey(context, read.method, read.params));
+    },
+    invalidateGadget(context) {
+      const gadgetKey = gadgetKeyOf(context);
+      generations.set(gadgetKey, (generations.get(gadgetKey) ?? 0) + 1);
+      for (const [key, entry] of [...entries]) {
+        if (entry.gadgetKey === gadgetKey) remove(key);
+      }
+    },
+    clear() {
+      epoch += 1;
+      entries.clear();
+      totalBytes = 0;
+    },
+    size: () => ({ entries: entries.size, bytes: totalBytes }),
+  };
+}
+
+/** The app-wide cache. A sign-out or server switch reloads the page, which empties it. */
+export const gadgetWatchCache = createGadgetWatchCache();

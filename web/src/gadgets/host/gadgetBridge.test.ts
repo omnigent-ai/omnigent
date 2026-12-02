@@ -12,6 +12,7 @@ import { BridgeError, startGadgetBridge } from "./gadgetBridge";
 import { GadgetApiError } from "../api/gadgetApi";
 import type { GadgetInitContext } from "../sdk/gadgetProtocol";
 import { GADGET_LIMITS } from "../sdk/gadgetProtocol";
+import { createGadgetWatchCache } from "./gadgetWatchCache";
 
 type Listener = (event: MessageEvent) => void;
 
@@ -808,5 +809,92 @@ describe("startGadgetBridge", () => {
     expect(
       port.posted.filter((message) => (message as { kind?: string }).kind === "event"),
     ).toHaveLength(2);
+  });
+
+  describe("watch cache", () => {
+    const listPage = { items: [serverDocument], next_cursor: null };
+    const watchList = (id: string, extra: Record<string, unknown> = {}) => ({
+      ...request(id, "data.v1.list", { collection: "cards", limit: 100, ...extra }),
+      watch: true,
+    });
+    const cacheContext = {
+      origin: "https://omnigent.example.com",
+      viewerId: "1001",
+      appId: "app-1",
+      revisionId: "rev-1",
+      capabilities: ["data.read", "data.write"],
+      permissions: { writeData: true, publish: false },
+      sessionId: null,
+    };
+    const keptPage = {
+      method: "data.v1.list",
+      params: { collection: "cards", limit: 100 },
+      result: { items: [sdkDocument], nextCursor: null },
+    };
+
+    it("keeps a watch's first page and nothing a one-shot read returns", async () => {
+      const cache = createGadgetWatchCache();
+      const callRpc = vi.fn<CallRpc>().mockResolvedValue(listPage);
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(request("r1", "data.v1.list", { collection: "cards", limit: 100 }));
+      await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+
+      port.fromFrame(watchList("r2", { cursor: "next" }));
+      await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+
+      port.fromFrame(watchList("r3"));
+      await waitFor(() => expect(port.responseFor("r3")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([keptPage]);
+    });
+
+    it("drops the kept page when the fresh read fails", async () => {
+      const cache = createGadgetWatchCache();
+      const callRpc = vi
+        .fn<CallRpc>()
+        .mockResolvedValueOnce(listPage)
+        .mockRejectedValueOnce(
+          new GadgetApiError({ status: 403, code: "PERMISSION_DENIED", message: "no access" }),
+        );
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(watchList("r1"));
+      await waitFor(() => expect(cache.readsFor(cacheContext)).toHaveLength(1));
+      port.fromFrame(watchList("r2"));
+      await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: false }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+    });
+
+    it("forgets the gadget's kept pages on a write, even a failed one, and ignores a read racing it", async () => {
+      const cache = createGadgetWatchCache();
+      cache.store(cacheContext, keptPage as never, cache.begin(cacheContext));
+      let finishList: (page: unknown) => void = () => undefined;
+      const callRpc = vi
+        .fn<CallRpc>()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishList = resolve;
+            }),
+        )
+        .mockRejectedValueOnce(
+          new GadgetApiError({ status: 409, code: "CONFLICT", message: "conflict" }),
+        );
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(watchList("r1"));
+      await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(1));
+      port.fromFrame(
+        request("r2", "data.v1.create", { collection: "cards", value: {}, operationId: "op-1" }),
+      );
+      await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: false }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+
+      finishList(listPage);
+      await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+    });
   });
 });
