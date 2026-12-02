@@ -6,8 +6,6 @@ import os
 import subprocess
 import sys
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +29,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
+from tests._helpers.statements import recorded_statements
 from tests.db.test_migration_beta_factory_tables import _imported_modules
 from tests.factory.conftest import FakeClock
 
@@ -43,23 +42,6 @@ def _pages(fetch: Any) -> list[list[Any]]:
         if page.next_cursor is None:
             return pages
         cursor = page.next_cursor
-
-
-@contextmanager
-def _statements(engines: list[sa.Engine]) -> Iterator[list[str]]:
-    """Record the SQL each engine runs inside the ``with`` block."""
-    statements: list[str] = []
-
-    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        statements.append(statement)
-
-    for engine in engines:
-        sa.event.listen(engine, "before_cursor_execute", record)
-    try:
-        yield statements
-    finally:
-        for engine in engines:
-            sa.event.remove(engine, "before_cursor_execute", record)
 
 
 def test_documents_replace_by_key_and_list_in_key_order(
@@ -223,7 +205,7 @@ def test_a_closed_gate_drops_every_call_without_a_query(
     store.put_doc(project, "note", "k", {"v": 1})
     store.append_events(project, "usage", [{"v": 1}])
     closed.update({project, USER_SCOPE})
-    with _statements([store._engine, get_or_create_engine(db_uri)]) as statements:
+    with recorded_statements(engines=[store._engine, get_or_create_engine(db_uri)]) as statements:
         assert store.put_doc(project, "note", "k2", {"v": 1}) is False
         assert store.put_doc(USER_SCOPE, "note", "user-hash:k", {"v": 1}) is False
         assert store.get_doc(project, "note", "k") is None
@@ -285,7 +267,7 @@ def test_every_scan_is_limited(
 ) -> None:
     day = day_of(clock.now)
     store.get_doc(project, "note", "warm-up")
-    with _statements([store._engine]) as statements:
+    with recorded_statements(engines=[store._engine]) as statements:
         store.list_docs(project, "note", prefix="a")
         store.read_events(project, "usage", first_day=day, last_day=day)
     selects = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
