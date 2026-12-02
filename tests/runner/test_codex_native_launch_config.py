@@ -152,13 +152,6 @@ async def test_role_relaunch_checks_the_persisted_mode(harness: str, forbidden: 
         assert config.terminal_launch_args == role_permission_args(harness, None)
 
 
-@pytest.mark.asyncio
-async def test_legacy_claude_does_not_launch_without_role_metadata() -> None:
-    client = _Client(_Resp(503, None))
-    with pytest.raises(OmnigentError, match="returned 503"):
-        await _orchestration._load_legacy_claude_launch_metadata(client, "role-session")
-
-
 def _init_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Build current wire metadata with explicit defaults for optional fields."""
     return {

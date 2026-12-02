@@ -759,15 +759,27 @@ def test_claude_launch_permission_mode_logs_only_known_values(
     assert claude_launch_permission_mode(args) == expected
 
 
+@pytest.mark.parametrize("role", [False, True], ids=["ordinary", "role"])
 async def test_claude_launch_metadata_log_includes_permission_mode(
     caplog: pytest.LogCaptureFixture,
+    role: bool,
 ) -> None:
     import logging
+
+    import httpx
 
     from omnigent.runner.session_init_protocol import (
         SESSION_INIT_PROTOCOL_VERSION,
         RunnerSessionInitEnvelope,
     )
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    mode = "plan" if role else "auto"
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(503)
 
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
@@ -777,24 +789,31 @@ async def test_claude_launch_metadata_log_includes_permission_mode(
         snapshot={
             "created_at": 0,
             "updated_at": 0,
-            "terminal_launch_args": ["--permission-mode", "auto"],
+            "terminal_launch_args": ["--permission-mode", mode],
+            "labels": {PROJECT_IDENTITY_LABEL_KEY: "reviewer"} if role else {},
         },
     )
 
     with caplog.at_level(logging.INFO, logger="omnigent.runner.app"):
-        await _load_claude_launch_metadata(
-            server_client=None,  # type: ignore[arg-type]
-            session_id="conv_auto",
-            session_init=envelope,
-        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://runner"
+        ) as client:
+            metadata = await _load_claude_launch_metadata(
+                server_client=client,
+                session_id="conv_auto",
+                session_init=envelope,
+            )
+
+    assert not requests
+    assert metadata.terminal_launch_args == ["--permission-mode", mode]
 
     record = next(
         record
         for record in caplog.records
         if getattr(record, "event_name", None) == "claude_launch_config_loaded"
     )
-    assert "permission_mode=auto" in record.getMessage()
-    assert record.attributes == {"permission_mode": "auto"}
+    assert f"permission_mode={mode}" in record.getMessage()
+    assert record.attributes == {"permission_mode": mode}
 
 
 async def test_claude_launch_metadata_log_excludes_unknown_permission_mode(
