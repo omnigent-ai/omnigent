@@ -60,10 +60,21 @@ SESSION_OVERRIDE_KEYS = _STRING_OVERRIDES | {
     "permission_mode",
     "terminal_launch_args",
 }
-#: Keys that choose what runs with the owner's credentials, so only the owner sets them.
-#: Owner-only rules compare ``projects.user_id``, never a level: a Manager holds MANAGE too.
+#: Keys that choose which code, host and MCP credentials run as the owner, so only the
+#: owner sets them; others may set the rest (model, effort, cost and routing). Owner-only
+#: rules compare ``projects.user_id``, never a level: a Manager holds MANAGE too.
 OWNER_ONLY_OVERRIDE_KEYS = frozenset(
-    {"agent_id", "harness", "permission_mode", "terminal_launch_args"}
+    {
+        "agent_id",
+        "harness",
+        "permission_mode",
+        "terminal_launch_args",
+        "host_id",
+        "workspace",
+        "base_branch",
+        "use_worktree",
+        "mcp_services",
+    }
 )
 _RESERVED_NAMES = frozenset({"lead", "orchestrator"})
 
