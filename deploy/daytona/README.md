@@ -154,6 +154,7 @@ sandbox:
     cpu: 4                   # vCPUs; default: 2
     memory: 8                # GiB; default: 4
     disk: 20                 # GiB; default: Daytona's own
+    auto_stop_minutes: 60    # idle minutes; default: never auto-stop
     auto_delete_interval: 60 # minutes; default: never auto-delete
 ```
 
@@ -164,14 +165,24 @@ starves — the cgroup hits its memory ceiling continuously, containers
 the tests start cannot get memory, and specs fail with no `oom_kill`
 to point at.
 
+`auto_stop_minutes` lets Daytona stop a sandbox that has been idle for
+that many minutes; the next message resumes it in place with its
+workspace. The server pushes the idle timer back every 10 minutes
+(`OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S`) while the agent works and until
+the runner's idle timeout runs out (`runner.idle_timeout_s` in
+`sandbox.host_config`, one hour by default), so the value must be at
+least twice that interval: 20 minutes by default. A changed value applies
+to new sandboxes; `0` or unset keeps idle auto-stop disabled and also
+turns it off on running sandboxes at their next keepalive.
+
 `auto_delete_interval` makes Daytona delete a sandbox that has stayed
 stopped for that many minutes (`0` deletes on stop). It does not stop a
 running sandbox or clean it up after a failed delete request.
 
-With `sandbox.stop_on_archive: true`, archived sandboxes can expire too.
-Resuming after expiry creates a fresh workspace, losing uncommitted changes.
-Sizing and auto-delete settings apply only to new sandboxes; resumed sandboxes
-keep the settings they were created with.
+With `sandbox.stop_on_archive: true` or `auto_stop_minutes`, stopped
+sandboxes can expire too. Resuming after expiry creates a fresh workspace,
+losing uncommitted changes. Sizing and auto-delete settings apply only to new
+sandboxes; resumed sandboxes keep the settings they were created with.
 
 A top-level `sandbox.host_config:` (provider-agnostic) holds verbatim
 in-sandbox `~/.omnigent/config.yaml` content — e.g. a `providers:`
@@ -319,7 +330,8 @@ it.
 - **No platform lifetime cap.** Unlike Modal's 24-hour limit, Daytona
   sandboxes run until deleted. Omnigent disables Daytona's 15-minute
   idle auto-stop at provision time (a session host must survive gaps
-  between turns), and deletes the sandbox when its session is deleted.
+  between turns) unless [`auto_stop_minutes`](#server-managed-sandboxes)
+  sets a longer one, and deletes the sandbox when its session is deleted.
 - **First launch per image is slow.** Daytona builds an internal
   snapshot from the image on first use (minutes for the ~1.4 GiB host
   image); subsequent launches reuse it (seconds).
