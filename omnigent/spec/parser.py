@@ -23,6 +23,7 @@ from pydantic import (
 )
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harness_aliases import native_terminal_name
 from omnigent.inner.datamodel import (
     DEFAULT_BASIC_USERNAME,
     CredentialProxyEntry,
@@ -354,6 +355,9 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
         raw.get("tool_groups"),
         builtins=tools_config.builtins,
     )
+    tool_groups = resolve_a2ui_tool_group(
+        tool_groups, raw.get("tool_groups"), harness=executor.harness_kind
+    )
 
     return AgentSpec(
         spec_version=spec_version,
@@ -654,6 +658,54 @@ def resolve_memory_tool_group(
     if hindsight or clashes:
         return replace(tool_groups, memory=False)
     return tool_groups
+
+
+# Native harnesses whose CLI reaches Omnigent's tools through the MCP relay, so
+# A2UI is on for them by default. Goose and Kimi have no relay, and a plugin
+# harness may not either; their agents opt in with ``tool_groups.a2ui: true``.
+# Keyed by :func:`~omnigent.harness_aliases.native_terminal_name`, which folds every
+# spelling of a harness (``codex-native``, ``native-codex``) into one name.
+_A2UI_DEFAULT_HARNESSES = frozenset(
+    {
+        "claude",
+        "codex",
+        "pi",
+        "opencode",
+        "cursor",
+        "kiro",
+        "devin",
+        "antigravity",
+        "qwen",
+        "hermes",
+    }
+)
+
+
+def resolve_a2ui_tool_group(
+    tool_groups: ToolGroupsConfig,
+    raw_tool_groups: object,
+    *,
+    harness: str | None,
+) -> ToolGroupsConfig:
+    """
+    Turn A2UI on for a native harness's agent that doesn't set ``tool_groups.a2ui``.
+
+    The default lives here rather than in the wrapper specs the native CLIs
+    write, because those are uploaded to the server, and a server without A2UI
+    refuses a spec that names the group.
+
+    :param tool_groups: The parsed groups.
+    :param raw_tool_groups: The raw ``tool_groups:`` value, to tell an explicit
+        ``a2ui`` from the default.
+    :param harness: The agent's harness, e.g. ``"claude-native"``.
+    :returns: *tool_groups*, with ``a2ui`` on for a harness in
+        :data:`_A2UI_DEFAULT_HARNESSES` that leaves it unset.
+    """
+    if isinstance(raw_tool_groups, dict) and "a2ui" in raw_tool_groups:
+        return tool_groups
+    if native_terminal_name(harness) not in _A2UI_DEFAULT_HARNESSES:
+        return tool_groups
+    return replace(tool_groups, a2ui=True)
 
 
 _REMOVED_FILE_TOOLS = frozenset({"upload_file", "list_files", "download_file"})

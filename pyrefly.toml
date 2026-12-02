@@ -2,6 +2,7 @@ project-includes = [
     "omnigent/**/*.py",
     "omnigent/**/*.pyi",
     "sdks/python-client/**/*.py",
+    "integrations/a2ui/src/**/*.py",
 ]
 
 project-excludes = []
@@ -15,7 +16,7 @@ python-version = "3.12"
 # check the same on a Mac.
 python-platform = "linux"
 
-search-path = ["."]
+search-path = [".", "integrations/a2ui/src"]
 
 disable-search-path-heuristics = true
 

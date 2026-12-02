@@ -49,7 +49,11 @@ from omnigent.inner.tools import (
     _schema_from_callable,
 )
 from omnigent.llms.routing import infer_harness_from_model as _infer_harness_from_model
-from omnigent.spec.parser import parse_tool_groups, resolve_memory_tool_group
+from omnigent.spec.parser import (
+    parse_tool_groups,
+    resolve_a2ui_tool_group,
+    resolve_memory_tool_group,
+)
 from omnigent.spec.types import (
     AgentSpec,
     ExecutorAuth,
@@ -1159,6 +1163,9 @@ def agent_def_to_agent_spec(
         builtins=(),
         own_tool_names=[t.name for t in local_tools] + [m.name for m in mcp_servers],
         agent_name=name,
+    )
+    tool_groups = resolve_a2ui_tool_group(
+        tool_groups, raw_tool_groups, harness=executor_spec.harness_kind
     )
 
     return AgentSpec(

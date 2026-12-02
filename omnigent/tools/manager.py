@@ -204,6 +204,7 @@ class ToolManager:
         self._register_user_inbox_tools()
         self._register_memory_tools()
         self._register_space_tools()
+        self._register_a2ui_tools()
         self._register_browser_tools()
 
     def _register_policy_tools(self) -> None:
@@ -266,6 +267,16 @@ class ToolManager:
         from omnigent.tools.builtins.spaces import SPACE_TOOLS
 
         for tool_class in SPACE_TOOLS:
+            self._tools[tool_class.name()] = tool_class()
+
+    def _register_a2ui_tools(self) -> None:
+        """Register the A2UI surface tools when the agent opts in and they're installed."""
+        if not self._spec.tool_groups.a2ui:
+            return
+        from omnigent import a2ui_integration
+
+        a2ui = a2ui_integration.integration()
+        for tool_class in a2ui.TOOL_CLASSES if a2ui is not None else ():
             self._tools[tool_class.name()] = tool_class()
 
     def _register_user_inbox_tools(self) -> None:

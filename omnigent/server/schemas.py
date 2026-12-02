@@ -30,6 +30,8 @@ from pydantic.json_schema import SkipJsonSchema
 from omnigent.entities import (
     DEFAULT_GENERATED_TITLE_MAX_CHARS,
     USER_SESSION_TITLE_MAX_CHARS,
+    A2uiProducerData,
+    A2uiSurfaceMutationData,
     CompactionData,
     ConversationItem,
     ErrorData,
@@ -2357,6 +2359,109 @@ class SessionFamily(BaseModel):
     pinned_at: str | None = None
 
 
+class OpenSurface(BaseModel):
+    """
+    A live A2UI surface instance in a session snapshot.
+
+    A surface instance missing from ``open_surfaces`` renders read-only.
+
+    :param instance_id: Server-assigned instance id.
+    :param surface_id: The producer's ``surfaceId``, e.g. ``"booking"``.
+    :param anchor_item_id: Id of the creating ``a2ui_surface_mutation`` item.
+    :param revision: Latest revision in the transcript.
+    :param title: Display title.
+    :param producer: Who produced the surface.
+    :param interactive: ``False`` for display-only (MCP) surfaces.
+    :param waiter_open: Whether a ``wait=true`` render is waiting on an action.
+    :param action_cursor: Number of actions accepted on the instance.
+    :param consumed_component_ids: One-shot components already used at this revision.
+    """
+
+    instance_id: str
+    surface_id: str
+    anchor_item_id: str | None
+    revision: int
+    title: str | None
+    producer: A2uiProducerData
+    interactive: bool
+    waiter_open: bool = False
+    action_cursor: int = 0
+    consumed_component_ids: list[str] = Field(default_factory=list)
+
+
+class A2uiRenderRequest(BaseModel):
+    """
+    Body of ``POST /v1/sessions/{id}/a2ui/render``.
+
+    :param op_id: Operation id shared by the batch, e.g. the tool call id; a
+        retry with the same id returns the original result.
+    :param messages: A2UI v1.0 ``createSurface`` / ``updateComponents`` /
+        ``updateDataModel`` messages.
+    :param owner_invocation_id: The invocation rendering it, when known.
+    :param wait: Whether to wait for the user's first action.
+    :param producer: Who produces the batch; this route accepts ``tool`` only.
+    """
+
+    op_id: str
+    messages: list[dict[str, Any]]
+    owner_invocation_id: str | None = None
+    wait: bool = False
+    producer: A2uiProducerData
+
+
+class A2uiAcceptedSurface(BaseModel):
+    """One surface a render changed, and the transcript item that records it."""
+
+    surface_id: str
+    instance_id: str
+    revision: int
+    item_id: str
+
+
+class A2uiRenderResponse(BaseModel):
+    """Result of ``POST /v1/sessions/{id}/a2ui/render``."""
+
+    surfaces: list[A2uiAcceptedSurface]
+    waiter_id: str | None = None
+
+
+class A2uiCloseRequest(BaseModel):
+    """Body of ``POST /v1/sessions/{id}/a2ui/surfaces/close``."""
+
+    surface_id: str
+    op_id: str
+
+
+class A2uiCloseResponse(BaseModel):
+    """The closed instance and the ``closed`` mutation item that records it."""
+
+    instance_id: str
+    revision: int
+    item_id: str
+
+
+class A2uiMutationsResponse(BaseModel):
+    """An instance's ``a2ui_surface_mutation`` items, in revision order."""
+
+    instance_id: str
+    items: list[dict[str, Any]]
+
+
+class A2uiError(BaseModel):
+    """A rejected A2UI request, e.g. code ``"VALIDATION_FAILED"`` at a JSON Pointer ``path``."""
+
+    code: str
+    surface_id: str | None = None
+    path: str = ""
+    message: str
+
+
+class A2uiErrorResponse(BaseModel):
+    """``422`` body of the A2UI routes."""
+
+    error: A2uiError
+
+
 class SessionResponse(BaseModel):
     """
     API representation of a session.
@@ -2568,6 +2673,11 @@ class SessionResponse(BaseModel):
         Empty list when no prompts are outstanding. Sourced from
         the Omnigent server's in-memory
         :mod:`omnigent.runtime.pending_elicitations` index.
+    :param open_surfaces: The session's live A2UI surface instances, so a
+        client can make them interactive on cold load; an instance missing
+        here renders read-only. Empty while the ``a2ui`` feature is off, and
+        ``None`` when they weren't read, or couldn't be, so a client keeps its
+        own list. Only the session snapshot reads them.
     :param pending_inputs: Accepted messages awaiting consumption, each
         ``{"pending_id", "content"}``. Includes durable managed-startup
         inputs and native messages awaiting a transcript receipt. Clients
@@ -2688,6 +2798,7 @@ class SessionResponse(BaseModel):
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
     pending_elicitations: list[dict[str, Any]] = Field(default_factory=list)
+    open_surfaces: list[OpenSurface] | None = None
     # Durable startup inputs plus ordinary native inputs awaiting a receipt.
     # Each {"pending_id", "content"} restores a pending bubble on reconnect.
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
@@ -4301,6 +4412,12 @@ class SessionTerminalCommandItem(_SessionItemCommon, TerminalCommandData):
     type: Literal["terminal_command"]
 
 
+class SessionA2uiSurfaceMutationItem(_SessionItemCommon, A2uiSurfaceMutationData):
+    """``a2ui_surface_mutation`` item: common fields plus ``A2uiSurfaceMutationData``."""
+
+    type: Literal["a2ui_surface_mutation"]
+
+
 class SessionItem(
     RootModel[
         Annotated[
@@ -4314,7 +4431,8 @@ class SessionItem(
             | SessionResourceEventItem
             | SessionRoutingDecisionItem
             | SessionSlashCommandItem
-            | SessionTerminalCommandItem,
+            | SessionTerminalCommandItem
+            | SessionA2uiSurfaceMutationItem,
             Field(discriminator="type"),
         ]
     ]

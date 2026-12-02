@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "omnigent-a2ui"
+version = "0.25.0.dev0"
+description = "Interactive A2UI surfaces for Omnigent sessions."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+# Installed only through the ``omnigent[a2ui]`` extra, so it declares no dependency
+# on ``omnigent``; everything it imports comes with that install.
+dependencies = []
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/omnigent_a2ui"]
