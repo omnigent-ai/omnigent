@@ -9,7 +9,7 @@ import textwrap
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import pairwise
 from pathlib import Path
 from unittest.mock import Mock
@@ -30,6 +30,7 @@ Enter to continue · Esc to cancel
 """
 _NOTICE = f"Earlier tool output\n{_RULE}\n{_BODY}"
 _CONSENT = _NOTICE.replace("Enter to continue · Esc to cancel", "y to continue · n to cancel")
+_CLIPPED_NOTICE = _NOTICE.split("To fix it", 1)[0]
 _COMPOSER = f"{_RULE}\n❯ draft message\n{_RULE}\n? for shortcuts\n"
 _PERMISSION = f"{_RULE}\nDo you want to run this command?\nEnter to select · Esc to cancel\n"
 
@@ -164,6 +165,63 @@ def test_acknowledges_notice_once_then_leaves_draft_untouched(
     assert bridge.acknowledge_auto_mode_billing_notice(bridge_dir)
     sends.assert_called_once_with("/tmp/test.sock", "send-keys", "-t", "claude:0.0", "Enter")
     assert clock.now >= bridge._CLAUDE_READY_POLL_INTERVAL_S
+
+
+@pytest.mark.parametrize(
+    ("revealed", "acknowledged"),
+    [
+        (_NOTICE, True),
+        (_CONSENT, False),
+        (_PERMISSION, False),
+        (_COMPOSER, False),
+        ("", False),
+        (_CLIPPED_NOTICE, False),
+        (_NOTICE.replace("billed as before", "billed at a new rate"), False),
+    ],
+)
+def test_clipped_notice_requires_full_verification_after_resize(
+    monkeypatch: pytest.MonkeyPatch,
+    bridge_dir: Path,
+    clock: _Clock,
+    revealed: str,
+    acknowledged: bool,
+) -> None:
+    sends = _terminal(
+        monkeypatch,
+        [_CLIPPED_NOTICE, revealed, revealed, _COMPOSER if acknowledged else revealed],
+    )
+    sizes: list[str] = []
+
+    @contextmanager
+    def resize(socket_path: str, target: str, *, minimum_height: int) -> Iterator[bool]:
+        assert (socket_path, target, minimum_height) == ("/tmp/test.sock", "claude:0.0", 45)
+        sizes.append("grown")
+        try:
+            yield True
+        finally:
+            sizes.append("restored")
+
+    monkeypatch.setattr(bridge, "_usable_composer_height", resize)
+
+    assert bridge.acknowledge_auto_mode_billing_notice(bridge_dir) is acknowledged
+    assert sizes == ["grown", "restored"]
+    if acknowledged:
+        sends.assert_called_once_with("/tmp/test.sock", "send-keys", "-t", "claude:0.0", "Enter")
+    else:
+        sends.assert_not_called()
+
+
+def test_clipped_notice_does_not_acknowledge_when_size_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock
+) -> None:
+    sends = _terminal(monkeypatch, [_CLIPPED_NOTICE])
+    monkeypatch.setattr(
+        bridge, "_usable_composer_height", lambda *_args, **_kwargs: nullcontext(False)
+    )
+
+    assert not bridge.acknowledge_auto_mode_billing_notice(bridge_dir)
+    sends.assert_not_called()
+    assert clock.now < 1
 
 
 @pytest.mark.parametrize("replacement", ["", _COMPOSER, _PERMISSION])
