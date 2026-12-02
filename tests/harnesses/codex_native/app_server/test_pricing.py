@@ -346,6 +346,73 @@ async def test_existing_forwarder_subscription_retains_confirmation_without_chan
         await tracker.close()
 
 
+@pytest.fixture
+def materialized_config(selected_launch, owned_server):
+    _, _, config = selected_launch
+    config = copy.deepcopy(config)
+    definition = config["model_providers"]["omnigent_provider"]
+    definition.update(
+        model_catalog_url=None,
+        requires_openai_auth=False,
+        supports_websockets=False,
+        supports_standalone_web_search=False,
+        request_max_retries=7,
+        stream_max_retries=7,
+        stream_idle_timeout_ms=120000,
+    )
+    definition["auth"]["cwd"] = str(owned_server.cwd.resolve())
+    return config
+
+
+async def test_native_materialized_defaults_match_the_original_source(
+    owned_server, materialized_config
+) -> None:
+    await owned_server._pin_effective_model_provider(
+        SimpleNamespace(
+            request=AsyncMock(return_value={"result": {"config": materialized_config}})
+        )
+    )
+    assert owned_server.pricing_owner is not None
+    assert owned_server.connected_pricing_candidate.rates.input_per_million == 7
+    original = owned_server.pricing_candidate
+    assert original.matching_config(materialized_config) is None
+    assert (
+        original.matching_config(materialized_config, launch_cwd=owned_server.cwd)
+        is owned_server.connected_pricing_candidate
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "replacement"),
+    [
+        (("auth", "cwd"), "/another-config"),
+        (("auth", "args"), ["-c", "printf %s another-key"]),
+        (("base_url",), "https://other.example.test/v1"),
+        (("http_headers",), {"Authorization": "different"}),
+        (("wire_api",), "other"),
+        (("requires_openai_auth",), True),
+        (("supports_websockets",), True),
+        (("supports_standalone_web_search",), True),
+        (("request_max_retries",), 6),
+        (("stream_idle_timeout_ms",), 1000),
+        (("unexpected_option",), "unknown"),
+    ],
+)
+async def test_native_normalization_preserves_other_authority_checks(
+    owned_server, materialized_config, path: tuple[str, ...], replacement: object
+) -> None:
+    value = materialized_config["model_providers"]["omnigent_provider"]
+    for key in path[:-1]:
+        value = value[key]
+    value[path[-1]] = replacement
+    await owned_server._pin_effective_model_provider(
+        SimpleNamespace(
+            request=AsyncMock(return_value={"result": {"config": materialized_config}})
+        )
+    )
+    assert owned_server.pricing_owner is None
+
+
 @pytest.mark.parametrize("managed", [False, True])
 async def test_native_startup_checks_the_owned_client_without_an_extra_probe(
     selected_launch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: bool

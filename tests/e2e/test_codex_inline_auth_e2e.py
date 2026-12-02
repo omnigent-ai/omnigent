@@ -3,21 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
 import subprocess
 import threading
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from omnigent.harnesses.codex_native.app_server import resolve_native_codex_launch
+from omnigent.harnesses.codex_native.app_server import (
+    CodexAppServerClient,
+    CodexNativeAppServer,
+    _codex_provider_launch,
+    resolve_native_codex_launch,
+)
 from omnigent.inner.codex_harness import _build_codex_executor
 from omnigent.inner.executor import ExecutorError, TurnComplete
+from omnigent.onboarding.provider_config import FamilyConfig, ModelPricingConfig, ProviderEntry
 from omnigent.runtime.workflow import _build_codex_spawn_env
 from omnigent.spec.types import AgentSpec, ApiKeyAuth, ExecutorSpec
+from tests.e2e._codex_loopback_resume import clean_codex_env
 from tests.e2e._harness_probes import cli_unavailable_reason
 from tests.e2e.test_codex_gateway_stale_bearer_e2e import FRESH_TOKEN, _FakeGateway
 
@@ -130,3 +139,202 @@ async def test_inline_auth_reaches_endpoint_with_expected_bearer(
         gateway.shutdown()
         gateway.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.posix_only
+@pytest.mark.timeout(180)
+async def test_native_static_provider_candidate_matches_the_actual_owned_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property,
+) -> None:
+    """Real startup and resume keep the producer's original provider and public rates."""
+    reason = cli_unavailable_reason("codex")
+    if reason is not None:
+        pytest.skip(f"requires a runnable 'codex' CLI; {reason}")
+    codex_path = shutil.which("codex")
+    assert codex_path is not None
+    source_home = tmp_path / "source-home"
+    source_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    child_home = tmp_path / "child-home"
+    child_home.mkdir()
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    gateway = _FakeGateway()
+    gateway_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    gateway_thread.start()
+    provider = ProviderEntry(
+        name="selected-native-provider",
+        kind="key",
+        families={
+            "openai": FamilyConfig(
+                base_url=gateway.host + "/v1",
+                api_key=FRESH_TOKEN,
+                pricing=ModelPricingConfig(input_per_million=7, output_per_million=11),
+            )
+        },
+    )
+    thread_id: str | None = None
+    original_identity = None
+    observations = []
+    try:
+        for phase, expected_input_rate, expected_output_rate in (
+            ("fresh", 7, 11),
+            ("resumed", 70, 110),
+        ):
+            launch = _codex_provider_launch(provider, "mock-model")
+            assert launch is not None and launch.pricing_candidate is not None
+            app_server = CodexNativeAppServer(
+                codex_path=codex_path,
+                socket_path=bridge_dir / "app-server.sock",
+                codex_home=tmp_path / "native-home",
+                env=clean_codex_env(child_home),
+                config_overrides=[
+                    *launch.config_overrides,
+                    "analytics.enabled=false",
+                    "feedback.enabled=false",
+                    "features.plugins=false",
+                    'otel.metrics_exporter="none"',
+                    "check_for_update_on_startup=false",
+                ],
+                cwd=workspace,
+                bridge_dir=bridge_dir,
+                pinned_model="mock-model",
+                pricing_candidate=launch.pricing_candidate,
+                reconcile_process_registry=False,
+            )
+            client: CodexAppServerClient | None = None
+            try:
+                await app_server.start()
+                assert app_server.codex_cli_version is not None
+                if app_server.codex_cli_version < (0, 166, 0):
+                    pytest.skip(
+                        "native provider confirmation needs Codex 0.166; "
+                        "older clients retain legacy accounting"
+                    )
+                assert app_server.codex_cli_version >= (0, 166, 0)
+                owner = app_server.pricing_owner
+                if owner is None:
+                    client = CodexAppServerClient(
+                        app_server.socket_path, client_name="native-pricing-shape"
+                    )
+                    await client.connect()
+
+                    def shape(value):
+                        if isinstance(value, dict):
+                            return {key: shape(item) for key, item in value.items()}
+                        if isinstance(value, list):
+                            return [shape(item) for item in value]
+                        if value is None or type(value) in (bool, int, float):
+                            return value
+                        return f"<{type(value).__name__}>"
+
+                    reads = []
+                    for include_layers in (False, True):
+                        raw = await client.request(
+                            "config/read",
+                            {"includeLayers": include_layers, "cwd": str(workspace)},
+                        )
+                        effective = raw.get("result", {}).get("config", {})
+                        reads.append(
+                            {
+                                "include_layers": include_layers,
+                                "shape": shape(raw),
+                                "provider_matches": effective.get("model_provider")
+                                == launch.pricing_candidate.provider_id,
+                                "definition_matches": launch.pricing_candidate.matching_config(
+                                    effective
+                                )
+                                is not None,
+                            }
+                        )
+                    record_property("native_startup_config_shape", json.dumps(reads))
+                    record_property(
+                        "native_expected_config_shape",
+                        json.dumps(shape(tomllib.loads("\n".join(launch.config_overrides)))),
+                    )
+                assert owner is not None, "actual startup config did not match the selected source"
+                client = CodexAppServerClient(app_server.socket_path, client_name="native-pricing")
+                await client.connect()
+                if thread_id is None:
+                    response = await client.request(
+                        "thread/start",
+                        {
+                            "model": "mock-model",
+                            "cwd": str(workspace),
+                            "approvalPolicy": "never",
+                            "sandbox": "read-only",
+                        },
+                    )
+                    thread_id = response["result"]["thread"]["id"]
+                else:
+                    response = await client.request(
+                        "thread/resume", {"threadId": thread_id, "excludeTurns": True}
+                    )
+                binding = owner.confirm_thread(thread_id, response)
+                assert binding is not None and binding.thread_id == thread_id
+                assert binding.identity.provider_name == "selected-native-provider"
+                assert binding.identity.rates is not None
+                assert binding.identity.rates.input_per_million == expected_input_rate
+                assert binding.identity.rates.output_per_million == expected_output_rate
+                if original_identity is None:
+                    original_identity = binding.identity
+                else:
+                    assert binding.identity != original_identity
+                # Later configuration changes belong to the next actual producer.
+                provider.families["openai"] = replace(
+                    provider.families["openai"],
+                    pricing=ModelPricingConfig(input_per_million=70, output_per_million=110),
+                )
+                phase_usage = []
+                for turn in range(2):
+                    await client.request(
+                        "turn/start",
+                        {
+                            "threadId": thread_id,
+                            "input": [{"type": "text", "text": f"hello {phase} {turn}"}],
+                        },
+                    )
+                    async with asyncio.timeout(30):
+                        async for event in client.iter_events():
+                            if event.get("method") == "thread/tokenUsage/updated":
+                                assert event["params"]["threadId"] == thread_id
+                                phase_usage.append(event["params"]["tokenUsage"])
+                            if event.get("method") in {"turn/completed", "turn/failed"}:
+                                assert event["method"] == "turn/completed", event
+                                assert event["params"]["turn"]["status"] == "completed", event
+                                break
+                        else:
+                            pytest.fail("native event stream ended during the turn")
+                    resumed = await client.request(
+                        "thread/resume", {"threadId": thread_id, "excludeTurns": True}
+                    )
+                    assert owner.confirm_thread(thread_id, resumed) == binding
+                    assert original_identity.rates.input_per_million == 7
+                assert phase_usage
+                observations.append(
+                    {
+                        "phase": phase,
+                        "version": app_server.codex_cli_version,
+                        "provider": binding.identity.model_dump(mode="json"),
+                        "usage_frames": phase_usage,
+                    }
+                )
+            finally:
+                if client is not None:
+                    with contextlib.suppress(Exception):
+                        await client.close()
+                await app_server.close()
+            assert owner.confirm_thread(thread_id, response) is None
+        assert original_identity.rates.input_per_million == 7
+        assert gateway.auth_headers_seen
+        assert set(gateway.auth_headers_seen) == {f"Bearer {FRESH_TOKEN}"}
+        record_property("native_provider_observations", json.dumps(observations))
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        gateway_thread.join(timeout=5)
