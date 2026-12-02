@@ -1667,6 +1667,11 @@ describe("prompt URL handoff", () => {
     expect(input()).toHaveValue("Start note\n\n> Card B");
   });
 
+  it("takes a fresh mount's prompt once when its link also adds text, with nothing here before", () => {
+    renderLanding({}, "/?prompt=Start+note%0A%0A%3E+Card+B&prompt_append=%3E+Card+B");
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Start note\n\n> Card B");
+  });
+
   it("overrides an old draft with a new link, then restores subsequent edits", () => {
     const first = renderLanding();
     fireEvent.change(screen.getByTestId("new-chat-landing-input"), {

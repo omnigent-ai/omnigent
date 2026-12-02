@@ -2678,12 +2678,18 @@ function NewChatLandingContent({
     if (restoresKeptLinkedPrompt) return keptLinkedPrompt?.text ?? "";
     return restoredDraft?.message ?? "";
   });
+  // The message a link mounting this composer found here, before its prompt took the box: what
+  // the link's added text goes after. Null once used, or when the composer mounted without one.
+  const messageBeforeLinkRef = useRef<string | null>(
+    handoff === null && linkedPrompt?.trim() ? (restoredDraft?.message ?? "") : null,
+  );
   // Filled in once the mention browser below owns the tags.
   const clearTaggedMentionsRef = useRef<() => void>(() => {});
   useEffect(() => {
     if (!searchParams.has("prompt") && handoffToken === null) return;
     if (linkedPrompt?.trim()) {
-      const current = draftRef.current.message;
+      const current = messageBeforeLinkRef.current ?? draftRef.current.message;
+      messageBeforeLinkRef.current = null;
       const appending = Boolean(linkedAppend?.trim()) && current.trim() !== "";
       const next = appending ? `${current.trimEnd()}\n\n${linkedAppend}` : linkedPrompt;
       setMessage(next);

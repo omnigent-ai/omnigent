@@ -135,11 +135,15 @@ function PopoverFrame({
       setSize({ width: frame.offsetWidth, height: frame.offsetHeight });
       const input = frame.querySelector<HTMLElement>("[data-composer-input-area]");
       const attachments = frame.querySelector<HTMLElement>("[data-composer-attachments]");
+      const region = (element: HTMLElement | null) => ({
+        shown: element?.offsetHeight ?? 0,
+        content: element?.scrollHeight ?? 0,
+      });
       const next = spaceComposerScrollBudget(
         areaElement.clientHeight - 2 * SPACE_COMPOSER_MARGIN,
         frame.offsetHeight,
-        input?.offsetHeight ?? 0,
-        attachments?.offsetHeight ?? 0,
+        region(input),
+        region(attachments),
       );
       setBudget((current) =>
         current?.input === next.input && current.attachments === next.attachments ? current : next,
@@ -181,6 +185,7 @@ function PopoverFrame({
       role="dialog"
       aria-label="Reply"
       data-testid="space-composer-popover"
+      data-composer-budget={!isMobile && budget ? "" : undefined}
       onKeyDown={(event) => {
         // The composer closes it on Escape itself; this covers the popover's own buttons.
         if (event.key !== "Escape" || event.defaultPrevented) return;

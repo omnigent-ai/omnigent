@@ -152,24 +152,36 @@ const MIN_ATTACHMENTS_HEIGHT = 40;
 // Attachments get at most this share of the room when both can't fit.
 const ATTACHMENTS_SHARE = 0.4;
 
+/** The heights of one of the composer's scrolling regions: as shown, and its content's. */
+export interface SpaceComposerRegion {
+  shown: number;
+  content: number;
+}
+
 /**
- * Caps for the composer's input (quotes and text) and attachment rows, so a popover of
+ * Caps for the composer's input (quotes and text) and attachment regions, so a popover of
  * `frameHeight` fits in `available` with its Send row in view. The rest of the popover keeps its
- * height. Caps are never below what already fits, so applying them is stable.
+ * height. The caps follow the regions' content heights, not their capped ones, so applying them
+ * changes nothing the next time they're measured.
  */
 export function spaceComposerScrollBudget(
   available: number,
   frameHeight: number,
-  inputHeight: number,
-  attachmentsHeight: number,
+  input: SpaceComposerRegion,
+  attachments: SpaceComposerRegion,
 ): SpaceComposerScrollBudget {
-  const room = available - (frameHeight - inputHeight - attachmentsHeight);
-  if (inputHeight + attachmentsHeight <= room) {
-    return { input: room - attachmentsHeight, attachments: room - inputHeight };
-  }
-  const attachments = Math.min(
-    attachmentsHeight,
+  const room = available - (frameHeight - input.shown - attachments.shown);
+  // Everything fits: nothing needs to scroll.
+  if (input.content + attachments.content <= room) return { input: room, attachments: room };
+  let attachmentsCap = Math.min(
+    attachments.content,
     Math.max(MIN_ATTACHMENTS_HEIGHT, Math.round(room * ATTACHMENTS_SHARE)),
   );
-  return { input: Math.max(MIN_INPUT_HEIGHT, room - attachments), attachments };
+  let inputCap = Math.max(MIN_INPUT_HEIGHT, room - attachmentsCap);
+  // A short draft leaves the rest of the room to the attachments.
+  if (input.content < inputCap) {
+    inputCap = input.content;
+    attachmentsCap = Math.max(MIN_ATTACHMENTS_HEIGHT, room - input.content);
+  }
+  return { input: inputCap, attachments: attachmentsCap };
 }

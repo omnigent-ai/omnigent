@@ -302,7 +302,16 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
         </ComposerEngineContext.Provider>
         {slots?.inputHint}
       </ComposerInputArea>
-      {slots?.attachments}
+      {slots?.attachments && (
+        // One region for every attachment row (files, review comments), which a host can cap as
+        // a whole: a space's composer popover sets `data-composer-budget` and the height.
+        <div
+          data-composer-attachments
+          className="in-data-[composer-budget]:max-h-(--composer-attachments-max-height) in-data-[composer-budget]:overflow-y-auto"
+        >
+          {slots.attachments}
+        </div>
+      )}
       <ComposerActionRow
         ref={actionRowRef}
         data-composer-actions
@@ -629,9 +638,8 @@ export function ComposerInputArea({ className, ...props }: ComponentPropsWithout
 export function ComposerChipRow({ className, ...props }: ComponentPropsWithoutRef<"div">) {
   return (
     <div
-      data-composer-attachments
       className={cn(
-        "-mt-1 flex max-h-[var(--composer-attachments-max-height,208px)] flex-wrap items-start gap-2 overflow-y-auto pt-1 pb-2",
+        "-mt-1 flex max-h-[208px] flex-wrap items-start gap-2 overflow-y-auto pt-1 pb-2",
         COMPOSER_CONTENT_INSET_CLASS,
         className,
       )}

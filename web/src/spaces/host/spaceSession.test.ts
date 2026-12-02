@@ -315,6 +315,39 @@ describe("space session", () => {
     expect(useSpaceComposerDock.getState().open).toBe(false);
   });
 
+  it("opens the composer only once the space is linked to its session", async () => {
+    let link: () => void = () => undefined;
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(
+        `${API}/app-1/sessions/:sessionId`,
+        (_req, res, ctx) =>
+          new Promise((resolve) => {
+            link = () => resolve(res(ctx.json({ items: [] })));
+          }),
+      ),
+    );
+    const replied = quoteInSpaceSession(EDITOR, "reply", "Card A", navigate, undefined, {
+      x: 1,
+      y: 2,
+      width: 3,
+      height: 4,
+    });
+    await waitFor(() => expect(queueSpaceComposerQuote).toHaveBeenCalled());
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(useSpaceComposerDock.getState().open).toBe(false);
+    expect(navigate).not.toHaveBeenCalled();
+
+    link();
+    await replied;
+    expect(useSpaceComposerDock.getState()).toMatchObject({ sessionId: "s_1", open: true });
+    expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
+  });
+
   it("leaves the composer closed when the space can't be linked to its session", async () => {
     server.use(
       rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
@@ -1129,6 +1162,15 @@ describe("space session", () => {
       expect(opened.searchParams.get("prompt")).not.toContain("Card A");
       // The menu then shows the whole draft, not a message Omnigent wrote.
       expect(requestSpaceCreateSessionMenu).toHaveBeenLastCalledWith(null);
+    });
+
+    it("adds a quote again when Reply is chosen on it again, as each Reply adds its quote", async () => {
+      await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+      await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+
+      expect(parse(navigate.mock.calls[1][0]).searchParams.get("prompt_append")).toBe(
+        "> Card A\n\n",
+      );
     });
 
     it("adds Ask in side chat's quote after the earlier Reply when it leaves full screen", async () => {

@@ -174,36 +174,51 @@ describe("the session's composer over a full screen space", () => {
     expect(useSpaceRailRequest.getState().exitFullScreen).toEqual({ conversationId: sessionId });
   });
 
-  it("caps the composer's quotes and attachments so Send stays in a short window", () => {
+  it("caps the composer's quotes and attachments so Send stays in a short window, and settles", () => {
     onTestFinished(() => {
       vi.restoreAllMocks();
     });
     fillScreen();
-    const sizes = new Map<string, number>([
-      ["area", 400],
-      ["frame", 950],
-      ["input", 500],
-      ["attachments", 250],
-    ]);
-    const kind = (element: HTMLElement) =>
-      element.dataset.testid === "space-composer-popover"
-        ? "frame"
-        : element.hasAttribute("data-composer-input-area")
-          ? "input"
-          : element.hasAttribute("data-composer-attachments")
-            ? "attachments"
-            : element.dataset.testid === "area"
-              ? "area"
-              : null;
+    // A 416 tall space (400 of room inside its margins); the popover's fixed rows, Send among
+    // them, are 100 tall; the draft's text is 60 tall, and its file and review-comment rows,
+    // one capped region, 400. Capped regions shrink to their cap, as the CSS does.
+    const NATURAL = { input: 60, attachments: 400 };
+    let popover: HTMLElement | null = null;
+    const cap = (name: string, natural: number) => {
+      const value = popover?.style.getPropertyValue(name);
+      return value ? Math.min(natural, Number.parseInt(value, 10)) : natural;
+    };
+    const heightOf = (element: HTMLElement): number => {
+      if (element.dataset.testid === "area") return 416;
+      if (element.hasAttribute("data-composer-input-area"))
+        return cap("--composer-input-max-height", NATURAL.input);
+      if (element.hasAttribute("data-composer-attachments"))
+        return cap("--composer-attachments-max-height", NATURAL.attachments);
+      if (element.dataset.testid === "space-composer-popover")
+        return (
+          100 +
+          cap("--composer-input-max-height", NATURAL.input) +
+          cap("--composer-attachments-max-height", NATURAL.attachments)
+        );
+      return 0;
+    };
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
       this: HTMLElement,
     ) {
-      return sizes.get(kind(this) ?? "") ?? 0;
+      return heightOf(this);
     });
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
       this: HTMLElement,
     ) {
-      return sizes.get(kind(this) ?? "") ?? 0;
+      return heightOf(this);
+    });
+    // A capped region still scrolls through all its content.
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.hasAttribute("data-composer-input-area")) return NATURAL.input;
+      if (this.hasAttribute("data-composer-attachments")) return NATURAL.attachments;
+      return heightOf(this);
     });
     let resize = () => {};
     vi.stubGlobal(
@@ -223,19 +238,26 @@ describe("the session's composer over a full screen space", () => {
       </div>,
     );
     act(() => openSpaceComposerDock(sessionId, "g1", anchor));
-    // The session page's composer renders into the body.
+    popover = screen.getByTestId("space-composer-popover");
+    // The session page's composer renders into the body: its text and its attachment region.
     const body = screen.getByTestId("space-composer-popover-body");
     const input = document.createElement("div");
     input.setAttribute("data-composer-input-area", "");
     const attachments = document.createElement("div");
     attachments.setAttribute("data-composer-attachments", "");
     body.append(input, attachments);
-    act(() => resize());
 
-    const popover = screen.getByTestId("space-composer-popover");
-    // 400 tall, 8 from each edge: 384 of room, 200 of it the fixed rows with Send.
-    expect(popover.style.getPropertyValue("--composer-input-max-height")).toBe("110px");
-    expect(popover.style.getPropertyValue("--composer-attachments-max-height")).toBe("74px");
+    const caps: string[] = [];
+    for (let round = 0; round < 4; round += 1) {
+      act(() => resize());
+      caps.push(
+        `${popover.style.getPropertyValue("--composer-input-max-height")}/${popover.style.getPropertyValue("--composer-attachments-max-height")}`,
+      );
+    }
+    // The first measure caps the attachments (the short text keeps its height); then it stays put.
+    expect(caps).toEqual(["60px/240px", "60px/240px", "60px/240px", "60px/240px"]);
+    expect(heightOf(popover)).toBeLessThanOrEqual(400);
+    expect(popover).toHaveAttribute("data-composer-budget");
     expect(popover.style.top).toBe("8px");
   });
 
