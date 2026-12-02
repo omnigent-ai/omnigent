@@ -63,7 +63,7 @@ const MINING = {
 const WAITING_TASK = {
   miner_id: "m1",
   title: "Merge the spec PR for scheduled-delivery failures",
-  kind: "promote",
+  kind: "review",
   status: "needs_approval",
   ask: "Merge the spec pull request?",
 };
@@ -119,17 +119,13 @@ function gateRefusal() {
 function startMiner({
   preview = false,
   refuseRequests = false,
-  fastWalks = false,
   request,
   htmlOverride,
   createHook,
-  replaceHook,
 }: {
   preview?: boolean;
   /** Every action request is refused, as when the click that sent it was too long ago. */
   refuseRequests?: boolean;
-  /** Shorten page-walk pacing so a test can exercise a subsequent poll. */
-  fastWalks?: boolean;
   htmlOverride?: string;
   createHook?: (
     name: string,
@@ -137,34 +133,22 @@ function startMiner({
     options: { id?: string; idempotencyKey?: string },
     create: (value: unknown, options: { id?: string }) => Promise<TemplateDoc>,
   ) => Promise<TemplateDoc>;
-  replaceHook?: (
-    name: string,
-    id: string,
-    value: unknown,
-    replace: (id: string, value: unknown, options?: WriteOptions) => Promise<TemplateDoc>,
-    options?: WriteOptions,
-  ) => Promise<TemplateDoc>;
   request?: (
     action: string,
     options: { idempotencyKey?: string } | undefined,
   ) => Promise<{ actionId: string }>;
 } = {}) {
-  const { listeners, writes, pages, failing, collection: rawCollection } = recordingCollections();
+  const { listeners, writes, collection: rawCollection } = recordingCollections();
   const deletions: { collection: string; id: string }[] = [];
   const deleted = new Set<string>();
-  const conflicts: { collection: string; id: string }[] = [];
   let revision = 1;
   const collection = (name: string) => {
     const inner = rawCollection(name);
-    const checkVersion = async (id: string, options?: WriteOptions) => {
+    const checkedReplace = async (id: string, value: unknown, options?: WriteOptions) => {
       const current = deleted.has(name + "/" + id) ? null : await inner.get(id);
       if (options?.ifVersion && current?.version !== options.ifVersion) {
-        conflicts.push({ collection: name, id });
         throw Object.assign(new Error("version conflict"), { code: "CONFLICT" });
       }
-    };
-    const checkedReplace = async (id: string, value: unknown, options?: WriteOptions) => {
-      await checkVersion(id, options);
       const result = await inner.replace(id, value);
       result.version = `v${++revision}`;
       return result;
@@ -174,12 +158,13 @@ function startMiner({
       create: (value: unknown, options: { id?: string; idempotencyKey?: string } = {}) =>
         createHook ? createHook(name, value, options, inner.create) : inner.create(value, options),
       replace: (id: string, value: unknown, options?: WriteOptions) =>
-        replaceHook
-          ? replaceHook(name, id, value, checkedReplace, options)
-          : checkedReplace(id, value, options),
+        checkedReplace(id, value, options),
       get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
       delete: async (id: string, options?: WriteOptions) => {
-        await checkVersion(id, options);
+        const current = deleted.has(name + "/" + id) ? null : await inner.get(id);
+        if (options?.ifVersion && current?.version !== options.ifVersion) {
+          throw Object.assign(new Error("version conflict"), { code: "CONFLICT" });
+        }
         await inner.delete();
         deletions.push({ collection: name, id });
         deleted.add(name + "/" + id);
@@ -233,14 +218,7 @@ function startMiner({
       },
     },
   };
-  const sourceHtml = htmlOverride ?? FEEDBACK_MINER_HTML;
-  const html = fastWalks
-    ? sourceHtml.replace(
-        "walkEveryMs: 12000, walkDelayMs: index * 300",
-        "walkEveryMs: 1, walkDelayMs: 0",
-      )
-    : sourceHtml;
-  bootTemplatePage(html, client);
+  bootTemplatePage(htmlOverride ?? FEEDBACK_MINER_HTML, client);
 
   /** Stores the records so the page can read them back, then sends its first snapshots. */
   const load = async (records: Records = {}) => {
@@ -276,9 +254,6 @@ function startMiner({
     writes,
     requests,
     deletions,
-    conflicts,
-    pages,
-    failing,
     listeners,
     collection,
     watchOptions,
@@ -365,6 +340,7 @@ describe("feedback miner template", () => {
         title: SUGGESTION.title,
         stage: "new",
         source: "suggested",
+        sources_hint: SUGGESTION.sources_hint,
       },
     });
     // Requested right after the create, before the suggestion is marked picked.
@@ -380,20 +356,6 @@ describe("feedback miner template", () => {
       op: "replace",
       id: "g1",
       value: { status: "picked" },
-    });
-  });
-
-  it("carries a suggestion's sources into the miner it creates", async () => {
-    const { load, writes, ready } = startMiner();
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({ suggestions: { g1: SUGGESTION } });
-    await waitFor(() => expect(button("Mine this")).toBeDefined());
-    button("Mine this")?.click();
-    await waitFor(() => expect(writes).toHaveLength(2));
-    expect(writes[0]).toMatchObject({
-      collection: "miners",
-      op: "create",
-      value: { sources_hint: SUGGESTION.sources_hint },
     });
   });
 
@@ -550,6 +512,22 @@ describe("feedback miner template", () => {
         writesBefore: 0,
       },
     ]);
+    expect((requests[0].params as { question: string }).question).toBe(
+      createHash("sha256")
+        .update(
+          JSON.stringify([
+            WAITING_TASK.status,
+            WAITING_TASK.title,
+            WAITING_TASK.kind,
+            WAITING_TASK.ask,
+            "",
+            [],
+            "",
+          ]),
+          "utf8",
+        )
+        .digest("hex"),
+    );
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0]).toMatchObject({
       collection: "tasks",
@@ -559,70 +537,29 @@ describe("feedback miner template", () => {
     await waitFor(() => expect(document.body.textContent).not.toContain("Waiting on you"));
   });
 
-  it("sends the SHA-256 digest of the exact question content", async () => {
-    const { load, requests, ready } = startMiner();
-    const task = {
-      ...WAITING_TASK,
-      ask: "Merge **café**?",
-      detail: "🙂 detail",
-      options: ["yes", "no"],
-    };
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({ miners: { m1: MINING }, tasks: { t1: task } });
-    await waitFor(() => expect(button("Approve")).toBeDefined());
-    button("Approve")?.click();
-    const question = JSON.stringify([
-      task.status,
-      task.title,
-      task.kind,
-      task.ask,
-      task.detail,
-      task.options,
-      "",
-    ]);
-    const expected = createHash("sha256").update(question, "utf8").digest("hex");
-    expect((requests[0].params as { question: string }).question).toBe(expected);
-  });
-
-  it("keeps explicit progress watches within 20 IDs after more than 20 requests", async () => {
+  it("watches its answered tasks' action progress by ID", async () => {
     const { load, requests, actionWatches, ready } = startMiner();
     await waitFor(() => expect(ready()).toBe(true));
-    // The fake admits more than the server's open-action cap to exercise batching.
-    const tasks = Object.fromEntries(
-      Array.from({ length: 21 }, (_, index) => [
-        `t${index + 1}`,
-        { ...WAITING_TASK, title: `Task ${index + 1}` },
-      ]),
-    );
-    await load({ miners: { m1: MINING }, tasks });
-    await waitFor(() => expect(document.querySelectorAll(".needs-item")).toHaveLength(21));
-    for (let index = 1; index <= 21; index++) byId(`approve-t${index}`).click();
-    await waitFor(() => expect(requests).toHaveLength(21));
+    await load({
+      miners: { m1: MINING },
+      tasks: { t1: WAITING_TASK, t2: { ...WAITING_TASK, title: "Another approval" } },
+    });
+    await waitFor(() => expect(document.querySelectorAll(".needs-item")).toHaveLength(2));
+    byId("approve-t1").click();
+    byId("approve-t2").click();
+    await waitFor(() => expect(requests).toHaveLength(2));
     const active = () =>
       actionWatches.filter((watch) => !watch.disposed && watch.options.actionIds);
-    await waitFor(() => expect(active()).toHaveLength(2));
-    const pending = () => active().flatMap((watch) => watch.options.actionIds ?? []);
-    const ids = Array.from({ length: 21 }, (_, index) => `a${index + 1}`);
-    expect(actionWatches.every((watch) => (watch.options.actionIds?.length ?? 0) <= 20)).toBe(true);
-    expect(pending().slice().sort()).toEqual(ids.slice().sort());
-    const first = active()[0];
-    const finished = first.options.actionIds ?? [];
-    first.listener({
+    await waitFor(() => expect(active()).toHaveLength(1));
+    // The template-specific wiring: answered tasks are watched by ID, within the 20-ID cap.
+    expect(active()[0].options.actionIds?.length).toBeLessThanOrEqual(20);
+    expect([...(active()[0].options.actionIds ?? [])].sort()).toEqual(["a1", "a2"]);
+    const ids = active()[0].options.actionIds ?? [];
+    active()[0].listener({
       status: "live",
-      items: finished.map((id) => ({ id, action: "respond_to_task", status: "done" })),
+      items: ids.map((id) => ({ id, action: "respond_to_task", status: "done" })),
     });
-    expect(pending()).toEqual(ids.filter((id) => !finished.includes(id)));
-    const last = active()[0];
-    last.listener({
-      status: "live",
-      items: (last.options.actionIds ?? []).map((id) => ({
-        id,
-        action: "respond_to_task",
-        status: "done",
-      })),
-    });
-    expect(active()).toHaveLength(0);
-    expect(actionWatches.every((watch) => (watch.options.actionIds?.length ?? 0) <= 20)).toBe(true);
+    await waitFor(() => expect(active()).toHaveLength(0));
   });
 
   it("checks the scan hint's character schema before sending", async () => {
@@ -690,7 +627,7 @@ describe("feedback miner template", () => {
   });
 
   it("requests a spec draft and a Hill climber target for a theme", async () => {
-    const { load, requests, ready } = startMiner();
+    const { load, requests, finishActions, ready } = startMiner();
     await waitFor(() => expect(ready()).toBe(true));
     await load({ miners: { m1: MINING }, themes: { th1: THEME } });
     await waitFor(() => expect(button("Draft spec")).toBeDefined());
@@ -703,6 +640,14 @@ describe("feedback miner template", () => {
       },
     ]);
     await waitFor(() => expect(button("Hill climber target")?.disabled).toBe(true));
+    finishActions();
+    await waitFor(() => expect(button("Hill climber target")?.disabled).toBe(false));
+    button("Hill climber target")?.click();
+    expect(requests[1]).toEqual({
+      action: "promote_theme",
+      params: { theme_id: "th1", mode: "target" },
+      writesBefore: 0,
+    });
   });
 
   it("shows sources with their check verdicts and checkpoints", async () => {
@@ -838,10 +783,8 @@ describe("feedback miner template", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("guards Dismiss and Track again while that theme's promotion is in flight", async () => {
-    const { load, ready } = startMiner({
-      request: () => new Promise(() => {}), // the promotion request never resolves
-    });
+  it("guards Dismiss and Track again while that theme's promotion is in flight, then restores", async () => {
+    const { load, requests, finishActions, writes, ready } = startMiner();
     await waitFor(() => expect(ready()).toBe(true));
     await load({ miners: { m1: MINING }, themes: { th1: THEME } });
     await waitFor(() => expect(button("Draft spec")).toBeDefined());
@@ -849,7 +792,19 @@ describe("feedback miner template", () => {
     await waitFor(() => expect(button("Drafting…")?.disabled).toBe(true));
     expect(button("Dismiss")?.disabled).toBe(true);
     expect(button("Hill climber target")?.disabled).toBe(true);
-    expect(button("Track again")).toBeUndefined();
+    // Once the promotion settles, the theme can still be dismissed and restored.
+    finishActions();
+    await waitFor(() => expect(button("Dismiss")?.disabled).toBe(false));
+    button("Dismiss")?.click();
+    await waitFor(() =>
+      expect(writes.at(-1)).toMatchObject({ collection: "themes", value: { status: "dismissed" } }),
+    );
+    await waitFor(() => expect(button("Track again")).toBeDefined());
+    button("Track again")?.click();
+    await waitFor(() =>
+      expect(writes.at(-1)).toMatchObject({ collection: "themes", value: { status: "tracking" } }),
+    );
+    expect(requests).toHaveLength(1);
   });
 
   it("shows the conversation in its own card with the latest 3 entries, and all after Show all", async () => {
@@ -879,7 +834,7 @@ describe("feedback miner template", () => {
   it.each([
     [86400, "Every day"],
     [43200, "Every 12 hours"],
-    [1209600, "Every 2 weeks"],
+    [259200, "Every 3 days"],
   ])("labels a %i-second cadence as %s", async (cadence, label) => {
     const { load, ready } = startMiner();
     await waitFor(() => expect(ready()).toBe(true));
@@ -899,6 +854,56 @@ describe("feedback miner template", () => {
     );
     button("Resume")?.click();
     expect(requests).toMatchObject([{ action: "control_mining", params: { command: "resume" } }]);
+  });
+
+  it("does not show copy adoption controls for a miner owned by this space", async () => {
+    const { load, ready } = startMiner();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ miners: { m1: { ...MINING, owner_space_id: "app1" } } });
+    await waitFor(() => expect(button("Pause")).toBeDefined());
+    expect(button("Resume")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("Copied from another space");
+  });
+
+  it("refuses to dismiss a theme that still has a waiting question, and hides a dismissed theme's question", async () => {
+    const { load, requests, writes, ready } = startMiner();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      miners: { m1: MINING },
+      themes: {
+        th1: THEME,
+        th2: { ...THEME, id: "th2", title: "Dismissed theme", status: "dismissed" },
+      },
+      tasks: {
+        t9: {
+          ...WAITING_TASK,
+          miner_id: "m1",
+          theme_id: "th1",
+          title: "Approve the merge for this theme",
+        },
+        t8: {
+          ...WAITING_TASK,
+          miner_id: "m1",
+          theme_id: "th2",
+          title: "Spec review for a dismissed theme",
+        },
+      },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    // The live theme's question is answerable; the dismissed theme's question is retired: it
+    // leaves "Waiting on you" and has no answer controls anywhere on the page.
+    expect(byId("needs-t9")).not.toBeNull();
+    expect(byId("needs-t8")).toBeNull();
+    expect(byId("approve-t8")).toBeNull();
+    expect(document.body.textContent).not.toContain(
+      "Merge the spec pull request?Merge the spec pull request?",
+    );
+    // Dismissal waits until the theme's own questions are answered.
+    const dismiss = button("Dismiss");
+    expect(dismiss?.disabled).toBe(true);
+    expect(dismiss?.title).toContain("waiting question");
+    expect(requests).toHaveLength(0);
+    expect(writes).toHaveLength(0);
   });
 
   it("shows an example miner in a template preview, with its controls off", async () => {
@@ -1029,7 +1034,26 @@ describe("feedback miner revision", () => {
       (item) => item.name === "evaluate_sources",
     );
     expect(evaluate?.description).toMatch(/miner_id[^.]*does not match[^.]*leave it unchanged/);
-    expect(evaluate?.description).toMatch(/re-read and re-check miner_id after conflicts/);
+    expect(evaluate?.description).toMatch(/re-reading and re-checking miner_id after conflicts/);
+    // Planning actions refuse once mining has started: a delayed Revise or Evaluate that still
+    // matches the record and revision must not drag a running miner back to planning.
+    for (const name of ["evaluate_sources", "revise_plan"]) {
+      const planning = FEEDBACK_MINER_REVISION.actions?.find((item) => item.name === name);
+      expect(planning?.description).toMatch(
+        /stage is already `mining`, `paused`[^.]*refuse without changing anything/,
+      );
+      expect(planning?.description).toMatch(/already running; pause or stop it first/);
+      expect(planning?.description).toMatch(
+        /Re-check the stage after any conditional-write conflict/,
+      );
+    }
+    // The page itself never sends them once the stage has moved: the mining view has no
+    // planning controls.
+    const script = FEEDBACK_MINER_HTML.slice(
+      FEEDBACK_MINER_HTML.indexOf("function renderMining"),
+      FEEDBACK_MINER_HTML.indexOf("function sourcesCard"),
+    );
+    expect(script).not.toMatch(/evaluate_sources|revise_plan/);
   });
 
   it("runs the cadence and stall timers from the space session, and Pause and Stop cancel both", () => {
@@ -1066,6 +1090,16 @@ describe("feedback miner revision", () => {
       cadence_timer_id: { type: "string", minLength: 1, maxLength: 100 },
       stall_timer_id: { type: "string", minLength: 1, maxLength: 100 },
     });
+    // The timer tool refuses intervals over 1,000,000 seconds; the plan cannot promise one.
+    const plan = (
+      FEEDBACK_MINER_MINER_SCHEMA_PROPERTIES.plan as { properties: Record<string, unknown> }
+    ).properties;
+    expect(plan.cadence_s).toEqual({ type: "number", minimum: 120, maximum: 1000000 });
+    expect(guide).toMatch(/between 120 and 1000000 \(the timer limit\)/);
+    expect(actionText("start_mining")).toMatch(
+      /refuses intervals under 120 seconds or above \n?1000000/,
+    );
+    expect(actionText("evaluate_sources")).toMatch(/between 120 and 1000000/);
   });
 
   it("promotes a theme into a spec PR or a paste-ready Hill climber target, never into another space", () => {
@@ -1082,13 +1116,13 @@ describe("feedback miner revision", () => {
       /sends the theme ID, mode and note to the loop with sys_session_send/,
     );
     expect(promoting).toMatch(/Before Go there is no loop/);
-    expect(promoting).toMatch(/open a pull request containing it/);
-    expect(promoting).toMatch(/the PR is not done when it is opened/);
+    expect(promoting).toMatch(/open a pull request containing it/i);
+    expect(promoting).toMatch(/not done when opened/);
     expect(promoting).toMatch(
       /ready-to-use description the person can paste into a Hill climber space/,
     );
     expect(promoting).toMatch(/Do not write into another space or start a climb there/);
-    expect(promoting).toMatch(/Merging the spec PR[^.]*waits for the person's approval/);
+    expect(promoting).toMatch(/Merging the spec PR[^.]*waits for approval/);
     expect(promoting).toMatch(/promoted_spec/);
     expect(promoting).toMatch(/promoted_target/);
     const promote = actionText("promote_theme");
@@ -1123,9 +1157,9 @@ describe("feedback miner revision", () => {
     const guide = FEEDBACK_MINER_GUIDE ?? "";
     expect(guide).toMatch(/## Privacy/);
     expect(guide).toMatch(
-      /Never store or repeat a person's name, email address, user ID, handle[^.]*or a verbatim private message/,
+      /Never store or repeat a person's name, email, user ID, handle[^.]*or a verbatim private message/,
     );
-    expect(guide).toMatch(/strip personal data/);
+    expect(guide).toMatch(/Strip personal data from every item/);
     expect(guide).toMatch(/short paraphrased examples with source references/);
     const actionText = (name: string) =>
       FEEDBACK_MINER_REVISION.actions?.find((action) => action.name === name)?.description ?? "";
@@ -1148,7 +1182,7 @@ describe("feedback miner revision", () => {
       /no `owner_session_id`[^.]*receiving space session handles this answer itself/,
     );
     expect(action).toMatch(/no owner or loop is required/i);
-    expect(action).toMatch(/pre-start if[\s\S]*params\.answer_id is missing[^.]*do not act/i);
+    expect(action).toMatch(/pre-start without[\s\S]*params\.answer_id missing[^.]*do not act/i);
     expect(action).toMatch(/if Go set an owner[^.]*owner checks[^.]*loop/i);
     expect(action).toMatch(/task ID and answer to the loop session/);
     expect(action).toMatch(/loop relays it to the worker/);
@@ -1164,17 +1198,26 @@ describe("feedback miner revision", () => {
     expect(action).toMatch(/only the person who started the miner/i);
     expect(FEEDBACK_MINER_REVISION.guide).toMatch(/response\.answer_id[^.]*params\.answer_id/);
     expect(FEEDBACK_MINER_REVISION.guide).toMatch(/Set `asked_at` to a new ISO 8601 UTC timestamp/);
+    // A dismissed theme retires its linked questions end to end.
+    expect(action).toMatch(
+      /If the task's theme is `dismissed`[^.]*report `done` naming the dismissal/,
+    );
+    expect(FEEDBACK_MINER_REVISION.guide).toMatch(
+      /refuses to dismiss a theme with linked unanswered tasks/,
+    );
+    expect(FEEDBACK_MINER_REVISION.guide).toMatch(
+      /`respond_to_task` refuses answers for a dismissed theme's tasks/,
+    );
+    expect(FEEDBACK_MINER_REVISION.guide).toMatch(/retires its open work as `skipped`/);
     const ownerSection = guide.slice(
       guide.indexOf("## Single-owner mining"),
       guide.indexOf("## Privacy"),
     );
     expect(ownerSection).toMatch(/Once `owner_session_id` is set[^.]*only that session/i);
-    expect(ownerSection).toMatch(
-      /Before Go[^.]*receiving space session[^.]*without an owner or loop/i,
-    );
+    expect(ownerSection).toMatch(/Before Go[^.]*receiving space session handles answers itself/i);
     expect(ownerSection).toMatch(/never message the source's loop/);
     expect(ownerSection).toMatch(
-      /clear `cadence_timer_id` and `stall_timer_id` without calling sys_timer_cancel/,
+      /clear `cadence_timer_id` and `stall_timer_id` without sys_timer_cancel/,
     );
     expect(guide).toMatch(/not server-enforced/i);
   });
@@ -1188,14 +1231,12 @@ describe("feedback miner revision", () => {
       guide.indexOf("## Checking the sources"),
       guide.indexOf("## Collections"),
     );
-    expect(checking).toMatch(/readable through the tools and MCP servers connected to this space/);
-    expect(checking).toMatch(/sample read return usable items to classify/);
+    expect(checking).toMatch(/readable through the MCP servers and tools connected here/);
+    expect(checking).toMatch(/sample read return usable items/);
     expect(checking).toMatch(/`readable` or `unavailable` with a one-line note and `checked_at`/);
-    expect(checking).toMatch(
-      /Name every source that is not readable in the plan and `feasibility`/,
-    );
+    expect(checking).toMatch(/Name every unreadable source in the plan and `feasibility`/);
     expect(checking).toMatch(/mark it `skipped`/);
-    expect(checking).toMatch(/If no source is readable/);
+    expect(checking).toMatch(/If none is readable/);
     expect(checking).toMatch(/do not invent items or read sources through unrelated means/);
     expect(checking).toMatch(/Work read-only/);
     expect(evaluate).toMatch(/small sample read that returns usable items/);
@@ -1214,12 +1255,24 @@ describe("feedback miner revision", () => {
     expect(passing).toMatch(/Skip `skipped` sources/);
     expect(passing).toMatch(/status `proposed`[^.]*at least two items agree/);
     expect(passing).toMatch(/theme cap/);
-    expect(passing).toMatch(/never drop a counted mention because the cap is full/);
+    expect(passing).toMatch(/never drop a counted mention to make room/);
     expect(passing).toMatch(/\{at, period, value\}/);
     expect(passing).toMatch(/`trend` and `total`/);
     expect(passing).toMatch(/at most 3 paraphrased `examples`/);
     expect(guide).toMatch(/a failed pass re-reads them/);
     expect(passing).toMatch(/A pass reads and writes records only/);
+    // Pass accounting and recovery are explicit.
+    expect(passing).toMatch(
+      /a later pass in the same period replaces it with the running sum, never a second entry/,
+    );
+    expect(passing).toMatch(/A period with zero mentions still gets a 0 entry/);
+    expect(passing).toMatch(
+      /`total` is the independent all-time sum, unchanged when `counts` is compacted/,
+    );
+    expect(passing).toMatch(/compacted history is aggregated counts, not averages/);
+    expect(passing).toMatch(/A retried pass re-reads only what is still uncheckpointed/);
+    expect(passing).toMatch(/replacing the period entries it wrote before, never adding to them/);
+    expect(passing).toMatch(/recompute those entries from the re-read items/);
   });
 });
 

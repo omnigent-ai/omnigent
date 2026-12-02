@@ -443,10 +443,12 @@ the header menu), and each place is a separate entry point.
   the trend, and short paraphrased examples with source references. **Run a pass
   now** runs one pass between scheduled ones. **Draft spec** and **Hill climber
   target** promote a theme into a spec pull request or a paste-ready target
-  description; **Dismiss** and the theme **Add** box manage the list. Records
+  description; **Dismiss**, **Track again**, and the theme **Add** box manage
+  the list; **Offer again** re-lists a previously picked suggestion. Records
   keep only theme summaries, counts and paraphrased examples: no names, emails,
   user IDs or verbatim private messages. **Pause**, **Resume**, **Stop**, and
-  **Mine further** request state changes. With spaces on,
+  **Mine further** request state changes; a miner copied from another space
+  shows **Resume** to continue it here. With spaces on,
   sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because space tabs and full screen live only in
   it. A space's toolbar renames it in place from its name, and has **Comments**
@@ -1756,11 +1758,13 @@ its discoverability.
   readable (the source cards show **Readable** or **Not readable**), and plans the
   pass; before starting, **Pick a different area** → **Discard** removes the area
   and its plan, and a not-workable area can take more context via **Re-check**.
-  **See an example miner** opens sample data; theme cards draw each theme's
-  counts, and **Draft spec** / **Hill climber target** / **Dismiss** manage them.
-  **Run a pass now** runs one pass between scheduled ones. **Pause**, **Resume**,
-  **Stop**, and **Mine further** request state changes. Its template tests cover
-  these actions.
+  When a previously picked suggestion is left without an area, **Offer again**
+  makes it available. **See an example miner** opens sample data; theme cards
+  draw each theme's counts, and **Draft spec** / **Hill climber target** /
+  **Dismiss** / **Track again** manage them. **Run a pass now** runs one pass
+  between scheduled ones. **Pause**, **Resume**, **Stop**, and **Mine further**
+  request state changes; a copied miner shows **Resume** to continue it here.
+  Its template tests cover these actions.
   Once a story is built, Data story drops its "How this works" guide. Neither Data
   story nor Where was I has a way back to an earlier look on the page; the space session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly
