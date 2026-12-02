@@ -192,7 +192,8 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     assert view["mandate"] == ("Ship weekly." if status == 200 else "")
     assert view["permission_level"] == level and "board_readers" not in view
     other = uuid.uuid4().hex
-    assert view["review_stage"] is None
+    # The default stages' review stage, until the owner names another.
+    assert view["review_stage"] == "review"
     for owner_only in ({"board_readers": [other]}, {"review_stage": "review"}):
         refused = await client.patch(url, json=owner_only, headers=AS_BOB)
         assert refused.status_code == 403
@@ -202,9 +203,8 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
         assert refused.status_code == 403, refused.text
     owned = await client.patch(url, json={"board_readers": [other]}, headers=AS_ALICE)
     assert owned.status_code == 200 and owned.json()["board_readers"] == [other]
-    # The default stages have no code_review stage until the owner names theirs.
-    reviewed = await client.patch(url, json={"review_stage": "review"}, headers=AS_ALICE)
-    assert reviewed.status_code == 200 and reviewed.json()["review_stage"] == "review"
+    reviewed = await client.patch(url, json={"review_stage": "in_progress"}, headers=AS_ALICE)
+    assert reviewed.status_code == 200 and reviewed.json()["review_stage"] == "in_progress"
     invalid = await client.patch(url, json={"board_readers": [project_id]}, headers=AS_ALICE)
     assert invalid.status_code == 400
     removed = await client.patch(url, json={"mandate": None}, headers=AS_ALICE)
