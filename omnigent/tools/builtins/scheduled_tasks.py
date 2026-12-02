@@ -68,6 +68,16 @@ _MAX_RETRIES_PROPERTY: dict[str, Any] = {
         "delivered is never retried."
     ),
 }
+# The overlap mode, the same in the create and update schemas.
+_OVERLAP_MODE_PROPERTY: dict[str, Any] = {
+    "type": "string",
+    "enum": ["allow", "skip"],
+    "description": (
+        "Optional. What a scheduled run does while the previous run is still going (its "
+        "session busy or waiting on an approval): 'allow' (default) starts it anyway, "
+        "'skip' records it as skipped. Run now always starts."
+    ),
+}
 _RRULE_DESC = (
     "RFC 5545 recurrence rule, e.g. 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' (daily at "
     "9am) or 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0' (weekday "
@@ -189,6 +199,7 @@ class SysScheduledTaskCreateTool(Tool):
                             ),
                         },
                         "max_retries": _MAX_RETRIES_PROPERTY,
+                        "overlap_mode": _OVERLAP_MODE_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],
@@ -401,6 +412,7 @@ class SysScheduledTaskUpdateTool(Tool):
                             ),
                         },
                         "max_retries": _MAX_RETRIES_PROPERTY,
+                        "overlap_mode": _OVERLAP_MODE_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],

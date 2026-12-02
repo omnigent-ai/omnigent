@@ -55,6 +55,7 @@ import { ComposerConfigSections } from "@/components/composer/ComposerConfigSect
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
 import { PickerSectionHeader } from "@/components/composer/HarnessMenuRow";
+import { AutomationOverlapField } from "@/components/scheduled/AutomationOverlapField";
 import { AutomationRetryField } from "@/components/scheduled/AutomationRetryField";
 import {
   TriggerTemplateFields,
@@ -151,6 +152,7 @@ import {
   type ScheduledTask,
   type AutomationTemplateId,
   type ScheduledTaskExecutionTarget,
+  type ScheduledTaskOverlapMode,
   type ScheduledTaskSessionMode,
 } from "@/lib/scheduledTasksApi";
 import {
@@ -187,6 +189,9 @@ function changesNothing(body: Record<string, unknown>, task: ScheduledTask): boo
 const AUTOMATION_CONTROL_TRIGGER_CLASS_NAME =
   "h-9! min-h-9! max-w-full justify-start gap-1.5 rounded-lg border border-input bg-transparent py-2 pr-2 pl-2.5 text-ui leading-5 font-normal md:min-h-9! [&_svg]:p-0! [&>svg:last-child]:ml-auto [&>svg:last-child]:text-muted-foreground [&>svg:last-child]:opacity-100 [&_[data-testid$='-agent-model-value']]:font-normal";
 const AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME = `${AUTOMATION_CONTROL_TRIGGER_CLASS_NAME} border-transparent`;
+
+// Offered in this order when the server accepts them.
+const OVERLAP_MODES: readonly ScheduledTaskOverlapMode[] = ["allow", "skip"];
 
 type AutomationTriggerType = "schedule" | TriggerSource;
 const AUTOMATION_TRIGGER_TYPES: readonly AutomationTriggerType[] = ["schedule", ...TRIGGER_SOURCES];
@@ -323,6 +328,9 @@ export function CreateScheduledTaskDialog({
   const notificationsSupported = info !== "loading" && info.scheduled_task_notifications === true;
   const sessionModesSupported = info !== "loading" && info.scheduled_task_session_modes === true;
   const retriesSupported = info !== "loading" && info.scheduled_task_retries === true;
+  const overlapModes = OVERLAP_MODES.filter(
+    (mode) => info !== "loading" && info.scheduled_task_overlap_modes?.includes(mode),
+  );
   const triggersSupported =
     sessionModesSupported && isFeatureEnabled(info, "session_orchestration");
   // Provider-named label for the sandbox host option (e.g. "Modal Sandbox"),
@@ -561,6 +569,7 @@ export function CreateScheduledTaskDialog({
   const [baseBranch, setBaseBranch] = useState<string | null>(null);
   const [notifications, setNotifications] = useState(true);
   const [maxRetries, setMaxRetries] = useState(DEFAULT_SCHEDULED_TASK_RETRIES);
+  const [overlapMode, setOverlapMode] = useState<ScheduledTaskOverlapMode>("allow");
   // When on, each fire runs in a FRESH managed sandbox (execution_target =
   // "managed_sandbox") instead of a connected host. Catalog-backed providers
   // offer repository selection instead of browsing a connected host.
@@ -686,6 +695,7 @@ export function CreateScheduledTaskDialog({
       setTimezone(editingTask?.timezone ?? localTimezone());
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
+      setOverlapMode(editingTask?.overlapMode ?? "allow");
       if (editingTask) {
         const parsedSchedule = savedSchedule;
         setName(editingTask.name);
@@ -1311,6 +1321,8 @@ export function CreateScheduledTaskDialog({
     triggerMode || triggerType !== "schedule" || editedTriggerSource !== null;
   // A trigger polls again within minutes, which a retry would rarely beat.
   const retriesShown = retriesSupported && !usesTriggerSchedule;
+  // A trigger has its own check for a busy polling session.
+  const overlapShown = overlapModes.length > 1 && !usesTriggerSchedule;
   const compatibleTriggerSchedule =
     validateSchedule(defaultTriggerSchedule, {
       sessionMode,
@@ -1800,6 +1812,9 @@ export function CreateScheduledTaskDialog({
         timezone,
         ...(maxCostUsd !== (editingTask?.maxCostUsd ?? null) ? { maxCostUsd } : {}),
         ...(sendsRetries ? { maxRetries: retriesShown ? maxRetries : 0 } : {}),
+        ...(overlapShown && overlapMode !== (editingTask?.overlapMode ?? "allow")
+          ? { overlapMode }
+          : {}),
         ...(executionTargetChanged ? { executionTarget } : {}),
         ...(worktreesSupported && baseBranch !== (editingTask?.baseBranch ?? null)
           ? { baseBranch }
@@ -2664,6 +2679,15 @@ export function CreateScheduledTaskDialog({
                             <AutomationRetryField
                               maxRetries={maxRetries}
                               onMaxRetriesChange={setMaxRetries}
+                              triggerClassName={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                            />
+                          )}
+
+                          {overlapShown && (
+                            <AutomationOverlapField
+                              overlapMode={overlapMode}
+                              modes={overlapModes}
+                              onChange={setOverlapMode}
                               triggerClassName={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
                             />
                           )}

@@ -68,6 +68,7 @@ class ScheduledTaskDispatchStore(Protocol):
         next_run_at: int | None,
         host_id: str | None,
         lease_seconds: int,
+        running_since: int | None = None,
     ) -> ScheduledTaskRun | None:
         """Advance an unchanged task and insert its unique starting run atomically.
 
@@ -77,6 +78,12 @@ class ScheduledTaskDispatchStore(Protocol):
         as does a changed task. Neither case starts another run. A retry of an
         earlier run that has not started is recorded as ``skipped``
         (``retry_superseded``).
+
+        With *running_since*, for a task whose overlap check found no run going,
+        the claim asks :meth:`has_unfinished_run` again under the task lock. If a
+        run has started since, such as a retry another replica claimed, or only
+        stale runs it cannot read past are in the way, which it fails, this
+        returns None and leaves the occurrence due for the next poll to decide.
 
         A timer runs one firing at a time: while its previous run is unfinished, this
         returns None and changes nothing. Otherwise it first deletes the timer's
@@ -90,6 +97,41 @@ class ScheduledTaskDispatchStore(Protocol):
         """Advance an unchanged task past its due occurrence without recording a run.
 
         Returns False, changing nothing, if the task changed since it was listed.
+        """
+        ...
+
+    def has_unfinished_run(self, scheduled_task_id: str, *, running_since: int) -> bool:
+        """Whether a run of the task is ``starting``, ``running``, or a waiting Run now request.
+
+        Asked before a due occurrence of a task whose ``overlap_mode`` is ``skip``.
+        A ``running`` run that fired at or before *running_since* (or, with no fire
+        time, was scheduled then) is stale and doesn't count, and neither does a
+        retry that has not started. The read is bounded, so a full page of stale
+        ``running`` runs could hide a newer one. This fails that page, as the
+        stale-run backstop would, and answers True until a later call can tell.
+        """
+        ...
+
+    def skip_overlapping_occurrence(
+        self,
+        task: ScheduledTask,
+        *,
+        now: int,
+        next_run_at: int,
+        host_id: str | None,
+        running_since: int | None,
+    ) -> ScheduledTaskRun | None:
+        """Advance an unchanged task past its due occurrence, recording it as ``skipped``.
+
+        For a task whose ``overlap_mode`` is ``skip`` while its previous run is still
+        going: the run gets ``error_code`` ``previous_run_active``, and a retry still
+        waiting is superseded as a claim would. With *running_since*, the write first
+        checks again, under the task lock, that :meth:`has_unfinished_run` still
+        holds. It records nothing if that run ended meanwhile, or if only stale
+        runs it cannot read past are in the way, which it fails. Pass ``None`` when
+        the session the task continues is what is busy. Returns None then, and if
+        the task changed since it was listed; an occurrence that already has a run
+        only advances.
         """
         ...
 

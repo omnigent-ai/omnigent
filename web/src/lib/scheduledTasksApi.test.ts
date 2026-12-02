@@ -137,12 +137,15 @@ describe("getScheduledTask", () => {
     expect((await getScheduledTask("st_1")).maxCostUsd).toBe(maxCostUsd ?? null);
   });
 
-  it("reads the retry count, defaulting to none on older servers", async () => {
+  it("reads the retry count and overlap mode, defaulting to none on older servers", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
-    fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, max_retries: 2 }));
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ ...TASK_WIRE, max_retries: 2, overlap_mode: "skip" }),
+    );
     const older = await getScheduledTask("st_1");
     const current = await getScheduledTask("st_1");
     expect([older.maxRetries, current.maxRetries]).toEqual([0, 2]);
+    expect([older.overlapMode, current.overlapMode]).toEqual(["allow", "skip"]);
   });
 
   it("GETs /v1/scheduled-tasks/{id} and encodes the id", async () => {
@@ -301,6 +304,16 @@ describe("createScheduledTask", () => {
     expect(unsaid).not.toHaveProperty("max_retries");
     // An explicit 0 keeps a server with retries from picking its own default.
     expect([off.max_retries, on.max_retries]).toEqual([0, 2]);
+  });
+
+  it("sends an overlap mode only when it isn't the default", async () => {
+    const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    await createScheduledTask({ ...base, overlapMode: "allow" });
+    await createScheduledTask({ ...base, overlapMode: "skip" });
+    const [allow, skip] = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
+    expect(allow).not.toHaveProperty("overlap_mode");
+    expect(skip.overlap_mode).toBe("skip");
   });
 
   it("POSTs required fields and omits unset optionals", async () => {
@@ -498,6 +511,11 @@ describe("updateScheduledTask", () => {
   it.each([
     ["sends an explicit 0 to turn retries off", { maxRetries: 0 }, { max_retries: 0 }],
     ["changes the retry count", { maxRetries: 2 }, { max_retries: 2 }],
+    [
+      "sends an explicit allow to stop skipping",
+      { overlapMode: "allow" as const },
+      { overlap_mode: "allow" },
+    ],
   ])("%s", async (_, input, body) => {
     fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
     await updateScheduledTask("st_1", input);

@@ -476,6 +476,7 @@ describe("header, prompt, configuration", () => {
     expect(screen.getByTestId("task-detail-cost-limit")).toHaveTextContent("No limit");
     // Retries are listed only when they are on.
     expect(screen.queryByTestId("task-detail-retries")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("task-detail-overlap")).not.toBeInTheDocument();
   });
 
   it("shows saved launch settings and the continued session configuration", () => {
@@ -494,6 +495,7 @@ describe("header, prompt, configuration", () => {
         timezone: "America/Los_Angeles",
         maxCostUsd: 2.5,
         maxRetries: 2,
+        overlapMode: "skip",
       }),
     );
     renderPage();
@@ -509,6 +511,7 @@ describe("header, prompt, configuration", () => {
     expect(screen.getByTestId("task-detail-timezone")).toHaveTextContent("America/Los_Angeles");
     expect(screen.getByTestId("task-detail-cost-limit")).toHaveTextContent("$2.50");
     expect(screen.getByTestId("task-detail-retries")).toHaveTextContent("2 retries");
+    expect(screen.getByTestId("task-detail-overlap")).toHaveTextContent("Skip it");
     expect(screen.getByText(/saved launch settings/)).toBeInTheDocument();
   });
 
