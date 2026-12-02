@@ -32,8 +32,8 @@ class Pacing:
     """How long a run works and how it paces itself.
 
     :param budget_seconds: Most time one run works.
-    :param pause_seconds: Pause after each full batch.
-    :param slow_batch_seconds: A batch slower than this ends the run, since the
+    :param pause_seconds: Pause after each full batch or discovery page.
+    :param slow_batch_seconds: A batch or discovery page slower than this ends the run, since the
         database is likely under load.
     """
 
@@ -80,6 +80,13 @@ class _Run:
         self.stopped = self.stopped or self._monotonic() >= self._deadline
         return self.stopped
 
+    def slow(self, started: float) -> bool:
+        """Stop the run if a batch or discovery page took too long."""
+        if self._monotonic() - started > self._pacing.slow_batch_seconds:
+            _logger.info("Ending a beta %s run early after a slow batch or page", self._lease)
+            self.stopped = True
+        return self.stopped
+
     def batch(self, work: Callable[[], int]) -> int:
         """Run one batch unless the run has stopped; returns its row count, 0 once stopped."""
         if self.out_of_time():
@@ -87,10 +94,11 @@ class _Run:
         started = self._monotonic()
         count = work()
         self.deleted += count
-        if self._monotonic() - started > self._pacing.slow_batch_seconds:
-            _logger.info("Ending a beta %s run early after a slow batch", self._lease)
-            self.stopped = True
-        elif self.renew() is not None and count >= beta_store.DELETE_BATCH:
+        if (
+            not self.slow(started)
+            and self.renew() is not None
+            and count >= beta_store.DELETE_BATCH
+        ):
             self._sleep(self._pacing.pause_seconds)
         return count
 
@@ -145,13 +153,17 @@ def run_sweep(
     cursor = state.get("cursor")
     try:
         while not run.out_of_time():
+            started = monotonic()
             missing, cursor = store.deleted_projects(cursor)
+            if run.slow(started):
+                break
             for workspace, project in missing:
                 with workspace_scope(workspace):
                     while run.batch(partial(store.delete_project, project)):
                         pass
             if run.stopped or run.renew({"cursor": cursor}) is None or cursor is None:
                 break
+            sleep(pacing.pause_seconds)
     finally:
         run.finish()
     return run.deleted

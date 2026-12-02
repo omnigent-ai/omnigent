@@ -372,7 +372,7 @@ class SqlAlchemyBetaFactoryStore:
         now = int(self._clock())
 
         def write(session: Session) -> None:
-            self._upsert(session, workspace, project, spec, raw_key, now, lambda _: payload)
+            self._upsert(session, workspace, project, spec, raw_key, now, payload)
 
         try:
             self._write("put_doc", write)
@@ -659,40 +659,50 @@ class SqlAlchemyBetaFactoryStore:
             .with_for_update(skip_locked=True)
         )
 
-        def write(session: Session) -> list[Any]:
-            rows = list(session.execute(due))
-            if rows:
+        def write(session: Session) -> list[QueueItem]:
+            items = []
+            for row in list(session.execute(due)):
+                try:
+                    payload = _payload(row[3])
+                except _UNREADABLE as error:
+                    _log_skipped(error, row.project_id, f"{queue} queue item {row.id}")
+                    session.execute(delete(table).where(*scope, table.id == row.id))
+                    continue
                 session.execute(
                     update(table)
-                    .where(*scope, table.id.in_([row.id for row in rows]))
-                    .values(lease_until=until, due_at=until, attempts=table.attempts + 1)
+                    .where(*scope, table.id == row.id)
+                    .values(lease_until=until, due_at=until, attempts=row.attempts + 1)
                 )
-            return rows
+                items.append(
+                    QueueItem(
+                        queue, row.id, row.project_id, payload, row.attempts + 1, row.created_at
+                    )
+                )
+            return items
 
-        items, dropped = [], []
-        for row in self._write("claim_work", write):
-            payload = _opened(row[3])
-            item = QueueItem(
-                queue, row.id, row.project_id, payload or {}, row.attempts + 1, row.created_at
-            )
-            if payload is None or not self._gate(row.project_id):
-                dropped.append(row.id)
-            elif row.attempts >= spec.max_attempts:
+        items = []
+        for item in self._write("claim_work", write):
+            if not self._gate(item.project_id):
+                self.ack(item)
+            elif item.attempts > spec.max_attempts:
                 # Its last claim's lease ran out with no ack or retry.
-                self._dead_letter(spec, replace(item, attempts=row.attempts))
+                self._dead_letter(
+                    spec, replace(item, attempts=item.attempts - 1), generation=item.attempts
+                )
             else:
                 items.append(item)
-        if dropped:
-            self._drop(spec.code, dropped)
         return items
 
     def ack(self, item: QueueItem) -> bool:
-        """Delete a finished item; whether it was still queued."""
-        return self._drop(_queue(item.queue).code, [item.id]) > 0
+        """Delete a finished item only if its claim is still current.
+
+        Returns whether it was deleted.
+        """
+        return self._drop(_queue(item.queue).code, item.id, item.attempts) > 0
 
     def retry(self, item: QueueItem) -> None:
         """Make a failed item due again after a doubling backoff, or a dead letter once
-        it has used its attempts."""
+        it has used its attempts. A stale claim leaves a newer claim unchanged."""
         spec = _queue(item.queue)
         if item.attempts >= spec.max_attempts:
             self._dead_letter(spec, item)
@@ -703,7 +713,11 @@ class SqlAlchemyBetaFactoryStore:
         pk = (table.workspace_id == workspace, table.queue == spec.code, table.id == item.id)
 
         def write(session: Session) -> None:
-            session.execute(update(table).where(*pk).values(due_at=now + delay, lease_until=None))
+            session.execute(
+                update(table)
+                .where(*pk, table.attempts == item.attempts)
+                .values(due_at=now + delay, lease_until=None)
+            )
 
         self._write("retry_work", write)
 
@@ -911,16 +925,13 @@ class SqlAlchemyBetaFactoryStore:
         spec: DocKind,
         key: bytes,
         now: int,
-        make: Callable[[dict[str, Any] | None], dict[str, Any]],
+        payload: dict[str, Any],
     ) -> None:
-        """Write *key*'s document as ``make(current payload or None)``, counting a new key."""
+        """Replace *key*'s document without reading its payload, counting a new key."""
         pk = _doc_pk(workspace, project, spec.code, key)
         found = session.execute(
-            select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
-            .where(*pk)
-            .with_for_update()
+            select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
         ).first()
-        payload = make(None if found is None else _opened(found[0]))
         _require_version(payload)
         expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
         values = {"payload": payload, "updated_at": now, "expires_day": expires}
@@ -978,36 +989,48 @@ class SqlAlchemyBetaFactoryStore:
             )
         )
 
-    def _drop(self, code: int, ids: list[str]) -> int:
-        """Delete queue items of this workspace by id; returns how many."""
+    def _drop(self, code: int, item_id: str, generation: int) -> int:
+        """Delete an item only while its claimed generation is current.
+
+        Returns how many rows were deleted.
+        """
         table, workspace = SqlBetaFactoryQueue, current_workspace_id()
 
         def write(session: Session) -> int:
             result = session.execute(
                 delete(table).where(
-                    table.workspace_id == workspace, table.queue == code, table.id.in_(ids)
+                    table.workspace_id == workspace,
+                    table.queue == code,
+                    table.id == item_id,
+                    table.attempts == generation,
                 )
             )
             return int(getattr(result, "rowcount", 0))
 
         return self._write("drop_work", write)
 
-    def _dead_letter(self, spec: WorkQueue, item: QueueItem) -> None:
+    def _dead_letter(
+        self, spec: WorkQueue, item: QueueItem, *, generation: int | None = None
+    ) -> None:
         """Replace an item that ran out of attempts with a dead-letter document. The
         item is dropped instead when its project's dead letters are full or it won't fit."""
+        generation = item.attempts if generation is None else generation
         workspace, now = current_workspace_id(), int(self._clock())
         letter = {"v": 1, "queue": item.queue, "attempts": item.attempts, "item": item.payload}
         table, key = SqlBetaFactoryQueue, f"{spec.code}:{item.id}".encode()
 
         def write(session: Session) -> None:
-            session.execute(
+            result = session.execute(
                 delete(table).where(
-                    table.workspace_id == workspace, table.queue == spec.code, table.id == item.id
+                    table.workspace_id == workspace,
+                    table.queue == spec.code,
+                    table.id == item.id,
+                    table.attempts == generation,
                 )
             )
-            self._upsert(
-                session, workspace, item.project_id, _DEAD_LETTERS, key, now, lambda _: letter
-            )
+            if not getattr(result, "rowcount", 0):
+                return
+            self._upsert(session, workspace, item.project_id, _DEAD_LETTERS, key, now, letter)
 
         try:
             self._write("dead_letter_work", write)
@@ -1018,7 +1041,7 @@ class SqlAlchemyBetaFactoryStore:
                 item.queue,
                 type(exc).__name__,
             )
-            self._drop(spec.code, [item.id])
+            self._drop(spec.code, item.id, generation)
 
     def _write(self, operation: str, callback: Callable[[Session], _T]) -> _T:
         """Run a write transaction, replaying once a lost race to insert the same new key."""

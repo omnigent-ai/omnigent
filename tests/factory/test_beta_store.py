@@ -67,11 +67,29 @@ def _statements(engines: list[sa.Engine]) -> Iterator[list[str]]:
 
 
 def test_documents_replace_by_key_and_list_in_key_order(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for key in ("b", "a:2", "a:1", "c"):
         assert store.put_doc(project, "note", key, {"v": 1, "text": key}) is True
-    assert store.put_doc(project, "note", "c", {"v": 2, "text": "new"}) is True
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(SqlBetaFactoryDoc.project_id == project, SqlBetaFactoryDoc.doc_key == b"c")
+            .values(payload=sa.type_coerce(b"damaged", sa.LargeBinary))
+        )
+    # A replacement must not even try to open the previous payload.
+    with monkeypatch.context() as patch:
+
+        def refuse_old_payload(_stored: bytes) -> None:
+            pytest.fail("replacement decoded the previous payload")
+
+        patch.setattr(beta_store, "_opened", refuse_old_payload)
+        patch.setattr(beta_store, "_payload", refuse_old_payload)
+        assert store.put_doc(project, "note", "c", {"v": 2, "text": "new"}) is True
     doc = store.get_doc(project, "note", "c")
     assert doc is not None and doc.payload == {"v": 2, "text": "new"} and doc.expires_day is None
     pages = _pages(lambda after: store.list_docs(project, "note", after=after, limit=3))
@@ -140,7 +158,7 @@ def test_document_caps_count_new_keys_exactly(
 
 
 def test_oversized_values_are_refused_without_counting(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     with pytest.raises(BetaValueTooLargeError):
         store.put_doc(project, "note", "k" * 129, {"v": 1})
@@ -230,7 +248,7 @@ def _unreadable_payloads() -> list[Any]:
 def test_reads_skip_payloads_they_cannot_open(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
-    clock: _Clock,
+    clock: FakeClock,
     db_uri: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
