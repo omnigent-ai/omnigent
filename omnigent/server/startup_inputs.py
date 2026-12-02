@@ -27,6 +27,7 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.runtime import pending_inputs
 from omnigent.server.host_registry import HostConnection, HostRegistry
+from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.scheduled.telemetry import (
     current_fire_stage,
     current_scheduled_run,
@@ -240,6 +241,9 @@ class ManagedStartupInputs:
         self._receipt_watches: set[asyncio.Task[None]] = set()
         # Sessions without a managed host, each drained by its own task while it has inputs.
         self._drains: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
+        #: The session access the server's projects confer. Saved inputs are delivered
+        #: with it, as requests are, since their senders may be projects' members.
+        self.session_access: ProjectSessionAccess | None = None
 
     async def enqueue(
         self,
@@ -719,8 +723,14 @@ class ManagedStartupInputs:
             if isinstance(item.data, (MessageData, SlashCommandData))
             else None
         )
-        with scheduled_run_scope(
-            options.scheduled_run if options else None, session_id=session_id
+        projects = (
+            project_session_access_scope(self.session_access)
+            if self.session_access is not None
+            else contextlib.nullcontext()
+        )
+        with (
+            projects,
+            scheduled_run_scope(options.scheduled_run if options else None, session_id=session_id),
         ):
             start_fire_stage("input_validation", session_id=session_id)
             await self._deliver_scoped(app, session_id, item)

@@ -1,12 +1,14 @@
 """Factory's outbox delivery: responders, @mentions, review hand-offs, per-owner gates
-and scopes, the default comment audience, and one delivery per event."""
+and scopes, turns that act as their author, the default comment audience, and one
+delivery per event."""
 
 from __future__ import annotations
 
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -16,7 +18,7 @@ from omnigent.entities import Project
 from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, REVIEWER_SETTING, ProjectIdentity
-from omnigent.factory.notifications import FactoryNotifications
+from omnigent.factory.notifications import FactoryNotifications, TurnActor, turn_level
 from omnigent.factory.responder import (
     ASKER,
     ASSIGNEE,
@@ -29,6 +31,7 @@ from omnigent.factory.responder import (
     responder_order,
 )
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.stages import REVIEW_STAGE_SETTING
 from omnigent.factory.ticket_store import (
     NOTIFICATION_AWAITING_WORKER,
@@ -38,13 +41,14 @@ from omnigent.factory.ticket_store import (
     NOTIFICATION_SKIPPED,
     EventActor,
 )
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.factory.tools import FactoryTools
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.project_store.access import OwnerOnlyProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 OWNER = "owner@example.com"
+EDITOR = "editor@example.com"
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,7 @@ class _Turn:
     automatic: str | None
     workspace_id: int
     account: str | None
+    user_id: str | None
 
 
 class _Sessions:
@@ -75,6 +80,7 @@ class _Sessions:
                 options["automatic"],
                 current_workspace_id(),
                 current_account_user(),
+                options["actor"].user_id,
             )
         )
         return True
@@ -93,8 +99,9 @@ class _Board:
         self.factory = FactoryRuntime(
             db_uri,
             enabled_for=self._enabled,
-            access_provider=OwnerOnlyProjectAccessProvider(),
+            access_provider=SqlProjectShareProvider(db_uri),
             conversation_store=self.conversations,
+            project_store=SqlAlchemyProjectStore(db_uri),
             session_owner=lambda session: self.owners.get(session.id, OWNER),
         )
         self.sent = _Sessions()
@@ -112,6 +119,14 @@ class _Board:
         )
         assert project is not None
         return project
+
+    def share(self, project: Project, user_id: str, level: int | None) -> None:
+        """Share *project* with *user_id* at *level*, or take the share away for ``None``."""
+        shares = SqlProjectShareProvider(self.db_uri)
+        if level is None:
+            shares.revoke(project, user_id, actor=OWNER)
+        else:
+            shares.grant(project, user_id, level, actor=OWNER)
 
     def session(self, project: Project, role: ProjectIdentity | None = None) -> str:
         session = self.conversations.create_conversation(project_id=project.id)
@@ -418,8 +433,11 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     reviewing = reviewer.active_session_id
     assert reviewing is not None
     ticket = board.ticket(project, worker, reviewing)
-    tickets.update_ticket(factory, board.agent(project, worker), ticket, stage_id=review)
-    board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
+    # The worker's agent runs as an Editor, so what it writes is relayed as the Editor.
+    board.share(project, EDITOR, LEVEL_EDIT)
+    as_editor = FactoryCaller(EDITOR, project, LEVEL_EDIT, worker)
+    tickets.update_ticket(factory, as_editor, ticket, stage_id=review)
+    tickets.comment_on_ticket(factory, as_editor, ticket, text="Ready: commit abc1234.")
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
     await board.worker.run_pass()
     handoff, to_reviewer, to_worker = board.sent.turns
@@ -428,6 +446,7 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     assert to_reviewer.session_id == reviewing and to_reviewer.automatic is None
     assert "Ready: commit abc1234." in to_reviewer.text
     assert to_worker.session_id == worker and "One blocking finding." in to_worker.text
+    assert [turn.user_id for turn in board.sent.turns] == [EDITOR, EDITOR, OWNER]
 
 
 @pytest.mark.asyncio
@@ -502,3 +521,66 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
         (OWNER, 0, OWNER),
         ("away@example.com", 7, "away@example.com"),
     }
+
+
+@pytest.mark.asyncio
+async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
+    board: _Board,
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    builder = board.role(project, "Builder", running=False)
+    board.share(project, EDITOR, LEVEL_EDIT)
+    ticket = board.ticket(project)
+    editor = FactoryCaller(EDITOR, project, LEVEL_EDIT)
+    tickets.comment_on_ticket(board.factory, editor, ticket, text="Start the Builder.")
+    board.comment(project, ticket, "Yes, please.")
+    await board.worker.run_pass()
+    assert [(turn.session_id, turn.user_id) for turn in board.sent.turns] == [
+        (lead, EDITOR),
+        (lead, OWNER),
+    ]
+    # The Lead's tools act for the turn's user, so the Editor's turn can't start a role.
+    tools = FactoryTools(board.factory, board.conversations)
+    session = board.conversations.get_conversation(lead)
+    assert session is not None
+
+    async def call(name: str, user_id: str, **arguments: Any) -> dict[str, Any]:
+        request = cast(Any, SimpleNamespace())
+        return await tools.call(session, name, arguments, {"run_as": user_id}, request=request)
+
+    started = await call("identity_session", EDITOR, identity_id=builder.id)
+    assert started["isError"] and "Only the project owner" in started["result"]["output"]
+    # The level is the author's when the turn is delivered, not when they wrote it.
+    tickets.comment_on_ticket(board.factory, editor, ticket, text="And the tests.")
+    board.share(project, EDITOR, LEVEL_READ)
+    board.sent.turns.clear()
+    await board.worker.run_pass()
+    assert [turn.user_id for turn in board.sent.turns] == [EDITOR]
+    assert turn_level(board.factory, project, TurnActor(EDITOR)) == LEVEL_READ
+    replied = await call("ticket_comment", EDITOR, ticket_id=ticket, text="Done.")
+    assert replied["isError"] and "Commenter" in replied["result"]["output"]
+    assert not (await call("ticket_get", EDITOR, ticket_id=ticket))["isError"]
+    # A cap lowers the level a turn acts at, and never raises it.
+    assert turn_level(board.factory, project, TurnActor(OWNER, level_cap=LEVEL_EDIT)) == LEVEL_EDIT
+    assert (
+        turn_level(board.factory, project, TurnActor(EDITOR, level_cap=LEVEL_EDIT)) == LEVEL_READ
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_author_who_lost_access_has_the_event_skipped(
+    board: _Board, caplog: pytest.LogCaptureFixture
+) -> None:
+    project = board.project()
+    board.lead(project)
+    board.share(project, EDITOR, LEVEL_EDIT)
+    ticket = board.ticket(project)
+    editor = FactoryCaller(EDITOR, project, LEVEL_EDIT)
+    tickets.comment_on_ticket(board.factory, editor, ticket, text="Please look.")
+    board.share(project, EDITOR, None)
+    caplog.set_level(logging.WARNING)
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+    assert any("no longer has access" in record.getMessage() for record in caplog.records)
