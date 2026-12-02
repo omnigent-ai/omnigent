@@ -44,6 +44,16 @@ export function usePendingIdentityProposals(projectId: string | null): number {
   return useIsProjectOwner(projectId) ? proposals.length : 0;
 }
 
+/** When an approved change takes effect, matching the Team dialog's footnotes. */
+function applyTiming(proposal: IdentityProposal): string {
+  if (proposal.identity_id === "orchestrator") {
+    return "It applies on the Lead's next turn or session start.";
+  }
+  return proposal.identity_name
+    ? `It applies from ${proposal.identity_name}'s next session.`
+    : "It applies from the role's next session.";
+}
+
 /** What a proposal changes, e.g. "the Reviewer's instructions" or "the Lead's charter". */
 function proposalTarget(proposal: IdentityProposal): string {
   if (proposal.identity_id === "orchestrator") return "the Lead's charter";
@@ -75,11 +85,13 @@ function IdentityProposalCard({
   proposal,
   owner,
   onAccepted,
+  blockedReason,
 }: {
   projectId: string;
   proposal: IdentityProposal;
   owner: boolean;
   onAccepted?: (proposal: IdentityProposal) => void;
+  blockedReason?: string;
 }) {
   const client = useQueryClient();
   const [open, setOpen] = useState(false);
@@ -160,8 +172,13 @@ function IdentityProposalCard({
           {resolve.error.message}
         </p>
       )}
+      {blockedReason && !proposal.stale && (
+        <p className="text-xs text-muted-foreground" data-testid="identity-proposal-blocked">
+          {blockedReason}
+        </p>
+      )}
       <p className="text-xs text-muted-foreground">
-        Approving replaces the whole text. Running sessions pick it up when they restart.
+        Approving replaces the whole text. {applyTiming(proposal)}
       </p>
       <div className="flex items-center justify-end gap-2">
         <Button
@@ -177,7 +194,7 @@ function IdentityProposalCard({
         <Button
           type="button"
           size="sm"
-          disabled={resolve.isPending || proposal.stale}
+          disabled={resolve.isPending || proposal.stale || blockedReason !== undefined}
           loading={resolve.isPending && resolve.variables === true}
           data-testid="identity-proposal-approve"
           onClick={() => resolve.mutate(true)}
@@ -198,12 +215,15 @@ export function IdentityProposalCards({
   ticketId,
   identityId,
   onAccepted,
+  blockedReason,
 }: {
   projectId: string | null;
   ticketId?: string;
   identityId?: string;
   /** Called with a proposal the owner just approved, e.g. to refresh an open editor. */
   onAccepted?: (proposal: IdentityProposal) => void;
+  /** Why Approve is unavailable for now, e.g. unsaved edits in the open editor. */
+  blockedReason?: string;
 }) {
   const proposals = useIdentityProposals(projectId).data ?? [];
   const owner = useIsProjectOwner(projectId);
@@ -222,6 +242,7 @@ export function IdentityProposalCards({
           proposal={proposal}
           owner={owner}
           onAccepted={onAccepted}
+          blockedReason={blockedReason}
         />
       ))}
     </div>

@@ -822,7 +822,6 @@ function TicketDetails({
                 ticket={ticket}
                 sessionName={(sessionId) => personaLookup(sessionId)}
               />
-              <IdentityProposalCards projectId={projectId} ticketId={ticketId} />
               {ticket.my_answer &&
                 !(ticket.waiting_on && needsWhom(ticket.waiting_on, viewerId)?.kind === "you") && (
                   <TicketAnswerReceipt
@@ -857,6 +856,8 @@ function TicketDetails({
                   }
                 />
               )}
+              {/* After the ask, which points the owner to the card below it. */}
+              <IdentityProposalCards projectId={projectId} ticketId={ticketId} />
               <MainColumnOnly>
                 <div className="space-y-1">
                   <TicketAgents projectId={projectId} ticket={ticket} />

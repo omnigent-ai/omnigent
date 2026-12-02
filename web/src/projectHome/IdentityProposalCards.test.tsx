@@ -123,6 +123,16 @@ describe("Identity proposal cards", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
+  it("holds Approve while the open editor has unsaved edits, and says why", async () => {
+    viewAs(false);
+    renderCards({ blockedReason: "Save or discard your edits to the instructions first." });
+    expect(await screen.findByTestId("identity-proposal-blocked")).toHaveTextContent(
+      "Save or discard your edits to the instructions first.",
+    );
+    expect(screen.getByTestId("identity-proposal-approve")).toBeDisabled();
+    expect(screen.getByTestId("identity-proposal-dismiss")).toBeEnabled();
+  });
+
   it("names the Lead's charter", async () => {
     viewAs(false);
     vi.mocked(api.listIdentityProposals).mockResolvedValue([
@@ -131,6 +141,6 @@ describe("Identity proposal cards", () => {
     renderCards({ identityId: "orchestrator" });
     expect(
       await screen.findByRole("region", { name: "Proposed change to the Lead's charter" }),
-    ).toBeInTheDocument();
+    ).toHaveTextContent("It applies on the Lead's next turn or session start.");
   });
 });

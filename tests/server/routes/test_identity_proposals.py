@@ -241,8 +241,9 @@ async def test_resolving_posts_the_owners_note_on_the_asking_ticket(
     ).json()["data"]
     note = comments[-1]
     assert note["user_id"] == ALICE and note["session_id"] is None
-    assert note["payload"]["text"].startswith(
-        "Approved the proposed change to the Reviewer role's instructions."
+    assert note["payload"]["text"] == (
+        "Approved the proposed change to the Reviewer role's instructions. "
+        "It applies from Reviewer's next session."
     )
 
 

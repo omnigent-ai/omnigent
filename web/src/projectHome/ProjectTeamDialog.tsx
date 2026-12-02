@@ -412,6 +412,12 @@ export function ProjectTeamDialog({
                       <IdentityProposalCards
                         projectId={projectId}
                         identityId={selected}
+                        blockedReason={
+                          selectedIdentity !== undefined &&
+                          draft.instructions !== selectedIdentity.instructions
+                            ? `Save or discard your edits to the ${isLead ? "charter" : "instructions"} first.`
+                            : undefined
+                        }
                         onAccepted={(proposal) =>
                           setDraft((current) => ({
                             ...current,

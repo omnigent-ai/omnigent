@@ -1107,17 +1107,19 @@ def create_projects_router(
         if ticket_store is None or proposal.ticket_id is None:
             return
         if proposal.identity_id == LEAD_IDENTITY_ID:
-            target = "the Lead's charter"
+            target, timing = (
+                "the Lead's charter",
+                "It applies on the Lead's next turn or session start.",
+            )
         else:
             identity = await asyncio.to_thread(
                 project_store.get_identity, project.id, proposal.identity_id, user_id=user_id
             )
-            target = (
-                f"the {identity.name} role's instructions" if identity else "a role's instructions"
-            )
+            name = identity.name if identity else "the role"
+            target = f"the {name} role's instructions" if identity else "a role's instructions"
+            timing = f"It applies from {name}'s next session."
         text = (
-            f"Approved the proposed change to {target}. New sessions use it now; "
-            "running ones pick it up when they restart."
+            f"Approved the proposed change to {target}. {timing}"
             if accepted
             else f"Dismissed the proposed change to {target}, so nothing changed."
         )
