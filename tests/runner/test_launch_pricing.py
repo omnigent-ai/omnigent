@@ -1048,6 +1048,208 @@ async def test_rotated_native_pricing_hook_resolves_only_its_original_owned_back
     assert "new-thread" not in owner._baselines
 
 
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "current",
+        "retired",
+        "wrong-bridge",
+        "wrong-socket",
+        "replaced",
+        "client-replaced",
+        "missing-admission",
+        "process-exited",
+        "cancelled",
+    ],
+)
+async def test_native_reset_model_hook_waits_for_the_committed_target_admission(
+    native_publisher, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    from omnigent.harnesses.codex_native import forwarder
+    from omnigent.harnesses.codex_native import pricing as native_pricing
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState, write_bridge_state
+    from omnigent.runner.native import orchestration
+
+    owner, _, pricing, server, _, usage, _ = native_publisher
+    owner.bind_primary_thread("owned")
+    bridge_dir = tmp_path / "bridge"
+    original = CodexNativeBridgeState(
+        session_id="session",
+        thread_id="owned",
+        socket_path="ws://127.0.0.1:8765",
+        codex_home=str(tmp_path / "codex"),
+    )
+    write_bridge_state(bridge_dir, original)
+    observer = SimpleNamespace(
+        _pricing_owner=owner,
+        publish_initial_pricing=AsyncMock(),
+        prepare_initial_pricing=AsyncMock(),
+    )
+    backend = SimpleNamespace(
+        listen_url=original.socket_path,
+        pricing_owner=owner,
+        initial_pricing_hook=True,
+        initial_pricing_client=observer,
+    )
+    backends = {"session": backend}
+    bridges = {"session": bridge_dir}
+    monkeypatch.setattr(orchestration, "_AUTO_CODEX_APP_SERVERS", backends)
+    monkeypatch.setattr(orchestration, "_AUTO_CODEX_BRIDGE_DIRS", bridges)
+    entered, release = asyncio.Event(), asyncio.Event()
+    if boundary in {"missing-admission", "process-exited"}:
+        monkeypatch.setattr(native_pricing, "_ROTATION_ADMISSION_WAIT_S", 0.05)
+
+    async def create_replacement(**kwargs) -> str:
+        entered.set()
+        await release.wait()
+        if boundary != "missing-admission":
+            pricing.bind_admission("rotated", uuid4().hex)
+        write_bridge_state(
+            bridge_dir,
+            replace(
+                original,
+                session_id="rotated",
+                thread_id="new-thread",
+                socket_path=(
+                    "ws://127.0.0.1:9999" if boundary == "wrong-socket" else original.socket_path
+                ),
+            ),
+        )
+        if boundary == "retired":
+            owner.retire()
+        elif boundary == "wrong-bridge":
+            bridges["session"] = tmp_path / "other"
+        elif boundary == "replaced":
+            backends["session"] = SimpleNamespace(**vars(backend))
+        elif boundary == "client-replaced":
+            backend.initial_pricing_client = SimpleNamespace(**vars(observer))
+        elif boundary == "process-exited":
+            owner.process.returncode = 0
+        return "rotated"
+
+    monkeypatch.setattr(forwarder, "_create_thread_replacement_session", create_replacement)
+    monkeypatch.setattr(forwarder, "post_clear_supersession", AsyncMock())
+    target = forwarder._ForwarderTarget(
+        session_id="session",
+        thread_id="owned",
+        delta_coalescer=SimpleNamespace(flush=AsyncMock(), close=AsyncMock()),
+        usage_coalescer=usage,
+        elicitation_tracker=SimpleNamespace(close=AsyncMock()),
+    )
+    rotating = asyncio.create_task(
+        forwarder._maybe_rotate_session_on_thread_started(
+            ap_client=server,
+            target=target,
+            bridge_dir=bridge_dir,
+            app_server_url=original.socket_path,
+            event={"method": "thread/started", "params": {"thread": {"id": "new-thread"}}},
+        )
+    )
+    model = None
+    try:
+        async with asyncio.timeout(3):
+            await entered.wait()
+            await orchestration.publish_codex_initial_pricing(
+                "session", bridge_dir, prepare_only=True
+            )
+            observer.prepare_initial_pricing.assert_awaited_once_with()
+            model = asyncio.create_task(
+                orchestration.publish_codex_initial_pricing("session", bridge_dir)
+            )
+            await asyncio.sleep(0)
+            observer.publish_initial_pricing.assert_not_awaited()
+            assert not model.done()
+            assert owner._publisher_session == "session"
+            if boundary == "cancelled":
+                model.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await model
+            release.set()
+            assert await rotating
+            if boundary != "cancelled":
+                await model
+            if boundary == "current":
+                observer.publish_initial_pricing.assert_awaited_once_with()
+                assert owner._publisher_session == "rotated"
+                assert owner._primary_thread_id == "new-thread"
+            else:
+                observer.publish_initial_pricing.assert_not_awaited()
+            assert "new-thread" not in owner._baselines
+            server.post.assert_not_awaited()
+    finally:
+        release.set()
+        for task in [rotating, model]:
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in [rotating, model] if task is not None), return_exceptions=True
+        )
+
+
+async def test_native_reset_pricing_admission_does_not_wait_for_old_session_cleanup(
+    native_publisher, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.codex_native import forwarder
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state
+
+    owner, _, pricing, server, _, _, _ = native_publisher
+    owner.bind_primary_thread("owned")
+    owner.begin_rotation("new-thread")
+    pricing.bind_admission("rotated", uuid4().hex)
+    entered, release = asyncio.Event(), asyncio.Event()
+    response = httpx.Response(
+        200,
+        json={"id": "rotated"},
+        request=httpx.Request("POST", "https://server.test/v1/sessions"),
+    )
+
+    async def patch(path, **kwargs):
+        if path == "/v1/sessions/session":
+            assert kwargs == {"json": {"runner_id": ""}}
+            entered.set()
+            await release.wait()
+        return response
+
+    api = SimpleNamespace(
+        get=AsyncMock(
+            return_value=httpx.Response(
+                200,
+                json={"agent_id": "agent", "runner_id": "runner", "labels": {}},
+                request=httpx.Request("GET", "https://server.test/v1/sessions/session"),
+            )
+        ),
+        post=AsyncMock(return_value=response),
+        patch=AsyncMock(side_effect=patch),
+    )
+    creation = asyncio.create_task(
+        forwarder._create_thread_replacement_session(
+            client=api,
+            old_session_id="session",
+            bridge_dir=tmp_path,
+            app_server_url="ws://127.0.0.1:8765",
+            new_thread_id="new-thread",
+            pricing_owner=owner,
+        )
+    )
+    try:
+        async with asyncio.timeout(1):
+            await entered.wait()
+            assert not creation.done()
+            assert await owner.wait_for_rotation()
+            assert owner._publisher_session == "rotated"
+            assert owner._primary_thread_id == "new-thread"
+            assert read_bridge_state(tmp_path).session_id == "rotated"
+            assert "new-thread" not in owner._baselines
+            server.post.assert_not_awaited()
+            release.set()
+            assert await creation == "rotated"
+    finally:
+        release.set()
+        if not creation.done():
+            creation.cancel()
+        await asyncio.gather(creation, return_exceptions=True)
+
+
 @pytest.mark.parametrize("sequence", [None, 0, True, 1, 2**32 + 1, 2**63])
 async def test_native_preparation_rejects_unavailable_or_invalid_slots(
     native_producer, sequence: object

@@ -101,14 +101,16 @@ def _wait_for_pane_text(socket: str, text: str) -> None:
 
 @pytest.mark.timeout(240)
 @pytest.mark.parametrize(
-    ("first_entrypoint", "rotate_session", "rotation_command"),
+    ("first_entrypoint", "rotate_session", "rotation_command", "gate_admission"),
     [
-        pytest.param("terminal", False, None, id="terminal"),
-        pytest.param("web", False, None, id="web"),
-        pytest.param("terminal", True, "/new", id="terminal-rotate"),
-        pytest.param("web", True, "/new", id="web-rotate"),
-        pytest.param("terminal", True, "/clear", id="terminal-clear"),
-        pytest.param("web", True, "/clear", id="web-clear"),
+        pytest.param("terminal", False, None, False, id="terminal"),
+        pytest.param("web", False, None, False, id="web"),
+        pytest.param("terminal", True, "/new", False, id="terminal-rotate"),
+        pytest.param("web", True, "/new", False, id="web-rotate"),
+        pytest.param("terminal", True, "/clear", False, id="terminal-clear"),
+        pytest.param("web", True, "/clear", False, id="web-clear"),
+        pytest.param("terminal", True, "/new", True, id="terminal-pending-new"),
+        pytest.param("terminal", True, "/clear", True, id="terminal-pending-clear"),
     ],
 )
 def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
@@ -116,6 +118,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
     first_entrypoint: str,
     rotate_session: bool,
     rotation_command: str | None,
+    gate_admission: bool,
     record_property,
 ) -> None:
     """Real runner admission and the first native hook publish before model work."""
@@ -210,11 +213,45 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
             "OMNIGENT_LOG_LEVEL": "DEBUG",
             "OMNIGENT_HARNESS_STDERR_ENABLED": "1",
         }
+        admission_gate = tmp_path / "session-admission"
+        admission_gate.mkdir()
+        server_bootstrap = None
+        if gate_admission:
+            server_bootstrap = f"""
+import asyncio
+from pathlib import Path
+import omnigent.server.app as server_app
+
+gate = Path({str(admission_gate)!r})
+original_create_app = server_app.create_app
+
+class SessionAdmissionGate:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope['type'] == 'http' and scope['method'] == 'POST'
+                and scope['path'] == '/v1/sessions' and (gate / 'armed').exists()):
+            (gate / 'entered').touch()
+            while not (gate / 'release').exists():
+                await asyncio.sleep(0.01)
+        await self.app(scope, receive, send)
+
+def create_app(*args, **kwargs):
+    app = original_create_app(*args, **kwargs)
+    app.add_middleware(SessionAdmissionGate)
+    return app
+
+server_app.create_app = create_app
+from omnigent.cli import main
+main()
+"""
         with server_runner(
             tmp_path / "stack",
             workspace=workspace,
             base_env=clean_codex_env(tmp_path),
             server_env=environment,
+            server_bootstrap=server_bootstrap,
         ) as stack:
             stack.start_runner(env=environment)
             store = SqlAlchemyConversationStore(stack.database_uri)
@@ -401,7 +438,36 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                         "native composer before session reset",
                     )
                     assert rotation_command in {"/new", "/clear"}
-                    submit("terminal", rotation_command, original_session_id)
+                    pending_witness = "Native pricing waiting for session admission: thread="
+                    if gate_admission:
+                        (admission_gate / "armed").touch()
+                    try:
+                        submit("terminal", rotation_command, original_session_id)
+                        if gate_admission:
+                            _wait_for(
+                                lambda: (admission_gate / "entered").exists(),
+                                "replacement creation to enter admission barrier",
+                            )
+                            requests_before_admission = len(request_details)
+                            assert current_context() == original_context_id
+                            submit(
+                                first_entrypoint,
+                                f"Reply with a greeting for {first_entrypoint} turn 3",
+                                original_session_id,
+                            )
+                            _wait_for(
+                                lambda: any(
+                                    pending_witness in log.read_text(errors="replace")
+                                    for log in stack.root.rglob("*.log")
+                                ),
+                                "first model hook to wait for actual session admission",
+                            )
+                            assert read_bridge_state(bridge_dir).session_id == original_session_id
+                            assert len(request_details) == requests_before_admission
+                            assert current_context() == original_context_id
+                    finally:
+                        if gate_admission:
+                            (admission_gate / "release").touch()
                     rotated = _wait_for(
                         lambda: (
                             (current := read_bridge_state(bridge_dir))
@@ -413,12 +479,25 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                     )
                     session_id = rotated.session_id
                     assert rotated.socket_path == state.socket_path
-                    assert current_context() is None
-                    submit(
-                        first_entrypoint,
-                        f"Reply with a greeting for {first_entrypoint} turn 3",
-                        session_id,
-                    )
+                    if gate_admission:
+                        assert any(
+                            pending_witness + rotated.thread_id in log.read_text(errors="replace")
+                            for log in stack.root.rglob("*.log")
+                        )
+                        record_property("native_rotation_admission_gate_verified", "true")
+                        record_property(
+                            "native_rotation_pending_witness", pending_witness + rotated.thread_id
+                        )
+                        record_property(
+                            "native_rotation_requests_before_admission", requests_before_admission
+                        )
+                    else:
+                        assert current_context() is None
+                        submit(
+                            first_entrypoint,
+                            f"Reply with a greeting for {first_entrypoint} turn 3",
+                            session_id,
+                        )
                     usage = _wait_for(
                         lambda: accounted(1), "replacement session first-turn pricing"
                     )

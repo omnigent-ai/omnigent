@@ -977,8 +977,10 @@ async def test_clear_lifecycle_witness_reaches_the_owned_reader_before_model_pri
     rotation = fault in {"before-rotation", "after-rotation"}
     thread_id = "replacement" if rotation else "owned"
     session_id = "replacement-session" if rotation else "session"
-    if rotation:
+    if rotation and fault != "before-rotation":
         pricing.bind_admission(session_id, uuid4().hex)
+    if fault == "before-rotation":
+        resumed_owner.begin_rotation(thread_id)
     if fault == "after-rotation":
         assert resumed_owner.activate_rotated_session(session_id, thread_id)
     event = _clear_started(registration, thread_id)
@@ -1035,7 +1037,7 @@ async def test_clear_lifecycle_witness_reaches_the_owned_reader_before_model_pri
         )
 
     websocket.send = reply
-    if fault == "prepare-completed":
+    if fault in {"prepare-completed", "before-rotation"}:
         await client.prepare_initial_pricing()
         assert json.loads(websocket.sent[-1])["params"] == {
             "threadId": thread_id,
@@ -1048,6 +1050,10 @@ async def test_clear_lifecycle_witness_reaches_the_owned_reader_before_model_pri
     async with asyncio.timeout(1):
         assert await anext(client.iter_events()) == event
     if fault == "before-rotation":
+        assert resumed_owner._publisher_session == "session"
+        assert resumed_owner._primary_thread_id == "owned"
+        server.post.assert_not_awaited()
+        pricing.bind_admission(session_id, uuid4().hex)
         assert resumed_owner.activate_rotated_session(session_id, thread_id)
     if fault not in {
         None,

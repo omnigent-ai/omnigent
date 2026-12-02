@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 NATIVE_CODEX_FRESH_START_MATCHER = "^(startup|clear)$"
+_ROTATION_ADMISSION_WAIT_S = 2.0
 
 type NativeCodexPricingPublisher = Callable[[NativeCodexThreadPricing], Awaitable[str | None]]
 type NativeCodexPricingPreparer = Callable[[str, NativeCodexPricingOwner], None]
@@ -418,10 +419,13 @@ class NativeCodexPricingOwner:
         default=None, init=False, repr=False
     )
     _observed_nonzero_threads: set[str] = field(default_factory=set, init=False, repr=False)
+    _pending_rotation_thread_id: str | None = field(default=None, init=False, repr=False)
+    _rotation_ready: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._initial_process = self.process
         self._initial_candidate = self.candidate
+        self._rotation_ready.set()
 
     def _live(self) -> bool:
         return (
@@ -440,6 +444,8 @@ class NativeCodexPricingOwner:
         self._session_publishers.clear()
         self._prepare_session = None
         self._primary_thread_ready.set()
+        self._pending_rotation_thread_id = None
+        self._rotation_ready.set()
 
     def bind_primary_thread(self, thread_id: str) -> None:
         """The runner's original thread discovery fixes the only fresh probe target."""
@@ -508,6 +514,26 @@ class NativeCodexPricingOwner:
                     if self._primary_thread_id is not None:
                         self._thread_sessions.setdefault(self._primary_thread_id, session_id)
 
+    def begin_rotation(self, thread_id: str) -> None:
+        """Stage the owned native target before awaiting replacement-session creation."""
+        if self._live() and thread_id and thread_id != self._primary_thread_id:
+            self._pending_rotation_thread_id = thread_id
+            self._rotation_ready.clear()
+
+    async def wait_for_rotation(self) -> bool:
+        """A model hook must not publish the previous session while admission is pending."""
+        if self._pending_rotation_thread_id is not None:
+            _logger.debug(
+                "Native pricing waiting for session admission: thread=%s",
+                self._pending_rotation_thread_id,
+            )
+        try:
+            async with asyncio.timeout(_ROTATION_ADMISSION_WAIT_S):
+                await self._rotation_ready.wait()
+        except TimeoutError:
+            return False
+        return self._live() and self._pending_rotation_thread_id is None
+
     def activate_rotated_session(self, session_id: str, thread_id: str) -> bool:
         """Select a replacement session without adopting a prior thread's counters."""
         if not self._live() or not session_id or not thread_id:
@@ -516,6 +542,7 @@ class NativeCodexPricingOwner:
             return self._publisher_live()
         if (
             self._prepare_session is None
+            or self._pending_rotation_thread_id not in {None, thread_id}
             or session_id in self._session_publishers
             or thread_id in self._thread_sessions
             or self._usage_modes.get((session_id, thread_id)) == "legacy"
@@ -540,6 +567,9 @@ class NativeCodexPricingOwner:
         self._publisher_current = prepared.is_current
         self._primary_thread_id = thread_id
         self._primary_thread_ready.set()
+        if self._pending_rotation_thread_id == thread_id:
+            self._pending_rotation_thread_id = None
+            self._rotation_ready.set()
         return True
 
     def _session_publisher_current(self, session_id: str) -> bool:

@@ -3413,6 +3413,9 @@ async def _maybe_rotate_session_on_thread_started(
     # strands the real turn's output as stale. Ignore all ephemeral threads.
     if _thread_started_is_ephemeral(event):
         return False
+    pricing_owner = target.usage_coalescer._pricing_owner
+    if pricing_owner is not None:
+        pricing_owner.begin_rotation(new_thread_id)
     # Queued child handlers captured this target's tracker and coalescers;
     # deliver them before those are closed, as the serial loop used to.
     if forwarder_state is not None:
@@ -3429,8 +3432,8 @@ async def _maybe_rotate_session_on_thread_started(
         bridge_dir=bridge_dir,
         app_server_url=app_server_url,
         new_thread_id=new_thread_id,
+        pricing_owner=pricing_owner,
     )
-    pricing_owner = old_usage_coalescer._pricing_owner
     if pricing_owner is not None:
         pricing_owner.activate_rotated_session(new_session_id, new_thread_id)
     target.session_id = new_session_id
@@ -3466,6 +3469,7 @@ async def _create_thread_replacement_session(
     bridge_dir: Path,
     app_server_url: str,
     new_thread_id: str,
+    pricing_owner: NativeCodexPricingOwner | None = None,
 ) -> str:
     """
     Create and activate the Omnigent session for a new native Codex thread.
@@ -3480,6 +3484,7 @@ async def _create_thread_replacement_session(
         rotation (a unix path here would clobber the ws:// URL).
     :param new_thread_id: Newly started Codex thread id, e.g.
         ``"thread_new"``.
+    :param pricing_owner: Original process owner waiting for committed admission.
     :returns: New Omnigent session id, e.g. ``"conv_new"``.
     :raises httpx.HTTPStatusError: If Omnigent rejects the create, bind,
         external-session update, or terminal transfer calls.
@@ -3550,6 +3555,8 @@ async def _create_thread_replacement_session(
             cwd=state.cwd if state is not None else None,
         ),
     )
+    if pricing_owner is not None:
+        pricing_owner.activate_rotated_session(new_session_id, new_thread_id)
 
     clear_resp = await client.patch(
         f"/v1/sessions/{url_component(old_session_id)}",

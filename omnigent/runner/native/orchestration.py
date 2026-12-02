@@ -347,17 +347,17 @@ async def teardown_codex_native_app_server(session_id: str) -> None:
         await app_server.close()
 
 
-async def publish_codex_initial_pricing(
-    session_id: str, bridge_dir: Path, *, prepare_only: bool = False
-) -> None:
-    """A hook may request an observation, but cannot choose its source or counters."""
+def _codex_pricing_hook_backend(
+    session_id: str, bridge_dir: Path
+) -> tuple[CodexNativeAppServer, str, CodexNativeBridgeState | None] | None:
+    """Resolve a hook only through the committed bridge and original owned backend."""
     from omnigent.harnesses.codex_native.bridge import read_bridge_state
 
     state = read_bridge_state(bridge_dir)
     target_session_id = state.session_id if state is not None else session_id
     backend_key = _codex_backend_key_for_session(target_session_id, state)
     if session_id not in {target_session_id, backend_key}:
-        return
+        return None
     app_server = _AUTO_CODEX_APP_SERVERS.get(backend_key)
     _logger.debug(
         "Native initial pricing hook: server=%s bridge=%s owner=%s client=%s",
@@ -375,17 +375,46 @@ async def publish_codex_initial_pricing(
         and app_server.initial_pricing_client is not None
         and app_server.initial_pricing_client._pricing_owner is app_server.pricing_owner
     ):
-        owner = app_server.pricing_owner
-        if owner._publisher_session != target_session_id and (
-            state is None
-            or not state.thread_id
-            or not owner.activate_rotated_session(target_session_id, state.thread_id)
+        return app_server, target_session_id, state
+    return None
+
+
+async def publish_codex_initial_pricing(
+    session_id: str, bridge_dir: Path, *, prepare_only: bool = False
+) -> None:
+    """A hook may request an observation, but cannot choose its source or counters."""
+    resolved = _codex_pricing_hook_backend(session_id, bridge_dir)
+    if resolved is None:
+        return
+    app_server, target_session_id, state = resolved
+    owner = app_server.pricing_owner
+    client = app_server.initial_pricing_client
+    if owner is None or client is None:
+        return
+    if owner._publisher_session != target_session_id and (
+        state is None
+        or not state.thread_id
+        or not owner.activate_rotated_session(target_session_id, state.thread_id)
+    ):
+        return
+    if prepare_only:
+        await client.prepare_initial_pricing()
+        return
+    if owner._pending_rotation_thread_id is not None:
+        if not await owner.wait_for_rotation():
+            return
+        refreshed = _codex_pricing_hook_backend(session_id, bridge_dir)
+        if (
+            refreshed is None
+            or refreshed[0] is not app_server
+            or app_server.pricing_owner is not owner
+            or app_server.initial_pricing_client is not client
         ):
             return
-        if prepare_only:
-            await app_server.initial_pricing_client.prepare_initial_pricing()
-        else:
-            await app_server.initial_pricing_client.publish_initial_pricing()
+        _, target_session_id, state = refreshed
+        if owner._publisher_session != target_session_id:
+            return
+    await client.publish_initial_pricing()
 
 
 async def teardown_all_codex_native_app_servers() -> None:

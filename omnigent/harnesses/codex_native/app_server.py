@@ -1472,8 +1472,12 @@ class CodexAppServerClient:
             return
         try:
             async with asyncio.timeout(3.0), self._initial_pricing_lock:
-                thread_id = owner._primary_thread_id
-                if thread_id is not None and owner._publisher_live():
+                thread_id = owner._pending_rotation_thread_id or owner._primary_thread_id
+                if (
+                    thread_id is not None
+                    and owner._live()
+                    and (owner._pending_rotation_thread_id is not None or owner._publisher_live())
+                ):
                     await self.request(
                         "thread/resume", {"threadId": thread_id, "excludeTurns": False}
                     )
