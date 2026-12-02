@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import shutil
 import sys
@@ -98,9 +99,18 @@ def credential_upstream(
 
 @pytest.fixture
 def credential_runner(
-    tmp_path: Path, mock_llm_server_url: str, request: pytest.FixtureRequest
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[CredentialRunner]:
     """Give the real runner a verified TLS model upstream and private CA state."""
+    if shutil.which("claude") is None:
+        from omnigent.inner.claude_sdk_executor import _find_bundled_claude
+
+        bundled_cli = _find_bundled_claude()
+        assert bundled_cli is not None, "The real SDK fixture needs an installed Claude CLI"
+        monkeypatch.setenv("PATH", f"{Path(bundled_cli).parent}{os.pathsep}{os.environ['PATH']}")
     profile_mode = getattr(request, "param", None) == "profile-pricing"
     provider_requests: list[dict[str, str | None]] = []
 
@@ -185,11 +195,19 @@ print(profile['token'])
             environment["DATABRICKS_CONFIG_FILE"] = str(profiles)
             # The named mock model deliberately has no public catalog entry.
             server_bootstrap = """
-from omnigent.llms import context_window
-original_find = context_window.find_catalog_models
-def fixture_catalog(model):
-    return [] if model.startswith('mock-profile-pricing-') else original_find(model)
-context_window.find_catalog_models = fixture_catalog
+import faulthandler
+faulthandler.dump_traceback_later(60, repeat=True)
+import omnigent.server.app as server_app
+original_create_app = server_app.create_app
+def fixture_app(*args, **kwargs):
+    app = original_create_app(*args, **kwargs)
+    from omnigent.llms import context_window
+    original_find = context_window.find_catalog_models
+    def fixture_catalog(model):
+        return [] if model.startswith('mock-profile-pricing-') else original_find(model)
+    context_window.find_catalog_models = fixture_catalog
+    return app
+server_app.create_app = fixture_app
 from omnigent.cli import main
 main()
 """
