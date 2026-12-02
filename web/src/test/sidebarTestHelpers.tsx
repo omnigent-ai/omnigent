@@ -1,40 +1,75 @@
 /** Standard mounted Sidebar with a fresh query cache for each test; `setOpen` rerenders it. */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import type { ReactNode } from "react";
+import { BrowserRouter, MemoryRouter, Route, Routes } from "react-router-dom";
+import { getBasePath } from "@/lib/basePath";
+import { RoutingProvider, type RoutingApi } from "@/lib/routing";
 import { vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { Sidebar } from "@/shell/Sidebar";
 
-/** `features` serves the fallback server info with those flags; omitted, info stays loading. */
+/**
+ * `info` is the server info served; else `features` serves the fallback info with
+ * those flags; with neither, info stays loading.
+ */
 export function renderSidebar(
   props: {
     open?: boolean;
     onClose?: () => void;
     route?: string;
+    browserHistory?: boolean;
+    routing?: RoutingApi;
+    /** Match `route` against this path, as the app's routes do, so the sidebar reads its params. */
+    routePattern?: string;
     dragProgress?: number | null;
     features?: Record<string, boolean>;
+    info?: ServerInfo;
+    /** Rendered inside the router after the sidebar, e.g. a location probe. */
+    children?: ReactNode;
   } = {},
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const info = props.features ? { ...FALLBACK_SERVER_INFO, features: props.features } : "loading";
+  const info =
+    props.info ??
+    (props.features ? { ...FALLBACK_SERVER_INFO, features: props.features } : "loading");
   const onClose = props.onClose ?? vi.fn();
+  const Router = props.browserHistory ? BrowserRouter : MemoryRouter;
+  const routerProps = props.browserHistory
+    ? { basename: getBasePath() || undefined }
+    : { initialEntries: [props.route ?? "/"] };
   const tree = (open: boolean) => (
     <QueryClientProvider client={qc}>
       <CapabilitiesProvider info={info}>
         <SidebarDataProvider>
           <TooltipProvider>
-            <MemoryRouter initialEntries={[props.route ?? "/"]}>
-              <Sidebar open={open} onClose={onClose} dragProgress={props.dragProgress} />
-            </MemoryRouter>
+            <Router {...routerProps}>
+              {props.routePattern ? (
+                <Routes>
+                  <Route
+                    path={props.routePattern}
+                    element={
+                      <Sidebar open={open} onClose={onClose} dragProgress={props.dragProgress} />
+                    }
+                  />
+                </Routes>
+              ) : (
+                <Sidebar open={open} onClose={onClose} dragProgress={props.dragProgress} />
+              )}
+              {props.children}
+            </Router>
           </TooltipProvider>
         </SidebarDataProvider>
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const view = render(tree(props.open ?? true));
+  const view = render(tree(props.open ?? true), {
+    wrapper: props.routing
+      ? ({ children }) => <RoutingProvider value={props.routing!}>{children}</RoutingProvider>
+      : undefined,
+  });
   return { ...view, setOpen: (open: boolean) => view.rerender(tree(open)) };
 }

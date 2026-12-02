@@ -30,6 +30,57 @@ _ATTACHMENT_MARKER_RE = re.compile(
     rf"^(?:\[Attached(?: file)?: .+\]|{UNRESOLVED_ATTACHMENT_MARKER_PATTERN})$"
 )
 
+# Markers the web composer puts inline for "@"-tagged sessions and files, plus
+# the one tool hint a tagged session adds. Keep in sync with
+# sessionMentionMarker, SESSION_MENTION_HINT and readableSentText in
+# web/src/lib/composerMentions.ts.
+# The hint is only ever appended last; anywhere else it is the user's text.
+# Patterns stay linear on hostile input: no group can rescan the rest of the
+# message after an unclosed "[", and the hint is found with string search.
+_SESSION_MENTION_HINT_PREFIX = "[Tagged sessions:"
+_SESSION_MENTION_MARKER_RE = re.compile(
+    r'\[Session: "([^"\]]*)" id=[A-Za-z0-9_:-]+ subagent=(?:yes|no)\]'
+)
+_INLINE_ATTACHED_RE = re.compile(r"\[Attached(?: file)?:([^\]\[]*)\]")
+_ABSOLUTE_PATH_RE = re.compile(r"^(?:/|[A-Za-z]:[\\/]|\\\\)")
+
+
+def _readable_attached(match: re.Match[str]) -> str:
+    path = match.group(1).strip()
+    # Absolute paths are materialized uploads, already shown as file blocks.
+    return "" if not path or _ABSOLUTE_PATH_RE.match(path) else f"@{path}"
+
+
+def _strip_session_mention_hint(text: str) -> str | None:
+    """
+    Return ``text`` without its trailing tool hint, or ``None`` when it has none.
+
+    :param text: Message text, e.g. ``"Ask @x\n\n[Tagged sessions: read …]"``.
+    :returns: The text before the hint, e.g. ``"Ask @x"``.
+    """
+    end = text.rstrip()
+    start = end.rfind(_SESSION_MENTION_HINT_PREFIX)
+    if start < 0 or end.find("]", start) != len(end) - 1:
+        return None
+    return end[:start].rstrip()
+
+
+def humanize_mention_markers(text: str) -> str:
+    """
+    Rewrite composer mention markers in ``text`` as ``@name``, dropping the hint.
+
+    :param text: Message text, e.g.
+        ``'Ask [Session: "Fix CI" id=s1 subagent=no] about [Attached: a.py]'``.
+    :returns: Readable text, e.g. ``"Ask @Fix CI about @a.py"``.
+    """
+    # The composer ends every session-tagging message with the hint, so session
+    # markers in a message without it are the user's own text.
+    without_hint = _strip_session_mention_hint(text)
+    if without_hint is not None:
+        text = _SESSION_MENTION_MARKER_RE.sub(lambda match: f"@{match.group(1)}", without_hint)
+    return _INLINE_ATTACHED_RE.sub(_readable_attached, text)
+
+
 # Generated titles stay compact by default, while explicit user formats and
 # manually assigned titles have room for structured identifiers.
 DEFAULT_GENERATED_TITLE_MAX_CHARS = 100
@@ -280,6 +331,8 @@ class Conversation:
     live_status: str | None = None
     pending_elicitation_count: int | None = None
     runner_last_seen: int | None = None
+    # Store snapshot used to fence recovery against concurrently accepted input.
+    next_position: int | None = None
     background_work_running: bool | None = None
     blocked_on: str | None = None
     project_id: str | None = None
@@ -302,8 +355,20 @@ class StartupInputOptions(BaseModel):
     scheduled_run: ScheduledRunLogContext | None = None
 
 
-# Longest harness message phase kept, e.g. Codex ``"partial_answer"``.
-_MAX_MESSAGE_PHASE_LENGTH = 64
+# Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
+_MAX_MESSAGE_LABEL_LENGTH = 64
+
+
+def message_label(label: object) -> str | None:
+    """
+    Return a message phase or origin label, or ``None`` for a malformed one.
+
+    :param label: The candidate label, e.g. ``"loop"``.
+    :returns: *label* when it is a non-empty string within the length bound.
+    """
+    if isinstance(label, str) and 0 < len(label) <= _MAX_MESSAGE_LABEL_LENGTH:
+        return label
+    return None
 
 
 class MessageData(BaseModel):
@@ -331,6 +396,9 @@ class MessageData(BaseModel):
         server-expanded, e.g. skill instructions. Independent of ``is_meta``;
         client-settable by convention, not a trust signal. Also exempts the
         message from legacy markup cleanup on import.
+    :param origin: What sent a user message no human typed, e.g. ``"loop"`` for
+        a recurring prompt. Client-settable presentation and acknowledgement
+        metadata, never an authorization signal; ``None`` for ordinary input.
     :param subagent_return_id: Native task id of an explicitly completed child.
     :param phase: Assistant-only harness label for the message, e.g. Codex
         ``"commentary"`` (progress), ``"partial_answer"`` or ``"final_answer"``.
@@ -344,6 +412,7 @@ class MessageData(BaseModel):
     agent: str | None = Field(default=None, serialization_alias="model")
     is_meta: bool = Field(default=False, exclude_if=lambda value: value is False)
     user_authored: bool = Field(default=False, exclude_if=lambda value: value is False)
+    origin: str | None = Field(default=None, exclude_if=lambda value: value is None)
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     interrupted: bool = Field(default=False, exclude_if=lambda value: value is False)
     stream_message_id: str | None = None
@@ -358,13 +427,11 @@ class MessageData(BaseModel):
         reject_authored_framework_notices(content)
         return content
 
-    @field_validator("phase", mode="before")
+    @field_validator("phase", "origin", mode="before")
     @classmethod
-    def drop_malformed_phase(cls, phase: object) -> str | None:
-        """Read a malformed phase as unlabelled rather than rejecting the message."""
-        if isinstance(phase, str) and 0 < len(phase) <= _MAX_MESSAGE_PHASE_LENGTH:
-            return phase
-        return None
+    def drop_malformed_label(cls, label: object) -> str | None:
+        """Read a malformed phase or origin as unset rather than rejecting the message."""
+        return message_label(label)
 
     @model_validator(mode="after")
     def check_agent_for_assistant(self) -> MessageData:
@@ -393,8 +460,9 @@ def synthesize_conversation_title(
 
     Non-text blocks (``input_image``, ``input_file``) are skipped, and
     lines matching the native executors' attachment path markers
-    (:data:`_ATTACHMENT_MARKER_RE`) are dropped so attachments never
-    leak temp-file paths into the title.
+    (:data:`_ATTACHMENT_MARKER_RE`) are dropped so temp-file paths never
+    leak into the title, and inline composer mention markers read as
+    ``@name`` (:func:`humanize_mention_markers`).
 
     :param content: Message content blocks, e.g.
         ``[{"type": "input_text", "text": "Hello"}]``.
@@ -407,9 +475,11 @@ def synthesize_conversation_title(
         if block.get("type") == "input_text":
             text = block.get("text")
             if isinstance(text, str):
+                # Mentions read as "@name" first (absolute upload paths drop out),
+                # so only leftover upload notices are filtered as whole lines.
                 kept_lines = [
                     line
-                    for line in text.splitlines()
+                    for line in humanize_mention_markers(text).splitlines()
                     if not _ATTACHMENT_MARKER_RE.match(line.strip())
                 ]
                 parts.append("\n".join(kept_lines))
@@ -647,6 +717,13 @@ class ResourceEventData(BaseModel):
     resource: dict[str, Any] | None = None
 
 
+class TerminalCommandSubmission(BaseModel):
+    """Server-owned identity of the web submission consumed by a shell input."""
+
+    pending_id: str | None = None
+    stable_id: str | None = None
+
+
 class TerminalCommandData(BaseModel):
     """
     Data payload for a runner-side terminal command (``!cmd``) observed
@@ -671,6 +748,8 @@ class TerminalCommandData(BaseModel):
         ``None`` otherwise.
     """
 
+    # None is legacy; an empty identity explicitly consumed no web submission.
+    submission: TerminalCommandSubmission | None = None
     kind: Literal["input", "output"]
     input: str | None = None
     stdout: str | None = None
