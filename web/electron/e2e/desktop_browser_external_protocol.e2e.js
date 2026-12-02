@@ -103,8 +103,9 @@ async function withVerifyDesktop(name, journey) {
     try {
       if (desktop) {
         await desktop.window.unrouteAll({ behavior: "wait" }).catch(() => {});
-        await desktop.electronApp.close().catch(() => {});
+        // Stop filming first so the clip ends on the prompt, not the closing app.
         await desktop.stopDisplayCapture().catch(() => {});
+        await desktop.electronApp.close().catch(() => {});
         console.log(saveRecording(recordDir, name));
         fs.rmSync(desktop.userDataDir, { recursive: true, force: true });
       }
