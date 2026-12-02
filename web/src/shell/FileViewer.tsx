@@ -2301,6 +2301,7 @@ function FileViewerBody({
           </div>
           {commentsOpen && (
             <CommentsPanel
+              enableReplyThreads
               comments={openComments}
               addressedComments={addressedComments}
               activeSelection={activeSelection}

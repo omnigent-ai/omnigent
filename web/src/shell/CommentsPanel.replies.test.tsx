@@ -1,14 +1,15 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Comment } from "@/hooks/useComments";
+import type { LocalReviewAnchor } from "@/lib/localReviewComments";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CommentsPanel } from "./CommentsPanel";
 
 vi.mock("./CommentThread", () => ({ CommentThread: () => <div>Thread controls</div> }));
 afterEach(cleanup);
-function panel(enabled: boolean, anchor_metadata?: Comment["anchor_metadata"]) {
-  const comment = {
+function panel(enabled: boolean, overrides: Partial<Comment> = {}, enableReplyThreads?: boolean) {
+  const comment: Comment = {
     id: "c",
     conversation_id: "s",
     body: "Original comment",
@@ -18,11 +19,15 @@ function panel(enabled: boolean, anchor_metadata?: Comment["anchor_metadata"]) {
     created_at: 0,
     created_by: null,
     reply_count: 4,
-    anchor_metadata,
-  } as Comment;
+    path: "src/example.ts",
+    updated_at: 0,
+    anchor_content: null,
+    ...overrides,
+  };
   render(
     <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, comment_replies: enabled }}>
       <CommentsPanel
+        enableReplyThreads={enableReplyThreads}
         comments={[comment]}
         addressedComments={[]}
         activeSelection={null}
@@ -38,15 +43,29 @@ function panel(enabled: boolean, anchor_metadata?: Comment["anchor_metadata"]) {
   );
 }
 it("keeps the original card without thread controls when capability is absent", () => {
-  panel(false);
+  panel(false, {}, true);
   expect(screen.getByText("Original comment")).toBeTruthy();
   expect(screen.queryByText("Thread controls")).toBeNull();
 });
 it("mounts threads when supported", () => {
-  panel(true);
+  panel(true, {}, true);
   expect(screen.getByText("Thread controls")).toBeTruthy();
 });
 it("excludes local PR review comments", () => {
-  panel(true, { kind: "local_review" } as unknown as Comment["anchor_metadata"]);
+  const anchor: LocalReviewAnchor = {
+    pr_url: "https://github.com/example/repo/pull/1",
+    side: "RIGHT",
+    line: 1,
+    start_line: null,
+    head_sha: "head",
+    base_sha: "base",
+  };
+  panel(true, { anchor_metadata: anchor }, true);
+  expect(screen.queryByText("Thread controls")).toBeNull();
+});
+
+it("keeps gadget comments outside session threads by default", () => {
+  panel(true, { conversation_id: "", path: "index.html" }, undefined);
+  expect(screen.getByText("Original comment")).toBeTruthy();
   expect(screen.queryByText("Thread controls")).toBeNull();
 });

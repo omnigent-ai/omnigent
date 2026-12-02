@@ -5,6 +5,7 @@ import { CommentSenderProvider } from "@/hooks/CommentSenderContext";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { userEvent, within } from "storybook/test";
 import type { Comment } from "@/hooks/useComments";
+import type { CommentReply } from "@/hooks/useCommentReplies";
 import { CommentsPanel } from "./CommentsPanel";
 
 const now = new Date("2024-06-15T12:00:00Z");
@@ -166,11 +167,24 @@ export const ReadOnlyAddressedTab: Story = {
   },
 };
 
+const threadComment = comment({
+  id: "thread-comment",
+  reply_count: 4,
+  body: "Why sort by character offset rather than line number?",
+});
 const threadClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
-threadClient.setQueryData(
-  ["comments", "conversation-story", "replies", "thread-comment", 1_718_440_200 * 1_000_000],
+threadClient.setQueryData<CommentReply[]>(
+  [
+    "comments",
+    threadComment.conversation_id,
+    "replies",
+    threadComment.id,
+    threadComment.updated_at,
+  ],
   [
     {
+      comment_id: threadComment.id,
+      conversation_id: threadComment.conversation_id,
       id: "reply-1",
       author_kind: "agent",
       created_by: null,
@@ -178,6 +192,8 @@ threadClient.setQueryData(
       created_at: 1_718_450_400_000_000,
     },
     {
+      comment_id: threadComment.id,
+      conversation_id: threadComment.conversation_id,
       id: "reply-2",
       author_kind: "user",
       created_by: null,
@@ -185,6 +201,8 @@ threadClient.setQueryData(
       created_at: 1_718_450_460_000_000,
     },
     {
+      comment_id: threadComment.id,
+      conversation_id: threadComment.conversation_id,
       id: "reply-3",
       author_kind: "agent",
       created_by: null,
@@ -192,6 +210,8 @@ threadClient.setQueryData(
       created_at: 1_718_450_520_000_000,
     },
     {
+      comment_id: threadComment.id,
+      conversation_id: threadComment.conversation_id,
       id: "reply-4",
       author_kind: "user",
       created_by: "reviewer@example.com",
@@ -204,13 +224,8 @@ threadClient.setQueryData(
 export const ReplyThread: Story = {
   parameters: { threadDemo: true },
   args: {
-    comments: [
-      comment({
-        id: "thread-comment",
-        reply_count: 4,
-        body: "Why sort by character offset rather than line number?",
-      }),
-    ],
+    enableReplyThreads: true,
+    comments: [threadComment],
     addressedComments: [],
     activeSelection: {
       start_index: 0,
