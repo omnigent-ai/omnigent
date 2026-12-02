@@ -43,7 +43,10 @@ from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+)
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectStore
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -355,6 +358,23 @@ class FactoryRuntime:
         ):
             return None
         return session
+
+    async def wait_identity_session_ready(self, session_id: str) -> Conversation:
+        """Wait for a cross-replica reservation to leave rollback-sensitive creation."""
+        deadline = asyncio.get_running_loop().time() + 10
+        while self._sessions is not None:
+            session = await asyncio.to_thread(self._sessions.get_conversation, session_id)
+            if session is None or session.archived:
+                break
+            if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
+                return session
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.05)
+        raise OmnigentError(
+            "The identity session has not finished starting; retry the request",
+            code=ErrorCode.CONFLICT,
+        )
 
     def check_identity_start(
         self,
