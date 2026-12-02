@@ -24,7 +24,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore
+from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
 
 # Max serialized length of a project's config blob. The value is persisted
 # verbatim and reflected back on every read, so an unbounded blob is a mild
@@ -36,7 +36,7 @@ _PROJECT_ORDER_KEY = "project_order"
 _PREFERENCE_MAX_STORED_BYTES = 65535
 
 
-def _encode_config(config: dict[str, Any] | None) -> str | None:
+def encode_config(config: dict[str, Any] | None) -> str | None:
     """Pack a project's config dict into a compact JSON blob for storage.
 
     An empty or ``None`` config stores SQL ``NULL`` rather than ``"{}"``, so
@@ -58,7 +58,7 @@ def _encode_config(config: dict[str, Any] | None) -> str | None:
     return blob
 
 
-def _decode_config(raw: str | None) -> dict[str, Any]:
+def decode_config(raw: str | None) -> dict[str, Any]:
     """Unpack the stored ``config`` blob to a dict (``{}`` when unset).
 
     Defensive against a non-object blob: the encode path only ever writes JSON
@@ -75,7 +75,14 @@ def _decode_config(raw: str | None) -> dict[str, Any]:
     return decoded if isinstance(decoded, dict) else {}
 
 
-def _to_entity(row: SqlProject) -> Project:
+def _without_factory(config: dict[str, Any] | None) -> dict[str, Any] | None:
+    """*config* without the reserved Factory namespace, which only the Factory module writes."""
+    if not config or FACTORY_CONFIG_KEY not in config:
+        return config
+    return {key: value for key, value in config.items() if key != FACTORY_CONFIG_KEY}
+
+
+def project_entity(row: SqlProject) -> Project:
     """
     Convert a :class:`SqlProject` ORM row to a :class:`Project`.
 
@@ -88,7 +95,7 @@ def _to_entity(row: SqlProject) -> Project:
         user_id=row.user_id,
         created_at=row.created_at,
         updated_at=row.updated_at,
-        config=_decode_config(row.config),
+        config=decode_config(row.config),
     )
 
 
@@ -213,7 +220,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         ``SqlProject.__table_args__`` for why that is acceptable.
         """
         created_at = now_epoch()
-        encoded_config = _encode_config(config)
+        encoded_config = encode_config(_without_factory(config))
 
         def write(session: Session) -> Project:
             require_active_account(session, user_id)
@@ -232,7 +239,7 @@ class SqlAlchemyProjectStore(ProjectStore):
             )
             session.add(row)
             session.flush()
-            return _to_entity(row)
+            return project_entity(row)
 
         return run_write_transaction(self._session_immediate, "insert_project", write)
 
@@ -242,7 +249,7 @@ class SqlAlchemyProjectStore(ProjectStore):
             row = session.get(SqlProject, (current_workspace_id(), project_id))
             if row is None or row.user_id != user_id:
                 return None
-            return _to_entity(row)
+            return project_entity(row)
 
     def list(self, *, user_id: str | None) -> list[Project]:
         """List the owner's projects ordered by ``created_at ASC, id ASC``."""
@@ -254,7 +261,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 .order_by(asc(SqlProject.created_at), asc(SqlProject.id))
             )
             rows = session.execute(stmt).scalars().all()
-            return [_to_entity(r) for r in rows]
+            return [project_entity(r) for r in rows]
 
     def list_page(
         self, *, user_id: str | None, limit: int, after_id: str | None = None
@@ -277,7 +284,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 )
             stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id)).limit(limit + 1)
             rows = session.execute(stmt).scalars().all()
-            return [_to_entity(row) for row in rows[:limit]], len(rows) > limit
+            return [project_entity(row) for row in rows[:limit]], len(rows) > limit
 
     def update(
         self,
@@ -291,18 +298,25 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         ``None`` leaves a field unchanged. Returns ``None`` if the project does
         not exist or is not owned by ``user_id``. A ``config`` of ``{}`` clears
-        the stored defaults (distinct from ``None`` = leave unchanged).
+        the stored defaults (distinct from ``None`` = leave unchanged). A new
+        ``config`` keeps the stored Factory settings (:data:`FACTORY_CONFIG_KEY`).
 
         A rename re-checks ``_name_taken``, which — as on ``create`` — is the
         only uniqueness guard, so concurrent renames to the same name can both
         land.
         """
-        encoded_config = _encode_config(config) if config is not None else None
+        client_config = _without_factory(config)
+        # Size-check the client's part before the transaction.
+        encode_config(client_config)
         updated_at = now_epoch()
 
         def write(session: Session) -> Project | None:
             require_active_account(session, user_id)
-            row = session.get(SqlProject, (current_workspace_id(), project_id))
+            row = session.get(
+                SqlProject,
+                (current_workspace_id(), project_id),
+                with_for_update=client_config is not None,
+            )
             if row is None or row.user_id != user_id:
                 return None
             changed = False
@@ -314,14 +328,20 @@ class SqlAlchemyProjectStore(ProjectStore):
                     )
                 row.name = name
                 changed = True
-            if config is not None:
+            if client_config is not None:
+                stored_factory = decode_config(row.config).get(FACTORY_CONFIG_KEY)
+                encoded_config = encode_config(
+                    client_config
+                    if stored_factory is None
+                    else {**client_config, FACTORY_CONFIG_KEY: stored_factory}
+                )
                 if row.config != encoded_config:
                     row.config = encoded_config
                     changed = True
             if changed:
                 row.updated_at = updated_at
             session.flush()
-            return _to_entity(row)
+            return project_entity(row)
 
         return run_write_transaction(self._session_immediate, "update_project", write)
 
