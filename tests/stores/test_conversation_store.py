@@ -3547,11 +3547,17 @@ def test_list_conversations_sort_by_updated_at_with_pagination(
 # ─── Phase 4: parent_conversation_id + name uniqueness ──────
 
 
+@pytest.mark.parametrize(
+    "role_label", [None, PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY]
+)
 def test_create_conversation_with_parent_pointer_and_title(
     conversation_store: SqlAlchemyConversationStore,
+    role_label: str | None,
 ) -> None:
-    """Setting ``parent_conversation_id`` + ``title`` round-trips through the row."""
-    parent = conversation_store.create_conversation()
+    """A child retains its parent pointer and inherits the role's approval requirement."""
+    parent = conversation_store.create_conversation(
+        labels={role_label: "1"} if role_label else None
+    )
     child = conversation_store.create_conversation(
         kind="sub_agent",
         title="coder:auth",
@@ -3566,6 +3572,9 @@ def test_create_conversation_with_parent_pointer_and_title(
     assert fetched.title == "coder:auth"
     assert fetched.parent_conversation_id == parent.id
     assert fetched.kind == "sub_agent"
+    assert conversation_store.get_labels(child.id, (ROLE_APPROVAL_REQUIRED_LABEL_KEY,)) == (
+        {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if role_label else {}
+    )
 
 
 def test_create_duplicate_title_under_same_parent_raises(

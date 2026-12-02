@@ -159,7 +159,7 @@ async def _project_with_identity(
 
 
 async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_binding(
-    client_for: Any, db_uri: str
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
@@ -199,6 +199,40 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
         headers=HEADERS,
     )
     assert missing.status_code == 404
+
+    # Identity placement must not be mixed with a parent's runner on another host.
+    app = client._transport.app
+    parent_host_id = _online_host(app, monkeypatch)
+    identity_host_id = _online_host(app, monkeypatch)
+    parent_headers = _agent_in(db_uri, project_id, host_id=parent_host_id)
+    parent_id = parent_headers[ORCHESTRATION_SOURCE_HEADER]
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=IDENTITY_AGENT_ID,
+        session_overrides={
+            "host_id": identity_host_id,
+            "workspace": "/work/identity-host",
+        },
+    )
+    refused = await client.post(
+        "/v1/sessions",
+        json={
+            "project_id": project_id,
+            "project_identity_id": identity_id,
+            "parent_session_id": parent_id,
+        },
+        headers=HEADERS,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "identity session cannot have a parent" in refused.text
+    conversations = SqlAlchemyConversationStore(db_uri)
+    assert conversations.list_child_conversation_ids_by_parent([parent_id]) == {parent_id: []}
+    identity = identities.get_identity(project_id, identity_id)
+    assert identity is not None and identity.active_session_id == explicit.json()["id"]
+    assert conversations.get_conversation(parent_id).host_id == parent_host_id
 
 
 async def test_with_the_flag_off_the_identity_is_ignored_without_a_factory_query(

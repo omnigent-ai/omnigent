@@ -95,6 +95,9 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     assert project.config["model"] == "m1"
     lead = identities.get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead is not None and lead.is_lead
+    lead = identities.update_identity(
+        project_id, LEAD_IDENTITY_UUID, actor_user_id=OWNER, instructions="Keep this mandate"
+    )
     # The Lead remains the owner opt-in witness across disable and enable.
     with pytest.raises(OmnigentError) as conflict:
         identities.delete_identity(project_id, LEAD_IDENTITY_UUID, actor_user_id=OWNER)
@@ -102,8 +105,9 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     assert factory_turned_on(settings.snapshot(project))
     off = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": False})
     assert off is not None and not factory_turned_on(settings.snapshot(off))
-    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
-    assert identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
+    restored = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    assert restored is not None and restored.config == project.config
+    assert identities.get_identity(project_id, LEAD_IDENTITY_UUID) == lead
     assert settings.update(uuid.uuid4().hex, actor_user_id=OWNER, changes={}) is None
     assert settings.update("not-an-id", actor_user_id=OWNER, changes={}) is None
 

@@ -62,8 +62,7 @@ def _router_url(project_id: str) -> str:
     return f"/v1/projects/{project_id}/factory/router"
 
 
-#: Overrides that pick where and how a session runs with the owner's credentials, which
-#: joined the owner-only set, each with two values it accepts.
+#: Launch placement and tool overrides require the owner; each has two accepted values.
 LAUNCH_OVERRIDES: dict[str, tuple[Any, Any]] = {
     "host_id": ("host-1", "host-2"),
     "workspace": ("/work/pm", "/work/qa"),
