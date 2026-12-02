@@ -541,12 +541,22 @@ _AUTO_MODE_BILLING_BODY_PATTERN = (
         ).replace(" ", "")
     )
     + r"[A-Za-z0-9._:/\[\]…-]+"
+    + re.escape(", which isn't compatible with this update. ".replace(" ", ""))
+    + "(?:"
+    + "|".join(
+        re.escape(explanation.replace(" ", ""))
+        for explanation in (
+            "Nothing breaks: auto mode keeps working, and its classifier requests "
+            "are billed as before. ",
+            "Auto mode works for now, and its classifier requests are billed as before. "
+            "An upcoming release removes this fallback. In sessions like this one, "
+            "each checked action will then be asked about or denied. ",
+        )
+    )
+    + ")"
     + re.escape(
         (
-            ", which isn't compatible with this update. "
-            "Nothing breaks: auto mode keeps working, and its classifier requests "
-            "are billed as before. To fix it and access the new version of auto mode, "
-            "ask your gateway to implement: "
+            "To fix it and access the new version of auto mode, ask your gateway to implement: "
             "https://code.claude.com/docs/en/auto-mode-classifier-billing "
         ).replace(" ", "")
     )
