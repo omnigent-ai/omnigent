@@ -1,21 +1,17 @@
-"""The beta events purge index re-key (46dcd45ae38a) on this engine.
-
-Upgrade leads ``ix_beta_factory_events_purge`` with the stream, and downgrade
-restores the day-led index. Each direction finishes when re-run after a failure
-between its drop and its create, which MySQL has already committed, and after a
-finished re-key whose version stamp was lost.
-"""
+"""Staged purge index retirement and recovery after committed, unstamped DDL."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import sqlalchemy as sa
 from alembic import command, op
+from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryEvent
 from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
@@ -28,7 +24,8 @@ from omnigent.db.utils import (
 _PREVIOUS = "3fd40a1aedd8"
 _REVISION = "46dcd45ae38a"
 _TABLE = "beta_factory_events"
-_INDEX = "ix_beta_factory_events_purge"
+_OLD_INDEX = "ix_beta_factory_events_purge"
+_NEW_INDEX = "ix_beta_factory_events_purge_by_stream"
 _DAY_LED = ["day", "workspace_id", "project_id", "stream", "id"]
 _STREAM_LED = ["stream", "day", "workspace_id", "project_id", "id"]
 
@@ -37,7 +34,7 @@ Step = Callable[[Any, str], None]
 
 @pytest.fixture
 def engine(db_uri: str) -> Iterator[Engine]:
-    """This test's database, back at head afterwards for the tests that share it."""
+    """Return the shared database to head after each test."""
     engine = get_or_create_engine(db_uri)
     yield engine
     _migrate(db_uri, engine, command.upgrade, "head")
@@ -53,25 +50,33 @@ def _migrate(db_uri: str, engine: Engine, step: Step, target: str) -> None:
         connection.commit()
 
 
-def _index_columns(engine: Engine) -> list[str] | None:
-    for index in sa.inspect(engine).get_indexes(_TABLE):
-        if index["name"] == _INDEX:
-            assert not index["unique"]
-            return list(index["column_names"])
-    return None
+def _assert_schema(engine: Engine, *, upgraded: bool, visible: bool | None = None) -> None:
+    indexes = {index["name"]: index for index in sa.inspect(engine).get_indexes(_TABLE)}
+    expected = {_OLD_INDEX: _DAY_LED}
+    if upgraded:
+        expected[_NEW_INDEX] = _STREAM_LED
+    assert {name: index["column_names"] for name, index in indexes.items()} == expected
+    assert not any(index["unique"] for index in indexes.values())
+    if engine.dialect.name == "mysql":
+        with engine.connect() as connection:
+            states = set(
+                connection.execute(
+                    sa.text(
+                        "SELECT IS_VISIBLE FROM information_schema.statistics "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table "
+                        "AND INDEX_NAME = :name"
+                    ),
+                    {"table": _TABLE, "name": _OLD_INDEX},
+                ).scalars()
+            )
+        assert states == {"YES" if (not upgraded if visible is None else visible) else "NO"}
 
 
-def _stamp(engine: Engine, revision: str) -> None:
-    with engine.begin() as connection:
-        connection.execute(
-            sa.text("UPDATE alembic_version SET version_num = :revision"), {"revision": revision}
-        )
-
-
-def test_upgrade_leads_with_the_stream_and_downgrade_restores_the_day(
+def test_upgrade_stages_the_index_and_downgrade_restores_visibility(
     db_uri: str, engine: Engine
 ) -> None:
-    """Both directions re-key the index under the same name and keep every row."""
+    """Keep both correctly ordered indexes and all rows across a round trip."""
+    _assert_schema(engine, upgraded=True)
     events = SqlBetaFactoryEvent.__table__
     row = {
         "workspace_id": 7,
@@ -86,55 +91,121 @@ def test_upgrade_leads_with_the_stream_and_downgrade_restores_the_day(
         connection.execute(events.insert(), row)
 
     _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
-    assert (_index_columns(engine), _get_current_db_revision(engine)) == (_DAY_LED, _PREVIOUS)
+    _assert_schema(engine, upgraded=False)
+    assert _get_current_db_revision(engine) == _PREVIOUS
     _migrate(db_uri, engine, command.upgrade, _REVISION)
-    assert (_index_columns(engine), _get_current_db_revision(engine)) == (
-        _STREAM_LED,
-        _REVISION,
-    )
+    _assert_schema(engine, upgraded=True)
+    assert _get_current_db_revision(engine) == _REVISION
     with engine.connect() as connection:
         assert [dict(found._mapping) for found in connection.execute(sa.select(events))] == [row]
 
 
-@pytest.mark.parametrize(
-    ("step", "start", "target", "before", "after"),
-    [
-        pytest.param(command.upgrade, _PREVIOUS, _REVISION, _DAY_LED, _STREAM_LED, id="upgrade"),
-        pytest.param(
-            command.downgrade, _REVISION, _PREVIOUS, _STREAM_LED, _DAY_LED, id="downgrade"
-        ),
-    ],
-)
-def test_a_rerun_finishes_the_rekey_after_a_partial_attempt(
-    db_uri: str,
-    engine: Engine,
-    monkeypatch: pytest.MonkeyPatch,
-    step: Step,
-    start: str,
-    target: str,
-    before: list[str],
-    after: list[str],
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_unstamped_rerun_does_no_ddl(
+    db_uri: str, engine: Engine, monkeypatch: pytest.MonkeyPatch, direction: str
 ) -> None:
-    """A failed create can leave no index behind; a re-run creates it once."""
+    """Losing the version stamp after committed DDL requires no repeated DDL."""
+    upgrading = direction == "upgrade"
+    step = command.upgrade if upgrading else command.downgrade
+    start, target = (_PREVIOUS, _REVISION) if upgrading else (_REVISION, _PREVIOUS)
     _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
     _migrate(db_uri, engine, command.upgrade, start)
-    assert _index_columns(engine) == before
 
-    def lose_the_connection(*args: object, **kwargs: object) -> None:
-        raise OperationalError("CREATE INDEX", {}, RuntimeError("connection lost"))
+    def fail_stamp(*args: object, **kwargs: object) -> None:
+        raise OperationalError("UPDATE alembic_version", {}, RuntimeError("connection lost"))
 
     with monkeypatch.context() as patch:
-        patch.setattr(op, "create_index", lose_the_connection)
+        patch.setattr(HeadMaintainer, "update_to_step", fail_stamp)
         with pytest.raises(OperationalError):
             _migrate(db_uri, engine, step, target)
-    # Only PostgreSQL rolls the drop back; the other engines commit it before the create.
-    left_behind = before if engine.dialect.name == "postgresql" else None
-    assert (_index_columns(engine), _get_current_db_revision(engine)) == (left_behind, start)
+    assert _get_current_db_revision(engine) == start
+    _assert_schema(engine, upgraded=upgrading)
+
+    with monkeypatch.context() as patch:
+        create = Mock(side_effect=AssertionError("repeated create"))
+        drop = Mock(side_effect=AssertionError("repeated drop"))
+        execute = Mock(side_effect=AssertionError("repeated visibility change"))
+        patch.setattr(op, "create_index", create)
+        patch.setattr(op, "drop_index", drop)
+        patch.setattr(op, "execute", execute)
+        _migrate(db_uri, engine, step, target)
+        create.assert_not_called()
+        drop.assert_not_called()
+        execute.assert_not_called()
+    _assert_schema(engine, upgraded=upgrading)
+    assert _get_current_db_revision(engine) == target
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_retry_after_failure_between_steps(
+    db_uri: str, engine: Engine, monkeypatch: pytest.MonkeyPatch, direction: str
+) -> None:
+    """Retry a committed create, or restored visibility followed by a failed drop."""
+    upgrading = direction == "upgrade"
+    step = command.upgrade if upgrading else command.downgrade
+    start, target = (_PREVIOUS, _REVISION) if upgrading else (_REVISION, _PREVIOUS)
+    _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
+    _migrate(db_uri, engine, command.upgrade, start)
+    original_create = op.create_index
+
+    def fail_between_steps(*args: Any, **kwargs: Any) -> None:
+        if upgrading:
+            original_create(*args, **kwargs)
+        raise OperationalError("DDL", {}, RuntimeError("connection lost between steps"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(op, "create_index" if upgrading else "drop_index", fail_between_steps)
+        with pytest.raises(OperationalError):
+            _migrate(db_uri, engine, step, target)
+    assert _get_current_db_revision(engine) == start
+    _assert_schema(engine, upgraded=True, visible=True)
 
     _migrate(db_uri, engine, step, target)
-    assert (_index_columns(engine), _get_current_db_revision(engine)) == (after, target)
+    _assert_schema(engine, upgraded=upgrading)
+    assert _get_current_db_revision(engine) == target
 
-    # A finished re-key whose stamp was lost re-runs without a second create.
-    _stamp(engine, start)
-    _migrate(db_uri, engine, step, target)
-    assert (_index_columns(engine), _get_current_db_revision(engine)) == (after, target)
+
+def test_postgres_rebuilds_an_invalid_concurrent_index(db_uri: str, engine: Engine) -> None:
+    """An interrupted concurrent build must not leave an unusable replacement."""
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL concurrent index recovery")
+    _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
+    events = SqlBetaFactoryEvent.__table__
+    with engine.begin() as connection:
+        connection.execute(
+            events.insert(),
+            [
+                {
+                    "workspace_id": 7,
+                    "project_id": "a" * 32,
+                    "stream": 2,
+                    "day": 20_000,
+                    "id": digit * 32,
+                    "payload": {"v": 1},
+                    "created_at": 1,
+                }
+                for digit in ("b", "c")
+            ],
+        )
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        with pytest.raises(DBAPIError):
+            connection.execute(
+                sa.text(f"CREATE UNIQUE INDEX CONCURRENTLY {_NEW_INDEX} ON {_TABLE} (stream)")
+            )
+        assert (
+            connection.execute(
+                sa.text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"),
+                {"name": _NEW_INDEX},
+            ).scalar_one()
+            is False
+        )
+    _migrate(db_uri, engine, command.upgrade, _REVISION)
+    _assert_schema(engine, upgraded=True)
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                sa.text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"),
+                {"name": _NEW_INDEX},
+            ).scalar_one()
+            is True
+        )
