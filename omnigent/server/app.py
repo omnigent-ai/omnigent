@@ -2733,10 +2733,8 @@ def create_app(
             if app.state.factory is not None
             else None
         )
-        if factory_notifications is not None:
-            factory_notifications.start(
-                turn_end_enabled=lambda: factory_enabled(app.state.feature_flags)
-            )
+        if factory_notifications is not None and app.state.factory is not None:
+            factory_notifications.start(turn_end_enabled=app.state.factory.may_be_enabled)
         try:
             with monitor_event_loop():
                 yield

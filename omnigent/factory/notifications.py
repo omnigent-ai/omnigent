@@ -198,7 +198,7 @@ class FactoryNotifications:
         self._enabled: Callable[[], bool] = lambda: True
 
     def start(self, *, turn_end_enabled: Callable[[], bool]) -> None:
-        """Recover pending work; *turn_end_enabled* is Factory's deployment-wide flag."""
+        """Recover pending work when an unknown owner's Factory gate may be enabled."""
         self._enabled = turn_end_enabled
         self._loop = asyncio.get_running_loop()
         self._stops = [
