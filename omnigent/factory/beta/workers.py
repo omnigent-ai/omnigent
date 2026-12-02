@@ -20,6 +20,7 @@ from typing import Any
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
@@ -150,8 +151,29 @@ def run_sweep(
     state = run.renew()
     if state is None:
         return 0
-    cursor = state.get("cursor")
     try:
+        cursor = state.get("cursor")
+        if cursor is not None:
+            valid = (
+                isinstance(cursor, list)
+                and len(cursor) in (1, 3)
+                and type(cursor[0]) is int
+                and cursor[0] in (0, 1)
+            )
+            if valid and len(cursor) == 3:
+                valid = (
+                    type(cursor[1]) is int
+                    and -(2**63) <= cursor[1] < 2**63
+                    and isinstance(cursor[2], str)
+                )
+                if valid:
+                    try:
+                        uuid_to_bytes(cursor[2])
+                    except InvalidUuidError:
+                        valid = False
+            if not valid:
+                _logger.warning("Restarting beta lease sweep: cursor has an invalid shape")
+                cursor = None
         while not run.out_of_time():
             started = monotonic()
             missing, cursor = store.deleted_projects(cursor)

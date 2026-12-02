@@ -278,6 +278,97 @@ def test_worker_leases_are_exclusive_and_keep_their_state(
         assert run_purge(store, holder="here") == 0
 
 
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        ({"v": 2, "holder": "old", "state": {"secret": "private"}}, "unsupported version"),
+        ({"v": 1, "holder": "old", "state": []}, "state is not an object"),
+        ({"v": 1, "state": {}}, "holder is not a string"),
+        ({"v": 1, "holder": 7, "state": {}}, "holder is not a string"),
+        (["private"], "payload is not a readable object"),
+    ],
+)
+def test_worker_leases_recover_invalid_saved_state(
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    payload: Any,
+    reason: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    assert store.acquire_lease("worker", "old", 60) == {}
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryQueue)
+            .where(*beta_store._lease_pk("worker"))
+            .values(payload=payload)
+        )
+    assert store.acquire_lease("worker", "new", 60) is None
+    assert store.acquire_lease("worker", "old", 60) is None
+    clock.now += 61
+    assert store.acquire_lease("worker", "new", 60) == {}
+    assert store.acquire_lease("worker", "new", 60, state={"progress": 1}) == {"progress": 1}
+    store.release_lease("worker", "new")
+    assert store.acquire_lease("worker", "next", 60) == {"progress": 1}
+    messages = [record.getMessage() for record in caplog.records if "beta lease" in record.message]
+    assert messages == [f"Discarding saved state for beta lease worker: {reason}"]
+    assert "private" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"v": 2, "holder": "old", "state": {"cursor": [1, 0, "f" * 32]}},
+        {"v": 1, "holder": "old", "state": []},
+        {"v": 1, "state": {}},
+        *(
+            {"v": 1, "holder": "old", "state": {"cursor": cursor}}
+            for cursor in (
+                "bad",
+                [],
+                [2],
+                [0, "bad", "project"],
+                [1, 0],
+                [True],
+                [0, 0, "not-a-uuid"],
+                [0, 2**64, "a" * 32],
+                [1, 0, 7],
+            )
+        ),
+    ],
+)
+def test_the_sweep_recovers_invalid_saved_state(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    payload: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store.put_doc(project, "note", "k", {"v": 1})
+    assert store.acquire_lease("sweep", "old", 60) == {}
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryQueue)
+            .where(*beta_store._lease_pk("sweep"))
+            .values(payload=payload)
+        )
+    assert run_sweep(store, holder="new", sleep=_no_sleep) == 0
+    assert store.get_doc(project, "note", "k") is not None
+    clock.now += 61
+    assert run_sweep(store, holder="new", sleep=_no_sleep) == 3
+    assert store.get_doc(project, "note", "k") is None
+    assert store.acquire_lease("sweep", "next", 60) == {"cursor": None}
+    store.release_lease("sweep", "next")
+    assert run_sweep(store, holder="next", sleep=_no_sleep) == 0
+    messages = [record.getMessage() for record in caplog.records if "beta lease" in record.message]
+    assert len(messages) == 1
+    if (
+        isinstance(payload.get("state"), dict)
+        and "cursor" in payload["state"]
+        and payload["v"] == 1
+    ):
+        assert messages == ["Restarting beta lease sweep: cursor has an invalid shape"]
+
+
 def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
