@@ -195,6 +195,17 @@ class AgentSessionScope:
         ):
             raise OmnigentError("This agent cannot change that session", code=ErrorCode.FORBIDDEN)
 
+    def require_automation(self, connection: HTTPConnection, session_id: str | None) -> None:
+        """Scoped agents may schedule only a session whose scope can be checked."""
+        if session_id is not None:
+            self.require(connection, session_id)
+        elif self.source(connection) is not None:
+            # Deferred creation has no persisted origin to enforce when the task fires.
+            raise OmnigentError(
+                "Project-scoped agents can only manage automations that continue a session",
+                code=ErrorCode.FORBIDDEN,
+            )
+
     def hidden_ids(self, connection: HTTPConnection, conversations: list[Any]) -> set[str]:
         if not agent_scope_enabled(connection):
             return set()
@@ -357,6 +368,14 @@ async def require_session_scope(
         connection = _scope_connection(connection)
         await asyncio.to_thread(
             connection.app.state.agent_session_scope.require, connection, session_id, operation
+        )
+
+
+async def require_automation_scope(connection: HTTPConnection, session_id: str | None) -> None:
+    """Check a scheduled target, including tasks that would create a new session."""
+    if agent_scope_enabled(connection):
+        await asyncio.to_thread(
+            connection.app.state.agent_session_scope.require_automation, connection, session_id
         )
 
 

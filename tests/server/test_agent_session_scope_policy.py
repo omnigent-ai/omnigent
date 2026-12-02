@@ -154,6 +154,28 @@ def test_operation_table(policy, actor, target, expected, operation, index):
 
 
 @pytest.mark.parametrize(
+    "actor,target,status",
+    [
+        ("named", None, 403),
+        ("unknown", None, 403),
+        ("named_broken", None, 403),
+        ("named_unfiled", None, 200),
+        ("person", None, 200),
+        ("named", "peer", 200),
+        ("named", "foreign", 404),
+    ],
+)
+def test_automation_targets_keep_the_callers_scope(policy, actor, target, status):
+    scope, sessions, _, connection, _ = policy
+    try:
+        scope.require_automation(connection(actor), sessions[target].id if target else None)
+        actual = 200
+    except OmnigentError as exc:
+        actual = exc.http_status
+    assert actual == status
+
+
+@pytest.mark.parametrize(
     "actor,parent,requested,explicit,result",
     [
         ("named", None, None, False, "P"),
