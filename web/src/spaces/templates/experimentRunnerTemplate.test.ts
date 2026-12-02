@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 import { waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,6 +12,7 @@ import {
   EXPERIMENT_RUNNER_PLAN_BUDGET,
   EXPERIMENT_RUNNER_MAX_CADENCE_HOURS,
   EXPERIMENT_RUNNER_RECORD_BUDGET,
+  EXPERIMENT_RUNNER_CHILD_RECORD_BUDGETS,
   EXPERIMENT_RUNNER_RECORD_RESERVES,
   EXPERIMENT_RUNNER_RECORD_BUDGET_HELPERS,
   EXPERIMENT_RUNNER_SHUTDOWN_SCOPE_HELPERS,
@@ -18,7 +20,7 @@ import {
   EXPERIMENT_RUNNER_SERIES_SCHEMA,
 } from "./experimentRunnerTemplate";
 import { spaceTemplate } from "./spaceTemplates";
-import { SPACE_INTERACTION_HELPERS } from "./templateKit";
+import { SPACE_INTERACTION_HELPERS, SPACE_KIT_HELPERS } from "./templateKit";
 import {
   SERVER_SCHEMA_KEYWORDS,
   bootTemplatePage,
@@ -26,6 +28,7 @@ import {
   recordingCollections,
   schemaKeywords,
   type TemplateListener,
+  type TemplateDoc,
 } from "./templateTestKit";
 
 const COLLECTIONS = ["experiments", "suggestions", "tasks", "series", "steps"] as const;
@@ -103,26 +106,62 @@ const SERIES = {
   })),
 };
 
+interface StorageWriteOptions {
+  ifVersion?: string;
+}
+type CheckedReplace = (
+  id: string,
+  value: unknown,
+  options?: StorageWriteOptions,
+) => Promise<TemplateDoc>;
+type ReplaceHook = (
+  name: string,
+  id: string,
+  value: unknown,
+  options: StorageWriteOptions | undefined,
+  replace: CheckedReplace,
+) => Promise<TemplateDoc>;
+
 // The shared VM and recording store keep host mechanics out of the scenarios.
 function startRunner({
   preview = false,
   readOnly = false,
   deletionAware = false,
+  versioned = false,
+  replaceHook,
   request,
 }: {
   preview?: boolean;
   readOnly?: boolean;
   deletionAware?: boolean;
+  versioned?: boolean;
+  replaceHook?: ReplaceHook;
   request?: () => Promise<{ actionId: string }>;
 } = {}) {
   const data = recordingCollections();
   const deleted = new Set<string>();
   const deletions: { collection: string; id: string }[] = [];
+  const conflicts: { collection: string; id: string }[] = [];
+  let revision = 1;
   const collection = (name: string) => {
     const inner = data.collection(name);
-    if (!deletionAware) return inner;
+    if (!deletionAware && !versioned && !replaceHook) return inner;
+    const checkedReplace: CheckedReplace = async (id, value, options) => {
+      const current = deleted.has(name + "/" + id) ? null : await inner.get(id);
+      if (versioned && options?.ifVersion && current?.version !== options.ifVersion) {
+        conflicts.push({ collection: name, id });
+        throw Object.assign(new Error("version conflict"), { code: "CONFLICT" });
+      }
+      const doc = await inner.replace(id, value);
+      if (versioned) doc.version = "v" + ++revision;
+      return doc;
+    };
     return {
       ...inner,
+      replace: (id: string, value: unknown, options?: StorageWriteOptions) =>
+        replaceHook
+          ? replaceHook(name, id, value, options, checkedReplace)
+          : checkedReplace(id, value, options),
       get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
       list: async (options: { cursor?: string }) => {
         const page = await inner.list(options);
@@ -205,7 +244,7 @@ function startRunner({
         status: "done",
       })),
     });
-  return { ...data, collection, deletions, requests, watches, load, update, finish };
+  return { ...data, collection, deletions, conflicts, requests, watches, load, update, finish };
 }
 function button(text: string): HTMLButtonElement {
   const found = Array.from(document.querySelectorAll("button")).find(
@@ -309,6 +348,38 @@ function schemaStringSlots(
   return slots;
 }
 
+function budgetChecks() {
+  return new Function(
+    "jsonBytes",
+    "PLAN_BUDGET",
+    "RECORD_BUDGET",
+    "RECORD_RESERVES",
+    EXPERIMENT_RUNNER_RECORD_BUDGET_HELPERS +
+      ";return { recordBudgetIssue, childRecordBudgetIssue };",
+  )(
+    jsonBytes,
+    EXPERIMENT_RUNNER_PLAN_BUDGET,
+    EXPERIMENT_RUNNER_RECORD_BUDGET,
+    EXPERIMENT_RUNNER_RECORD_RESERVES,
+  ) as {
+    recordBudgetIssue: (value: Record<string, unknown>) => string;
+    childRecordBudgetIssue: (name: string, value: Record<string, unknown>) => string;
+  };
+}
+function fillSerializedRecord(
+  value: Record<string, unknown>,
+  budget: number,
+  slots: [Record<string, unknown>, string, number][],
+) {
+  for (const [holder, key, cap] of slots) {
+    if (jsonBytes(value) >= budget) break;
+    holder[key] = "";
+    const room = Math.min(budget - jsonBytes(value), cap * 4);
+    holder[key] = String.fromCodePoint(0x10000).repeat(Math.floor(room / 4)) + "x".repeat(room % 4);
+  }
+  expect(jsonBytes(value)).toBe(budget);
+}
+
 const action = (name: string) =>
   EXPERIMENT_RUNNER_REVISION.actions!.find((entry) => entry.name === name)!;
 
@@ -319,6 +390,60 @@ describe("Experiment runner revision contract", () => {
     expect(
       EXPERIMENT_RUNNER_GUIDE.split("\n").filter((line) => line.startsWith("## ")).length,
     ).toBeGreaterThanOrEqual(8);
+  });
+
+  it("keeps page polling within the bridge request budget", () => {
+    const minute = 60000;
+    const poll = /const POLL_INTERVAL_MS = \{([^}]*)\}/.exec(EXPERIMENT_RUNNER_HTML)?.[1] || "";
+    const intervals = Object.fromEntries(
+      [...poll.matchAll(/(\w+): (\d+)/g)].map((match) => [match[1], Number(match[2])]),
+    );
+    expect(Object.keys(intervals).sort()).toEqual([...COLLECTIONS].sort());
+    expect(intervals).toEqual({
+      experiments: 3000,
+      tasks: 5000,
+      steps: 5000,
+      series: 15000,
+      suggestions: 15000,
+    });
+    const walk = Number(/const WALK_EVERY_MS = (\d+)/.exec(EXPERIMENT_RUNNER_HTML)?.[1]);
+    expect(walk).toBe(60000);
+    expect(EXPERIMENT_RUNNER_HTML).toContain("const WALK_STAGGER_MS = 3000");
+    expect(EXPERIMENT_RUNNER_HTML).toContain("intervalMs: POLL_INTERVAL_MS[name]");
+    expect(EXPERIMENT_RUNNER_HTML).toContain(
+      "walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS",
+    );
+    const extraPages = Number(/var MAX_EXTRA_PAGES = (\d+)/.exec(SPACE_KIT_HELPERS)?.[1]);
+    const batchSize = Number(/i \+= (\d+)/.exec(SPACE_INTERACTION_HELPERS)?.[1]);
+    const batchInterval = Number(
+      /actionIds: tracked\.slice\(i, i \+ \d+\), intervalMs: (\d+)/.exec(
+        SPACE_INTERACTION_HELPERS,
+      )?.[1],
+    );
+    const generalInterval = Number(
+      /client\.agent\.watch\(\(s\) => mergeActions\(s\.items\), \{ intervalMs: (\d+)/.exec(
+        SPACE_INTERACTION_HELPERS,
+      )?.[1],
+    );
+    // The server's followed-open-action cap bounds the steady-state tracked progress batches.
+    const maxOpen = Number(
+      /MAX_OPEN_ACTIONS = (\d+)/.exec(readFileSync("../omnigent/spaces/service.py", "utf8"))?.[1],
+    );
+    expect(maxOpen).toBe(10);
+    expect(batchSize).toBe(20);
+    const firstPages = Object.values(intervals).reduce(
+      (sum, interval) => sum + minute / interval,
+      0,
+    );
+    const continuationPages = COLLECTIONS.length * (minute / walk) * extraPages;
+    const progress =
+      minute / generalInterval + Math.ceil(maxOpen / batchSize) * (minute / batchInterval);
+    expect({ firstPages, continuationPages, progress }).toEqual({
+      firstPages: 52,
+      continuationPages: 45,
+      progress: 39,
+    });
+    expect(firstPages + continuationPages + progress).toBeLessThanOrEqual(180);
   });
 
   it("registers a complete gallery entry", () => {
@@ -467,6 +592,71 @@ describe("Experiment runner revision contract", () => {
         request_id: "request-example",
       }),
     ).toBeLessThanOrEqual(8064);
+    const checks = budgetChecks(),
+      childBudgets = EXPERIMENT_RUNNER_CHILD_RECORD_BUDGETS;
+    const points = Array.from(
+      { length: EXPERIMENT_RUNNER_SERIES_SCHEMA.properties.points.maxItems },
+      (_, index) => ({
+        ...SERIES.points[0],
+        at: new Date(Date.UTC(2026, 0, 1) + index * 86400000).toISOString(),
+        step: Math.floor(index / 15),
+        label: "",
+        note: "",
+      }),
+    );
+    const series = { ...SERIES, points };
+    fillSerializedRecord(
+      series,
+      childBudgets.series,
+      points.flatMap(
+        (point) =>
+          [
+            [point, "label", 200],
+            [point, "note", 300],
+          ] as [Record<string, unknown>, string, number][],
+      ),
+    );
+    expect(checks.childRecordBudgetIssue("series", series)).toBe("");
+    const newest = { ...series.points.at(-1)! };
+    const overSeries = {
+      ...series,
+      points: series.points.map((point, index) =>
+        index === points.length - 1 ? { ...point, note: point.note + "x" } : point,
+      ),
+    };
+    expect(jsonBytes(overSeries)).toBe(childBudgets.series + 1);
+    expect(checks.childRecordBudgetIssue("series", overSeries)).toContain(
+      "keeping the newest observation",
+    );
+    expect(series.points.at(-1)).toEqual(newest);
+    const pendingTask = { ...TASK, detail: "", result: "" };
+    fillSerializedRecord(pendingTask, childBudgets.task_before_response, [
+      [pendingTask, "detail", 4000],
+      [pendingTask, "result", 4000],
+    ]);
+    expect(checks.childRecordBudgetIssue("tasks", pendingTask)).toBe("");
+    expect(
+      checks.childRecordBudgetIssue("tasks", { ...pendingTask, result: pendingTask.result + "x" }),
+    ).toContain("Task exceeds");
+    const answeredTask = { ...pendingTask, response: { decision: "answer", text: "" } };
+    fillSerializedRecord(answeredTask, childBudgets.tasks, [
+      [answeredTask, "result", 4000],
+      [answeredTask.response, "text", 4000],
+    ]);
+    expect(checks.childRecordBudgetIssue("tasks", answeredTask)).toBe("");
+    expect(jsonBytes({ ...answeredTask, result: answeredTask.result + "x" })).toBe(
+      childBudgets.tasks + 1,
+    );
+    expect(
+      checks.childRecordBudgetIssue("tasks", {
+        ...answeredTask,
+        result: answeredTask.result + "x",
+      }),
+    ).toContain("fresh asked_at and approval");
+    expect(EXPERIMENT_RUNNER_GUIDE).toContain(
+      "series/tasks 26,624 bytes; tasks before response 20,480",
+    );
+    expect(EXPERIMENT_RUNNER_GUIDE).toContain("preserving the newest observation");
   });
 });
 
@@ -916,10 +1106,33 @@ describe("Experiment runner page", () => {
 
   it("renders bounded per-variant lines, thresholds, tables and a readout", async () => {
     const app = startRunner();
+    const percentages = [1, 2, 5, 10, 20, 30, 40, 50];
+    const plan = {
+      ...PLAN,
+      duration_days: 120,
+      ramp: percentages.map((percentage) => ({
+        percentage,
+        min_hours: 24,
+        min_sample_per_variant: 10000,
+      })),
+    };
+    const points = Array.from(
+      { length: EXPERIMENT_RUNNER_SERIES_SCHEMA.properties.points.maxItems },
+      (_, index) => ({
+        ...SERIES.points[0],
+        at: new Date(Date.UTC(2026, 0, 1) + index * 86400000).toISOString(),
+        step: Math.floor(index / 15),
+        label: "Check " + (index + 1),
+      }),
+    );
     await app.load({
       experiments: {
         e1: {
           ...RUNNING,
+          stage: "paused",
+          plan,
+          approved_plan: plan,
+          current_step: 7,
           readout: {
             effect: 1.2,
             lower: 0.2,
@@ -931,20 +1144,26 @@ describe("Experiment runner page", () => {
           },
         },
       },
-      series: { errors: SERIES },
-      steps: {
-        s1: {
-          experiment_id: "e1",
-          step: 0,
-          percentage: 1,
-          status: "complete",
-          control_n: 12000,
-          treatment_n: 11000,
-        },
-      },
+      series: { errors: { ...SERIES, points } },
+      steps: Object.fromEntries(
+        percentages.map((percentage, step) => [
+          "s" + step,
+          {
+            experiment_id: "e1",
+            step,
+            percentage,
+            status: "complete",
+            control_n: 12000,
+            treatment_n: 11000,
+          },
+        ]),
+      ),
     });
     expect(document.querySelectorAll("[data-chart]")).toHaveLength(2);
     expect(document.body.textContent).toContain("Threshold");
+    expect(document.querySelectorAll("[data-chart] circle")).toHaveLength(240);
+    expect(document.querySelectorAll('[data-omnigent-ref^="steps/"]')).toHaveLength(8);
+    expect(document.body.textContent).toContain("Step 8 · 50% · complete");
     expect(document.body.textContent).toContain("Readout · ship");
     expect(document.body.textContent).toContain("not permission to ship or kill");
     const tables = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).filter(
@@ -952,7 +1171,7 @@ describe("Experiment runner page", () => {
     );
     tables[0].click();
     await waitFor(() => expect(document.querySelector("table.data")).not.toBeNull());
-    expect(document.querySelectorAll("table.data tbody tr")).toHaveLength(3);
+    expect(document.querySelectorAll("table.data tbody tr")).toHaveLength(120);
     expect(document.body.textContent).not.toMatch(/NaN|Infinity/);
   });
 
@@ -1972,6 +2191,138 @@ describe("Experiment runner page", () => {
       "preserving approved scope and owner IDs, then retry",
     );
     expect(app.requests).toEqual([]);
+  });
+
+  it("re-reads a storage conflict and preserves a winning answer plus unrelated fields", async () => {
+    let race = true;
+    const winner = { decision: "reject", text: "Keep control", answer_id: "storage-winner" };
+    const app = startRunner({
+      versioned: true,
+      replaceHook: async (name, id, value, options, replace) => {
+        if (name === "tasks" && race) {
+          race = false;
+          const current = await app.collection("tasks").get(id);
+          await replace(
+            id,
+            {
+              ...(current!.value as Record<string, unknown>),
+              response: winner,
+              result: "Competing result retained",
+            },
+            { ifVersion: current!.version },
+          );
+          const experiment = await app.collection("experiments").get("e1");
+          await app.collection("experiments").replace(
+            "e1",
+            {
+              ...(experiment!.value as Record<string, unknown>),
+              status_note: "Concurrent experiment update",
+              description: "Unrelated context retained",
+            },
+            { ifVersion: experiment!.version },
+          );
+        }
+        return replace(id, value, options);
+      },
+    });
+    await app.load({ experiments: { e1: RUNNING }, tasks: { t1: TASK } });
+    button("Approve").click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Someone already answered this"),
+    );
+    expect(app.conflicts).toEqual([{ collection: "tasks", id: "t1" }]);
+    expect((await app.collection("tasks").get("t1"))?.value).toEqual({
+      ...TASK,
+      response: winner,
+      result: "Competing result retained",
+    });
+    expect((await app.collection("experiments").get("e1"))?.value).toEqual({
+      ...RUNNING,
+      status_note: "Concurrent experiment update",
+      description: "Unrelated context retained",
+    });
+  });
+
+  it("retries experiment feedback on storage conflict without losing concurrent fields", async () => {
+    let race = true;
+    const app = startRunner({
+      versioned: true,
+      replaceHook: async (name, id, value, options, replace) => {
+        if (name === "experiments" && race) {
+          race = false;
+          const current = await app.collection(name).get(id);
+          await replace(
+            id,
+            {
+              ...(current!.value as Record<string, unknown>),
+              status_note: "Concurrent status retained",
+              description: "Concurrent description retained",
+            },
+            { ifVersion: current!.version },
+          );
+        }
+        return replace(id, value, options);
+      },
+    });
+    await app.load({ experiments: { e1: PLANNED } });
+    button("Go: approve this plan").click();
+    await waitFor(() => expect(app.writes).toHaveLength(2));
+    expect(app.conflicts).toEqual([{ collection: "experiments", id: "e1" }]);
+    expect(app.requests).toHaveLength(1);
+    expect((await app.collection("experiments").get("e1"))?.value).toEqual({
+      ...PLANNED,
+      status_note: "Concurrent status retained",
+      description: "Concurrent description retained",
+      updated_at: expect.any(String),
+      feedback: [{ text: "Go", kind: "go", at: expect.any(String), by: "viewer@example.com" }],
+    });
+  });
+
+  it("accepts an exact readout reserve and rejects one extra byte", () => {
+    const readout = { summary: "", effect: 0, lower: -1, upper: 1, recommendation: "inconclusive" };
+    fillSerializedRecord(readout, EXPERIMENT_RUNNER_RECORD_RESERVES.readout, [
+      [readout, "summary", 1600],
+    ]);
+    const value = { ...RUNNING, readout },
+      check = budgetChecks().recordBudgetIssue;
+    expect(check(value)).toBe("");
+    const over = { ...value, readout: { ...readout, summary: readout.summary + "x" } };
+    expect(jsonBytes(over.readout)).toBe(EXPERIMENT_RUNNER_RECORD_RESERVES.readout + 1);
+    expect(check(over)).toContain("readout exceeds its record reserve");
+  });
+
+  it("accepts exact combined metadata and rejects one extra byte", () => {
+    const properties = EXPERIMENT_RUNNER_EXPERIMENT_SCHEMA.properties;
+    const metadataSchema = {
+      type: "object",
+      properties: Object.fromEntries(
+        Object.entries(properties).filter(
+          ([key]) =>
+            !["plan", "approved_plan"].includes(key) && !(key in EXPERIMENT_RUNNER_RECORD_RESERVES),
+        ),
+      ),
+    };
+    const metadata = schemaAsciiMaximum(metadataSchema) as Record<string, unknown>;
+    const characters = Array.from(metadata.title as string);
+    let remaining = EXPERIMENT_RUNNER_RECORD_RESERVES.metadata - jsonBytes(metadata);
+    for (let i = 0; remaining > 0 && i < characters.length; i++) {
+      const extra = Math.min(3, remaining);
+      characters[i] = extra === 3 ? String.fromCodePoint(0x10000) : extra === 2 ? "界" : "é";
+      remaining -= extra;
+    }
+    metadata.title = characters.join("");
+    expect(jsonBytes(metadata)).toBe(EXPERIMENT_RUNNER_RECORD_RESERVES.metadata);
+    const value = { ...metadata, plan: PLAN, approved_plan: PLAN },
+      check = budgetChecks().recordBudgetIssue;
+    expect(check(value)).toBe("");
+    const index = characters.findIndex((character) => character === "x");
+    expect(index).toBeGreaterThanOrEqual(0);
+    characters[index] = "é";
+    const overMetadata = { ...metadata, title: characters.join("") };
+    expect(jsonBytes(overMetadata)).toBe(EXPERIMENT_RUNNER_RECORD_RESERVES.metadata + 1);
+    expect(check({ ...overMetadata, plan: PLAN, approved_plan: PLAN })).toContain(
+      "metadata exceeds its record reserve",
+    );
   });
 
   it("does not allow read-only viewers to request or write", async () => {

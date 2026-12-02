@@ -16,6 +16,11 @@ export const EXPERIMENT_RUNNER_MAX_CADENCE_HOURS = 277;
 
 export const EXPERIMENT_RUNNER_PLAN_BUDGET = 7 * 1024;
 export const EXPERIMENT_RUNNER_RECORD_BUDGET = 26 * 1024;
+export const EXPERIMENT_RUNNER_CHILD_RECORD_BUDGETS = {
+  series: 26 * 1024,
+  tasks: 26 * 1024,
+  task_before_response: 20 * 1024,
+} as const;
 export const EXPERIMENT_RUNNER_RECORD_RESERVES = {
   description: 2048,
   evidence: 1536,
@@ -39,6 +44,12 @@ export const EXPERIMENT_RUNNER_SHUTDOWN_SCOPE_HELPERS = `
 // Kit candidate: validate per-field byte reserves and the remaining metadata budget.
 export const EXPERIMENT_RUNNER_RECORD_BUDGET_HELPERS = `
   const MAX_CADENCE_HOURS = ${EXPERIMENT_RUNNER_MAX_CADENCE_HOURS};
+  const CHILD_RECORD_BUDGETS = ${JSON.stringify(EXPERIMENT_RUNNER_CHILD_RECORD_BUDGETS)};
+  function childRecordBudgetIssue(name, value) {
+    const budget = name === "series" ? CHILD_RECORD_BUDGETS.series : name === "tasks" ? (value.response ? CHILD_RECORD_BUDGETS.tasks : CHILD_RECORD_BUDGETS.task_before_response) : null;
+    if (budget === null || jsonBytes(value) <= budget) return "";
+    return name === "series" ? "Series exceeds its byte budget. Shorten labels/notes or thin older points, keeping the newest observation." : "Task exceeds its byte budget. Shorten old result/detail text; question changes require a fresh asked_at and approval.";
+  }
   function planCadenceIssue(plan) {
     const hours = plan && plan.cadence_hours !== undefined ? plan.cadence_hours : 24;
     return typeof hours !== "number" || !isFinite(hours) || hours < 1 || hours > MAX_CADENCE_HOURS ? "The cadence must be between 1 and " + MAX_CADENCE_HOURS + " hours. Revise the plan before scheduling it." : "";
@@ -532,6 +543,10 @@ const PAGE_SCRIPT = `
   const OPEN = ["pending", "queued", "running", "needs_input"];
   const NEEDS = ["needs_approval", "needs_input", "blocked"];
   const COLLS = ["experiments", "suggestions", "tasks", "series", "steps"];
+  // Leave bridge-budget headroom for action progress and user requests.
+  const POLL_INTERVAL_MS = { experiments: 3000, tasks: 5000, steps: 5000, series: 15000, suggestions: 15000 };
+  const WALK_EVERY_MS = 60000;
+  const WALK_STAGGER_MS = 3000;
   // The host limits serialized action params to 8 KiB; leave 128 bytes of headroom.
   const ACTION_PARAMS_BUDGET = 8192 - 128;
   const ACTION_TEXT_FIELDS = { scan_sessions: ["hint", 500], evaluate_experiment: ["context", 4000], revise_plan: ["feedback", 4000], start_experiment: ["note", 4000], respond_to_task: ["text", 4000] };
@@ -764,7 +779,7 @@ const PAGE_SCRIPT = `
     pagination.watchEveryPage(collection, (items, complete) => {
       applySnapshot(name, items, complete);
       if (!loaded.__first && COLLS.every((n) => loaded[n])) { loaded.__first = true; scheduleRender(); }
-    }, { intervalMs: 3000, limit: 100, walkEveryMs: 12000, walkDelayMs: index * 300 });
+    }, { intervalMs: POLL_INTERVAL_MS[name], limit: 100, walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS });
   });
 
   // Kit candidate: a receipt callback shared by initial action requests and Retry.
@@ -867,7 +882,7 @@ const PAGE_SCRIPT = `
       const value = change(JSON.parse(JSON.stringify(cur.value)), cur);
       if (value === null) return cur; // nothing to change
       try {
-        if (name === "experiments") { const issue = recordBudgetIssue(value); if (issue) throw new Error(issue); }
+        const issue = name === "experiments" ? recordBudgetIssue(value) : childRecordBudgetIssue(name, value); if (issue) throw new Error(issue);
         const doc = await cols[name].replace(id, value, { ifVersion: cur.version });
         setLocal(name, doc);
         return doc;
@@ -1264,7 +1279,7 @@ const PAGE_SCRIPT = `
     value.feedback = holder.feedback;
     if (jsonBytes(value) > RECORD_BUDGET) throw new Error("The experiment has no room for this note.");
   }
-  function fitResponse(value) { fitTextToBytes(value, value.response, "text", RECORD_BUDGET, "The task has no room to save this answer."); }
+  function fitResponse(value) { fitTextToBytes(value, value.response, "text", CHILD_RECORD_BUDGETS.tasks, "The task has no room to save this answer."); }
   // Runs after the action request went out, so a failure here retries the note only.
   async function addFeedback(c, text, kind, draftId) {
     return saveTextEntry({ text, draftId, drafts, canWrite: client.can("write"), run, key: "fb",
@@ -1619,7 +1634,7 @@ export const EXPERIMENT_RUNNER_GUIDE = [
   "",
   "Plan: hypothesis; flag key/targeting/code; control/treatment; success metric direction/unit/MDE/query; 1–5 guardrail thresholds and breach directions; up to 8 ramps with min_hours/min_sample_per_variant; duration, cadence (1–277 hours, default 24) and uncertainty/stopping decision rule. Check assignment, freshness and sample-ratio mismatch. Unknown data pauses/asks. Testing stays at 50% or less; shipping requires approval.",
   "",
-  "Cap each plan at 7,168 compact UTF-8 JSON bytes BEFORE writing/Go. Per-field compact-JSON byte reserves: description 2,048; evidence 1,536; feasibility 2,560; readout 3,072; feedback 512; status_note 256; all remaining metadata together 2,048. Two plans plus every filled reserve and JSON keys fit below 26,624 bytes. Trim description, evidence, feasibility, readout, oldest feedback and status notes to these reserves before writing; use concise references. Never silently truncate safety settings. Refuse oversized safety settings and revise before Go.",
+  "Cap each plan at 7,168 compact UTF-8 JSON bytes BEFORE writing/Go. Per-field compact-JSON byte reserves: description 2,048; evidence 1,536; feasibility 2,560; readout 3,072; feedback 512; status_note 256; all remaining metadata together 2,048. Whole experiment record limit: 26,624 bytes. Trim description, evidence, feasibility, readout, oldest feedback and status notes to these reserves before writing; use concise references. Never silently truncate safety settings. Refuse oversized safety settings and revise before Go.",
   "",
   "Start plan.revision at 1; increment on EVERY change and never reuse it. Rename only a default-named space. revise_plan requires matching experiment/revision and owner. Refuse while guardrail_status is awaiting_approval or breached: resolve the breach or turn off first. Refuse Go/revision while a local shutdown is claimed; preserve canonical scope until its outcome is reconciled. Otherwise pause monitoring and leave the flag unchanged. Skip pending ramp/increase tasks and clear their responses; do NOT re-ask against an unapproved revision. Ask replacements only after Go. Preserve guardrail_stop and kill-to-zero/control tasks unchanged and executable: they are independent of plan revision. Return to planned with feedback. The old snapshot is display-only; no monitoring or automatic stop uses a pending revision. Show last exposure, step, guardrail status and charts, and say guardrails are not checked and automatic stop is off until Go.",
   "",
@@ -1652,20 +1667,19 @@ export const EXPERIMENT_RUNNER_GUIDE = [
   "",
   "## Loop and schedule",
   "",
-  "Go creates a direct child loop and FIRST ramp approval, without changing the flag. The top-level space session, NOT the loop, sets sys_timer_set with seconds cadence_hours * 3600, repeat true; save check_timer_id and next_check_at. Default cadence is daily (86400 seconds). Timers persist only for top-level sessions; the server refuses intervals below 120 seconds or above 1,000,000 seconds. Cadence is capped at 277 hours. If unavailable, durable is false or creation fails, report status_note and a blocked task, never pretend a schedule exists. Keep separate cadence and hourly stall timers. Pause and Stop cancel BOTH and clear IDs; Resume resets them only with approved_at/current plan. The loop reports breach/completion to the space session, which cancels its OWN timers. Copies never cancel source timers.",
+  "Go creates the loop and FIRST ramp approval, no flag change. The top-level space session, NOT the loop, sets sys_timer_set with seconds cadence_hours * 3600, repeat true; save check_timer_id and next_check_at. Default cadence is daily (86400 seconds). Timers persist only for top-level sessions; the server refuses intervals below 120 seconds or above 1,000,000 seconds. Cadence is capped at 277 hours. If unavailable, durable is false or creation fails, report status_note and a blocked task, never pretend a schedule exists. Keep both timers. Pause and Stop cancel BOTH and clear IDs; Resume resets them only with approved_at/current plan. The loop reports breach/completion to the space session, which cancels its OWN timers. Copies never cancel source timers.",
   "",
   "Scheduled checks require owner, running stage and current approval. Check now while paused is READ-ONLY: no ramp/auto-stop/resume; fresh passing guardrails clear a rejected breach to ok, leave paused and allow Revise/Resume. Rejecting a guardrail_stop only skips that task, not this recovery path; persistent/unknown breaches stay blocked. Read canonical scope and both variants over identical windows/sample units. One loop writer appends bounded points and last_check_at. Evaluate guardrails FIRST, then min_hours and BOTH variants' achieved samples. Scope drift pauses/asks, never silently restores. Passing complete steps ask ONE next-ramp approval. Avoid double-counting windows; revised Go asks fresh ramp tasks.",
   "",
-  "At final completion or budget expiry write readout: effect in success-metric units with lower/upper uncertainty interval and confidence/method, samples/windows, all guardrail results/missingness and ship/kill/inconclusive recommendation. No early-peeking wins; insufficient data is inconclusive. Ask the space session to pause/cancel timers. Final actions require approval under the shutdown rules above. Open implementation/cleanup PRs and drive review/CI to merge-ready; merging/deploying wait. Verify outcomes before done. Stop writes a readout, preserves shutdown tasks and warns exposure remains; offer Turn the flag off. Pause warns first. Resume cannot bypass an uncleared breach or stale approval.",
+  "At final completion or budget expiry write readout: effect in success-metric units with lower/upper uncertainty interval and confidence/method, samples/windows, all guardrail results/missingness and ship/kill/inconclusive recommendation. No early-peeking wins; insufficient data is inconclusive. Ask the space session to pause/cancel timers. Final actions require approval under the shutdown rules above. Open implementation/cleanup PRs and drive review/CI to merge-ready; merging/deploying wait. Verify outcomes before done. Stop writes a readout, preserves shutdown tasks and warns exposure remains; offer Turn the flag off.",
   "",
   "## Collections and retention",
   "",
-  "Enforce collection/byte limits: one experiment; suggestions 30 open/100 retained, dedupe/trim dismissed; series 6 metrics/120 points; steps 8 upserted indices; tasks 40 per waiting status/100 retained, trim terminal only. Children reference experiment_id with cascade. Use UTC and conditional conflict re-read. Conversation keeps two short notes; requests retain full text.",
+  "Enforce collection/byte limits: one experiment; suggestions 30 open/100 retained, dedupe/trim dismissed; series 6 metrics/120 points; steps 8 upserted indices; tasks 40 per waiting status/100 retained, trim terminal only. Children reference experiment_id with cascade. Use UTC and conditional conflict re-read. Conversation keeps two short notes; requests retain full text. Child caps (compact UTF-8): series/tasks 26,624 bytes; tasks before response 20,480. Before writing, shorten labels/notes/old task result/detail or thin older points, preserving the newest observation. Trim its annotation if needed, not its value. Question edits need fresh asked_at/approval.",
   "",
   ...workingInParallelGuide({
     coordinator: "loop",
     sharedRecords: "the experiment, series and steps",
-    workerIntro: "Read independent metrics/code in parallel; only the loop writes shared results.",
     additionalBullets: ["Never run flag writes in parallel or expand approval scope."],
   }),
   ...checkingForStallsGuide({
@@ -1674,8 +1688,7 @@ export const EXPERIMENT_RUNNER_GUIDE = [
     workUnit: "experiment",
     startCondition: "starts or resumes",
     stopCondition: "is paused, stopped or done",
-    staleSigns:
-      "overdue metric checks, uncertain flag writes, running tasks without updates, or PRs waiting on review/CI",
+    staleSigns: "late checks, uncertain flag writes, stale tasks, or PRs waiting on review/CI",
   }),
   "Preview/example use made-up in-memory data with action/write controls off.",
 ].join("\n");

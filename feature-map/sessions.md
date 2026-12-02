@@ -1743,6 +1743,10 @@ its discoverability.
   named change, check flag access and per-variant metrics read-only, and review
   the sample-size estimate and plan. **Go: approve this plan** saves that exact
   revision; the first ramp and every later ramp still need task approval.
+  Before the first Go, **Pick a different target** → **Discard** removes a
+  never-approved target and restores its suggestion to a saved state. If the
+  initial workable check fails, add context with **Re-evaluate**. A picked
+  suggestion left without an experiment can be restored with **Offer again**.
   The guardrail stop setting is visible on the plan and running view:
   **Ask me first** is the default and leaves the flag unchanged on breach until approval;
   **Stop on its own** must be chosen by the person and approved with Go, and
