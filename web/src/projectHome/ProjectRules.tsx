@@ -98,12 +98,34 @@ function RulesSection({
   );
 }
 
+/** The closest ancestor that scrolls on its own, or null when the page itself scrolls. */
+function nearestScrollParent(element: HTMLElement): HTMLElement | null {
+  for (let node = element.parentElement; node; node = node.parentElement) {
+    const overflowY = getComputedStyle(node).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll") return node;
+  }
+  return null;
+}
+
 /** Section anchors: a sticky side list on desktop, a scrolling chip row on phones. */
 function RulesNav({ sections }: { sections: SectionKey[] }) {
   const jump = (event: MouseEvent<HTMLAnchorElement>, key: SectionKey) => {
     // Scroll in place; the router owns the URL, so leave the hash alone.
     event.preventDefault();
-    document.getElementById(sectionAnchor(key))?.scrollIntoView({ block: "start" });
+    const section = document.getElementById(sectionAnchor(key));
+    if (!section) return;
+    const scroller = nearestScrollParent(section);
+    if (!scroller) {
+      section.scrollIntoView({ block: "start" });
+      return;
+    }
+    // Scroll only the content box. scrollIntoView would also scroll the app's outer layout,
+    // which shifts the whole window when that layout is taller than the window.
+    const sectionOffset =
+      section.getBoundingClientRect().top -
+      (scroller.getBoundingClientRect().top + scroller.clientTop);
+    const scrollMargin = parseFloat(getComputedStyle(section).scrollMarginTop) || 0;
+    scroller.scrollTo({ top: scroller.scrollTop + sectionOffset - scrollMargin });
   };
   return (
     <nav

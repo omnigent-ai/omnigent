@@ -122,6 +122,28 @@ describe("ProjectRules", () => {
     );
   });
 
+  it("scrolls only the content box when a section link is clicked", () => {
+    const scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView");
+    render(
+      <div data-testid="app-shell" style={{ overflow: "hidden" }}>
+        <div data-testid="content-scroll" style={{ overflowY: "auto" }}>
+          <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, project_mandate: true }}>
+            <ProjectRules projectName="Payments" />
+          </CapabilitiesProvider>
+        </div>
+      </div>,
+    );
+    const content = screen.getByTestId("content-scroll");
+    const scrollTo = vi.fn();
+    content.scrollTo = scrollTo;
+
+    fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
+
+    expect(scrollTo).toHaveBeenCalledWith({ top: expect.any(Number) });
+    expect(scrollIntoView).not.toHaveBeenCalled();
+    scrollIntoView.mockRestore();
+  });
+
   it("shows a member the mandate read-only, with proposals waiting on someone else", () => {
     renderRules();
     const mandate = screen.getByTestId("project-rules-mandate");
