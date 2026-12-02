@@ -433,7 +433,7 @@ export function editorStyle(rect: LayerRect, edit: { rect: CssRect }): CSSProper
   return {
     ...horizontal,
     top: rect.top + EDITOR_INSET,
-    maxHeight: Math.min(EDITOR_MAX_HEIGHT, rect.height - 2 * EDITOR_INSET),
+    maxHeight: Math.max(0, Math.min(EDITOR_MAX_HEIGHT, rect.height - 2 * EDITOR_INSET)),
   };
 }
 

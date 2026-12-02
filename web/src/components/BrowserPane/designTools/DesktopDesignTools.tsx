@@ -264,8 +264,8 @@ export function DesktopDesignTools({
       // An input method's Escape cancels its candidate, not the tool.
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (isImeCompositionKeyEvent({ nativeEvent: event })) return;
-      if (tabTools(viewId).editing !== null) editDrafts(viewId, { editing: null });
-      else closeTool(viewId);
+      const { editing } = tabTools(viewId);
+      if (editing === null || !editDrafts(viewId, { editing: null })) closeTool(viewId);
     },
     [viewId],
   );

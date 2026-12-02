@@ -66,6 +66,18 @@ describe("desktopDesignPlatform: Live Edit", () => {
     expect(endLiveEdit).toHaveBeenCalledTimes(2);
   });
 
+  it("lets go of a scope main no longer has, rather than retrying it for good", async () => {
+    const { overlay, endLiveEdit } = fakeOverlay([
+      { ok: false, error: "that Live Edit session has ended" },
+    ]);
+    const page = await pageOf(overlay);
+    await page.liveEditPick("core_1", 1, 1);
+    await expect(page.liveEditForget("core_1")).resolves.toBe("");
+    // Nothing more to end: the scope is gone here too.
+    await expect(page.liveEditForget("core_1")).resolves.toBe("");
+    expect(endLiveEdit).toHaveBeenCalledTimes(1);
+  });
+
   it("begins again after a begin that failed", async () => {
     const { overlay, request } = fakeOverlay();
     request.mockResolvedValueOnce({ ok: true });

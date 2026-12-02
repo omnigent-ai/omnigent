@@ -64,7 +64,8 @@ export class LiveEditActions {
   private discarding = false;
   private discarded = false;
   private readonly session: ToolSession;
-  private readonly onNotice: (message: string) => void;
+  /** Where notices go: the newest layer's, set by each `liveEditFor`. */
+  onNotice: (message: string) => void;
 
   constructor(session: ToolSession, onNotice: (message: string) => void) {
     this.session = session;
@@ -80,8 +81,9 @@ export class LiveEditActions {
   /** Pick the text at `(x, y)` in the page's viewport; a miss closes the editor. */
   async pick(x: number, y: number): Promise<void> {
     const { session } = this;
+    // A frozen session (sending, discarding) takes no more of the page.
+    if (!session.edit({ editing: null })) return;
     const pick = ++this.picks;
-    session.edit({ editing: null });
     let answer: unknown = null;
     try {
       // After any preview still queued, so the page's text is the newest.
@@ -120,7 +122,9 @@ export class LiveEditActions {
         edit.handle === handle ? { ...edit, after: text } : edit,
       ),
     }));
-    if (edited) this.preview(handle, text);
+    if (edited && this.session.state().edits.some((edit) => edit.handle === handle)) {
+      this.preview(handle, text);
+    }
   }
 
   private preview(handle: number, text: string): void {
@@ -203,5 +207,6 @@ export function liveEditFor(
     actions = new LiveEditActions(session, onNotice);
     liveEdits.set(session, actions);
   }
+  actions.onNotice = onNotice;
   return actions;
 }

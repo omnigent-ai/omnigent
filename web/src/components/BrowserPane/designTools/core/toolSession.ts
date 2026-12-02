@@ -1,7 +1,6 @@
 // One scope per opening of a design tool, owning its async work: it starts when the store
-// opens a tool and ends when the store closes or replaces it. Ending it removes its
-// listeners and refuses its late results; its page operations run in one ordered queue,
-// and those it asked for at its end (cleanup) still run, after everything before them.
+// opens a tool and ends when the store closes or replaces it. Ending it drops its listeners
+// and late results; its page operations run in order, and its end cleanup runs last.
 import { designPlatform, type DesignPage, type PageOp } from "./designPlatform";
 import {
   begin as beginPhase,

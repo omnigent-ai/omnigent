@@ -229,7 +229,7 @@ describe("Live Edit: main's scopes", () => {
   });
 
   it("keeps a scope whose end the page didn't take, for the app to ask again", async () => {
-    const t = await liveEdit({ opTimeoutMs: 20 });
+    const t = await liveEdit({ opTimeoutMs: 200 });
     await t.ask("liveEditPick", { scope: t.scope, x: 1, y: 1 });
     t.webContents.holdNext();
     await assert.rejects(t.end(t.scope, { texts: [[1, "First try"]] }), /the page didn't answer/);
@@ -248,10 +248,13 @@ describe("Live Edit: main's scopes", () => {
   });
 
   it("fails a newer scope's work, rather than hanging, while an older scope is still open", async () => {
-    const t = await liveEdit({ opTimeoutMs: 20 });
+    const t = await liveEdit({ opTimeoutMs: 20, endGraceMs: 30 });
     const next = (await t.ask("liveEditBegin")).scope;
     // The older scope never ends, so the newer one's pick has nothing to wait for.
-    await assert.rejects(t.ask("liveEditPick", { scope: next, x: 1, y: 1 }), /the page didn't answer/);
+    await assert.rejects(
+      t.ask("liveEditPick", { scope: next, x: 1, y: 1 }),
+      /the page didn't answer/,
+    );
   });
 
   it("puts the page back, once it's idle, for a Discard whose end the page didn't take", async () => {
@@ -327,6 +330,13 @@ describe("Live Edit: page scripts", () => {
     spaced.textContent = "Hello  world";
     p.document.caretPositionFromPoint = () => ({ offsetNode: spaced.firstChild, offset: 7 });
     assert.equal(p.pick(spaced).caret, 7);
+    // `pre-line` collapses runs of spaces; `break-spaces` keeps them.
+    spaced.textContent = "Hello   world";
+    p.document.caretPositionFromPoint = () => ({ offsetNode: spaced.firstChild, offset: 8 });
+    spaced.style.whiteSpace = "pre-line";
+    assert.equal(p.pick(spaced).caret, 6);
+    spaced.style.whiteSpace = "break-spaces";
+    assert.equal(p.pick(spaced).caret, 8);
     // Off the element's own text: no caret.
     p.document.caretPositionFromPoint = () => ({ offsetNode: p.byId("title").firstChild });
     assert.equal(p.pick(split).caret, -1);

@@ -193,6 +193,20 @@ describe("Live Edit", () => {
     expect(onNotice).not.toHaveBeenCalledWith("That text isn't on the page any more.");
   });
 
+  it("takes no pick while it is discarding, and previews only an edit it has", async () => {
+    const live = openLiveEdit();
+    replies.push(picked(1, "Old"));
+    await live.pick(5, 5);
+    // No edit 9: nothing is previewed or settled for it.
+    live.type(9, "Nope");
+    await flush();
+    expect(ran.filter((step) => step.startsWith("preview"))).toEqual([]);
+    const discarding = live.discard();
+    await live.pick(6, 6);
+    await discarding;
+    expect(ran).not.toContain("pick 6,6");
+  });
+
   it("previews only the newest text of what was typed while a preview ran", async () => {
     const live = openLiveEdit();
     replies.push(picked(1, "Old"));

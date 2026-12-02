@@ -1,7 +1,6 @@
 // The design tools' layers over a Browser tab's page: Annotate (pick an element, ask for a
 // change) and Draw (mark up the page, send a screenshot); Live Edit's is liveEditLayer.tsx.
-// They draw over `rect` in the overlay document they render in, and turn the pointer and
-// keys into core's actions.
+// They draw over `rect` in the overlay's document and turn the pointer and keys into actions.
 import {
   useEffect,
   useLayoutEffect,

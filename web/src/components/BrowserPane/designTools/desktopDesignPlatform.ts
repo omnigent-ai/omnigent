@@ -1,18 +1,20 @@
 // The desktop app's design-tool platform (core/designPlatform.ts), one for each Browser view
 // while its toolbar is mounted. Each page operation is a request to main, which builds and
 // runs the page's script itself; screenshots are main's captures of the page alone.
-// Live Edit's page state belongs to a scope main hands out, begun on a session's first use.
 import type { DesignPage, DesignPlatform } from "./core/designPlatform";
 import type { Answer } from "./desktopBridge";
 import type { CssRect, Shape } from "./core/designToolsStore";
 import { drawingScreenshot, elementScreenshot } from "./desktopCapture";
 import type { DesignOverlay } from "./desktopOverlay";
 
+/** Main's answer to a Live Edit scope it no longer has (web/electron/src/designTools.js). */
+const LIVE_EDIT_SCOPE_ENDED = "that Live Edit session has ended";
+
 /** The platform of the Browser view `overlay` shows its tools on. */
 export function desktopDesignPlatform(overlay: DesignOverlay): DesignPlatform {
   const result = async (op: string, args: Record<string, unknown>) =>
     (await overlay.request(op, args)).result ?? "";
-  // Core's Live Edit scope, to main's for it (once its begin has answered).
+  // Main's scope for each of core's Live Edit scopes, once its begin has answered.
   const scopes = new Map<string, Promise<string>>();
   const mainScope = (scope: string) => {
     let begun = scopes.get(scope);
@@ -41,7 +43,10 @@ export function desktopDesignPlatform(overlay: DesignOverlay): DesignPlatform {
     const answer = await overlay
       .endLiveEdit(main, texts, restore)
       .catch((error: unknown): Answer => ({ ok: false, error: String(error) }));
-    if (!answer.ok) throw new Error(answer.error ?? "The page didn't answer.");
+    // Main no longer has the scope (forgotten, or already ending): a retry can't succeed.
+    if (!answer.ok && answer.error !== LIVE_EDIT_SCOPE_ENDED) {
+      throw new Error(answer.error ?? "The page didn't answer.");
+    }
     if (scopes.get(scope) === begun) scopes.delete(scope);
     return answer.result ?? "";
   };

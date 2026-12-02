@@ -607,12 +607,14 @@ function createDesignTools({
   };
 
   /**
-   * Run `task` for scope `state` once older scopes have ended (an open one that never ends
-   * fails it, as an unanswered page does), counted as its until done.
+   * Run `task` for scope `state` once older scopes have ended (a lost end is forgotten after
+   * its grace; one that never comes fails the task), counted as its until done.
    */
   function scoped(liveEdit, state, task) {
     state.pending += 1;
-    const run = withTimeout(state.ready, opTimeoutMs).then(() => serial(liveEdit, task));
+    const run = withTimeout(state.ready, opTimeoutMs + endGraceMs).then(() =>
+      serial(liveEdit, task),
+    );
     return run.finally(() => {
       state.pending -= 1;
       state.lastActive = Date.now();
@@ -641,14 +643,20 @@ function createDesignTools({
     if (!state || state.ending) return;
     const webContents = entry.view?.webContents;
     const scripts = state.endScripts ?? [liveEditForgetScript(scope)];
-    finishScope(liveEdit, scope, state, async () => {
-      if (!live(webContents)) return "";
-      for (const script of scripts) {
-        // oxlint-disable-next-line no-await-in-loop -- restore, then forget, in order
-        await inWorld(webContents, script);
-      }
-      return "";
-    }).catch(() => undefined);
+    finishScope(
+      liveEdit,
+      scope,
+      state,
+      async () => {
+        if (!live(webContents)) return "";
+        for (const script of scripts) {
+          // oxlint-disable-next-line no-await-in-loop -- restore, then forget, in order
+          await inWorld(webContents, script);
+        }
+        return "";
+      },
+      { entry },
+    ).catch(() => undefined);
   }
 
   /**
@@ -738,7 +746,7 @@ function createDesignTools({
     const scope = typeof args.scope === "string" ? liveEdit?.scopes.get(args.scope) : undefined;
     if (!scope || scope.ending) return { ok: false, error: SCOPE_ENDED };
     const texts = args.texts === null || args.texts === undefined ? null : asTexts(args.texts);
-    if (args.texts != null && texts === null) return invalid();
+    if (args.texts !== null && args.texts !== undefined && texts === null) return invalid();
     const webContents = entry.view.webContents;
     const scripts =
       args.restore === true
