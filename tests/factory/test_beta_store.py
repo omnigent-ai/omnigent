@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -20,16 +22,19 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
-from omnigent.factory.beta.kinds import DocKind
+from omnigent.factory.beta.kinds import DocKind, Scope
 from omnigent.factory.beta.store import (
     POOL_SIZE,
-    USER_SCOPE,
+    USER_SCOPE_PREFIX,
+    WORKSPACE_SCOPE,
     BetaCapError,
     BetaRateLimitError,
     BetaStoreError,
     BetaValueTooLargeError,
     SqlAlchemyBetaFactoryStore,
     day_of,
+    is_reserved_scope,
+    user_scope,
 )
 from tests.db.test_migration_beta_factory_tables import _imported_modules
 from tests.factory.conftest import TEST_KEY, FakeClock
@@ -104,6 +109,92 @@ def test_document_caps_count_new_keys_exactly(
     with pytest.raises(BetaCapError):
         store.put_doc(project, "seen", "s1", {"v": 1})
     assert [doc.key for doc in store.list_docs(project, "seen").items] == ["s0"]
+
+
+def test_each_user_has_a_scope_with_caps_of_their_own(
+    store: SqlAlchemyBetaFactoryStore,
+) -> None:
+    alice, bob = user_scope("alice@example.com"), user_scope("bob@example.com")
+    assert alice == user_scope("alice@example.com") and alice != bob
+    digest = hashlib.sha256(b"alice@example.com").hexdigest()
+    assert alice == USER_SCOPE_PREFIX + digest[:16] and len(alice) == 32
+    assert all(is_reserved_scope(scope) for scope in (alice, user_scope(None), WORKSPACE_SCOPE))
+    assert not is_reserved_scope(uuid.uuid4().hex)
+    for index in range(5):
+        assert store.put_doc(alice, "user_note", f"k{index}", {"v": 1}) is True
+    with pytest.raises(BetaCapError):
+        store.put_doc(alice, "user_note", "k5", {"v": 1})
+    # Keys carry no user hash: the scope already belongs to one user.
+    assert store.put_doc(bob, "user_note", "k5", {"v": 1}) is True
+    assert [doc.key for doc in store.list_docs(bob, "user_note").items] == ["k5"]
+
+
+def test_kinds_live_only_in_their_scope(store: SqlAlchemyBetaFactoryStore, project: str) -> None:
+    alice = user_scope("alice@example.com")
+    unassigned = "0" * 16 + "2" * 16
+    for scope, kind in (
+        (alice, "note"),
+        (WORKSPACE_SCOPE, "note"),
+        (unassigned, "note"),
+        (project, "user_note"),
+        (WORKSPACE_SCOPE, "user_note"),
+        (project, "ws_note"),
+        (alice, "ws_note"),
+    ):
+        with pytest.raises(BetaStoreError, match="scope"):
+            store.put_doc(scope, kind, "k", {"v": 1})
+        with pytest.raises(BetaStoreError, match="scope"):
+            store.get_doc(scope, kind, "k")
+    for reserved in (alice, WORKSPACE_SCOPE):
+        with pytest.raises(BetaStoreError, match="reserved"):
+            store.delete_project(reserved)
+
+
+def test_every_kind_refuses_free_text_keys_on_writes_and_reads(
+    store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    scopes = {
+        Scope.PROJECT: project,
+        Scope.USER: user_scope("alice@example.com"),
+        Scope.WORKSPACE: WORKSPACE_SCOPE,
+    }
+    text = "Q4 revenue goal"
+    for name, kind in kinds.DOC_KINDS.items():
+        scope = scopes[kind.scope]
+        for call in (
+            partial(store.put_doc, scope, name, text, {"v": 1}),
+            partial(store.get_doc, scope, name, text),
+            partial(store.delete_doc, scope, name, text),
+        ):
+            with pytest.raises(BetaStoreError, match="has the form") as refused:
+                call()
+            assert text not in str(refused.value)
+        assert store.put_doc(scope, name, kind.key.example(), {"v": 1}) is True
+        assert store.get_doc(scope, name, kind.key.example()) is not None
+    with pytest.raises(BetaStoreError, match="prefix"):
+        store.list_docs(project, "note", prefix="Q4 revenue")
+
+
+def test_refusals_name_their_limit_and_when_to_retry(
+    store: SqlAlchemyBetaFactoryStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for index in range(5):
+        store.put_doc(project, "note", f"k{index}", {"v": 1})
+    with pytest.raises(BetaCapError) as capped:
+        store.put_doc(project, "note", "k5", {"v": 1})
+    assert (capped.value.limit, capped.value.cap) == ("note", 5)
+    assert "at most 5 note documents" in str(capped.value)
+    monkeypatch.setattr(beta_store, "PROJECT_DOC_CAP", 5)
+    with pytest.raises(BetaCapError) as total:
+        store.put_doc(project, "seen", "s0", {"v": 1})
+    assert total.value.limit == "total" and "documents of all kinds" in str(total.value)
+    slow = DocKind(code=901, cap=50, key=TEST_KEY, writes_per_second=0.25, burst=1)
+    monkeypatch.setitem(kinds.DOC_KINDS, "note", slow)
+    other = uuid.uuid4().hex
+    store.put_doc(other, "note", "a", {"v": 1})
+    with pytest.raises(BetaRateLimitError) as limited:
+        store.put_doc(other, "note", "a", {"v": 2})
+    assert limited.value.retry_after_seconds == 4
 
 
 def test_oversized_values_are_refused_without_counting(
@@ -222,10 +313,11 @@ def test_a_closed_gate_drops_every_call_without_a_query(
     day = day_of(clock.now)
     store.put_doc(project, "note", "k", {"v": 1})
     store.append_events(project, "usage", [{"v": 1}])
-    closed.update({project, USER_SCOPE})
+    user = user_scope("alice@example.com")
+    closed.update({project, user})
     with _statements([store._engine, get_or_create_engine(db_uri)]) as statements:
         assert store.put_doc(project, "note", "k2", {"v": 1}) is False
-        assert store.put_doc(USER_SCOPE, "note", "user-hash:k", {"v": 1}) is False
+        assert store.put_doc(user, "user_note", "k", {"v": 1}) is False
         assert store.get_doc(project, "note", "k") is None
         assert store.list_docs(project, "note").items == []
         assert store.delete_doc(project, "note", "k") is False

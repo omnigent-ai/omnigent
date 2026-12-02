@@ -9,7 +9,14 @@ import pytest
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.factory.beta import kinds
-from omnigent.factory.beta.kinds import DocKind, EventStream, WorkQueue, external_id, key_format
+from omnigent.factory.beta.kinds import (
+    DocKind,
+    EventStream,
+    Scope,
+    WorkQueue,
+    external_id,
+    key_format,
+)
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 
 #: Test kinds' keys: short readable tokens, so the tests read plainly.
@@ -31,6 +38,9 @@ def _beta_registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setitem(
         kinds.DOC_KINDS, "seen", DocKind(code=902, cap=50, key=TEST_KEY, ttl_days=30)
     )
+    for name, code, scope in (("user_note", 903, Scope.USER), ("ws_note", 904, Scope.WORKSPACE)):
+        kind = DocKind(code=code, cap=5, key=TEST_KEY, scope=scope, ttl_days=30)
+        monkeypatch.setitem(kinds.DOC_KINDS, name, kind)
     stream = EventStream(code=901, ttl_days=30, day_cap=8, rows_per_second=1.0, burst=6)
     monkeypatch.setitem(kinds.EVENT_STREAMS, "usage", stream)
     jobs = WorkQueue(code=901, max_attempts=3, lease_seconds=60, backoff_seconds=10)

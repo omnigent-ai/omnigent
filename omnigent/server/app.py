@@ -2526,12 +2526,18 @@ def create_app(
                 await asyncio.to_thread(deleted_account_gadgets.resume)
             except Exception:
                 _logger.exception("Gadget cleanup of deleted accounts deferred at startup")
-        # Beta retention runs only where Factory is on for the whole deployment;
-        # without a user scope, a per-user flag reads as off.
-        app.state.factory_retention_task = (
-            app.state.factory.start_beta_retention(
-                enabled=lambda: factory_enabled(app.state.feature_flags)
+
+        # Beta hooks join, and beta retention runs, only while the background gate is
+        # open; retention asks it again before each run.
+        def factory_background_open() -> bool:
+            return deployment_gate_enabled(
+                app.state.factory_background_gate, "factory_background_gate"
             )
+
+        if app.state.factory is not None:
+            app.state.factory.start_beta_hooks(enabled=factory_background_open)
+        app.state.factory_retention_task = (
+            app.state.factory.start_beta_retention(enabled=factory_background_open)
             if app.state.factory is not None
             else None
         )
@@ -4816,6 +4822,13 @@ def create_app(
             prefix="/v1",
             tags=["projects"],
         )
+    # Each beta route answers 404 while Factory is off for the caller or the project.
+    if app.state.factory is not None:
+        app.state.factory.mount_beta(app, auth_provider=auth_provider)
+    # Background beta work (session hooks, the purge and the deleted-project sweep) has
+    # no caller to scope a flag read to, so it asks this zero-argument gate instead. It
+    # defaults to the deployment-wide factory setting; deployments can replace it.
+    app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
 
     if user_settings_store is not None:
         app.include_router(
