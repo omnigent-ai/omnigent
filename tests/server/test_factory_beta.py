@@ -209,7 +209,7 @@ def test_beta_routes_stay_out_of_the_public_api_reference(
     app = beta_app(db_uri, tmp_path, "factory")
     try:
         mounted = [route for route in app.routes if isinstance(route, routes.BetaRoute)]
-        assert {route.path for route in mounted} == {
+        assert {route.path for route in mounted} >= {
             "/v1/projects/{project_id}/beta-sample",
             "/v1/projects/{project_id}/beta-sample/{key}",
         }
@@ -263,7 +263,10 @@ def _text(result: dict[str, Any]) -> str:
 
 
 @pytest.mark.asyncio
-async def test_without_beta_tools_no_provider_is_registered(make: Any) -> None:
+async def test_without_beta_tools_no_provider_is_registered(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tools, "TOOLS", {})
     app, _, _, _ = await make("factory", opted_in=True)
     assert tools.TOOLS == {} and not app.state.factory.has_tool_providers()
 
@@ -316,7 +319,11 @@ async def test_the_server_starts_and_stops_beta_hooks_whatever_the_flag(
 
 
 @pytest.mark.asyncio
-async def test_with_no_listed_callbacks_nothing_joins(make: Any) -> None:
+async def test_with_no_listed_callbacks_nothing_joins(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hooks, "TURN_END", [])
+    monkeypatch.setattr(hooks, "COST_DELTA", [])
     app, _, _, _ = await make("factory", opted_in=True)
     app.state.factory.start_beta_hooks()
     assert session_hooks._hooks == [] and session_hooks._worker is None
@@ -338,23 +345,25 @@ def marks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return marked
 
 
-def _turn_end(session_id: str) -> None:
-    session_hooks.notify_turn_end(session_id, "completed")
+def _turn_end(session_id: str, db_uri: str) -> None:
+    session_hooks.notify_stored_turn_end(
+        session_id, "completed", SqlAlchemyConversationStore(db_uri)
+    )
     assert session_hooks.flush_session_hooks()
 
 
 @pytest.mark.asyncio
 async def test_hooks_joined_with_factory_off_write_once_it_turns_on(
-    make: Any, marks: list[str]
+    make: Any, marks: list[str], db_uri: str
 ) -> None:
     app, _, _, session_id = await make("", opted_in=True)
     # Booted with Factory off, so the background gate is closed too.
     assert app.state.factory_background_gate() is False
     async with app.router.lifespan_context(app):
-        _turn_end(session_id)
+        _turn_end(session_id, db_uri)
         assert marks == []
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
-        _turn_end(session_id)
+        _turn_end(session_id, db_uri)
         assert marks == [session_id]
         assert app.state.factory.beta.get_doc(
             app.state.factory.beta.get_user_scope(None), "attention", session_id
@@ -368,14 +377,14 @@ async def test_closing_the_scoped_gate_at_runtime_stops_every_beta_path(
 ) -> None:
     app, client, project, session_id = await make("factory", opted_in=True)
     async with app.router.lifespan_context(app):
-        _turn_end(session_id)
+        _turn_end(session_id, db_uri)
         assert marks == [session_id]
         if closing == "kill-switch":
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
         else:
             app.state.factory_beta_ready = lambda: False
         with _statements([get_or_create_engine(db_uri), app.state.factory.beta._engine]) as run:
-            _turn_end(session_id)
+            _turn_end(session_id, db_uri)
             assert (await client.get(f"/v1/projects/{project}/beta-sample")).status_code == 404
             assert app.state.factory.beta_open(project) is False
         assert marks == [session_id] and attempts == []
@@ -384,7 +393,7 @@ async def test_closing_the_scoped_gate_at_runtime_stops_every_beta_path(
 
 @pytest.mark.asyncio
 async def test_a_refused_hook_write_is_logged_counted_and_dropped(
-    make: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    make: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, db_uri: str
 ) -> None:
     def refuse(_runtime: FactoryRuntime, _event: SessionTurnEnd) -> None:
         raise BetaCapError("attention", 500)
@@ -401,7 +410,9 @@ async def test_a_refused_hook_write_is_logged_counted_and_dropped(
     app.state.factory.start_beta_hooks()
     caplog.set_level(logging.WARNING)
     for _ in range(2):
-        session_hooks.notify_turn_end(session_id, "completed")
+        session_hooks.notify_stored_turn_end(
+            session_id, "completed", SqlAlchemyConversationStore(db_uri)
+        )
     assert session_hooks.flush_session_hooks()
     assert dict(hooks.REFUSED) == {"BetaCapError": 2}
     assert sum("refused and dropped" in record.getMessage() for record in caplog.records) == 2
@@ -470,7 +481,9 @@ async def test_gated_off_no_beta_route_tool_or_hook_queries_or_acts(
         conversation = conversations.get_conversation(session_id)
         assert conversation is not None
         session_hooks.notify_cost_delta(conversation, None, 0.25)
-        session_hooks.notify_turn_end(session_id, "completed")
+        session_hooks.notify_stored_turn_end(
+            session_id, "completed", SqlAlchemyConversationStore(db_uri)
+        )
         assert session_hooks.flush_session_hooks()
     assert not any("beta_factory_" in statement for statement in statements)
     assert acted == [] and attempts == []

@@ -25,7 +25,11 @@ from dataclasses import dataclass
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
 
-from omnigent.db.account_authority import current_account_user
+from omnigent.db.account_authority import (
+    account_authority_scope,
+    account_generation,
+    current_account_user,
+)
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.entities import Conversation, Project
@@ -130,11 +134,6 @@ class _ProjectReader:
             return project_entity(row) if row is not None else None
 
 
-def _beta_closed(_project_id: str) -> bool:
-    """Beta reads and writes stay off until their hooks land; retention isn't gated."""
-    return False
-
-
 class FactoryRuntime:
     """Factory's gates and stores for one server.
 
@@ -182,6 +181,11 @@ class FactoryRuntime:
             OrderedDict()
         )
         self._stop_beta_hooks: Callable[[], None] | None = None
+
+    @property
+    def conversation_store(self) -> ConversationStore | None:
+        """The session store used by gated beta callbacks."""
+        return self._sessions
 
     @property
     def access_provider(self) -> ProjectAccessProvider:
@@ -305,8 +309,8 @@ class FactoryRuntime:
         """Call *callback*, off the request path, when a turn in a Factory session ends.
 
         Registers nothing unless *enabled*, the server's background gate, is open; it's
-        read without a user scope, since each turn end reads the session and its owner
-        before the gate. Turn ends can repeat, so callbacks must be idempotent.
+        read without a user scope. Each event carries its owner, so the owner's flag
+        can be checked before any read. Turn ends can repeat, so callbacks must be idempotent.
         """
         return self._add_hook(self._turn_callbacks, callback, enabled)
 
@@ -340,16 +344,34 @@ class FactoryRuntime:
                 self._cost_callbacks, SessionCostDelta(conversation, owner_id, delta_usd)
             )
 
-    def turn_end(self, session_id: str, status: str) -> None:
-        """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
-        if not self._turn_callbacks or self._sessions is None or self._session_owner is None:
+    def stored_turn_end(
+        self, session_id: str, owner_id: str | None, status: str, store: ConversationStore
+    ) -> None:
+        """Check the supplied owner's flag before loading the session and its owner."""
+        if not self._turn_callbacks:
             return
-        conversation = self._sessions.get_conversation(session_id)
-        if conversation is None:
-            return
-        owner_id = self._session_owner(conversation)
-        if self.session_active(conversation, owner_id):
-            self._run_hooks(self._turn_callbacks, SessionTurnEnd(conversation, owner_id, status))
+        with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
+            if not self._enabled_for(owner_id):
+                return
+            conversation = store.get_conversation(session_id)
+            if conversation is None or conversation.project_id is None:
+                return
+            owner = store.get_session_owner_authority(
+                conversation.root_conversation_id, owner_only=True
+            )
+        # Recheck the canonical owner in case the session has changed ownership.
+        with account_authority_scope(
+            owner.user_id if owner else None, owner.generation if owner else None
+        ):
+            self.turn_end(conversation, owner.user_id if owner else None, status)
+
+    def turn_end(self, conversation: Conversation, owner_id: str | None, status: str) -> None:
+        """Check the event owner's flag before any read on the hook worker."""
+        with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
+            if self._turn_callbacks and self.session_active(conversation, owner_id):
+                self._run_hooks(
+                    self._turn_callbacks, SessionTurnEnd(conversation, owner_id, status)
+                )
 
     @staticmethod
     def _run_hooks(callbacks: list[Callable[[_EventT], None]], event: _EventT) -> None:

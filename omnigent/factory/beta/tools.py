@@ -15,7 +15,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from omnigent.db.account_authority import current_account_user
+from omnigent.factory.beta.mandates import propose_tool
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
@@ -52,10 +55,24 @@ class BetaTool:
     description: str
     input_schema: dict[str, Any]
     run: Callable[[BetaToolCall], str]
+    min_level: int = LEVEL_READ
 
 
 #: Beta tools by the name sessions call them by.
-TOOLS: dict[str, BetaTool] = {}
+TOOLS: dict[str, BetaTool] = {
+    "mandate_propose": BetaTool(
+        "Propose a replacement project mandate for a person to review and accept. "
+        "Needs Editor access.",
+        {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+        propose_tool,
+        min_level=LEVEL_EDIT,
+    ),
+}
 
 
 def _result(text: str, *, error: bool = False) -> dict[str, Any]:
@@ -96,10 +113,14 @@ class BetaToolProvider:
         runtime = self._runtime
         project_id = conversation.project_id
         project = None
-        if project_id is not None and runtime.beta_ready():
+        user_id = actor.get("run_as") if actor is not None else current_account_user()
+        if project_id is not None and runtime.enabled_for(user_id) and runtime.beta_ready():
             project = runtime.project(project_id)
         if project is None or not runtime.project_active(project):
             return _result("Factory is off for this session's project", error=True)
+        level = runtime.project_level(project, user_id)
+        if level is None or level < tool.min_level:
+            return _result("You need more access to the project for this tool", error=True)
         try:
             output = tool.run(BetaToolCall(runtime, conversation, project, arguments, actor))
         except BetaCapError as exc:

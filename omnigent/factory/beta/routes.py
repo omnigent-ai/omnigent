@@ -22,7 +22,7 @@ from fastapi.routing import APIRoute
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider, level_satisfies
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 
@@ -94,9 +94,9 @@ class BetaGate:
                     level = None
                 else:
                     level = factory.access_provider.level(project, user_id)
-                if level is None or not level_satisfies(level, LEVEL_READ):
+                if level is None or level < LEVEL_READ:
                     raise _not_found()
-                if not level_satisfies(level, min_level):
+                if level < min_level:
                     raise OmnigentError(
                         "You need more access to the project for this",
                         code=ErrorCode.FORBIDDEN,
@@ -139,8 +139,11 @@ ROUTES: list[Callable[[APIRouter, BetaGate], None]] = []
 
 def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     """Mount every beta feature's routes on *app*. Runs no query."""
+    from omnigent.factory.beta.mandates import add_routes as add_mandate_routes
+
     router = APIRouter(route_class=BetaRoute, include_in_schema=False)
     gate = BetaGate(auth_provider)
+    add_mandate_routes(router, gate)
     for add_routes in ROUTES:
         add_routes(router, gate)
     app.include_router(router)

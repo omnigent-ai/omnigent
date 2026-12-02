@@ -13,7 +13,7 @@ from omnigent.factory import runtime as runtime_module
 from omnigent.factory.beta.store import USER_SCOPE_PREFIX, WORKSPACE_SCOPE
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import BETA_GATE_TTL_SECONDS, FactoryRuntime
-from omnigent.stores.project_store.access import OwnerOnlyProjectAccessProvider
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.factory.conftest import FakeClock
 from tests.factory.test_beta_store import _statements
@@ -41,7 +41,7 @@ def runtime(db_uri: str, clock: FakeClock, flag: _Flag) -> Iterator[FactoryRunti
     factory = FactoryRuntime(
         db_uri,
         enabled_for=flag,
-        access_provider=OwnerOnlyProjectAccessProvider(),
+        access_provider=DefaultProjectAccessProvider(),
         monotonic=clock,
     )
     yield factory
