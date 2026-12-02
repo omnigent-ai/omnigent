@@ -19,6 +19,7 @@ export function TicketOwnerPicker({
   viewer,
   onChange,
   disabled = false,
+  className,
 }: {
   projectId: string | null;
   /** The ticket's `owner_id`; null on tickets from before requesters were recorded. */
@@ -26,13 +27,15 @@ export function TicketOwnerPicker({
   viewer: string | null;
   onChange: (ownerId: string) => void;
   disabled?: boolean;
+  /** Replaces the row's flex layout, e.g. `contents` to place its label and picker in a grid. */
+  className?: string;
 }) {
   const members = useProjectMemberIds(projectId);
   if (members.length < 2) return null;
   // An outside requester or a former member still shows, so the ticket can be handed on.
   const other = value !== null && !members.includes(value) ? value : null;
   return (
-    <div className="flex items-center gap-2 text-sm">
+    <div className={className ?? "flex items-center gap-2 text-sm"}>
       <span className="text-muted-foreground">Owner</span>
       <Select
         value={value ?? ""}

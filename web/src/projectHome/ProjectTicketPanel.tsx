@@ -1,5 +1,7 @@
 import {
+  createContext,
   Fragment,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -116,6 +118,7 @@ import {
   writeTicketDraft,
 } from "./ticketTextDrafts";
 import { useProjectAgentSession } from "./useProjectAgentSession";
+import { useContentWidth } from "./boardLaneLayout";
 import {
   useTicket,
   useTicketActions,
@@ -134,6 +137,17 @@ interface TicketExpansionProps {
   onExpandedChange?: (expanded: boolean) => void;
 }
 
+// An expanded ticket moves its properties into a right-hand column once the panel is this wide.
+const TWO_COLUMN_MIN_WIDTH_PX = 960;
+
+/** Whether the panel shows its aside as a right-hand column. */
+const PanelColumnsContext = createContext(false);
+
+/** Body content that the right-hand column shows instead, while it's open. */
+function MainColumnOnly({ children }: { children: ReactNode }) {
+  return useContext(PanelColumnsContext) ? null : children;
+}
+
 function Panel({
   title,
   heading,
@@ -141,6 +155,7 @@ function Panel({
   children,
   footer,
   actions,
+  aside,
   expanded = false,
   onExpandedChange,
 }: {
@@ -152,10 +167,16 @@ function Panel({
   footer?: ReactNode;
   /** Header buttons placed before expand and close. */
   actions?: ReactNode;
+  /** A right-hand column, shown only while the panel is expanded and wide enough. */
+  aside?: ReactNode;
 } & TicketExpansionProps) {
   const expansionLabel = expanded ? "Restore ticket panel" : "Expand ticket";
+  const sectionRef = useRef<HTMLElement>(null);
+  const width = useContentWidth(sectionRef);
+  const twoColumns = expanded && aside !== undefined && (width ?? 0) >= TWO_COLUMN_MIN_WIDTH_PX;
   return (
     <section
+      ref={sectionRef}
       aria-label={title}
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[16px] border bg-background"
     >
@@ -205,14 +226,38 @@ function Panel({
           <TooltipContent side="bottom">Close</TooltipContent>
         </Tooltip>
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <div className="mx-auto w-full max-w-[72ch] space-y-6 p-5">{children}</div>
-      </div>
-      {footer && (
-        <div className="max-h-[45%] shrink-0 overflow-y-auto overscroll-contain border-t border-border/60 p-3">
-          <div className="mx-auto max-w-[72ch]">{footer}</div>
+      {/* The main column keeps the same elements in both layouts, so drafts survive a switch. */}
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+            <div
+              className={cn(
+                "mx-auto w-full space-y-6 p-5",
+                twoColumns ? "max-w-[80ch]" : "max-w-[72ch]",
+              )}
+            >
+              <PanelColumnsContext.Provider value={twoColumns}>
+                {children}
+              </PanelColumnsContext.Provider>
+            </div>
+          </div>
+          {footer && (
+            <div className="max-h-[45%] shrink-0 overflow-y-auto overscroll-contain border-t border-border/60 p-3">
+              <div className={cn("mx-auto", twoColumns ? "max-w-[80ch]" : "max-w-[72ch]")}>
+                {footer}
+              </div>
+            </div>
+          )}
         </div>
-      )}
+        {twoColumns && (
+          <aside
+            aria-label="Ticket properties"
+            className="w-88 shrink-0 space-y-6 overflow-y-auto overscroll-contain border-l border-border/60 p-5"
+          >
+            {aside}
+          </aside>
+        )}
+      </div>
     </section>
   );
 }
@@ -535,6 +580,138 @@ function TicketDetails({
         )}
       </Panel>
     );
+  const stageControls = (
+    <>
+      <Select
+        value={ticket.stage_id}
+        disabled={update.isPending || configuration.isPending || configuration.isError}
+        onValueChange={(value) => {
+          update.reset();
+          const stage = stages.find((candidate) => candidate.id === value);
+          if (!stage) return;
+          update.mutate({ id: ticketId, changes: { stage_id: value } });
+        }}
+      >
+        <SelectTrigger
+          size="sm"
+          aria-label="Ticket stage"
+          className="h-7 shrink-0 border-border/60 bg-muted/30"
+        >
+          <SelectValue placeholder={ticket.stage_id} />
+        </SelectTrigger>
+        <SelectContent>
+          {stages.map((stage) => (
+            <SelectItem key={stage.id} value={stage.id}>
+              <TicketStageIcon stage={stage} />
+              {stage.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {stages.length > 1 && stages.at(-1)?.id === ticket.stage_id && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={update.isPending}
+          title={`Move back to ${stages[0].name}`}
+          onClick={() => {
+            update.reset();
+            update.mutate({ id: ticketId, changes: { stage_id: stages[0].id } });
+          }}
+        >
+          <RotateCcwIcon aria-hidden />
+          Reopen
+        </Button>
+      )}
+      <TicketCostBadge projectId={projectId} ticketId={ticketId} />
+    </>
+  );
+  const assigneePicker = (className?: string) => (
+    <TicketAssigneePicker
+      className={className}
+      projectId={projectId}
+      value={ticketAssignee(ticket.labels)}
+      disabled={update.isPending}
+      onChange={(name) => {
+        update.reset();
+        update.mutate({ id: ticketId, changes: assigneeChanges(name) });
+      }}
+    />
+  );
+  const ownerPicker = (className?: string) => (
+    <TicketOwnerPicker
+      className={className}
+      projectId={projectId}
+      value={ticket.owner_id ?? ticket.requested_by ?? null}
+      viewer={viewerId}
+      disabled={owner.isPending}
+      onChange={(ownerId) => {
+        owner.reset();
+        owner.mutate({ id: ticketId, ownerId });
+      }}
+    />
+  );
+  const labelControls = (className?: string) => (
+    <>
+      {ticket.labels.length > 0 && (
+        <TicketLabels labels={ticket.labels} waitingOn={ticket.waiting_on} className={className} />
+      )}
+      {ticket.ship_status && <TicketShipStatusBadge status={ticket.ship_status} />}
+      <LabelEditor
+        labels={ticket.labels}
+        disabled={update.isPending}
+        error={update.error}
+        onChange={(labels) =>
+          update.mutate({ id: ticketId, changes: labelChanges(ticket.labels, labels) })
+        }
+      />
+    </>
+  );
+  const propertyErrors = (
+    <>
+      <TicketError error={configuration.error} />
+      <TicketError error={owner.error} />
+    </>
+  );
+  const requester = ticket.requested_by ? (
+    <RequesterName requestedBy={ticket.requested_by} viewer={getCurrentUserId()} />
+  ) : null;
+  const attachments = (
+    <>
+      <TicketOutputs projectId={projectId} ticketId={ticketId} />
+      {lifecycle && <TicketRelatedTickets projectId={projectId} ticketId={ticketId} />}
+    </>
+  );
+  // An expanded, wide panel lists these on the right, with each property's name beside it.
+  const propertiesColumn = (
+    <>
+      <div
+        data-testid="ticket-panel-meta"
+        className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-3 text-sm"
+      >
+        <span className="text-muted-foreground">Stage</span>
+        <div className="flex flex-wrap items-center gap-2">{stageControls}</div>
+        {assigneePicker("contents")}
+        {ownerPicker("contents")}
+        {requester && (
+          <>
+            <span className="text-muted-foreground">Requested by</span>
+            <span data-testid="ticket-panel-requester" className="min-w-0 truncate">
+              {requester}
+            </span>
+          </>
+        )}
+        <span className="self-start py-1 text-muted-foreground">Labels</span>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {labelControls("contents")}
+        </div>
+      </div>
+      {propertyErrors}
+      <TicketAgents projectId={projectId} ticket={ticket} compact={false} />
+      {/* A rule sets the attachments apart from the people; it hides when there are none. */}
+      <div className="space-y-6 border-t border-border/60 pt-6 empty:hidden">{attachments}</div>
+    </>
+  );
   return (
     <MentionFormsContext.Provider value={mentionForms}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -549,6 +726,7 @@ function TicketDetails({
             onClose={onClose}
             expanded={expanded}
             onExpandedChange={onExpandedChange}
+            aside={propertiesColumn}
             footer={
               <TicketCommentComposer
                 projectId={projectId}
@@ -626,86 +804,18 @@ function TicketDetails({
                   })
                 }
               />
-              <div
-                data-testid="ticket-panel-meta"
-                className="flex flex-wrap items-center gap-x-2 gap-y-1.5"
-              >
-                <Select
-                  value={ticket.stage_id}
-                  disabled={update.isPending || configuration.isPending || configuration.isError}
-                  onValueChange={(value) => {
-                    update.reset();
-                    const stage = stages.find((candidate) => candidate.id === value);
-                    if (!stage) return;
-                    update.mutate({ id: ticketId, changes: { stage_id: value } });
-                  }}
+              <MainColumnOnly>
+                <div
+                  data-testid="ticket-panel-meta"
+                  className="flex flex-wrap items-center gap-x-2 gap-y-1.5"
                 >
-                  <SelectTrigger
-                    size="sm"
-                    aria-label="Ticket stage"
-                    className="h-7 shrink-0 border-border/60 bg-muted/30"
-                  >
-                    <SelectValue placeholder={ticket.stage_id} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {stages.map((stage) => (
-                      <SelectItem key={stage.id} value={stage.id}>
-                        <TicketStageIcon stage={stage} />
-                        {stage.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                {stages.length > 1 && stages.at(-1)?.id === ticket.stage_id && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={update.isPending}
-                    title={`Move back to ${stages[0].name}`}
-                    onClick={() => {
-                      update.reset();
-                      update.mutate({ id: ticketId, changes: { stage_id: stages[0].id } });
-                    }}
-                  >
-                    <RotateCcwIcon aria-hidden />
-                    Reopen
-                  </Button>
-                )}
-                <TicketCostBadge projectId={projectId} ticketId={ticketId} />
-                <TicketAssigneePicker
-                  projectId={projectId}
-                  value={ticketAssignee(ticket.labels)}
-                  disabled={update.isPending}
-                  onChange={(name) => {
-                    update.reset();
-                    update.mutate({ id: ticketId, changes: assigneeChanges(name) });
-                  }}
-                />
-                <TicketOwnerPicker
-                  projectId={projectId}
-                  value={ticket.owner_id ?? ticket.requested_by ?? null}
-                  viewer={viewerId}
-                  disabled={owner.isPending}
-                  onChange={(ownerId) => {
-                    owner.reset();
-                    owner.mutate({ id: ticketId, ownerId });
-                  }}
-                />
-                {ticket.labels.length > 0 && (
-                  <TicketLabels labels={ticket.labels} waitingOn={ticket.waiting_on} />
-                )}
-                {ticket.ship_status && <TicketShipStatusBadge status={ticket.ship_status} />}
-                <LabelEditor
-                  labels={ticket.labels}
-                  disabled={update.isPending}
-                  error={update.error}
-                  onChange={(labels) =>
-                    update.mutate({ id: ticketId, changes: labelChanges(ticket.labels, labels) })
-                  }
-                />
-              </div>
-              <TicketError error={configuration.error} />
-              <TicketError error={owner.error} />
+                  {stageControls}
+                  {assigneePicker()}
+                  {ownerPicker()}
+                  {labelControls()}
+                </div>
+                {propertyErrors}
+              </MainColumnOnly>
               <TicketApprovalBox
                 ticket={ticket}
                 sessionName={(sessionId) => personaLookup(sessionId)}
@@ -744,15 +854,19 @@ function TicketDetails({
                   }
                 />
               )}
-              <div className="space-y-1">
-                <TicketAgents projectId={projectId} ticket={ticket} />
-                {ticket.requested_by && (
-                  <p className="text-xs text-muted-foreground" data-testid="ticket-panel-requester">
-                    Requested by{" "}
-                    <RequesterName requestedBy={ticket.requested_by} viewer={getCurrentUserId()} />
-                  </p>
-                )}
-              </div>
+              <MainColumnOnly>
+                <div className="space-y-1">
+                  <TicketAgents projectId={projectId} ticket={ticket} />
+                  {requester && (
+                    <p
+                      className="text-xs text-muted-foreground"
+                      data-testid="ticket-panel-requester"
+                    >
+                      Requested by {requester}
+                    </p>
+                  )}
+                </div>
+              </MainColumnOnly>
               <section aria-label="Description" className="space-y-2">
                 <div className="flex items-center gap-2">
                   <h3 className="flex-1 text-[length:calc(var(--text-ui)+2px)] font-bold">
@@ -822,8 +936,7 @@ function TicketDetails({
               )}
             </div>
             {!editing && <TicketError error={update.error} />}
-            <TicketOutputs projectId={projectId} ticketId={ticketId} />
-            {lifecycle && <TicketRelatedTickets projectId={projectId} ticketId={ticketId} />}
+            <MainColumnOnly>{attachments}</MainColumnOnly>
             <TicketActivity key={ticket.id} projectId={projectId} ticket={ticket} />
           </Panel>
         </div>

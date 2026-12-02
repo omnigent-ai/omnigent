@@ -29,11 +29,14 @@ export function TicketAssigneePicker({
   value,
   onChange,
   disabled = false,
+  className,
 }: {
   projectId: string | null;
   value: string | null;
   onChange: (name: string | null) => void;
   disabled?: boolean;
+  /** Replaces the row's flex layout, e.g. `contents` to place its label and avatars in a grid. */
+  className?: string;
 }) {
   const roles = useProjectIdentities(projectId).data ?? [];
   if (roles.length === 0) return null;
@@ -43,7 +46,7 @@ export function TicketAssigneePicker({
   const unknown =
     chosen && !roles.some((role) => role.name.toLowerCase() === chosen) ? value : null;
   return (
-    <div className="flex items-center gap-2 text-sm">
+    <div className={className ?? "flex items-center gap-2 text-sm"}>
       <span className="text-muted-foreground" id={`assignee-${projectId}`}>
         Assignee
       </span>

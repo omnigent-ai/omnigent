@@ -1960,6 +1960,116 @@ describe("Project ticket board", () => {
     expect(ticket.description).toBe("Original description");
   });
 
+  describe("expanded layout", () => {
+    let panelWidth = 1200;
+    let widthSpy: { mockRestore: () => void } | undefined;
+    beforeEach(() => {
+      panelWidth = 1200;
+      // The test DOM lays nothing out, so give elements a width to measure.
+      widthSpy = vi
+        .spyOn(HTMLElement.prototype, "clientWidth", "get")
+        .mockImplementation(() => panelWidth);
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          observe() {}
+          disconnect() {}
+        },
+      );
+    });
+    afterEach(() => {
+      widthSpy?.mockRestore();
+      vi.unstubAllGlobals();
+    });
+
+    it("moves an expanded ticket's properties to a right-hand column and keeps drafts", async () => {
+      ticket.description = "Original description";
+      ticket.requested_by = "sam@example.com";
+      ticket.labels = [{ key: "kind", value: "ux" }];
+      vi.mocked(api.listTicketEvents).mockResolvedValue({
+        data: [
+          {
+            id: "link",
+            ticket_id: ticket.id,
+            position: 0,
+            kind: "output",
+            user_id: null,
+            session_id: null,
+            agent_id: null,
+            payload: { type: "link", url: "https://example.test/spec" },
+            created_at: 1000,
+          },
+        ],
+        has_more: false,
+        last_position: 0,
+      });
+      const props = {
+        projectName: "Shipping",
+        ticketId: "ticket",
+        onClose: vi.fn(),
+        onCreated: vi.fn(),
+        onExpandedChange: vi.fn(),
+      };
+      const { rerender } = renderBoard(<ProjectTicketPanel {...props} />);
+      fireEvent.click(await screen.findByRole("button", { name: "Edit description" }));
+      fireEvent.change(screen.getByLabelText("Description (optional)"), {
+        target: { value: "Keep the draft" },
+      });
+      fireEvent.change(screen.getByLabelText("Add a comment"), {
+        target: { value: "Comment draft" },
+      });
+      // The side panel keeps one column, however wide it is.
+      expect(await screen.findByRole("region", { name: "Links" })).toBeInTheDocument();
+      expect(screen.queryByRole("complementary", { name: "Ticket properties" })).toBeNull();
+
+      rerender(<ProjectTicketPanel {...props} expanded />);
+      const properties = screen.getByRole("complementary", { name: "Ticket properties" });
+      expect(screen.getAllByRole("combobox", { name: "Ticket stage" })).toHaveLength(1);
+      const meta = within(properties).getByTestId("ticket-panel-meta");
+      expect(within(meta).getByRole("combobox", { name: "Ticket stage" })).toBeInTheDocument();
+      expect(meta).toHaveTextContent("kind: ux");
+      expect(within(meta).getByTestId("ticket-panel-requester")).toHaveTextContent(/sam/i);
+      expect(
+        within(properties).getByRole("list", { name: "Involved team members and sessions" }),
+      ).toBeInTheDocument();
+      expect(within(properties).getByRole("region", { name: "Links" })).toBeInTheDocument();
+      // Reading and replying stay on the left, with their drafts.
+      for (const name of ["Description", "Ticket activity"]) {
+        expect(screen.getByRole("region", { name })).toBeInTheDocument();
+        expect(within(properties).queryByRole("region", { name })).toBeNull();
+      }
+      expect(screen.getByLabelText("Description (optional)")).toHaveValue("Keep the draft");
+      expect(screen.getByLabelText("Add a comment")).toHaveValue("Comment draft");
+      expect(properties).not.toContainElement(screen.getByLabelText("Add a comment"));
+
+      rerender(<ProjectTicketPanel {...props} expanded={false} />);
+      expect(screen.queryByRole("complementary", { name: "Ticket properties" })).toBeNull();
+      expect(
+        within(screen.getByTestId("ticket-panel-meta")).getByRole("combobox", {
+          name: "Ticket stage",
+        }),
+      ).toBeInTheDocument();
+      expect(screen.getByLabelText("Description (optional)")).toHaveValue("Keep the draft");
+    });
+
+    it("keeps one column when an expanded panel is narrow", async () => {
+      panelWidth = 900;
+      renderBoard(
+        <ProjectTicketPanel
+          projectName="Shipping"
+          ticketId="ticket"
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+          expanded
+          onExpandedChange={vi.fn()}
+        />,
+      );
+      const meta = await screen.findByTestId("ticket-panel-meta");
+      expect(within(meta).getByRole("combobox", { name: "Ticket stage" })).toBeInTheDocument();
+      expect(screen.queryByRole("complementary", { name: "Ticket properties" })).toBeNull();
+    });
+  });
+
   it("reopens a completed ticket and shows follow-ups filed after its final update", async () => {
     ticket.stage_id = "done";
     ticket.final_update = {

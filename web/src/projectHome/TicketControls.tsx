@@ -25,11 +25,14 @@ export function TicketLabels({
   labels: allLabels,
   compact = false,
   waitingOn,
+  className,
 }: {
   labels: TicketLabel[];
   compact?: boolean;
   /** Who the ask waits on; null hides an answered ask's tag, undefined keeps the generic one. */
   waitingOn?: TicketWaitingOn | null;
+  /** Extra layout classes, e.g. `contents` to flow the chips into the parent's row. */
+  className?: string;
 }) {
   const whom = needsWhom(waitingOn, getCurrentUserId());
   const labels = allLabels.filter(
@@ -67,6 +70,7 @@ export function TicketLabels({
         compact
           ? "items-center [&>[data-slot=badge]]:min-w-11 [&>[data-slot=badge]]:shrink [&>[data-slot=badge]~[data-slot=badge]]:shrink-[2]"
           : "flex-wrap",
+        className,
       )}
     >
       {visible.map((label) =>

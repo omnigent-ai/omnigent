@@ -13,7 +13,16 @@ import { ticketPersonaAgents } from "./ticketPersonaAgents";
 import { useProjectIdentities } from "./useProjectIdentities";
 import { useTicketEvents, useTicketSessions } from "./useProjectTickets";
 
-export function TicketAgents({ projectId, ticket }: { projectId: string; ticket: ProjectTicket }) {
+export function TicketAgents({
+  projectId,
+  ticket,
+  compact = true,
+}: {
+  projectId: string;
+  ticket: ProjectTicket;
+  /** One line per member; false stacks each one's role and status under its name. */
+  compact?: boolean;
+}) {
   const project = useProjectAgentSession(projectId);
   const query = useTicketSessions(projectId, ticket.id);
   const activity = useTicketEvents(projectId, ticket.id);
@@ -63,7 +72,7 @@ export function TicketAgents({ projectId, ticket }: { projectId: string; ticket:
             <TicketSessionLink
               sessionId={orchestratorId}
               showStatus
-              compact
+              compact={compact}
               needsResponse={responseSession === orchestratorId}
               involvement={orchestrator?.involvement || "Coordinates work and handles questions"}
               label={leadName}
@@ -94,7 +103,7 @@ export function TicketAgents({ projectId, ticket }: { projectId: string; ticket:
               <TicketSessionLink
                 sessionId={session.session_id}
                 showStatus
-                compact
+                compact={compact}
                 needsResponse={responseSession === session.session_id}
                 involvement={session.involvement}
                 label={personaNames.get(session.session_id)}
@@ -107,7 +116,7 @@ export function TicketAgents({ projectId, ticket }: { projectId: string; ticket:
             <TicketSessionLink
               sessionId={agent.sessionId}
               showStatus
-              compact
+              compact={compact}
               needsResponse={responseSession === agent.sessionId}
               involvement={agent.involvement}
               label={agent.name}
