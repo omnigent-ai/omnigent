@@ -59,7 +59,7 @@ def test_the_migrations_have_one_head() -> None:
     config.set_main_option("script_location", os.path.join("omnigent", "db", "migrations"))
     script = ScriptDirectory.from_config(config)
     heads = script.get_heads()
-    assert len(heads) == 1
+    assert len(heads) == 1, f"expected a single head, got {heads!r}"
     # Later migrations build on the merge, not on one of the branches it joined.
     lineage = {revision.revision for revision in script.iterate_revisions(heads[0], "base")}
     assert _MERGE_REVISION in lineage
