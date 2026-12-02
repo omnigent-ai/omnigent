@@ -319,6 +319,8 @@ const PAGE_SCRIPT = `
   const ui = { demo: false, preview: false, confirm: null, open: {}, flash: null };
   const pagination = (() => { ${SPACE_KIT_HELPERS} return { watchEveryPage, mergeKnown }; })();
   ${SPACE_INTERACTION_HELPERS}
+  // The 200-entry unique index and pending metadata share the 30 KiB guard.
+  const BUG_RECORD_BUDGET = 7 * 1024;
   ${SPACE_TASK_HELPERS}
   ${SPACE_QUESTION_HELPERS}
   function append(node, children) { for (const child of children) { if (child === null || child === undefined || child === false) continue; if (Array.isArray(child)) append(node, child); else node.append(typeof child === "object" && child.nodeType ? child : document.createTextNode(String(child))); } }
@@ -447,7 +449,8 @@ const PAGE_SCRIPT = `
     const doc = current();
     if (original && !sameBinding(key, original, doc)) return "The target or plan changed.";
     const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
-    if (!doc || !allowed.includes(doc.value.stage)) return "The queue moved past this step.";
+    const evaluationRecovery = key === "eval" && unresolved.has(key) && doc && doc.value.stage === "planned";
+    if (!doc || (!allowed.includes(doc.value.stage) && !evaluationRecovery)) return "The queue moved past this step.";
     if (["eval", "rev", "go"].some((other) => other !== key && busy.has(other))) return "Another request is being sent.";
     if ([...actions.values()].some((action) => OPEN.includes(action.status) && ["evaluate_queue", "revise_plan", "start_queue"].includes(action.action) && !(unresolved.has(key) && action.action === ({ eval: "evaluate_queue", rev: "revise_plan", go: "start_queue" })[key]))) return "Another action is running.";
     return "";
@@ -499,6 +502,7 @@ const PAGE_SCRIPT = `
     for (let attempt = 0; attempt < 4; attempt++) {
       const doc = await cols[name].get(docId); if (!doc) throw new Error("It was deleted meanwhile.");
       const value = edit(JSON.parse(JSON.stringify(doc.value)), doc); if (value === null) return doc;
+      if (jsonBytes(value) > BUG_RECORD_BUDGET) throw new Error("This record is too large. Shorten it before saving.");
       try { const saved = await cols[name].replace(docId, value, { ifVersion: doc.version }); setLocal(name, saved); return saved; }
       catch (error) { if (error.code !== "CONFLICT") throw error; }
     }
@@ -506,7 +510,7 @@ const PAGE_SCRIPT = `
   }
   function field(fieldId, attrs) {
     const draftKey = attrs && attrs.draftKey || fieldId;
-    const node = h(attrs && attrs.multiline ? "textarea" : "input", Object.assign({}, attrs, { id: fieldId, value: drafts[draftKey] || "" }));
+    const node = h(attrs && attrs.multiline ? "textarea" : "input", Object.assign({}, attrs, { id: fieldId, value: drafts[draftKey] || "", "data-question-key": fieldId.startsWith("resp-") ? draftKey : null }));
     node.addEventListener("input", () => { drafts[draftKey] = node.value; }); return node;
   }
   function errLine(key) { const e = errs.get(key); if (!e) return null; const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key, e.binding) : ""; const permission = ["scan", "eval", "rev", "go", "control", "refresh"].includes(key) || key.endsWith(":a") ? "action" : "write"; return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": permission, disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null); }
@@ -519,7 +523,7 @@ const PAGE_SCRIPT = `
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, busy, drafts, field, respondTask, refAttrs, badge, TASK, NEEDS, md, errLine, getTasks: (c) => mine("tasks", c), getRelated: (task) => task.value.issue_id && store().issues.get(task.value.issue_id), sentAnswers, waiting, rel, openSessionBtn, detailsBox, isAnswerLocked: (key, q) => unresolvedAnswers.get(key)?.question === q });
   async function addFeedback(c, text, kind, draftId) {
     return saveTextEntry({ text, draftId, drafts, canWrite: client.can("write"), run, key: "feedback", errorPrefix: "Sent, but saving feedback failed: ", save: async () => {
-      await mutate("queues", c.id, (value) => { const entry = { text, kind, at: nowIso() }; fitTextList(value, "feedback", entry, 50, RECORD_BUDGET, "There is no room for this feedback."); value.updated_at = nowIso(); return value; });
+      await mutate("queues", c.id, (value) => { const entry = { text, kind, at: nowIso() }; fitTextList(value, "feedback", entry, 50, BUG_RECORD_BUDGET, "There is no room for this feedback."); value.updated_at = nowIso(); return value; });
     } });
   }
   function respondTask(task, decision, text) {
@@ -538,7 +542,7 @@ const PAGE_SCRIPT = `
         const saved = await mutate("tasks", task.id, (value, doc) => applyFirstAnswer(value, doc, q, response, {
           adopt: (current) => !!current.value.response || !NEEDS.includes(current.value.status), questionOf: question,
           questionChanged: () => questionChanged(task.id, q), now: nowIso,
-          fit: (value) => { fitTextToBytes(value, value.response, "text", RECORD_BUDGET, "The task has no room for this answer."); shortened = value.response.text !== response.text; },
+          fit: (value) => { fitTextToBytes(value, value.response, "text", BUG_RECORD_BUDGET, "The task has no room for this answer."); shortened = value.response.text !== response.text; },
         }));
         if (saved.value.response && !sameAnswer(saved.value.response, response)) { sentAnswers.delete(task.id); errs.set(key, { message: "Someone already answered this." }); scheduleRender(); }
         else if (shortened) { errs.set(key, { message: "The full answer was sent, but its saved copy was shortened to fit." }); scheduleRender(); }
@@ -552,9 +556,10 @@ const PAGE_SCRIPT = `
     const title = suggestion ? suggestion.value.title : (drafts.title || "").trim();
     if (!title) { errs.set("pick", { message: "Name a queue first." }); scheduleRender(); return; }
     const key = suggestion ? suggestion.id : "own";
+    const value = suggestion ? { title, description: suggestion.value.description || "", query: suggestion.value.query, source: "suggested", stage: "new", updated_at: nowIso() } : { title, description: (drafts.description || "").trim(), source: "user", stage: "new", updated_at: nowIso() };
+    if (!pendingCreate && jsonBytes(value) > BUG_RECORD_BUDGET) { errs.set("pick", { message: "This queue is too large. Shorten its description or choose a shorter query." }); scheduleRender(); return; }
     if (!pendingCreate) pendingCreate = { key, id: randomId("queue"), entries: new Map(), observed: false };
     const pending = pendingCreate;
-    const value = suggestion ? { title, description: suggestion.value.description || "", query: suggestion.value.query, source: "suggested", stage: "new", updated_at: nowIso() } : { title, description: (drafts.description || "").trim(), source: "user", stage: "new", updated_at: nowIso() };
     busy.add("pick"); errs.delete("pick"); scheduleRender();
     try {
       const created = await createOnce(pending.entries, key, () => value, () => pending.id, (v, options) => cols.queues.create(v, { ...options, id: pending.id }));
@@ -632,11 +637,28 @@ const PAGE_SCRIPT = `
         v.behavior_change ? h("p", { class: "small-text" }, "Behavior change: approval required") : null);
     }) : h("p", { class: "muted" }, "No issues tracked yet."));
   }
+  function actionStatus(action, queue) {
+    if (!action || ui.demo) return null;
+    const name = action.action;
+    if (name !== "scan_queues") {
+      if (!queue) return null;
+      if (name === "respond_to_task") { const task = action.params && live.tasks.get(action.params.task_id); if (!task || task.value.queue_id !== queue.id) return null; }
+      else if (!action.params || action.params.queue_id !== queue.id) return null;
+    }
+    const labels = { scan_queues: "Find queues", evaluate_queue: "Check queue", revise_plan: "Revise plan", start_queue: "Start burndown", control_queue: "Update burndown", refresh_queue: "Check for issues", respond_to_task: "Answer task" };
+    const label = labels[name] || "Action";
+    if (OPEN.includes(action.status)) return h("div", { class: "row sub small-text", role: "status" }, h("span", { class: "spinner", "aria-hidden": "true" }), label + " in progress");
+    if (action.status === "done" && !action.summary && !action.reason) return null;
+    return h("section", { class: "card stack", role: "status" },
+      h("div", { class: action.status === "done" ? "sub small-text" : "error" }, label + (action.status === "done" ? " finished" : " ended: " + String(action.status || "unknown").replace(/_/g, " "))),
+      action.reason ? h("p", { class: "sub small-text" }, action.reason) : null,
+      action.summary ? md(action.summary, "small-text") : null);
+  }
   function render() {
     const root = document.getElementById("main"), crumb = document.getElementById("crumb"), c = current();
     if (!root || !crumb) return;
     const active = document.activeElement;
-    const focus = active && root.contains(active) && active.id ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
+    const focus = active && root.contains(active) && active.id ? { id: active.id, start: active.selectionStart, end: active.selectionEnd, questionKey: active.getAttribute("data-question-key") } : null;
     crumb.textContent = c ? c.value.title : "Reproduce bugs and bring fixes to review";
     const out = [];
     const states = COLLS.map((name) => conn[name]);
@@ -648,7 +670,7 @@ const PAGE_SCRIPT = `
     if (needsTop) needsTop.replaceChildren(waitingCount || planWaiting ? h("button", { type: "button", class: "needs-pill", onclick: () => { const target = document.querySelector(".attn-target"); if (target && target.scrollIntoView) target.scrollIntoView({ behavior: "smooth", block: "start" }); } }, planWaiting && !waitingCount ? "Plan waiting for your go" : (waitingCount + (planWaiting ? 1 : 0)) + " waiting on you") : "");
     if (ui.demo) out.push(h("div", { class: "notice" }, "Example data; controls are off.", !ui.preview ? h("button", { type: "button", "data-example-close": "true", onclick: () => { ui.demo = false; scheduleRender(); } }, "Leave example") : null));
     if (!ui.demo && !COLLS.every((name) => loaded[name])) { root.replaceChildren(h("p", {}, "Loading…")); return; }
-    out.push(errLine("scan"));
+    out.push(errLine("scan"), errLine("feedback"), ...recent.map((id) => actionStatus(actions.get(id), c)));
     if (!c) {
       out.push(h("h2", {}, "Which bugs should we work on?"), h("p", { class: "sub" }, "Choose an issue-tracker query to drain."), stepper(null));
       out.push(h("div", { class: "grid2" }, h("section", { class: "card stack" }, h("h3", {}, "Suggest issue queues"), h("p", {}, "Look at recent sessions for a repository and issue filter."), field("hint", { placeholder: "Optional focus", maxlength: 500, "data-omnigent-requires": "action" }), h("button", { type: "button", "data-omnigent-requires": "action", disabled: busy.has("scan") || unresolvedAnswers.has("scan") || !!tools.openAction("scan_queues"), onclick: () => request("scan", "scan_queues", (drafts.hint || "").trim() ? { hint: drafts.hint.trim() } : {}) }, "Find queues")),
@@ -664,8 +686,6 @@ const PAGE_SCRIPT = `
       if (v.owner_space_id && v.owner_space_id !== client.context.app.id) out.push(h("div", { class: "notice" }, "Copied from another space. Resume continues the queue here."));
       const needs = mine("tasks", c).filter(waiting);
       out.push(errLine("eval"), errLine("rev"), errLine("go"), errLine("control"), errLine("refresh"));
-      const working = ["evaluate_queue", "revise_plan", "start_queue", "control_queue", "refresh_queue"].map((name) => tools.openAction(name)).find(Boolean);
-      if (working) out.push(h("p", { role: "status", class: "sub" }, "Agent working: " + working.action.replace(/_/g, " ") + " (" + working.status + ")"));
       if (pre) {
         if (v.stage === "new" || v.stage === "not_feasible") out.push(h("section", { class: "card stack" }, h("h3", {}, "Check the queue"), h("p", {}, "Check tracker access, repository, test command, and a sample issue before planning."), field("context", { multiline: true, placeholder: "Repository, query, test command, or context (optional)", "data-omnigent-requires": "action" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending, onclick: () => request("eval", "evaluate_queue", Object.assign({ queue_id: c.id }, (drafts.context || "").trim() ? { context: drafts.context.trim() } : {}), undefined, binding("eval", c)) }, "Evaluate")));
         if (v.stage === "planned") out.push(h("section", { class: "card stack attn-soft attn-target" }, h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && isNum(v.plan.revision) ? " · revision " + v.plan.revision : "")), badge("Waiting for your go", "warn")), (!v.plan || !isNum(v.plan.revision) || v.plan.revision < 1) ? h("p", { class: "error" }, "This plan needs a revision before it can be approved or revised. Ask the agent to update it.") : null, h("p", { class: "t" }, v.plan && v.plan.summary || "Review the plan before starting."), v.plan && v.plan.markdown ? md(v.plan.markdown) : null, v.plan && isNum(v.plan.interval_s) ? h("p", {}, "Schedule: " + cadence(v.plan.interval_s)) : null, h("h4", {}, "Your call"), field("feedback", { multiline: true, placeholder: "Feedback, or leave blank and press Go", "data-omnigent-requires": "action" }), h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); const params = { queue_id: c.id }; if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision; if (text) params.note = text; return request("go", "start_queue", params, () => addFeedback(c, text || "Go", "go", "feedback"), binding("go", c)); } }, "Go: start the burndown"), h("button", { type: "button", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); if (text) return request("rev", "revise_plan", { queue_id: c.id, plan_revision: v.plan && v.plan.revision, feedback: text }, () => addFeedback(c, text, "feedback", "feedback"), binding("rev", c)); } }, "Revise plan"), discardControl(c, pending))));
@@ -688,7 +708,7 @@ const PAGE_SCRIPT = `
       const conversation = conversationCard(h, ui.open, scheduleRender, rel, c.id, v.feedback || [], false); if (conversation) out.push(conversation);
     }
     root.replaceChildren(...out.filter(Boolean));
-    if (focus) { const node = document.getElementById(focus.id); if (node && !node.disabled) { node.focus(); try { if (focus.start != null) node.setSelectionRange(focus.start, focus.end); } catch (_) {} } }
+    if (focus) { const node = document.getElementById(focus.id); if (node && !node.disabled && node.getAttribute("data-question-key") === focus.questionKey) { node.focus(); try { if (focus.start != null) node.setSelectionRange(focus.start, focus.end); } catch (_) {} } }
   }
   render();
 })();
@@ -696,12 +716,20 @@ const PAGE_SCRIPT = `
 
 export const BUG_BURNDOWN_HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Bug burndown</title><style>${STYLE}</style></head><body><div class="topbar"><h1 class="row" style="gap:6px"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 9h8v5a4 4 0 0 1-8 0V9Zm1-3 1 3m5-3-1 3M5 10h3m8 0h3M5 15h3m8 0h3M12 9v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>Bug burndown</h1><span id="crumb" class="crumb">Reproduce bugs and bring fixes to review</span><span class="spacer"></span><span id="conn" class="sub" role="status"></span><span id="needs-top"></span></div><main id="main"><p>Connecting…</p></main><script>${PAGE_SCRIPT}</script></body></html>`;
 
+const FINISHED_ISSUE_ANSWER_GUARD =
+  "If the task has issue_id, re-read that issue before accepting or relaying an answer; if it is missing or its stage is done or skipped, refuse without doing any work and report done with a short explanation. Queue-level tasks without issue_id remain answerable.";
+
+const PLANNING_STAGE_GUARD =
+  "Before changing anything, read the queue and require its stage to be new, evaluating, planned or not_feasible. Otherwise refuse without changes and report done with a short summary that planning is no longer available after the queue starts. After any conditional-write conflict, reread and repeat all identity, stage and plan-revision checks before retrying.";
+
 export const BUG_BURNDOWN_GUIDE = [
   "# Bug burndown",
   "",
   "Drain one issue-tracker query in this space. Suggest a repository and label or filter from recent sessions, or use a query the person names. Before Go investigate only read-only; do not change code, issues or shared systems.",
   "",
   "## Discover, check and plan",
+  "",
+  PLANNING_STAGE_GUARD,
   "",
   "Scan recent session titles and short histories; write up to five distinct repository and label/filter pairs to `suggestions`, each with `title`, `description`, `query` (repository and filter), and `status: open`, plus evidence. Ask for missing information instead of guessing. For the selected queue check that the issue tracker is readable using connected tools and MCP servers, the repository is available, its test command runs, and a sample matching issue has enough detail to attempt reproduction. Running the existing test command in a disposable local environment is allowed; make no tracked or shared changes. Record structured `feasibility.check_details` entries with `label`, `status` (pass, warn or fail) and a concise `note`; retain `checks` for legacy text-only checks. If a required check fails set stage `not_feasible`, explain blockers and ask for input; otherwise save `query` and feasibility and draft a plan with query, priority order, parallelism, cadence (default 86400 seconds, minimum 120), test command and what counts as a behavior change. Bump plan.revision and set `planned`. Accept feedback before Go.",
   "",
@@ -715,7 +743,7 @@ export const BUG_BURNDOWN_GUIDE = [
   "",
   "## Loop and approval",
   "",
-  "The loop reads the matching issues in priority order, deduplicates by reference and respects the approved parallelism. Make one bounded `issues` record per issue. Set `open` true for queued, reproducing, cannot_reproduce, test_written, fixing, pr_open, in_review and merge_ready; set it false for done or skipped in the same conditional write as the stage. The open cap is 40. Before adding, trim or delete old finished issues and their finished tasks; never delete open work or unanswered tasks. Keep at most 200 issues total, 200 tasks total and 100 suggestions total (at most 30 open); trim oldest finished records as needed. Keep each record within 26,624 compact UTF-8 JSON bytes, tasks under 20,480 before a response, and 50 feedback entries. Use UTC timestamps and if_version, reread on conflicts.",
+  "The loop reads the matching issues in priority order, deduplicates by reference and respects the approved parallelism. Make one bounded `issues` record per issue. Set `open` true for queued, reproducing, cannot_reproduce, test_written, fixing, pr_open, in_review and merge_ready; set it false for done or skipped in the same conditional write as the stage. The open cap is 40. Before adding, trim or delete old finished issues and their finished tasks; never delete open work or unanswered tasks. Keep at most 200 issues total, 200 tasks total and 100 suggestions total (at most 30 open); trim oldest finished records as needed. Keep every record within 7,168 compact UTF-8 JSON bytes, leaving guard space for 200 unique issue entries and pending-operation metadata. Keep tasks under 5,120 bytes before a response and retain at most 50 feedback entries. Use UTC timestamps and if_version, reread on conflicts.",
   "",
   "For each issue reproduce locally, record concise reproduction notes, write a failing regression test and record its path, then implement and verify the fix. When reproduction fails, set cannot_reproduce and create a needs_input task with options such as 'more detail: ...', 'skip', or 'close as not reproducible'. Closing or commenting on an issue is outward-facing: draft the exact text and wait for approval before posting; never close without explicit approval. If a fix changes behavior according to the plan, set behavior_change and create a needs_approval task for the proposed approach before implementing it. Do not claim a failing test was observed without running it.",
   "",
@@ -727,6 +755,7 @@ export const BUG_BURNDOWN_GUIDE = [
     preStartAnswer:
       "Before Go require a matching nonempty answer_id and incorporate it in the plan or evaluation. ",
   }),
+  FINISHED_ISSUE_ANSWER_GUARD,
   "Re-read the queue before acting: if Go set an owner, use the owner/loop path. After Go relay task ID, answer, asked_at, question and answer_id via sys_session_send to this session's loop, which rechecks identity and the first answer and relays only to its direct worker. Never send directly to a grandchild.",
   "",
   ...workingInParallelGuide({
@@ -818,7 +847,9 @@ export const BUG_BURNDOWN_REVISION: CreateSpaceRevisionRequest = {
     {
       name: "evaluate_queue",
       description:
-        "Refuse if params.queue_id is not the current queue. Check the selected queue read-only: connected tracker tools and MCPs, query access, repository, runnable test command, and whether a sample issue has sufficient reproduction details. Write feasibility and a revised plan with query, priorities, parallelism, cadence and behavior-change rule, or not_feasible with blockers. Honor params.context. Ignore request_id; it identifies this request.",
+        "Refuse if params.queue_id is not the current queue. " +
+        PLANNING_STAGE_GUARD +
+        " Check the selected queue read-only: connected tracker tools and MCPs, query access, repository, runnable test command, and whether a sample issue has sufficient reproduction details. Write feasibility and a revised plan with query, priorities, parallelism, cadence and behavior-change rule, or not_feasible with blockers. Honor params.context. Ignore request_id; it identifies this request.",
       params: {
         type: "object",
         additionalProperties: false,
@@ -829,7 +860,9 @@ export const BUG_BURNDOWN_REVISION: CreateSpaceRevisionRequest = {
     {
       name: "revise_plan",
       description:
-        "Refuse if params.queue_id or plan_revision does not match the current queue and plan. Revise the queue plan from params.feedback. Increment its revision and keep planned, or set not_feasible with blockers. Do not start work. Ignore request_id.",
+        "Refuse if params.queue_id or plan_revision does not match the current queue and plan. " +
+        PLANNING_STAGE_GUARD +
+        " Require the queue to remain planned before revising. Revise the queue plan from params.feedback. Increment its revision and keep planned, or set not_feasible with blockers. Do not start work. Ignore request_id.",
       params: {
         type: "object",
         additionalProperties: false,
@@ -845,7 +878,7 @@ export const BUG_BURNDOWN_REVISION: CreateSpaceRevisionRequest = {
     {
       name: "start_queue",
       description:
-        "The person said Go. Refuse if params.queue_id or plan_revision does not match the current queue and plan. Verify ownership or adopt a copy as the guide says. Conditionally claim owner_session_id and owner_space_id, set draining, create this session's child loop and set this session's queue and hourly stall timers. Go does not approve merges, outward issue comments or behavior changes. Pushing and opening PRs are allowed. Ignore request_id.",
+        "The person said Go. Refuse if params.queue_id or plan_revision does not match the current queue and plan, or if its stage is no longer planned; after a conditional-write conflict reread and repeat these checks. Verify ownership or adopt a copy as the guide says. Conditionally claim owner_session_id and owner_space_id, set draining, create this session's child loop and set this session's queue and hourly stall timers. Go does not approve merges, outward issue comments or behavior changes. Pushing and opening PRs are allowed. Ignore request_id.",
       params: {
         type: "object",
         additionalProperties: false,
@@ -883,7 +916,8 @@ export const BUG_BURNDOWN_REVISION: CreateSpaceRevisionRequest = {
     {
       name: "respond_to_task",
       description:
-        "Adopt copies and verify ownership as the guide says. For pre-start tasks with no owner this session handles answers itself. Check asked_at, question digest and authoritative first response, writing conditionally with if_version and requiring the matching nonempty answer_id. Re-read the queue; if Go occurred use the owner/loop path. The owner sends the answer to its child loop, which rechecks and relays to its direct worker. On ownership refusal remove only a matching answer_id. A repeated answer after the task moved on is a no-op. Never post comments or merge without explicit approval.",
+        FINISHED_ISSUE_ANSWER_GUARD +
+        " Adopt copies and verify ownership as the guide says. For pre-start tasks with no owner this session handles answers itself. Check asked_at, question digest and authoritative first response, writing conditionally with if_version and requiring the matching nonempty answer_id. Re-read the queue; if Go occurred use the owner/loop path. The owner sends the answer to its child loop, which rechecks and relays to its direct worker. On ownership refusal remove only a matching answer_id. A repeated answer after the task moved on is a no-op. Never post comments or merge without explicit approval.",
       params: {
         type: "object",
         additionalProperties: false,

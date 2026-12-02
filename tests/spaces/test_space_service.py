@@ -6,6 +6,7 @@ import contextlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -745,6 +746,175 @@ def test_a_unique_rule_refuses_duplicates_and_frees_a_deleted_value(spaces: Fixt
         value={"title": "Ship", "column": "doing"},
         operation_id="c-b2",
     )
+
+
+def test_bug_burndown_rule_guard_accepts_budgeted_records(spaces: Fixture) -> None:
+    # The TypeScript contract test compares this fixture to the template's actual rules.
+    fixture = json.loads((Path(__file__).parent / "bug_burndown_guard_rules.json").read_text())
+    collections = fixture["collections"]
+    rules = fixture["constraints"]
+    service = SpaceService(spaces.store, spaces.access, SpaceViewer("😀" * 256))
+    app = service.create("Synthetic bug queue")
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": collections,
+            "constraints": rules,
+        },
+    )
+    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+
+    def size(value: object) -> int:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+    queue_id = "q" * 64
+    queue = rpc(
+        service,
+        app,
+        "create",
+        collection="queues",
+        id=queue_id,
+        value={"title": "Bugs", "stage": "planned"},
+        operation_id="q" * 128,
+    )
+    # Fill the unique index with maximum-length record IDs, not typical shorter IDs.
+    for number in range(199):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="issues",
+            id=f"i{number:063d}",
+            value={
+                "queue_id": queue_id,
+                "reference": f"issue-{number:03d}",
+                "title": "Bug",
+                "stage": "done",
+                "open": False,
+            },
+            operation_id=f"{'i' * 125}{number:03d}",
+        )
+    issue_id = f"i{199:063d}"
+    issue = {
+        "queue_id": queue_id,
+        "reference": "issue-199",
+        "title": "Bug",
+        "stage": "done",
+        "open": False,
+        "reproduction": "😀" * 1600,
+        "pr_url": "",
+    }
+    issue["pr_url"] = "x" * (7168 - size(issue))
+    assert size(issue) == 7168 and len(issue["pr_url"]) <= 1000
+    created = rpc(
+        service,
+        app,
+        "create",
+        collection="issues",
+        id=issue_id,
+        value=issue,
+        operation_id="i" * 128,
+    )
+    assert created["value"] == issue
+    # Replacing a unique key at capacity still leaves room for the whole record.
+    renamed = {**issue, "reference": "issue-200"}
+    assert size(renamed) == 7168
+    assert (
+        rpc(
+            service,
+            app,
+            "replace",
+            collection="issues",
+            id=issue_id,
+            value=renamed,
+            if_version=created["version"],
+            operation_id="r" * 128,
+        )["value"]
+        == renamed
+    )
+
+    value = {
+        "title": "Bugs",
+        "stage": "planned",
+        "feedback": [{"text": "😀" * 1000}, {"text": ""}],
+    }
+    value["feedback"][-1]["text"] = "x" * (7168 - size(value))
+    assert size(value) == 7168 and len(value["feedback"][-1]["text"]) <= 4000
+    updated = rpc(
+        service,
+        app,
+        "replace",
+        collection="queues",
+        id=queue_id,
+        value=value,
+        if_version=queue["version"],
+        operation_id="u" * 128,
+    )
+    assert updated["value"] == value
+
+    task = {
+        "queue_id": queue_id,
+        "issue_id": issue_id,
+        "title": "Question",
+        "status": "needs_input",
+        "detail": "😀" * 1000,
+        "ask": "",
+    }
+    task["ask"] = "x" * (7168 - size(task))
+    assert size(task) == 7168 and len(task["ask"]) <= 4000
+    saved = rpc(
+        service,
+        app,
+        "create",
+        collection="tasks",
+        id="t" * 64,
+        value=task,
+        operation_id="t" * 128,
+    )
+    assert saved["value"] == task
+    answered = {
+        **task,
+        "ask": "",
+        "response": {"decision": "answer", "text": "Continue", "answer_id": "a" * 100},
+    }
+    answered["ask"] = "y" * (7168 - size(answered))
+    assert size(answered) == 7168 and len(answered["ask"]) <= 4000
+    assert (
+        rpc(
+            service,
+            app,
+            "replace",
+            collection="tasks",
+            id="t" * 64,
+            value=answered,
+            if_version=saved["version"],
+            operation_id="a" * 128,
+        )["value"]
+        == answered
+    )
+
+    # The old 26 KiB budget did not leave room for the populated index.
+    oversized = {
+        "title": "Bugs",
+        "stage": "planned",
+        "feedback": [{"text": "😀" * 1000} for _ in range(6)] + [{"text": ""}],
+    }
+    oversized["feedback"][-1]["text"] = "x" * (26624 - size(oversized))
+    assert size(oversized) == 26624 and len(oversized["feedback"][-1]["text"]) <= 4000
+    with pytest.raises(CapacityExceeded, match="too large"):
+        rpc(
+            service,
+            app,
+            "replace",
+            collection="queues",
+            id=queue_id,
+            value=oversized,
+            if_version=updated["version"],
+            operation_id="o" * 128,
+        )
 
 
 def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> None:
