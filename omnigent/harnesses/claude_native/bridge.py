@@ -411,6 +411,9 @@ _COMPOSER_KILL_TO_LINE_START = "\x1b[117;5u"
 _COMPOSER_CLEAR_MAX_ROUNDS = 3
 # Footer rows Claude Code draws under the input box (mode hints, status line).
 _SCROLLED_DRAFT_MAX_FOOTER_ROWS = 4
+# Claude Code's opening rule over a draft taller than its input box, which counts
+# the rows scrolled out of view above it, e.g. "─── ↑ 2 more ────".
+_SCROLLED_BOX_RULE = re.compile(r"↑\s*\d+\s+more")
 # How long to wait for the pasted draft to visibly land in Claude's
 # input box before sending the submit Enter. Claude Code coalesces
 # rapid stdin bursts into a paste, so an Enter sent while the TUI is
@@ -7495,6 +7498,9 @@ def _composer_box(pane: str) -> _ComposerBox | None:
         first = _first_non_blank(lines, rules[-2] + 1, rules[-1])
         if first < rules[-1] and lines[first].strip()[:1] in _COMPOSER_MODE_GLYPHS:
             return _ComposerBox(lines[first : rules[-1]], framed=True)
+        if first < rules[-1] and _SCROLLED_BOX_RULE.search(lines[rules[-2]]):
+            # The box shows only its last rows; the glyph row is among the hidden ones.
+            return _ComposerBox(lines[first : rules[-1]], framed=False)
     first = _first_non_blank(lines, rules[-1] + 1, len(lines))
     if first < len(lines) and lines[first].strip()[:1] in _COMPOSER_MODE_GLYPHS:
         return _ComposerBox(lines[first:], framed=False)
@@ -7893,6 +7899,9 @@ def _draft_in_input_box(pane: str, needle: str, *, tail_needle: str = "") -> boo
     elif first_row.startswith(_SHELL_MODE_GLYPH):
         tail = "\n".join([first_row[len(_SHELL_MODE_GLYPH) :], *rows[1:]])
         needle = needle.removeprefix(_SHELL_MODE_GLYPH)
+    elif (scrolled := _scrolled_box_rows(pane)) is not None:
+        # A draft taller than the box: only its last rows, with the tail marker, show.
+        tail = "\n".join(scrolled)
     else:
         glyph_lines = [line for line in pane.splitlines() if _CLAUDE_PROMPT_GLYPH in line]
         if not glyph_lines:
@@ -7906,6 +7915,23 @@ def _draft_in_input_box(pane: str, needle: str, *, tail_needle: str = "") -> boo
         target and target in tail
         for target in (_comparable_draft_text(needle), _comparable_draft_text(tail_needle))
     )
+
+
+def _scrolled_box_rows(pane: str) -> list[str] | None:
+    """The visible rows of an input box whose draft scrolled its top out of view, or ``None``.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: The rows between the box's rules, e.g. ``["  step 9", "  step 10"]``.
+    """
+    lines = pane.splitlines()
+    rules = _composer_frame_rule_indices(lines)
+    if len(rules) < 2 or not _SCROLLED_BOX_RULE.search(lines[rules[-2]]):
+        return None
+    rows = lines[rules[-2] + 1 : rules[-1]]
+    first = next((row.strip() for row in rows if row.strip()), "")
+    if not first or first[:1] in _COMPOSER_MODE_GLYPHS:
+        return None
+    return rows
 
 
 def _comparable_draft_text(text: str) -> str:

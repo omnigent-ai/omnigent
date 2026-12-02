@@ -6332,6 +6332,61 @@ def test_paste_into_a_resuming_tui_waits_for_the_composer_before_any_enter(
     assert tui["pane"] == _composer_pane(), "The message was left unsent in the input box."
 
 
+def test_a_message_pasted_while_claude_works_is_queued_with_one_enter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A message arriving mid-turn lands in the busy TUI's box, scrolled past its first rows.
+
+    Delivery has to recognise that box, press Enter once and see Claude queue the
+    message. Missing the box, it waited for a prompt the busy TUI never showed,
+    reported the message undelivered, and killed the pane Claude was working in.
+    """
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._CLAUDE_READY_POLL_INTERVAL_S", 0.01
+    )
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._SUBMIT_RETRY_INTERVAL_S", 0.02)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._PASTE_SETTLE_S", 0.0)
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(
+        bridge_dir,
+        socket_path=Path("/tmp/example/tmux.sock"),
+        tmux_target="claude:0.0",
+    )
+    working = "✻ Working… (12s · esc to interrupt)\n"
+    tui: dict[str, Any] = {"pane": working + _composer_pane(), "enters": 0}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """
+        Simulate Claude Code mid-turn: a pasted draft scrolls in its box, Enter queues it.
+
+        :param cmd: Argv list passed to subprocess.run.
+        :param kwargs: Subprocess kwargs (ignored).
+        :returns: Fake CompletedProcess; capture-pane returns the simulated pane.
+        """
+        del kwargs
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            tui["pane"] = _BUSY_SCROLLED_DRAFT_PANE + "\n"
+        if cmd[-1] == "Enter":
+            tui["enters"] += 1
+            tui["pane"] = working + _composer_pane(claude_native_bridge._QUEUED_MESSAGE_HINT)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message(
+        bridge_dir,
+        content="step 1 of the plan\nstep 2 of the plan\nstep 3 of the plan\n"
+        "step 4 of the plan\nand then run the tests.",
+    )
+
+    assert tui["enters"] == 1, "Claude queues the message on the first Enter."
+    assert claude_native_bridge._QUEUED_MESSAGE_HINT in tui["pane"]
+
+
 _SUBMITTED_ECHO = """\
 ❯ Task: ship the paste submit fix and verify
   Task: ship the paste submit fix and verify
@@ -10998,6 +11053,49 @@ def test_a_draft_scrolled_past_its_first_line_is_seen_by_its_end() -> None:
     assert claude_native_bridge._draft_in_input_box(pane, needle, tail_needle=tail_needle) is True
     empty_box = "\n".join([rule, "❯ ", rule])
     assert not claude_native_bridge._draft_in_input_box(empty_box, needle, tail_needle=tail_needle)
+
+
+# Claude Code working on a turn while a draft taller than its input box sits in it: the
+# opening rule counts the rows scrolled above view, the glyph row among them.
+_BUSY_SCROLLED_DRAFT_PANE = "\n".join(
+    [
+        "✻ Working… (37s · ↓ 1.3k tokens)",
+        "─── ↑ 2 more " + "─" * 40,
+        "  step 3 of the plan",
+        "  step 4 of the plan",
+        "  and then run the tests.",
+        "─" * 53,
+        "  Opus 5.5 │ xhigh │ ? for shortcuts",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)",
+    ]
+)
+
+
+def test_a_draft_below_a_rule_counting_hidden_rows_is_seen_by_its_end() -> None:
+    """
+    A box whose opening rule reads "↑ N more" shows only its last rows; no ``❯`` row shows.
+
+    Read as no box at all, a message pasted while Claude worked was never seen, so
+    delivery waited out its budget for a prompt and killed the busy pane.
+    """
+    content = "step 1 of the plan\nstep 2 of the plan\nstep 3 of the plan\n" + (
+        "step 4 of the plan\nand then run the tests."
+    )
+    needle = claude_native_bridge._submit_needle(content)
+    tail_needle = claude_native_bridge._submit_tail_needle(content)
+    pane = _BUSY_SCROLLED_DRAFT_PANE
+
+    assert claude_native_bridge._composer_box(pane) == claude_native_bridge._ComposerBox(
+        ["  step 3 of the plan", "  step 4 of the plan", "  and then run the tests."],
+        framed=False,
+    )
+    assert claude_native_bridge._draft_in_input_box(pane, needle, tail_needle=tail_needle)
+    other = claude_native_bridge._submit_tail_needle("x\nan entirely different message")
+    assert not claude_native_bridge._draft_in_input_box(pane, "x", tail_needle=other)
+    # Without the count the rule is an ordinary one, and its first row must carry the glyph.
+    plain = pane.replace("─── ↑ 2 more ", "─" * 13)
+    assert claude_native_bridge._composer_box(plain) is None
+    assert not claude_native_bridge._draft_in_input_box(plain, needle, tail_needle=tail_needle)
 
 
 @pytest.mark.parametrize(
