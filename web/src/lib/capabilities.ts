@@ -82,7 +82,7 @@ export type FeatureKey =
   | "workspace_sidebar_v2"
   | "sidebar_saved_views"
   | "floating_panes"
-  | "gadgets"
+  | "spaces"
   | "pull_requests_v2"
   | "shared_session_updates_socket";
 
@@ -392,23 +392,23 @@ export interface ServerInfo {
    */
   workflow_sharing?: boolean;
   /**
-   * The server keeps gadget grants (``/v1/gadgets/{id}/permissions``), so gadgets
+   * The server keeps space grants (``/v1/spaces/{id}/permissions``), so spaces
    * can be shared; absent on older servers and on stores without grants (off).
    */
-  gadget_sharing?: boolean;
-  /** The server makes copies of gadgets (``/v1/gadgets/{id}/copy``); absent on older servers (off). */
-  gadget_copy?: boolean;
-  /** Gadgets can be shared as templates (``/v1/gadgets/templates``); absent on older servers (off). */
-  gadget_templates?: boolean;
-  /** Share modes and template links (`/v1/gadgets/templates/<id>`); absent on older servers. */
-  gadget_template_links?: boolean;
+  space_sharing?: boolean;
+  /** The server makes copies of spaces (``/v1/spaces/{id}/copy``); absent on older servers (off). */
+  space_copy?: boolean;
+  /** Spaces can be shared as templates (``/v1/spaces/templates``); absent on older servers (off). */
+  space_templates?: boolean;
+  /** Share modes and template links (`/v1/spaces/templates/<id>`); absent on older servers. */
+  space_template_links?: boolean;
   /**
-   * The server lists the gadgets shared with the caller; when false, Shared with you holds the
+   * The server lists the spaces shared with the caller; when false, Shared with you holds the
    * ones they opened. Absent on older servers, which list them.
    */
-  gadget_shared_listing?: boolean;
-  /** Gadgets can be shared with the caller at all (Shared with you); absent on older servers. */
-  gadget_shared_list?: boolean;
+  space_shared_listing?: boolean;
+  /** Spaces can be shared with the caller at all (Shared with you); absent on older servers. */
+  space_shared_list?: boolean;
   /**
    * True when the server stores each user's session title instructions
    * (``/v1/settings/session-title-instructions``); absent on older servers (off).
@@ -843,12 +843,12 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           session_journal: data.session_journal === true,
           workflows: data.workflows === true,
           workflow_sharing: data.workflow_sharing === true,
-          gadget_sharing: data.gadget_sharing === true,
-          gadget_copy: data.gadget_copy === true,
-          gadget_templates: data.gadget_templates === true,
-          gadget_template_links: data.gadget_template_links === true,
-          gadget_shared_listing: data.gadget_shared_listing !== false,
-          gadget_shared_list: data.gadget_shared_list === true,
+          space_sharing: data.space_sharing === true,
+          space_copy: data.space_copy === true,
+          space_templates: data.space_templates === true,
+          space_template_links: data.space_template_links === true,
+          space_shared_listing: data.space_shared_listing !== false,
+          space_shared_list: data.space_shared_list === true,
           session_title_instructions: data.session_title_instructions === true,
           admin_view: data.admin_view === true,
           comment_anchor_metadata: data.comment_anchor_metadata === true,

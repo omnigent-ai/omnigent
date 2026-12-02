@@ -12,12 +12,12 @@ from playwright.sync_api import Page, expect
 from tests.e2e_ui.files._files_page import is_mac, open_workspace, seeded_workspace
 from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import _open_app
 
-_FILES = ("widgets/gadget.py", "widgets/gizmo.py", "README.md")
-# gadget.py's own line comes 40th, so opening its match at the top of the file would show.
+_FILES = ("widgets/space.py", "widgets/gizmo.py", "README.md")
+# space.py's own line comes 40th, so opening its match at the top of the file would show.
 _MATCH_LINE = 40
 _CONTENTS = {path: f"contents of {path}\n" for path in _FILES} | {
-    "widgets/gadget.py": "".join(f"filler {line}\n" for line in range(1, _MATCH_LINE))
-    + "contents of widgets/gadget.py\n"
+    "widgets/space.py": "".join(f"filler {line}\n" for line in range(1, _MATCH_LINE))
+    + "contents of widgets/space.py\n"
     + "".join(f"filler {line}\n" for line in range(_MATCH_LINE + 1, 80)),
 }
 
@@ -69,17 +69,17 @@ def test_go_to_file_opens_a_match_from_every_entry_point_and_lists_it_next_time(
     expect(button).to_be_enabled(timeout=30_000)
     button.click()
     expect(query).to_be_focused()
-    query.fill("gadget")
-    match = page.get_by_role("option", name=re.compile(r"gadget\.py"))
+    query.fill("space")
+    match = page.get_by_role("option", name=re.compile(r"space\.py"))
     expect(match).to_be_visible(timeout=15_000)
     expect(page.get_by_role("option", name=re.compile(r"gizmo\.py"))).to_have_count(0)
     # The finder marks where the typed text occurs.
-    expect(match.locator('mark[data-match-highlight="strong"]')).to_have_text(["gadget"])
+    expect(match.locator('mark[data-match-highlight="strong"]')).to_have_text(["space"])
     # The active match is previewed beside the list, from its first line.
     expect(page.get_by_test_id("go-to-file-preview")).to_contain_text("filler 1", timeout=15_000)
     query.press("Enter")
     expect(query).to_be_hidden()
-    expect(sidebar.get_by_role("tab", name=re.compile(r"^gadget\.py"))).to_have_attribute(
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^space\.py"))).to_have_attribute(
         "aria-selected", "true", timeout=15_000
     )
 
@@ -88,7 +88,7 @@ def test_go_to_file_opens_a_match_from_every_entry_point_and_lists_it_next_time(
     expect(query).to_be_focused()
     expect(query).to_have_value("")
     expect(page.get_by_text("Recently opened")).to_be_visible()
-    expect(page.get_by_role("option", name=re.compile(r"gadget\.py"))).to_be_visible()
+    expect(page.get_by_role("option", name=re.compile(r"space\.py"))).to_be_visible()
     page.keyboard.press(_go_to_file_chord(page))
     expect(query).to_be_hidden()
 
@@ -121,14 +121,12 @@ def test_text_search_finds_a_line_opens_it_there_and_hands_off_to_the_search_pag
     page.keyboard.press(_go_to_file_chord(page))
     files_query = page.get_by_role("combobox", name="Go to a file")
     expect(files_query).to_be_focused(timeout=15_000)
-    files_query.fill("gadget")
-    expect(page.get_by_role("option", name=re.compile(r"gadget\.py"))).to_be_visible(
-        timeout=15_000
-    )
+    files_query.fill("space")
+    expect(page.get_by_role("option", name=re.compile(r"space\.py"))).to_be_visible(timeout=15_000)
     page.get_by_role("tab", name=re.compile("Text")).click()
     expect(query).to_be_focused()
-    expect(query).to_have_value("gadget")
-    expect(page.get_by_role("group", name="widgets/gadget.py")).to_be_visible(timeout=15_000)
+    expect(query).to_have_value("space")
+    expect(page.get_by_role("group", name="widgets/space.py")).to_be_visible(timeout=15_000)
     page.keyboard.press("Escape")
     expect(query).to_be_hidden()
 
@@ -137,24 +135,24 @@ def test_text_search_finds_a_line_opens_it_there_and_hands_off_to_the_search_pag
     expect(page.get_by_role("tab", name=re.compile("Text"))).to_have_attribute(
         "aria-selected", "true"
     )
-    query.fill("contents of widgets/gadget")
+    query.fill("contents of widgets/space")
     # Playwright can't carry a "/" inside a role name's pattern, so match the file's name.
-    line = page.get_by_role("option", name=re.compile(r"gadget\.py"))
+    line = page.get_by_role("option", name=re.compile(r"space\.py"))
     expect(line).to_be_visible(timeout=15_000)
     # The line is listed under its file and previewed at its line.
-    expect(page.get_by_role("group", name="widgets/gadget.py")).to_be_visible()
+    expect(page.get_by_role("group", name="widgets/space.py")).to_be_visible()
     expect(page.get_by_test_id("go-to-file-preview")).to_contain_text(
         f"Line {_MATCH_LINE}", timeout=15_000
     )
     query.press("Enter")
     expect(query).to_be_hidden()
-    expect(sidebar.get_by_role("tab", name=re.compile(r"^gadget\.py"))).to_have_attribute(
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^space\.py"))).to_have_attribute(
         "aria-selected", "true", timeout=15_000
     )
     # The file opens with the cursor on the matched line, not at the top.
     editor = sidebar.locator('[data-testid="workspace-files-place"]:visible .cm-editor')
     expect(editor.locator(".cm-activeLine")).to_have_text(
-        "contents of widgets/gadget.py", timeout=15_000
+        "contents of widgets/space.py", timeout=15_000
     )
 
     # Open in Search hands the search and its lines to the Search page.

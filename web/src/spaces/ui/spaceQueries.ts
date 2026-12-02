@@ -1,0 +1,241 @@
+// Query hooks for spaces: the viewer's list, those shared with them, one space, the viewer's
+// shelf (pinned spaces) and the spaces each session shows in its side panel. The sidebar,
+// every session's side panel and the space pages share these caches.
+import { useEffect } from "react";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { ApiError } from "@/lib/sessionsApi";
+import {
+  type Space,
+  type SpaceShelf,
+  copySpace,
+  deleteSpace,
+  getSessionSpaces,
+  getSpace,
+  getSpaceShelf,
+  linkSpaceToSession,
+  listSharedSpaces,
+  listSpaces,
+  pinSpace,
+  renameSpace,
+} from "@/spaces/api/spaceApi";
+import { onSessionSpacesChanged } from "@/spaces/host/spaceSession";
+
+export const SPACES_KEY = ["spaces"] as const;
+export const SPACE_LIST_KEY = [...SPACES_KEY, "list"] as const;
+export const SHARED_SPACES_KEY = [...SPACES_KEY, "shared"] as const;
+export const SPACE_SHELF_KEY = [...SPACES_KEY, "shelf"] as const;
+
+export function spaceKey(spaceId: string) {
+  return [...SPACES_KEY, "space", spaceId] as const;
+}
+
+export function sessionSpacesKey(sessionId: string) {
+  return [...SPACES_KEY, "session", sessionId] as const;
+}
+
+// An agent can add a space to its session while the side panel is open.
+const SESSION_SPACES_POLL_MS = 30_000;
+// How often an open space checks that the viewer can still open it, and at what access.
+const SPACE_POLL_MS = 30_000;
+const MAX_RETRIES = 3;
+
+/** Retries a failed space fetch, except when the space is gone, which another try won't fix. */
+function retrySpaceQuery(failureCount: number, error: unknown): boolean {
+  return failureCount < MAX_RETRIES && !isSpaceUnavailable(error);
+}
+
+/**
+ * Whether a space request failed because the viewer can't open the space: it was deleted, or
+ * it is no longer shared with them. The server answers both with 404, so they can't be told apart.
+ */
+export function isSpaceUnavailable(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 404 || error.status === 403);
+}
+
+/** Whether the server has spaces. */
+export function useSpacesEnabled(): boolean {
+  return isFeatureEnabled(useServerInfo(), "spaces");
+}
+
+/** The spaces the viewer owns. */
+export function useSpaces() {
+  return useQuery({
+    queryKey: SPACE_LIST_KEY,
+    queryFn: ({ signal }) => listSpaces(signal),
+  });
+}
+
+/** Spaces other people share with the viewer or their groups. */
+export function useSharedSpaces(enabled = true) {
+  return useQuery({
+    queryKey: SHARED_SPACES_KEY,
+    queryFn: ({ signal }) => listSharedSpaces(signal),
+    enabled,
+  });
+}
+
+/**
+ * One space. An open one checks again on focus and every so often, so a change to the viewer's
+ * access (or the space's deletion) reaches the view.
+ */
+export function useSpace(spaceId: string | null, { watch = false }: { watch?: boolean } = {}) {
+  return useQuery({
+    queryKey: spaceKey(spaceId ?? ""),
+    queryFn: ({ signal }) => getSpace(spaceId!, signal),
+    enabled: spaceId !== null,
+    retry: retrySpaceQuery,
+    refetchOnWindowFocus: watch,
+    refetchInterval: watch ? SPACE_POLL_MS : false,
+  });
+}
+
+/** The viewer's shelf, while spaces are on. */
+export function useSpaceShelf() {
+  const enabled = useSpacesEnabled();
+  return useQuery({
+    queryKey: SPACE_SHELF_KEY,
+    queryFn: ({ signal }) => getSpaceShelf(signal),
+    enabled,
+    staleTime: 30_000,
+  });
+}
+
+/**
+ * The spaces shown beside a session (undefined until loaded or while spaces are off), and
+ * whether the first answer is in: a panel waits for it before deciding a saved tab is gone.
+ */
+export function useSessionSpacesQuery(
+  sessionId: string,
+  enabled = true,
+): { spaces: Space[] | undefined; settled: boolean } {
+  const spacesEnabled = useSpacesEnabled();
+  const on = spacesEnabled && enabled;
+  const { data, isPending } = useQuery({
+    queryKey: sessionSpacesKey(sessionId),
+    queryFn: ({ signal }) => getSessionSpaces(sessionId, signal),
+    enabled: on,
+    refetchInterval: SESSION_SPACES_POLL_MS,
+    // Back on the page, the tabs catch up with changes made elsewhere (a rename, a lost share).
+    refetchOnWindowFocus: true,
+    staleTime: 10_000,
+  });
+  return { spaces: on ? data : undefined, settled: !on || !isPending };
+}
+
+/** The spaces shown beside a session; undefined until loaded or while spaces are off. */
+export function useSessionSpaces(sessionId: string, enabled = true): Space[] | undefined {
+  return useSessionSpacesQuery(sessionId, enabled).spaces;
+}
+
+/**
+ * Keeps the side panels' caches current when space code links a space to a session, so its
+ * tab shows without waiting for the next poll.
+ */
+export function useLinkedSpacesSync(): void {
+  const queryClient = useQueryClient();
+  useEffect(
+    () =>
+      onSessionSpacesChanged((sessionId, spaces) =>
+        queryClient.setQueryData(sessionSpacesKey(sessionId), spaces),
+      ),
+    [queryClient],
+  );
+}
+
+/** Replaces a space wherever it is cached, for example after a rename. */
+export function updateCachedSpace(queryClient: QueryClient, space: Space): void {
+  const replace = (items: Space[] | undefined) =>
+    items?.map((item) => (item.id === space.id ? { ...item, ...space } : item));
+  queryClient.setQueryData(spaceKey(space.id), space);
+  queryClient.setQueryData<Space[]>(SPACE_LIST_KEY, replace);
+  queryClient.setQueriesData<Space[]>({ queryKey: [...SPACES_KEY, "session"] }, replace);
+  queryClient.setQueryData<SpaceShelf>(SPACE_SHELF_KEY, (shelf) =>
+    shelf
+      ? {
+          ...shelf,
+          pinned: shelf.pinned.map((pin) =>
+            pin.id === space.id ? { ...pin, name: space.name } : pin,
+          ),
+        }
+      : shelf,
+  );
+}
+
+/** Marks every space cache stale, after a change the caches can't patch (sharing, delete). */
+export function invalidateSpaces(queryClient: QueryClient): void {
+  void queryClient.invalidateQueries({ queryKey: SPACES_KEY });
+}
+
+export function usePinSpace() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ spaceId, pinned }: { spaceId: string; pinned: boolean }) =>
+      pinSpace(spaceId, pinned),
+    onSuccess: (shelf) => queryClient.setQueryData(SPACE_SHELF_KEY, shelf),
+  });
+}
+
+/** Shows a space beside a session, or stops showing it there. */
+export function useShowSpaceInSession() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      spaceId,
+      sessionId,
+      shown,
+    }: {
+      spaceId: string;
+      sessionId: string;
+      shown: boolean;
+    }) => linkSpaceToSession(spaceId, sessionId, shown),
+    onSuccess: (spaces, { sessionId }) =>
+      queryClient.setQueryData(sessionSpacesKey(sessionId), spaces),
+  });
+}
+
+export function useRenameSpace() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ spaceId, name }: { spaceId: string; name: string }) =>
+      renameSpace(spaceId, name),
+    onSuccess: (space) => updateCachedSpace(queryClient, space),
+  });
+}
+
+/** Makes a copy the viewer owns, and lists it with their spaces. */
+export function useCopySpace() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      spaceId,
+      name,
+      includeData,
+    }: {
+      spaceId: string;
+      name?: string;
+      includeData: boolean;
+    }) => copySpace(spaceId, { name, includeData }),
+    onSuccess: (space) => {
+      updateCachedSpace(queryClient, space);
+      invalidateSpaces(queryClient);
+    },
+  });
+}
+
+/** Deletes a space for everyone, and drops it from every cache. */
+export function useDeleteSpace() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (spaceId: string) => deleteSpace(spaceId),
+    onSuccess: (_result, spaceId) => {
+      const without = (items: Space[] | undefined) => items?.filter((item) => item.id !== spaceId);
+      queryClient.setQueryData<Space[]>(SPACE_LIST_KEY, without);
+      queryClient.setQueriesData<Space[]>({ queryKey: [...SPACES_KEY, "session"] }, without);
+      queryClient.removeQueries({ queryKey: spaceKey(spaceId) });
+      invalidateSpaces(queryClient);
+    },
+  });
+}

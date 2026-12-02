@@ -1,0 +1,250 @@
+// Requests to show a space in a session's side panel, and whether the space beside New session
+// fills the screen. Space code that runs outside the panel (a space link, a pinned row, a quote
+// sent to the composer) asks here; the session's panel takes the request once it shows.
+import { create } from "zustand";
+
+export interface SpaceRailRequest {
+  conversationId: string;
+  /** The side panel tab, for example `space:<id>`. */
+  key: string;
+  maximize: boolean;
+  keepSidebar: boolean;
+}
+
+interface SpaceRailState {
+  requested: SpaceRailRequest | null;
+  /** A request to take a session's space tab out of full screen. */
+  exitFullScreen: { conversationId: string } | null;
+  /** Whether the space beside New session fills the screen. */
+  newSessionMaximized: boolean;
+  /** The space filling the screen now, in a session's side panel or beside New session. */
+  fullScreenSpaceId: string | null;
+  /** Opens the Create session menu once it mounts, before a session exists. */
+  createSessionMenuRequested: boolean;
+  /**
+   * Text space code put in New session's composer for that menu's Create session to send,
+   * with the space it came from. Full screen hides the composer, so the menu shows it for the
+   * viewer to read first.
+   */
+  createSessionReview: SpacePromptReview | null;
+  /**
+   * The space whose Create session menu is showing {@link createSessionReview} now. New
+   * session leaves out its own copy of the draft only for that menu, so switching to another
+   * space can't hide a message the first one wrote.
+   */
+  createSessionReviewShownFor: string | null;
+  /**
+   * How many times a frame of each space has connected, and how many sessions started beside
+   * each full screen space failed to show it. The space beside New session covers the session
+   * it started until that session's own frame connects, or its start fails.
+   */
+  frameConnections: Record<string, number>;
+  failedStarts: Record<string, number>;
+  /**
+   * A space a session's URL names to fill the screen that the session's panel can't show (it
+   * isn't linked there, or spaces are off): the session shows instead.
+   */
+  fullScreenUnavailable: { conversationId: string; spaceId: string } | null;
+  /**
+   * The session a full screen space still covers while the session it started takes over:
+   * after the move to the new session's page and before the session shows the space itself.
+   */
+  handoffCover: string | null;
+}
+
+/** A message space code wrote for a new session, and the space it came from. */
+export interface SpacePromptReview {
+  prompt: string;
+  spaceId: string;
+  spaceName: string;
+}
+
+export const useSpaceRailRequest = create<SpaceRailState>(() => ({
+  requested: null,
+  exitFullScreen: null,
+  newSessionMaximized: false,
+  fullScreenSpaceId: null,
+  createSessionMenuRequested: false,
+  createSessionReview: null,
+  createSessionReviewShownFor: null,
+  frameConnections: {},
+  failedStarts: {},
+  fullScreenUnavailable: null,
+  handoffCover: null,
+}));
+
+/**
+ * The query parameter naming the space that fills the screen, on a session's page or New
+ * session's. It makes the view a link: reloading, sharing or going Forward to it opens the space
+ * full screen again.
+ */
+export const SPACE_FULL_SCREEN_PARAM = "space";
+
+/** `path` with `spaceId` filling the screen, keeping its other query parameters. */
+export function withSpaceFullScreen(path: string, spaceId: string): string {
+  const hashAt = path.indexOf("#");
+  const hash = hashAt < 0 ? "" : path.slice(hashAt);
+  const withoutHash = hashAt < 0 ? path : path.slice(0, hashAt);
+  const queryAt = withoutHash.indexOf("?");
+  const pathname = queryAt < 0 ? withoutHash : withoutHash.slice(0, queryAt);
+  const params = new URLSearchParams(queryAt < 0 ? "" : withoutHash.slice(queryAt + 1));
+  params.set(SPACE_FULL_SCREEN_PARAM, spaceId);
+  return `${pathname}?${params.toString()}${hash}`;
+}
+
+/** Tells the sidebar which space fills the screen, or that none does. */
+export function setFullScreenSpace(spaceId: string | null): void {
+  if (useSpaceRailRequest.getState().fullScreenSpaceId !== spaceId)
+    useSpaceRailRequest.setState({ fullScreenSpaceId: spaceId });
+}
+
+/**
+ * Shows the tab `key` in the side panel of `conversationId`, opening the panel, and in full
+ * screen with `maximize`, where the panel shows only that tab; `keepSidebar` leaves the sidebar
+ * open then. A request made before navigating to the session waits until its panel shows the tab.
+ */
+export function requestSpaceRailTab(
+  conversationId: string,
+  key: string,
+  { maximize = false, keepSidebar = false }: { maximize?: boolean; keepSidebar?: boolean } = {},
+): void {
+  useSpaceRailRequest.setState({ requested: { conversationId, key, maximize, keepSidebar } });
+}
+
+/**
+ * Takes the space out of full screen so the conversation shows: in the side panel of
+ * `conversationId`, or beside New session for null.
+ */
+export function exitSpaceRailFullScreen(conversationId: string | null): void {
+  if (conversationId === null) useSpaceRailRequest.setState({ newSessionMaximized: false });
+  else useSpaceRailRequest.setState({ exitFullScreen: { conversationId } });
+}
+
+/** Whether the space beside New session fills the screen. */
+export function setSpaceNewSessionTabMaximized(maximized: boolean): void {
+  useSpaceRailRequest.setState({ newSessionMaximized: maximized });
+}
+
+/**
+ * Whether the space `spaceId` fills the screen now: in a session's side panel, or beside New
+ * session, where the full screen space is the only one showing.
+ */
+export function spaceFillsScreen(spaceId: string): boolean {
+  const state = useSpaceRailRequest.getState();
+  return state.fullScreenSpaceId === spaceId || state.newSessionMaximized;
+}
+
+/**
+ * Opens the Create session menu beside the full screen space that has no session yet. With
+ * `review`, the menu shows the message space code wrote for the session before Create session
+ * can send it.
+ */
+export function requestSpaceCreateSessionMenu(review: SpacePromptReview | null = null): void {
+  useSpaceRailRequest.setState({ createSessionMenuRequested: true, createSessionReview: review });
+}
+
+/** Forgets the message the Create session menu was showing, once its session exists. */
+export function clearSpaceCreateSessionReview(): void {
+  if (useSpaceRailRequest.getState().createSessionReview === null) return;
+  useSpaceRailRequest.setState({ createSessionReview: null });
+}
+
+/** Notes that *spaceId*'s Create session menu shows the message space code wrote. */
+export function noteSpaceCreateSessionReviewShown(spaceId: string): void {
+  if (useSpaceRailRequest.getState().createSessionReviewShownFor === spaceId) return;
+  useSpaceRailRequest.setState({ createSessionReviewShownFor: spaceId });
+}
+
+/** Notes that *spaceId*'s menu no longer shows it; another space's note is left alone. */
+export function forgetSpaceCreateSessionReviewShown(spaceId: string): void {
+  if (useSpaceRailRequest.getState().createSessionReviewShownFor !== spaceId) return;
+  useSpaceRailRequest.setState({ createSessionReviewShownFor: null });
+}
+
+/** Takes a request to open the Create session menu; true when there was one. */
+export function takeSpaceCreateSessionMenuRequest(): boolean {
+  if (!useSpaceRailRequest.getState().createSessionMenuRequested) return false;
+  useSpaceRailRequest.setState({ createSessionMenuRequested: false });
+  return true;
+}
+
+/** The count kept for `spaceId`; an ID such as "constructor" is as ordinary as any other. */
+export function spaceCount(counts: Record<string, number>, spaceId: string): number {
+  return Object.hasOwn(counts, spaceId) ? counts[spaceId] : 0;
+}
+
+/** Notes that a frame of `spaceId` connected to its space. */
+export function noteSpaceFrameConnected(spaceId: string): void {
+  useSpaceRailRequest.setState((state) => ({
+    frameConnections: {
+      ...state.frameConnections,
+      [spaceId]: spaceCount(state.frameConnections, spaceId) + 1,
+    },
+  }));
+}
+
+/** Notes that the session started beside `spaceId` couldn't show it. */
+export function noteSpaceStartFailed(spaceId: string): void {
+  useSpaceRailRequest.setState((state) => ({
+    failedStarts: {
+      ...state.failedStarts,
+      [spaceId]: spaceCount(state.failedStarts, spaceId) + 1,
+    },
+  }));
+}
+
+/** Notes which full screen space a session's URL names that its panel can't show, if any. */
+export function noteSpaceFullScreenUnavailable(
+  unavailable: { conversationId: string; spaceId: string } | null,
+): void {
+  const current = useSpaceRailRequest.getState().fullScreenUnavailable;
+  if (
+    current?.conversationId === unavailable?.conversationId &&
+    current?.spaceId === unavailable?.spaceId
+  )
+    return;
+  useSpaceRailRequest.setState({ fullScreenUnavailable: unavailable });
+}
+
+/**
+ * Whether a space fills the screen over `conversationId`, or is about to: its URL names one the
+ * panel hasn't shown or ruled out yet. Its new messages stay unread meanwhile.
+ */
+export function spaceCoversConversation(
+  state: SpaceRailState,
+  conversationId: string | undefined,
+  urlSpace: string | null,
+): boolean {
+  if (state.fullScreenSpaceId !== null) return true;
+  if (conversationId !== undefined && state.handoffCover === conversationId) return true;
+  if (conversationId === undefined || urlSpace === null) return false;
+  const unavailable = state.fullScreenUnavailable;
+  return !(unavailable?.conversationId === conversationId && unavailable.spaceId === urlSpace);
+}
+
+/** Notes the session a handoff's cover still hides (see `handoffCover`), or `null`. */
+export function noteSpaceHandoffCover(conversationId: string | null): void {
+  if (useSpaceRailRequest.getState().handoffCover === conversationId) return;
+  useSpaceRailRequest.setState({ handoffCover: conversationId });
+}
+
+export function clearSpaceRailRequest(): void {
+  useSpaceRailRequest.setState({ requested: null });
+}
+
+/** Forgets every request; for tests. */
+export function resetSpaceRailRequests(): void {
+  useSpaceRailRequest.setState({
+    requested: null,
+    exitFullScreen: null,
+    newSessionMaximized: false,
+    fullScreenSpaceId: null,
+    createSessionMenuRequested: false,
+    createSessionReview: null,
+    createSessionReviewShownFor: null,
+    frameConnections: {},
+    failedStarts: {},
+    fullScreenUnavailable: null,
+    handoffCover: null,
+  });
+}

@@ -201,9 +201,9 @@ to customize.
   Gallery cards use two columns on desktop and one on narrow screens.
 - `prefilled-link`: `/tasks?new=1&name=…&prompt=…&schedule=<RRULE>` opens New
   automation filled in for review; nothing is saved until the user saves, and New
-  afterwards starts empty. Gadgets don't use it: their **Make it an automation**
-  (`navigation.newAutomation`) and the gadget menu's **Create automation** open the
-  same form over the gadget.
+  afterwards starts empty. Spaces don't use it: their **Make it an automation**
+  (`navigation.newAutomation`) and the space menu's **Create automation** open the
+  same form over the space.
 
 ## How to get to it (user POV)
 
