@@ -369,17 +369,21 @@ class FactoryRuntime:
         session = self._sessions.get_conversation(identity.active_session_id)
         if session is None:
             return None
+        pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
         if (
             session.archived
             or is_session_closed(session.labels, session.title)
             or session.project_id != project.id
             or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
         ):
-            self._sessions.replace_label_if(
+            if pending == "1" and not self._sessions.replace_label_if(
                 session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
-            )
+            ):
+                raise OmnigentError(
+                    "The identity start changed; retry using its current session",
+                    code=ErrorCode.CONFLICT,
+                )
             return None
-        pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
         if pending == "abandoned" or (
             pending == "1" and now_epoch() - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
         ):
