@@ -517,17 +517,12 @@ class FactoryRuntime:
             return False
         if project.user_id != user_id:
             return True
-        after: str | None = None
-        while True:
-            page = self._access_provider.grants(project, after=after, limit=MAX_LEVELS_BATCH)
-            if any(
-                grant.user_id != user_id and grant.level in (LEVEL_EDIT, LEVEL_MANAGE)
-                for grant in page.items
-            ):
-                return True
-            if page.next_cursor is None:
-                return False
-            after = page.next_cursor
+        page = self._access_provider.grants(project, after=None, limit=MAX_LEVELS_BATCH)
+        # An incomplete grant set cannot establish private ownership within our work budget.
+        return page.next_cursor is not None or any(
+            grant.user_id != user_id and grant.level in (LEVEL_EDIT, LEVEL_MANAGE)
+            for grant in page.items
+        )
 
     def project_level(self, project: Project, user_id: str | None) -> int | None:
         """*user_id*'s level on *project*: MANAGE for its owner, else what its shares give.

@@ -30,7 +30,7 @@ import time
 import uuid
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, Generic, TypeVar
 
@@ -270,6 +270,18 @@ def _opened(stored: bytes) -> dict[str, Any] | None:
     except ValueError:
         return None
     return payload if isinstance(payload, dict) and type(payload.get("v")) is int else None
+
+
+def _opened_lease(stored: bytes) -> dict[str, Any] | None:
+    lease = _opened(stored)
+    if (
+        lease is None
+        or lease["v"] != 1
+        or not isinstance(lease.get("holder"), str)
+        or not isinstance(lease.get("state"), dict)
+    ):
+        return None
+    return lease
 
 
 def _doc_pk(workspace: int, project: str, code: int, key: bytes) -> tuple[Any, ...]:
@@ -658,10 +670,10 @@ class SqlAlchemyBetaFactoryStore:
                 queue, row.id, row.project_id, payload or {}, row.attempts + 1, row.created_at
             )
             if payload is None or not self._gate(row.project_id):
-                dropped.append(row.id)
+                dropped.append(item)
             elif row.attempts >= spec.max_attempts:
                 # Its last claim's lease ran out with no ack or retry.
-                self._dead_letter(spec, replace(item, attempts=row.attempts))
+                self._dead_letter(spec, item, attempts_used=row.attempts)
             else:
                 items.append(item)
         if dropped:
@@ -670,7 +682,7 @@ class SqlAlchemyBetaFactoryStore:
 
     def ack(self, item: QueueItem) -> bool:
         """Delete a finished item; whether it was still queued."""
-        return self._drop(_queue(item.queue).code, [item.id]) > 0
+        return self._drop(_queue(item.queue).code, [item]) > 0
 
     def retry(self, item: QueueItem) -> None:
         """Make a failed item due again after a doubling backoff, or a dead letter once
@@ -682,7 +694,12 @@ class SqlAlchemyBetaFactoryStore:
         workspace, now = current_workspace_id(), int(self._clock())
         delay = min(BACKOFF_MAX_SECONDS, spec.backoff_seconds * 2 ** max(0, item.attempts - 1))
         table = SqlBetaFactoryQueue
-        pk = (table.workspace_id == workspace, table.queue == spec.code, table.id == item.id)
+        pk = (
+            table.workspace_id == workspace,
+            table.queue == spec.code,
+            table.id == item.id,
+            table.attempts == item.attempts,
+        )
 
         def write(session: Session) -> None:
             session.execute(update(table).where(*pk).values(due_at=now + delay, lease_until=None))
@@ -702,6 +719,8 @@ class SqlAlchemyBetaFactoryStore:
         :param state: Replaces the saved state when given.
         :returns: The saved state when *holder* now holds the lease, else ``None``.
         """
+        if state is not None and not isinstance(state, dict):
+            raise BetaStoreError("worker lease state must be a dict")
         now, pk = int(self._clock()), _lease_pk(name)
         values = {"lease_until": now + seconds, "due_at": now + seconds}
 
@@ -711,7 +730,9 @@ class SqlAlchemyBetaFactoryStore:
                 .where(*pk)
                 .with_for_update()
             ).first()
-            lease = (_opened(found[1]) if found is not None else None) or {}
+            lease = _opened_lease(found[1]) if found is not None else {}
+            if lease is None:
+                return None
             held = found is not None and found.lease_until is not None and found.lease_until > now
             if held and lease.get("holder") != holder:
                 return None
@@ -746,7 +767,7 @@ class SqlAlchemyBetaFactoryStore:
             found = session.execute(
                 select(_RAW_QUEUE_PAYLOAD).where(*pk).with_for_update()
             ).first()
-            if found is not None and (_opened(found[0]) or {}).get("holder") == holder:
+            if found is not None and (_opened_lease(found[0]) or {}).get("holder") == holder:
                 session.execute(update(SqlBetaFactoryQueue).where(*pk).values(lease_until=None))
 
         self._write("release_worker_lease", write)
@@ -947,33 +968,49 @@ class SqlAlchemyBetaFactoryStore:
             )
         )
 
-    def _drop(self, code: int, ids: list[str]) -> int:
-        """Delete queue items of this workspace by id; returns how many."""
+    def _drop(self, code: int, items: list[QueueItem]) -> int:
+        """Delete this workspace's items only while their claimed generation matches."""
         table, workspace = SqlBetaFactoryQueue, current_workspace_id()
 
         def write(session: Session) -> int:
             result = session.execute(
                 delete(table).where(
-                    table.workspace_id == workspace, table.queue == code, table.id.in_(ids)
+                    table.workspace_id == workspace,
+                    table.queue == code,
+                    tuple_(table.id, table.attempts).in_(
+                        [(item.id, item.attempts) for item in items]
+                    ),
                 )
             )
             return int(getattr(result, "rowcount", 0))
 
         return self._write("drop_work", write)
 
-    def _dead_letter(self, spec: WorkQueue, item: QueueItem) -> None:
+    def _dead_letter(
+        self, spec: WorkQueue, item: QueueItem, *, attempts_used: int | None = None
+    ) -> None:
         """Replace an item that ran out of attempts with a dead-letter document. The
         item is dropped instead when its project's dead letters are full or it won't fit."""
         workspace, now = current_workspace_id(), int(self._clock())
-        letter = {"v": 1, "queue": item.queue, "attempts": item.attempts, "item": item.payload}
+        letter = {
+            "v": 1,
+            "queue": item.queue,
+            "attempts": item.attempts if attempts_used is None else attempts_used,
+            "item": item.payload,
+        }
         table, key = SqlBetaFactoryQueue, f"{spec.code}:{item.id}".encode()
 
         def write(session: Session) -> None:
-            session.execute(
+            result = session.execute(
                 delete(table).where(
-                    table.workspace_id == workspace, table.queue == spec.code, table.id == item.id
+                    table.workspace_id == workspace,
+                    table.queue == spec.code,
+                    table.id == item.id,
+                    table.attempts == item.attempts,
                 )
             )
+            if not getattr(result, "rowcount", 0):
+                return
             self._upsert(
                 session, workspace, item.project_id, _DEAD_LETTERS, key, now, lambda _: letter
             )
@@ -987,7 +1024,7 @@ class SqlAlchemyBetaFactoryStore:
                 item.queue,
                 type(exc).__name__,
             )
-            self._drop(spec.code, [item.id])
+            self._drop(spec.code, [item])
 
     def _write(self, operation: str, callback: Callable[[Session], _T]) -> _T:
         """Run a write transaction, replaying once a lost race to insert the same new key."""
