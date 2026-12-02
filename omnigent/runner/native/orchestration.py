@@ -1358,12 +1358,22 @@ async def _fetch_native_launch_snapshot(
 
 
 def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] | None:
-    """Apply the role policy to launch metadata, including legacy server reads."""
+    """Apply the role policy only to sessions carrying role approval labels."""
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+
+    labels = snapshot.get("labels")
+    launch_args = snapshot.get("terminal_launch_args")
+    if not isinstance(labels, dict) or not (
+        PROJECT_IDENTITY_LABEL_KEY in labels or ROLE_APPROVAL_REQUIRED_LABEL_KEY in labels
+    ):
+        return launch_args
+
     from omnigent.factory.role_launch import role_relaunch_args
 
-    return role_relaunch_args(
-        harness, snapshot.get("labels") or {}, snapshot.get("terminal_launch_args")
-    )
+    return role_relaunch_args(harness, labels, launch_args)
 
 
 async def _kiro_native_launch_config(
@@ -9482,10 +9492,22 @@ async def _load_legacy_claude_launch_metadata(
         SIDE_CHAT_LABEL_KEY,
     )
 
-    # Without metadata we cannot know whether this is a role session.
-    snapshot = await _fetch_native_launch_snapshot(
-        server_client=server_client, session_id=session_id, runtime_label="Claude"
-    )
+    try:
+        response = await server_client.get(
+            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+            params=_SESSION_METADATA_PARAMS,
+            timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
+        )
+    except httpx.HTTPError:
+        _logger.debug(
+            "Could not fetch session launch config for %s; terminal will use Claude's defaults",
+            session_id,
+        )
+        return _ClaudeSessionLaunchMetadata()
+    if response.status_code != 200:
+        return _ClaudeSessionLaunchMetadata()
+
+    snapshot = response.json()
     effort = snapshot.get("reasoning_effort")
     model_override = snapshot.get("model_override")
     launch_args = _factory_launch_args(snapshot, "claude-native")
