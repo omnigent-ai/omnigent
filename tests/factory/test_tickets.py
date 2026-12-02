@@ -19,6 +19,7 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
@@ -260,9 +261,19 @@ def test_people_write_for_the_human_and_agents_for_agents(
 
 
 def test_a_final_update_needs_the_completed_stage_and_is_for_the_human(
-    factory: FactoryRuntime, project: Project
+    db_uri: str, project: Project
 ) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _owner: True,
+        access_provider=DefaultProjectAccessProvider(),
+        conversation_store=conversations,
+    )
     owner, agent = _as(project), _as(project, agent=True)
+    conversations.create_conversation(
+        conversation_id=agent.source_session_id, project_id=project.id
+    )
     ticket = _file(factory, project)
     for call in (
         lambda: tickets.comment_on_ticket(factory, owner, ticket, text=FINAL, final=True),
