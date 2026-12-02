@@ -2978,7 +2978,6 @@ class ClaudeSDKExecutor(Executor):
 
             options.stderr = _tee_stderr
             transcript = ClaudeCompactionTranscript()
-            pricing_transport = self._connected_pricing_transport(options)
             key_file = None
             try:
                 if static_api_key is not None:
@@ -3050,7 +3049,7 @@ class ClaudeSDKExecutor(Executor):
                 runtime_connection = (runtime_connections or self._runtime_connections).issue(
                     harness="claude-sdk",
                     session_key=session_key,
-                    pricing_transport=pricing_transport,
+                    pricing_transport=self._connected_pricing_transport(options),
                 )
                 connected = True
             except TimeoutError as exc:

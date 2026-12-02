@@ -10,15 +10,17 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 
 from tests._helpers.https_server import enable_https
 from tests._helpers.operator_agents import operator_agent_store
-from tests._helpers.server_runner import server_runner
+from tests._helpers.server_runner import ServerRunner, server_runner
 from tests.e2e.conftest import (
     configure_mock_llm,
     create_runner_bound_session,
@@ -33,6 +35,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 _REFRESH_INTERVAL_SECONDS = 0.1
+
+
+@dataclass(frozen=True)
+class CredentialRunner:
+    client: httpx.Client
+    stack: ServerRunner
+    model_endpoint: str
+    environment: dict[str, str]
 
 
 @pytest.fixture
@@ -82,8 +92,8 @@ def credential_upstream(
 
 @pytest.fixture
 def credential_runner(
-    tmp_path: Path, mock_llm_server_url: str
-) -> Iterator[tuple[httpx.Client, str, str]]:
+    tmp_path: Path, mock_llm_server_url: str, request: pytest.FixtureRequest
+) -> Iterator[CredentialRunner]:
     """Give the real runner a verified TLS model upstream and private CA state."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -106,7 +116,34 @@ def credential_runner(
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    with server_runner(tmp_path / "stack", workspace=tmp_path / "workspace") as stack:
+    environment: dict[str, str] = {}
+    if getattr(request, "param", None) == "pricing":
+        config_home = tmp_path / "pricing-config"
+        config_home.mkdir()
+        providers = {}
+        for name, rates in (("cheap-default", (1, 2)), ("selected-provider", (7, 11))):
+            providers[name] = {
+                "kind": "key",
+                **({"default": ["anthropic"]} if name == "cheap-default" else {}),
+                "anthropic": {
+                    "base_url": "https://localhost",
+                    "api_key": "mock-key",
+                    "pricing": {
+                        "input_per_million": rates[0],
+                        "output_per_million": rates[1],
+                        "cache_read_per_million": 1,
+                        "cache_write_per_million": 3,
+                    },
+                },
+            }
+        (config_home / "config.yaml").write_text(yaml.safe_dump({"providers": providers}))
+        environment = {
+            "OMNIGENT_CONFIG_HOME": str(config_home),
+            "OMNIGENT_LAUNCH_PRICING_CONTEXTS": "1",
+        }
+    with server_runner(
+        tmp_path / "stack", workspace=tmp_path / "workspace", server_env=environment
+    ) as stack:
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         enable_https(server, stack.runner_home / ".cache/omnigent-egress")
         worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -123,7 +160,8 @@ def local_provider(self, **kwargs):
     self._provider_port = {server.server_port}
 _ClaudeRelay.__init__ = local_provider
 """)
-            stack.start_runner(env={"PYTHONPATH": str(shim)})
+            runner_environment = {**environment, "PYTHONPATH": str(shim)}
+            stack.start_runner(env=runner_environment)
             with (
                 operator_agent_store(stack.base_url, stack.database_uri, stack.artifact_location),
                 httpx.Client(
@@ -133,7 +171,7 @@ _ClaudeRelay.__init__ = local_provider
                     headers={"x-omnigent-background-session-titles": "off"},
                 ) as client,
             ):
-                yield client, stack.runner_id, "https://localhost"
+                yield CredentialRunner(client, stack, "https://localhost", runner_environment)
         finally:
             server.shutdown()
             server.server_close()
@@ -142,7 +180,7 @@ _ClaudeRelay.__init__ = local_provider
 
 @pytest.mark.timeout(300)
 def test_claude_sdk_credential_proxy_survives_transport_and_renews(
-    credential_runner: tuple[httpx.Client, str, str],
+    credential_runner: CredentialRunner,
     mock_llm_server_url: str,
     credential_upstream: tuple[str, list[str | None]],
     credential_source: tuple[Path, tuple[str, str]],
@@ -152,7 +190,9 @@ def test_claude_sdk_credential_proxy_survives_transport_and_renews(
     assert shutil.which("claude"), "Install the Claude CLI to exercise the real SDK harness"
     assert shutil.which("curl"), "Install curl to exercise the sandbox's outbound request"
     assert shutil.which("bwrap"), "Install bubblewrap to exercise the Linux sandbox"
-    http_client, live_runner_id, model_endpoint = credential_runner
+    http_client = credential_runner.client
+    live_runner_id = credential_runner.stack.runner_id
+    model_endpoint = credential_runner.model_endpoint
 
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
@@ -247,3 +287,172 @@ def test_claude_sdk_credential_proxy_survives_transport_and_renews(
     for secret in secrets:
         assert secret not in json.dumps(body)
         assert secret not in requests.text
+
+
+@pytest.mark.timeout(420)
+@pytest.mark.parametrize("credential_runner", ["pricing"], indirect=True)
+def test_connected_sdk_prices_survive_reuse_and_refresh_after_runner_restart(
+    credential_runner: CredentialRunner,
+    mock_llm_server_url: str,
+) -> None:
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.server.launch_pricing import LaunchPricingService
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.live_server import terminate_process
+    from tests._helpers.operator_agents import post_operator_session
+    from tests._helpers.polling import poll_until
+    from tests._helpers.session import bundle_files
+    from tests.e2e.conftest import get_mock_message_requests
+
+    assert shutil.which("bwrap"), "The brokered SDK acceptance needs bubblewrap"
+    client, stack = credential_runner.client, credential_runner.stack
+    model = f"mock-connected-pricing-{uuid.uuid4().hex}"
+    markers = [f"PRICING_RECEIPT_TURN_{index}" for index in range(3)]
+    configure_mock_llm(
+        mock_llm_server_url,
+        [
+            {
+                "text": marker,
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_read_input_tokens": 20,
+                    "cache_creation_input_tokens": 10,
+                },
+            }
+            for marker in markers
+        ],
+        key=model,
+    )
+    spec = {
+        "spec_version": 1,
+        "name": model,
+        "instructions": "Reply with the requested marker.",
+        "executor": {
+            "type": "omnigent",
+            "model": model,
+            "auth": {"type": "provider", "name": "selected-provider"},
+            "config": {"harness": "claude-sdk"},
+        },
+        "os_env": {
+            "type": "caller_process",
+            "cwd": str(stack.workspace),
+            "sandbox": {
+                "type": "linux_bwrap",
+                "read_paths": [str(Path(__file__).resolve().parents[2]), sys.prefix],
+                "write_paths": ["."],
+                "egress_allow_private_destinations": True,
+            },
+        },
+    }
+    created = post_operator_session(
+        client.post,
+        "/v1/sessions",
+        bundle_files({"config.yaml": yaml.safe_dump(spec).encode()}),
+    )
+    assert created.status_code == 201, created.text
+    session_id = create_runner_bound_session(client, agent_name=model, runner_id=stack.runner_id)
+    store = SqlAlchemyConversationStore(stack.database_uri)
+    service = LaunchPricingService(
+        store.launch_pricing, LocalArtifactStore(str(stack.artifact_location))
+    )
+    identities = []
+    contexts = []
+    previous_usage = {}
+
+    def read_accounted_usage():
+        with store._session("test_connected_sdk_pricing_acceptance") as database:
+            row = database.execute(
+                select(
+                    SqlConversationMetadata.launch_pricing_context_id,
+                    SqlConversationMetadata.session_usage,
+                ).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == session_id,
+                )
+            ).one()
+        context_id, usage = row[0], dict(row[1] or {})
+        return (
+            (context_id, usage)
+            if context_id and usage.get("input_tokens", 0) > previous_usage.get("input_tokens", 0)
+            else None
+        )
+
+    try:
+        for index, marker in enumerate(markers):
+            if index == 1:
+                config_file = (
+                    Path(credential_runner.environment["OMNIGENT_CONFIG_HOME"]) / "config.yaml"
+                )
+                config = yaml.safe_load(config_file.read_text())
+                config["providers"]["selected-provider"]["anthropic"]["pricing"] = {
+                    "input_per_million": 70,
+                    "output_per_million": 110,
+                    "cache_read_per_million": 10,
+                    "cache_write_per_million": 30,
+                }
+                config_file.write_text(yaml.safe_dump(config))
+                stack.restart_server()
+            elif index == 2:
+                terminate_process(stack.runner)
+                poll_until(
+                    lambda: (
+                        not client.get(f"/v1/runners/{stack.runner_id}/status")
+                        .json()
+                        .get("online")
+                    ),
+                    timeout_s=60,
+                )
+                stack.runner = None
+                stack.start_runner(env=credential_runner.environment)
+            response_id = send_user_message_to_session(
+                client, session_id=session_id, content=f"Reply with {marker}"
+            )
+            result = poll_session_until_terminal(
+                client, session_id=session_id, response_id=response_id, timeout=120
+            )
+            assert result["status"] == "completed", f"{result}\n{stack.log_tail()}"
+            assert marker in json.dumps(result["output"]), result
+            poll_until(read_accounted_usage, timeout_s=15)
+            accounted = read_accounted_usage()
+            assert accounted is not None
+            context_id, usage = accounted
+            contexts.append(context_id)
+            record = store.launch_pricing.get(session_id, context_id)
+            assert record is not None
+            identity = service.read_identity(record)
+            identities.append(identity)
+            assert identity.provider_name == "selected-provider" and identity.rates is not None
+            multiplier = 1 if index < 2 else 10
+            assert identity.rates.input_per_million == 7 * multiplier
+            rates = {
+                "input_tokens": 7,
+                "output_tokens": 11,
+                "cache_read_input_tokens": 1,
+                "cache_creation_input_tokens": 3,
+            }
+            expected = (
+                sum(
+                    (usage.get(key, 0) - previous_usage.get(key, 0)) * rate * multiplier
+                    for key, rate in rates.items()
+                )
+                / 1_000_000
+            )
+            billed = usage.get("total_cost_usd", 0) - previous_usage.get("total_cost_usd", 0)
+            assert billed == pytest.approx(expected), {
+                "usage": usage,
+                "previous": previous_usage,
+                "identity": identity,
+            }
+            assert usage.get("input_tokens", 0) > previous_usage.get("input_tokens", 0)
+            assert "runtime_pricing" not in json.dumps(result)
+            previous_usage = usage
+        assert contexts[0] == contexts[1] and contexts[2] != contexts[0]
+        original = store.launch_pricing.get(session_id, contexts[0])
+        assert original is not None and service.read_identity(original) == identities[0]
+        requests = get_mock_message_requests(mock_llm_server_url, key=model)
+        assert len(requests) >= 3
+    finally:
+        client.delete(f"/v1/sessions/{session_id}")

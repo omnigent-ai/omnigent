@@ -4525,7 +4525,16 @@ async def test_late_interrupt_failure_preserves_a_connected_replacement() -> Non
 @pytest.mark.usefixtures("scripted_sdk_cli")
 @pytest.mark.parametrize(
     "transport_kind",
-    ["static", "dynamic", "other-endpoint", "other-secret", "other-options", "unbrokered"],
+    [
+        "static",
+        "dynamic",
+        "other-endpoint",
+        "other-secret",
+        "other-options",
+        "unbrokered",
+        "rotation-during-connect",
+        "options-during-connect",
+    ],
 )
 async def test_connected_pricing_requires_applied_broker_authority(
     monkeypatch: pytest.MonkeyPatch, transport_kind: str
@@ -4562,6 +4571,17 @@ async def test_connected_pricing_requires_applied_broker_authority(
         async def connect(self):
             connected.set()
             await release.wait()
+            if transport_kind == "rotation-during-connect":
+                access._adopt_credential(
+                    ex.ClaudeModelAccess(
+                        base_url=endpoint,
+                        auth_header="authorization",
+                        credential=lambda: "new-key",
+                        static_credential_value="new-key",
+                    )
+                )
+            elif transport_kind == "options-during-connect":
+                self.options.env["ANTHROPIC_BASE_URL"] = "https://other.example/v1"
 
         async def set_model(self, _model):
             return None
