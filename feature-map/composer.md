@@ -454,9 +454,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   card to it. The dock edits that session's own draft, so leaving full screen any
   way (the dock's exit button, the gadget toolbar, or **Ask in side chat**) shows
   the same draft in its composer. Escape, or going back into the gadget, folds the
-  dock into a `Draft · N quotes` pill; after **Send** it shows Sending…, Working… and
-  Replied with an **Open session** link (Queued first for a reply that waits for
-  the current turn, and nothing for a send that fails, whose draft comes back). A session the viewer can't write in (no
+  dock into a `Draft · N quotes` pill; after **Send** it shows Sending… until the
+  message is posted (attachments upload first), then Sent, or Queued while it
+  waits behind the session's current turn, with an **Open session ↗** link and the
+  session's own state beside it (`· Session working…`); it never says the session
+  replied. A send that fails shows nothing, and its draft comes back; a send whose
+  attachment fails to upload comes back to the dock with the error, and the
+  transcript doesn't keep a copy to retry. A session the viewer can't write in (no
   edit access, or one the session page shows read-only) gets the composer as
   before. Beside New session, with no gadget session yet, Reply also keeps full
   screen: each quote adds to the message that will start the gadget session, which

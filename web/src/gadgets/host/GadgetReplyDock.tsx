@@ -1,17 +1,22 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ChevronDownIcon, Minimize2Icon, PencilLineIcon } from "lucide-react";
 import { computeIsWorking } from "@/components/chat/chatBubbleParts";
-import { SessionDraftComposer, type ComposerDelivery } from "@/components/chat/SideChatPane";
+import {
+  SessionDraftComposer,
+  type ComposerDelivery,
+  type ComposerSubmission,
+} from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { useSharedSessionDraft } from "@/grid/sharedSessionDraft";
 import { exitGadgetRailFullScreen, useGadgetRailRequest } from "@/lib/gadgetRailTabs";
-import { appendReplyQuote } from "@/lib/replyDraft";
+import { appendReplyDraft, appendReplyQuote } from "@/lib/replyDraft";
+import { getSessionDraft, setSessionMentions } from "@/lib/sessionDrafts";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { cn } from "@/lib/utils";
-import { queuedMessageWithdrawn, useChatStore } from "@/store/chatStore";
+import { queuedMessageWithdrawn, useChatStore, type PendingUserMessage } from "@/store/chatStore";
 import type { Gadget } from "../api/gadgetApi";
 import {
   closeGadgetReplyDock,
@@ -226,84 +231,157 @@ function DockHeader({
   );
 }
 
-type SendStatus = "queued" | "sending" | "working" | "replied";
+type SendStatus = "sending" | "sent" | "queued";
 
 const SEND_STATUS_TEXT: Record<SendStatus, string> = {
-  queued: "Queued",
   sending: "Sending…",
-  working: "Working…",
-  replied: "Replied",
+  sent: "Sent",
+  queued: "Queued",
 };
 
-interface SentReply {
+interface Submission {
   status: SendStatus;
+  draft?: ComposerSubmission;
   /** The session's failed draft when the reply was sent, so only a newer one is this reply's. */
   failedBefore: unknown;
+  /** The session's sends in flight and parked uploads then, so the reply's own can be found. */
+  pendingBefore: readonly string[];
+  parkedBefore: readonly string[];
+  /** The reply's own send, once it shows. */
+  tempId?: string;
   /** For a queued reply: the session's queue then, and once found, the reply's own entry. */
   queuedBefore?: readonly string[];
   queueId?: string;
 }
 
+function ids(key: string): string[] {
+  return key === "" ? [] : key.split(" ");
+}
+
 /**
- * How the reply sent from the dock is doing. A queued reply shows Queued until it leaves the
- * session's queue, so the turn before it finishing doesn't count as its reply. Then it shows
- * Sending… until the server reports a turn, Working… while it runs, and Replied after. A send that
- * fails (the session hands its draft back) shows nothing, since the composer has the draft again.
+ * How the reply sent from the dock is doing, from what the dock can know about that message:
+ * Sending… until its post is accepted (attachments upload first), Sent after, or Queued while it
+ * waits in the session's queue. It never claims the session answered it; the dock shows the
+ * session's own state beside it. A send that fails shows nothing: the composer has the draft again,
+ * and a parked attachment failure comes back to the dock with `onUploadFailed`.
  */
-function useSendStatus(sessionId: string): {
+function useSendStatus(
+  sessionId: string,
+  onUploadFailed: (draft: ComposerSubmission | undefined, parked: PendingUserMessage) => void,
+): {
   status: SendStatus | null;
-  noteSent: (delivery: ComposerDelivery) => void;
+  noteSent: (delivery: ComposerDelivery, submitted?: ComposerSubmission) => void;
 } {
   const state = useConversationEntryState(sessionId);
-  const working = computeIsWorking(state.sessionStatus);
   const failed = state.failedSendDraft;
+  const pendingKey = state.pendingUserMessages.map((message) => message.tempId).join(" ");
+  // Changes when a send in flight is accepted, too.
+  const postedKey = state.pendingUserMessages
+    .filter((message) => message.posted === true)
+    .map((message) => message.tempId)
+    .join(" ");
+  const parkedKey = state.failedUploads.map((message) => message.tempId).join(" ");
   const queueKey = useChatStore((store) =>
     store.queuedMessages
       .filter((message) => message.conversationId === sessionId)
       .map((message) => message.queueId)
       .join(" "),
   );
-  const [sent, setSent] = useState<SentReply | null>(null);
+  const latest = useRef({ state, onUploadFailed });
+  latest.current = { state, onUploadFailed };
+  const [sent, setSent] = useState<Submission | null>(null);
   useEffect(() => {
     if (sent === null) return;
-    const queued = queueKey === "" ? [] : queueKey.split(" ");
+    const { pendingUserMessages, failedUploads } = latest.current.state;
+    const queued = ids(queueKey);
     if (failed !== null && failed !== sent.failedBefore) {
       setSent(null);
-    } else if (sent.status === "queued") {
+      return;
+    }
+    if (sent.status === "queued") {
       // The composer queues the reply right after reporting it, in the same update.
       const queueId = sent.queueId ?? queued.find((id) => !sent.queuedBefore?.includes(id));
       if (queueId === undefined) {
-        setSent({ ...sent, status: "sending" });
+        setSent({ ...sent, status: "sent" });
       } else if (queued.includes(queueId)) {
         if (queueId !== sent.queueId) setSent({ ...sent, queueId });
       } else if (queuedMessageWithdrawn(queueId)) {
         // Removed, or edited back into the composer: nothing was sent.
         setSent(null);
       } else {
-        setSent({ ...sent, status: "sending", queueId });
+        // The queue sent it.
+        setSent({ ...sent, status: "sent", queueId });
       }
-    } else if (sent.queueId !== undefined && queued.includes(sent.queueId)) {
+      return;
+    }
+    if (sent.queueId !== undefined && queued.includes(sent.queueId)) {
       // A queued send that failed comes back to the queue to be retried.
       setSent({ ...sent, status: "queued" });
-    } else if (sent.status === "sending" && working) {
-      setSent({ ...sent, status: "working" });
-    } else if (sent.status === "working" && !working) {
-      setSent({ ...sent, status: "replied" });
+      return;
     }
-  }, [sent, working, failed, queueKey]);
+    if (sent.status !== "sending") return;
+    const parked = failedUploads.find((message) => !sent.parkedBefore.includes(message.tempId));
+    if (parked !== undefined) {
+      setSent(null);
+      latest.current.onUploadFailed(sent.draft, parked);
+      return;
+    }
+    const tempId =
+      sent.tempId ??
+      pendingUserMessages.find((message) => !sent.pendingBefore.includes(message.tempId))?.tempId;
+    if (tempId === undefined) return;
+    const own = pendingUserMessages.find((message) => message.tempId === tempId);
+    // Accepted, or already committed into the transcript.
+    if (own === undefined || own.posted === true) setSent({ ...sent, status: "sent", tempId });
+    else if (tempId !== sent.tempId) setSent({ ...sent, tempId });
+  }, [sent, failed, pendingKey, postedKey, parkedKey, queueKey]);
   return {
     status: sent?.status ?? null,
-    noteSent: (delivery) =>
-      setSent(
-        delivery === "queued"
-          ? {
-              status: "queued",
-              failedBefore: failed,
-              queuedBefore: queueKey === "" ? [] : queueKey.split(" "),
-            }
-          : { status: working ? "working" : "sending", failedBefore: failed },
-      ),
+    noteSent: (delivery, submitted) => {
+      const base = {
+        draft: submitted,
+        failedBefore: failed,
+        pendingBefore: ids(pendingKey),
+        parkedBefore: ids(parkedKey),
+      };
+      if (delivery === "queued") {
+        setSent({ ...base, status: "queued", queuedBefore: ids(queueKey) });
+      } else {
+        // A local command (no draft) has nothing to post.
+        setSent({ ...base, status: submitted === undefined ? "sent" : "sending" });
+      }
+    },
   };
+}
+
+/**
+ * Puts `draft` back in the dock's composer entry `key` before anything typed since, with its tags.
+ */
+function giveDraftBack(sessionId: string, key: string, draft: ComposerSubmission): void {
+  useChatStore.getState().updateSideChatComposer(key, (current) => {
+    const merged = appendReplyDraft(
+      { quotes: draft.quotes, text: draft.text },
+      { quotes: current.quotes ?? [], text: current.text },
+    );
+    return { ...current, ...merged, files: [...draft.files, ...current.files], autoFocus: true };
+  });
+  if (draft.mentions) {
+    const now = getSessionDraft(sessionId)?.mentions;
+    setSessionMentions(sessionId, {
+      files: uniqueByToken([...draft.mentions.files, ...(now?.files ?? [])]),
+      sessions: uniqueByToken([...draft.mentions.sessions, ...(now?.sessions ?? [])]),
+    });
+  }
+}
+
+function uniqueByToken<T extends { token?: string }>(items: T[]): T[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    if (item.token === undefined) return true;
+    if (seen.has(item.token)) return false;
+    seen.add(item.token);
+    return true;
+  });
 }
 
 /** The dock for the session behind the gadget: that session's own draft, sent there. */
@@ -311,16 +389,32 @@ function SessionDock({ sessionId, composerKey }: { sessionId: string; composerKe
   useSharedSessionDraft(sessionId, composerKey);
   useQueuedQuotes(composerKey);
   const canWrite = useCanWriteSession(sessionId);
-  const { status, noteSent } = useSendStatus(sessionId);
+  const working = computeIsWorking(useConversationEntryState(sessionId).sessionStatus);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const { status, noteSent } = useSendStatus(sessionId, (draft, parked) => {
+    // The dock owns the failed send: its draft comes back here, and the parked copy goes, so
+    // the transcript can't send it a second time.
+    if (draft) giveDraftBack(sessionId, composerKey, draft);
+    parked.uploadFailure?.remove();
+    setUploadError(parked.uploadFailure?.message ?? "An attachment didn’t upload.");
+  });
   return (
     <>
+      {uploadError !== null && (
+        <p role="alert" className="mx-3 mt-2 text-sm text-destructive">
+          Couldn’t send: {uploadError} Your reply is back here to send again.
+        </p>
+      )}
       <div className="px-1 pb-1">
         {canWrite ? (
           <SessionDraftComposer
             sessionId={sessionId}
             composerKey={composerKey}
             placeholder="Reply about this gadget..."
-            onSend={noteSent}
+            onSend={(delivery, submitted) => {
+              setUploadError(null);
+              noteSent(delivery, submitted);
+            }}
           />
         ) : (
           <p className="px-2 py-2 text-sm text-muted-foreground">
@@ -334,6 +428,7 @@ function SessionDock({ sessionId, composerKey }: { sessionId: string; composerKe
           className="flex items-center gap-2 px-3 pb-2 text-xs text-muted-foreground"
         >
           <span>{SEND_STATUS_TEXT[status]}</span>
+          {working && <span>· Session working…</span>}
           <Button
             type="button"
             variant="link"
@@ -342,7 +437,7 @@ function SessionDock({ sessionId, composerKey }: { sessionId: string; composerKe
             componentId="gadgets.reply_dock.open_session"
             onClick={() => exitGadgetRailFullScreen(sessionId)}
           >
-            Open session
+            Open session ↗
           </Button>
         </div>
       )}

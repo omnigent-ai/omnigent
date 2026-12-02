@@ -16,8 +16,16 @@ interface EntryState {
   sessionStatus: string;
   status: string;
   failedSendDraft: unknown;
+  pendingUserMessages: { tempId: string; posted?: boolean }[];
+  failedUploads: { tempId: string; uploadFailure?: unknown }[];
 }
-const IDLE: EntryState = { sessionStatus: "idle", status: "idle", failedSendDraft: null };
+const IDLE: EntryState = {
+  sessionStatus: "idle",
+  status: "idle",
+  failedSendDraft: null,
+  pendingUserMessages: [],
+  failedUploads: [],
+};
 const entry = vi.hoisted(() => ({ state: null as unknown as EntryState }));
 const access = vi.hoisted(() => ({ canEdit: true }));
 // Queue IDs never repeat, as in the store.
@@ -71,15 +79,20 @@ vi.mock("@/components/chat/SideChatPane", async () => {
     }: {
       sessionId: string;
       composerKey: string;
-      onSend: (delivery: "sent" | "queued") => void;
+      onSend: (
+        delivery: "sent" | "queued",
+        submitted: { text: string; quotes: unknown[]; files: File[] },
+      ) => void;
     }) => (
       <StubComposer
         composerKey={composerKey}
         onSubmit={(delivery) => {
-          // As the composer does: it reports the delivery, then sends or queues the message.
-          const text = store.getState().sideChatComposers[composerKey]?.text ?? "";
+          // As the composer does: it reports the delivery with what it held, then sends or
+          // queues the message.
+          const held = store.getState().sideChatComposers[composerKey] ?? empty;
+          const text = held.text;
           store.getState().clearSideChatComposer(composerKey);
-          onSend(delivery);
+          onSend(delivery, { text, quotes: held.quotes ?? [], files: held.files });
           if (delivery === "queued") {
             store.setState((current) => ({
               queuedMessages: [
@@ -229,10 +242,15 @@ describe("the reply dock over a session", () => {
     replyInSession("Signups climbed");
     replyInSession("702 weekly signups");
 
-    fireEvent.keyDown(screen.getByLabelText("Reply text"), { key: "Escape" });
+    const composer = screen.getByLabelText("Reply text");
+    fireEvent.keyDown(composer, { key: "Escape" });
     expect(screen.queryByRole("region", { name: "Reply" })).toBeNull();
+    // Folded, the composer stays mounted, so its draft entry and the count stay.
+    expect(composer).toBeInTheDocument();
+    expect(useChatStore.getState().sideChatComposers[`gadget-dock:${sessionId}`]).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "Draft · 2 quotes" }));
     expect(screen.getByRole("region", { name: "Reply" })).toBeVisible();
+    expect(screen.getByLabelText("Reply text")).toBe(composer);
   });
 
   it("folds when the viewer goes back to the page outside it", () => {
@@ -258,82 +276,116 @@ describe("the reply dock over a session", () => {
     expect(getSessionDraft(sessionId)?.text).toContain("Signups climbed");
   });
 
-  it("sends, then follows the session's turn while staying in full screen", () => {
+  /** Renders the dock over the session, and a way to change the session's state under it. */
+  function dockOverSession(state: Partial<EntryState> = {}) {
     fillScreenOverSession();
+    entry.state = { ...IDLE, ...state };
     const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
-    const update = (state: Partial<EntryState>) => {
-      entry.state = { ...entry.state, ...state };
+    const update = (next: Partial<EntryState>) => {
+      entry.state = { ...entry.state, ...next };
       view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     };
+    return { view, update };
+  }
+
+  it("shows Sending… until the post is accepted, then Sent, staying in full screen", () => {
+    const { update } = dockOverSession();
     replyInSession("Signups climbed");
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(screen.getByRole("status")).toHaveTextContent("Sending…");
     expect(quotes()).toEqual([]);
-    // The local send in flight isn't the session's turn yet.
-    update({ status: "streaming" });
+    // Attachments upload first: the send waits, unposted.
+    update({ pendingUserMessages: [{ tempId: "t1" }], status: "streaming" });
     expect(screen.getByRole("status")).toHaveTextContent("Sending…");
 
-    update({ sessionStatus: "running" });
-    expect(screen.getByRole("status")).toHaveTextContent("Working…");
-    update({ sessionStatus: "idle", status: "idle" });
-    expect(screen.getByRole("status")).toHaveTextContent("Replied");
-    fireEvent.click(screen.getByRole("button", { name: "Open session" }));
+    update({ pendingUserMessages: [{ tempId: "t1", posted: true }] });
+    expect(screen.getByRole("status")).toHaveTextContent("Sent");
+    fireEvent.click(screen.getByRole("button", { name: "Open session ↗" }));
     expect(useGadgetRailRequest.getState().exitFullScreen).toEqual({ conversationId: sessionId });
   });
 
+  it("shows the session's own state beside Sent, and never claims a reply", () => {
+    const { update } = dockOverSession({ sessionStatus: "running", status: "streaming" });
+    replyInSession("Signups climbed");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    update({ pendingUserMessages: [{ tempId: "t1", posted: true }] });
+    expect(screen.getByRole("status")).toHaveTextContent("Sent· Session working…");
+
+    // The turn ends, or a reconnect brings an idle snapshot: the message is still just Sent.
+    update({ sessionStatus: "idle", status: "idle", pendingUserMessages: [] });
+    expect(screen.getByRole("status")).toHaveTextContent("Sent");
+    expect(screen.getByRole("status")).not.toHaveTextContent(/working|Replied/);
+  });
+
+  it("counts a send committed before the dock saw it posted as Sent", () => {
+    const { update } = dockOverSession();
+    replyInSession("Signups climbed");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    update({ pendingUserMessages: [{ tempId: "t1" }] });
+    update({ pendingUserMessages: [] });
+    expect(screen.getByRole("status")).toHaveTextContent("Sent");
+  });
+
   it("shows no success for a send that fails", () => {
-    fillScreenOverSession();
-    entry.state = { ...IDLE, failedSendDraft: { text: "an older failure" } };
-    const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    const { update } = dockOverSession({ failedSendDraft: { text: "an older failure" } });
     replyInSession("Signups climbed");
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(screen.getByRole("status")).toHaveTextContent("Sending…");
-    entry.state = { ...IDLE, status: "streaming", failedSendDraft: entry.state.failedSendDraft };
-    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    update({ pendingUserMessages: [{ tempId: "t1" }], status: "streaming" });
     // The session hands the draft back; the composer restores it.
-    entry.state = { ...IDLE, failedSendDraft: { text: "Signups climbed" } };
-    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    update({ pendingUserMessages: [], failedSendDraft: { text: "Signups climbed" } });
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("follows the turn of a session that was already working when it sent", () => {
-    fillScreenOverSession();
-    entry.state = { ...IDLE, sessionStatus: "running", status: "streaming" };
-    const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+  it("gives a send whose attachment didn't upload back to the dock, and drops the parked copy", () => {
+    const shot = new File(["a"], "shot.png", { type: "image/png" });
+    const { update } = dockOverSession();
     replyInSession("Signups climbed");
+    act(() =>
+      useChatStore.getState().updateSideChatComposer(`gadget-dock:${sessionId}`, (current) => ({
+        ...current,
+        text: "Make it bars",
+        files: [shot],
+      })),
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(screen.getByRole("status")).toHaveTextContent("Working…");
-    entry.state = IDLE;
-    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
-    expect(screen.getByRole("status")).toHaveTextContent("Replied");
+    update({ pendingUserMessages: [{ tempId: "t1" }] });
+    const remove = vi.fn();
+    update({
+      pendingUserMessages: [],
+      failedUploads: [
+        {
+          tempId: "t1",
+          uploadFailure: { message: "shot.png is too large.", remove, retry: vi.fn() },
+        },
+      ],
+    });
+
+    expect(remove).toHaveBeenCalledOnce();
+    expect(screen.getByRole("alert")).toHaveTextContent("shot.png is too large.");
+    expect(screen.queryByRole("status")).toBeNull();
+    const back = useChatStore.getState().sideChatComposers[`gadget-dock:${sessionId}`]!;
+    expect(back.quotes).toEqual([expect.objectContaining({ text: "Signups climbed" })]);
+    expect(back.text).toBe("Make it bars");
+    expect(back.files).toEqual([shot]);
+    expect(getSessionDraft(sessionId)?.files).toEqual([shot]);
   });
 
-  it("waits for a queued reply's own turn, not the one before it", () => {
-    fillScreenOverSession();
-    entry.state = { ...IDLE, sessionStatus: "running", status: "streaming" };
-    const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
-    const update = (state: Partial<EntryState>) => {
-      entry.state = { ...entry.state, ...state };
-      view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
-    };
+  it("keeps a queued reply Queued while the turn before it finishes, then Sent once the queue sends it", () => {
+    const { update } = dockOverSession({ sessionStatus: "running", status: "streaming" });
     replyInSession("Signups climbed");
 
     fireEvent.click(screen.getByRole("button", { name: "Queue" }));
     expect(screen.getByRole("status")).toHaveTextContent("Queued");
-    // The turn before it finishes while the reply still waits.
+    expect(screen.getByRole("button", { name: "Open session ↗" })).toBeTruthy();
     update({ sessionStatus: "idle", status: "idle" });
     expect(screen.getByRole("status")).toHaveTextContent("Queued");
 
-    // The queue sends it, and its own turn runs.
     act(() => useChatStore.setState({ queuedMessages: [] }));
-    expect(screen.getByRole("status")).toHaveTextContent("Sending…");
-    update({ sessionStatus: "running" });
-    expect(screen.getByRole("status")).toHaveTextContent("Working…");
-    update({ sessionStatus: "idle" });
-    expect(screen.getByRole("status")).toHaveTextContent("Replied");
+    expect(screen.getByRole("status")).toHaveTextContent("Sent");
   });
 
   it.each([
@@ -375,7 +427,7 @@ describe("the reply dock over a session", () => {
 
     const queueId = queuedId();
     act(() => useChatStore.setState({ queuedMessages: [] }));
-    expect(screen.getByRole("status")).toHaveTextContent("Sending…");
+    expect(screen.getByRole("status")).toHaveTextContent("Sent");
     act(() =>
       useChatStore.setState({
         queuedMessages: [

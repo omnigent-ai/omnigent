@@ -1821,7 +1821,11 @@ describe("grid cell composer shares its session's draft", () => {
     expect(send).toHaveBeenCalledExactlyOnceWith("From the dock, edited", "agent_side", undefined, {
       pinnedConversationId: childId,
     });
-    expect(onSend).toHaveBeenCalledExactlyOnceWith("sent");
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("sent", {
+      text: "From the dock, edited",
+      quotes: [],
+      files: [],
+    });
     expect(useChatStore.getState().sideChatComposers[dockKey]).toBeUndefined();
     expect(getSessionDraft(childId)).toBeUndefined();
   });
@@ -1863,7 +1867,11 @@ describe("grid cell composer shares its session's draft", () => {
     fireEvent.change(input, { target: { value: "After this turn" } });
     fireEvent.click(screen.getByTestId("side-chat-send"));
 
-    expect(onSend).toHaveBeenCalledExactlyOnceWith("queued");
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("queued", {
+      text: "After this turn",
+      quotes: [],
+      files: [],
+    });
     expect(send).not.toHaveBeenCalled();
     expect(useChatStore.getState().queuedMessages).toEqual([
       expect.objectContaining({ conversationId: childId, text: "After this turn" }),
@@ -1879,9 +1887,16 @@ describe("grid cell composer shares its session's draft", () => {
     };
     const text = serializeReplyDraft(replyDraft);
     setSessionDraft(childId, { text, replyDraft, files: [shot] });
-    const { dockKey } = dockComposer();
+    const onSend = vi.fn();
+    const { dockKey } = dockComposer(onSend);
     fireEvent.click(screen.getByTestId("side-chat-send"));
     expect(send).toHaveBeenCalledOnce();
+    // The dock gets what was sent, to give back if an attachment doesn't upload.
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("sent", {
+      text: "Make it bars",
+      quotes: [expect.objectContaining({ before: "", text: "Signups climbed" })],
+      files: [shot],
+    });
     expect(getSessionDraft(childId)).toBeUndefined();
 
     act(() =>

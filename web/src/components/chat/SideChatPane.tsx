@@ -127,6 +127,7 @@ import {
   restoreReplyDraft,
   serializeReplyDraft,
   snapshotReplyDraft,
+  type ReplyQuote,
 } from "@/lib/replyDraft";
 import {
   buildOutgoingMessage,
@@ -295,6 +296,14 @@ const SIDE_CHAT_KEYBOARD: ComposerKeyboardPolicy = {
 
 /** Whether a composer's message went out now or waits in the session's queue for its turn. */
 export type ComposerDelivery = "sent" | "queued";
+
+/** A composer's draft as it was sent: its text, quote cards, attachments and tags. */
+export interface ComposerSubmission {
+  text: string;
+  quotes: ReplyQuote[];
+  files: File[];
+  mentions?: TaggedMentions;
+}
 
 const NO_TAGGED_MENTIONS: TaggedMentions = { files: [], sessions: [] };
 
@@ -923,8 +932,11 @@ function SideChatComposer({
   pending: boolean;
   starting: boolean;
   onStart?: (text: string) => Promise<void>;
-  /** Called when a live tab sends (`"sent"`) or queues (`"queued"`) a follow-up. */
-  onSend: (delivery: ComposerDelivery) => void;
+  /**
+   * Called when a live tab sends (`"sent"`) or queues (`"queued"`) a follow-up, with what the
+   * composer held; a local command (a skill) carries none.
+   */
+  onSend: (delivery: ComposerDelivery, submitted?: ComposerSubmission) => void;
   gridComposer?: GridComposerSlots;
   /** The composer entry it edits, for one outside a side chat or grid cell. */
   composerKey?: string;
@@ -1443,6 +1455,13 @@ function SideChatComposer({
       ? buildOutgoingMessage({ quotes, text }, trimmed, sendContext)
       : { text: serializeReplyDraft({ quotes, text: trimmed }), replyDraft: undefined };
     const message = composed.text;
+    // What was in the composer, for a caller that can give it back if the send fails.
+    const submitted: ComposerSubmission = {
+      text,
+      quotes,
+      files,
+      ...(gridCell && sessionMentions ? { mentions: sessionMentions } : {}),
+    };
     const child = conversationRegistry.peek(childId)?.getState();
     if (
       queues &&
@@ -1460,7 +1479,7 @@ function SideChatComposer({
     ) {
       clearComposer(composerKey);
       if (gridCell) clearLocalReviewContexts(childId);
-      onSend("queued");
+      onSend("queued", submitted);
       enqueueMessage(
         message,
         outgoing,
@@ -1474,7 +1493,7 @@ function SideChatComposer({
     if (isCompactControl(harness, message, outgoing) && rejectBusyCompact(childId)) return;
     clearComposer(composerKey);
     if (gridCell) clearLocalReviewContexts(childId);
-    onSend("sent");
+    onSend("sent", submitted);
     void send(message, agentId, outgoing, {
       pinnedConversationId: childId,
       ...(composed.replyDraft ? { replyDraft: composed.replyDraft } : {}),
@@ -1793,7 +1812,7 @@ export function SessionDraftComposer({
   sessionId: string;
   composerKey: string;
   placeholder?: string;
-  onSend: (delivery: ComposerDelivery) => void;
+  onSend: (delivery: ComposerDelivery, submitted?: ComposerSubmission) => void;
 }) {
   useEffect(() => {
     void ensureConversationStreamed(sessionId);
