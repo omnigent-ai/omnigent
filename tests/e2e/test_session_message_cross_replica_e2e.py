@@ -406,9 +406,9 @@ def _describe(hop: dict[str, Any], worker_host: str) -> str:
     return f"  {key:<17} -> replica {hop['replica'].upper()}: HTTP {hop['status']}{refusal}"
 
 
-def _assert_reaped(root: Path) -> None:
-    _, survivors = reap_leaked_omnigent_processes(root)
-    assert not survivors, f"Processes survived cleanup for {root}: {survivors}"
+def _assert_reaped(data_dir: Path) -> None:
+    _, survivors = reap_leaked_omnigent_processes(data_dir)
+    assert not survivors, f"Processes survived cleanup for {data_dir}: {survivors}"
 
 
 def test_unkeyed_lead_messages_reach_worker_on_another_replica(
@@ -418,7 +418,9 @@ def test_unkeyed_lead_messages_reach_worker_on_another_replica(
     mock = isolated_mock_llm_server_url
     config = tmp_path / "config"
     write_model_config(config, mock, "claude-sonnet-4-20250514", "gpt-4o")
-    base_env = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG", "TMPDIR"}}
+    # Keep the suite's private harness root so these hosts never sweep a shared one.
+    allowed = {"PATH", "LANG", "TMPDIR", "OMNIGENT_HARNESS_TMP_PARENT"}
+    base_env = {k: v for k, v in os.environ.items() if k in allowed}
     env = {
         "OMNIGENT_FEATURES": "sibling_sessions",
         "OMNIGENT_DISABLE_CATALOG_LOOKUP": "1",
@@ -477,7 +479,8 @@ def test_unkeyed_lead_messages_reach_worker_on_another_replica(
             ("worker", worker_host, "1"),
         ):
             root = tmp_path / f"{name}-host"
-            resources.callback(_assert_reaped, root)
+            # isolated_host's data dir, which the host's runners inherit.
+            resources.callback(_assert_reaped, root / "home" / ".omnigent")
             host = resources.enter_context(
                 isolated_host(
                     root,
@@ -487,7 +490,6 @@ def test_unkeyed_lead_messages_reach_worker_on_another_replica(
                     config={"runner": {"idle_timeout_s": 0}},
                     host_id=host_id,
                     name=f"{name}-host",
-                    cwd=_REPO,
                 )
             )
             host.wait_online(client, timeout=60)
