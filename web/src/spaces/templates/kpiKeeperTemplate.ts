@@ -1001,12 +1001,13 @@ const PAGE_SCRIPT = `
   function suggestionsSection() {
     const all = [...store.suggestions.values()];
     const open = all.filter((s) => (s.value.status || "open") === "open").sort(byCreated);
+    const saved = all.filter((s) => s.value.status === "saved").sort(byCreated);
     const picked = all.filter((s) => s.value.status === "picked").sort(byCreated);
     const dismissed = all.filter((s) => s.value.status === "dismissed").length;
-    if (!open.length && !picked.length) return dismissed ? h("p", { class: "muted small-text", style: "margin-top:14px" }, dismissed + " dismissed suggestion" + (dismissed === 1 ? "" : "s") + ". Scan again for more.") : null;
+    if (!open.length && !saved.length && !picked.length) return dismissed ? h("p", { class: "muted small-text", style: "margin-top:14px" }, dismissed + " dismissed suggestion" + (dismissed === 1 ? "" : "s") + ". Scan again for more.") : null;
     return [
-      h("div", { class: "group-title" }, "Suggestions · " + (open.length + picked.length)),
-      h("div", { class: "sugg-list" }, open.concat(picked).map(suggestionCard)),
+      h("div", { class: "group-title" }, "Suggestions · " + (open.length + saved.length + picked.length)),
+      h("div", { class: "sugg-list" }, open.concat(saved, picked).map(suggestionCard)),
     ];
   }
   async function hasWatch() {
@@ -1439,7 +1440,7 @@ const PAGE_SCRIPT = `
         v.status === "new" ? h("div", { class: "row", style: "margin-top:6px" },
           h("button", { type: "button", class: "primary small", "data-omnigent-requires": "action", disabled: investigationBusy(ch.id) || busy.has("chg:" + ch.id), onclick: () => investigate(ch) }, busy.has("inv:" + ch.id) ? "Starting…" : "Investigate"),
           h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: investigationBusy(ch.id) || triageAnswerBusy(ch.id) || busy.has("chg:" + ch.id), onclick: () => run("chg:" + ch.id, () => mutate("changes", ch.id, (x) => { if (x.status !== "new") return null; x.status = "ignored"; x.updated_at = nowIso(); return x; })) }, busy.has("chg:" + ch.id) ? "Saving…" : "Ignore"),
-          h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: investigationBusy(ch.id) || triageAnswerBusy(ch.id) || busy.has("chg:" + ch.id), onclick: () => run("chg:" + ch.id + ":d", () => mutate("changes", ch.id, (x) => { if (x.status !== "new") return null; x.status = "dismissed"; x.updated_at = nowIso(); return x; })) }, "Dismiss")) : null,
+          h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: investigationBusy(ch.id) || triageAnswerBusy(ch.id) || busy.has("chg:" + ch.id), onclick: () => run("chg:" + ch.id, () => mutate("changes", ch.id, (x) => { if (x.status !== "new") return null; x.status = "dismissed"; x.updated_at = nowIso(); return x; })) }, "Dismiss")) : null,
         errLine("inv:" + ch.id), errLine("chg:" + ch.id), errLine("chg:" + ch.id + ":d"));
     };
     return h("div", { class: "card" },
@@ -1524,14 +1525,14 @@ export const KPI_KEEPER_GUIDE = [
   "",
   "This is agent-side guidance, not server-enforced: another editor's page records their answer briefly, and a page write after cleanup can remain. On refusal, remove a response only if its nonempty `response.answer_id` equals `params.answer_id`; use sys_space_records with `if_version`, re-read on conflict, and leave other responses alone. Report `done` that only the person who started the watch can answer from their own space session. Without a matching ID, do not clear a response.",
   "",
-  "If `owner_space_id` is set and differs from this space's ID, this watch was copied. Before handling an action, adopt it: never message the source loop; clear `series_timer_id` and `stall_timer_id` without calling sys_timer_cancel (they belong to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note; a task whose worker belongs to the source becomes `blocked` with `ask` and options to drive it here or leave it there. Conditionally set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, and if the stage was `watching`, set `paused` with agent `feedback` and a `status_note` saying it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Missing `owner_space_id` alone is not proof of a copy. Resume starts this space's loop and timers; Pause or Stop need no source loop. For an answer without a local loop, the owner starts a paused loop and relays the answer; it must not resume work until asked.",
+  "If `owner_space_id` is set and differs from this space's ID, this watch was copied. Before handling an action, adopt it: never message the source loop; clear `series_timer_id` and `stall_timer_id` without calling sys_timer_cancel (they belong to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note; a task whose worker belongs to the source becomes `blocked` with options to drive it here or leave it there. Conditionally set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, and if the stage was `watching`, set `paused` with agent `feedback` and a `status_note` saying it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Missing `owner_space_id` alone is not proof of a copy. Resume starts this space's loop and timers; Pause or Stop need no source loop. For an answer without a local loop, the owner starts a paused loop and relays the answer; it must not resume work until asked.",
   "",
   "## Flow",
   "",
   '1. No `watches` record yet: the page asks which KPI to watch. `scan_kpis` fills `suggestions`; the person picks one ("Watch this") or names their own KPI. Either way the page creates the single `watches` record (stage `new`) and requests `evaluate_watch`.',
   "2. `evaluate_watch`: stage `evaluating`, then `planned` or `not_feasible`.",
   "3. `planned`: the person sends feedback (`revise_plan`) or says go (`start_watch`).",
-  "4. `watching`, `paused` and `done`, changed through `control_watch`. Each pass appends a point and detects changes; `measure_now` runs one pass now; `investigate_change` opens one investigation.",
+  "4. `watching`, `paused` and `done`, changed through `control_watch`. Each pass appends a point and detects changes; `measure_now` runs one pass now.",
   "",
   'Before go, the person can discard the KPI ("Pick a different KPI"). The page deletes the `watches` record, which deletes its changes, tasks and series, and sets the picked suggestion back to `saved`. Any action still about the old KPI is moot: report it done with a plain summary.',
   "",
@@ -1574,10 +1575,10 @@ export const KPI_KEEPER_GUIDE = [
   "",
   "## Investigating a change",
   "",
-  "The person picks which changes to investigate, through the task's options, a free-text answer, or the change card's **Investigate** button (`investigate_change`). An investigation runs as its own worker session (a child of the loop) recorded in the change's `session_id`:",
+  "The person picks which changes to investigate, through the task's options, a free-text answer, or the change card's **Investigate** button (`investigate_change`). The space session relays the request to the loop, which starts the worker with sys_session_create as its own child (sys_session_create makes the caller the parent; sys_session_send reaches only direct children) and records the worker in the change's `session_id`. The worker investigates read-only:",
   "",
   "1. Set the change `investigating` (with `if_version`; re-read on conflict), then investigate read-only: slice the metric around `detected_at`, read the change sources in the correlation window, and match candidate causes against the shape and timing of the change. Record each candidate with short evidence in `causes`.",
-  "2. Write what was learned to `findings`, and, when a next step is clear, one line in `proposed_fix`. Set `explained` when the cause is established, with the evidence it rests on. If the investigation cannot establish a cause, say so in `findings`, leave the change `investigating` or return it to `new`, and ask the person.",
+  "2. Write what was learned to `findings`, and, when a next step is clear, one line in `proposed_fix`. Set `explained` when the cause is established, with the evidence it rests on. If the investigation cannot establish a cause, say so in `findings` and ask the person.",
   "3. A fix may be implemented and its pull request opened without another approval; drive it to merge-ready as review and CI allow. Merging, deploying, rolling back, changing a feature flag, and any change to shared, staging or production systems need a `needs_approval` task and the person's explicit answer. The Go decision approved the watch, not these operations.",
   "4. After an approved fix or rollback, the next passes show whether the metric returned to its band; record that in the change's `findings`.",
   "",
@@ -1592,7 +1593,7 @@ export const KPI_KEEPER_GUIDE = [
     additionalBullets: [
       "While evaluating or scanning, split the reading: dashboards, queries and sessions can be read side by side.",
       "One worker per change; the loop appends series points so passes stay ordered and deduplicated.",
-      "A candidate cause must match the change's timing and shape, and the findings should say what was ruled out.",
+      "A candidate cause must match the change's timing and shape; the findings say what was ruled out.",
     ],
   }),
   ...checkingForStallsGuide({
@@ -1874,16 +1875,20 @@ export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         "this watch); if it is missing or already `investigating`, `explained`, `ignored` or " +
         "`dismissed`, report `done` that there is nothing to investigate. Otherwise set its status " +
         "`investigating` with sys_space_records using `if_version` (SDK `ifVersion`), re-reading on " +
-        "conflict. Start a worker session (sys_session_create, a child of the loop) that investigates " +
-        'read-only as the guide\'s "Investigating a change" section says: slice the metric around ' +
-        "detected_at, read the change sources in the correlation window, and record candidate causes " +
-        "with short evidence. Record the worker on the action and in the change's `session_id`. The " +
-        "worker writes `findings` and `proposed_fix` back with `if_version` and sets `explained` when " +
-        "the cause is established. A fix pull request is allowed; merging, deploying, rolling back, " +
-        "feature-flag changes, and changing shared, staging or production systems need a " +
-        "`needs_approval` task. " +
-        "params.question is extra context from the person: pass it to the worker and note it in the " +
-        "change. Summary: what the worker will check first.",
+        "conflict. Do not create the worker here: sys_session_create makes the caller the parent, and " +
+        "this session cannot reach another session's child with sys_session_send. Relay instead: send " +
+        "the change ID, params.question and a short instruction to the loop session with " +
+        "sys_session_send. The loop creates the worker session with sys_session_create (its own child, " +
+        "so its answers are reachable), investigates read-only as the guide's \"Investigating a " +
+        'change" section says — slice the metric around detected_at, read the change sources in the correlation ' +
+        "window, record candidate causes with short evidence — and records the worker in the change's " +
+        "`session_id`. The worker writes `findings` and `proposed_fix` back with `if_version` and sets " +
+        "`explained` when the cause is established. Answers to the worker's tasks follow the " +
+        "owner-to-loop-to-worker route of respond_to_task; the loop relays them to its direct child. A " +
+        "fix pull request is allowed; merging, deploying, rolling back, feature-flag changes, and " +
+        "changing shared, staging or production systems need a `needs_approval` task. " +
+        "params.question is extra context from the person: pass it through the relay and note it in the " +
+        "change. Summary: that the investigation was handed to the loop and what it will check first.",
       params: {
         type: "object",
         additionalProperties: false,

@@ -1748,8 +1748,12 @@ its discoverability.
   the watch with **Go**. **Watch this** picks a suggestion, **Measure now**
   requests one pass, and a change card's **Investigate** opens an investigation
   while **Ignore** and **Dismiss** triage it without one; a change being
-  investigated offers neither until it settles. Its template tests cover these
-  actions.
+  investigated offers neither until it settles. Before starting, **Pick a
+  different KPI** → **Discard** removes the KPI and its plan and puts a picked
+  suggestion back as **Saved** in the picker; a not-workable KPI can take more
+  context via **Check again**. **Pause** stops after the current pass;
+  **Resume** continues, **Stop** wraps up, and **Watch again** continues a
+  stopped watch. Its template tests cover these actions.
   Once a story is built, Data story drops its "How this works" guide. Neither Data
   story nor Where was I has a way back to an earlier look on the page; the space session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly
