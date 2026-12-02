@@ -609,3 +609,74 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
             is None
         )
     assert store.acquire_lease("sweep", "worker", 1) == {}
+
+    store.release_lease("sweep", "worker", completed=True)
+    monkeypatch.setattr(store, "deleted_projects", page)
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
+    queue = SqlBetaFactoryQueue
+    queue_only = "6" * 32
+    kept_ids, removed_ids = [], []
+    # The first pages contain only reserved/live rows. A deleted project's rows
+    # may be delayed, leased or unreadable; cleanup needs only their ownership.
+    for index, owner in enumerate((WORKSPACE_SCOPE, alive, alive, queue_only, queue_only), 1):
+        item_id = store.enqueue("jobs", owner, {"v": 1}, delay_seconds=86_400)
+        stable_id = f"{index:032x}"
+        with store._engine.begin() as connection:
+            values: dict[str, Any] = {"id": stable_id, "lease_until": int(clock.now) + 100}
+            if owner == queue_only:
+                values["payload"] = sa.type_coerce(b"unreadable queue payload", sa.LargeBinary)
+            connection.execute(sa.update(queue).where(queue.id == item_id).values(**values))
+        (removed_ids if owner == queue_only else kept_ids).append(stable_id)
+    with workspace_scope(3):
+        # A project existing in another workspace does not keep this row alive.
+        removed_ids.append(store.enqueue("jobs", alive, {"v": 1}))
+    store.acquire_lease("reserved", "holder", 100)
+    reserved_before = _raw_rows(store, queue, WORKSPACE_SCOPE)
+    sweep_queue = store.sweep_queue
+    queue_pages, project_reads = [], []
+
+    def timed_queue(state: dict[str, Any]) -> int:
+        with recorded_statements(engines=[store._engine]) as statements:
+            deleted = sweep_queue(state)
+        queue_selects = [
+            sql for sql in statements if sql.startswith("SELECT") and "beta_factory_queue" in sql
+        ]
+        project_selects = [
+            sql for sql in statements if sql.startswith("SELECT") and "projects" in sql
+        ]
+        assert len(queue_selects) == 1 and "LIMIT" in queue_selects[0]
+        assert "payload" not in queue_selects[0]
+        assert len(project_selects) <= 2
+        project_reads.append(len(project_selects))
+        queue_pages.append((deleted, dict(state)))
+        elapsed[0] += 0.6
+        return deleted
+
+    monkeypatch.setattr(store, "sweep_queue", timed_queue)
+    for _ in range(5):
+        run_sweep(
+            store,
+            holder="worker",
+            pacing=Pacing(budget_seconds=1),
+            monotonic=lambda: elapsed[0],
+            sleep=_no_sleep,
+        )
+        if queue_pages[-1][1]["queue_complete"]:
+            break
+        with workspace_scope(0):
+            saved = store.acquire_lease("sweep", "inspect", 1)
+            assert saved is not None and saved["queue_after"] == queue_pages[-1][1]["queue_after"]
+            store.release_lease("sweep", "inspect")
+    assert queue_pages[-1][1]["queue_complete"]
+    assert queue_pages[0][0] == queue_pages[1][0] == 0
+    assert project_reads[:3] == [0, 1, 1]
+    assert sum(deleted for deleted, _ in queue_pages) == len(removed_ids)
+    assert _raw_rows(store, queue, queue_only) == []
+    assert _raw_rows(store, queue, WORKSPACE_SCOPE) == reserved_before
+    with store._engine.connect() as connection:
+        assert set(
+            connection.execute(sa.select(queue.id).where(queue.queue == 901)).scalars()
+        ) == set(kept_ids)
+    # A completed walk wraps and reaches a new orphan before the former cursor.
+    store.enqueue("jobs", queue_only, {"v": 1})
+    assert run_sweep(store, holder="worker", sleep=_no_sleep) == 1

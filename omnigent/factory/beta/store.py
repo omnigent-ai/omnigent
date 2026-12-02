@@ -827,6 +827,7 @@ class SqlAlchemyBetaFactoryStore:
         Not gated: it runs when the project is deleted. Events go first, then
         documents, with the counters last. Callers loop, pacing, until it returns 0.
         Run the kinds' cleaners (``omnigent.factory.beta.cleanup``) first.
+        Queue rows are removed by the bounded queue sweep after project deletion.
 
         :raises BetaStoreError: For a reserved scope, which no project delete removes.
         """
@@ -1349,6 +1350,64 @@ class SqlAlchemyBetaFactoryStore:
         if table_index >= len(tables):
             return missing, None
         return missing, [table_index, *(cursor or ())]
+
+    def sweep_queue(self, state: dict[str, Any]) -> int:
+        """Delete orphaned queue rows from one bounded primary-key page.
+
+        Save progress in ``state`` even when the page contains only live projects
+        or reserved scopes. Payloads are never opened. Callers persist the state
+        under the global sweep lease and continue until ``queue_complete``.
+        """
+        queue = SqlBetaFactoryQueue
+        key = (queue.workspace_id, queue.queue, queue.id)
+        batch = select(*key, queue.project_id).order_by(*key).limit(DELETE_BATCH)
+        cursor = state.get("queue_after")
+        if cursor is not None:
+            try:
+                workspace, code, item_id = cursor
+                if not (
+                    type(workspace) is int
+                    and -(2**63) <= workspace < 2**63
+                    and type(code) is int
+                    and -(2**15) <= code < 2**15
+                    and isinstance(item_id, str)
+                    and _project(item_id) == item_id
+                ):
+                    raise ValueError("invalid queue sweep cursor")
+            except (TypeError, ValueError):
+                pass
+            else:
+                batch = batch.where(keyset_after(self._engine.dialect.name, key, cursor))
+
+        def write(session: Session) -> tuple[int, list[Any] | None, bool]:
+            rows = list(session.execute(batch.with_for_update(skip_locked=True)))
+            owners: defaultdict[int, set[str]] = defaultdict(set)
+            for row in rows:
+                if row.queue != LEASE_QUEUE_CODE and not is_reserved_scope(row.project_id):
+                    owners[row.workspace_id].add(row.project_id)
+            missing: set[tuple[int, str]] = set()
+            for workspace, projects in sorted(owners.items()):
+                found = set(
+                    session.execute(
+                        select(SqlProject.id).where(
+                            SqlProject.workspace_id == workspace, SqlProject.id.in_(projects)
+                        )
+                    ).scalars()
+                )
+                missing.update((workspace, project) for project in projects - found)
+            keys = [
+                tuple(row[:3])
+                for row in rows
+                if row.queue != LEASE_QUEUE_CODE and (row.workspace_id, row.project_id) in missing
+            ]
+            if keys:
+                session.execute(delete(queue).where(tuple_(*key).in_(keys)))
+            after = list(rows[-1][:3]) if rows else None
+            return len(keys), after, len(rows) < DELETE_BATCH
+
+        deleted, after, complete = self._write("sweep_queue", write)
+        state.update(queue_after=after, queue_complete=complete)
+        return deleted
 
     # ── Internals ───────────────────────────────────────────────────────────
 

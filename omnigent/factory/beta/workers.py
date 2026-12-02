@@ -102,6 +102,11 @@ class _Run:
                     and state.get("step") == 0
                     and not state.get("documents_complete")
                 )
+                or (
+                    state is not None
+                    and state.get("projects_complete")
+                    and not state.get("queue_complete")
+                )
             )
         ):
             self._sleep(self._pacing.pause_seconds)
@@ -164,7 +169,8 @@ def run_sweep(
     Each page of projects is checked against ``projects``, and each missing project's
     rows go as a project delete removes them, cleaners first. The cursor is saved in the
     lease once a page's projects are cleared, so the next run resumes there; a
-    finished walk starts over. Returns how many rows the run deleted.
+    finished walk starts over. A separate primary-key walk removes orphaned queue
+    rows, including projects with no documents or events. Returns rows deleted.
 
     :param holder: This worker's identity, unique per process, e.g. ``"host:pid"``.
     """
@@ -175,15 +181,22 @@ def run_sweep(
     completed = False
     try:
         cursor = state.get("cursor")
-        while not run.out_of_time():
+        while not state.get("projects_complete") and not run.out_of_time():
             missing, cursor = store.deleted_projects(cursor)
             for workspace, project in missing:
                 with workspace_scope(workspace):
                     while run.batch(partial(delete_project_batch, store, project)):
                         pass
-            if run.stopped or run.renew({"cursor": cursor}) is None:
+            if run.stopped:
                 break
+            state["cursor"] = cursor
             if cursor is None:
+                state["projects_complete"] = True
+            if run.renew(state) is None:
+                break
+        while state.get("projects_complete") and not run.out_of_time():
+            run.batch(partial(store.sweep_queue, state), state=state)
+            if state.get("queue_complete"):
                 completed = True
                 break
     finally:
