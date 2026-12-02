@@ -77,6 +77,8 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
+    is_unrouted,
+    server_comment_replies_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
@@ -629,6 +631,18 @@ def filter_workflow_tool_schemas(
 ) -> list[_JsonObject]:
     """Hide journal and workflow tools unless the server enables workflows."""
     return schemas if enabled else _strip_tool_schemas(schemas, _JOURNAL_TOOLS)
+
+
+async def filter_server_tool_schemas(
+    schemas: list[_JsonObject], server_client: httpx.AsyncClient | None
+) -> list[_JsonObject]:
+    """Hide tools the connected server cannot serve: workflows and comment replies."""
+    schemas = filter_workflow_tool_schemas(
+        schemas, enabled=await server_workflows_enabled(server_client)
+    )
+    if await server_comment_replies_enabled(server_client):
+        return schemas
+    return _strip_tool_schemas(schemas, {ReplyToCommentTool.name()})
 
 
 def _strip_tool_schemas(
@@ -5224,6 +5238,11 @@ async def _execute_timer_cancel(
     return json.dumps(resp.json())
 
 
+_COMMENT_REPLIES_UNSUPPORTED = (
+    "reply_to_comment is unavailable: this Omnigent server does not support comment replies"
+)
+
+
 async def _execute_comment_tool(
     tool_name: str,
     arguments: str,
@@ -5309,6 +5328,8 @@ async def _execute_comment_tool(
         body = _optional_string(args.get("body"))
         if not comment_id or body is None:
             return json.dumps({"error": "comment_id and body are required"})
+        if not await server_comment_replies_enabled(server_client):
+            return json.dumps({"error": _COMMENT_REPLIES_UNSUPPORTED})
         try:
             response = await server_client.post(
                 f"{base}/{_route_identifier(comment_id, 'Comment')}/replies/agent",
@@ -5316,6 +5337,8 @@ async def _execute_comment_tool(
                 headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
                 timeout=30.0,
             )
+            if is_unrouted(response):
+                return json.dumps({"error": _COMMENT_REPLIES_UNSUPPORTED})
             if response.status_code != 200:
                 return json.dumps(
                     {"error": f"reply_to_comment returned {response.status_code}: {response.text}"}
