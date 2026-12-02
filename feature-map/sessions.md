@@ -432,7 +432,14 @@ the header menu), and each place is a separate entry point.
   **Conversation** card shows the latest three notes or all notes. **See an example climb** shows a read-only example;
   **Suggest more** and the hypothesis **Add** box propose further ideas. **Pause**
   stops after the current step; **Resume** continues, **Stop** wraps up with the
-  best result, and **Climb further** continues a finished climb. With spaces on,
+  best result, and **Climb further** continues a finished climb. **Docs keeper**
+  keeps one repository's docs set current: after pull requests merge it records
+  one item per merged change, updates the pages each change made stale, and
+  opens doc PRs, driven to merge-ready before **Waiting on you** asks to merge.
+  **Run a pass now** and **Check for drift** run the scheduled work by hand; the
+  drift sweep flags pages that no longer match the code and asks how to handle
+  the ones it is unsure about. **See an example queue** shows a read-only
+  example. With spaces on,
   sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because space tabs and full screen live only in
   it. A space's toolbar renames it in place from its name, and has **Comments**

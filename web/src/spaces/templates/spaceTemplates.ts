@@ -2,11 +2,13 @@
 // revision is published as the space's first version.
 
 import { DATA_STORY_REVISION } from "./dataStoryTemplate";
+import { DOCS_KEEPER_REVISION } from "./docsKeeperTemplate";
 import type { CreateSpaceRevisionRequest } from "../api/spaceApi";
 import { HILL_CLIMBER_REVISION } from "./hillClimberTemplate";
 import { WHERE_WAS_I_REVISION } from "./whereWasITemplate";
 
-export type SpaceTemplateId = "where-was-i" | "data-story" | "hill-climber" | "blank";
+export type SpaceTemplateId =
+  "where-was-i" | "data-story" | "hill-climber" | "docs-keeper" | "blank";
 
 export interface SpaceTemplate {
   id: SpaceTemplateId;
@@ -60,6 +62,19 @@ const messages = {
   climbSuggestScan: "Find targets in my sessions from the last 2 weeks",
   climbSuggestOwn: "Climb the wall time of our test suite",
   climbSuggestLocal: "Keep experiments local: nothing in staging or production",
+  docsName: "Docs keeper",
+  docsDescription:
+    "Keeps a repository's docs, feature maps and runbooks current: after pull requests merge, it updates the pages each change made stale and opens doc PRs.",
+  docsShowsTarget: "A docs set to keep current, from your recent sessions or one you name",
+  docsShowsCheck:
+    "A check before any work: merged PRs are listable, the doc paths exist, and a docs build or lint runs",
+  docsShowsQueue:
+    "One item per merged pull request, its affected pages and its doc PR, driven to merge-ready",
+  docsShowsDrift:
+    "A drift sweep that flags pages no longer matching the code, and what waits on you to merge or decide",
+  docsSuggestScan: "Find docs sets my sessions keep making stale",
+  docsSuggestOwn: "Keep the docs and runbooks of our search service current",
+  docsSuggestCadence: "Run a pass every morning instead of daily",
   blankName: "Blank",
   blankDescription: "An empty space. Describe what it should do in its session.",
   blankShows: "Nothing yet: its session builds it with you",
@@ -108,6 +123,19 @@ export const SPACE_TEMPLATES: readonly SpaceTemplate[] = [
     ],
     suggestions: [messages.climbSuggestScan, messages.climbSuggestOwn, messages.climbSuggestLocal],
     revision: HILL_CLIMBER_REVISION,
+  },
+  {
+    id: "docs-keeper",
+    name: messages.docsName,
+    description: messages.docsDescription,
+    shows: [
+      messages.docsShowsTarget,
+      messages.docsShowsCheck,
+      messages.docsShowsQueue,
+      messages.docsShowsDrift,
+    ],
+    suggestions: [messages.docsSuggestScan, messages.docsSuggestOwn, messages.docsSuggestCadence],
+    revision: DOCS_KEEPER_REVISION,
   },
   {
     id: "blank",
