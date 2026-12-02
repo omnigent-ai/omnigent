@@ -142,9 +142,8 @@ def test_read_pdf_pages_budget_uses_json_escaped_text_length(
     images = sum(len(page["image_base64"]) for page in pages)
     raw = images + sum(len(page["text"]) for page in pages)
     escaped = images + sum(len(json.dumps(page["text"])) for page in pages)
-    assert (
-        escaped > raw * 1.2
-    )  # non-ASCII text escapes to \\uXXXX, so counting characters undercounts
+    # Non-ASCII text escapes to six bytes per character, so counting characters undercounts.
+    assert escaped > raw * 1.2
     monkeypatch.setattr(os_env_pdf, "PDF_MAX_RESULT_BYTES_PER_READ", (raw + escaped) // 2)
     assert "error" in read_pdf_pages(path, None)
 
