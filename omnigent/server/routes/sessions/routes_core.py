@@ -3514,20 +3514,9 @@ def register_core_routes(
                 if user_id is not None
                 else False
             )
-            accessible = [
-                cid
-                for cid in watched
-                if _permission_level_from_grants(
-                    user_id, perms_by_conv.get(cid, []), user_is_admin
-                )
-                is not None
-            ]
         else:
             perms_by_conv = {}
             user_is_admin = False
-            accessible = list(watched)
-        if not accessible:
-            return []
 
         def _load_sessions(ids: list[str]) -> list[Conversation]:
             """Bulk-load the accessible conversations that are sessions
@@ -3540,7 +3529,22 @@ def register_core_routes(
                 if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
             ]
 
-        convs = await asyncio.to_thread(_load_sessions, accessible)
+        convs = await asyncio.to_thread(_load_sessions, list(watched))
+        project_levels = (
+            await asyncio.to_thread(_project_levels, user_id, convs, perms_by_conv, user_is_admin)
+            if permission_store is not None
+            else {}
+        )
+        if permission_store is not None:
+            convs = [
+                conv
+                for conv in convs
+                if conv.id in project_levels
+                or _permission_level_from_grants(
+                    user_id, perms_by_conv.get(conv.id, []), user_is_admin
+                )
+                is not None
+            ]
         if not convs:
             return []
         from omnigent.server.session_families import project_families
@@ -3574,6 +3578,7 @@ def register_core_routes(
                 user_id=user_id,
                 user_is_admin=user_is_admin,
                 permissions_enabled=permission_store is not None,
+                project_level=project_levels.get(conv.id),
                 pending_count=pending_counts.get(conv.id, 0),
                 child_session_ids=child_ids_by_parent[conv.id],
                 comments_fingerprint=comments_fingerprints.get(conv.id),
@@ -5296,16 +5301,19 @@ def register_core_routes(
                     str(exc),
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
-        level = await _get_permission_level(user_id, session_id, permission_store)
+        access = await _require_access_and_level(
+            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+        )
         # PATCH callers consume only the snapshot's scalar fields (clients
         # hydrate transcripts via GET /sessions/{id}/items), so skip the
         # items read — it dominated this response's size and build time.
         snapshot = await _get_session_snapshot(
             conversation_store,
             session_id,
-            level,
+            access.level,
             agent_store,
             agent_cache,
+            conversation=access.conversation,
             liveness_lookup=liveness_lookup,
             include_items=False,
             include_usage=include_usage,

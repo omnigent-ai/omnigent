@@ -11,6 +11,7 @@ import httpx
 import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
@@ -211,14 +212,30 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("direct_read", [False, True])
 async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, direct_read: bool
 ) -> None:
     app, _ = _app(db_uri, tmp_path, "factory")
     async with _client(app) as client:
         session_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
         # A direct READ grant is the part the resolve cache keeps.
-        SqlAlchemyPermissionStore(db_uri).grant(BOB, session_id, LEVEL_READ)
+        if direct_read:
+            SqlAlchemyPermissionStore(db_uri).grant(BOB, session_id, LEVEL_READ)
+        edited = await client.patch(
+            f"/v1/sessions/{session_id}", json={"title": "Shared edit"}, headers=AS_BOB
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["permission_level"] == LEVEL_EDIT
+
+        def watched_level():
+            with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
+                ws.send_json({"type": "watch", "session_ids": [session_id]})
+                frame = ws.receive_json()
+                assert frame["type"] == "snapshot", frame
+                return frame["items"][0]["permission_level"] if frame["items"] else None
+
+        assert watched_level() == LEVEL_EDIT
         levels = [await _level(client, session_id)]
         assert app.state.permission_store._resolve_cache
 
@@ -229,7 +246,9 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
         ):
             change()
             levels.append(await _level(client, session_id))
-    assert levels == [LEVEL_EDIT, LEVEL_READ, LEVEL_EDIT, LEVEL_READ]
+            assert watched_level() == levels[-1]
+    fallback = LEVEL_READ if direct_read else None
+    assert levels == [LEVEL_EDIT, fallback, LEVEL_EDIT, fallback]
 
 
 @pytest.mark.asyncio
