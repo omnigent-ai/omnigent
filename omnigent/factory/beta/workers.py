@@ -73,9 +73,9 @@ class _Run:
         self.stopped = self.stopped or saved is None
         return saved
 
-    def finish(self) -> None:
+    def finish(self, *, completed: bool = False) -> None:
         with workspace_scope(DEFAULT_WORKSPACE_ID):
-            self._store.release_lease(self._lease, self._holder)
+            self._store.release_lease(self._lease, self._holder, completed=completed)
 
     def out_of_time(self) -> bool:
         self.stopped = self.stopped or self._monotonic() >= self._deadline
@@ -119,7 +119,8 @@ def run_purge(
             while run.batch(step) >= beta_store.DELETE_BATCH:
                 pass
     finally:
-        run.finish()
+        # A purge has no cursor to retain, even when its run stops early.
+        run.finish(completed=True)
     return run.deleted
 
 
@@ -144,6 +145,7 @@ def run_sweep(
     state = run.renew()
     if state is None:
         return 0
+    completed = False
     try:
         cursor = state.get("cursor")
         while not run.out_of_time():
@@ -152,8 +154,11 @@ def run_sweep(
                 with workspace_scope(workspace):
                     while run.batch(partial(delete_project_batch, store, project)):
                         pass
-            if run.stopped or run.renew({"cursor": cursor}) is None or cursor is None:
+            if run.stopped or run.renew({"cursor": cursor}) is None:
+                break
+            if cursor is None:
+                completed = True
                 break
     finally:
-        run.finish()
+        run.finish(completed=completed)
     return run.deleted

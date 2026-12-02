@@ -196,7 +196,11 @@ def test_claim_skips_a_corrupt_frame_without_losing_healthy_work(
     ],
 )
 def test_worker_leases_are_exclusive_and_keep_their_state(
-    store: SqlAlchemyBetaFactoryStore, clock: FakeClock, db_uri: str, invalid_lease: dict[str, Any]
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    db_uri: str,
+    invalid_lease: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert store.acquire_lease("worker", "a", 60) == {}
     assert store.acquire_lease("worker", "b", 60) is None
@@ -233,6 +237,36 @@ def test_worker_leases_are_exclusive_and_keep_their_state(
     invalid_state: Any = []
     with pytest.raises(beta_store.BetaStoreError, match="state must be a dict"):
         store.acquire_lease("new-worker", "worker", 60, state=invalid_state)
+
+    # The purge can recover its own unreadable abandoned lease too.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(table).where(*beta_store._lease_pk("purge")).values(payload=invalid_lease)
+        )
+    assert run_purge(store, holder="cleanup", sleep=_no_sleep) == 0
+    # Even with no registered consumers, abandoned leases expire in paced batches.
+    for registry in ("DOC_KINDS", "EVENT_STREAMS", "QUEUES"):
+        monkeypatch.setattr(beta_store, registry, {})
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
+    retention = beta_store.WORKER_LEASE_RETENTION_SECONDS
+    assert store.acquire_lease("live", "current", retention + 120) == {}
+    clock.now += retention + 61
+    pauses: list[float] = []
+    assert run_purge(store, holder="cleanup", sleep=pauses.append) == 3
+    assert pauses == [Pacing().pause_seconds]
+    assert run_sweep(store, holder="cleanup", sleep=_no_sleep) == 0
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert list(connection.execute(sa.select(table.id)).scalars()) == [
+            beta_store._lease_id("live")
+        ]
+    assert store.acquire_lease("live", "other", 60) is None
+    assert store.acquire_lease("worker", "replacement", 60) == {}
+    store.release_lease("worker", "a", completed=True)
+    assert store.acquire_lease("worker", "other", 60) is None
+    store.release_lease("worker", "replacement", completed=True)
+    store.release_lease("live", "current", completed=True)
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert connection.execute(sa.select(table.id)).first() is None
 
 
 def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
@@ -351,4 +385,12 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     assert store.get_doc(alive, "note", "k") is not None
     assert store.get_doc(WORKSPACE_SCOPE, "ws_note", "k") is not None
     assert store.get_doc(store.get_user_scope("alice@example.com"), "user_note", "k") is not None
-    assert store.acquire_lease("sweep", "worker", 1) == {"cursor": None}
+    # The saved cursor survived the interrupted run; completion removes its lease.
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(SqlBetaFactoryQueue.id).where(*beta_store._lease_pk("sweep"))
+            ).first()
+            is None
+        )
+    assert store.acquire_lease("sweep", "worker", 1) == {}

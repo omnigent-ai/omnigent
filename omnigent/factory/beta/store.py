@@ -52,7 +52,12 @@ from omnigent.db.beta_factory_models import (
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
 )
-from omnigent.db.db_models import SqlPreference, SqlProject, current_workspace_id
+from omnigent.db.db_models import (
+    DEFAULT_WORKSPACE_ID,
+    SqlPreference,
+    SqlProject,
+    current_workspace_id,
+)
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, open_envelope
 from omnigent.db.keyset import keyset_after
 from omnigent.db.preference_rows import insert_preference_row_if_missing, upsert_preference_row
@@ -111,6 +116,8 @@ DEAD_LETTER_CAP = 1_000
 DEAD_LETTER_TTL_DAYS = 7
 #: Events of streams no longer registered are purged after this many days.
 UNKNOWN_STREAM_TTL_DAYS = 90
+#: Retain an interrupted worker's resume state for at most this long without renewal.
+WORKER_LEASE_RETENTION_SECONDS = 7 * 86_400
 #: Most projects one deleted-project page checks.
 SWEEP_PAGE_MAX = 100
 
@@ -1032,6 +1039,9 @@ class SqlAlchemyBetaFactoryStore:
         Not gated, like the retention work it serializes. The lease is a queue row in
         the workspace in scope, and it keeps the worker's saved state between runs.
 
+        State expires after :data:`WORKER_LEASE_RETENTION_SECONDS` without renewal;
+        an abandoned walk restarts from the beginning.
+
         :param state: Replaces the saved state when given.
         :returns: The saved state when *holder* now holds the lease, else ``None``.
         """
@@ -1042,14 +1052,22 @@ class SqlAlchemyBetaFactoryStore:
 
         def write(session: Session) -> dict[str, Any] | None:
             found = session.execute(
-                select(SqlBetaFactoryQueue.lease_until, _RAW_QUEUE_PAYLOAD)
+                select(
+                    SqlBetaFactoryQueue.lease_until, _RAW_QUEUE_PAYLOAD, SqlBetaFactoryQueue.due_at
+                )
                 .where(*pk)
                 .with_for_update()
             ).first()
-            lease = _opened_lease(found[1]) if found is not None else {}
+            held = found is not None and found.lease_until is not None and found.lease_until > now
+            abandoned = (
+                found is not None
+                and not held
+                and found.due_at < now - WORKER_LEASE_RETENTION_SECONDS
+            )
+            # The purge must recover its own abandoned lease, including an unreadable one.
+            lease = _opened_lease(found[1]) if found is not None and not abandoned else {}
             if lease is None:
                 return None
-            held = found is not None and found.lease_until is not None and found.lease_until > now
             if held and lease.get("holder") != holder:
                 return None
             saved = lease.get("state", {}) if state is None else state
@@ -1075,8 +1093,8 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("acquire_worker_lease", write)
 
-    def release_lease(self, name: str, holder: str) -> None:
-        """Give up the worker lease *name* if *holder* holds it, keeping its saved state."""
+    def release_lease(self, name: str, holder: str, *, completed: bool = False) -> None:
+        """Release an owned lease; delete completed work, otherwise keep its resume state."""
         pk = _lease_pk(name)
 
         def write(session: Session) -> None:
@@ -1084,7 +1102,12 @@ class SqlAlchemyBetaFactoryStore:
                 select(_RAW_QUEUE_PAYLOAD).where(*pk).with_for_update()
             ).first()
             if found is not None and (_opened_lease(found[0]) or {}).get("holder") == holder:
-                session.execute(update(SqlBetaFactoryQueue).where(*pk).values(lease_until=None))
+                if completed:
+                    session.execute(delete(SqlBetaFactoryQueue).where(*pk))
+                else:
+                    session.execute(
+                        update(SqlBetaFactoryQueue).where(*pk).values(lease_until=None)
+                    )
 
         self._write("release_worker_lease", write)
 
@@ -1094,7 +1117,8 @@ class SqlAlchemyBetaFactoryStore:
         """The purge's steps; each call deletes up to :data:`DELETE_BATCH` expired rows.
 
         Expired documents first, then each stream's events past its TTL, then any
-        event past the longest TTL. Each runs across workspaces over a purge index, so
+        event past the longest TTL and abandoned worker leases. Each runs across
+        workspaces over a purge index, so
         its lease must sit in one fixed workspace, ``DEFAULT_WORKSPACE_ID`` (0), for
         every pod to contend for it; :func:`~omnigent.factory.beta.workers.run_purge`
         takes it there. Not gated: retention runs while Factory is off.
@@ -1105,7 +1129,36 @@ class SqlAlchemyBetaFactoryStore:
             self._purge_documents,
             *(partial(self._purge_events, stream.code, stream.ttl_days) for stream in streams),
             partial(self._purge_events, None, longest),
+            self._purge_worker_leases,
         ]
+
+    def _purge_worker_leases(self) -> int:
+        """Delete abandoned default-workspace leases through the queue's due-time index."""
+        leases, now = SqlBetaFactoryQueue, int(self._clock())
+        scope = (
+            leases.workspace_id == DEFAULT_WORKSPACE_ID,
+            leases.queue == LEASE_QUEUE_CODE,
+        )
+        batch = (
+            select(leases.id, leases.lease_until)
+            .where(*scope, leases.due_at < now - WORKER_LEASE_RETENTION_SECONDS)
+            .order_by(leases.due_at, leases.id)
+            .limit(DELETE_BATCH)
+            .with_for_update(skip_locked=True)
+        )
+
+        def write(session: Session) -> int:
+            # Renewal updates due_at and lease_until together under the same row lock.
+            ids = [
+                row.id
+                for row in session.execute(batch)
+                if row.lease_until is None or row.lease_until <= now
+            ]
+            if ids:
+                session.execute(delete(leases).where(*scope, leases.id.in_(ids)))
+            return len(ids)
+
+        return self._write("purge_worker_leases", write)
 
     def _purge_documents(self) -> int:
         """Delete a batch of expired documents and move their counters down with them."""
