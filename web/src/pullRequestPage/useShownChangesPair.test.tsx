@@ -199,6 +199,8 @@ describe("useShownChangesPair", () => {
     // One half answered and the other off: that half would never come.
     const half = afterPush({ files: result(filesAt(SECOND)), patch: disabled<Patch>() });
     expect(half.view.result.current.outdated).toBe(false);
+    const mirror = afterPush({ files: disabled<Files>(), patch: result(patchAt(SECOND)) });
+    expect(mirror.view.result.current.outdated).toBe(false);
   });
 
   it("keeps the previous pair while a read is queued, as when the browser is offline", () => {

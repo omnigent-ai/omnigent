@@ -3309,16 +3309,25 @@ describe("on the new pull request page", () => {
 
       /**
        * Changes showed the first push, then a push moved the head while its reads are pending,
-       * or `off` as with the host offline.
+       * or `off` as with the host offline. `latestThreadsOn` is the file the latest push's
+       * conversations are on, read before its files.
        */
-      const pushWhileOpen = async (shown: () => Promise<unknown>, { off = false } = {}) => {
+      const pushWhileOpen = async (
+        shown: () => Promise<unknown>,
+        {
+          off = false,
+          latestThreadsOn,
+          keptIncomplete = false,
+        }: { off?: boolean; latestThreadsOn?: string; keptIncomplete?: boolean } = {},
+      ) => {
+        const kept = keptIncomplete ? { ...keptFiles, has_more: true } : keptFiles;
         const pr = state.info!.data!.pr!;
         state.info!.data!.selected_pr_url = url;
         Object.assign(pr, { url, base_sha: "b".repeat(40), head_sha: "1".repeat(40) });
         // Conversations can start on the push the patch is at.
         serveReviewThreads("src/app.ts");
         Object.assign(state.info!.data!.capabilities!, { review_thread_creation: true });
-        state.changes = { ...state.changes!, data: keptFiles } as never;
+        state.changes = { ...state.changes!, data: kept } as never;
         state.diff = {
           object: "session.github.pr_diff",
           patch: "FIRST PATCH",
@@ -3328,7 +3337,7 @@ describe("on the new pull request page", () => {
         const view = renderPanel(false, undefined, (client) => {
           client.setQueryData(
             pullRequestChangedFilesQueryOptions("conv_1", url, first).queryKey,
-            keptFiles,
+            kept,
           );
           client.setQueryData(pullRequestDiffQueryOptions("conv_1", url, first).queryKey, {
             object: "session.github.pr_diff",
@@ -3338,6 +3347,7 @@ describe("on the new pull request page", () => {
         fireEvent.mouseDown(screen.getByRole("tab", { name: /^Changes/ }));
         await shown();
 
+        if (latestThreadsOn) serveReviewThreads(latestThreadsOn);
         pr.head_sha = "2".repeat(40);
         state.changes = {
           data: undefined,
@@ -3350,6 +3360,100 @@ describe("on the new pull request page", () => {
         view.rerender(<PullRequestPanel conversationId="conv_1" />);
         return view;
       };
+
+      // The latest push's list: a file it added, and one both pushes change.
+      const latestFiles = {
+        available: true,
+        data: [file("added.py", "created", 1, 0), file("other.py", "modified", 1, 1)],
+      };
+      /** One or both of the latest push's reads answer. */
+      const land = (
+        view: ReturnType<typeof renderPanel>,
+        { files = false, patch = false }: { files?: boolean; patch?: boolean },
+      ) => {
+        if (files) {
+          state.changes = {
+            ...state.changes!,
+            data: latestFiles,
+            isLoading: false,
+            isFetching: false,
+            fetchStatus: "idle",
+          } as never;
+        }
+        if (patch) {
+          state.diff = {
+            object: "session.github.pr_diff",
+            patch: "SECOND PATCH",
+            head_sha: "2".repeat(40),
+            base_sha: "b".repeat(40),
+          };
+          state.diffLoading = false;
+        }
+        view.rerender(<PullRequestPanel conversationId="conv_1" />);
+      };
+      const canCreate = () => (sharedReview.props!.context as ReviewThreadContext).canCreate;
+
+      it("starts no conversation on the previous push's lines once only the latest patch answered", async () => {
+        const view = await pushWhileOpen(async () => {
+          await screen.findByTestId("shared-review");
+          await waitFor(() => expect(canCreate()).toBe(true));
+        });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
+        // The latest patch's head matches the PR's, but the review still draws the previous push.
+        land(view, { patch: true });
+        expect(sharedReview.props).toMatchObject({ outdated: true, revision: first });
+        expect(canCreate()).toBe(false);
+        expect(sharedReview.props!.context).toMatchObject({ waitingForLatestPush: true });
+
+        land(view, { files: true });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: false }));
+        await waitFor(() => expect(canCreate()).toBe(true));
+      });
+
+      it("counts and looks up the latest push's files once only its list answered", async () => {
+        const info = vi.spyOn(toast, "info");
+        onTestFinished(() => info.mockRestore());
+        const view = await pushWhileOpen(
+          async () => {
+            await screen.findByTestId("shared-review");
+            expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("1");
+          },
+          { latestThreadsOn: "old.py" },
+        );
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
+        land(view, { files: true });
+        // The review still draws the previous push's one file; the tab counts the latest two.
+        expect(sharedReview.props).toMatchObject({ outdated: true });
+        expect(
+          (sharedReview.props!.files as { path: string }[]).map((entry) => entry.path),
+        ).toEqual(["old.py"]);
+        expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("2");
+
+        // The latest list no longer has old.py, though the drawn list does.
+        fireEvent.mouseDown(screen.getByRole("tab", { name: "Overview" }));
+        const activity = screen.getByRole("region", { name: "Activity" });
+        fireEvent.click(
+          await within(activity).findByRole("button", {
+            name: "Show old.py, Line 273, in Changes",
+          }),
+        );
+        expect(info).toHaveBeenCalledWith(
+          "old.py isn’t in this pull request’s changes anymore",
+          expect.anything(),
+        );
+      });
+
+      it("notes the previous push's list is incomplete while the review draws it", async () => {
+        const view = await pushWhileOpen(() => screen.findByTestId("shared-review"), {
+          keptIncomplete: true,
+        });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
+        expect(screen.getByText("The changed-file list is incomplete.")).toBeInTheDocument();
+
+        land(view, { files: true, patch: true });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: false }));
+        expect(screen.queryByText("The changed-file list is incomplete.")).toBeNull();
+      });
 
       it("keeps the previous push's files and patch, marked Outdated, until both new ones load", async () => {
         const view = await pushWhileOpen(async () => {
@@ -3401,6 +3505,30 @@ describe("on the new pull request page", () => {
         );
         expect(sharedReview.props!.loadDiffFiles).toEqual(expect.any(Function));
         expect(sharedReview.props!.fileRevision).toEqual({ sha: "2".repeat(40) });
+      });
+
+      it("shows a conversation on a file the latest push added in Changes, before its files load", async () => {
+        const info = vi.spyOn(toast, "info");
+        onTestFinished(() => info.mockRestore());
+        // The latest push's conversations arrive first, one on a file it added.
+        await pushWhileOpen(() => screen.findByTestId("shared-review"), {
+          latestThreadsOn: "added.py",
+        });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
+        fireEvent.mouseDown(screen.getByRole("tab", { name: "Overview" }));
+        const activity = screen.getByRole("region", { name: "Activity" });
+        const show = await within(activity).findByRole("button", {
+          name: "Show added.py, Line 273, in Changes",
+        });
+        // The kept files are the previous push's: they can't say the latest push lacks a file.
+        expect(sharedReview.props).toMatchObject({ outdated: true });
+        fireEvent.click(show);
+        expect(info).not.toHaveBeenCalled();
+        expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+        await waitFor(() => expect(sharedReview.props?.focusedThread).toEqual({ id: "thread-1" }));
       });
 
       it("marks nothing Outdated while the latest push's reads are off", async () => {
