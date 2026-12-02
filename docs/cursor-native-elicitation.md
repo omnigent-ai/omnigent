@@ -77,7 +77,9 @@ asking. A tool-approval card therefore also requires Cursor's parenthesised acce
 (`→ Run (once) (y)`) in the visible pane. Outside yolo sessions (below), a pending call with no
 hint on screen, or with a dead pane, gets no card; Cursor runs it, or the user answers in the
 embedded terminal. Because the pane renders one gate at a time, at most one tool-approval card
-is open at a time.
+is open at a time. The hint does not name its call, so when several calls without a card are
+pending, the card goes only to the call whose command or path the pane shows; if no call or more
+than one matches, no card appears.
 `AskQuestion` keeps the marker-only path, because its picker has no `(y)` hint.
 
 ### Settle / debounce (small backstop)
@@ -103,9 +105,11 @@ up, so a frame caught mid-redraw does not drop the verdict. Two gotchas, both ha
   multi-key `AskQuestion` picker.)
 - **Reject is a two-step.** Cursor's tool-reject doesn't dismiss on the decline key alone — it
   opens a *"Reason for rejection (Enter to submit, Esc to cancel)"* sub-prompt. The approval
-  decline path sends the decline key **then `Enter`** to submit an empty reason, so the TUI
-  doesn't park at the reason input. The server interrupts the session (`Escape`) before it
-  returns a decline, so that sub-prompt is often already open; then only `Enter` is sent.
+  decline path submits an empty reason with `Enter`, so the TUI doesn't park at the reason
+  input. `Enter` is sent only once a capture shows that sub-prompt, so it never confirms the
+  gate's default `Run (once)`. The server interrupts the session (`Escape`) before it returns a
+  decline, so the runner first waits briefly for the sub-prompt; it sends the decline key itself
+  only if the gate is still showing (always for a cancel, which has no interrupt).
   (The `AskQuestion` picker's "Esc to skip" dismisses cleanly, so the question decline is a
   single key.)
 
@@ -204,10 +208,11 @@ in-memory. Byte-scanning the frames for embedded JSON reveals the pending tool c
   which is why cards now also require the on-screen accept hint. Failure stays benign (TUI gate
   authoritative).
 - **The accept hint does not name its call.** With several calls pending (parallel tool calls),
-  the one open card may describe a different call than the gate on screen, and approving it
-  answers the visible gate. On 2026.12.01 a card answered in the TUI can stay open until its tool
-  finishes, because its marker remains, and holds back the next card until then. A verdict sent
-  to it is dropped unless another gate is on screen.
+  a card needs the call's command or path in the pane; a gate whose text differs from the call's
+  arguments then gets no card and is answered in the embedded terminal. On 2026.12.01 a card
+  answered in the TUI can stay open until its tool finishes, because its marker remains, and
+  holds back the next card until then. A verdict sent to it is dropped unless another gate is on
+  screen.
 - **Why a `--yolo` session gates at all is unconfirmed.** cursor documents `--force` as "force
   allow commands unless explicitly denied", so a surviving gate may be one cursor deliberately
   held back (a user deny rule, or a server-side classifier). The auto-accept above answers it

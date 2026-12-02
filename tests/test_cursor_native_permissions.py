@@ -88,7 +88,7 @@ async def test_run_one_approval_posts_then_sends_verdict_keystroke(
 
     The hook POST always carries the renderable fields; a keystroke is sent ONLY
     for a concrete accept (``accept_key``) or decline/cancel (``decline_key`` +
-    ``Enter`` to submit the empty rejection reason) verdict — an empty 2xx
+    ``Enter`` once the rejection-reason prompt opens) verdict — an empty 2xx
     (answered in the TUI / timeout), a rejection, a non-JSON body, or an unknown
     action sends nothing.
     """
@@ -101,7 +101,14 @@ async def test_run_one_approval_posts_then_sends_verdict_keystroke(
     )
     sent: list[tuple[Path, tuple[str, ...]]] = []
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda d, *keys: sent.append((d, keys)))
-    monkeypatch.setattr(cnp, "capture_cursor_pane", lambda _bridge: _ACCEPT_PANE)
+    monkeypatch.setattr(
+        cnp,
+        "capture_cursor_pane",
+        lambda _bridge: (
+            _REJECTION_REASON_PANE if (tmp_path, ("Escape",)) in sent else _ACCEPT_PANE
+        ),
+    )
+    monkeypatch.setattr(cnp, "_POLL_INTERVAL_S", 0.0)
     client = _QueueClient([response])
 
     await cnp._run_one_approval(
@@ -611,6 +618,15 @@ _SHELL_CALL = CursorPendingToolCall(
     tool_name="Shell",
     args={"command": "docker pull example"},
 )
+_DOCKER_CALL = CursorPendingToolCall(
+    tool_call_id="call_docker\nfc", tool_name="Shell", args={"command": "docker pull"}
+)
+_NPM_CALL = CursorPendingToolCall(
+    tool_call_id="call_npm\nfc", tool_name="Shell", args={"command": "npm test"}
+)
+_GREP_CALL = CursorPendingToolCall(
+    tool_call_id="call_grep\nfc", tool_name="Grep", args={"pattern": "TODO"}
+)
 
 
 def _install_supervisor_fakes(
@@ -959,17 +975,8 @@ async def test_supervise_transcript_without_yolo_never_auto_accepts(
     assert keys_sent == []
 
 
-async def test_supervise_transcript_without_yolo_surfaces_one_card_at_a_time(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """One accept hint on screen opens one card, even with several calls pending."""
-    second_call = CursorPendingToolCall(
-        tool_call_id="call_grep\nfc", tool_name="Grep", args={"pattern": "TODO"}
-    )
-    posts, keys_sent = _install_supervisor_fakes(
-        monkeypatch, tmp_path, pending=[_SHELL_CALL, second_call], pane=_ACCEPT_PANE
-    )
-    release = asyncio.Event()
+def _count_polls(monkeypatch: pytest.MonkeyPatch) -> list[None]:
+    """Record one entry per supervisor store poll."""
     polls: list[None] = []
     original_read = cnp.read_cursor_pending_tool_calls
 
@@ -978,23 +985,85 @@ async def test_supervise_transcript_without_yolo_surfaces_one_card_at_a_time(
         return original_read(store)
 
     monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", _read)
+    return polls
+
+
+def _park_cards(monkeypatch: pytest.MonkeyPatch, posts: list[tuple[str, dict]]) -> None:
+    """Keep every surfaced card open, as the server does until the user answers."""
 
     class _ParkingClient:
         async def post(self, url: str, json: dict | None = None, **_k):
             posts.append((url, json or {}))
             if "hooks/cursor-permission-request" in url:
-                await release.wait()
+                await asyncio.Event().wait()
             return httpx.Response(200, json={})
 
     monkeypatch.setattr(cnp.httpx, "AsyncClient", lambda **_k: _FakeAsyncCM(_ParkingClient()))
 
-    task = _start_supervisor(tmp_path, session_id="conv_parallel", auto_accept_approvals=False)
-    assert await _wait_for(lambda: bool(_hook_posts(posts)))
-    polls_at_first_card = len(polls)
-    assert await _wait_for(lambda: len(polls) >= polls_at_first_card + 3)
+
+@pytest.mark.parametrize(
+    ("pending", "expected_previews"),
+    [
+        pytest.param([_GREP_CALL, _SHELL_CALL], ["docker pull example"], id="gate-names-call"),
+        pytest.param([_GREP_CALL, _NPM_CALL], [], id="gate-names-no-call"),
+        pytest.param([_SHELL_CALL, _DOCKER_CALL], [], id="gate-names-several-calls"),
+    ],
+)
+async def test_supervise_transcript_without_yolo_ties_card_to_gate_on_screen(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pending: list[CursorPendingToolCall],
+    expected_previews: list[str],
+) -> None:
+    """With several calls pending, the card goes only to the call the gate names."""
+    posts, keys_sent = _install_supervisor_fakes(
+        monkeypatch, tmp_path, pending=pending, pane=_ACCEPT_PANE
+    )
+    _park_cards(monkeypatch, posts)
+    polls = _count_polls(monkeypatch)
+
+    task = _start_supervisor(tmp_path, session_id="conv_attrib", auto_accept_approvals=False)
+    assert await _wait_for(lambda: len(polls) >= 5)
     await _stop(task)
 
+    assert [body["content_preview"] for _url, body in _hook_posts(posts)] == expected_previews
+    assert keys_sent == []
+
+
+async def test_supervise_transcript_without_yolo_surfaces_one_card_at_a_time(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A second gate waits until the open card's call leaves the store."""
+    pending = [_SHELL_CALL]
+    posts, keys_sent = _install_supervisor_fakes(
+        monkeypatch, tmp_path, pending=pending, pane=_ACCEPT_PANE
+    )
+    _park_cards(monkeypatch, posts)
+    polls = _count_polls(monkeypatch)
+
+    task = _start_supervisor(tmp_path, session_id="conv_parallel", auto_accept_approvals=False)
+    assert await _wait_for(lambda: bool(_hook_posts(posts)))
+    pending.append(_NPM_CALL)
+    monkeypatch.setattr(
+        cnp,
+        "capture_cursor_pane",
+        lambda _bridge: _ACCEPT_PANE.replace("docker pull example", "npm test"),
+    )
+    polls_at_second_gate = len(polls)
+    assert await _wait_for(lambda: len(polls) >= polls_at_second_gate + 3)
     assert len(_hook_posts(posts)) == 1, posts
+
+    pending.remove(_SHELL_CALL)
+    assert await _wait_for(lambda: len(_hook_posts(posts)) == 2)
+    await _stop(task)
+
+    assert [body["content_preview"] for _url, body in _hook_posts(posts)] == [
+        "docker pull example",
+        "npm test",
+    ]
+    assert [body["type"] for url, body in posts if url.endswith("/events")] == [
+        "external_elicitation_resolved"
+    ]
     assert keys_sent == []
 
 
@@ -1059,6 +1128,18 @@ def test_pane_shows_accept_prompt(pane: str, expected: bool) -> None:
         pytest.param(
             "decline", [_REJECTION_REASON_PANE], ["Enter"], id="decline-after-server-interrupt"
         ),
+        pytest.param(
+            "decline",
+            [_ACCEPT_PANE, _REJECTION_REASON_PANE],
+            ["Enter"],
+            id="decline-before-interrupt-redraw",
+        ),
+        pytest.param(
+            "decline", [_ACCEPT_PANE], ["Escape"], id="decline-reason-prompt-never-opens"
+        ),
+        pytest.param(
+            "cancel", [_REJECTION_REASON_PANE], ["Enter"], id="cancel-on-rejection-reason"
+        ),
         pytest.param("accept", [_REJECTION_REASON_PANE], [], id="accept-on-rejection-reason"),
     ],
 )
@@ -1072,10 +1153,11 @@ async def test_run_one_approval_sends_verdict_only_to_visible_gate(
     """A web verdict is typed only while cursor still shows the gate it answers."""
     sent: list[tuple[str, ...]] = []
     captures: list[str | None] = []
+    remaining = list(panes)
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda _d, *keys: sent.append(keys))
 
     def _capture(_bridge: Path) -> str | None:
-        captures.append(panes.pop(0) if len(panes) > 1 else panes[0])
+        captures.append(remaining.pop(0) if len(remaining) > 1 else remaining[0])
         return captures[-1]
 
     monkeypatch.setattr(cnp, "capture_cursor_pane", _capture)
@@ -1090,7 +1172,7 @@ async def test_run_one_approval_sends_verdict_only_to_visible_gate(
     )
 
     assert sent == [(key,) for key in expected_keys]
-    assert len(captures) <= cnp._VERDICT_CAPTURE_ATTEMPTS
+    assert len(captures) <= 3 * cnp._VERDICT_CAPTURE_ATTEMPTS
 
 
 async def test_send_cursor_keys_reports_undelivered_keystroke(

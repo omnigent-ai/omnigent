@@ -45,6 +45,7 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -184,34 +185,56 @@ async def _run_one_approval(
     if result is None:
         return
     action = result.get("action")
-    if action not in {"accept", "decline", "cancel"}:
-        return
-    pane = await _gate_pane(
-        bridge_dir, attempts=_VERDICT_CAPTURE_ATTEMPTS, rejection_reason=action != "accept"
-    )
-    if pane is None:
+    if action == "accept":
+        gate = await _wait_for_pane(
+            bridge_dir, _pane_shows_accept_prompt, attempts=_VERDICT_CAPTURE_ATTEMPTS
+        )
+        if gate is not None:
+            await _send_cursor_keys(bridge_dir, session_id, prompt.accept_key)
+            return
+    elif action in {"decline", "cancel"}:
+        if await _reject_cursor_gate(
+            bridge_dir, session_id, prompt, interrupted=action == "decline"
+        ):
+            return
+    else:
         _logger.warning(
-            "cursor approval verdict %r not delivered: no approval prompt on screen; "
-            "session=%s elicitation_id=%s",
+            "cursor approval hook returned unexpected action %r; session=%s elicitation_id=%s",
             action,
             session_id,
             elicitation_id,
         )
         return
-    if action == "accept":
-        await _send_cursor_keys(bridge_dir, session_id, prompt.accept_key)
-    elif _REJECTION_REASON_RE.search(pane):
-        # The server's decline interrupt already pressed Escape on the gate.
-        await _send_cursor_keys(bridge_dir, session_id, "Enter")
-    else:
-        # Cursor's tool-reject doesn't dismiss on the decline key alone — it
-        # opens a "Reason for rejection (Enter to submit, Esc to cancel)"
-        # sub-prompt and waits there. Follow the decline key with Enter to
-        # submit an empty reason so the rejection completes, instead of leaving
-        # the TUI parked at the reason input (which the user then has to clear
-        # by hand). The settle pause before Enter (see _send_cursor_keys) gives
-        # the reason prompt time to render first.
-        await _send_cursor_keys(bridge_dir, session_id, prompt.decline_key, "Enter")
+    _logger.warning(
+        "cursor approval verdict %r not delivered: its prompt was not on screen; "
+        "session=%s elicitation_id=%s",
+        action,
+        session_id,
+        elicitation_id,
+    )
+
+
+async def _reject_cursor_gate(
+    bridge_dir: Path, session_id: str, prompt: CursorApprovalPrompt, *, interrupted: bool
+) -> bool:
+    """Reject the gate by submitting an empty reason; ``Enter`` never reaches the gate itself.
+
+    Cursor's decline key opens a "Reason for rejection (Enter to submit, Esc to cancel)"
+    sub-prompt. A decline's server interrupt has usually pressed that key already.
+    """
+    attempts = _VERDICT_CAPTURE_ATTEMPTS if interrupted else 1
+    if await _wait_for_pane(bridge_dir, _pane_shows_rejection_reason, attempts=attempts) is None:
+        gate = await _wait_for_pane(
+            bridge_dir, _pane_shows_accept_prompt, attempts=_VERDICT_CAPTURE_ATTEMPTS
+        )
+        if gate is None or not await _send_cursor_keys(bridge_dir, session_id, prompt.decline_key):
+            return False
+        reason = await _wait_for_pane(
+            bridge_dir, _pane_shows_rejection_reason, attempts=_VERDICT_CAPTURE_ATTEMPTS
+        )
+        if reason is None:
+            return False
+    return await _send_cursor_keys(bridge_dir, session_id, "Enter")
 
 
 async def _run_one_question(
@@ -360,8 +383,9 @@ _VERDICT_CAPTURE_ATTEMPTS = 3
 _ACCEPT_KEY_HINT_RE = re.compile(
     rf"\(\s*{re.escape(_TRANSCRIPT_ACCEPT_KEY)}\s*(?:/[^)\n]*)?\)", re.IGNORECASE
 )
-# The sub-prompt the decline key opens; Enter submits it with an empty reason.
 _REJECTION_REASON_RE = re.compile(r"Reason for rejection.*Enter to submit", re.IGNORECASE)
+# How much of a call's preview must appear in the pane to tie the gate to it.
+_GATE_MATCH_CHARS = 40
 
 _YOLO_FLAGS = frozenset({"--yolo", "--force", "-f"})
 # Values that turn an explicit ``--yolo=<value>`` back off. Anything else in the
@@ -398,23 +422,45 @@ def _pane_shows_accept_prompt(pane: str) -> bool:
     return bool(_ACCEPT_KEY_HINT_RE.search(pane))
 
 
-async def _gate_pane(
-    bridge_dir: Path, *, attempts: int = 1, rejection_reason: bool = False
-) -> str | None:
-    """Return the pane once it shows cursor's accept hint, or ``None`` if it never does.
+def _pane_shows_rejection_reason(pane: str) -> bool:
+    """Return whether *pane* is showing cursor's rejection-reason sub-prompt."""
+    return bool(_REJECTION_REASON_RE.search(pane))
 
-    ``rejection_reason`` also accepts cursor's rejection-reason sub-prompt."""
+
+async def _wait_for_pane(
+    bridge_dir: Path, shows: Callable[[str], bool], *, attempts: int = 1
+) -> str | None:
+    """Return the pane once ``shows`` matches it; ``None`` for a dead pane or no match."""
     for attempt in range(attempts):
         pane = await asyncio.to_thread(capture_cursor_pane, bridge_dir)
         if pane is None:
             return None
-        if _pane_shows_accept_prompt(pane) or (
-            rejection_reason and _REJECTION_REASON_RE.search(pane)
-        ):
+        if shows(pane):
             return pane
         if attempt + 1 < attempts:
             await asyncio.sleep(_POLL_INTERVAL_S)
     return None
+
+
+def _pane_names_call(pane: str, call: CursorPendingToolCall) -> bool:
+    """Whether *pane* shows the start of the call's preview, ignoring line wrapping."""
+    lines = [line for line in _preview_for_args(call.args).splitlines() if line.strip()]
+    needle = "".join(lines[0].split())[:_GATE_MATCH_CHARS] if lines else ""
+    return bool(needle) and needle in "".join(pane.split())
+
+
+def _gate_is_for_call(
+    pane: str, call: CursorPendingToolCall, candidates: list[CursorPendingToolCall]
+) -> bool:
+    """Whether the accept hint in *pane* belongs to *call* among the pending *candidates*."""
+    if not _pane_shows_accept_prompt(pane):
+        return False
+    if len(candidates) == 1:
+        return True
+    named = [
+        candidate.tool_call_id for candidate in candidates if _pane_names_call(pane, candidate)
+    ]
+    return named == [call.tool_call_id]
 
 
 @dataclass(frozen=True)
@@ -872,9 +918,10 @@ async def supervise_cursor_transcript_elicitations(
     stayed continuously pending for ``settle_s`` — auto-approved calls resolve
     inside cursor's gate-decision window and so never produce a (flashing) card,
     while a call that truly waits on a human persists well past it. A tool gate
-    also needs cursor's accept hint on screen, and only one tool-gate card is
-    open at a time: newer cursor-agent builds keep the pending marker on calls
-    that run without asking. A surfaced call is
+    also needs cursor's accept hint on screen, the pane must name it when
+    several calls are pending, and only one tool-gate card is open at a time:
+    newer cursor-agent builds keep the pending marker on calls that run without
+    asking. A surfaced call is
     parked on the server hook exactly as the pane mirror does; on the web
     verdict it sends the ``y`` / ``Escape`` keystroke into the pane, and when a
     surfaced call later vanishes from the store while still parked (answered in
@@ -963,7 +1010,14 @@ async def supervise_cursor_transcript_elicitations(
                     for entry in active.values()
                 )
                 auto_accept_available = not approval_waiting and now >= next_auto_accept_at
-                prompt_on_screen: bool | None = None
+                # The accept hint does not name its call, so with several uncarded
+                # calls pending, only the one the pane names gets the card.
+                gate_candidates = [
+                    call
+                    for call in pending_calls
+                    if call.tool_call_id not in active and not _is_question_call(call)
+                ]
+                gate_pane: str | None = None
                 # Surface calls that have now stayed pending past the settle window.
                 for call in pending_calls:
                     if call.tool_call_id in active:
@@ -1004,9 +1058,11 @@ async def supervise_cursor_transcript_elicitations(
                     elif not _is_question_call(call):
                         if approval_waiting:
                             continue
-                        if prompt_on_screen is None:
-                            prompt_on_screen = await _gate_pane(bridge_dir) is not None
-                        if not prompt_on_screen:
+                        if gate_pane is None:
+                            gate_pane = (
+                                await _wait_for_pane(bridge_dir, _pane_shows_accept_prompt) or ""
+                            )
+                        if not _gate_is_for_call(gate_pane, call, gate_candidates):
                             continue
                     elicitation_id = cursor_tool_call_elicitation_id(session_id, call.tool_call_id)
                     _logger.debug(
