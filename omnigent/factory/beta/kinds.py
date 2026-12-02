@@ -8,6 +8,7 @@ never rename, reuse or renumber one. Codes below 100 are the store's own.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from functools import cached_property
@@ -106,18 +107,40 @@ def one_of(*formats: KeyFormat) -> KeyFormat:
 
 
 @dataclass(frozen=True)
+class OwnedBy:
+    """The project document that owns a document kept outside the project's scope.
+
+    Deleting the project removes each owner document together with the document its
+    payload's *key_field* names, while that one's payload still names the project
+    (``project_id``).
+
+    :param kind: The owner's kind, which lives under the project.
+    :param key_field: The owner's payload field holding the owned document's key.
+    """
+
+    kind: str
+    key_field: str
+
+    def __str__(self) -> str:
+        return f"{self.kind}.{self.key_field}"
+
+
+@dataclass(frozen=True)
 class DocKind:
     """A document kind.
 
     :param code: Stored kind code.
     :param cap: Most documents one scope keeps of this kind.
     :param key: What its document keys may hold.
-    :param scope: Where its documents live. A kind outside the project's scope needs
-        a TTL or a project-delete cleaner, so a deleted project leaves none behind.
+    :param scope: Where its documents live. A kind outside the project's scope needs a
+        TTL or an owner, so a deleted project leaves none behind for good; one with
+        neither is refused.
     :param writes_per_second: Per-pod token-bucket refill for each (scope, kind).
     :param burst: Per-pod token-bucket size.
     :param ttl_days: Days a document lives after its last write; ``None`` lives with
         its scope.
+    :param owned_by: For a kind outside the project's scope, the project document it
+        goes with when the project is deleted.
     """
 
     code: int
@@ -127,6 +150,16 @@ class DocKind:
     writes_per_second: float = 2.0
     burst: int = 20
     ttl_days: int | None = None
+    owned_by: OwnedBy | None = None
+
+    def __post_init__(self) -> None:
+        if self.scope is Scope.PROJECT:
+            if self.owned_by is not None:
+                raise ValueError(f"kind {self.code} lives under a project, so it has no owner")
+        elif self.ttl_days is None and self.owned_by is None:
+            raise ValueError(
+                f"kind {self.code} lives outside a project, so it needs ttl_days or owned_by"
+            )
 
 
 @dataclass(frozen=True)
@@ -203,12 +236,32 @@ DOC_KINDS: dict[str, DocKind] = {
         code=112, cap=50, key=one_of(key_format(literal("project")), key_format(ID))
     ),
     "merged_prs_refresh": DocKind(code=113, cap=1, key=key_format(literal("refresh"))),
-    # Channel to binding, so each channel is claimed once. Its payload names the
-    # project, and the project's cleanup removes it with the binding.
+    # Channel to binding, so each channel is claimed once. A TTL would release a live
+    # binding's claim, so it goes with its binding instead.
     "slack_channel": DocKind(
-        code=114, cap=10_000, key=key_format(SLACK_ID), scope=Scope.WORKSPACE
+        code=114,
+        cap=10_000,
+        key=key_format(SLACK_ID),
+        scope=Scope.WORKSPACE,
+        owned_by=OwnedBy("slack_binding", "channel_id"),
     ),
 }
+
+
+def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
+    """Refuse *registry* if a kind's owner isn't one of its kinds living under a project.
+
+    :raises ValueError: Naming the first such kind.
+    """
+    for name, kind in registry.items():
+        owner = kind.owned_by
+        if owner is not None and (
+            owner.kind not in registry or registry[owner.kind].scope is not Scope.PROJECT
+        ):
+            raise ValueError(f"{name}'s owner {owner.kind!r} isn't a kind under a project")
+
+
+check_doc_kinds(DOC_KINDS)
 
 #: Feature event streams by name.
 EVENT_STREAMS: dict[str, EventStream] = {

@@ -147,6 +147,8 @@ class FactoryRuntime:
     :param project_store: Reads the projects a caller's access depends on; without
         one, nothing is shared.
     :param monotonic: The clock the beta gate's cache ages by.
+    :param beta_ready: Whether beta storage is ready on this server, asked by every beta
+        path on top of the flag and the project's opt-in; ``None`` is always ready.
     """
 
     def __init__(
@@ -159,6 +161,7 @@ class FactoryRuntime:
         session_owner: Callable[[Conversation], str | None] | None = None,
         project_store: ProjectStore | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        beta_ready: Callable[[], bool] | None = None,
     ) -> None:
         self._storage_location = storage_location
         self._enabled_for = enabled_for
@@ -173,6 +176,7 @@ class FactoryRuntime:
         self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
+        self._beta_ready = beta_ready
         # (workspace, project) -> (owner, turned on, read at); see ``beta_open``.
         self._gate_cache: OrderedDict[tuple[int, str], tuple[str | None, bool, float]] = (
             OrderedDict()
@@ -206,19 +210,24 @@ class FactoryRuntime:
 
     # ── Beta gate ───────────────────────────────────────────────────────────
 
-    def beta_open(self, scope_id: str) -> bool:
-        """The beta store's gate: whether beta work may run now for *scope_id* (bare hex).
+    def beta_ready(self) -> bool:
+        """Whether beta storage is ready on this server, as the deployment reports it."""
+        return self._beta_ready is None or self._beta_ready()
 
-        A project's gate is open while it's a Factory project (:meth:`project_active`).
-        Its opt-in and owner come from a primary-key read at most once every
-        :data:`BETA_GATE_TTL_SECONDS` per pod, while the flag is asked on every call, so
-        turning Factory off closes the gate at once. A reserved scope's gate is open
-        while Factory is on for the caller in scope.
+    def beta_open(self, scope_id: str) -> bool:
+        """The beta tier's scoped gate: whether beta work may run now for *scope_id* (bare hex).
+
+        A project's gate is open while it's a Factory project (:meth:`project_active`)
+        and beta storage is ready. Its opt-in and owner come from a primary-key read at
+        most once every :data:`BETA_GATE_TTL_SECONDS` per pod, while the flag, which
+        holds the kill switch, is asked on every call, so turning Factory off closes the
+        gate at once. A reserved scope's gate is open while Factory is on for the caller
+        in scope and beta storage is ready.
         """
         from omnigent.factory.beta.store import is_reserved_scope
 
         if is_reserved_scope(scope_id):
-            return self._enabled_for(current_account_user())
+            return self._enabled_for(current_account_user()) and self.beta_ready()
         key = (current_workspace_id(), scope_id)
         with self._lock:
             entry = self._gate_cache.get(key)
@@ -226,9 +235,11 @@ class FactoryRuntime:
                 self._gate_cache.move_to_end(key)
         if entry is None or self._monotonic() - entry[2] >= BETA_GATE_TTL_SECONDS:
             project = self.project(scope_id)
-            return project is not None and self.project_active(project)
-        owner_id, turned_on, _ = entry
-        return turned_on and self._enabled_for(owner_id)
+            active = project is not None and self.project_active(project)
+        else:
+            owner_id, turned_on, _ = entry
+            active = turned_on and self._enabled_for(owner_id)
+        return active and self.beta_ready()
 
     def _remember(self, project_id: str, project: Project | None) -> None:
         """Note for the beta gate what a read found; ``None`` closes it until the next read."""
@@ -576,14 +587,15 @@ class FactoryRuntime:
         if tools.TOOLS:
             self.register_tool_provider(tools.BetaToolProvider(self))
 
-    def start_beta_hooks(self, *, enabled: Callable[[], bool]) -> None:
-        """Join the beta features' session callbacks if *enabled*, the server's background
-        gate, is open. Starting again before :meth:`close` adds nothing; call it from the
-        server's startup, not concurrently."""
+    def start_beta_hooks(self) -> None:
+        """Join the beta features' session callbacks, whatever the flags say now: each
+        event passes :meth:`beta_open` before they run, so a server that starts with
+        Factory off still reacts once it's on. Starting again before :meth:`close` adds
+        nothing; call it from the server's startup, not concurrently."""
         from omnigent.factory.beta import hooks
 
         if self._stop_beta_hooks is None:
-            self._stop_beta_hooks = hooks.register(self, enabled=enabled)
+            self._stop_beta_hooks = hooks.register(self)
 
     def delete_project_data(self, project: Project) -> bool:
         """Remove *project*'s Factory data before the project row is deleted.
