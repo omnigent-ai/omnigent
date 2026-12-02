@@ -2695,23 +2695,33 @@ async def test_executor_adapter_builds_config_from_request(factory_on_thread: bo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])
+@pytest.mark.parametrize("pricing_opt_in", [False, True])
 async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_binding(
     outcome: str,
+    pricing_opt_in: bool,
 ) -> None:
     import asyncio
 
     from omnigent.inner.executor import (
         ExecutorError,
-        ExecutorRuntimeConnection,
         MockExecutor,
+        RuntimeConnectionIssuer,
         TurnCancelled,
         TurnComplete,
     )
+    from omnigent.launch_pricing import PricingTransport
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter, _keep_turn_usage
     from omnigent.runtime.harnesses._scaffold import TurnContext
     from omnigent.server.schemas import CreateResponseRequest
 
-    connection = ExecutorRuntimeConnection("connected-runtime", "claude-sdk", "session")
+    issuer = RuntimeConnectionIssuer()
+    connection = issuer.issue(
+        harness="claude-sdk",
+        session_key="session",
+        pricing_transport=PricingTransport(
+            "claude-sdk", "https://provider.example", "private-helper"
+        ),
+    )
     usage = {"input_tokens": 41, "output_tokens": 9}
     event = {
         "complete": TurnComplete(response="ok", usage=usage, runtime_connection=connection),
@@ -2723,22 +2733,98 @@ async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_bindi
     executor = MockExecutor()
     executor.enqueue_events([event])
     adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="session")
-    ctx = TurnContext("response", asyncio.Queue(), asyncio.Event())
+    adapter._runtime_connections = issuer
+    challenge = "ab" * 32
+    if pricing_opt_in:
+        issuer.negotiate_pricing(challenge)
+    ctx = TurnContext(
+        "response",
+        asyncio.Queue(),
+        asyncio.Event(),
+        runtime_pricing_challenge=challenge if pricing_opt_in else None,
+    )
+    task = asyncio.create_task(
+        adapter.run_turn(CreateResponseRequest(model="agent", input="hello"), ctx)
+    )
     try:
         if outcome == "error":
             with pytest.raises(RuntimeError, match="runtime failure"):
-                await adapter.run_turn(CreateResponseRequest(model="agent", input="hello"), ctx)
+                await task
         else:
-            await adapter.run_turn(CreateResponseRequest(model="agent", input="hello"), ctx)
+            await task
         assert ctx.provider_usage is usage
         assert ctx.runtime_connection is connection
         assert "runtime_connection" not in ctx.provider_usage
+        terminal = await adapter._build_terminal_event(
+            ctx, model="agent", run_task=task, sequence=3
+        )
+        payload = terminal.model_dump(exclude_none=True, mode="json")
+        assert (
+            terminal.type
+            == {
+                "complete": "response.completed",
+                "cancelled": "response.cancelled",
+                "error": "response.failed",
+            }[outcome]
+        )
+        assert ("runtime_pricing" in payload) is pricing_opt_in
+        if pricing_opt_in:
+            assert payload["runtime_pricing"] == issuer.pricing_receipt(
+                connection, challenge
+            ).model_dump(mode="json")
+        assert "private-helper" not in terminal.model_dump_json()
         if outcome == "complete":
             legacy_usage = {"input_tokens": 5, "output_tokens": 2}
             _keep_turn_usage(TurnComplete(usage=legacy_usage), ctx)
             assert ctx.provider_usage is legacy_usage and ctx.runtime_connection is None
     finally:
         await adapter.on_shutdown()
+
+
+@pytest.mark.parametrize("authorization", ["Bearer worker-token", "Bearer wrong-token"])
+async def test_runtime_pricing_negotiation_is_private_and_does_not_start_executor(
+    authorization: str,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from fastapi import Request
+
+    from omnigent.errors import OmnigentError
+    from omnigent.launch_pricing import RuntimePricingNegotiation
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    factory = Mock(side_effect=AssertionError("Negotiation must not start an executor"))
+    adapter = ExecutorAdapter(factory)
+    app = SimpleNamespace(
+        state=SimpleNamespace(conversation_id="session", harness_auth_token="worker-token")
+    )
+    request = Request(
+        {
+            "type": "http",
+            "app": app,
+            "headers": [(b"authorization", authorization.encode())],
+        }
+    )
+    body = RuntimePricingNegotiation(challenge="ab" * 32)
+    response = await adapter._post_runtime_pricing("session", request, body)
+    if authorization != "Bearer worker-token":
+        assert response.status_code == 401
+        assert adapter._runtime_connections._pricing_challenge is None
+    else:
+        assert response.status_code == 200
+        payload = json.loads(response.body)
+        assert payload["challenge"] == body.challenge
+        assert uuid.UUID(payload["issuer_id"]).hex == adapter._runtime_connections._id
+        retry = await adapter._post_runtime_pricing("session", request, body)
+        assert retry.status_code == 200 and retry.body == response.body
+        conflict = await adapter._post_runtime_pricing(
+            "session", request, RuntimePricingNegotiation(challenge="cd" * 32)
+        )
+        assert conflict.status_code == 409
+        with pytest.raises(OmnigentError, match="not served"):
+            await adapter._post_runtime_pricing("other-session", request, body)
+    factory.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -60,10 +60,12 @@ from omnigent.inner.executor import (
     LiveMcpServerUnknown,
     NativeTurnAcceptance,
 )
+from omnigent.launch_pricing import RuntimePricingReceipt
 from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.policies.types import FAIL_CLOSED_PHASES
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server.schemas import (
+    CancelledEvent,
     CompletedEvent,
     CreatedEvent,
     CreateResponseRequest,
@@ -91,6 +93,15 @@ class _HarnessCompletedEvent(CompletedEvent):
     """Optional internal acceptance receipt, consumed by the runner."""
 
     native_acceptance: NativeTurnAcceptance | None = None
+    runtime_pricing: RuntimePricingReceipt | None = None
+
+
+class _HarnessFailedEvent(FailedEvent):
+    runtime_pricing: RuntimePricingReceipt | None = None
+
+
+class _HarnessCancelledEvent(CancelledEvent):
+    runtime_pricing: RuntimePricingReceipt | None = None
 
 
 # Cadence for ``response.heartbeat`` SSE events while a turn is
@@ -475,6 +486,8 @@ class TurnContext:
         event_queue: asyncio.Queue[HarnessStreamEvent | None],
         cancelled: asyncio.Event,
         session_id: str | None = None,
+        *,
+        runtime_pricing_challenge: str | None = None,
     ) -> None:
         self.session_id = session_id
         self.response_id = response_id
@@ -512,6 +525,7 @@ class TurnContext:
         self.provider_usage: dict[str, Any] | None = None
         self.runtime_connection: ExecutorRuntimeConnection | None = None
         self.native_acceptance: NativeTurnAcceptance | None = None
+        self.runtime_pricing_challenge = runtime_pricing_challenge
         # Idle-watchdog reset hook. ``_guarded_run_turn`` sets this to
         # push the per-turn idle deadline forward on each real progress
         # event so a long-but-active turn isn't killed mid-turn.
@@ -1402,7 +1416,9 @@ class HarnessApp:
         self._check_conversation_id(request, conversation_id)
         if isinstance(body, MessageEvent):
             return await self._start_or_inject_turn(
-                body.to_create_request(), session_id=conversation_id
+                body.to_create_request(),
+                session_id=conversation_id,
+                runtime_pricing_challenge=request.headers.get("x-omnigent-runtime-pricing"),
             )
         if isinstance(body, InterruptEvent):
             return await self._handle_interrupt_event()
@@ -1499,7 +1515,11 @@ class HarnessApp:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     async def _start_or_inject_turn(
-        self, request: CreateResponseRequest, *, session_id: str | None = None
+        self,
+        request: CreateResponseRequest,
+        *,
+        session_id: str | None = None,
+        runtime_pricing_challenge: str | None = None,
     ) -> StreamingResponse | Response:
         """
         Start a new turn or inject into the in-flight one.
@@ -1579,6 +1599,7 @@ class HarnessApp:
                 event_queue=event_queue,
                 cancelled=cancelled,
                 session_id=session_id,
+                runtime_pricing_challenge=runtime_pricing_challenge,
             )
             self._in_flight[response_id] = ctx
             self._active_turn_ctx = ctx
@@ -2125,6 +2146,7 @@ class HarnessApp:
             error=None if exception is None else self._build_error_detail(exception),
             usage=usage,
         )
+        receipt = self._runtime_pricing_receipt(ctx) if usage is not None else None
         terminal: ServerStreamEvent
         if status_value == "completed":
             terminal = _HarnessCompletedEvent(
@@ -2132,23 +2154,27 @@ class HarnessApp:
                 response=response,
                 sequence_number=sequence,
                 native_acceptance=ctx.native_acceptance,
+                runtime_pricing=receipt,
             )
         elif status_value == "failed":
-            terminal = FailedEvent(
+            terminal = _HarnessFailedEvent(
                 type="response.failed",
                 source="harness",
                 response=response,
                 sequence_number=sequence,
+                runtime_pricing=receipt,
             )
         else:
-            from omnigent.server.schemas import CancelledEvent
-
-            terminal = CancelledEvent(
+            terminal = _HarnessCancelledEvent(
                 type="response.cancelled",
                 response=response,
                 sequence_number=sequence,
+                runtime_pricing=receipt,
             )
         return terminal
+
+    def _runtime_pricing_receipt(self, ctx: TurnContext) -> RuntimePricingReceipt | None:
+        return None
 
     async def _resolve_elicitation(
         self,

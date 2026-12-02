@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import functools
+import hashlib
+import hmac
+import json
 import logging
 import os
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ParamSpec
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -106,12 +110,66 @@ class LaunchPricingIdentity(BaseModel):
         return pricing
 
 
+@dataclass(frozen=True)
+class PricingTransport:
+    """Private transport inputs; neither their values nor credentials are serialized."""
+
+    harness: str
+    base_url: str = field(repr=False)
+    auth_command: str = field(repr=False)
+
+    def fingerprint(self, challenge: str) -> str:
+        payload = json.dumps(
+            [self.harness, self.base_url, self.auth_command], separators=(",", ":")
+        ).encode()
+        return hmac.new(bytes.fromhex(challenge), payload, hashlib.sha256).hexdigest()
+
+    @classmethod
+    def claude_sdk_candidate(cls, env: Mapping[str, str]) -> PricingTransport | None:
+        """Retain explicit startup inputs without resolving a profile or CLI default."""
+        if env.get("HARNESS_CLAUDE_SDK_GATEWAY", "").strip().lower() not in {"1", "true", "yes"}:
+            return None
+        base_url = env.get("HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL")
+        command = env.get("HARNESS_CLAUDE_SDK_API_KEY_HELPER") or env.get(
+            "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"
+        )
+        return cls("claude-sdk", base_url, command) if base_url and command else None
+
+
+class RuntimePricingNegotiation(BaseModel):
+    """Private per-worker opt-in, independent of provider names and prices."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: int = Field(default=1, strict=True, ge=1, le=1)
+    challenge: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class RuntimePricingReceipt(BaseModel):
+    """An opted-in worker's connected transport, with no plaintext configuration."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: int = Field(default=1, strict=True, ge=1, le=1)
+    issuer_id: UUID
+    connection_id: UUID
+    sequence: int = Field(strict=True, ge=1, lt=2**32)
+    transport_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class LaunchEnvironment(dict[str, str]):
     """Carry parent-owned metadata without adding it to the child's environment."""
 
-    def __init__(self, env: Mapping[str, str], identity: LaunchPricingIdentity) -> None:
+    def __init__(
+        self,
+        env: Mapping[str, str],
+        identity: LaunchPricingIdentity,
+        *,
+        transport: PricingTransport | None = None,
+    ) -> None:
         super().__init__(env)
         self.pricing_identity = identity
+        self.pricing_transport = transport
 
 
 @dataclass(frozen=True)
@@ -121,6 +179,8 @@ class HarnessInvocation:
     id: str
     sequence: int
     identity: LaunchPricingIdentity
+    transport: PricingTransport | None = field(default=None, kw_only=True, repr=False)
+    requires_runtime_receipt: bool = field(default=False, kw_only=True)
 
 
 _selection: ContextVar[list[LaunchPricingIdentity] | None] = ContextVar(
@@ -155,7 +215,12 @@ def capture_launch_environment(
             finally:
                 _selection.reset(token)
             identity = selections[-1] if selections else LaunchPricingIdentity(harness=harness)
-            return LaunchEnvironment(env, identity)
+            transport = (
+                PricingTransport.claude_sdk_candidate(env)
+                if harness == "claude-sdk" and identity.provider_name is not None
+                else None
+            )
+            return LaunchEnvironment(env, identity, transport=transport)
 
         return build
 
@@ -167,5 +232,7 @@ def preserve_launch_environment(
 ) -> dict[str, str]:
     """Preserve captured identity when the runner adds policy and routing variables."""
     if isinstance(original, LaunchEnvironment):
-        return LaunchEnvironment(env, original.pricing_identity)
+        return LaunchEnvironment(
+            env, original.pricing_identity, transport=original.pricing_transport
+        )
     return env

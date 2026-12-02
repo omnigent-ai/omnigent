@@ -1302,6 +1302,18 @@ def test_named_provider_auth_selects_provider_over_global_default(
     assert "sk-named" not in serialized_identity
     assert "named.example.com" not in serialized_identity
     assert provider_name not in env.values()
+    transport = env.pricing_transport
+    assert transport is not None
+    from omnigent.launch_pricing import PricingTransport, preserve_launch_environment
+
+    assert transport == PricingTransport(
+        "claude-sdk", "https://named.example.com/v1", "printf %s sk-named"
+    )
+    retained = preserve_launch_environment(env, {**env, "RUNNER_POLICY": "enabled"})
+    assert isinstance(retained, LaunchEnvironment)
+    assert retained.pricing_identity is identity
+    assert retained.pricing_transport is transport
+    assert "sk-named" not in repr(transport)
 
 
 def test_named_provider_auth_missing_provider_fails_loud(config_home: Path) -> None:

@@ -4523,6 +4523,109 @@ async def test_late_interrupt_failure_preserves_a_connected_replacement() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    "transport_kind",
+    ["static", "dynamic", "other-endpoint", "other-secret", "other-options", "unbrokered"],
+)
+async def test_connected_pricing_requires_applied_broker_authority(
+    monkeypatch: pytest.MonkeyPatch, transport_kind: str
+) -> None:
+    from omnigent.inner import claude_sdk_executor as ex
+    from omnigent.launch_pricing import PricingTransport
+
+    endpoint, secret = "https://provider.example/v1", "test-provider-key"
+    command = f"printf %s {secret}" if transport_kind != "dynamic" else "test-token-helper"
+    executor = ex.ClaudeSDKExecutor(
+        gateway=True, base_url_override=endpoint, gateway_auth_command=command
+    )
+    access = ex.ClaudeModelAccess(
+        base_url="https://other.example/v1" if transport_kind == "other-endpoint" else endpoint,
+        auth_header="authorization",
+        credential=lambda: secret,
+        static_credential_value="other-key" if transport_kind == "other-secret" else secret,
+    )
+    if transport_kind != "unbrokered":
+        executor._prepared_cli = ex.PreparedClaudeCli(
+            cli_path=None,
+            enable_native_tools=True,
+            sandboxed=True,
+            model_access=access,
+            _egress_handle=Mock(auth_token=None),
+        )
+    else:
+        monkeypatch.setattr(executor, "_route_options_through_gateway_shim", AsyncMock())
+    sdk = _sdk_types()
+    connected = asyncio.Event()
+    release = asyncio.Event()
+
+    class Client(_SDKClient):
+        async def connect(self):
+            connected.set()
+            await release.wait()
+
+        async def set_model(self, _model):
+            return None
+
+    sdk.ClaudeSDKClient = Client
+    options = sdk.ClaudeAgentOptions(
+        env={
+            "ANTHROPIC_BASE_URL": (
+                "https://other.example/v1" if transport_kind == "other-options" else endpoint
+            ),
+            "ANTHROPIC_AUTH_TOKEN": access.placeholder,
+        }
+    )
+    issuer = ex.RuntimeConnectionIssuer()
+    challenge = "ab" * 32
+    task = asyncio.create_task(
+        executor._get_or_create_client_state(
+            sdk, session_key="session", options=options, model=None, runtime_connections=issuer
+        )
+    )
+    try:
+        async with asyncio.timeout(5):
+            await connected.wait()
+            assert not executor._clients and issuer._sequence == 0
+            release.set()
+            state = await task
+        connection = state.runtime_connection
+        assert connection is not None
+        transport = connection.pricing_transport
+        assert (transport is not None) is (transport_kind == "static")
+        assert issuer.pricing_receipt(connection, challenge) is None
+        issuer.negotiate_pricing(challenge)
+        receipt = issuer.pricing_receipt(connection, challenge)
+        assert (receipt is not None) is (transport is not None)
+        if receipt is not None:
+            expected = PricingTransport("claude-sdk", endpoint, command)
+            assert receipt.transport_digest == expected.fingerprint(challenge)
+            serialized = receipt.model_dump_json()
+            assert secret not in serialized and endpoint not in serialized
+            assert secret not in repr(connection)
+            assert issuer.pricing_receipt(connection, "cd" * 32) is None
+
+        options.env.clear()
+        executor._extra_env["ANTHROPIC_BASE_URL"] = "https://later.example/v1"
+        reused = await executor._get_or_create_client_state(
+            sdk,
+            session_key="session",
+            options=options,
+            model="later-model",
+            runtime_connections=issuer,
+        )
+        assert reused is state and reused.runtime_connection is connection
+        assert reused.runtime_connection.pricing_transport is transport
+        assert issuer.pricing_receipt(connection, challenge) == receipt
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await executor.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 @pytest.mark.parametrize("shared_issuer", [False, True])
 async def test_runtime_connections_follow_connected_clients_and_survive_model_changes(
     monkeypatch: pytest.MonkeyPatch,

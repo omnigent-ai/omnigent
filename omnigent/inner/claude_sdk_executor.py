@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import logging
 import os
@@ -68,6 +69,7 @@ from omnigent.inner.bundle_skills import (
     stage_contained_bundle_skills,
 )
 from omnigent.inner.hook_scripts import subagent_router
+from omnigent.launch_pricing import PricingTransport
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.llms.adapters._content import parse_data_uri as _parse_replay_data_uri
 from omnigent.models import model_catalog
@@ -2751,6 +2753,13 @@ class ClaudeSDKExecutor(Executor):
         if api_key_helper:
             self._extra_env[_CLAUDE_API_KEY_HELPER_ENV_KEY] = api_key_helper
         self._model_auth_helper = self._extra_env.get(_CLAUDE_API_KEY_HELPER_ENV_KEY)
+        self._pricing_transport = (
+            PricingTransport(
+                "claude-sdk", self._extra_env["ANTHROPIC_BASE_URL"], self._model_auth_helper
+            )
+            if gateway and self._model_auth_helper and self._extra_env.get("ANTHROPIC_BASE_URL")
+            else None
+        )
 
         effective_cwd = (
             _resolve_sandbox_cwd(self._os_env_spec.cwd, selected_cwd=self._cwd)
@@ -2889,6 +2898,31 @@ class ClaudeSDKExecutor(Executor):
         await self._gateway_shim.start()
         env["ANTHROPIC_BASE_URL"] = self._gateway_shim.base_url
 
+    def _connected_pricing_transport(self, options: SdkOptions) -> PricingTransport | None:
+        """Recognize only a broker whose applied static authority matches the launch."""
+        candidate = self._pricing_transport
+        prepared = self._prepared_cli
+        if candidate is None or prepared is None or not prepared.sandboxed:
+            return None
+        access = prepared.model_access
+        if access is None or prepared._egress_handle is None:
+            return None
+        secret = _static_printf_secret(candidate.auth_command)
+        applied_secret = access._credential_resolver.static_secret()
+        env = getattr(options, "env", None)
+        if (
+            secret is None
+            or applied_secret is None
+            or not hmac.compare_digest(secret.encode(), applied_secret.encode())
+            or access.base_url != candidate.base_url
+            or not isinstance(env, dict)
+            or env.get("ANTHROPIC_BASE_URL") != access.base_url
+            or env.get("ANTHROPIC_AUTH_TOKEN") != access.placeholder
+            or access.oauth
+        ):
+            return None
+        return candidate
+
     async def _get_or_create_client(
         self,
         sdk: _ClaudeSDK,
@@ -2944,6 +2978,7 @@ class ClaudeSDKExecutor(Executor):
 
             options.stderr = _tee_stderr
             transcript = ClaudeCompactionTranscript()
+            pricing_transport = self._connected_pricing_transport(options)
             key_file = None
             try:
                 if static_api_key is not None:
@@ -3013,7 +3048,9 @@ class ClaudeSDKExecutor(Executor):
                         )
                     await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT_SECONDS)
                 runtime_connection = (runtime_connections or self._runtime_connections).issue(
-                    harness="claude-sdk", session_key=session_key
+                    harness="claude-sdk",
+                    session_key=session_key,
+                    pricing_transport=pricing_transport,
                 )
                 connected = True
             except TimeoutError as exc:

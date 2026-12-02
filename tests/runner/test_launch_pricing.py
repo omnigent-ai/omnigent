@@ -9,9 +9,455 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from omnigent.launch_pricing import HarnessInvocation, LaunchPricingIdentity
+from omnigent.inner.executor import RuntimeConnectionIssuer
+from omnigent.launch_pricing import (
+    HarnessInvocation,
+    LaunchPricingIdentity,
+    LaunchPricingRates,
+    PricingTransport,
+)
 from omnigent.runner.launch_pricing import RunnerLaunchPricing
 from omnigent.runtime.harnesses.process_manager import _HarnessHttpClient
+
+
+@pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])
+@pytest.mark.parametrize("opt_in", [False, True])
+async def test_worker_runtime_pricing_http_contract(outcome: str, opt_in: bool) -> None:
+    from omnigent.inner.executor import ExecutorError, MockExecutor, TurnCancelled, TurnComplete
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    executor = MockExecutor()
+    adapter = ExecutorAdapter(lambda: executor, session_key="session")
+    app = adapter.build()
+    app.state.conversation_id = "session"
+    app.state.harness_auth_token = "worker-token"
+    connection = adapter._runtime_connections.issue(
+        harness="claude-sdk",
+        session_key="session",
+        pricing_transport=PricingTransport(
+            "claude-sdk", "https://provider.example", "private-helper"
+        ),
+    )
+    usage = {"input_tokens": 41, "output_tokens": 9}
+    executor.enqueue_events(
+        [
+            {
+                "complete": TurnComplete(
+                    response="ok", usage=usage, runtime_connection=connection
+                ),
+                "cancelled": TurnCancelled(usage=usage, runtime_connection=connection),
+                "error": ExecutorError(
+                    message="scripted failure", usage=usage, runtime_connection=connection
+                ),
+            }[outcome]
+        ]
+    )
+    challenge = "ab" * 32
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="https://worker.test",
+            headers={"Authorization": "Bearer worker-token"},
+        ) as client:
+            if opt_in:
+                negotiation = await client.post(
+                    "/v1/sessions/session/runtime-pricing",
+                    json={"version": 1, "challenge": challenge},
+                )
+                assert negotiation.status_code == 200, negotiation.text
+                assert negotiation.json()["issuer_id"] == connection.issuer_id
+            response = await client.post(
+                "/v1/sessions/session/events",
+                json={"type": "message", "role": "user", "content": "hello", "model": "agent"},
+                headers={"x-omnigent-runtime-pricing": challenge},
+            )
+        assert response.status_code == 200, response.text
+        import json
+
+        events = [
+            json.loads(line[5:]) for line in response.text.splitlines() if line.startswith("data:")
+        ]
+        terminal = events[-1]
+        assert (
+            terminal["type"]
+            == {
+                "complete": "response.completed",
+                "cancelled": "response.cancelled",
+                "error": "response.failed",
+            }[outcome]
+        )
+        assert terminal["response"]["usage"]["input_tokens"] == 41
+        assert ("runtime_pricing" in terminal) is opt_in
+        assert "provider.example" not in response.text and "private-helper" not in response.text
+        if opt_in:
+            assert terminal["runtime_pricing"]["connection_id"].replace("-", "") == connection.id
+    finally:
+        await adapter.on_shutdown()
+
+
+@pytest.mark.parametrize("outcome", ["completed", "cancelled", "failed"])
+@pytest.mark.parametrize("peer_kind", ["matching", "old-worker", "wrong-transport", "unrequested"])
+async def test_runner_removes_worker_receipts_before_forwarding(
+    outcome: str, peer_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import json
+
+    from omnigent.runner.app import _session_event_queues_ref
+    from tests.runner.conftest import (
+        _build_app_for_spec,
+        _runner_client,
+        _ScriptedHarnessClient,
+        _sse,
+    )
+    from tests.runner.native_helpers import _harness_spec
+
+    session_id, worker_id, context_id = uuid4().hex, uuid4().hex, uuid4().hex
+    issuer = RuntimeConnectionIssuer()
+    challenge = hashlib.sha256(worker_id.encode()).hexdigest()
+    issuer.negotiate_pricing(challenge)
+    transport = PricingTransport("claude-sdk", "https://provider.example", "private-helper")
+    applied = (
+        transport
+        if peer_kind != "wrong-transport"
+        else PricingTransport("claude-sdk", "https://other.example", "other-helper")
+    )
+    connection = issuer.issue(
+        harness="claude-sdk", session_key=session_id, pricing_transport=applied
+    )
+    receipt = issuer.pricing_receipt(connection, challenge)
+    assert receipt is not None
+    harness = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "response"}}),
+            _sse(
+                {
+                    "type": f"response.{outcome}",
+                    "response": {
+                        "id": "response",
+                        "status": outcome,
+                        "usage": {"input_tokens": 41, "output_tokens": 9},
+                    },
+                    "runtime_pricing": receipt.model_dump(mode="json"),
+                }
+            ),
+        ]
+    )
+    harness.launch_pricing_invocation = HarnessInvocation(
+        worker_id,
+        2**32,
+        LaunchPricingIdentity(harness="claude-sdk", provider_name="original"),
+        transport=transport,
+        requires_runtime_receipt=True,
+    )
+
+    async def negotiate(path: str, *, json: dict[str, object], timeout: float) -> httpx.Response:
+        assert path == f"/v1/sessions/{session_id}/runtime-pricing"
+        assert json == {"version": 1, "challenge": challenge} and timeout == 3.0
+        return httpx.Response(
+            404 if peer_kind == "old-worker" else 200,
+            json={**json, "issuer_id": connection.issuer_id},
+            request=httpx.Request("POST", "https://worker.test/runtime-pricing"),
+        )
+
+    monkeypatch.setattr(harness, "post", AsyncMock(side_effect=negotiate))
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    server.post.return_value = httpx.Response(
+        200,
+        json={"context_id": context_id},
+        request=httpx.Request("POST", "https://server.test/launch-pricing"),
+    )
+    app, manager = await _build_app_for_spec(_harness_spec("claude-sdk"))
+    manager._client = harness
+    pricing = app.state.launch_pricing
+    pricing._server_client = server
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": session_id, "agent_id": "agent"}
+        )
+        assert created.status_code == 201, created.text
+        if peer_kind != "unrequested":
+            pricing.bind_admission(session_id, uuid4().hex)
+        try:
+            response = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                json={"type": "message", "role": "user", "content": "hello", "agent_id": "agent"},
+            )
+            assert response.status_code == 200, response.text
+            events = [
+                json.loads(line[5:])
+                for line in response.text.splitlines()
+                if line.startswith("data:")
+            ]
+            terminal = next(
+                event for event in events if event.get("type") == f"response.{outcome}"
+            )
+            usage = terminal["response"]["usage"]
+            assert usage["input_tokens"] == 41
+            assert (usage.get("launch_pricing_context_id") == context_id) is (
+                peer_kind == "matching"
+            )
+            assert "runtime_pricing" not in response.text
+            assert receipt.transport_digest not in response.text
+            queued = list(_session_event_queues_ref[session_id]._queue)
+            assert all(
+                "runtime_pricing" not in event for event in queued if isinstance(event, dict)
+            )
+            assert server.post.await_count == (1 if peer_kind == "matching" else 0)
+            assert harness.stream_headers == (
+                [{}]
+                if peer_kind in {"old-worker", "unrequested"}
+                else [{"x-omnigent-runtime-pricing": challenge}]
+            )
+        finally:
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.parametrize("first_result", ["accepted", "timeout", "unsupported", "malformed"])
+async def test_runtime_negotiation_preserves_legacy_and_retries_the_same_worker(
+    first_result: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    pricing = RunnerLaunchPricing(server)
+    session_id = "pricing-session"
+    issuer = RuntimeConnectionIssuer()
+    calls = []
+
+    async def negotiate(path: str, *, json: dict[str, object], timeout: float) -> httpx.Response:
+        calls.append(json)
+        assert path == f"/v1/sessions/{session_id}/runtime-pricing" and timeout == 3.0
+        assert set(json) == {"version", "challenge"}
+        issuer_id = issuer.negotiate_pricing(json["challenge"])
+        if len(calls) == 1 and first_result == "timeout":
+            raise httpx.ReadTimeout("Lost negotiation reply")
+        return httpx.Response(
+            404 if len(calls) == 1 and first_result == "unsupported" else 200,
+            json={
+                **json,
+                "issuer_id": issuer_id,
+                **({"version": True} if len(calls) == 1 and first_result == "malformed" else {}),
+            },
+            request=httpx.Request("POST", "https://worker.test/runtime-pricing"),
+        )
+
+    async with _HarnessHttpClient() as worker:
+        worker.launch_pricing_invocation = HarnessInvocation(
+            uuid4().hex,
+            2**32,
+            LaunchPricingIdentity(harness="claude-sdk", provider_name="original"),
+            transport=PricingTransport("claude-sdk", "https://provider.example", "private-helper"),
+            requires_runtime_receipt=True,
+        )
+        monkeypatch.setattr(worker, "post", AsyncMock(side_effect=negotiate))
+        assert await pricing.worker_headers_for(session_id, worker) == {}
+        assert calls == []
+        pricing.bind_admission(session_id, uuid4().hex)
+        assert await pricing.context_for(session_id, worker) is None
+        first_headers = await pricing.worker_headers_for(session_id, worker)
+        assert bool(first_headers) is (first_result == "accepted")
+        headers = await pricing.worker_headers_for(session_id, worker)
+        assert headers == {"x-omnigent-runtime-pricing": calls[0]["challenge"]}
+        assert await pricing.worker_headers_for(session_id, worker) == headers
+        assert len(calls) == (1 if first_result == "accepted" else 2)
+        assert all(call == calls[0] for call in calls)
+        pricing.bind_admission(session_id, None)
+        assert await pricing.worker_headers_for(session_id, worker) == {}
+    server.post.assert_not_awaited()
+
+
+async def test_connected_receipts_keep_original_prices_after_a_new_worker_reports_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    pricing = RunnerLaunchPricing(server)
+    session_id = "pricing-session"
+    reports = []
+    boundary = 0
+
+    async def acknowledge(path: str, *, json: dict[str, object], timeout: float) -> httpx.Response:
+        nonlocal boundary
+        assert path == f"/v1/sessions/{session_id}/launch-pricing" and timeout == 3.0
+        reports.append(json)
+        boundary = max(boundary, json["sequence"])
+        return httpx.Response(
+            200,
+            json={"context_id": uuid4().hex, "historical_before": str(boundary)},
+            request=httpx.Request("POST", "https://server.test/launch-pricing"),
+        )
+
+    server.post.side_effect = acknowledge
+    pricing.bind_admission(session_id, uuid4().hex)
+    receipts = []
+    workers = []
+    async with _HarnessHttpClient() as original, _HarnessHttpClient() as replacement:
+        for index, worker in enumerate((original, replacement), 1):
+            transport = PricingTransport(
+                "claude-sdk", f"https://provider-{index}.example", f"helper-{index}"
+            )
+            worker.launch_pricing_invocation = HarnessInvocation(
+                uuid4().hex,
+                index * 2**32,
+                LaunchPricingIdentity(
+                    harness="claude-sdk",
+                    provider_name=f"provider-{index}",
+                    rates=LaunchPricingRates(
+                        input_per_million=index * 7, output_per_million=index * 11
+                    ),
+                ),
+                transport=transport,
+                requires_runtime_receipt=True,
+            )
+            issuer = RuntimeConnectionIssuer()
+
+            async def negotiate(
+                path: str, *, json: dict[str, object], timeout: float, selected=issuer
+            ) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    json={**json, "issuer_id": selected.negotiate_pricing(json["challenge"])},
+                    request=httpx.Request("POST", "https://worker.test/runtime-pricing"),
+                )
+
+            monkeypatch.setattr(worker, "post", AsyncMock(side_effect=negotiate))
+            headers = await pricing.worker_headers_for(session_id, worker)
+            challenge = headers["x-omnigent-runtime-pricing"]
+            connection = issuer.issue(
+                harness="claude-sdk", session_key=session_id, pricing_transport=transport
+            )
+            receipt = issuer.pricing_receipt(connection, challenge)
+            assert receipt is not None
+            receipts.append(receipt.model_dump(mode="json"))
+            workers.append(worker)
+
+        corruptions = [
+            {"issuer_id": uuid4().hex},
+            {"connection_id": "invalid"},
+            {"sequence": True},
+            {"sequence": 0},
+            {"sequence": 2**32},
+            {"version": True},
+            {"transport_digest": "00" * 32},
+        ]
+        for corruption in corruptions:
+            assert (
+                await pricing.context_for_receipt(
+                    session_id, original, {**receipts[0], **corruption}
+                )
+                is None
+            )
+        assert await pricing.context_for_receipt(session_id, original, receipts[1]) is None
+        server.post.assert_not_awaited()
+
+        newer_context = await pricing.context_for_receipt(session_id, replacement, receipts[1])
+        original_context = await pricing.context_for_receipt(session_id, original, receipts[0])
+        assert newer_context is not None and original_context is not None
+        assert newer_context != original_context
+        assert (
+            await pricing.context_for_receipt(session_id, original, receipts[0])
+            == original_context
+        )
+        assert [report["sequence"] for report in reports] == [2 * 2**32 + 1, 2**32 + 1]
+        assert "historical" not in reports[0] and reports[1]["historical"] is True
+        assert [report["identity"]["provider_name"] for report in reports] == [
+            "provider-2",
+            "provider-1",
+        ]
+        assert reports[1]["identity"]["rates"]["input_per_million"] == 7
+        assert reports[0]["identity"]["rates"]["input_per_million"] == 14
+        for worker in workers:
+            pricing.forget_session(session_id)
+            assert await pricing.context_for_receipt(session_id, worker, receipts[0]) is None
+
+
+@pytest.mark.parametrize("change", ["disabled", "rebound", "forgotten-rebound"])
+async def test_late_worker_negotiation_cannot_restore_retired_state(
+    change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pricing = RunnerLaunchPricing(AsyncMock(spec_set=httpx.AsyncClient))
+    session_id = "pricing-session"
+    pricing.bind_admission(session_id, uuid4().hex)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def negotiate(_path: str, *, json: dict[str, object], timeout: float) -> httpx.Response:
+        entered.set()
+        await release.wait()
+        return httpx.Response(
+            200,
+            json={**json, "issuer_id": uuid4().hex},
+            request=httpx.Request("POST", "https://worker.test/runtime-pricing"),
+        )
+
+    async with _HarnessHttpClient() as worker:
+        worker.launch_pricing_invocation = HarnessInvocation(
+            uuid4().hex,
+            2**32,
+            LaunchPricingIdentity(harness="claude-sdk", provider_name="original"),
+            transport=PricingTransport("claude-sdk", "https://provider.example", "private-helper"),
+            requires_runtime_receipt=True,
+        )
+        monkeypatch.setattr(worker, "post", AsyncMock(side_effect=negotiate))
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(pricing.worker_headers_for(session_id, worker))
+            await entered.wait()
+            if change == "forgotten-rebound":
+                pricing.forget_session(session_id)
+            pricing.bind_admission(session_id, None if change == "disabled" else uuid4().hex)
+            release.set()
+        assert task.result() == {} and pricing._worker_peers == {}
+
+
+@pytest.mark.parametrize("worker_ordinal", [2**31 - 1, 2**31])
+async def test_runtime_receipt_sequence_never_wraps_database_order(
+    worker_ordinal: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    server.post.return_value = httpx.Response(
+        200,
+        json={"context_id": uuid4().hex},
+        request=httpx.Request("POST", "https://server.test/launch-pricing"),
+    )
+    pricing = RunnerLaunchPricing(server)
+    pricing.bind_admission("session", uuid4().hex)
+    issuer = RuntimeConnectionIssuer()
+    issuer._sequence = 2**32 - 2
+    transport = PricingTransport("claude-sdk", "https://provider.example", "private-helper")
+
+    async def negotiate(_path: str, *, json: dict[str, object], timeout: float) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={**json, "issuer_id": issuer.negotiate_pricing(json["challenge"])},
+            request=httpx.Request("POST", "https://worker.test/runtime-pricing"),
+        )
+
+    async with _HarnessHttpClient() as worker:
+        worker.launch_pricing_invocation = HarnessInvocation(
+            uuid4().hex,
+            worker_ordinal * 2**32,
+            LaunchPricingIdentity(harness="claude-sdk", provider_name="original"),
+            transport=transport,
+            requires_runtime_receipt=True,
+        )
+        monkeypatch.setattr(worker, "post", AsyncMock(side_effect=negotiate))
+        headers = await pricing.worker_headers_for("session", worker)
+        challenge = headers["x-omnigent-runtime-pricing"]
+        connection = issuer.issue(
+            harness="claude-sdk", session_key="session", pricing_transport=transport
+        )
+        receipt = issuer.pricing_receipt(connection, challenge)
+        assert receipt is not None and receipt.sequence == 2**32 - 1
+        context = await pricing.context_for_receipt(
+            "session", worker, receipt.model_dump(mode="json")
+        )
+        if worker_ordinal < 2**31:
+            assert context is not None
+            assert server.post.await_args.kwargs["json"]["sequence"] == 2**63 - 1
+        else:
+            assert context is None
+            server.post.assert_not_awaited()
+        overflow = issuer.issue(
+            harness="claude-sdk", session_key="session", pricing_transport=transport
+        )
+        assert issuer.pricing_receipt(overflow, challenge) is None
 
 
 @pytest.mark.parametrize("first_result", ["accepted", "timeout", "unsupported", "malformed"])

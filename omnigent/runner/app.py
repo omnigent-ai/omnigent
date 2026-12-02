@@ -24,7 +24,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 if TYPE_CHECKING:
     # Type-only import: the runner keeps codex deps out of its runtime import
@@ -242,6 +242,11 @@ from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
 _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="runner-bridge-notify")
+
+
+class _HarnessStreamOptions(TypedDict, total=False):
+    headers: dict[str, str]
+
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
 _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
@@ -7144,6 +7149,10 @@ def create_runner_app(
             )
 
         launch_pricing_context_id = await launch_pricing.context_for(conv_id, client)
+        runtime_pricing_headers = await launch_pricing.worker_headers_for(conv_id, client)
+        runtime_pricing_options: _HarnessStreamOptions = (
+            {"headers": runtime_pricing_headers} if runtime_pricing_headers else {}
+        )
         _turn_agent_id = dispatch.agent_id if dispatch else cast(str | None, body.get("agent_id"))
         _has_mcp_hint = dispatch.has_mcp_servers if dispatch else body.get("has_mcp_servers")
         _turn_spec: object | None = _unwrap_resolved_spec(selected_spec_entry)
@@ -7441,6 +7450,7 @@ def create_runner_app(
                     f"/v1/sessions/{conv_id}/events",
                     json=event_body,
                     timeout=None,
+                    **runtime_pricing_options,
                 ) as harness_resp:
                     if harness_resp.status_code != 200:
                         if not _owns_live_turn():
@@ -7522,6 +7532,13 @@ def create_runner_app(
                             else:
                                 event = None
 
+                            runtime_pricing_receipt = None
+                            if isinstance(event, dict) and "runtime_pricing" in event:
+                                runtime_pricing_receipt = event.pop("runtime_pricing")
+                                if data_index is not None:
+                                    frame_lines[data_index] = f"data: {_json.dumps(event)}"
+                                    raw_sse_bytes = ("\n".join(frame_lines) + "\n\n").encode()
+
                             if not _owns_live_turn():
                                 _report_held_refusal()
                                 # Preserve a refused input without settling the successor's turn.
@@ -7554,11 +7571,31 @@ def create_runner_app(
                             _defer_publish = False
                             if event is not None:
                                 response = event.get("response")
-                                if launch_pricing_context_id and isinstance(response, dict):
+                                event_pricing_context_id = launch_pricing_context_id
+                                if (
+                                    runtime_pricing_headers
+                                    and runtime_pricing_receipt is not None
+                                    and event.get("type")
+                                    in {
+                                        "response.completed",
+                                        "response.failed",
+                                        "response.cancelled",
+                                    }
+                                    and isinstance(response, dict)
+                                    and isinstance(response.get("usage"), dict)
+                                ):
+                                    event_pricing_context_id = (
+                                        await launch_pricing.context_for_receipt(
+                                            conv_id, client, runtime_pricing_receipt
+                                        )
+                                    )
+                                    if not _owns_live_turn():
+                                        continue
+                                if event_pricing_context_id and isinstance(response, dict):
                                     usage = response.get("usage")
                                     if isinstance(usage, dict):
                                         usage["launch_pricing_context_id"] = (
-                                            launch_pricing_context_id
+                                            event_pricing_context_id
                                         )
                                         if data_index is not None:
                                             frame_lines[data_index] = f"data: {_json.dumps(event)}"

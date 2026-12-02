@@ -229,11 +229,21 @@ class _ScriptedHarnessClient:
         self._sse_frames = sse_frames
         self._stream_finished = stream_finished
         self.patched_events: list[dict[str, Any]] = []
+        self.stream_headers: list[dict[str, str]] = []
 
-    def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, Any],
+        timeout: Any,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
         """Capture body + return a context manager streaming scripted frames."""
         del method, url, timeout
         self.posted_bodies.append(json)
+        self.stream_headers.append(headers or {})
         scripted = self._sse_frames
         stream_finished = self._stream_finished
 

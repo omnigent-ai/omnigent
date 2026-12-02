@@ -1464,15 +1464,20 @@ class HarnessProcessManager:
             if native_coding_agent_for_harness(harness) is None:
                 sequence = self._launch_sequences.get(conversation_id, 0) + 1
                 self._launch_sequences[conversation_id] = sequence
-                client.launch_pricing_invocation = HarnessInvocation(
-                    id=uuid.uuid4().hex,
-                    sequence=sequence,
-                    identity=(
-                        env.pricing_identity
-                        if isinstance(env, LaunchEnvironment)
-                        else LaunchPricingIdentity(harness=harness)
-                    ),
-                )
+                if sequence < 2**31:
+                    client.launch_pricing_invocation = HarnessInvocation(
+                        id=uuid.uuid4().hex,
+                        sequence=sequence * 2**32,
+                        identity=(
+                            env.pricing_identity
+                            if isinstance(env, LaunchEnvironment)
+                            else LaunchPricingIdentity(harness=harness)
+                        ),
+                        transport=(
+                            env.pricing_transport if isinstance(env, LaunchEnvironment) else None
+                        ),
+                        requires_runtime_receipt=harness == "claude-sdk",
+                    )
             return _SubprocessEntry(
                 process=process,
                 client=client,
