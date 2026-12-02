@@ -15,6 +15,7 @@ import {
   type NativeCodingAgentIconKind,
   WRAPPER_LABEL_KEY,
 } from "@/lib/nativeCodingAgents";
+import { isHeadlessCliHarness } from "@/lib/agentGrouping";
 import { relativeTime } from "@/lib/relativeTime";
 import { isCurrentServerLocal } from "@/lib/serverOrigin";
 
@@ -127,7 +128,7 @@ export function SessionHarnessIcon({
     ? { name: nativeAgent.agentName, harness: nativeAgent.harness }
     : conversation.agent_name === "nessie"
       ? { name: "nessie", harness: null }
-      : withFallback
+      : isHeadlessCliHarness({ harness: conversation.harness ?? null }) || withFallback
         ? { name: conversation.agent_name ?? "", harness: conversation.harness ?? null }
         : null;
   if (!harnessAgent) return null;
