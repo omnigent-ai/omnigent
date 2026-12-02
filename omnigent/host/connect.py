@@ -4926,6 +4926,7 @@ class HostProcess:
                     worktree_path=frame.worktree_path,
                     branch=frame.branch,
                     delete_branch=frame.delete_branch,
+                    force=frame.force,
                 )
         except WorktreeError as exc:
             return HostRemoveWorktreeResultFrame(

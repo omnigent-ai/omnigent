@@ -817,12 +817,15 @@ class HostRemoveWorktreeFrame:
     :param delete_branch: When ``True``, ``git branch -D`` after
         removing the directory; when ``False``, remove only the
         directory.
+    :param force: When ``False``, git keeps a worktree that has modified or
+        untracked files. Older hosts ignore it and always force.
     """
 
     request_id: str
     worktree_path: str
     branch: str | None = None
     delete_branch: bool = False
+    force: bool = True
 
 
 @dataclass
@@ -2044,6 +2047,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "worktree_path": frame.worktree_path,
                 "branch": frame.branch,
                 "delete_branch": frame.delete_branch,
+                "force": frame.force,
             }
         )
     if isinstance(frame, HostRemoveWorktreeResultFrame):
@@ -3369,6 +3373,7 @@ def _decode_remove_worktree(msg: _JsonObject) -> HostRemoveWorktreeFrame:
         worktree_path=_required_str(msg, "worktree_path"),
         branch=_optional_nullable_str(msg, "branch"),
         delete_branch=delete_branch,
+        force=msg.get("force") is not False,
     )
 
 

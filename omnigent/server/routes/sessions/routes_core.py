@@ -1650,11 +1650,11 @@ def register_core_routes(
         try:
             async with lock:
                 current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-                if current is None or (current.host_id, current.runner_id, current.workspace) != (
-                    host_id,
-                    runner_id,
-                    workspace,
-                ):
+                if current is None or (
+                    normalize_uuid(current.host_id),
+                    current.runner_id,
+                    current.workspace,
+                ) != (normalize_uuid(host_id), runner_id, workspace):
                     return None
                 root = recorded_worktree_root(
                     workspace, current.labels.get(WORKTREE_ROOT_LABEL_KEY)
@@ -1678,6 +1678,8 @@ def register_core_routes(
                     host_registry=getattr(request.app.state, "host_registry", None),
                     reason="launch-rollback",
                     host_store=getattr(request.app.state, "host_store", None),
+                    # A session that attached after the check above may have written here.
+                    force=False,
                 ):
                     return None
                 unbound = await asyncio.to_thread(

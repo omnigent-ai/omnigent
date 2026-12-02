@@ -2180,22 +2180,33 @@ def test_create_worktree_result_frame_failure_round_trip() -> None:
     assert decoded.error == "branch 'x' already exists"
 
 
-def test_remove_worktree_frame_round_trip() -> None:
+@pytest.mark.parametrize("force", [True, False])
+def test_remove_worktree_frame_round_trip(force: bool) -> None:
     """Verify HostRemoveWorktreeFrame survives encode → decode.
 
     A dropped delete_branch flag would silently change cleanup
     behavior (delete the branch when the user didn't ask, or vice
-    versa).
+    versa); a dropped force flag would delete files git would keep.
     """
     original = HostRemoveWorktreeFrame(
         request_id="req_rm_1",
         worktree_path="/Users/alice/myrepo-worktrees/feature-login",
         branch="feature/login",
         delete_branch=True,
+        force=force,
     )
     decoded = decode_host_frame(encode_host_frame(original))
     assert isinstance(decoded, HostRemoveWorktreeFrame)
     assert decoded == original
+
+
+def test_remove_worktree_frame_without_force_field_forces() -> None:
+    """A remove frame from an older server, which has no ``force`` field, still forces."""
+    decoded = decode_host_frame(
+        '{"kind": "host.remove_worktree", "request_id": "r", "worktree_path": "/x"}'
+    )
+    assert isinstance(decoded, HostRemoveWorktreeFrame)
+    assert decoded.force is True
 
 
 def test_remove_worktree_frame_non_bool_delete_branch_raises() -> None:

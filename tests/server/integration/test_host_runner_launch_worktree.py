@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import json
 import threading
+import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +33,7 @@ from fastapi import FastAPI
 
 from omnigent.host.frames import (
     HostCreateWorktreeFrame,
+    HostFrameKind,
     HostHelloFrame,
     HostLaunchRunnerFrame,
     HostListWorktreesFrame,
@@ -55,6 +57,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.server.helpers import build_agent_bundle, create_test_agent
 
@@ -115,12 +118,15 @@ class _HostCapture:
         list proves the rollback path fired).
     :param worktrees: Linked worktrees the host currently has, as listed
         by ``host.list_worktrees``.
+    :param modified: Worktree roots holding files that git keeps unless the
+        removal is forced.
     """
 
     create: list[HostCreateWorktreeFrame] = field(default_factory=list)
     launch: list[HostLaunchRunnerFrame] = field(default_factory=list)
     remove: list[HostRemoveWorktreeFrame] = field(default_factory=list)
     worktrees: list[dict[str, object]] = field(default_factory=list)
+    modified: set[str] = field(default_factory=set)
     create_started: asyncio.Event = field(default_factory=asyncio.Event)
     remove_started: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -148,8 +154,9 @@ async def register_host(
         ``create_status`` (``"ok"``/``"failed"``), ``create_error``
         (host failure detail), ``launch_status``
         (``"launched"``/``"failed"``, or ``"silent"`` for no reply),
-        ``remove_status`` (``"ok"``/``"failed"``). Returns the
-        :class:`_HostCapture` accumulating frames the host received.
+        ``remove_status`` (``"ok"``/``"failed"``), and ``create_gate``,
+        ``launch_gate`` or ``remove_gate`` events that hold those replies.
+        Returns the :class:`_HostCapture` accumulating frames the host received.
     """
     conns: list[HostConnection] = []
     resolver_tasks: list[asyncio.Task[None]] = []
@@ -160,7 +167,9 @@ async def register_host(
         create_error: str | None = None,
         create_gate: asyncio.Event | None = None,
         launch_status: str = "launched",
+        launch_gate: asyncio.Event | None = None,
         remove_status: str = "ok",
+        remove_gate: asyncio.Event | None = None,
         workspace: str | None = None,
     ) -> _HostCapture:
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
@@ -205,6 +214,38 @@ async def register_host(
                     }
                 )
 
+        async def _resolve_launch(future: asyncio.Future[dict[str, object]]) -> None:
+            if launch_gate is not None:
+                await launch_gate.wait()
+            if not future.done():
+                future.set_result(
+                    {
+                        "status": launch_status,
+                        "runner_id": "runner_from_host" if launch_status == "launched" else None,
+                        "error": None if launch_status == "launched" else "boom",
+                    }
+                )
+
+        async def _resolve_remove(
+            frame: HostRemoveWorktreeFrame,
+            future: asyncio.Future[dict[str, object]],
+        ) -> None:
+            if remove_gate is not None:
+                await remove_gate.wait()
+            if future.done():
+                return
+            if remove_status != "ok":
+                future.set_result({"status": "failed", "error": "worktree is locked"})
+            elif frame.worktree_path in cap.modified and not frame.force:
+                future.set_result(
+                    {"status": "failed", "error": "contains modified or untracked files"}
+                )
+            else:
+                cap.worktrees = [
+                    tree for tree in cap.worktrees if tree["path"] != frame.worktree_path
+                ]
+                future.set_result({"status": "ok", "error": None})
+
         async def _drain() -> None:
             """Answer stat/create/launch/list/remove frames; capture them."""
             while True:
@@ -234,15 +275,7 @@ async def register_host(
                     cap.launch.append(frame)
                     fut = conn.pending_launches.pop(frame.request_id, None)
                     if fut is not None and not fut.done() and launch_status != "silent":
-                        fut.set_result(
-                            {
-                                "status": launch_status,
-                                "runner_id": (
-                                    "runner_from_host" if launch_status == "launched" else None
-                                ),
-                                "error": None if launch_status == "launched" else "boom",
-                            }
-                        )
+                        resolver_tasks.append(asyncio.create_task(_resolve_launch(fut)))
                 elif isinstance(frame, HostListWorktreesFrame):
                     fut = conn.pending_list_worktrees.pop(frame.request_id, None)
                     if fut is not None and not fut.done():
@@ -253,15 +286,7 @@ async def register_host(
                     cap.remove_started.set()
                     fut = conn.pending_remove_worktrees.pop(frame.request_id, None)
                     if fut is not None and not fut.done():
-                        if remove_status == "ok":
-                            cap.worktrees = [
-                                tree
-                                for tree in cap.worktrees
-                                if tree["path"] != frame.worktree_path
-                            ]
-                            fut.set_result({"status": "ok", "error": None})
-                        else:
-                            fut.set_result({"status": "failed", "error": "worktree is locked"})
+                        resolver_tasks.append(asyncio.create_task(_resolve_remove(frame, fut)))
 
         conn._drain_task_for_test = asyncio.create_task(_drain())  # type: ignore[attr-defined]
         conns.append(conn)
@@ -771,19 +796,47 @@ async def test_inline_create_launch_failure_removes_created_worktree(
 
 
 async def _create_in_new_worktree(
-    client: httpx.AsyncClient, agent_name: str, git: dict[str, object]
+    client: httpx.AsyncClient,
+    agent_name: str,
+    git: dict[str, object],
+    *,
+    host_id: str = _HOST_ID,
 ) -> httpx.Response:
     """POST a JSON create that makes a worktree on the fake host and launches there.
 
     :param client: The test HTTP client.
     :param agent_name: Agent to create for the session.
     :param git: The create's ``git`` block, e.g. ``{"branch_name": "feature/x"}``.
+    :param host_id: The fake host's id as the caller spells it.
     :returns: The raw HTTP response.
     """
     agent = await create_test_agent(client, name=agent_name)
     return await client.post(
         "/v1/sessions",
-        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _SOURCE_REPO, "git": git},
+        json={"agent_id": agent["id"], "host_id": host_id, "workspace": _SOURCE_REPO, "git": git},
+    )
+
+
+async def _attach_to_worktree(
+    client: httpx.AsyncClient, agent_name: str, worktree_path: str, branch: str
+) -> httpx.Response:
+    """POST a JSON create that attaches to a worktree already on the fake host.
+
+    :param client: The test HTTP client.
+    :param agent_name: Agent to create for the session.
+    :param worktree_path: The worktree to attach to.
+    :param branch: The branch checked out there, e.g. ``"feature/x"``.
+    :returns: The raw HTTP response.
+    """
+    agent = await create_test_agent(client, name=agent_name)
+    return await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": worktree_path,
+            "git": {"branch_name": branch, "existing_worktree": True},
+        },
     )
 
 
@@ -799,12 +852,20 @@ def _binding(db_uri: str, session_id: str) -> tuple[str | None, str | None, str 
     return conv.host_id, conv.workspace, conv.git_branch
 
 
-@pytest.mark.parametrize("existing_branch", [False, True])
+@pytest.mark.parametrize(
+    ("existing_branch", "host_id"),
+    [
+        pytest.param(False, _HOST_ID, id="new-branch"),
+        pytest.param(True, _HOST_ID, id="existing-branch"),
+        pytest.param(False, str(uuid.UUID(_HOST_ID)), id="dashed-host-id"),
+    ],
+)
 async def test_inline_create_refused_launch_unbinds_removed_worktree(
     register_host: RegisterHost,
     client: httpx.AsyncClient,
     db_uri: str,
     existing_branch: bool,
+    host_id: str,
 ) -> None:
     """Once the refused launch's worktree is gone, the session no longer points at it."""
     cap = register_host(launch_status="failed")
@@ -813,11 +874,13 @@ async def test_inline_create_refused_launch_unbinds_removed_worktree(
         client,
         "wt-refused-unbind-agent",
         {"branch_name": "feature/refused", "existing_branch": existing_branch},
+        host_id=host_id,
     )
 
     assert resp.status_code == 201, resp.text
     assert len(cap.remove) == 1
     assert cap.remove[0].delete_branch is not existing_branch
+    assert cap.remove[0].force is False
     assert cap.worktrees == []
     body = resp.json()
     assert (body["host_id"], body["runner_id"], body["workspace"], body["git_branch"]) == (
@@ -834,24 +897,37 @@ async def test_inline_create_refused_launch_unbinds_removed_worktree(
     assert WORKTREE_ROOT_LABEL_KEY not in conv.labels
 
 
+@pytest.mark.parametrize("outcome", ["timed_out", "unsent"])
 async def test_inline_create_keeps_worktree_when_launch_outcome_is_unknown(
+    app: FastAPI,
     register_host: RegisterHost,
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
 ) -> None:
-    """A launch that times out may still start on the host, so its worktree stays."""
+    """Without the host's answer to the launch, its new worktree and binding stay."""
     monkeypatch.setattr(
         "omnigent.server.routes._host_launch.resolve_launch_timeout_s", lambda: 0.05
     )
     cap = register_host(launch_status="silent")
+    if outcome == "unsent":
+        registry = app.state.host_registry
+        send_text = registry.send_text
+
+        def _reject_launch(conn: HostConnection, data: str) -> None:
+            if json.loads(data)["kind"] == HostFrameKind.LAUNCH_RUNNER.value:
+                raise ConnectionError("host connection was replaced")
+            send_text(conn, data)
+
+        monkeypatch.setattr(registry, "send_text", _reject_launch)
 
     resp = await _create_in_new_worktree(
         client, "wt-launch-timeout-agent", {"branch_name": "feature/slow"}
     )
 
     assert resp.status_code == 201, resp.text
-    assert len(cap.launch) == 1
+    assert len(cap.launch) == (1 if outcome == "timed_out" else 0)
     assert cap.remove == []
     assert _binding(db_uri, resp.json()["id"]) == (
         _HOST_ID,
@@ -891,28 +967,55 @@ async def test_inline_create_refused_launch_keeps_worktree_another_session_uses(
     client: httpx.AsyncClient,
     db_uri: str,
 ) -> None:
-    """A session that attached to the new worktree keeps it on the host."""
-    cap = register_host(launch_status="failed")
+    """A session that attached to the new worktree while its launch was pending keeps it."""
+    launch_gate = asyncio.Event()
+    cap = register_host(launch_status="failed", launch_gate=launch_gate)
     worktree_path = f"{_SOURCE_REPO}-worktrees/feature-shared"
-    agent = await create_test_agent(client, name="wt-shared-launch-fail-agent")
-    attached = await client.post(
-        "/v1/sessions",
-        json={
-            "agent_id": agent["id"],
-            "host_id": _HOST_ID,
-            "workspace": worktree_path,
-            "git": {"branch_name": "feature/shared", "existing_worktree": True},
-        },
+    refused = asyncio.create_task(
+        _create_in_new_worktree(
+            client, "wt-shared-refused-agent", {"branch_name": "feature/shared"}
+        )
     )
-    assert attached.status_code == 201, attached.text
-
-    resp = await _create_in_new_worktree(
-        client, "wt-shared-refused-agent", {"branch_name": "feature/shared"}
+    await poll_until_async(lambda: len(cap.launch) == 1, timeout_s=budget(5.0))
+    attached = asyncio.create_task(
+        _attach_to_worktree(client, "wt-shared-attached-agent", worktree_path, "feature/shared")
     )
+    await poll_until_async(lambda: len(cap.launch) == 2, timeout_s=budget(5.0))
+    launch_gate.set()
+    resp, attached_resp = await refused, await attached
 
     assert resp.status_code == 201, resp.text
+    assert attached_resp.status_code == 201, attached_resp.text
     assert cap.remove == []
     assert _binding(db_uri, resp.json()["id"]) == (_HOST_ID, worktree_path, "feature/shared")
+
+
+async def test_inline_create_refused_launch_keeps_files_of_a_session_attached_during_cleanup(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A session that attaches after the cleanup's sharing check keeps the files it wrote."""
+    remove_gate = asyncio.Event()
+    cap = register_host(launch_status="failed", remove_gate=remove_gate)
+    worktree_path = f"{_SOURCE_REPO}-worktrees/feature-race"
+    refused = asyncio.create_task(
+        _create_in_new_worktree(client, "wt-race-refused-agent", {"branch_name": "feature/race"})
+    )
+    await asyncio.wait_for(cap.remove_started.wait(), timeout=budget(5.0))
+    attached = await _attach_to_worktree(
+        client, "wt-race-attached-agent", worktree_path, "feature/race"
+    )
+    cap.modified.add(worktree_path)
+    remove_gate.set()
+    resp = await refused
+
+    assert resp.status_code == 201, resp.text
+    assert attached.status_code == 201, attached.text
+    assert [tree["path"] for tree in cap.worktrees] == [worktree_path]
+    assert [frame.force for frame in cap.remove] == [False]
+    assert _binding(db_uri, resp.json()["id"]) == (_HOST_ID, worktree_path, "feature/race")
+    assert _binding(db_uri, attached.json()["id"]) == (_HOST_ID, worktree_path, "feature/race")
 
 
 async def test_inline_create_launch_failure_keeps_existing_worktree(

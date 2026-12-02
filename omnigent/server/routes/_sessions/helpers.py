@@ -11091,6 +11091,7 @@ async def _remove_session_worktree_best_effort(
     exclude_conversation_id: str | None = None,
     fail_if_unavailable: bool = False,
     expected_root_fingerprint: str | None = None,
+    force: bool = True,
 ) -> bool:
     """
     Best-effort removal of a session's git worktree.
@@ -11126,6 +11127,8 @@ async def _remove_session_worktree_best_effort(
     :param fail_if_unavailable: When ``True``, raise ``CONFLICT`` if the
         host cannot be reached to run git. Create-rollback leaves this
         ``False`` so a failed create still surfaces its original error.
+    :param force: When ``False``, the host keeps a worktree with modified or
+        untracked files.
     :returns: ``True`` once the host confirms the removal; ``False`` when the
         worktree was kept or the removal failed.
     """
@@ -11228,6 +11231,7 @@ async def _remove_session_worktree_best_effort(
             worktree_path=worktree_path,
             branch=branch,
             delete_branch=delete_branch,
+            force=force,
         )
         return True
     except WorktreeHostUnavailableError as exc:
