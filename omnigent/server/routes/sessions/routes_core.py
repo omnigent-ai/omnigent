@@ -2658,10 +2658,20 @@ def register_core_routes(
         user_id = _require_user(request, auth_provider)
 
         def _list_union() -> list[SessionProjectSummary]:
+            source = (
+                request.app.state.agent_session_scope.source(request)
+                if agent_scope_enabled(request)
+                else None
+            )
+            project_ids = (
+                {project_id for _, project_id in source.sessions} if source is not None else None
+            )
             # First-class first so its id wins when a name exists in both.
             by_name: dict[str, SessionProjectSummary] = {}
             if project_store is not None:
                 for proj in project_store.list(user_id=user_id):
+                    if project_ids is not None and proj.id not in project_ids:
+                        continue
                     icon = proj.config.get("icon")
                     by_name[proj.name] = SessionProjectSummary(
                         id=proj.id,
@@ -2671,10 +2681,7 @@ def register_core_routes(
                     )
             # Legacy path: label-derived projects (id=None unless already first-class).
             legacy_names = (
-                []
-                if agent_scope_enabled(request)
-                and request.app.state.agent_session_scope.source(request) is not None
-                else conversation_store.list_projects(owned_by=user_id)
+                [] if source is not None else conversation_store.list_projects(owned_by=user_id)
             )
             for name in sorted(legacy_names):
                 by_name.setdefault(name, SessionProjectSummary(id=None, name=name))
