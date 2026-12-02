@@ -7,9 +7,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +22,7 @@ from omnigent.db.envelope import ENVELOPE_FORMAT
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
-from omnigent.factory.beta.kinds import DocKind, EventStream
+from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.store import (
     POOL_SIZE,
     USER_SCOPE,
@@ -35,50 +33,9 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
+from tests._helpers.statements import recorded_statements
 from tests.db.test_migration_beta_factory_tables import _imported_modules
-
-
-class _Clock:
-    def __init__(self) -> None:
-        self.now = 1_800_000_000.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
-@pytest.fixture(autouse=True)
-def _registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    # High codes, clear of the kinds features register.
-    monkeypatch.setitem(kinds.DOC_KINDS, "note", DocKind(code=901, cap=5))
-    monkeypatch.setitem(kinds.DOC_KINDS, "seen", DocKind(code=902, cap=50, ttl_days=30))
-    stream = EventStream(code=901, ttl_days=30, day_cap=8, rows_per_second=1.0, burst=6)
-    monkeypatch.setitem(kinds.EVENT_STREAMS, "usage", stream)
-    with workspace_scope(0):
-        yield
-
-
-@pytest.fixture
-def clock() -> _Clock:
-    return _Clock()
-
-
-@pytest.fixture
-def closed() -> set[str]:
-    return set()
-
-
-@pytest.fixture
-def store(db_uri: str, clock: _Clock, closed: set[str]) -> Iterator[SqlAlchemyBetaFactoryStore]:
-    beta = SqlAlchemyBetaFactoryStore(
-        db_uri, gate=lambda project: project not in closed, clock=clock
-    )
-    yield beta
-    beta.close()
-
-
-@pytest.fixture
-def project() -> str:
-    return uuid.uuid4().hex
+from tests.factory.conftest import FakeClock
 
 
 def _pages(fetch: Any) -> list[list[Any]]:
@@ -91,25 +48,8 @@ def _pages(fetch: Any) -> list[list[Any]]:
         cursor = page.next_cursor
 
 
-@contextmanager
-def _statements(engines: list[sa.Engine]) -> Iterator[list[str]]:
-    """Record the SQL each engine runs inside the ``with`` block."""
-    statements: list[str] = []
-
-    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        statements.append(statement)
-
-    for engine in engines:
-        sa.event.listen(engine, "before_cursor_execute", record)
-    try:
-        yield statements
-    finally:
-        for engine in engines:
-            sa.event.remove(engine, "before_cursor_execute", record)
-
-
 def test_documents_replace_by_key_and_list_in_key_order(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     for key in ("b", "a:2", "a:1", "c"):
         assert store.put_doc(project, "note", key, {"v": 1, "text": key}) is True
@@ -182,7 +122,7 @@ def test_document_caps_count_new_keys_exactly(
 
 
 def test_oversized_values_are_refused_without_counting(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     with pytest.raises(BetaValueTooLargeError):
         store.put_doc(project, "note", "k" * 129, {"v": 1})
@@ -203,7 +143,7 @@ def test_oversized_values_are_refused_without_counting(
 def test_document_writes_are_rate_limited_per_project_and_kind(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
-    clock: _Clock,
+    clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     limited = DocKind(code=901, cap=50, writes_per_second=1.0, burst=2)
@@ -218,7 +158,7 @@ def test_document_writes_are_rate_limited_per_project_and_kind(
 
 
 def test_events_append_to_their_day_and_read_in_bounded_pages(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     day = day_of(clock.now)
     assert store.append_events(project, "usage", [{"v": 1, "n": n} for n in range(3)]) == 3
@@ -240,7 +180,7 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
 
 
 def test_events_past_the_pod_rate_or_day_count_are_dropped(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     day = day_of(clock.now)
     assert store.append_events(project, "usage", [{"v": 1}] * 10) == 6
@@ -272,7 +212,7 @@ def _unreadable_payloads() -> list[Any]:
 def test_reads_skip_payloads_they_cannot_open(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
-    clock: _Clock,
+    clock: FakeClock,
     db_uri: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -336,7 +276,7 @@ def test_reads_skip_payloads_they_cannot_open(
 
 
 def test_rows_are_scoped_to_their_workspace(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     day = day_of(clock.now)
     with workspace_scope(1):
@@ -351,13 +291,17 @@ def test_rows_are_scoped_to_their_workspace(
 
 
 def test_a_closed_gate_drops_every_call_without_a_query(
-    store: SqlAlchemyBetaFactoryStore, project: str, closed: set[str], clock: _Clock, db_uri: str
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    closed: set[str],
+    clock: FakeClock,
+    db_uri: str,
 ) -> None:
     day = day_of(clock.now)
     store.put_doc(project, "note", "k", {"v": 1})
     store.append_events(project, "usage", [{"v": 1}])
     closed.update({project, USER_SCOPE})
-    with _statements([store._engine, get_or_create_engine(db_uri)]) as statements:
+    with recorded_statements(engines=[store._engine, get_or_create_engine(db_uri)]) as statements:
         assert store.put_doc(project, "note", "k2", {"v": 1}) is False
         assert store.put_doc(USER_SCOPE, "note", "user-hash:k", {"v": 1}) is False
         assert store.get_doc(project, "note", "k") is None
@@ -375,7 +319,7 @@ def test_project_delete_runs_in_bounded_batches_and_ignores_the_gate(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
     closed: set[str],
-    clock: _Clock,
+    clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
@@ -415,11 +359,11 @@ def test_beta_pool_saturation_leaves_the_core_pool_free(
 
 
 def test_every_scan_is_limited(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     day = day_of(clock.now)
     store.get_doc(project, "note", "warm-up")
-    with _statements([store._engine]) as statements:
+    with recorded_statements(engines=[store._engine]) as statements:
         store.list_docs(project, "note", prefix="a")
         store.read_events(project, "usage", first_day=day, last_day=day)
     selects = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
@@ -428,6 +372,16 @@ def test_every_scan_is_limited(
     )
     assert len(selects) == 2 and hinted
     assert all("LIMIT" in statement.upper() for statement in selects)
+
+
+def test_registry_codes_are_unique_and_clear_of_the_reserved_codes() -> None:
+    doc_codes = [kind.code for kind in kinds.DOC_KINDS.values()]
+    stream_codes = [stream.code for stream in kinds.EVENT_STREAMS.values()]
+    queue_codes = [queue.code for queue in kinds.QUEUES.values()]
+    for codes in (doc_codes, stream_codes, queue_codes):
+        assert len(set(codes)) == len(codes)
+    assert {kinds.COUNTER_KIND_CODE, kinds.DEAD_LETTER_KIND_CODE}.isdisjoint(doc_codes)
+    assert kinds.LEASE_QUEUE_CODE not in queue_codes
 
 
 def test_only_factory_code_imports_the_beta_package() -> None:
