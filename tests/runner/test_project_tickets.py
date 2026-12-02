@@ -417,7 +417,7 @@ async def test_read_only_tools_only_send_gets(name, args):
 
 
 def test_tool_schemas_have_no_project_override_delete_or_notification_switch():
-    assert len(TICKET_TOOLS) == 34
+    assert len(TICKET_TOOLS) == 35
     for tool in TICKET_TOOLS.values():
         properties = tool().get_schema()["function"]["parameters"]["properties"]
         assert (
@@ -487,6 +487,58 @@ async def test_mandate_proposal_goes_to_the_callers_project_and_reports_it_pendi
     assert len(requests) == 2
     description = TICKET_TOOLS["sys_project_mandate_propose"].description()
     assert "changes nothing until the owner accepts it" in description
+
+
+@pytest.mark.parametrize(
+    ("identity", "identity_id"),
+    [("reviewer", "d" * 32), ("Lead", "orchestrator")],
+    ids=["a role by name", "the Lead's charter"],
+)
+async def test_persona_proposal_names_its_role_and_ticket_and_reports_it_pending(
+    identity: str, identity_id: str
+):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert request.headers[ORCHESTRATION_SOURCE_HEADER] == SOURCE
+        if request.url.path == f"/v1/sessions/{SOURCE}":
+            return httpx.Response(200, json={"project_id": PROJECT})
+        if request.method == "GET":
+            assert request.url.path == f"/v1/projects/{PROJECT}/identities"
+            role = {"id": "d" * 32, "name": "Reviewer", "builtin": False}
+            return httpx.Response(200, json={"data": [role]})
+        assert request.method == "POST"
+        assert request.url.path == f"/v1/projects/{PROJECT}/identities/{identity_id}/proposals"
+        assert json.loads(request.content) == {
+            "instructions": "Review docs too.",
+            "reason": "The owner asked for it.",
+            "ticket_id": TICKET,
+        }
+        proposal = {"id": "e" * 32, "identity_id": identity_id, "ticket_id": TICKET}
+        return httpx.Response(200, json={"proposal": proposal})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server.test"
+    ) as client:
+        result = json.loads(
+            await execute_ticket_tool(
+                "sys_project_identity_propose",
+                {
+                    "identity": identity,
+                    "instructions": "Review docs too.",
+                    "reason": "The owner asked for it.",
+                    "ticket_id": TICKET,
+                },
+                client,
+                SOURCE,
+            )
+        )
+    assert result["status"] == "pending_owner_approval"
+    assert result["proposal"]["identity_id"] == identity_id
+    assert "Not in effect" in result["note"] and "sign-off label" in result["note"]
+    description = TICKET_TOOLS["sys_project_identity_propose"].description()
+    assert "doesn't apply it" in description
 
 
 async def test_identity_session_reuses_the_named_identitys_session_and_messages_it(

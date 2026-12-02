@@ -6531,6 +6531,67 @@ class ProposeMandateRequest(BaseModel):
     section: str | None = None
 
 
+class IdentityProposalObject(BaseModel):
+    """
+    New persona text for a role, or a new Lead charter, awaiting the project owner.
+
+    :param id: Proposal id (bare 32-char hex).
+    :param identity_id: The role's id, or ``"orchestrator"`` for the Lead's charter.
+    :param identity_name: The role's current name, ``"Lead"`` for the charter, or
+        ``None`` once the role is gone.
+    :param instructions: The proposed full text.
+    :param current_instructions: The live text accepting it would replace, for a
+        removed/added diff, or ``None`` once the role is gone.
+    :param reason: Why, in plain language.
+    :param stale: Whether the live text changed since it was proposed, or its role
+        is gone; a stale proposal can only be dismissed.
+    :param created_at: Unix epoch seconds when it was proposed.
+    :param created_by: The person it was proposed as, if signed in.
+    :param session_id: The proposing agent session, or ``None`` for a person.
+    :param proposed_by: Who proposed it, for display: a role's name, ``"Lead"``,
+        ``"an agent"``, or the person's sign-in.
+    :param ticket_id: The ticket that asked for it, if any.
+    """
+
+    id: str
+    identity_id: str
+    identity_name: str | None = None
+    instructions: str
+    current_instructions: str | None = None
+    reason: str
+    stale: bool = False
+    created_at: int
+    created_by: str | None = None
+    session_id: str | None = None
+    proposed_by: str | None = None
+    ticket_id: str | None = None
+
+
+class IdentityProposalListResponse(BaseModel):
+    """Pending identity proposals, oldest first."""
+
+    object: Literal["list"] = "list"
+    data: list[IdentityProposalObject]
+
+
+class ProposeIdentityChangeRequest(BaseModel):
+    """
+    Request body for ``POST /v1/projects/{project_id}/identities/{identity_id}/proposals``.
+
+    :param instructions: The full new persona (or Lead charter), at most 8,000 UTF-8
+        bytes. It replaces the current text only when the project owner accepts it.
+    :param reason: Why, in plain language, for the owner (1 to 1,000 characters).
+    :param ticket_id: The ticket that asked for it. Accepting or dismissing it then
+        posts the owner's comment there.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    instructions: str
+    reason: str
+    ticket_id: str | None = None
+
+
 class ProjectRouterObject(BaseModel):
     """The persona that receives a project's ticket events, digests and escalations."""
 

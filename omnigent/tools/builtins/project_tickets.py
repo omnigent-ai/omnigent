@@ -5,6 +5,7 @@ from typing import Any, ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.entities.project import (
+    IDENTITY_PROPOSAL_REASON_MAX_CHARS,
     MANDATE_PROPOSAL_MAX_BYTES,
     PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES,
     PROJECT_MANDATE_MAX_BYTES,
@@ -205,6 +206,33 @@ class UpdateIdentity(BaseModel):
         if self.name is None and self.instructions is None:
             raise ValueError("Give a new name or instructions")
         return self
+
+
+class ProposeIdentityChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    identity: str = Field(
+        min_length=1,
+        max_length=64,
+        description="The role's current name (case-insensitive) or ID, or 'Lead' for the "
+        "Lead's charter.",
+    )
+    instructions: str = Field(
+        min_length=1,
+        max_length=PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES,
+        description="The complete new persona (or charter). Start from the current text and "
+        "change only what the owner agreed: it replaces the whole text.",
+    )
+    reason: str = Field(
+        min_length=1,
+        max_length=IDENTITY_PROPOSAL_REASON_MAX_CHARS,
+        description="Why, in plain language, e.g. what the owner asked for. The owner reads "
+        "it on the approval card.",
+    )
+    ticket_id: str | None = Field(
+        default=None,
+        description="The ticket that asked for this change. The owner's approval or "
+        "dismissal is posted there as their comment, which answers a needs-human ask.",
+    )
 
 
 class ListIdentities(BaseModel):
@@ -594,10 +622,28 @@ class SysProjectIdentityUpdateTool(_TicketTool):
     tool_name = "sys_project_identity_update"
     help_text = (
         "Rename an agent-created project identity or replace its persona. Identities the "
-        "owner created are owner-only and refuse agent edits, and only the owner can delete "
-        "identities. Running sessions keep the old persona until they restart."
+        "owner created are owner-only and refuse agent edits; propose a change to one with "
+        "sys_project_identity_propose instead. Only the owner can delete identities. Running "
+        "sessions keep the old persona until they restart."
     )
     arguments = UpdateIdentity
+
+
+class SysProjectIdentityProposeTool(_TicketTool):
+    tool_name = "sys_project_identity_propose"
+    help_text = (
+        "Propose new persona text for a role the owner created, or a new charter for the "
+        "Lead, for the project owner to approve. Read the current text first: a role's from "
+        "sys_project_identity_list; the Lead's charter is in the Lead's own instructions. The "
+        "owner sees your reason and a diff on an approval card in the Team dialog, and on "
+        "the ticket you name. Nothing changes until the owner approves that card in person; "
+        "a sign-off label on a ticket doesn't apply it, so don't ask for one. Tell the user "
+        "it's waiting for them and never claim it's in effect. It goes stale, and can't be "
+        "approved, if the text changes first. Agent-created roles you can edit directly with "
+        "sys_project_identity_update. Running sessions pick up an approved change when they "
+        "restart."
+    )
+    arguments = ProposeIdentityChange
 
 
 class RetireIdentity(BaseModel):
@@ -1126,6 +1172,7 @@ TICKET_TOOL_CLASSES = (
     SysSessionLinkTicketTool,
     SysTicketLinkTool,
     SysProjectMandateProposeTool,
+    SysProjectIdentityProposeTool,
     SysProjectIdentityListTool,
     SysProjectIdentityCreateTool,
     SysProjectIdentityUpdateTool,

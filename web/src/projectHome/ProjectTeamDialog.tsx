@@ -27,6 +27,7 @@ import {
   type ProjectIdentityInput,
 } from "@/lib/projectsApi";
 import { IdentityModelEffortFields, type IdentitySessionChoice } from "./IdentityModelEffortFields";
+import { IdentityProposalCards, useIdentityProposals } from "./IdentityProposalCards";
 import { ProjectKpiTiles } from "./ProjectKpis";
 import { ProjectRoutingSection } from "./ProjectRoutingSection";
 import { TicketError } from "./TicketControls";
@@ -105,6 +106,20 @@ function inputOf(draft: IdentityDraft, builtin: boolean): ProjectIdentityInput {
   return { name: draft.name.trim(), ...session };
 }
 
+/** A small count of the proposed changes waiting on one team member. */
+function ProposalDot({ count }: { count: number }) {
+  if (count === 0) return null;
+  return (
+    <span
+      className="rounded-full bg-amber-500/15 px-1.5 text-[0.625rem] font-medium leading-4 text-amber-800 dark:text-amber-300"
+      aria-label={`${count} proposed ${count === 1 ? "change" : "changes"}`}
+      data-testid="project-team-proposal-count"
+    >
+      {count}
+    </span>
+  );
+}
+
 /** Adds and edits the project's identities: named roles the user can talk to. */
 export function ProjectTeamDialog({
   projectId,
@@ -159,6 +174,9 @@ export function ProjectTeamDialog({
       setDraft(draftOf(identity));
     },
   });
+  const proposals = useIdentityProposals(projectId).data ?? [];
+  const proposedFor = (identityId: string) =>
+    proposals.filter((proposal) => proposal.identity_id === identityId).length;
   const all = identities.data ?? [];
   const roles = all.filter((identity) => !identity.builtin);
   const lead = all.find((identity) => identity.builtin);
@@ -266,6 +284,7 @@ export function ProjectTeamDialog({
                 >
                   <PersonaAvatar name={lead.name} size="xs" />
                   <span className="truncate">{lead.name}</span>
+                  <ProposalDot count={proposedFor(lead.id)} />
                   <span className="ml-auto text-xs text-muted-foreground">Built-in</span>
                 </Button>
               )}
@@ -280,6 +299,7 @@ export function ProjectTeamDialog({
                 >
                   <PersonaAvatar name={identity.name} size="xs" />
                   <span className="truncate">{identity.name}</span>
+                  <ProposalDot count={proposedFor(identity.id)} />
                 </Button>
               ))}
               {(retired.data?.length ?? 0) > 0 && (
@@ -387,6 +407,18 @@ export function ProjectTeamDialog({
                           })}
                         </div>
                       </div>
+                    )}
+                    {selected !== null && (
+                      <IdentityProposalCards
+                        projectId={projectId}
+                        identityId={selected}
+                        onAccepted={(proposal) =>
+                          setDraft((current) => ({
+                            ...current,
+                            instructions: proposal.instructions,
+                          }))
+                        }
+                      />
                     )}
                     <label className="flex flex-col gap-1 text-sm">
                       <span className="flex flex-col">

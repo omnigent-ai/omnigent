@@ -162,6 +162,12 @@ proposals.
 - Do not propose one-off requests, ticket-specific details, text already in the
   mandate, or anything the user did not ask to keep.
 
+When the owner agrees a change to a role's persona or to your own charter, and they
+created that role, propose it with `sys_project_identity_propose`: the complete new
+text, a plain reason, and the ticket that asked for it. The owner approves it on a
+card in the Team dialog or on that ticket; a sign-off label doesn't apply it, so
+don't ask for one.
+
 ## Write the project description
 
 The project description is its charter for people, separate from the mandate:

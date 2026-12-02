@@ -132,6 +132,42 @@ def normalize_project_description(description: str) -> str:
 
 # Most UTF-8 bytes an identity's persona may hold; added to its sessions' instructions.
 PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES = 8_000
+# Most characters in a persona proposal's reason, and how many may wait in one project.
+IDENTITY_PROPOSAL_REASON_MAX_CHARS = 1_000
+IDENTITY_PROPOSALS_MAX_PENDING = 10
+
+
+@dataclass(frozen=True)
+class IdentityProposal:
+    """
+    New persona text for a role, or a new charter for the Lead, waiting for the owner.
+
+    It reaches no session's instructions until the project owner accepts it.
+
+    :param id: Proposal id (bare 32-char hex).
+    :param identity_id: The role's id, or ``"orchestrator"`` for the Lead's charter.
+    :param instructions: The proposed full text, replacing the current text.
+    :param reason: Why, in plain language, e.g. ``"The owner asked reviews to check docs."``.
+    :param base_hash: SHA-256 of the text it was written against, so accepting it
+        after that text changed is refused as stale.
+    :param created_at: Unix epoch seconds when it was proposed.
+    :param created_by: The signed-in person it was proposed as, or ``None`` in
+        single-user mode.
+    :param session_id: The agent session that proposed it, or ``None`` for a person.
+    :param ticket_id: The ticket that asked for it, if any.
+    """
+
+    id: str
+    identity_id: str
+    instructions: str
+    reason: str
+    base_hash: str
+    created_at: int
+    created_by: str | None = None
+    session_id: str | None = None
+    ticket_id: str | None = None
+
+
 # Most identities one project may define, besides its built-in Orchestrator.
 PROJECT_IDENTITY_MAX_COUNT = 20
 # Server-owned label naming the identity a session was started for.

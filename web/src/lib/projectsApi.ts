@@ -378,6 +378,58 @@ export async function dismissMandateProposal(
   return (await res.json()) as Project;
 }
 
+/** New persona text for a role, or a new Lead charter; it applies once the owner accepts it. */
+export interface IdentityProposal {
+  id: string;
+  /** The role's id, or `"orchestrator"` for the Lead's charter. */
+  identity_id: string;
+  /** The role's current name, `"Lead"` for the charter, or `null` once the role is gone. */
+  identity_name: string | null;
+  /** The proposed full text. */
+  instructions: string;
+  /** The live text it would replace, or `null` once the role is gone. */
+  current_instructions: string | null;
+  reason: string;
+  /** The live text changed since it was proposed, or its role is gone: it can only be dismissed. */
+  stale: boolean;
+  created_at: number;
+  /** Who proposed it, for display: a role's name, "Lead", "an agent" or a person's sign-in. */
+  proposed_by: string | null;
+  session_id: string | null;
+  ticket_id: string | null;
+}
+
+function identityProposalsPath(projectId: string): string {
+  return `/v1/projects/${encodeURIComponent(projectId)}/identities/proposals`;
+}
+
+/** Pending persona and Lead-charter proposals, oldest first. */
+export async function listIdentityProposals(projectId: string): Promise<IdentityProposal[]> {
+  const res = await authenticatedFetch(identityProposalsPath(projectId));
+  if (!res.ok) throw new Error(await readError(res));
+  return ((await res.json()) as { data: IdentityProposal[] }).data;
+}
+
+/** Apply a pending proposal to its role or the Lead's charter (the owner only). */
+export async function acceptIdentityProposal(projectId: string, proposalId: string) {
+  const res = await authenticatedFetch(
+    `${identityProposalsPath(projectId)}/${encodeURIComponent(proposalId)}/accept`,
+    { method: "POST" },
+  );
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as { id: string; identity_id: string; accepted: boolean };
+}
+
+/** Drop a pending proposal without changing anything (the owner only). */
+export async function dismissIdentityProposal(projectId: string, proposalId: string) {
+  const res = await authenticatedFetch(
+    `${identityProposalsPath(projectId)}/${encodeURIComponent(proposalId)}`,
+    { method: "DELETE" },
+  );
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as { id: string; identity_id: string; accepted: boolean };
+}
+
 /** Lifecycle of an identity's active session; `busy` means a turn is in flight. */
 export type ProjectIdentitySessionState =
   "absent" | "missing" | "archived" | "idle" | "busy" | "active" | "unavailable";

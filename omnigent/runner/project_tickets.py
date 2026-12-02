@@ -235,6 +235,8 @@ async def execute_ticket_tool(
             return await _create_identity(body, project_id, request)
         if name == "sys_project_identity_update":
             return await _update_identity(body, project_id, request)
+        if name == "sys_project_identity_propose":
+            return await _propose_identity_change(body, ticket_id, project_id, request)
         if name == "sys_project_identity_retire":
             return await _retire_identity(body, project_id, request)
         if name == "sys_project_identity_session":
@@ -569,6 +571,39 @@ async def _update_identity(body: dict[str, Any], project_id: str, request: Any) 
     updated = await request("PATCH", f"{base}/{identity['id']}", json=body)
     return json.dumps(
         {"identity": {key: updated.get(key) for key in ("id", "name", "instructions")}},
+        ensure_ascii=False,
+    )
+
+
+async def _propose_identity_change(
+    body: dict[str, Any], ticket_id: str | None, project_id: str, request: Any
+) -> str:
+    """Queue new persona text (or a Lead charter) for the owner's approval card."""
+    base = f"/v1/projects/{project_id}/identities"
+    wanted = body.pop("identity")
+    if wanted.strip().casefold() in ("lead", "orchestrator"):
+        identity_id = "orchestrator"
+    else:
+        identity, error = await _resolve_identity(wanted, base, request)
+        if identity is None:
+            return error
+        identity_id = identity["id"]
+    if ticket_id is not None:
+        body["ticket_id"] = ticket_id
+    created = await request("POST", f"{base}/{identity_id}/proposals", json=body)
+    proposal = created["proposal"]
+    return json.dumps(
+        {
+            "status": "pending_owner_approval",
+            "proposal": {
+                key: proposal.get(key)
+                for key in ("id", "identity_id", "identity_name", "reason", "ticket_id")
+            },
+            "note": "Not in effect until the project owner approves it on the card in the "
+            "Team dialog"
+            + (" or on the ticket" if ticket_id is not None else "")
+            + ". A sign-off label doesn't apply it.",
+        },
         ensure_ascii=False,
     )
 

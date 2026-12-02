@@ -9617,6 +9617,40 @@
         "title": "ProjectTelemetry",
         "type": "object"
       },
+      "ProposeIdentityChangeRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/projects/{project_id}/identities/{identity_id}/proposals`.",
+        "properties": {
+          "instructions": {
+            "description": "The full new persona (or Lead charter), at most 8,000 UTF-8 bytes. It replaces the current text only when the project owner accepts it.",
+            "title": "Instructions",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why, in plain language, for the owner (1 to 1,000 characters).",
+            "title": "Reason",
+            "type": "string"
+          },
+          "ticket_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ticket that asked for it. Accepting or dismissing it then posts the owner's comment there.",
+            "title": "Ticket Id"
+          }
+        },
+        "required": [
+          "instructions",
+          "reason"
+        ],
+        "title": "ProposeIdentityChangeRequest",
+        "type": "object"
+      },
       "ProposeMandateRequest": {
         "additionalProperties": false,
         "description": "Request body for `POST /v1/projects/{project_id}/mandate/proposals`.",
@@ -11330,6 +11364,11 @@
           "project_description": {
             "default": false,
             "title": "Project Description",
+            "type": "boolean"
+          },
+          "project_identity_proposals": {
+            "default": false,
+            "title": "Project Identity Proposals",
             "type": "boolean"
           },
           "project_mandate": {
@@ -26788,6 +26827,177 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/identities/proposals": {
+      "get": {
+        "description": "Pending persona and Lead-charter proposals, oldest first, each with its diff base.",
+        "operationId": "list_identity_proposals_v1_projects__project_id__identities_proposals_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only proposals that name this ticket.",
+            "in": "query",
+            "name": "ticket_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only proposals that name this ticket.",
+              "title": "Ticket Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Identity Proposals V1 Projects  Project Id  Identities Proposals Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Identity Proposals",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/identities/proposals/{proposal_id}": {
+      "delete": {
+        "description": "Drop a pending proposal without changing anything. Owner only, in person.\n\n**Returns:** `{\"id\", \"identity_id\", \"accepted\": false}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for any agent request or anyone but the owner, 404 for an unknown project or proposal.",
+        "operationId": "dismiss_identity_proposal_v1_projects__project_id__identities_proposals__proposal_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Dismiss Identity Proposal V1 Projects  Project Id  Identities Proposals  Proposal Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Dismiss Identity Proposal",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/identities/proposals/{proposal_id}/accept": {
+      "post": {
+        "description": "Apply a pending proposal to its role or the Lead's charter. Owner only, in person.\n\n**Returns:** `{\"id\", \"identity_id\", \"accepted\": true}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for any agent request or anyone but the owner, 404 for an unknown project or proposal, 409 when its text changed since it was proposed or its role is gone.",
+        "operationId": "accept_identity_proposal_v1_projects__project_id__identities_proposals__proposal_id__accept_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Accept Identity Proposal V1 Projects  Project Id  Identities Proposals  Proposal Id  Accept Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Accept Identity Proposal",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/v1/projects/{project_id}/identities/{identity_id}": {
       "delete": {
         "description": "Remove an identity; its past sessions stay in the project. Owner only.",
@@ -27109,6 +27319,70 @@
           }
         },
         "summary": "Set Role Kpis",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/identities/{identity_id}/proposals": {
+      "post": {
+        "description": "Queue new persona text for a role, or a new Lead charter, for the owner.\n\nAgents may propose one but never apply it: only the project owner accepts\nit, in person. It replaces the whole text, and goes stale if that text\nchanges first, so an old copy can't overwrite newer edits.\n\n**Returns:** `{\"proposal\": ...}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 for an unknown project, role or ticket, 400 for unchanged or oversized text or a blank reason, 409 when the pending list is full, 403 for an agent request that doesn't name its session.",
+        "operationId": "propose_identity_change_v1_projects__project_id__identities__identity_id__proposals_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "identity_id",
+            "required": true,
+            "schema": {
+              "title": "Identity Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProposeIdentityChangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Propose Identity Change V1 Projects  Project Id  Identities  Identity Id  Proposals Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Propose Identity Change",
         "tags": [
           "projects"
         ]

@@ -38,6 +38,7 @@ from omnigent.db.envelope import EnvelopedJSON, EnvelopedText
 from omnigent.entities.comment import COMMENT_ANCHOR_MAX_STORED_BYTES
 from omnigent.entities.project import (
     MANDATE_PROPOSALS_MAX_STORED_BYTES,
+    PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES,
     PROJECT_IDENTITY_SCOPE_MAX_BYTES,
     PROJECT_MANDATE_MAX_BYTES,
     PROJECT_MANDATE_MAX_STORED_BYTES,
@@ -1258,6 +1259,43 @@ class SqlProjectRoleKpiRevision(OmnigentBase):
     created_by_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_by_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlProjectIdentityProposal(OmnigentBase):
+    """New persona text for a role, or a new Lead charter, waiting for the project owner.
+
+    Never part of any instructions: accepting one copies its text onto the role
+    (or the Lead's charter) and deletes the row; dismissing just deletes it.
+    """
+
+    __tablename__ = "project_identity_proposals"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # A role's id, or "orchestrator" for the Lead's charter.
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    instructions: Mapped[str] = mapped_column(
+        EnvelopedText(16383, max_text_bytes=PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES),
+        nullable=False,
+    )
+    reason: Mapped[str] = mapped_column(EnvelopedText(8191), nullable=False)
+    # SHA-256 of the text it replaces, so a stale proposal can't overwrite newer text.
+    base_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_by_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    ticket_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_project_identity_proposals_created",
+            "workspace_id",
+            "project_id",
+            "created_at",
+            "id",
+        ),
+    )
 
 
 class SqlProjectSlackBinding(OmnigentBase):

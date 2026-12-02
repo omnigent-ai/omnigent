@@ -12,8 +12,6 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { textLineDiff } from "@/lib/toolEditDiff";
-import { cn } from "@/lib/utils";
 import { Textarea } from "@/components/ui/textarea";
 import {
   acceptMandateProposal,
@@ -27,6 +25,7 @@ import {
 } from "@/lib/projectsApi";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { TextLineDiff } from "./TextLineDiff";
 import { TicketError } from "./TicketControls";
 import { useTicketProject } from "./useProjectTickets";
 
@@ -52,37 +51,12 @@ function proposalLabel(proposal: MandateProposal): string | null {
 
 /** Removed and added lines of a replacement proposal against the current mandate. */
 function ProposalDiff({ proposal }: { proposal: MandateProposal }) {
-  // Kind and text plus a running repeat count keep keys unique and stable.
-  const seen = new Map<string, number>();
-  const lines = textLineDiff(proposal.current_text ?? "", proposal.text).map((line) => {
-    const base = `${line.kind}:${line.text}`;
-    const repeat = seen.get(base) ?? 0;
-    seen.set(base, repeat + 1);
-    return { ...line, key: `${base}#${repeat}` };
-  });
   return (
-    <pre
-      className="max-h-64 overflow-auto rounded-md border border-border bg-muted/40 py-1 font-mono text-xs leading-relaxed"
-      data-testid="project-mandate-proposal-diff"
-    >
-      {lines.map((line) => (
-        <div
-          key={line.key}
-          data-kind={line.kind}
-          className={cn(
-            "whitespace-pre-wrap px-2",
-            line.kind === "added" && "bg-emerald-500/15 text-emerald-800 dark:text-emerald-300",
-            line.kind === "removed" &&
-              "bg-red-500/15 text-red-800 line-through decoration-red-500/40 dark:text-red-300",
-            line.kind === "gap" && "text-muted-foreground",
-          )}
-        >
-          {line.kind === "gap"
-            ? "⋯"
-            : `${line.kind === "added" ? "+" : line.kind === "removed" ? "−" : " "} ${line.text}`}
-        </div>
-      ))}
-    </pre>
+    <TextLineDiff
+      before={proposal.current_text ?? ""}
+      after={proposal.text}
+      testId="project-mandate-proposal-diff"
+    />
   );
 }
 

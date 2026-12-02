@@ -311,6 +311,8 @@ class ServerInfoResponse(BaseModel):
     project_mandate: bool = False
     # Projects store a description (charter) for people; the owner or Lead writes it.
     project_description: bool = False
+    # Agents propose role personas and Lead charters; the owner approves them on a card.
+    project_identity_proposals: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -4311,6 +4313,7 @@ def create_app(
                 "project_ticket_search": ticket_store is not None,
                 "project_mandate": project_store is not None,
                 "project_description": project_store is not None,
+                "project_identity_proposals": project_store is not None,
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
@@ -4807,6 +4810,7 @@ def create_app(
                 agent_store=agent_store,
                 artifact_store=artifact_store,
                 inbox_item_store=inbox_item_store,
+                ticket_store=ticket_store,
             ),
             prefix="/v1",
             tags=["projects"],

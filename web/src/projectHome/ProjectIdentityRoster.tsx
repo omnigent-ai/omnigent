@@ -17,11 +17,28 @@ import { openProjectIdentitySession, type ProjectIdentity } from "@/lib/projects
 import { Link, useNavigate, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { personaPanelPath } from "./projectHomeNavigation";
+import { usePendingIdentityProposals } from "./IdentityProposalCards";
 import { ProjectTeamDialog } from "./ProjectTeamDialog";
 import { projectIdentitiesKey, useProjectIdentities } from "./useProjectIdentities";
 
 /** Personas shown in the header; the rest open from a "+N" menu so the bar never overflows. */
 export const VISIBLE_ROSTER_LIMIT = 4;
+
+/** The count of proposed instruction changes waiting for the owner, like the Rules badge. */
+function ProposalBadge({ count, className }: { count: number; className?: string }) {
+  return (
+    <span
+      aria-hidden
+      data-testid="project-team-proposals-badge"
+      className={cn(
+        "inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-brand-accent px-1 text-[10px] leading-none font-semibold text-white tabular-nums",
+        className,
+      )}
+    >
+      {count}
+    </span>
+  );
+}
 
 /**
  * The project's owner-defined identities beside the Lead button. Each
@@ -46,6 +63,7 @@ export function ProjectIdentityRoster({
   const client = useQueryClient();
   const [editing, setEditing] = useState(false);
   const identities = useProjectIdentities(projectId);
+  const proposed = usePendingIdentityProposals(projectId);
   const open = useMutation({
     mutationFn: (identity: ProjectIdentity) =>
       openProjectIdentitySession(projectId as string, identity.id, identity.active_session_id),
@@ -87,6 +105,7 @@ export function ProjectIdentityRoster({
               {ordered.some((identity) => identity.active_session_state === "busy") && (
                 <RunningDot />
               )}
+              {proposed > 0 && <ProposalBadge count={proposed} />}
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align={labelled ? "start" : "end"}>
@@ -111,6 +130,7 @@ export function ProjectIdentityRoster({
             <DropdownMenuItem className="gap-2" onSelect={() => setEditing(true)}>
               <UsersIcon className="size-4" />
               Edit team
+              {proposed > 0 && <ProposalBadge count={proposed} />}
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
@@ -232,18 +252,27 @@ export function ProjectIdentityRoster({
           <Button
             type="button"
             variant="ghost"
-            aria-label="Add a team member"
+            aria-label={
+              proposed > 0
+                ? `Edit the team, ${proposed} proposed ${proposed === 1 ? "change" : "changes"}`
+                : "Add a team member"
+            }
             data-testid="project-edit-team"
-            className="size-7 rounded-full border border-dashed border-muted-foreground/50 p-0 text-muted-foreground hover:border-foreground/60 hover:bg-transparent hover:text-foreground"
+            className="relative size-7 rounded-full border border-dashed border-muted-foreground/50 p-0 text-muted-foreground hover:border-foreground/60 hover:bg-transparent hover:text-foreground"
             onClick={() => setEditing(true)}
           >
             <UserPlusIcon className="size-3.5" />
+            {proposed > 0 && (
+              <ProposalBadge count={proposed} className="absolute -top-1.5 -right-1.5" />
+            )}
           </Button>
         </TooltipTrigger>
         <TooltipContent side="bottom">
           {open.error
             ? `Could not open: ${open.error.message}`
-            : "Add a team member or edit the team"}
+            : proposed > 0
+              ? `${proposed} proposed ${proposed === 1 ? "change" : "changes"} to the team's instructions wait for you`
+              : "Add a team member or edit the team"}
         </TooltipContent>
       </Tooltip>
       {editing && (

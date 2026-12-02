@@ -20,6 +20,7 @@ from omnigent.db.db_models import (
     SqlPreference,
     SqlProject,
     SqlProjectIdentity,
+    SqlProjectIdentityProposal,
     SqlProjectKpiRevision,
     SqlProjectRoleKpiRevision,
     SqlProjectShare,
@@ -49,6 +50,8 @@ from omnigent.entities.mandate_sections import (
     text_hash,
 )
 from omnigent.entities.project import (
+    IDENTITY_PROPOSAL_REASON_MAX_CHARS,
+    IDENTITY_PROPOSALS_MAX_PENDING,
     MANDATE_PROPOSAL_MAX_BYTES,
     MANDATE_PROPOSAL_MODES,
     MANDATE_PROPOSALS_MAX_PENDING,
@@ -61,12 +64,13 @@ from omnigent.entities.project import (
     ROLE_SCOPE_ITEM_MAX_CHARS,
     ROLE_SCOPE_KEYS,
     ROLE_SCOPE_MAX_ITEMS,
+    IdentityProposal,
     MandateProposal,
     ProjectIdentity,
     ProjectShare,
     normalize_project_description,
 )
-from omnigent.entities.project_routing import choose_router
+from omnigent.entities.project_routing import LEAD_IDENTITY_ID, choose_router
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.project_status_cache import invalidate_after_commit
@@ -347,6 +351,40 @@ def _normalize_identity_instructions(instructions: str) -> str:
             code=ErrorCode.INVALID_INPUT,
         )
     return trimmed
+
+
+def _normalize_proposal_reason(reason: str) -> str:
+    """Trim a persona proposal's reason; the owner reads it, so it can't be blank."""
+    trimmed = reason.strip()
+    if not trimmed or len(trimmed) > IDENTITY_PROPOSAL_REASON_MAX_CHARS:
+        raise OmnigentError(
+            f"a proposal's reason must be 1 to {IDENTITY_PROPOSAL_REASON_MAX_CHARS} characters",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return trimmed
+
+
+def _identity_proposal_entity(row: SqlProjectIdentityProposal) -> IdentityProposal:
+    return IdentityProposal(
+        id=row.id,
+        identity_id=row.identity_id,
+        instructions=row.instructions,
+        reason=row.reason,
+        base_hash=row.base_hash,
+        created_at=row.created_at,
+        created_by=row.created_by_user_id,
+        session_id=row.created_by_session_id,
+        ticket_id=row.ticket_id,
+    )
+
+
+def _with_lead_charter(raw_config: str | None, charter: str) -> str | None:
+    """The stored config with *charter* as the Lead's charter; blank clears it."""
+    config = _decode_config(raw_config)
+    config.pop(LEAD_CHARTER_CONFIG_KEY, None)
+    if charter:
+        config[LEAD_CHARTER_CONFIG_KEY] = charter
+    return _encode_config(config)
 
 
 def _normalize_identity_scope(
@@ -791,7 +829,12 @@ class SqlAlchemyProjectStore(ProjectStore):
                 )
             for identity in self._identity_rows(session, project_id):
                 session.delete(identity)
-            for model in (SqlProjectShare, SqlProjectKpiRevision, SqlProjectRoleKpiRevision):
+            for model in (
+                SqlProjectShare,
+                SqlProjectKpiRevision,
+                SqlProjectRoleKpiRevision,
+                SqlProjectIdentityProposal,
+            ):
                 session.execute(
                     delete(model).where(
                         model.workspace_id == current_workspace_id(),
@@ -908,6 +951,179 @@ class SqlAlchemyProjectStore(ProjectStore):
         operation = "accept_mandate_proposal" if accept else "dismiss_mandate_proposal"
         return run_write_transaction(self._session_immediate, operation, write)
 
+    @staticmethod
+    def _live_identity_text(session: Session, project: SqlProject, identity_id: str) -> str | None:
+        """The persona (or the Lead's charter) a proposal replaces; ``None`` for a gone role."""
+        if identity_id == LEAD_IDENTITY_ID:
+            return _lead_charter(project.config) or ""
+        role = session.get(SqlProjectIdentity, (current_workspace_id(), project.id, identity_id))
+        return None if role is None else role.instructions or ""
+
+    def propose_identity_change(
+        self,
+        project_id: str,
+        identity_id: str,
+        instructions: str,
+        reason: str,
+        *,
+        user_id: str | None,
+        session_id: str | None = None,
+        ticket_id: str | None = None,
+    ) -> IdentityProposal | None:
+        """Queue new persona text (or Lead charter) for the owner; it changes nothing yet."""
+        stored = _normalize_identity_instructions(instructions)
+        stored_reason = _normalize_proposal_reason(reason)
+
+        def write(session: Session) -> IdentityProposal | None:
+            require_active_account(session, user_id)
+            project = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            if project is None or project_role(session, project, user_id) is None:
+                return None
+            live = self._live_identity_text(session, project, identity_id)
+            if live is None:
+                raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+            if stored == live:
+                raise OmnigentError(
+                    "That is already its text; propose the change you want",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if (
+                ticket_id is not None
+                and session.get(SqlProjectTicket, (current_workspace_id(), project_id, ticket_id))
+                is None
+            ):
+                raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
+            pending = len(self._identity_proposal_rows(session, project_id))
+            if pending >= IDENTITY_PROPOSALS_MAX_PENDING:
+                raise OmnigentError(
+                    f"{pending} persona proposals already await the owner; "
+                    "ask them to accept or dismiss one first",
+                    code=ErrorCode.CONFLICT,
+                )
+            row = SqlProjectIdentityProposal(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                id=uuid.uuid4().hex,
+                identity_id=identity_id,
+                instructions=stored,
+                reason=stored_reason,
+                base_hash=text_hash(live),
+                created_by_user_id=user_id,
+                created_by_session_id=session_id,
+                ticket_id=ticket_id,
+                created_at=now_epoch(),
+            )
+            session.add(row)
+            session.flush()
+            return _identity_proposal_entity(row)
+
+        return run_write_transaction(self._session_immediate, "propose_identity_change", write)
+
+    @staticmethod
+    def _identity_proposal_rows(
+        session: Session, project_id: str
+    ) -> builtins.list[SqlProjectIdentityProposal]:
+        stmt = (
+            select(SqlProjectIdentityProposal)
+            .where(
+                SqlProjectIdentityProposal.workspace_id == current_workspace_id(),
+                SqlProjectIdentityProposal.project_id == project_id,
+            )
+            .order_by(
+                asc(SqlProjectIdentityProposal.created_at), asc(SqlProjectIdentityProposal.id)
+            )
+        )
+        return list(session.scalars(stmt))
+
+    def list_identity_proposals(
+        self, project_id: str, *, user_id: str | None
+    ) -> builtins.list[tuple[IdentityProposal, str | None]] | None:
+        """Pending proposals, oldest first, each with the live text it would replace."""
+        with self._session("list_identity_proposals") as session:
+            project = session.get(SqlProject, (current_workspace_id(), project_id))
+            if project is None or project_role(session, project, user_id) is None:
+                return None
+            return [
+                (
+                    _identity_proposal_entity(row),
+                    self._live_identity_text(session, project, row.identity_id),
+                )
+                for row in self._identity_proposal_rows(session, project_id)
+            ]
+
+    def resolve_identity_proposal(
+        self, project_id: str, proposal_id: str, *, user_id: str | None, accept: bool
+    ) -> IdentityProposal:
+        """Apply a pending proposal to its role (or the Lead's charter), or dismiss it.
+
+        Only the project owner may; the route also refuses every agent request.
+        """
+
+        def write(session: Session) -> IdentityProposal:
+            require_active_account(session, user_id)
+            project = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            role = project_role(session, project, user_id)
+            if project is None or role is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            if role != "owner":
+                raise OmnigentError(
+                    "Only the project owner can accept or dismiss a proposed persona change",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            row = session.get(
+                SqlProjectIdentityProposal, (current_workspace_id(), project_id, proposal_id)
+            )
+            if row is None:
+                raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+            if accept:
+                target = (
+                    None
+                    if row.identity_id == LEAD_IDENTITY_ID
+                    else session.get(
+                        SqlProjectIdentity, (current_workspace_id(), project_id, row.identity_id)
+                    )
+                )
+                if target is None and row.identity_id != LEAD_IDENTITY_ID:
+                    raise OmnigentError(
+                        "That role no longer exists; dismiss the proposal",
+                        code=ErrorCode.CONFLICT,
+                    )
+                live = target.instructions if target is not None else _lead_charter(project.config)
+                if text_hash(live or "") != row.base_hash:
+                    raise OmnigentError(
+                        "Its text changed since this was proposed; dismiss it and "
+                        "propose the change again",
+                        code=ErrorCode.CONFLICT,
+                    )
+                if target is None:
+                    project.config = _with_lead_charter(project.config, row.instructions)
+                    project.updated_at = now_epoch()
+                else:
+                    target.instructions = row.instructions
+                    target.updated_at = now_epoch()
+                invalidate_after_commit(session, project_id)
+            proposal = _identity_proposal_entity(row)
+            session.delete(row)
+            session.flush()
+            return proposal
+
+        operation = "accept_identity_proposal" if accept else "dismiss_identity_proposal"
+        return run_write_transaction(self._session_immediate, operation, write)
+
+    @staticmethod
+    def _drop_identity_proposals(session: Session, project_id: str, identity_id: str) -> None:
+        session.execute(
+            delete(SqlProjectIdentityProposal).where(
+                SqlProjectIdentityProposal.workspace_id == current_workspace_id(),
+                SqlProjectIdentityProposal.project_id == project_id,
+                SqlProjectIdentityProposal.identity_id == identity_id,
+            )
+        )
+
     def set_routing(
         self,
         project_id: str,
@@ -963,11 +1179,7 @@ class SqlAlchemyProjectStore(ProjectStore):
             row = self._require_owner(
                 session, project_id, user_id, action="edit the Lead's charter"
             )
-            config = _decode_config(row.config)
-            config.pop(LEAD_CHARTER_CONFIG_KEY, None)
-            if stored:
-                config[LEAD_CHARTER_CONFIG_KEY] = stored
-            encoded = _encode_config(config)
+            encoded = _with_lead_charter(row.config, stored)
             if row.config != encoded:
                 row.config = encoded
                 row.updated_at = updated_at
@@ -1391,7 +1603,8 @@ class SqlAlchemyProjectStore(ProjectStore):
                 return None
             if agent_editor and row.created_by_session_id is None:
                 raise OmnigentError(
-                    "Only the project owner can edit an identity the owner created",
+                    "Only the project owner can edit an identity the owner created; "
+                    "propose a change with sys_project_identity_propose",
                     code=ErrorCode.FORBIDDEN,
                 )
             if stored_name is not None and stored_name != row.name:
@@ -1436,6 +1649,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                     SqlProjectRoleKpiRevision.identity_id == identity_id,
                 )
             )
+            self._drop_identity_proposals(session, project_id, identity_id)
             invalidate_after_commit(session, project_id)
             return True
 
@@ -1473,6 +1687,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                     SqlProjectRoleKpiRevision.identity_id == identity_id,
                 )
             )
+            self._drop_identity_proposals(session, project_id, identity_id)
             invalidate_after_commit(session, project_id)
             return True
 

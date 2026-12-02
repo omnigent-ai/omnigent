@@ -20,20 +20,22 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Query, Request
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.entities import Project
-from omnigent.entities.mandate_sections import proposal_is_stale, proposal_target
+from omnigent.entities.mandate_sections import proposal_is_stale, proposal_target, text_hash
 from omnigent.entities.project import (
     PROJECT_IDENTITY_LABEL_KEY,
+    IdentityProposal,
     MandateProposal,
     ProjectIdentity,
     ProjectShare,
     normalize_project_description,
 )
+from omnigent.entities.project_ticket import CommentOnTicket, TicketActor
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -90,6 +92,7 @@ from omnigent.server.schemas import (
     ProjectOrderRequest,
     ProjectOrderResponse,
     ProjectRoutingRequest,
+    ProposeIdentityChangeRequest,
     ProposeMandateRequest,
     RetireIdentityRequest,
     ShareProjectRequest,
@@ -107,6 +110,9 @@ from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
 from omnigent.stores.project_store.access import same_user_id
 from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
+
+if TYPE_CHECKING:
+    from omnigent.stores.project_ticket_store import ProjectTicketStore
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +160,30 @@ def _proposal_response(proposal: MandateProposal, mandate: str | None) -> dict[s
         "section": proposal.section,
         "current_text": proposal_target(mandate, proposal),
         "stale": proposal_is_stale(mandate, proposal),
+    }
+
+
+def _identity_proposal_response(
+    proposal: IdentityProposal,
+    live: str | None,
+    *,
+    identity_name: str | None,
+    proposed_by: str | None,
+) -> dict[str, Any]:
+    """Serialize a pending proposal as an ``IdentityProposalObject`` against its live text."""
+    return {
+        "id": proposal.id,
+        "identity_id": proposal.identity_id,
+        "identity_name": identity_name if live is not None else None,
+        "instructions": proposal.instructions,
+        "current_instructions": live,
+        "reason": proposal.reason,
+        "stale": live is None or text_hash(live) != proposal.base_hash,
+        "created_at": proposal.created_at,
+        "created_by": proposal.created_by,
+        "session_id": proposal.session_id,
+        "proposed_by": proposed_by,
+        "ticket_id": proposal.ticket_id,
     }
 
 
@@ -518,6 +548,7 @@ def create_projects_router(
     agent_store: AgentStore | None = None,
     artifact_store: ArtifactStore | None = None,
     inbox_item_store: InboxItemStore | None = None,
+    ticket_store: ProjectTicketStore | None = None,
 ) -> APIRouter:
     """Build the projects router (``/v1/projects``).
 
@@ -528,6 +559,8 @@ def create_projects_router(
     :param permission_store: Checks whether that session is shared with edit access.
     :param agent_store: Stores each role's project agent; ``None`` keeps roles on their base.
     :param artifact_store: Holds the project agents' bundles.
+    :param ticket_store: Lets a resolved persona proposal post the owner's note on
+        the ticket that asked for it; ``None`` skips the note.
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
@@ -953,6 +986,222 @@ def create_projects_router(
         )
         return identity_response(identity, state)
 
+    # -- Identity proposals: new personas or Lead charters waiting for the owner --
+
+    async def _identity_proposals_payload(
+        project: Project, pairs: list[tuple[IdentityProposal, str | None]]
+    ) -> list[dict[str, Any]]:
+        identities = await asyncio.to_thread(
+            project_store.list_identities, project.id, user_id=project.user_id
+        )
+        names = {identity.id: identity.name for identity in identities}
+        session_names = {
+            identity.active_session_id: identity.name
+            for identity in identities
+            if identity.active_session_id
+        }
+        if project.main_session_id:
+            session_names[project.main_session_id] = LEAD_NAME
+        return [
+            _identity_proposal_response(
+                proposal,
+                live,
+                identity_name=(
+                    LEAD_NAME
+                    if proposal.identity_id == LEAD_IDENTITY_ID
+                    else names.get(proposal.identity_id)
+                ),
+                proposed_by=(
+                    proposal.created_by
+                    if proposal.session_id is None
+                    else session_names.get(proposal.session_id, "an agent")
+                ),
+            )
+            for proposal, live in pairs
+        ]
+
+    @router.get("/projects/{project_id}/identities/proposals")
+    async def list_identity_proposals(
+        request: Request,
+        project_id: str,
+        ticket_id: str | None = Query(None, description="Only proposals that name this ticket."),
+    ) -> dict[str, Any]:
+        """Pending persona and Lead-charter proposals, oldest first, each with its diff base."""
+        user_id = require_user(request, auth_provider)
+        project = await _owned_project(project_id, user_id)
+        pairs = await asyncio.to_thread(
+            project_store.list_identity_proposals, project.id, user_id=user_id
+        )
+        if pairs is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        if ticket_id is not None:
+            wanted = normalize_uuid(ticket_id)
+            pairs = [pair for pair in pairs if pair[0].ticket_id == wanted]
+        return {"object": "list", "data": await _identity_proposals_payload(project, pairs)}
+
+    @router.post("/projects/{project_id}/identities/{identity_id}/proposals")
+    async def propose_identity_change(
+        request: Request, project_id: str, identity_id: str, body: ProposeIdentityChangeRequest
+    ) -> dict[str, Any]:
+        """Queue new persona text for a role, or a new Lead charter, for the owner.
+
+        Agents may propose one but never apply it: only the project owner accepts
+        it, in person. It replaces the whole text, and goes stale if that text
+        changes first, so an old copy can't overwrite newer edits.
+
+        :returns: ``{"proposal": ...}``.
+        :raises OmnigentError: 404 for an unknown project, role or ticket, 400 for
+            unchanged or oversized text or a blank reason, 409 when the pending
+            list is full, 403 for an agent request that doesn't name its session.
+        """
+        user_id = require_user(request, auth_provider)
+        refuse_agent_without_source(request, "Agents proposing persona changes")
+        await _require_private_source(request, user_id)
+        await _refuse_role_side_chat(request, user_id, "Proposing persona changes")
+        project = await _owned_project(project_id, user_id)
+        target = LEAD_IDENTITY_ID if identity_id == LEAD_IDENTITY_ID else _identity_id(identity_id)
+        ticket_id = None
+        if body.ticket_id is not None:
+            ticket_id = normalize_uuid(body.ticket_id)
+            if ticket_id is None:
+                raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
+        source = normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
+        proposal = await asyncio.to_thread(
+            project_store.propose_identity_change,
+            project.id,
+            target,
+            body.instructions,
+            body.reason,
+            user_id=user_id,
+            session_id=source,
+            ticket_id=ticket_id,
+        )
+        if proposal is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        if source is not None:
+            # The owner must accept or dismiss it, so the proposing session needs their eyes.
+            session_live_state.raise_attention(source)
+        announce_projects_changed(user_id)
+        if project.user_id is not None and project.user_id != user_id:
+            announce_projects_changed(project.user_id)
+        pairs = await asyncio.to_thread(
+            project_store.list_identity_proposals, project.id, user_id=user_id
+        )
+        live = next((text for entry, text in pairs or [] if entry.id == proposal.id), None)
+        payload = await _identity_proposals_payload(project, [(proposal, live)])
+        return {"proposal": payload[0]}
+
+    async def _note_resolution_on_ticket(
+        request: Request,
+        project: Project,
+        proposal: IdentityProposal,
+        user_id: str | None,
+        *,
+        accepted: bool,
+    ) -> None:
+        """Post the owner's own note on the ticket that asked for the change.
+
+        As their comment it answers a needs-human ask routed to them, and the
+        asking agent hears the outcome.
+        """
+        if ticket_store is None or proposal.ticket_id is None:
+            return
+        if proposal.identity_id == LEAD_IDENTITY_ID:
+            target = "the Lead's charter"
+        else:
+            identity = await asyncio.to_thread(
+                project_store.get_identity, project.id, proposal.identity_id, user_id=user_id
+            )
+            target = (
+                f"the {identity.name} role's instructions" if identity else "a role's instructions"
+            )
+        text = (
+            f"Approved the proposed change to {target}. New sessions use it now; "
+            "running ones pick it up when they restart."
+            if accepted
+            else f"Dismissed the proposed change to {target}, so nothing changed."
+        )
+        try:
+            await asyncio.to_thread(
+                ticket_store.comment,
+                project.id,
+                proposal.ticket_id,
+                CommentOnTicket(text=text, audience="human"),
+                TicketActor(user_id),
+            )
+        except OmnigentError as exc:
+            logger.info("Couldn't note a resolved persona proposal on its ticket: %s", exc)
+            return
+        notifications = getattr(request.app.state, "project_ticket_notifications", None)
+        if notifications is not None:
+            notifications.wake()
+
+    async def _resolve_identity_proposal(
+        request: Request, project_id: str, proposal_id: str, *, accept: bool
+    ) -> dict[str, Any]:
+        user_id = require_user(request, auth_provider)
+        if is_agent_call(request):
+            raise OmnigentError(
+                "Agents can't accept or dismiss a proposed persona change; "
+                "the project owner must, in person",
+                code=ErrorCode.FORBIDDEN,
+            )
+        normalized = normalize_uuid(proposal_id)
+        if normalized is None:
+            raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+        proposal = await asyncio.to_thread(
+            project_store.resolve_identity_proposal,
+            project_id,
+            normalized,
+            user_id=user_id,
+            accept=accept,
+        )
+        project = await _owned_project(project_id, user_id)
+        if accept:
+            lead = proposal.identity_id == LEAD_IDENTITY_ID
+            refresh_stale_sessions(
+                request,
+                project,
+                TextChange(lead=True) if lead else TextChange(identity_id=proposal.identity_id),
+            )
+            if not lead:
+                await _record_role_event(
+                    request,
+                    project,
+                    user_id,
+                    "role.updated",
+                    proposal.identity_id,
+                    ProjectIdentityRequest(instructions=proposal.instructions),
+                )
+        await _note_resolution_on_ticket(request, project, proposal, user_id, accepted=accept)
+        announce_projects_changed(user_id)
+        return {"id": proposal.id, "identity_id": proposal.identity_id, "accepted": accept}
+
+    @router.post("/projects/{project_id}/identities/proposals/{proposal_id}/accept")
+    async def accept_identity_proposal(
+        request: Request, project_id: str, proposal_id: str
+    ) -> dict[str, Any]:
+        """Apply a pending proposal to its role or the Lead's charter. Owner only, in person.
+
+        :returns: ``{"id", "identity_id", "accepted": true}``.
+        :raises OmnigentError: 403 for any agent request or anyone but the owner,
+            404 for an unknown project or proposal, 409 when its text changed
+            since it was proposed or its role is gone.
+        """
+        return await _resolve_identity_proposal(request, project_id, proposal_id, accept=True)
+
+    @router.delete("/projects/{project_id}/identities/proposals/{proposal_id}")
+    async def dismiss_identity_proposal(
+        request: Request, project_id: str, proposal_id: str
+    ) -> dict[str, Any]:
+        """Drop a pending proposal without changing anything. Owner only, in person.
+
+        :returns: ``{"id", "identity_id", "accepted": false}``.
+        :raises OmnigentError: 403 for any agent request or anyone but the owner,
+            404 for an unknown project or proposal.
+        """
+        return await _resolve_identity_proposal(request, project_id, proposal_id, accept=False)
+
     @router.get("/projects/{project_id}/identities")
     async def list_identities(request: Request, project_id: str) -> dict[str, Any]:
         """List the project's identities, the built-in Lead first unless it was removed.
@@ -1105,7 +1354,8 @@ def create_projects_router(
         """
         if is_agent_call(request):
             raise OmnigentError(
-                "Only the project's people can edit the Lead; agents can't",
+                "Only the project's people can edit the Lead; agents can propose a "
+                "charter change with sys_project_identity_propose",
                 code=ErrorCode.FORBIDDEN,
             )
         if body.name is not None and body.name.strip() != LEAD_NAME:

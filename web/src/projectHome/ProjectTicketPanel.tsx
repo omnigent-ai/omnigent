@@ -47,6 +47,7 @@ import { absoluteTime, relativeTime } from "@/lib/relativeTime";
 import { Link, useSearchParams, useReplaceSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { WorkspaceFileIcon } from "@/shell/WorkspaceFileIcon";
+import { IdentityProposalCards } from "./IdentityProposalCards";
 import { FileUploadTime } from "./ProjectFiles";
 import { TicketFileFilesControl } from "./ProjectFilesView";
 import { ProjectOrchestrator } from "./ProjectOrchestrator";
@@ -821,6 +822,7 @@ function TicketDetails({
                 ticket={ticket}
                 sessionName={(sessionId) => personaLookup(sessionId)}
               />
+              <IdentityProposalCards projectId={projectId} ticketId={ticketId} />
               {ticket.my_answer &&
                 !(ticket.waiting_on && needsWhom(ticket.waiting_on, viewerId)?.kind === "you") && (
                   <TicketAnswerReceipt

@@ -20,7 +20,12 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, TypedDict, TypeVar
 
 from omnigent.entities import Project
-from omnigent.entities.project import MandateProposal, ProjectIdentity, ProjectShare
+from omnigent.entities.project import (
+    IdentityProposal,
+    MandateProposal,
+    ProjectIdentity,
+    ProjectShare,
+)
 
 
 class ProjectOrderPreference(TypedDict):
@@ -247,6 +252,61 @@ class ProjectStore(ABC):
         :returns: The updated project, or ``None`` if not found / not owned.
         :raises OmnigentError: ``NOT_FOUND`` for an unknown proposal,
             ``INVALID_INPUT`` when accepting would exceed the mandate limit.
+        """
+        raise NotImplementedError
+
+    # -- Identity proposals: new personas or Lead charters waiting for the owner --
+
+    def propose_identity_change(
+        self,
+        project_id: str,
+        identity_id: str,
+        instructions: str,
+        reason: str,
+        *,
+        user_id: str | None,
+        session_id: str | None = None,
+        ticket_id: str | None = None,
+    ) -> IdentityProposal | None:
+        """
+        Queue new full text for a role's persona or the Lead's charter.
+
+        It reaches no instructions until the project owner accepts it.
+
+        :param identity_id: The role's id, or ``"orchestrator"`` for the Lead.
+        :param instructions: The proposed full text (at most 8,000 UTF-8 bytes).
+        :param reason: Why, in plain language, for the owner.
+        :param user_id: The person it is proposed as; any project member.
+        :param session_id: The proposing agent session, or ``None`` for a person.
+        :param ticket_id: The ticket that asked for it, if any.
+        :returns: The new proposal, or ``None`` if the project isn't found or shared.
+        :raises OmnigentError: ``NOT_FOUND`` for an unknown role or ticket,
+            ``INVALID_INPUT`` for unchanged or oversized text or a blank reason,
+            ``CONFLICT`` when the pending list is full.
+        """
+        raise NotImplementedError
+
+    def list_identity_proposals(
+        self, project_id: str, *, user_id: str | None
+    ) -> builtins.list[tuple[IdentityProposal, str | None]] | None:
+        """
+        List pending identity proposals, oldest first, each with the live text it replaces.
+
+        :returns: ``(proposal, live_text)`` pairs, where *live_text* is ``None`` once its
+            role is gone; ``None`` if the project isn't found or shared.
+        """
+        raise NotImplementedError
+
+    def resolve_identity_proposal(
+        self, project_id: str, proposal_id: str, *, user_id: str | None, accept: bool
+    ) -> IdentityProposal:
+        """
+        Apply a pending proposal to its role or the Lead's charter, or dismiss it.
+
+        :returns: The resolved proposal, now deleted.
+        :raises OmnigentError: ``NOT_FOUND`` for an unknown project or proposal,
+            ``FORBIDDEN`` for anyone but the project owner, ``CONFLICT`` when
+            accepting a proposal whose text changed or whose role is gone.
         """
         raise NotImplementedError
 
