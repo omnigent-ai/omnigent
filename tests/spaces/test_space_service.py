@@ -747,6 +747,199 @@ def test_a_unique_rule_refuses_duplicates_and_frees_a_deleted_value(spaces: Fixt
     )
 
 
+def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> None:
+    # Mirrors the template's count and reference rules in hillClimberTemplate.ts.
+    # The 4 KiB headroom below MAX_GUARD_BYTES covers pending-operation metadata,
+    # a maximum-size Unicode actor, and the series reference-index operation.
+    collections = {
+        "climbs": {"type": "object", "properties": {"title": {"type": "string"}}},
+        "suggestions": {"type": "object", "properties": {"status": {"type": "string"}}},
+        "hypotheses": {"type": "object", "properties": {"climb_id": {"type": "string"}}},
+        "tasks": {
+            "type": "object",
+            "properties": {"climb_id": {"type": "string"}, "hypothesis_id": {"type": "string"}},
+        },
+        "series": {"type": "object", "properties": {"climb_id": {"type": "string"}}},
+    }
+    rules = [
+        {"name": "one_climb", "kind": "max_records", "collection": "climbs", "max": 1},
+        {
+            "name": "some_suggestions",
+            "kind": "max_records",
+            "collection": "suggestions",
+            "max": 30,
+            "where": {"status": "open"},
+        },
+        {
+            "name": "retained_suggestions",
+            "kind": "max_records",
+            "collection": "suggestions",
+            "max": 100,
+        },
+        *[
+            {
+                "name": rule_name,
+                "kind": "reference",
+                "collection": collection,
+                "field": "climb_id",
+                "target": "climbs",
+                "on_delete": "cascade",
+            }
+            for rule_name, collection in (
+                ("hypothesis_climb", "hypotheses"),
+                ("task_climb", "tasks"),
+                ("series_climb", "series"),
+            )
+        ],
+        {
+            "name": "task_hypothesis",
+            "kind": "reference",
+            "collection": "tasks",
+            "field": "hypothesis_id",
+            "target": "hypotheses",
+            "on_delete": "unset",
+        },
+    ]
+    service = SpaceService(spaces.store, spaces.access, SpaceViewer("😀" * 256))
+    app = service.create("Synthetic climb")
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": collections,
+            "constraints": rules,
+        },
+    )
+    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+
+    def size(value: object) -> int:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+    climb_id = "c" * 64
+    source_value = {
+        "title": "Metric",
+        "stage": "planned",
+        "owner_session_id": "source-session",
+        "owner_space_id": app["id"],
+        "stall_timer_id": "source-timer",
+    }
+    climb = rpc(
+        service,
+        app,
+        "create",
+        collection="climbs",
+        id=climb_id,
+        value=source_value,
+        operation_id="c" * 128,
+    )
+    spaces.access.share(app, 2, READ)
+    reader = spaces.service(2)
+    copied = reader.copy(app["id"], {"include_data": True})
+    assert copied["id"] != app["id"]
+    assert rpc(reader, copied, "get", collection="climbs", id=climb_id)["value"] == source_value
+    assert rpc(service, app, "get", collection="climbs", id=climb_id)["value"] == source_value
+    value = {
+        "title": "Metric",
+        "stage": "planned",
+        "feedback": [{"text": "😀" * 1000} for _ in range(6)] + [{"text": ""}],
+    }
+    value["feedback"][-1]["text"] = "x" * (26624 - size(value))
+    assert size(value) == 26624
+    assert len(value["feedback"][-1]["text"]) <= 4000
+    updated = rpc(
+        service,
+        app,
+        "replace",
+        collection="climbs",
+        id=climb_id,
+        value=value,
+        if_version=climb["version"],
+        operation_id="u" * 128,
+    )
+    assert updated["value"] == value
+    series = {"climb_id": climb_id, "name": "Metric", "points": []}
+    while size(series) < 26624 - 540:
+        series["points"].append({"value": 1, "label": "l" * 200, "note": "n" * 300})
+    series["points"].append({"value": 1, "label": "", "note": ""})
+    remaining = 26624 - size(series)
+    series["points"][-1]["label"] = "l" * min(remaining, 200)
+    series["points"][-1]["note"] = "n" * max(0, remaining - 200)
+    assert size(series) == 26624
+    assert len(series["points"]) <= 200 and len(series["points"][-1]["note"]) <= 300
+    saved = rpc(
+        service,
+        app,
+        "create",
+        collection="series",
+        id="s" * 64,
+        value=series,
+        operation_id="s" * 128,
+    )
+    assert saved["value"] == series
+    assert rpc(service, app, "get", collection="series", id="s" * 64)["value"] == series
+    oversized = {
+        **series,
+        "points": [
+            *series["points"],
+            *[{"value": 1, "label": "l" * 200, "note": "n" * 300} for _ in range(10)],
+        ],
+    }
+    assert 30720 < size(oversized) < 32768
+    with pytest.raises(CapacityExceeded, match="too large"):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="series",
+            id="z" * 64,
+            value=oversized,
+            operation_id="z" * 128,
+        )
+    for index in range(30):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="suggestions",
+            id=f"s{index}",
+            value={"status": "open"},
+            operation_id=f"open-{index}",
+        )
+    picked = rpc(
+        service,
+        app,
+        "create",
+        collection="suggestions",
+        id="picked",
+        value={"status": "picked"},
+        operation_id="picked",
+    )
+    with pytest.raises(ConstraintViolation):
+        rpc(
+            service,
+            app,
+            "replace",
+            collection="suggestions",
+            id="picked",
+            value={"status": "open"},
+            if_version=picked["version"],
+            operation_id="as-open",
+        )
+    restored = rpc(
+        service,
+        app,
+        "replace",
+        collection="suggestions",
+        id="picked",
+        value={"status": "saved"},
+        if_version=picked["version"],
+        operation_id="as-saved",
+    )
+    assert restored["value"]["status"] == "saved"
+
+
 def test_rule_state_is_bounded_by_its_bytes_not_a_record_count(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
