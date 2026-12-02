@@ -294,7 +294,7 @@ def test_a_manager_is_refused_every_owner_only_write_the_owner_can_make(
         lambda actor: settings.update(
             project.id, actor_user_id=actor, changes={"board_readers": [uuid.uuid4().hex]}
         ),
-        lambda actor: identities.ensure_lead(project.id, actor_user_id=actor),
+        lambda actor: identities.get_lead(project.id, actor_user_id=actor),
         lambda actor: identities.update_identity(
             project.id, LEAD_IDENTITY_UUID, actor_user_id=actor, instructions=f"From {actor}."
         ),

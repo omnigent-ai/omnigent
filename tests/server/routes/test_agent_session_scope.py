@@ -1,0 +1,481 @@
+"""While Factory is on, an agent can't reach sessions in another project.
+
+With the ``factory`` flag off, an agent can reach every session its person can, exactly
+as before, and the scope runs no queries.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.server.agent_session_scope import AgentSessionScope
+from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.routes import _agent_origin
+from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server.helpers import create_test_agent
+from tests.server.integration.test_sessions_attribution import _bind_runner
+from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
+from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
+from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
+
+_LIST = "/v1/sessions?kind=any&limit=100"
+
+
+def _set_factory(app: FastAPI, enabled: bool) -> None:
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory" if enabled else ""}
+    )
+
+
+async def _project_id(client: httpx.AsyncClient, name: str) -> str:
+    created = await client.post("/v1/projects", json={"name": name}, headers=_as_user(ALICE))
+    assert created.status_code in (200, 201), created.text
+    return created.json()["id"]
+
+
+def _session(db_uri: str, agent_id: str, **values: Any) -> str:
+    session = SqlAlchemyConversationStore(db_uri).create_conversation(agent_id=agent_id, **values)
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, session.id, LEVEL_OWNER)
+    return session.id
+
+
+async def _alice_with_two_projects(client: httpx.AsyncClient, db_uri: str) -> dict[str, Any]:
+    """Set up Alice's agent in project Own, with her other sessions: one in Own, one in
+    Other with a sub-agent and a worker the agent started there, and one in no project."""
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    source = _session(db_uri, agent_id, project_id=own)
+    other_session = _session(db_uri, agent_id, project_id=other)
+    return {
+        "agent": {
+            **_as_user(ALICE),
+            **_bind_runner(db_uri, source),
+            ORCHESTRATION_SOURCE_HEADER: source,
+        },
+        "own_session": _session(db_uri, agent_id, project_id=own),
+        "other_session": other_session,
+        # A sub-agent of a session in the other project belongs to that project too.
+        "other_child": _session(db_uri, agent_id, parent_conversation_id=other_session),
+        "unfiled": _session(db_uri, agent_id),
+        # A worker the agent started in the other project stays the agent's.
+        "started": _session(
+            db_uri, agent_id, project_id=other, labels={CREATED_BY_SESSION_LABEL_KEY: source}
+        ),
+    }
+
+
+def _listed(response: httpx.Response) -> set[str]:
+    assert response.status_code == 200, response.text
+    return {row["id"] for row in response.json()["data"]}
+
+
+async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled_sessions(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    agent = alice["agent"]
+
+    # Alice herself opens every session; her agent can't open the other project's.
+    for session_id in (alice["other_session"], alice["other_child"]):
+        for suffix in ("", "/items"):
+            path = f"/v1/sessions/{session_id}{suffix}"
+            assert (await client.get(path, headers=_as_user(ALICE))).status_code == 200, path
+            refused = await client.get(path, headers=agent)
+            assert refused.status_code == 404, (path, refused.text)
+    other = alice["other_session"]
+    fork = await client.post(f"/v1/sessions/{other}/fork", json={}, headers=agent)
+    assert fork.status_code == 404, fork.text
+    rename = await client.patch(f"/v1/sessions/{other}", json={"title": "x"}, headers=agent)
+    assert rename.status_code == 404, rename.text
+
+    # Foreign private sessions and missing IDs keep the same not-found response.
+    bob_agent = (await create_test_agent(client, user=BOB))["id"]
+    private = SqlAlchemyConversationStore(db_uri).create_conversation(agent_id=bob_agent)
+    SqlAlchemyPermissionStore(db_uri).grant(BOB, private.id, LEVEL_OWNER)
+    for target in (private.id, "e" * 32):
+        response = await client.patch(
+            f"/v1/sessions/{target}", json={"title": "Updated"}, headers=agent
+        )
+        assert response.status_code == 404, response.text
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(private.id).title == private.title
+
+    readable = {alice["own_session"], alice["unfiled"], alice["started"]}
+    for session_id in readable:
+        assert (await client.get(f"/v1/sessions/{session_id}", headers=agent)).status_code == 200
+
+    # The list hides the other project's sessions from the agent, not from Alice.
+    seen_by_alice = _listed(await client.get(_LIST, headers=_as_user(ALICE)))
+    from omnigent.server.routes._sessions.common import _session_status_cache
+    from omnigent.server.routes.sessions import routes_core
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    stale = (other, alice["unfiled"], alice["own_session"])
+    for session_id in stale:
+        conversations.set_runner_id(session_id, "f" * 32)
+        conversations.set_session_live_status(session_id, "running")
+        _session_status_cache.pop(session_id, None)
+    probed: list[str] = []
+    settle = routes_core._settle_orphaned_running_rows
+
+    def offline(session_ids):
+        probed.extend(session_ids)
+        return {key: SimpleNamespace(runner_online=False, host_online=None) for key in session_ids}
+
+    async def settle_with_offline_runners(rows, **kwargs):
+        await settle(rows, **{**kwargs, "liveness_lookup": offline})
+
+    monkeypatch.setattr(routes_core, "_settle_orphaned_running_rows", settle_with_offline_runners)
+    seen_by_agent = _listed(await client.get(_LIST, headers=agent))
+    assert probed == [alice["own_session"]]
+    assert conversations.get_conversation(other).live_status == "running"
+    assert conversations.get_conversation(alice["unfiled"]).live_status == "running"
+    assert conversations.get_conversation(alice["own_session"]).live_status == "idle"
+    assert {other, alice["other_child"]} <= seen_by_alice
+    assert not {other, alice["other_child"]} & seen_by_agent
+    assert readable <= seen_by_agent
+
+    from omnigent.server.routes.sessions import routes_items
+
+    parent = conversations.get_conversation(alice["own_session"])
+    foreign = conversations.get_conversation(other)
+    children = {
+        project_id: _session(
+            db_uri,
+            parent.agent_id,
+            kind="sub_agent",
+            parent_conversation_id=parent.id,
+            project_id=project_id,
+        )
+        for project_id in (parent.project_id, foreign.project_id)
+    }
+    summarized: list[str] = []
+    summarize = routes_items._child_session_summaries_from_conversations
+
+    async def record_summaries(rows, *args, **kwargs):
+        summarized.extend(row.id for row in rows)
+        return await summarize(rows, *args, **kwargs)
+
+    monkeypatch.setattr(
+        routes_items, "_child_session_summaries_from_conversations", record_summaries
+    )
+    hidden_child = children[foreign.project_id]
+    assert (await client.get(f"/v1/sessions/{hidden_child}", headers=agent)).status_code == 404
+    for descendants in (False, True):
+        path = f"/v1/sessions/{parent.id}/child_sessions"
+        params: dict[str, Any] = {"descendants": str(descendants).lower(), "limit": 1}
+        summarized.clear()
+        visible: set[str] = set()
+        for page_number in range(2):
+            page = await client.get(path, headers=agent, params=params)
+            visible.update(_listed(page))
+            body = page.json()
+            assert body["has_more"] is (page_number == 0)
+            assert body["last_id"] is not None
+            params["after"] = body["last_id"]
+        assert visible == {children[parent.project_id]}
+        assert summarized == [children[parent.project_id]]
+        assert _listed(
+            await client.get(
+                path, headers=_as_user(ALICE), params={"descendants": str(descendants).lower()}
+            )
+        ) == set(children.values())
+
+    conversations.set_session_usage(parent.id, {"total_cost_usd": 1.0})
+    conversations.set_session_usage(children[parent.project_id], {"total_cost_usd": 2.0})
+    conversations.set_session_usage(hidden_child, {"total_cost_usd": 4.0})
+    cost_path = f"/v1/sessions/{parent.id}/agent_costs"
+    for headers, expected_ids, total in (
+        (agent, {parent.id, children[parent.project_id]}, 3.0),
+        (_as_user(ALICE), {parent.id, *children.values()}, 7.0),
+    ):
+        response = await client.get(cost_path, headers=headers)
+        assert response.status_code == 200, response.text
+        costs = {row["id"]: row["cost_usd"] for row in response.json()["data"]}
+        assert set(costs) == expected_ids
+        assert costs[parent.id] == total
+
+    from unittest.mock import AsyncMock
+
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes.sessions import routes_events
+    from tests.server.integration.test_sessions_permissions import _end_stream_via_close
+
+    with monkeypatch.context() as deletion:
+        stop = AsyncMock()
+        deletion.setattr(routes_events, "_best_effort_stop", stop)
+        refused = await client.delete(f"/v1/sessions/{parent.id}", headers=agent)
+        assert refused.status_code == 404, refused.text
+        stop.assert_not_called()
+        assert all(
+            conversations.get_conversation(child) is not None for child in children.values()
+        )
+        assert conversations.get_conversation(parent.id) is not None
+
+    # The snapshot filters before preview reads; live deltas use the same policy.
+    monkeypatch.setattr(
+        routes_events, "_child_session_summaries_from_conversations", record_summaries
+    )
+    conversations.set_runner_id(parent.id, None)
+    for headers, expected in (
+        (agent, {children[parent.project_id]}),
+        (_as_user(ALICE), set(children.values())),
+    ):
+        summarized.clear()
+        stream = asyncio.create_task(
+            client.get(f"/v1/sessions/{parent.id}/stream", headers=headers)
+        )
+        try:
+            for _ in range(200):
+                if set(summarized) == expected:
+                    break
+                await asyncio.sleep(0.01)
+            assert set(summarized) == expected
+            for child_id in children.values():
+                session_stream.publish(
+                    parent.id,
+                    {
+                        "type": "session.child_session.updated",
+                        "conversation_id": parent.id,
+                        "child_session_id": child_id,
+                        "child": {"id": child_id, "status": "idle"},
+                    },
+                )
+            response = await _end_stream_via_close(parent.id, stream)
+            assert response.status_code == 200, response.text
+            updates = [
+                json.loads(line[6:])
+                for line in response.text.splitlines()
+                if line.startswith("data: {") and "session.child_session.updated" in line
+            ]
+            assert len(updates) == 2 * len(expected)
+            assert {update["child_session_id"] for update in updates} == expected
+        finally:
+            stream.cancel()
+            await asyncio.gather(stream, return_exceptions=True)
+
+
+async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_scoped_too(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Leaving the source header off doesn't widen an agent's reach: the sessions on its
+    runner are used in its place, on reads and on the session list."""
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    token_only = _token_only(alice["agent"])
+
+    for suffix in ("", "/items", "/comments"):
+        refused = await client.get(
+            f"/v1/sessions/{alice['other_session']}{suffix}", headers=token_only
+        )
+        assert refused.status_code == 404, (suffix, refused.text)
+    own = await client.get(f"/v1/sessions/{alice['own_session']}", headers=token_only)
+    assert own.status_code == 200, own.text
+    assert alice["other_session"] not in _listed(await client.get(_LIST, headers=token_only))
+
+    store = SqlAlchemyConversationStore(db_uri)
+    source = store.get_conversation(alice["agent"][ORCHESTRATION_SOURCE_HEADER])
+    configured = await client.patch(
+        f"/v1/projects/{source.project_id}",
+        headers=_as_user(ALICE),
+        json={"config": {"workspace": "/project-default", "git": {"base": "main"}}},
+    )
+    assert configured.status_code == 200, configured.text
+    created = await client.post(
+        "/v1/sessions", headers=token_only, json={"agent_id": source.agent_id}
+    )
+    assert created.status_code == 201, created.text
+    saved = store.get_conversation(created.json()["id"])
+    assert saved.project_id == source.project_id
+    assert saved.workspace != "/project-default"
+    assert saved.git_branch is None
+
+    # Alice's runner also hosts her session in the other project.
+    _bind_runner(db_uri, alice["other_session"])
+
+    filed = {alice["own_session"], alice["other_child"]}
+    for session_id in filed:
+        response = await client.get(f"/v1/sessions/{session_id}", headers=token_only)
+        assert response.status_code == 404, (session_id, response.text)
+    unfiled = await client.get(f"/v1/sessions/{alice['unfiled']}", headers=token_only)
+    assert unfiled.status_code == 200, unfiled.text
+    seen = _listed(await client.get(_LIST, headers=token_only))
+    assert alice["unfiled"] in seen
+    assert not filed & seen
+    assert alice["other_session"] in seen
+    own = await client.get(f"/v1/sessions/{alice['own_session']}", headers=alice["agent"])
+    assert own.status_code == 200, own.text
+
+
+def _token_only(headers: dict[str, str]) -> dict[str, str]:
+    return {key: value for key, value in headers.items() if key != ORCHESTRATION_SOURCE_HEADER}
+
+
+async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_unfiled_sessions(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
+) -> None:
+    """A runner with more sessions than are checked is treated as restricted, instead of
+    speaking for an arbitrary subset of them."""
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    token_only = _token_only(alice["agent"])
+    own = f"/v1/sessions/{alice['own_session']}"
+    assert (await client.get(own, headers=token_only)).status_code == 200
+
+    monkeypatch.setattr(_agent_origin, "MAX_RUNNER_SESSIONS", 0)
+
+    refused = await client.get(own, headers=token_only)
+    assert refused.status_code == 404, refused.text
+    unfiled = await client.get(f"/v1/sessions/{alice['unfiled']}", headers=token_only)
+    assert unfiled.status_code == 200, unfiled.text
+    seen = _listed(await client.get(_LIST, headers=token_only))
+    assert alice["unfiled"] in seen
+    assert alice["own_session"] not in seen
+
+
+@pytest.mark.parametrize("origin", ["unbound_token", "unbound_source"])
+async def test_with_factory_on_an_unverified_agent_call_reaches_only_unfiled_sessions(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str, origin
+) -> None:
+    """A runner token that no session is bound to fails closed instead of reaching
+    everything its person can."""
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    bogus = (
+        {**_as_user(ALICE), RUNNER_TUNNEL_TOKEN_HEADER: "not-a-bound-token"}
+        if origin == "unbound_token"
+        else {**alice["agent"], ORCHESTRATION_SOURCE_HEADER: alice["unfiled"]}
+    )
+
+    for session_id in (alice["other_session"], alice["own_session"]):
+        response = await client.get(f"/v1/sessions/{session_id}", headers=bogus)
+        assert response.status_code == 404, (session_id, response.text)
+    unfiled = await client.get(f"/v1/sessions/{alice['unfiled']}", headers=bogus)
+    assert unfiled.status_code == 200, unfiled.text
+    seen = _listed(await client.get(_LIST, headers=bogus))
+    assert alice["unfiled"] in seen
+    assert not {alice["other_session"], alice["own_session"]} & seen
+
+
+async def test_with_factory_off_an_agent_reaches_what_its_person_does_and_no_scope_query_runs(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_factory(multi_user_app, False)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+
+    def no_lookup(*_args: object) -> list[Any]:
+        raise AssertionError("the agent scope looked up sessions while Factory is off")
+
+    monkeypatch.setattr(AgentSessionScope, "_calling_sessions", no_lookup)
+    token_only = _token_only(alice["agent"])
+    for headers in (alice["agent"], token_only):
+        for suffix in ("", "/items"):
+            path = f"/v1/sessions/{alice['other_session']}{suffix}"
+            response = await client.get(path, headers=headers)
+            assert response.status_code == 200, (path, response.text)
+        seen = _listed(await client.get(_LIST, headers=headers))
+        assert {alice["other_session"], alice["other_child"]} <= seen
+
+
+def test_every_route_naming_a_session_carries_the_scope(multi_user_app: FastAPI) -> None:
+    """Session routes on any router, websockets included, get the scope dependency."""
+    from fastapi.routing import APIWebSocketRoute
+    from starlette.routing import Mount
+
+    def routes(items: list[Any], prefix: str = "") -> Any:
+        for route in items:
+            if isinstance(route, Mount):
+                yield from routes(route.routes, prefix + route.path)
+            else:
+                yield prefix + getattr(route, "path", ""), route
+
+    named = [
+        (path, route)
+        for path, route in routes(multi_user_app.routes)
+        if "{session_id}" in path or "{source_id}" in path
+    ]
+    assert len(named) > 100
+    assert any(isinstance(route, APIWebSocketRoute) for _, route in named)
+    unscoped = [
+        path
+        for path, route in named
+        if not any(
+            getattr(dependency.call, "__name__", "") == "refuse_other_project_session"
+            for dependency in getattr(getattr(route, "dependant", None), "dependencies", [])
+        )
+    ]
+    assert unscoped == []
+
+
+async def test_a_persons_requests_never_reach_the_scope(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calls without runner headers skip the scope inline, so the list and session reads
+    don't add a trip to a worker thread, even with Factory on."""
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+
+    def unreachable(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("the agent scope ran for a person's request")
+
+    monkeypatch.setattr(AgentSessionScope, "hidden_ids", unreachable)
+    monkeypatch.setattr(AgentSessionScope, "source", unreachable)
+    assert alice["other_session"] in _listed(await client.get(_LIST, headers=_as_user(ALICE)))
+    response = await client.get(f"/v1/sessions/{alice['other_session']}", headers=_as_user(ALICE))
+    assert response.status_code == 200, response.text
+
+    anonymous_agent = {
+        key: value for key, value in alice["agent"].items() if key != "X-Forwarded-Email"
+    }
+    for target in (alice["own_session"], "e" * 32):
+        response = await client.get(f"/v1/sessions/{target}", headers=anonymous_agent)
+        assert response.status_code == 401, response.text
+
+
+@pytest.mark.parametrize("method,suffix", [("PATCH", ""), ("POST", "/browser/action_request")])
+@pytest.mark.parametrize("body", [b"", b"not json"])
+async def test_invalid_request_bodies_keep_the_validation_response(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    method: str,
+    suffix: str,
+    body: bytes,
+) -> None:
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    response = await client.request(
+        method,
+        f"/v1/sessions/{alice['own_session']}{suffix}",
+        content=body,
+        headers={**alice["agent"], "Content-Type": "text/plain"},
+    )
+    assert response.status_code == 422, response.text

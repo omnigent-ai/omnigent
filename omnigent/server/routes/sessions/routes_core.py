@@ -29,6 +29,7 @@ from fastapi import (
 from fastapi.responses import Response
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.requests import HTTPConnection
 
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
@@ -99,6 +100,11 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import (
+    agent_scope_enabled,
+    require_session_scope,
+    scope_session_create,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -124,6 +130,7 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
+from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
     get_permission_level as _get_permission_level,
@@ -1749,6 +1756,7 @@ def register_core_routes(
             # message survives in each entry's `msg`.
             raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
 
+        await scope_session_create(request, body)
         reject_proactive_agent_id(body.agent_id)
         explicit_host = request.url.path.endswith("/sessions/orchestrated/host")
         if explicit_host and (
@@ -1838,6 +1846,8 @@ def register_core_routes(
                 else:
                     destination_host = placement.host_id
                     destination_workspace = placement.workspace
+                inherited_project = body.project_id
+                explicit_project = "project_id" in body.model_fields_set
                 try:
                     body = type(body).model_validate(
                         {
@@ -1851,6 +1861,9 @@ def register_core_routes(
                         "Sender host/workspace is invalid for independent creation",
                         code=ErrorCode.INVALID_INPUT,
                     ) from exc
+                if not explicit_project:
+                    body.project_id = inherited_project
+                    body.model_fields_set.discard("project_id")
         agent_sibling = False
         if source is not None and request.app.state.feature_flags.enabled(
             Feature.SIBLING_SESSIONS
@@ -2196,6 +2209,7 @@ def register_core_routes(
         if not isinstance(bundle, StarletteUploadFile):
             raise HTTPException(status_code=422, detail=[_multipart_missing_detail("bundle")])
         parsed_metadata = _parse_session_create_metadata(metadata)
+        await scope_session_create(request, parsed_metadata)
         if parsed_metadata.sibling_source_id is not None:
             from omnigent.server.session_families import authorize_sibling_source
 
@@ -2650,7 +2664,13 @@ def register_core_routes(
                         muted=proj.config.get("muted") is True,
                     )
             # Legacy path: label-derived projects (id=None unless already first-class).
-            for name in sorted(conversation_store.list_projects(owned_by=user_id)):
+            legacy_names = (
+                []
+                if agent_scope_enabled(request)
+                and request.app.state.agent_session_scope.source(request) is not None
+                else conversation_store.list_projects(owned_by=user_id)
+            )
+            for name in sorted(legacy_names):
                 by_name.setdefault(name, SessionProjectSummary(id=None, name=name))
             from omnigent.stores.project_store import apply_project_order
 
@@ -3161,6 +3181,7 @@ def register_core_routes(
             await _settle_orphaned_running_rows(
                 list_batch,
                 conversation_store=conversation_store,
+                request=request,
                 liveness_lookup=liveness_lookup,
                 host_store=getattr(request.app.state, "host_store", None),
                 host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
@@ -3207,6 +3228,13 @@ def register_core_routes(
         # single-session snapshot, the WS stream, and the /health poll, not
         # from list rows. Skipping it here removes the session-connectivity
         # and hosts-table queries from every GET /v1/sessions.
+        if agent_scope_enabled(request):
+            # An agent lists only its own project's sessions, ones it started, and unfiled ones.
+            listed = [conv for batch in reads.batches for conv in batch.conversations]
+            hidden = await asyncio.to_thread(
+                request.app.state.agent_session_scope.hidden_ids, request, listed
+            )
+            items = [item for item in items if item.id not in hidden]
         result = PaginatedList(
             data=[item.model_dump(exclude_none=True) for item in items],
             first_id=page.first_id,
@@ -3313,6 +3341,7 @@ def register_core_routes(
     async def _fetch_watched_items(
         watched: list[str],
         user_id: str | None,
+        connection: HTTPConnection | None = None,
     ) -> list[dict[str, Any]]:
         """
         Build current list-item payloads for the watched ids.
@@ -3335,6 +3364,8 @@ def register_core_routes(
             deduplicated and length-capped by the caller.
         :param user_id: The authenticated requesting user, or ``None``
             when permissions are disabled, e.g. ``"alice@example.com"``.
+        :param connection: The stream's connection. It limits an agent's watched
+            sessions the same way as its session list.
         :returns: One JSON-ready dict per accessible, existing watched
             session, in no particular order.
         """
@@ -3374,6 +3405,12 @@ def register_core_routes(
             ]
 
         convs = await asyncio.to_thread(_load_sessions, accessible)
+        if connection is not None and agent_scope_enabled(connection):
+            # An agent watches only sessions it may read, as in the list.
+            hidden = await asyncio.to_thread(
+                connection.app.state.agent_session_scope.hidden_ids, connection, convs
+            )
+            convs = [conv for conv in convs if conv.id not in hidden]
         if not convs:
             return []
         from omnigent.server.session_families import project_families
@@ -3527,7 +3564,7 @@ def register_core_routes(
         async def _emit_snapshot() -> None:
             """Send a full snapshot for the current watch-set and reset the
             diff baseline to it."""
-            items = await _fetch_watched_items(watched, user_id)
+            items = await _fetch_watched_items(watched, user_id, websocket)
             dumps = {item["id"]: item for item in items}
             last_sent.clear()
             last_sent.update(dumps)
@@ -3539,7 +3576,7 @@ def register_core_routes(
             been idle."""
             nonlocal last_send_monotonic
             if watched:
-                items = await _fetch_watched_items(watched, user_id)
+                items = await _fetch_watched_items(watched, user_id, websocket)
                 current = {item["id"]: item for item in items}
                 changed = [dump for cid, dump in current.items() if last_sent.get(cid) != dump]
                 # Removed = a still-watched id that no longer resolves (lost
@@ -3665,7 +3702,7 @@ def register_core_routes(
                         continue
                     async with emit_lock:
                         try:
-                            items = await _fetch_watched_items([sid], user_id)
+                            items = await _fetch_watched_items([sid], user_id, websocket)
                             if items and sid in watched:
                                 # The interval diff covers the row, but a grant
                                 # that leaves the row unchanged (e.g. a direct
@@ -5691,14 +5728,24 @@ def register_core_routes(
             resolve_project_session_create,
         )
 
+        source_project_id = source.project_id
+        if agent_scope_enabled(request):
+            source_project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                source.id,
+                None,
+                False,
+            )
+
         fork_create_body = (
             ProjectSessionCreateRequest(
-                project_id=source.project_id,
+                project_id=source_project_id,
                 agent_id=base_agent.id,
                 workspace=None,
                 git=None,
             )
-            if source.project_id is not None
+            if source_project_id is not None
             else SessionCreateRequest(
                 agent_id=base_agent.id,
                 workspace=None,
@@ -5713,7 +5760,11 @@ def register_core_routes(
                 project_store=project_store,
             )
         except OmnigentError as exc:
-            if source.project_id is None or exc.code != ErrorCode.NOT_FOUND:
+            if (
+                agent_scope_enabled(request)
+                or source_project_id is None
+                or exc.code != ErrorCode.NOT_FOUND
+            ):
                 raise
         else:
             fork_project_id = fork_resolution.project_id

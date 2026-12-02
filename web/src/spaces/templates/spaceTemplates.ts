@@ -3,9 +3,10 @@
 
 import { DATA_STORY_REVISION } from "./dataStoryTemplate";
 import type { CreateSpaceRevisionRequest } from "../api/spaceApi";
+import { HILL_CLIMBER_REVISION } from "./hillClimberTemplate";
 import { WHERE_WAS_I_REVISION } from "./whereWasITemplate";
 
-export type SpaceTemplateId = "where-was-i" | "data-story" | "blank";
+export type SpaceTemplateId = "where-was-i" | "data-story" | "hill-climber" | "blank";
 
 export interface SpaceTemplate {
   id: SpaceTemplateId;
@@ -47,6 +48,18 @@ const messages = {
   storySuggestFind: "Find stories in my sessions from the last 7 days",
   storySuggestOwn: "Build a story about my team's weekly active users",
   storySuggestWindow: "Look back 30 days for story ideas",
+  climbName: "Hill climber",
+  climbDescription:
+    "Picks a metric worth improving, checks that it can be measured, then climbs it with experiments you approve.",
+  climbShowsTargets: "Targets worth climbing from your recent sessions, or one you name",
+  climbShowsCheck:
+    "A check before any work: one clear metric, and whether a change can be measured locally, in staging or only in production",
+  climbShowsPlan: "A plan to review: send feedback, or say go",
+  climbShowsClimb:
+    "The climb as it runs: the best and latest results against the baseline and target, the hypotheses, the tasks, and what waits on you",
+  climbSuggestScan: "Find targets in my sessions from the last 2 weeks",
+  climbSuggestOwn: "Climb the wall time of our test suite",
+  climbSuggestLocal: "Keep experiments local: nothing in staging or production",
   blankName: "Blank",
   blankDescription: "An empty space. Describe what it should do in its session.",
   blankShows: "Nothing yet: its session builds it with you",
@@ -82,6 +95,19 @@ export const SPACE_TEMPLATES: readonly SpaceTemplate[] = [
     ],
     suggestions: [messages.storySuggestFind, messages.storySuggestOwn, messages.storySuggestWindow],
     revision: DATA_STORY_REVISION,
+  },
+  {
+    id: "hill-climber",
+    name: messages.climbName,
+    description: messages.climbDescription,
+    shows: [
+      messages.climbShowsTargets,
+      messages.climbShowsCheck,
+      messages.climbShowsPlan,
+      messages.climbShowsClimb,
+    ],
+    suggestions: [messages.climbSuggestScan, messages.climbSuggestOwn, messages.climbSuggestLocal],
+    revision: HILL_CLIMBER_REVISION,
   },
   {
     id: "blank",
