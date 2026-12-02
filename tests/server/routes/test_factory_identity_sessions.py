@@ -574,12 +574,18 @@ async def test_session_create_holds_identity_starts_to_the_same_rules(
         (placed, {"host_id": uuid.uuid4().hex, "workspace": "/work/agent"}),
         (placed, {"title": "Review", "model_override": "m1"}),
         (placed, {"agent_id": NATIVE_AGENT_ID}),
-        (elsewhere, {}),
-        (_token_only(ALICE), {}),
     ):
         refused = await start_as(identity_id, headers, **extra)
         assert refused.status_code == 403, (extra, refused.text)
         assert route in refused.text, refused.text
+    # Scope is checked first, before an out-of-project caller learns the role's start route.
+    for headers, reason in (
+        (elsewhere, "Agent-created sessions stay in their source project"),
+        (_token_only(ALICE), "A single verified project is required"),
+    ):
+        refused = await start_as(identity_id, headers)
+        assert refused.status_code == 403 and reason in refused.text, refused.text
+        assert route not in refused.text
     for identity, headers in (("orchestrator", placed), (identity_id, spoofed)):
         assert (await start_as(identity, headers)).status_code == 403
     # Even while the identity works, so the agent never learns its session this way.
