@@ -361,7 +361,7 @@ class SqlAlchemyProjectStore(ProjectStore):
     def delete(self, project_id: str, *, user_id: str | None) -> bool:
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
 
-        def write(session: Session) -> bool:
+        def write(session: Session) -> bool | None:
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
@@ -379,14 +379,18 @@ class SqlAlchemyProjectStore(ProjectStore):
                         code=ErrorCode.CONFLICT,
                     )
                 if delete_project_shares_batch(session, project_id) == DELETE_BATCH:
-                    raise OmnigentError(
-                        "Project share cleanup is incomplete; try deleting it again",
-                        code=ErrorCode.CONFLICT,
-                    )
+                    # Commit this batch even when an external provider left core SQL grants.
+                    return None
             session.delete(row)
             return True
 
-        return run_write_transaction(self._session_immediate, "delete_project", write)
+        deleted = run_write_transaction(self._session_immediate, "delete_project", write)
+        if deleted is None:
+            raise OmnigentError(
+                "Project share cleanup is incomplete; try deleting it again",
+                code=ErrorCode.CONFLICT,
+            )
+        return deleted
 
     def get_order(self, *, user_id: str | None) -> builtins.list[str] | None:
         """Return the active order used by project-list endpoints."""
