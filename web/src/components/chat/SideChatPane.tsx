@@ -47,6 +47,7 @@ import {
   type ComposerKeyIntent,
 } from "@/components/composer/ChatComposer";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerContextRing, contextUsedPercent } from "@/components/composer/ComposerContextRing";
 import {
   COMPOSER_TAIL_INPUT_ID,
   composerTargetElement,
@@ -744,6 +745,20 @@ export function SideChatPane({
   );
 }
 
+/**
+ * The side chat's own context ring, shown only when its usage differs from the
+ * main chat's ring beside it (a fresh fork shares the parent's context).
+ */
+function SideChatContextRing({ childId }: { childId: string }) {
+  const { contextWindow, tokensUsed } = useConversationEntryState(childId);
+  const mainUsedPercent = useChatStore((s) => contextUsedPercent(s.contextWindow, s.tokensUsed));
+  const usedPercent = contextUsedPercent(contextWindow, tokensUsed);
+  if (usedPercent === null || usedPercent === mainUsedPercent) return null;
+  return (
+    <ComposerContextRing contextWindow={contextWindow} tokensUsed={tokensUsed} className="mx-1" />
+  );
+}
+
 interface SideChatCommandCatalogOptions {
   childId: string;
   harness: string | null | undefined;
@@ -941,8 +956,7 @@ function SideChatComposer({
     () => allQueuedMessages.filter((message) => message.conversationId === childId),
     [allQueuedMessages, childId],
   );
-  // Grid cells queue like the full-screen composer; other full sessions wait for the turn to end.
-  const queues = !pending && (!fullSession || gridCell);
+  const queues = !pending;
   useEffect(() => {
     if (queues && queuedMessages.length > 0 && !settingsSaving) maybeFlushQueuedHead(childId);
   }, [queues, queuedMessages, busy, agentId, childId, maybeFlushQueuedHead, settingsSaving]);
@@ -1344,8 +1358,8 @@ function SideChatComposer({
     sendContext: { ...sendContext, quotes },
   });
   usePublishComposerCommands(childId, menuCommandNames, nativeShell);
-  // Like the main composer, a draft turns Interrupt into Send; a grid cell queues its draft.
-  const showInterrupt = !pending && busy && ((fullSession && !gridCell) || !canSend);
+  // Like the main composer, a draft turns Interrupt into Send.
+  const showInterrupt = !pending && busy && !canSend;
 
   const interruptSideChat = () => {
     if (interrupting || !interruptReady) return;
@@ -1369,8 +1383,7 @@ function SideChatComposer({
       void onStart(serializeReplyDraft({ quotes, text: trimmed }));
       return;
     }
-    // A grid cell queues or steers its send while the session works; other full sessions wait.
-    if ((busy && fullSession && !gridCell) || !canSend || agentId === null || refused()) return;
+    if (!canSend || agentId === null || refused()) return;
     // On in-process harnesses /help and skills resolve locally; native TUIs
     // (claude-native, codex-native) read the text themselves, and a quote, attachment,
     // tag or review comment is always an ordinary message.
@@ -1437,6 +1450,7 @@ function SideChatComposer({
         outgoing,
         gridCell ? composed.replyDraft : snapshotReplyDraft({ quotes, text: trimmed }),
         childId,
+        { drainInStore: true },
       );
       return;
     }
@@ -1685,6 +1699,7 @@ function SideChatComposer({
           ),
           trailing: (
             <>
+              {!fullSession && !pending && <SideChatContextRing childId={childId} />}
               {!fullSession && settingsSession?.id && (
                 <SideChatSettings
                   key={childId}

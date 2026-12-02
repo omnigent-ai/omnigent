@@ -3,13 +3,16 @@
 // against the target's current facts, then runs it.
 
 import { useEffect } from "react";
+import { toast } from "sonner";
+import { PermissionsModal } from "@/components/PermissionsModal";
 import { CODE_EDITORS, launchEditorLink } from "@/lib/editorLinks";
 import { useRebasePath } from "@/lib/routing";
 import { revealInFileManager } from "../RevealInFileManager";
 import { isCommandAvailable } from "@/store/paletteCommands";
 import { copyWithToast } from "./copyWithToast";
+import { openFileShare, setFileShareOpen, useFileShareStore } from "./fileShareStore";
 import { rememberPreferredEditor } from "./preferredEditor";
-import { fileCommandsById, OPEN_IN_EDITOR } from "./model";
+import { fileCommandsById, isShareableWorkspacePath, OPEN_IN_EDITOR } from "./model";
 import {
   claimFileAction,
   type FileActionRequest,
@@ -44,14 +47,36 @@ export function fileLink(
 function useFocusedFilePaletteCommands() {
   const target = useFocusedFile();
   // The row or link opens its file itself, so Open isn't offered for it.
-  useFilePaletteCommands("focused", useFileCommandsForTarget(target), target !== null);
+  const commands = useFileCommandsForTarget(target, { shareable: true });
+  useFilePaletteCommands("focused", commands, target !== null);
 }
 
 /** Runs each requested action, and offers the focused Files row's actions in ⌘K. */
 export function FileActionHost() {
   useFocusedFilePaletteCommands();
   const request = useFileActionStore(nextFileActionRequest);
-  return request ? <FileActionRunner key={request.key} request={request} /> : null;
+  return (
+    <>
+      {request && <FileActionRunner key={request.key} request={request} />}
+      <FileShareDialog />
+    </>
+  );
+}
+
+/** The Share dialog for the file Share file was asked for; it never turns on workspace file sharing. */
+function FileShareDialog() {
+  const { target, open } = useFileShareStore();
+  if (!target) return null;
+  return (
+    <PermissionsModal
+      key={`${target.conversationId}:${target.relativePath}`}
+      sessionId={target.conversationId}
+      filePath={target.relativePath}
+      enablesWorkspaceSharing={false}
+      open={open}
+      onOpenChange={setFileShareOpen}
+    />
+  );
 }
 
 function FileActionRunner({ request }: { request: FileActionRequest }) {
@@ -62,9 +87,14 @@ function FileActionRunner({ request }: { request: FileActionRequest }) {
   useEffect(() => {
     // StrictMode runs this effect twice; only the first run claims the request.
     if (!claimFileAction(request)) return;
-    // An action that stopped applying since the request was made does nothing.
-    const facts = fileCommandFacts(target, environment);
-    if (!isCommandAvailable(fileCommandsById(facts)[command].availability)) return;
+    // An action that stopped applying since the request was made doesn't run; a greyed one
+    // says why. Share's session and workspace rules are checked again here.
+    const facts = fileCommandFacts(target, environment, { shareable: true });
+    const { availability } = fileCommandsById(facts)[command];
+    if (!isCommandAvailable(availability)) {
+      if (availability.available === false && availability.reason) toast(availability.reason);
+      return;
+    }
     runFileAction(command);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once per request
   }, []);
@@ -91,6 +121,11 @@ function FileActionRunner({ request }: { request: FileActionRequest }) {
             "Link copied",
             "Couldn't copy the link",
           );
+        }
+        return;
+      case "share":
+        if (conversationId !== null && isShareableWorkspacePath(relativePath)) {
+          openFileShare({ conversationId, relativePath });
         }
         return;
       case "reveal":

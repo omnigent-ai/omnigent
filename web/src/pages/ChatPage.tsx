@@ -27,6 +27,8 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -127,7 +129,11 @@ import {
 } from "@/store/sessionTasksActions";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { useTrueForAtMost } from "@/hooks/useTrueForAtMost";
-import { nativeCodingAgentForHarness, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
+import {
+  isNativeWrapper as isNativeWrapperLabel,
+  nativeCodingAgentForHarness,
+  WRAPPER_LABEL_KEY,
+} from "@/lib/nativeCodingAgents";
 import {
   isSideChatCommand,
   newPendingSideChatId,
@@ -231,10 +237,11 @@ import {
 import { useMessageDeepLinkChatView } from "@/hooks/useMessageDeepLink";
 import { useMarkConversationSeen } from "@/hooks/useUnseenConversations";
 import {
-  GADGET_FULL_SCREEN_PARAM,
-  gadgetCoversConversation,
-  useGadgetRailRequest,
-} from "@/lib/gadgetRailTabs";
+  SPACE_FULL_SCREEN_PARAM,
+  requestSpaceSessionMenu,
+  spaceCoversConversation,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useComposerAttachments } from "@/hooks/useComposerAttachments";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
@@ -258,7 +265,16 @@ import {
   subscribeSessionHostChanges,
 } from "@/lib/sessionHost";
 import { HostBadge } from "@/components/HostBadge";
-import { MobileHeaderControlPortal, SessionControlPortal } from "@/shell/MobileHeaderControlsSlot";
+import {
+  MobileHeaderControlPortal,
+  SessionControlPortal,
+  useSessionControlSlotOffered,
+} from "@/shell/MobileHeaderControlsSlot";
+import {
+  closeSpaceComposerDock,
+  thenCloseSpaceComposerDock,
+  useSpaceComposerDockTarget,
+} from "@/lib/spaceComposerDock";
 import {
   type McpServerRow,
   BUILTIN_SLASH_COMMANDS,
@@ -282,7 +298,8 @@ import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatal
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
-import { useComposerGitStatus } from "@/hooks/useComposerGitStatus";
+import { ComposerGitStatusSource } from "@/components/composer/ComposerGitStatusSource";
+import type { ComposerGitStatus } from "@/hooks/useComposerGitStatus";
 import { composerContextFromLabels } from "@/lib/composerContextAdapters";
 import { formatStatusModelLabel, formatModelEffortStatusLabel } from "@/lib/composerModelLabel";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -302,10 +319,10 @@ import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
 import { ReconnectSessionDialog } from "@/shell/ReconnectSessionDialog";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import {
-  type GadgetComposerQuote,
-  retryGadgetComposerQuotes,
-  useGadgetComposerQuotes,
-} from "@/lib/gadgetComposerQuotes";
+  type SpaceComposerQuote,
+  retrySpaceComposerQuotes,
+  useSpaceComposerQuotes,
+} from "@/lib/spaceComposerQuotes";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { modelPickerKindForConv, type NativeModelPickerKind } from "@/lib/composerCapabilities";
 
@@ -495,20 +512,17 @@ export function ChatPage() {
 
   // Clear the "unseen messages" sidebar dot for the conversation the
   // user is currently viewing. Re-fires when conversations refresh
-  // (every 4 s) so messages arriving while viewing are marked seen. A gadget
+  // (every 4 s) so messages arriving while viewing are marked seen. A space
   // filling the screen hides the conversation, so its new messages stay new.
-  // That holds from the start: a URL naming the gadget hides the conversation until the side
-  // panel shows the gadget or finds it can't (then the conversation shows and is read).
+  // That holds from the start: a URL naming the space hides the conversation until the side
+  // panel shows the space or finds it can't (then the conversation shows and is read).
   const pageServerInfo = useServerInfo();
-  const gadgetsMaybeOn =
-    pageServerInfo === "loading" || isFeatureEnabled(pageServerInfo, "gadgets");
-  const urlGadget = gadgetsMaybeOn
-    ? new URLSearchParams(search).get(GADGET_FULL_SCREEN_PARAM)
-    : null;
-  const gadgetCoversChat = useGadgetRailRequest((state) =>
-    gadgetCoversConversation(state, sessionConvId, urlGadget),
+  const spacesMaybeOn = pageServerInfo === "loading" || isFeatureEnabled(pageServerInfo, "spaces");
+  const urlSpace = spacesMaybeOn ? new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM) : null;
+  const spaceCoversChat = useSpaceRailRequest((state) =>
+    spaceCoversConversation(state, sessionConvId, urlSpace),
   );
-  useMarkConversationSeen(gadgetCoversChat ? undefined : sessionConvId, sessionRow?.updated_at);
+  useMarkConversationSeen(spaceCoversChat ? undefined : sessionConvId, sessionRow?.updated_at);
 
   // Sync the store's active conversation to the URL. Single source of
   // truth: URL is what's "current"; store mirrors it. The effect is
@@ -1751,7 +1765,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // session (embedded Omnigent REPL terminal) runs an in-process harness
   // with the full server-side slash_command path.
   const isTerminalFirst = terminalFirst?.isTerminalFirst === true;
-  const isNativeWrapper = terminalFirst?.isNativeWrapper === true;
+  // The workspace context can lag a warm switch; commands follow the displayed session.
+  const isNativeWrapper = isNativeWrapperLabel(wrapperLabel);
   const handleSendSlashCommand = useMemo(
     () =>
       onSendSlashCommand && !isNativeWrapper
@@ -1880,10 +1895,22 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   });
 
   const composerReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
-  // A gadget's Reply and Ask in side chat land here like the transcript's own; the
+  // A space filling the screen over this session can show this composer next to its Reply; the
+  // composer then renders there, so the draft, sending and its controls stay this one's.
+  const dockTarget = useSpaceComposerDockTarget(conversationId ?? null);
+  useEffect(() => {
+    if (dockTarget !== null && showTerminal) terminalFirst?.setView("chat");
+  }, [dockTarget, showTerminal, terminalFirst]);
+  // Sending from the popover, or sending a skill from it, closes it.
+  const sendFromDock = useMemo(() => thenCloseSpaceComposerDock(handleSend), [handleSend]);
+  const sendSlashCommandFromDock = useMemo(
+    () => handleSendSlashCommand && thenCloseSpaceComposerDock(handleSendSlashCommand),
+    [handleSendSlashCommand],
+  );
+  // A space's Reply and Ask in side chat land here like the transcript's own; the
   // terminal view switches to chat first.
-  useGadgetComposerQuotes(conversationId ?? null, (quote) =>
-    takeGadgetComposerQuote(quote, {
+  useSpaceComposerQuotes(conversationId ?? null, (quote) =>
+    takeSpaceComposerQuote(quote, {
       permissionPending: !!permissionPending,
       composerReadOnly,
       showTerminal,
@@ -1948,9 +1975,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             disabled={disabled}
             status={status}
             isWorking={isWorking}
-            onSend={handleSend}
+            onSend={dockTarget ? sendFromDock : handleSend}
             onNewSession={onNewSession}
-            onSendSlashCommand={handleSendSlashCommand}
+            onSendSlashCommand={dockTarget ? sendSlashCommandFromDock : handleSendSlashCommand}
             onStop={onStop}
             agents={agents}
             selectedAgentId={selectedAgentId}
@@ -1992,6 +2019,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             subAgentLabel={subAgentLabel}
             wrapperLabel={wrapperLabel}
             onViewportShrinkPinScroll={pinScrollOnComposerGrowth}
+            portalTarget={dockTarget}
+            controlsElsewhere={dockTarget !== null}
+            onEscape={dockTarget ? closeSpaceComposerDock : undefined}
           />
 
           {/* Reconnect-or-fork banner when unreachable, nothing otherwise.
@@ -2058,11 +2088,11 @@ export function ConversationLoadError({
 }
 
 /**
- * Adds a quote a gadget queued for this session's composer, as Reply and Ask in side chat do
+ * Adds a quote a space queued for this session's composer, as Reply and Ask in side chat do
  * for a transcript selection. False keeps it queued, to be tried on a later render.
  */
-export function takeGadgetComposerQuote(
-  quote: GadgetComposerQuote,
+export function takeSpaceComposerQuote(
+  quote: SpaceComposerQuote,
   page: {
     /** The session's permissions are still loading; a loaded session without any isn't. */
     permissionPending: boolean;
@@ -2101,6 +2131,18 @@ interface ComposerHandle {
 }
 
 interface ComposerProps {
+  /**
+   * Where the composer shows instead of in place: a full screen space's popover. It stays the
+   * same mounted composer, so its draft and state go with it.
+   */
+  portalTarget?: HTMLElement | null;
+  /**
+   * The composer renders over a full screen space, whose Open session menu offers the host,
+   * permission and harness controls; they show only there.
+   */
+  controlsElsewhere?: boolean;
+  /** Escape closes the composer's popover (it doesn't stop the turn there). */
+  onEscape?: () => void;
   onNewSession: () => void;
   status: "idle" | "streaming";
   /** Local stream OR cross-client `session.status: running`. */
@@ -2491,6 +2533,9 @@ function ComposerImpl(
     subAgentLabel = null,
     wrapperLabel = null,
     onViewportShrinkPinScroll,
+    portalTarget = null,
+    controlsElsewhere = false,
+    onEscape,
   }: ComposerProps,
   ref: ForwardedRef<ComposerHandle>,
 ) {
@@ -2699,6 +2744,32 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
+  // Over a full screen space the pickers show only in its Open session menu: a shortcut or
+  // command opens that menu first, then the picker once the menu offers its slot.
+  const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);
+  const harnessSlotOffered = useSessionControlSlotOffered(composerSessionId, "harness");
+  const permissionSlotOffered = useSessionControlSlotOffered(composerSessionId, "permission");
+  const bumpPicker = useCallback((which: "harness" | "permission") => {
+    if (which === "harness") setPickerOpenNonce((n) => n + 1);
+    else setPermissionPickerOpenNonce((n) => n + 1);
+  }, []);
+  const openPicker = (which: "harness" | "permission") => {
+    const offered = which === "harness" ? harnessSlotOffered : permissionSlotOffered;
+    if (!controlsElsewhere || offered || composerSessionId === null) {
+      bumpPicker(which);
+      return;
+    }
+    setPendingPicker(which);
+    requestSpaceSessionMenu(composerSessionId);
+  };
+  useEffect(() => {
+    if (pendingPicker === null) return;
+    const offered = pendingPicker === "harness" ? harnessSlotOffered : permissionSlotOffered;
+    if (!offered) return;
+    // The picker has just mounted in the menu; a new request opens it.
+    bumpPicker(pendingPicker);
+    setPendingPicker(null);
+  }, [pendingPicker, harnessSlotOffered, permissionSlotOffered, bumpPicker]);
   useStopResponsePaletteCommand({
     conversationId: composerSessionId,
     working: isWorking,
@@ -2811,7 +2882,7 @@ function ComposerImpl(
   // exists and the gear isn't disabled (not read-only, unreachable, or busy).
   const modelPickerHotkeyEnabled =
     showModels && codexModelOptions.length > 0 && !isReadOnly && !unreachable && !configBusy;
-  useModelPickerHotkey(() => setPickerOpenNonce((n) => n + 1), modelPickerHotkeyEnabled);
+  useModelPickerHotkey(() => openPicker("harness"), modelPickerHotkeyEnabled);
   const hydratedComposerContext = useMemo(
     () => composerContextFromLabels(composerSession?.labels),
     [composerSession?.labels],
@@ -2824,12 +2895,12 @@ function ComposerImpl(
       : undefined;
   // Live workspace/branch/PR status for the workspace bar (lane-3 shared hook):
   // the branch comes from the host's `git worktree list`, never a PR head.
-  const composerGit = useComposerGitStatus({
+  const composerGitArgs = {
     sessionId: composerSessionId,
     hostId: composerSession?.hostId ?? null,
     workspace: composerWorkspace ?? null,
     creationBranch: composerSession?.gitBranch ?? composerBranch ?? null,
-  });
+  };
   const composerQueuedMessages = queuedMessages.filter(
     (message) => message.conversationId === conversationId,
   );
@@ -2838,18 +2909,19 @@ function ComposerImpl(
   const composerTokensUsed = useChatStore((s) => s.tokensUsed);
   const openGithubTab = useOpenGithubTab();
   const tabsSidebar = useTabsSidebar();
-  const lonePrUrl =
-    composerGit.prCount === 1 && composerGit.prs.length === 1 ? composerGit.prs[0]!.url : null;
   // The tabs sidebar shows a lone PR in its own tab; the classic panel shows it by itself
   // and keeps the section it was on, so it gets the plain open.
-  const openComposerGithubTab = useMemo(() => {
-    if (!openGithubTab) return null;
-    return (prUrl?: string) => {
+  const openComposerGithubTab = useCallback(
+    (composerGit: ComposerGitStatus, prUrl?: string) => {
+      if (!openGithubTab) return;
+      const lonePrUrl =
+        composerGit.prCount === 1 && composerGit.prs.length === 1 ? composerGit.prs[0]!.url : null;
       const url = prUrl ?? (tabsSidebar ? lonePrUrl : null);
       if (url) openGithubTab(url);
       else openGithubTab();
-    };
-  }, [openGithubTab, tabsSidebar, lonePrUrl]);
+    },
+    [openGithubTab, tabsSidebar],
+  );
   // Devin shares this control but not Claude's vocabulary: its rungs are
   // normal / accept-edits / smart / dangerous, cycled in the TUI.
   let permissionKind: PermissionChipKind = "codex";
@@ -2968,8 +3040,8 @@ function ComposerImpl(
   // header; a session with no host still reconnects from the banner below.
   const offlinePlaceholder =
     isMobile && composerSession?.hostId
-      ? "Session offline — reconnect from the host menu"
-      : "Session offline — reconnect below to continue";
+      ? "Session offline — draft now, reconnect from the host menu to send"
+      : "Session offline — draft now, reconnect below to send";
 
   // Ctrl+Shift+L focuses the composer input from anywhere in the session view.
   // No-op on mobile, where programmatic focus would pop the software keyboard.
@@ -3076,11 +3148,16 @@ function ComposerImpl(
     attachmentsRef.current.replaceFiles(rewindPrefill.files);
   }, [rewindPrefill, conversationId, settledConversationId, replaceText]);
 
-  // An Arca send waits in the queue for the host, so typing reopens; other gates stay.
-  const inputDisabled =
+  // Locked for typing or for sending. An unreachable session only blocks sending, so
+  // its draft stays editable; a host that reconnects on send takes both.
+  const composerLocked =
     ((disabled || (unreachable && !sendReconnectsArca)) && sendDisabledReason === null) ||
     isReadOnly ||
     composerLockedByBtw;
+  const inputDisabled =
+    (disabled && sendDisabledReason === null) || isReadOnly || composerLockedByBtw;
+  const sendBlockedOffline = composerLocked && !inputDisabled;
+  const offlineSendReason = "The session is offline. Reconnect it to send.";
   // A disabled textarea can't take focus, so the focus above is lost while the
   // session starts. Focus it once it enables, unless the user focused something else.
   const inputDisabledRef = useRef(inputDisabled);
@@ -3749,7 +3826,7 @@ function ComposerImpl(
         dirtyRef.current = true;
         setValue("");
         setCommandError(null);
-        setPermissionPickerOpenNonce((n) => n + 1);
+        openPicker("permission");
         return true;
       }
       case "/help": {
@@ -3789,6 +3866,9 @@ function ComposerImpl(
     } else if (sendReconnectsArca) {
       completeMenuSelection(cmd);
       holdCommandForArca();
+    } else if (sendBlockedOffline) {
+      completeMenuSelection(cmd);
+      toast.error(offlineSendReason);
     } else {
       // Execute immediately — no argument needed.
       // /compact clears its draft only after the busy guard accepts it.
@@ -3953,6 +4033,8 @@ function ComposerImpl(
 
   // Mobile reserves the overlay height in the transcript's trailing padding.
   const composerFormRef = useRef<HTMLFormElement>(null);
+  // Whether an input method is composing in the composer, for its popover's Escape.
+  const formComposingRef = useRef(false);
   const measureComposerOverlayRef = useRef<(() => boolean) | null>(null);
   // Auto-grow the textarea from 1 row up to 10 rows, then let it scroll.
   // The onGrowth pin re-locks the transcript bottom in the same task as the
@@ -3985,7 +4067,8 @@ function ComposerImpl(
       measureComposerOverlayRef.current = null;
       surface.style.removeProperty("--session-composer-height");
     };
-  }, [isMobile]);
+    // Showing over a full screen space moves the form to a new node; measure that one.
+  }, [isMobile, portalTarget]);
   // The hook measures on every keystroke, but growth only changes at line
   // wraps: skip the spacer re-measure and transcript pin while the box rests
   // at an unchanged height.
@@ -4042,12 +4125,18 @@ function ComposerImpl(
   });
 
   const replyQuoteInsertedRef = useRef(false);
-  // A quote a gadget queued while this composer couldn't take one (its draft still
+  // A quote a space queued while this composer couldn't take one (its draft still
   // restoring, a Quick Answer open, the host unreachable) is tried again once it can.
   const canTakeQuoteNow = settledConversationId === conversationId && !inputDisabled;
   useEffect(() => {
-    if (canTakeQuoteNow) retryGadgetComposerQuotes();
+    if (canTakeQuoteNow) retrySpaceComposerQuotes();
   }, [canTakeQuoteNow]);
+  // Shown in a full screen space's popover (by Reply or its draft badge), it takes focus; not on
+  // phones, where that would raise the keyboard.
+  useEffect(() => {
+    if (portalTarget === null || isMobileRef.current) return;
+    textareaRef.current?.focus({ preventScroll: true });
+  }, [portalTarget]);
   useImperativeHandle(ref, () => ({
     focus() {
       if (isMobileRef.current || composerLockedByBtw) return;
@@ -4058,7 +4147,7 @@ function ComposerImpl(
       return settledConversationId === conversationId && !composerLockedByBtw;
     },
     appendReplyQuote(text) {
-      const blocked = disabled || isReadOnly || (unreachable && !sendReconnectsArca);
+      const blocked = disabled || isReadOnly;
       if (blocked || composerLockedByBtw || !text.trim()) return false;
       appendQuote(text);
       textareaRef.current = tailTextareaRef.current;
@@ -4148,6 +4237,11 @@ function ComposerImpl(
       hasPendingElicitation
     )
       return;
+    // Offline drafting: Enter and Mod+Enter land here too, so nothing sends until reconnect.
+    if (sendBlockedOffline) {
+      toast.error(offlineSendReason);
+      return;
+    }
     if (highlight.refusal !== null) {
       setCommandError(highlight.refusal);
       return;
@@ -4250,7 +4344,7 @@ function ComposerImpl(
           dirtyRef.current = true;
           setValue("");
           setCommandError(null);
-          setPickerOpenNonce((n) => n + 1);
+          openPicker("harness");
         });
         return;
       }
@@ -4489,6 +4583,12 @@ function ComposerImpl(
       dismissBtwSidechat();
       return;
     }
+    // Over a full screen space, Esc closes the composer's popover; the draft stays.
+    if (e.key === "Escape" && onEscape) {
+      e.preventDefault();
+      onEscape();
+      return;
+    }
     // Esc cancels an in-flight turn. When idle it's a no-op — clearing on
     // Esc destroys typed prompts with no undo (common muscle memory after
     // dismissing autocomplete suggestions).
@@ -4566,10 +4666,34 @@ function ComposerImpl(
     dictation.noteFocus();
   };
 
-  return (
+  const form = (
     <form
       ref={composerFormRef}
       onSubmit={handleSubmit}
+      // Over a full screen space, Escape from any of the composer's own controls closes its
+      // popover; the editor and the composer's menus take Escape first.
+      onCompositionStart={() => {
+        formComposingRef.current = true;
+      }}
+      onCompositionEnd={() => {
+        formComposingRef.current = false;
+      }}
+      onKeyDown={
+        onEscape
+          ? (event) => {
+              if (event.key !== "Escape" || event.defaultPrevented) return;
+              // An Escape that cancels IME composition stays with the input method.
+              if (isImeCompositionKeyEvent(event, formComposingRef.current)) return;
+              if (
+                !(event.target instanceof Node) ||
+                !composerFormRef.current?.contains(event.target)
+              )
+                return;
+              event.preventDefault();
+              onEscape();
+            }
+          : undefined
+      }
       className={cn(
         "chat-composer-form relative px-6 pb-[max(20px,env(safe-area-inset-bottom))]",
         isMobile && "z-20 px-4 pb-[max(16px,env(safe-area-inset-bottom))]",
@@ -4628,49 +4752,56 @@ function ComposerImpl(
             SubagentComposerTray). Truthy (not just non-null) so an empty
             label never peeks a nameless tray. */}
         {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
-        {!isMobile && (
-          <ComposerWorkspaceBar
-            data-testid="composer-workspace-controls"
-            className={cn(
-              hasQueuedComposerMessages &&
-                "rounded-t-none border-t-0 border-border/50 before:pointer-events-none before:absolute before:inset-x-4 before:top-0 before:h-px before:bg-border/50 before:content-['']",
-            )}
-          >
-            <ComposerWorkspaceStatus
-              workspacePath={composerWorkspace ?? null}
-              worktreePath={composerGit.worktreePath}
-              isWorktree={composerGit.isWorktree}
-              branch={composerGit.branch}
-              branchState={composerGit.branchState}
-              creationBranch={composerGit.creationBranch}
-              showWorktree={composerGit.isWorktree === true}
-            />
-            <ComposerPrLink
-              state={composerGit.githubState}
-              prCount={composerGit.prCount}
-              prNumber={composerGit.prNumber}
-              prNumberPrefix={composerGit.prNumberPrefix}
-              prs={composerGit.prs}
-              prStatus={composerGit.prStatus}
-              onOpen={openComposerGithubTab}
-              conversationId={composerSessionId ?? undefined}
-            />
-            <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
-              <div
-                data-testid="composer-task-indicators"
-                className="flex items-center gap-0 empty:hidden"
+        {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
+        <ComposerGitStatusSource {...composerGitArgs}>
+          {(composerGit) =>
+            !isMobile && (
+              <ComposerWorkspaceBar
+                data-testid="composer-workspace-controls"
+                className={cn(
+                  hasQueuedComposerMessages &&
+                    "rounded-t-none border-t-0 border-border/50 before:pointer-events-none before:absolute before:inset-x-4 before:top-0 before:h-px before:bg-border/50 before:content-['']",
+                )}
               >
-                <BackgroundTaskIndicator />
-                <SubagentTaskIndicator conversationId={conversationId} />
-                {goal && <GoalStatusPill goal={goal} onOpen={() => setGoalDialogOpen(true)} />}
-              </div>
-              <ComposerContextRing
-                contextWindow={composerContextWindow}
-                tokensUsed={composerTokensUsed}
-              />
-            </div>
-          </ComposerWorkspaceBar>
-        )}
+                <ComposerWorkspaceStatus
+                  workspacePath={composerWorkspace ?? null}
+                  worktreePath={composerGit.worktreePath}
+                  isWorktree={composerGit.isWorktree}
+                  branch={composerGit.branch}
+                  branchState={composerGit.branchState}
+                  creationBranch={composerGit.creationBranch}
+                  showWorktree={composerGit.isWorktree === true}
+                />
+                <ComposerPrLink
+                  state={composerGit.githubState}
+                  prCount={composerGit.prCount}
+                  prNumber={composerGit.prNumber}
+                  prNumberPrefix={composerGit.prNumberPrefix}
+                  prs={composerGit.prs}
+                  prStatus={composerGit.prStatus}
+                  onOpen={
+                    openGithubTab ? (prUrl) => openComposerGithubTab(composerGit, prUrl) : null
+                  }
+                  conversationId={composerSessionId ?? undefined}
+                />
+                <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
+                  <div
+                    data-testid="composer-task-indicators"
+                    className="flex items-center gap-0 empty:hidden"
+                  >
+                    <BackgroundTaskIndicator />
+                    <SubagentTaskIndicator conversationId={conversationId} />
+                    {goal && <GoalStatusPill goal={goal} onOpen={() => setGoalDialogOpen(true)} />}
+                  </div>
+                  <ComposerContextRing
+                    contextWindow={composerContextWindow}
+                    tokensUsed={composerTokensUsed}
+                  />
+                </div>
+              </ComposerWorkspaceBar>
+            )
+          }
+        </ComposerGitStatusSource>
       </div>
       <ChatComposer
         appearance={isMobile ? "glass" : "default"}
@@ -4726,7 +4857,7 @@ function ComposerImpl(
               ? readOnlyReason
               : isReadOnly
                 ? "You have read-only access to this session"
-                : unreachable && !sendReconnectsArca && sendDisabledReason === null
+                : sendBlockedOffline && sendDisabledReason === null
                   ? offlinePlaceholder
                   : hasPendingElicitation
                     ? "Respond to the pending request above to continue"
@@ -4753,12 +4884,7 @@ function ComposerImpl(
                 quotes={draft.quotes}
                 activeTextId={activeTextId}
                 keyboard={{ submitWithModEnter, preventsKeyboardSubmit }}
-                disabled={
-                  disabled ||
-                  isReadOnly ||
-                  (unreachable && !sendReconnectsArca) ||
-                  composerLockedByBtw
-                }
+                disabled={disabled || isReadOnly || composerLockedByBtw}
                 onGrowth={onViewportShrinkPinScroll}
                 onRemove={(id) => {
                   removeQuote(id);
@@ -4950,7 +5076,11 @@ function ComposerImpl(
                 onOpen={savedWorkflows.refresh}
               />
               {!subAgentLabel && composerSessionId && (
-                <MobileHeaderControlPortal sessionId={composerSessionId} popoverSlot="host">
+                <MobileHeaderControlPortal
+                  sessionId={composerSessionId}
+                  popoverSlot="host"
+                  inPlace={!controlsElsewhere}
+                >
                   <HostBadge
                     sessionId={composerSessionId}
                     appearance={isMobile ? "header" : "composer"}
@@ -4969,6 +5099,7 @@ function ComposerImpl(
                 <SessionControlPortal
                   sessionId={composerSessionId}
                   slot="permission"
+                  inPlace={!controlsElsewhere}
                   offered={composerSessionId !== null}
                 >
                   <ComposerPermissionPicker
@@ -4999,6 +5130,7 @@ function ComposerImpl(
               <MobileHeaderControlPortal
                 sessionId={composerSessionId}
                 popoverSlot={composerSessionId === null ? undefined : "harness"}
+                inPlace={!controlsElsewhere}
               >
                 <div className="flex min-w-0 items-center rounded-lg">
                   <SessionHarnessPicker
@@ -5094,10 +5226,16 @@ function ComposerImpl(
                           : !hasDraft ||
                             disabled ||
                             isReadOnly ||
+                            sendBlockedOffline ||
                             sendDisabledReason !== null ||
                             hasPendingElicitation
                       }
-                      title={showInterruptButton ? undefined : (sendDisabledReason ?? undefined)}
+                      title={
+                        showInterruptButton
+                          ? undefined
+                          : (sendDisabledReason ??
+                            (sendBlockedOffline ? offlineSendReason : undefined))
+                      }
                       label={showInterruptButton ? "Interrupt" : "Send"}
                     />
                   </TooltipTrigger>
@@ -5169,6 +5307,7 @@ function ComposerImpl(
       <ComposerStatusLine />
     </form>
   );
+  return portalTarget ? createPortal(form, portalTarget) : form;
 }
 
 export const Composer = memo(forwardRef(ComposerImpl));

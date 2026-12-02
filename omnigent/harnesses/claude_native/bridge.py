@@ -401,6 +401,9 @@ _COMPOSER_KILL_TO_LINE_START = "\x1b[117;5u"
 _COMPOSER_CLEAR_MAX_ROUNDS = 3
 # Footer rows Claude Code draws under the input box (mode hints, status line).
 _SCROLLED_DRAFT_MAX_FOOTER_ROWS = 4
+# Label Claude Code 2.1.332 puts on the opening rule of a height-capped input box
+# whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───".
+_SCROLLED_BOX_LABEL_RE = re.compile(r"↑ \d+ more")
 # How long to wait for the pasted draft to visibly land in Claude's
 # input box before sending the submit Enter. Claude Code coalesces
 # rapid stdin bursts into a paste, so an Enter sent while the TUI is
@@ -505,8 +508,8 @@ _DETAILED_TRANSCRIPT_SURFACE = "the detailed transcript view"
 _DETAILED_TRANSCRIPT_FOOTER = "showingdetailedtranscript·ctrl+ototoggle·?forshortcuts"
 # What :func:`_occupying_surface` reports when the box is in ``!`` shell mode.
 _SHELL_MODE_SURFACE = "shell mode"
-# What :func:`_occupying_surface` reports when a draft taller than the pane
-# has scrolled the box's glyph row out of view.
+# What :func:`_occupying_surface` reports when a draft taller than the pane or
+# the box's height cap has scrolled the box's glyph row out of view.
 _SCROLLED_DRAFT_SURFACE = "a draft taller than the terminal"
 # Surfaces drawn over the input box advertise their dismissal in the footer
 # ("Esc to cancel", "Esc/Enter/Space to close"), possibly wrapped between words.
@@ -2961,6 +2964,19 @@ def build_hook_settings(
         (
             "mcp__omnigent__sys_scheduled_task_create",
             "mcp__omnigent__sys_scheduled_task_update",
+        )
+    )
+    # A workflow run's timer wakes it with no one watching, so its own journal and
+    # timer calls must not wait on a prompt or classifier; Omnigent policies still apply.
+    allow_rules.extend(
+        f"mcp__omnigent__{name}"
+        for name in (
+            "sys_timer_set",
+            "sys_timer_cancel",
+            "sys_journal_read",
+            "sys_journal_write_plan",
+            "sys_journal_write_status",
+            "sys_journal_write_note",
         )
     )
     permissions["allow"] = allow_rules
@@ -6979,7 +6995,7 @@ def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
 
 def _user_prompt_visible(pane: str) -> bool:
     """Recognize a native decision dialog, excluding text above a mounted composer."""
-    if not pane.strip() or _composer_row(pane) is not None:
+    if not pane.strip() or _composer_row(pane) is not None or _scrolled_box_rows(pane):
         return False
     lines = [line for line in pane.splitlines() if line.strip()]
     rules = [i for i, line in enumerate(lines) if _is_box_rule(line)]
@@ -7263,9 +7279,10 @@ def _restore_occupied_input(
     the web-UI message wins the pane. The exception is a shell-mode box
     holding a typed command, which Escape leaves in shell mode: that command
     is cleared from the box instead (see :func:`_shell_mode_draft`), the way
-    an unsent chat draft is cleared before a paste. So is a draft taller than
-    the pane, which scrolls the box's glyph row out of view
-    (:func:`_scrolled_draft_rows`).
+    an unsent chat draft is cleared before a paste. So is a draft that scrolls
+    the box's glyph row out of view by outgrowing the pane
+    (:func:`_scrolled_draft_rows`) or the box's height cap
+    (:func:`_scrolled_box_rows`).
 
     The detailed transcript view uses Ctrl+O instead of Escape. Toggle it
     once after two matching captures; repeating it could reopen the view.
@@ -7581,8 +7598,9 @@ def _composer_box(pane: str) -> _ComposerBox | None:
     The box is located as in :func:`_composer_row`: its first row is the
     first non-blank one under the opening rule, led by a composer glyph. The
     rows run to the closing rule, or to the bottom of the pane when there is
-    none on screen. A draft taller than the pane is read as well
-    (:func:`_scrolled_draft_rows`), without its first rows.
+    none on screen. A draft taller than the pane (:func:`_scrolled_draft_rows`)
+    or the box (:func:`_scrolled_box_rows`) is read as well, without its first
+    rows.
 
     :param pane: Captured pane text from :func:`_capture_pane`.
     :returns: The box's visible rows and whether both of its rules were on
@@ -7596,6 +7614,9 @@ def _composer_box(pane: str) -> _ComposerBox | None:
         first = _first_non_blank(lines, rules[-2] + 1, rules[-1])
         if first < rules[-1] and lines[first].strip()[:1] in _COMPOSER_MODE_GLYPHS:
             return _ComposerBox(lines[first : rules[-1]], framed=True)
+        scrolled = _scrolled_box_rows(pane)
+        if scrolled is not None:
+            return _ComposerBox(scrolled, framed=False)
     first = _first_non_blank(lines, rules[-1] + 1, len(lines))
     if first < len(lines) and lines[first].strip()[:1] in _COMPOSER_MODE_GLYPHS:
         return _ComposerBox(lines[first:], framed=False)
@@ -7647,6 +7668,28 @@ def _scrolled_draft_rows(lines: list[str], rules: list[int]) -> list[str] | None
     if any(_CLAUDE_PROMPT_GLYPH in line for line in lines):
         return None
     return rows
+
+
+def _scrolled_box_rows(pane: str) -> list[str] | None:
+    """
+    Return the visible rows of a draft taller than the input box, or ``None``.
+
+    Claude Code caps the box's height. A taller draft keeps its end in view,
+    scrolls the glyph row out of the box and labels the opening rule with the
+    hidden row count (:data:`_SCROLLED_BOX_LABEL_RE`).
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: The rows between the box's rules, e.g. ``["  step 9", "  step 10"]``.
+    """
+    lines = pane.splitlines()
+    rules = _composer_frame_rule_indices(lines)
+    if len(rules) < 2:
+        return None
+    label = lines[rules[-2]].strip().strip(_TITLED_RULE_EDGE_GLYPHS).strip()
+    rows = lines[rules[-2] + 1 : rules[-1]]
+    if _SCROLLED_BOX_LABEL_RE.fullmatch(label) and any(row.strip() for row in rows):
+        return rows
+    return None
 
 
 def _clear_composer(socket_path: str, tmux_target: str, *, bridge_dir: Path) -> None:
@@ -7967,7 +8010,9 @@ def _draft_in_input_box(pane: str, needle: str, *, tail_needle: str = "") -> boo
     plus the rows under it down to the closing rule, since a collapsed
     paste can render as a blank ``❯`` with the placeholder one row
     below. Rows above the frame, such as the submitted message's
-    transcript echo, are never read. Without a frame on screen it falls
+    transcript echo, are never read. A draft that has scrolled the glyph
+    row out of the box is read from its visible rows
+    (:func:`_scrolled_box_rows`). Without a frame on screen it falls
     back to the text after the **last** :data:`_CLAUDE_PROMPT_GLYPH` in
     the pane, as before; that row can be an echo or a dialog row. The draft
     counts as visible when that text contains *needle* (small pastes
@@ -7994,6 +8039,8 @@ def _draft_in_input_box(pane: str, needle: str, *, tail_needle: str = "") -> boo
     elif first_row.startswith(_SHELL_MODE_GLYPH):
         tail = "\n".join([first_row[len(_SHELL_MODE_GLYPH) :], *rows[1:]])
         needle = needle.removeprefix(_SHELL_MODE_GLYPH)
+    elif (scrolled := _scrolled_box_rows(pane)) is not None:
+        tail = "\n".join(scrolled)
     else:
         glyph_lines = [line for line in pane.splitlines() if _CLAUDE_PROMPT_GLYPH in line]
         if not glyph_lines:
@@ -8220,7 +8267,12 @@ def _wait_for_claude_prompt_ready(
             bridge_dir is not None
             and remaining > 0
             and (
-                occupying_surface == _DETAILED_TRANSCRIPT_SURFACE
+                occupying_surface
+                in (
+                    _DETAILED_TRANSCRIPT_SURFACE,
+                    _SHELL_MODE_SURFACE,
+                    "the prompt-history search",
+                )
                 or (
                     occupying_surface == _OVERLAY_SURFACE
                     and (_ESCAPE_DISMISS_HINT.search(pane) or _btw_overlay_present(pane))
@@ -8229,7 +8281,7 @@ def _wait_for_claude_prompt_ready(
             and _terminal_dialog_headline(pane) is None
             and not _escape_quits_claude(pane)
         ):
-            # A panel can appear after preflight or an empty startup capture.
+            # A panel or input mode can appear after preflight or a torn capture.
             surface = _restore_occupied_input(
                 socket_path,
                 tmux_target,
@@ -8237,9 +8289,15 @@ def _wait_for_claude_prompt_ready(
                 timeout_s=min(_OCCUPIED_INPUT_DISMISS_TIMEOUT_S, remaining),
             )
             if surface is not None:
+                if surface != _OVERLAY_SURFACE:
+                    raise ClaudeInputBoxOccupied(
+                        f"Claude Code's input box is occupied by {surface}, so nothing was sent. "
+                        "Open the terminal, dismiss it, then retry.",
+                        surface=surface,
+                    )
                 raise ClaudeTerminalDialog(
-                    "A panel is covering Claude Code's input box, so nothing was sent. "
-                    "Open the terminal, dismiss the panel, then retry."
+                    f"Claude Code's input box is occupied by {surface}, so nothing was sent. "
+                    "Open the terminal, dismiss it, then retry."
                 )
             continue
         billing_notice = auto_mode_billing_notice_visible(pane)

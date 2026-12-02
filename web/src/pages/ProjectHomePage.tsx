@@ -81,7 +81,7 @@ export function ProjectHomePage() {
         maxWidthClassName="max-w-none"
         contentClassName="flex h-full"
         // Clears the taller header the project title gets on desktop.
-        extraTop={isMobile ? "0.75rem" : "4rem"}
+        extraTop={isMobile ? "0.75rem" : "calc(3rem - var(--project-board-header-offset, 0px))"}
         extraBottom="0px"
       >
         <ProjectKanbanBoard

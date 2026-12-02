@@ -103,6 +103,12 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import (
+    agent_scope_enabled,
+    require_session_events,
+    require_session_scope,
+    visible_sessions,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -263,6 +269,7 @@ from omnigent.server.routes._sessions.helpers import (
     _set_background_work_running,
     _signal_harness_elicitation_resolved_by_id,
     _stop_session_via_runner,
+    _stop_superseded_loops,
     _stream_live_events,
     _wait_for_runner_client,
     reconcile_orphaned_running_status,
@@ -282,6 +289,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _evaluate_input_policy,
     _evaluate_tool_call_policy,
     _heal_subagent_runner_binding_via_parent,
+    _host_launch_failure_message,
     _is_native_terminal_session,
     _mark_dispatch_in_flight,
     _maybe_relaunch_managed_sandbox,
@@ -340,6 +348,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
@@ -401,6 +410,10 @@ _METADATA_OBSERVATION_EVENT_TYPES = frozenset(
 )
 
 
+# Bounds the side-chat source walk; nested side chats rarely go past a few levels.
+_MAX_SIDE_CHAT_SOURCE_DEPTH = 16
+
+
 def _relaunch_connect_timeout_s(*, acknowledged: bool) -> float:
     """Seconds a relaunch waits for its runner to connect.
 
@@ -438,6 +451,13 @@ def _is_batchable_external_item(event: SessionEventInput) -> bool:
         and item_data.get("kind") == "input"
     )
     return item_type != "slash_command" and not is_user_message and not is_shell_input
+
+
+def _rejected_reply(item_id: str, reason: str) -> dict[str, Any]:
+    """The accepted reply for a message consumed into a turn that failed before any harness
+    ran: it is queued, with its item, and ``rejected`` with the reason, so a sender that
+    needs the prompt to run (the composer's /loop first run) doesn't count it as sent."""
+    return {"queued": True, "item_id": item_id, "rejected": True, "reason": reason}
 
 
 def _event_body_too_large() -> HTTPException:
@@ -762,6 +782,7 @@ async def _resume_codex_side_chat(
             return conv
     runner_client, conv = await _recover_side_chat_runner_via_source(
         conv,
+        request=request,
         app_state=request.app.state,
         conversation_store=conversation_store,
         runner_router=runner_router,
@@ -787,6 +808,7 @@ async def _resume_codex_side_chat(
     # Parent initialization can advance its runner generation.
     runner_client, conv = await _recover_side_chat_runner_via_source(
         conv,
+        request=request,
         app_state=request.app.state,
         conversation_store=conversation_store,
         runner_router=runner_router,
@@ -851,6 +873,7 @@ async def _recover_retry_session(
     permission_store: PermissionStore | None,
 ) -> dict[str, bool | str]:
     """Recover runner/terminal readiness without creating transcript input."""
+    await require_session_scope(request, session_id)
     conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     if conv is None:
         raise _session_not_found()
@@ -874,6 +897,7 @@ async def _recover_retry_session(
         if runner_client is None:
             runner_client, conv = await _recover_side_chat_runner_via_source(
                 conv,
+                request=request,
                 app_state=request.app.state,
                 conversation_store=conversation_store,
                 runner_router=runner_router,
@@ -1215,18 +1239,22 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
+        if isinstance(body, list):
+            if not body:
+                raise OmnigentError(
+                    "session event batch must not be empty",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if len(body) > MAX_SESSION_EVENT_BATCH_EVENTS:
+                raise OmnigentError(
+                    "session event batch exceeds the 100-event limit",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+        await require_session_events(
+            request, session_id, body if isinstance(body, list) else [body]
+        )
         with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
-                if not body:
-                    raise OmnigentError(
-                        "session event batch must not be empty",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
-                if len(body) > MAX_SESSION_EVENT_BATCH_EVENTS:
-                    raise OmnigentError(
-                        "session event batch exceeds the 100-event limit",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
                 # A sub-agent transcript arrives as one array of up to 100 items with a
                 # 10 s client timeout, and persisting it per entry on a store with
                 # per-append overhead outlasts that. Each run of batchable entries is
@@ -1244,6 +1272,7 @@ def register_events_routes(
                                     in_flight=in_flight
                                     if event.type in _IN_FLIGHT_EVENT_TYPES
                                     else None,
+                                    scope_checked=True,
                                 )
                             )
                         continue
@@ -1259,6 +1288,7 @@ def register_events_routes(
                 session_id,
                 body,
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
+                scope_checked=True,
             )
 
     router.include_router(event_router)
@@ -1374,27 +1404,72 @@ def register_events_routes(
                 extra={"session_id": session_id},
             )
 
-    async def _store_reported_pull_requests(session_id: str, body: SessionEventInput) -> None:
-        """Merge the PRs a runner discovered; the runner retries until this succeeds."""
+    async def _editable_side_chat_sources(user_id: str | None, conv: Conversation) -> list[str]:
+        """Return the sessions a side chat was forked from, nearest first.
+
+        Stops at the first source the reporter cannot edit, since a side chat
+        needs only read access to its source.
+        """
+        sources: list[str] = []
+        visited = {conv.id}
+        current = conv
+        while len(sources) < _MAX_SIDE_CHAT_SOURCE_DEPTH:
+            labels = current.labels or {}
+            source_id = labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+            if labels.get(SIDE_CHAT_LABEL_KEY) != "1" or not source_id or source_id in visited:
+                break
+            visited.add(source_id)
+            try:
+                access = await _require_access_and_level(
+                    user_id, source_id, LEVEL_EDIT, permission_store, conversation_store
+                )
+            except OmnigentError:
+                break
+            source = access.conversation or await asyncio.to_thread(
+                conversation_store.get_conversation, source_id
+            )
+            if source is None:
+                break
+            sources.append(source_id)
+            current = source
+        return sources
+
+    async def _store_reported_pull_requests(
+        request: Any,
+        session_id: str,
+        conv: Conversation,
+        user_id: str | None,
+        body: SessionEventInput,
+    ) -> None:
+        """Merge the PRs a runner discovered; the runner retries until this succeeds.
+
+        A side chat's PRs are also linked to the sessions it was forked from.
+        """
         if pull_request_store is None:
             return
         reports = server_prs.parse_reports(body.data.get("prs"))
         if not reports:
             return
-        try:
-            await asyncio.to_thread(pull_request_store.apply_report, session_id, reports)
-        except UnreadablePullRequestsError:  # Retrying cannot help.
-            _logger.warning(
-                "Ignoring reported pull requests for an unreadable document",
-                exc_info=True,
-                extra={"session_id": session_id},
-            )
+        targets = [session_id, *await _editable_side_chat_sources(user_id, conv)]
+        for target_id in targets:
+            await require_session_scope(request, target_id)
+        for target_id in targets:
+            try:
+                await asyncio.to_thread(pull_request_store.apply_report, target_id, reports)
+            except UnreadablePullRequestsError:  # Retrying cannot help.
+                _logger.warning(
+                    "Ignoring reported pull requests for an unreadable document",
+                    exc_info=True,
+                    extra={"session_id": target_id},
+                )
 
     async def _post_event_impl(
         request: Request | _RunnerEventContext | StartupInputContext,
         session_id: str,
         body: SessionEventInput,
         in_flight: contextlib.ExitStack | None = None,
+        *,
+        scope_checked: bool = False,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1500,6 +1575,8 @@ def register_events_routes(
                 _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
             ),
         )
+        if not scope_checked:
+            await require_session_events(request, session_id, [body])
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
@@ -2743,6 +2820,8 @@ def register_events_routes(
                     "data.target_conversation_id",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            # The native move already happened; loop cleanup must not prevent its redirect.
+            await _stop_superseded_loops(session_id, conversation_store)
             _publish_session_superseded(session_id, target_conversation_id.strip())
             return {"queued": False}
         if body.type == _EXTERNAL_BTW_SIDECHAT_TYPE:
@@ -3226,7 +3305,7 @@ def register_events_routes(
             _publish_mcp_startup(session_id, mcp_servers)
             return {"queued": False}
         if body.type == _EXTERNAL_PULL_REQUESTS_TYPE:
-            await _store_reported_pull_requests(session_id, body)
+            await _store_reported_pull_requests(request, session_id, conv, user_id, body)
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_USAGE_TYPE:
             # Persist the harness-reported cumulative usage so the
@@ -3481,6 +3560,7 @@ def register_events_routes(
             try:
                 runner_client, conv = await _recover_side_chat_runner_via_source(
                     conv,
+                    request=request,
                     app_state=request.app.state,
                     conversation_store=conversation_store,
                     runner_router=runner_router,
@@ -3509,7 +3589,7 @@ def register_events_routes(
                     created_by=created_by,
                     host_error_code=refusal_code,
                 )
-                return {"queued": True, "item_id": item_id}
+                return _rejected_reply(item_id, str(exc))
             if runner_client is not None:
                 # The source's runner has never initialized this side chat.
                 _runner_needs_session_init = True
@@ -3698,7 +3778,9 @@ def register_events_routes(
                             created_by=created_by,
                             host_error_code=host_error_code,
                         )
-                        return {"queued": True, "item_id": item_id}
+                        return _rejected_reply(
+                            item_id, _host_launch_failure_message(host_error, host_error_code)
+                        )
                     relaunched_runner_id = launch_attempt.runner_id
                     relaunched_launch_acknowledged = launch_attempt.acknowledged
                     if launch_attempt.error or launch_attempt.error_code:
@@ -3872,7 +3954,7 @@ def register_events_routes(
                     runner_router,
                     created_by=created_by,
                 )
-                return {"queued": True, "item_id": item_id}
+                return _rejected_reply(item_id, offline_error.message)
             # Raise so the Omnigent server doesn't persist an item the
             # harness will never see. Other event paths (interrupt,
             # approval) are best-effort and silently skip when no
@@ -4202,6 +4284,9 @@ def register_events_routes(
         # stability) and relies on stableKey + FIFO instead.
         if dispatch.pending_id is not None:
             response["pending_id"] = dispatch.pending_id
+        if dispatch.rejected is not None:
+            assert dispatch.item_id is not None  # the consumed message
+            return {**response, **_rejected_reply(dispatch.item_id, dispatch.rejected)}
         return response
 
     if register_startup_dispatch is not None:
@@ -4321,8 +4406,9 @@ def register_events_routes(
                     order="desc",
                     sort_by="created_at",
                 )
+                visible = await visible_sessions(request, page.data)
                 summaries = await _child_session_summaries_from_conversations(
-                    page.data,
+                    visible,
                     session_id,
                     conversation_store,
                 )
@@ -4471,6 +4557,10 @@ def register_events_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        if agent_scope_enabled(request):
+            await asyncio.to_thread(
+                request.app.state.agent_session_scope.require_subtree, request, session_id
+            )
         # Capture relay IDs before subtree deletion removes parent links.
         descendant_ids = await _best_effort_stop(session_id, conversation_store, runner_router)
         # Runner-side resource cleanup is best-effort: if the bound

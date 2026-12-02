@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { validateHeaderName, validateHeaderValue } from "node:http";
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
@@ -52,6 +53,8 @@ const { target: OMNIGENT_URL, orgId: ORG_ID } = resolveTarget(
 );
 // Mint tokens from this Databricks CLI profile instead of matching by host.
 const DATABRICKS_PROFILE = process.env.OMNIGENT_DATABRICKS_PROFILE || undefined;
+const devTlsCert = process.env.OMNIGENT_DEV_TLS_CERT;
+const devTlsKey = process.env.OMNIGENT_DEV_TLS_KEY;
 
 let cliToken: { value: string | null; expiresAt: number } = { value: null, expiresAt: 0 };
 let refreshAt = 0;
@@ -382,6 +385,12 @@ export default defineConfig(({ command, mode }) => ({
     },
   },
   server: {
+    // Set by `omnidev ui --https`. Vite 8 serves HTTP/2 whenever https is set, proxy included
+    // (resolveHttpServer ignores the proxy; the "downgrades to TLS" note in its d.ts is stale).
+    https:
+      command === "serve" && devTlsCert && devTlsKey
+        ? { cert: readFileSync(devTlsCert), key: readFileSync(devTlsKey) }
+        : undefined,
     proxy: createProxyConfig(OMNIGENT_URL, useAuth),
   },
   build: {

@@ -1155,6 +1155,44 @@ def test_get_host_returns_none_for_unknown(
     assert host_store.get_host("aababcc3941edb738172734a9ab7bb8c") is None
 
 
+_LIVE_HOST = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+_TOMBSTONED_HOST = "b1b2c3d4e5f60718293a4b5c6d7e8f90"
+_FRESH_HOST = "c1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+
+@pytest.mark.parametrize(
+    ("host_id", "user_id", "name", "taken"),
+    [
+        pytest.param(_LIVE_HOST, "bob@example.com", "fresh", True, id="host-id-held"),
+        pytest.param(_TOMBSTONED_HOST, "bob@example.com", "fresh", True, id="tombstoned-host-id"),
+        pytest.param(_FRESH_HOST, "alice@example.com", "laptop", True, id="owner-name-held"),
+        pytest.param(_FRESH_HOST, "alice@example.com", "retired", True, id="tombstoned-name"),
+        pytest.param(_LIVE_HOST, "alice@example.com", "laptop", True, id="both-keys-one-row"),
+        pytest.param(_FRESH_HOST, "bob@example.com", "laptop", False, id="name-of-other-owner"),
+        pytest.param(_FRESH_HOST, "alice@example.com", "fresh", False, id="neither-key"),
+    ],
+)
+def test_host_identity_taken(
+    host_store: HostStore, db_uri: str, host_id: str, user_id: str, name: str, taken: bool
+) -> None:
+    """Either key counts, including a tombstoned row's, and only in the caller's workspace."""
+    host_store.upsert_on_connect(host_id=_LIVE_HOST, name="laptop", user_id="alice@example.com")
+    host_store.upsert_on_connect(
+        host_id=_TOMBSTONED_HOST, name="retired", user_id="alice@example.com"
+    )
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id == _TOMBSTONED_HOST)
+            .values(deleted_at=now_epoch())
+        )
+        session.commit()
+
+    assert host_store.host_identity_taken(host_id=host_id, user_id=user_id, name=name) is taken
+    with workspace_scope(current_workspace_id() + 1):
+        assert host_store.host_identity_taken(host_id=host_id, user_id=user_id, name=name) is False
+
+
 def test_upsert_replaces_host_id_on_owner_name_conflict(
     host_store: HostStore,
 ) -> None:
