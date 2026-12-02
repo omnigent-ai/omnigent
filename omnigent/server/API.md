@@ -1186,12 +1186,17 @@ Request body matches `SessionEventInput`:
 {"queued": false}                           # "interrupt" and status/control bypasses
 {"queued": false, "item_id": "item_..."}    # "external_conversation_item"
 {"queued": true, "pending_id": "pending_..."} # native-terminal "message" (see below)
+{"queued": false, "rejected": true, "reason": "..."} # definitive native launch failure
 [{"queued": false, "item_id": "item_..."}, ...] # top-level event array
 
 400 Bad Request — unknown `type`, or `data` fails the per-type schema
 404 Not Found — no session with that id
 422 Unprocessable Entity — request body fails Pydantic validation
 ```
+
+**Definitive native launch failures** retain HTTP 202 and return `rejected: true`
+with a `reason`. The input was consumed as a failed turn; it is not queued for
+later delivery. Clients can report the failure and cancel associated future work.
 
 **Native-terminal `message` events return `pending_id`.** On
 claude-native / codex-native sessions a web-composer `message` is NOT

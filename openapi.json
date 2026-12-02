@@ -8479,6 +8479,16 @@
             "title": "Session List Scoped Archives",
             "type": "boolean"
           },
+          "session_loop_creation": {
+            "default": false,
+            "title": "Session Loop Creation",
+            "type": "boolean"
+          },
+          "session_loops": {
+            "default": false,
+            "title": "Session Loops",
+            "type": "boolean"
+          },
           "session_message_max_chars": {
             "default": 32000,
             "format": "int64",

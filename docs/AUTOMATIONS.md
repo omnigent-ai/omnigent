@@ -117,13 +117,36 @@ A worker's first message starts with your instructions, then gives the item's te
 
 **Timers.** `sys_timer_set` (every agent has it, including Claude Code, Codex and Pi sessions, unless its spec sets `timers: false`; Claude Code runs it and `sys_timer_cancel` without its own permission prompt) wakes the calling session once after `seconds`, or every `seconds` with `repeat: true`, and returns a `timer_id` that `sys_timer_cancel` takes. Each firing sends the session the hidden message `[System: timer <timer_id> fired]` (plus `note: '<note>'` when one was given), which starts or steers a turn like a user message but stays out of the transcript view, so the agent works on in its own context. A timer of 2 minutes or more in a top-level session is saved on the server as one hidden scheduled task, `kind: "timer"`, whose ID is the `timer_id`: it survives runner exits, idle shutdowns and server restarts, and an idle runner is woken or relaunched the way a message would wake it. Any other timer stays in the session's runner, as before: one under 2 minutes, one in a sub-agent's session or a side chat (which run on another session's runner), and any timer on a server that doesn't save timers. The tool's result then says `durable: false`, with a warning that the timer is lost if the runner stops or restarts before it fires, and that a firing is skipped if the server can't be reached at that moment; until it fires, it keeps the runner from shutting down when idle. Saved timers use whole seconds: the first firing falls on the first whole second at least `seconds` from the call, so it is never early, and a repeating timer then fires every `seconds` rounded up to a whole second. A saved timer's firing can come up to one scheduler poll (15 seconds by default) late. Firings that come due while the server is down are not replayed one by one: a timer that came due fires once when the server is back, however many ticks it missed, and a repeating timer then goes on from its next tick. A tick that lands while the session is busy joins its turn, as a message would. Cancelling stops every later firing; a saved timer's firing already on its way may still arrive. A timer wakes the session in whatever permission mode the session is in. An archived session, or one closed to new messages, can't take saved timers, and a timer whose session was deleted, archived or closed, or whose owner can no longer send to it, stops at its next firing without waking anything. Each wake of a saved timer also meets the session's input policies, as a message does: a policy that denies it, or one that asks for approval (no one is there to approve a timer's wake), drops that firing, and the session shows the denial. If the session's runner can't be reached or woken (its host is offline, say), or the runner declines the wake, that firing fails and is not retried; a repeating timer tries again at its next tick. A saved firing is also lost if the server stops, or a read fails, after the firing was claimed and before it was sent; for a one-shot timer, that is its only firing. If the session has switched to another host since the timer was saved, the firing goes back unsent to the replica that owns that host, which sends it at its next poll; on a server with several replicas, a continued automation's firings still fail in that case. A saved timer keeps only its newest run, and a one-shot timer is removed once its firing is decided. Saving timers is off by default. It needs the database scheduler and the `session_timers` release feature (`OMNIGENT_FEATURES=session_timers`); the server advertises `session_timers` in `/v1/info`, and without it timers stay in the runner.
 
+**Recurring prompt access.** Each session has one replaceable recurring prompt
+slot. Any session editor can create or replace it, or stop it with
+`DELETE /v1/sessions/<session_id>/timers?origin=loop`. A replacement runs as its
+creator. Cancellation by timer ID remains available for cleanup of a specific
+failed submission, without stopping a newer replacement. Ordinary agent timers
+retain their existing permissions. Cancellation remains available when loop
+creation is disabled. Accepted session-move reports use existing permissions and
+attempt cleanup of the source session's recurring prompt.
+
+**Loop tradeoffs.** `/loop` is a non-critical convenience feature. Extra complexity and ongoing overhead are not worth handling rare interruptions. Successfully armed loops survive restarts, with these limits:
+
+| Accepted limitation | Complexity and overhead avoided |
+| --- | --- |
+| Interrupted setup may need stop/re-arm; an unnamed paused timer may need manual cleanup. | An operation journal, recovery and cleanup workers, and client polling. |
+| Failed replacement or a refused first prompt does not restore the previous loop. | Rollback across timer storage and prompt delivery. |
+| An in-flight prompt may arrive after stop or during a session move. | Coordinated cancellation with the scheduler and runner. |
+| Failed occurrences are not individually retried. | Retry queues and delivery deduplication. |
+| Clear/rewind completes even if loop cleanup fails; stop a surviving loop in the old session. | Persistent move phases, loop rollback, and cleanup failures blocking clear/rewind. |
+| Successful cleanup permanently disables recurring prompts on the source session, even if resumed. The successor starts with an empty slot. | Move reversal tracking and automatic restoration of old schedules. |
+| A native move notification can be lost after bounded retries or bridge restart. | A persistent notification outbox and replay worker. |
+
+Clear/rewind still attempts one best-effort cleanup write after successful placement, including in sessions without loops. Cleanup errors are logged and do not fail the command.
+
 **Rolling timers out and back.** An older server can't read a timer row (a `scheduled_tasks` row with `kind = 3`): its due-task scan and its Automations list fail on one. Roll out in this order:
 
 1. Run the timer-kind migration (`bf30d7cbda61`) on the database. Servers already running keep working against it, but, as after any migration, a build from before it won't start against the migrated database.
 2. Deploy a release that reads timers to every server sharing the database, with `session_timers` off.
 3. Turn `session_timers` on.
 
-Turning `session_timers` off stops saving new timers, which then stay in the runner, but not existing ones: they keep firing and can still be cancelled. Before moving any server to a release that can't read timers:
+Turning `session_timers` off stops saving new timers, which then stay in the runner, but not existing ones: they keep firing and can still be cancelled. Enable the separate `session_loops` feature only after every scheduler sharing the database understands loop messages. Turning it off refuses new loops. Existing loops can still be cancelled through the timer endpoint. Drain them before rolling back to a scheduler that treats their prompts as hidden wakes. Before moving any server to a release that can't read timers:
 
 1. Turn the feature off.
 2. Cancel the repeating timers, with `sys_timer_cancel` or `DELETE /v1/sessions/<session_id>/timers/<timer_id>`. Their owners can list them with `GET /v1/scheduled-tasks?kind=all`.
