@@ -328,23 +328,28 @@ async def test_a_requests_own_launch_args_are_refused_for_roles(
     assert "launch args" in response.text
 
 
-async def test_a_failed_binding_doesnt_fail_the_create(
+async def test_a_failed_binding_cleans_up_before_the_next_identity_start(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    attempted = []
 
-    def broken(*_args: Any, **_kwargs: Any) -> bool:
+    def broken(self, project_id, identity_id, session_id, **kwargs):
+        attempted.append(session_id)
         raise SQLAlchemyError("database unavailable")
 
-    monkeypatch.setattr(SqlAlchemyProjectIdentityStore, "set_active_session", broken)
-    response = await client.post(
-        "/v1/sessions",
-        json={"project_id": project_id, "project_identity_id": identity_id},
-        headers=HEADERS,
-    )
-    assert response.status_code == 201, response.text
-    assert response.json()["labels"][PROJECT_IDENTITY_LABEL_KEY] == identity_id
+    with monkeypatch.context() as patch:
+        patch.setattr(SqlAlchemyProjectIdentityStore, "set_active_session", broken)
+        with pytest.raises(SQLAlchemyError, match="database unavailable"):
+            await _start(client, project_id, identity_id)
+    assert len(attempted) == 1
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(attempted[0]) is None
+    started = await _start(client, project_id, identity_id)
+    assert started.status_code == 200, started.text
+    resumed = await _start(client, project_id, identity_id)
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["session_id"] == started.json()["session_id"]
 
 
 def _start(

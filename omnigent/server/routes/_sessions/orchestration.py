@@ -14157,25 +14157,18 @@ async def _create_session_from_existing_agent(
             if project_identity_id is not None and project_id is not None and factory is not None:
                 # The newest session started as an identity is the one working as it,
                 # unless another start bound one after this one read the identity.
-                try:
-                    bound = await asyncio.to_thread(
-                        factory.identities.set_active_session,
-                        project_id,
-                        project_identity_id,
-                        conv.id,
-                        expected=project_resolution.project_identity_active_session_id,
+                bound = await asyncio.to_thread(
+                    factory.identities.set_active_session,
+                    project_id,
+                    project_identity_id,
+                    conv.id,
+                    expected=project_resolution.project_identity_active_session_id,
+                )
+                if not bound:
+                    identity = await asyncio.to_thread(
+                        factory.identities.get_identity, project_id, project_identity_id
                     )
-                    if not bound:
-                        identity = await asyncio.to_thread(
-                            factory.identities.get_identity, project_id, project_identity_id
-                        )
-                        taken_by = identity.active_session_id if identity is not None else None
-                except SQLAlchemyError:
-                    _logger.warning(
-                        "Couldn't record session %s as its identity's active session",
-                        conv.id,
-                        exc_info=True,
-                    )
+                    taken_by = identity.active_session_id if identity is not None else None
     except NameAlreadyExistsError as exc:
         await remove_created_worktree()
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
