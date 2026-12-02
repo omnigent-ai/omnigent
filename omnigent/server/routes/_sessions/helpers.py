@@ -11834,9 +11834,12 @@ def _reject_server_reserved_label_seed(
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
-    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    )
 
-    if PROJECT_IDENTITY_LABEL_KEY in labels:
+    if PROJECT_IDENTITY_LABEL_KEY in labels or PROJECT_IDENTITY_PENDING_LABEL_KEY in labels:
         raise OmnigentError(
             "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
         )

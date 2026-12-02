@@ -100,6 +100,7 @@ async def start_identity_session(
                 session_id = started.id
         else:
             session_id = live.id
+    await factory.wait_identity_session_ready(session_id)
     return {
         "object": "project.identity.session",
         "identity_id": api_identity_id(identity.id),

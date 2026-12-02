@@ -38,6 +38,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -237,12 +238,15 @@ async def test_a_project_without_factory_refuses_an_identity_session_without_a_f
     assert plain.status_code == 201, plain.text
 
 
-async def test_clients_cant_set_the_identity_label(client_for: Any, db_uri: str) -> None:
+@pytest.mark.parametrize("label", [PROJECT_IDENTITY_LABEL_KEY, PROJECT_IDENTITY_PENDING_LABEL_KEY])
+async def test_clients_cant_set_the_identity_label(
+    client_for: Any, db_uri: str, label: str
+) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     seeded = await client.post(
         "/v1/sessions",
-        json={"project_id": project_id, "labels": {PROJECT_IDENTITY_LABEL_KEY: identity_id}},
+        json={"project_id": project_id, "labels": {label: identity_id}},
         headers=HEADERS,
     )
     assert seeded.status_code == 400
@@ -250,7 +254,7 @@ async def test_clients_cant_set_the_identity_label(client_for: Any, db_uri: str)
     assert created.status_code == 201, created.text
     patched = await client.patch(
         f"/v1/sessions/{created.json()['id']}",
-        json={"labels": {PROJECT_IDENTITY_LABEL_KEY: identity_id}},
+        json={"labels": {label: identity_id}},
         headers=HEADERS,
     )
     assert patched.status_code == 400
@@ -760,8 +764,14 @@ async def test_a_start_that_finds_the_identity_working_only_at_create_resumes_it
 
 @pytest.mark.parametrize(
     "delete_fails,race_kind",
-    [(False, "history"), (True, "history"), (False, "input"), (False, "identity")],
-    ids=["deleted", "archived", "durable-input", "identity-result"],
+    [
+        (False, "history"),
+        (True, "history"),
+        (False, "input"),
+        (False, "identity"),
+        (False, "winner-failure"),
+    ],
+    ids=["deleted", "archived", "durable-input", "identity-result", "winner-failure"],
 )
 async def test_two_servers_racing_to_start_an_identity_keep_one_session(
     client_for: Any,
@@ -797,6 +807,24 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         return result
 
     monkeypatch.setattr(SqlAlchemyProjectIdentityStore, "set_active_session", bind_winner_first)
+    if race_kind == "winner-failure":
+        redirecting = threading.Event()
+        wait_ready = FactoryRuntime.wait_identity_session_ready
+        grant = SqlAlchemyPermissionStore.grant
+
+        async def observe_redirect(self, session_id):
+            redirecting.set()
+            return await wait_ready(self, session_id)
+
+        def fail_winner_grant(self, user_id, session_id, *args, **kwargs):
+            session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+            if session is not None and session.title == "race-winner":
+                assert redirecting.wait(10)
+                raise OmnigentError("Owner grant failed", code=ErrorCode.CONFLICT)
+            return grant(self, user_id, session_id, *args, **kwargs)
+
+        monkeypatch.setattr(FactoryRuntime, "wait_identity_session_ready", observe_redirect)
+        monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", fail_winner_grant)
     made: list[str] = []
     create = SqlAlchemyConversationStore.create_conversation
 
@@ -844,6 +872,24 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         ),
         losing,
     )
+    if race_kind == "winner-failure":
+        assert [response.status_code for response in responses] == [409, 409]
+        conversations = SqlAlchemyConversationStore(db_uri)
+        assert all(conversations.get_conversation(session_id) is None for session_id in made)
+        monkeypatch.setattr(FactoryRuntime, "identity_session_fields", read)
+        monkeypatch.setattr(SqlAlchemyProjectIdentityStore, "set_active_session", bind)
+        monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", grant)
+        retried = await second.post("/v1/sessions", json=losing_body, headers=HEADERS)
+        assert retried.status_code == 201, retried.text
+        texts = [
+            block["text"]
+            for item in conversations.list_items(retried.json()["id"]).data
+            if isinstance(item.data, MessageData)
+            for block in item.data.content
+            if isinstance(block, dict) and "text" in block
+        ]
+        assert texts == ["From the second"]
+        return
     assert [response.status_code for response in responses] == [
         201,
         200 if race_kind == "identity" else 201,

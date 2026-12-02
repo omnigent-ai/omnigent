@@ -462,6 +462,7 @@ from omnigent.stores.conversation_store import (
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -14054,6 +14055,7 @@ async def _create_session_from_existing_agent(
     initial_labels[CLIENT_SURFACE_LABEL_KEY] = client_surface
     if project_identity_id is not None:
         initial_labels[PROJECT_IDENTITY_LABEL_KEY] = project_identity_id
+        initial_labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] = "1"
     if created_by_session_id is not None:
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = created_by_session_id
     if launched_by_scheduled_task_id is not None:
@@ -14424,6 +14426,8 @@ async def _create_session_from_existing_agent(
                     pending_background_title.schedule(expected_seed_title=target.title)
 
     if taken_by is not None and taken_by != conv.id:
+        assert factory is not None
+        winner = await factory.wait_identity_session_ready(taken_by)
         # Another start won. This session has had no turn, grant or runner, so it goes;
         # the winner gets this request's input.
         try:
@@ -14435,8 +14439,7 @@ async def _create_session_from_existing_agent(
                 exc_info=True,
             )
             await asyncio.to_thread(conversation_store.update_conversation, conv.id, archived=True)
-        winner = await asyncio.to_thread(conversation_store.get_conversation, taken_by)
-        if winner is not None and body.initial_items:
+        if body.initial_items:
             await deliver_initial_items(winner, body.initial_items)
         raise IdentitySessionTaken(taken_by)
 

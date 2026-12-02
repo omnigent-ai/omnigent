@@ -318,6 +318,7 @@ from omnigent.stores.conversation_store import (
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -2184,6 +2185,13 @@ def register_core_routes(
                         host_registry=getattr(request.app.state, "host_registry", None),
                     )
                 await _accept_initial_input(request, resp.id, body.initial_input, user_id)
+                if conv is not None and PROJECT_IDENTITY_PENDING_LABEL_KEY in conv.labels:
+                    await to_thread_joined(
+                        conversation_store.delete_label,
+                        resp.id,
+                        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                    )
+                    resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
             # Managed host: schedule a BACKGROUND sandbox provision bound
             # to this session and return immediately — provisioning takes
             # tens of seconds and must not block the create POST. The
