@@ -77,6 +77,7 @@ from omnigent.host.frames import (
 from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.llms.context_window import resolve_effective_context_window
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
@@ -3713,6 +3714,16 @@ async def _persist_external_conversation_item_unlocked(
                 and match_method != "fifo_fallback"
             ):
                 item = item.model_copy(update={"created_by": drained.created_by})
+            # A text match also keeps what sent the message, e.g. a /loop run's origin.
+            if (
+                drained.origin is not None
+                and isinstance(item.data, MessageData)
+                and item.data.origin is None
+                and match_method != "fifo_fallback"
+            ):
+                item = item.model_copy(
+                    update={"data": item.data.model_copy(update={"origin": drained.origin})}
+                )
             # A web client that sends stable_id gets store-level idempotency:
             # use it directly as the item id so the append is a no-op on retry.
             # source_id from the forwarder takes precedence when both are set.
@@ -4279,7 +4290,9 @@ async def _settle_undelivered_native_input(
     item = NewConversationItem(
         type="message",
         response_id=response_id or generate_task_id(),
-        data=MessageData(role="user", content=drained.content, user_authored=True),
+        data=MessageData(
+            role="user", content=drained.content, user_authored=True, origin=drained.origin
+        ),
         created_by=drained.created_by,
         stable_id=drained.stable_id
         or uuid.uuid5(
@@ -4473,7 +4486,9 @@ def _build_skipped_native_items(
             NewConversationItem(
                 type="message",
                 response_id=turn_id,
-                data=MessageData(role="user", content=skipped.content, user_authored=True),
+                data=MessageData(
+                    role="user", content=skipped.content, user_authored=True, origin=skipped.origin
+                ),
                 created_by=skipped.created_by,
                 stable_id=uuid.uuid5(
                     uuid.NAMESPACE_URL,
@@ -9186,7 +9201,7 @@ async def _stamp_routing_decision_label(
     if decision_id is None:
         return
     try:
-        await asyncio.to_thread(
+        await to_thread_joined(
             conversation_store.set_labels,
             session_id,
             {ROUTING_DECISION_LABEL_KEY: decision_id},
@@ -9587,6 +9602,10 @@ async def _dispatch_session_event_to_runner_impl(
         # back on any failure/cancellation so a message the TUI never
         # received doesn't replay as a ghost.
         content = body.data.get("content")
+        # What sent the message when no human typed it (a /loop run), restored onto
+        # the mirror the transcript sends back, as created_by is.
+        raw_origin = body.data.get("origin")
+        message_origin = raw_origin if isinstance(raw_origin, str) else None
         raw_stable_id = body.data.get("stable_id")
         web_stable_id = (
             raw_stable_id
@@ -9659,6 +9678,7 @@ async def _dispatch_session_event_to_runner_impl(
                 created_by=created_by,
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
+                origin=message_origin,
             )
             if queues_message
             else None
@@ -13162,6 +13182,9 @@ async def _create_session_from_existing_agent(
     created_by: Conversation | None = None,
     launched_by_scheduled_task_id: str | None = None,
     mute_launched_session: bool = False,
+    on_persisted: (
+        Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
+    ) = None,
     identity_source_session_id: str | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
@@ -13203,6 +13226,10 @@ async def _create_session_from_existing_agent(
         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
     :param mute_launched_session: Whether that automation's notifications are off, so
         the worker starts muted for ``user_id``.
+    :param on_persisted: Told the inserted session's id, its conversation and a
+        coroutine function removing a worktree made for it, right after the insert.
+        The caller then undoes a create that fails or is cancelled, so this
+        function leaves that cleanup to it.
     :param identity_source_session_id: The verified agent session a server route
         starts a project identity's session for, when it isn't the creator above.
     :returns: The newly created session snapshot, its conversation row, and
@@ -14052,6 +14079,27 @@ async def _create_session_from_existing_agent(
             agent_for_user, agent_store, artifact_store, agent, user_id
         )
 
+    async def remove_created_worktree() -> None:
+        # Gate on created_worktree_path, NOT git_branch: only a worktree Omnigent
+        # created here may be force-removed. An existing worktree bound via
+        # workspace_branch also sets git_branch but is the user's — never destroy it.
+        if (
+            created_worktree_path is not None
+            and body.host_id is not None
+            and git_branch is not None
+        ):
+            await _remove_session_worktree_best_effort(
+                host_id=body.host_id,
+                worktree_path=created_worktree_path,
+                branch=git_branch,
+                # A recreated worktree checked out a pre-existing branch — remove
+                # the directory but keep the user's branch (and its unpushed commits).
+                delete_branch=body.git is None or not body.git.existing_branch,
+                host_registry=getattr(request.app.state, "host_registry", None),
+                reason="create-rollback",
+            )
+
+    persisted: Conversation | None = None
     try:
         # Include spec-seeded defaults before create; overflow must not leave a session.
         encode_session_overrides(
@@ -14084,14 +14132,15 @@ async def _create_session_from_existing_agent(
                 harness_override=harness_override,
                 **snapshot_kwargs,
             )
+            persisted = conv
+            if on_persisted is not None:
+                on_persisted(conv.id, conv, remove_created_worktree)
             if workflow is not None:
-                try:
-                    await initialize_workflow_plan(
-                        conversation_store, conv, workflow, user_id=user_id
-                    )
-                except Exception:
-                    await conversation_store.delete_conversation(conv.id)
-                    raise
+                # Joined like the create's other writes: the journal entry and its marker
+                # land before an undo after a cancellation.
+                await await_joined(
+                    initialize_workflow_plan(conversation_store, conv, workflow, user_id=user_id)
+                )
             if body.sibling_source_id is not None:
                 from omnigent.server.session_families import complete_sibling_creation
 
@@ -14128,46 +14177,28 @@ async def _create_session_from_existing_agent(
                         exc_info=True,
                     )
     except NameAlreadyExistsError as exc:
-        if (
-            created_worktree_path is not None
-            and body.host_id is not None
-            and git_branch is not None
-        ):
-            await _remove_session_worktree_best_effort(
-                host_id=body.host_id,
-                worktree_path=created_worktree_path,
-                branch=git_branch,
-                # A recreated worktree checked out a pre-existing branch —
-                # remove the directory but keep the user's branch (and its
-                # unpushed commits).
-                delete_branch=body.git is None or not body.git.existing_branch,
-                host_registry=getattr(request.app.state, "host_registry", None),
-                reason="create-rollback",
-            )
+        await remove_created_worktree()
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
     except Exception:
+        if persisted is not None and on_persisted is not None:
+            # The caller's undo removes the session and its worktree.
+            raise
+        # A step after the insert failed, so leave no session behind for a retry to
+        # duplicate.
+        if persisted is not None:
+            try:
+                await conversation_store.delete_conversation(persisted.id)
+            except Exception:  # noqa: BLE001 — best effort; the create's own error propagates
+                _logger.warning(
+                    "Failed to delete conversation during failed create: session=%s",
+                    persisted.id,
+                    exc_info=True,
+                )
         # Broad catch is intentional: ANY create_conversation failure
         # (integrity error, name clash, ...) must trigger orphan-worktree
         # cleanup before the error propagates. We re-raise unchanged
-        # below, so nothing is swallowed. Gate on created_worktree_path,
-        # NOT git_branch: only a worktree Omnigent created here may be
-        # force-removed. An existing worktree bound via workspace_branch
-        # also sets git_branch but is the user's — never destroy it.
-        if (
-            created_worktree_path is not None
-            and body.host_id is not None
-            and git_branch is not None
-        ):
-            await _remove_session_worktree_best_effort(
-                host_id=body.host_id,
-                worktree_path=created_worktree_path,
-                branch=git_branch,
-                # Same branch-preservation rule as the NameAlreadyExists
-                # rollback above: never -D a pre-existing branch.
-                delete_branch=body.git is None or not body.git.existing_branch,
-                host_registry=getattr(request.app.state, "host_registry", None),
-                reason="create-rollback",
-            )
+        # below, so nothing is swallowed.
+        await remove_created_worktree()
         raise
 
     # The create request has no conv id in its URL, so the path-based
@@ -14315,7 +14346,8 @@ async def _create_session_from_existing_agent(
                 _build_new_item(item, "seed", created_by=_attribution_user(user_id))
                 for item in items
             ]
-            await asyncio.to_thread(conversation_store.append, target.id, new_items)
+            # Joined, so a create undone after a cancellation deletes these items too.
+            await to_thread_joined(conversation_store.append, target.id, new_items)
         else:
             await _ensure_runner_relay_ready(
                 target.id,
@@ -14333,20 +14365,27 @@ async def _create_session_from_existing_agent(
                     event=item,
                     enabled=background_session_titles_enabled(request.headers),
                 )
-                await _dispatch_session_event_to_runner(
-                    target.id,
-                    target,
-                    item,
-                    conversation_store,
-                    runner_client,
-                    agent_name=agent.name,
-                    file_store=file_store,
-                    artifact_store=artifact_store,
-                    created_by=_attribution_user(user_id),
-                    runner_router=runner_router,
-                    host_store=getattr(request.app.state, "host_store", None),
-                    background_titles_enabled=background_session_titles_enabled(request.headers),
-                    agent_revision=mcp_selection_revision(agent.bundle_location, target.labels),
+                # Joined, so the dispatched item lands before an undo after a cancellation.
+                await await_joined(
+                    _dispatch_session_event_to_runner(
+                        target.id,
+                        target,
+                        item,
+                        conversation_store,
+                        runner_client,
+                        agent_name=agent.name,
+                        file_store=file_store,
+                        artifact_store=artifact_store,
+                        created_by=_attribution_user(user_id),
+                        runner_router=runner_router,
+                        host_store=getattr(request.app.state, "host_store", None),
+                        background_titles_enabled=background_session_titles_enabled(
+                            request.headers
+                        ),
+                        agent_revision=mcp_selection_revision(
+                            agent.bundle_location, target.labels
+                        ),
+                    )
                 )
                 if pending_background_title is not None:
                     pending_background_title.schedule(expected_seed_title=target.title)

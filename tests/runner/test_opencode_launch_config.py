@@ -306,7 +306,7 @@ async def test_cold_boot_agents_md_ends_with_the_session_instructions(
     tmp_path: Path,
     instructions: str | None,
 ) -> None:
-    """The turn path's cold boot writes the session's latest text into AGENTS.md."""
+    """A turn that launches opencode writes the session's latest text into AGENTS.md."""
     from omnigent.runner.native import NativeLaunchContext, _launch_native_terminal
 
     async def _ensure_relay(*args: Any, **kwargs: Any) -> None:
@@ -316,7 +316,7 @@ async def test_cold_boot_agents_md_ends_with_the_session_instructions(
         latest_instructions["conv_launch"] = instructions
     spec = AgentSpec(spec_version=1, name="rules", instructions="Agent rules.")
     with pytest.raises(_StopBeforeBoot):
-        # The cold-boot arm's own call, for a session with no terminal yet.
+        # Launch the way a turn does when the session has no terminal yet.
         await _launch_native_terminal(
             "opencode-native",
             NativeLaunchContext(

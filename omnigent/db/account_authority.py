@@ -86,7 +86,7 @@ def account_registration(created_at: int | None) -> str | None:
 
     A password change or reset rotates the account's generation to revoke its sessions but
     keeps ``created_at``; registering the username again after a deletion sets a later one.
-    So what a registration owns outside the account row (its gadgets) keys on this, not on
+    So what a registration owns outside the account row (its spaces) keys on this, not on
     the generation. ``None`` for identities without one (an SSO-supplied or legacy row).
 
     :param created_at: e.g. ``1767225600``.

@@ -46,7 +46,7 @@ from omnigent.native import native_terminal
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runtime import tool_result_replay as trc
 from omnigent.runtime import workflow
-from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
+from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec import load_omnigent_yaml
 from omnigent.telemetry.request_headers import client_user_agent
 from omnigent.terminals.ws_common import (
@@ -8394,6 +8394,616 @@ def test_clone_claude_transcript_rewrites_session_and_cwd_into_clone_project_dir
     assert source_path.is_file()
 
 
+# ── Side-chat boundary in a cloned transcript ─────────
+
+
+def _clone_side_chat_source_with_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    source_lines: list[str],
+) -> tuple[Path | None, Path]:
+    """Clone *source_lines* as a side chat; return the clone path (or None) and cwd."""
+    projects_dir = tmp_path / ".claude" / "projects"
+    source_workspace = tmp_path / "source repo"
+    source_workspace.mkdir()
+    clone_workspace = tmp_path / "clone worktree"
+    clone_workspace.mkdir()
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    target_uuid = "22222222-2222-2222-2222-222222222222"
+    source_project_dir = projects_dir / claude_native._sanitize_claude_project_name(
+        str(source_workspace.resolve())
+    )
+    source_project_dir.mkdir(parents=True)
+    source_path = source_project_dir / f"{source_uuid}.jsonl"
+    source_path.write_text("\n".join(source_lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+    cloned = claude_native._clone_claude_transcript(
+        source_external_session_id=source_uuid,
+        target_external_session_id=target_uuid,
+        clone_workspace=clone_workspace.resolve(),
+        side_chat_boundary=claude_native._SideChatCloneBoundary(
+            omnigent_session_id="5cdbea97a2fb0c659bc09605401e2bb2",
+            text=SIDE_REFERENCE_ONLY_INSTRUCTIONS,
+            bridge_dir=clone_workspace / "bridge",
+        ),
+    )
+    return cloned, clone_workspace.resolve()
+
+
+def _boundary_record_of(cloned: Path) -> dict[str, Any]:
+    """The hidden boundary record at the end of a cloned transcript."""
+    records = [
+        json.loads(line)
+        for line in cloned.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    boundary = records[-1]
+    assert boundary["type"] == "user"
+    assert boundary["isMeta"] is True
+    assert boundary["message"] == {"role": "user", "content": SIDE_REFERENCE_ONLY_INSTRUCTIONS}
+    assert boundary["sessionId"] == "22222222-2222-2222-2222-222222222222"
+    return boundary
+
+
+def _chain_row(rtype: str, uuid: str, parent: str | None, offset: int) -> dict[str, Any]:
+    """One chained transcript row with a staggered timestamp."""
+    return {
+        "type": rtype,
+        "cwd": "/src",
+        "sessionId": "11111111-1111-1111-1111-111111111111",
+        "uuid": uuid,
+        "parentUuid": parent,
+        "timestamp": f"2026-11-30T10:00:{offset:02d}.000Z",
+    }
+
+
+def test_clone_carries_side_chat_boundary_chained_onto_live_leaf(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    The boundary chains onto the transcript's live leaf, not its last line.
+
+    A native transcript ends in bookkeeping rows — ``last-prompt``,
+    ``api-request``, ``file-history-snapshot`` — and can carry sidechain
+    sub-agent rows and an abandoned branch mid-file. Claude resumes by
+    walking ``parentUuid`` from the newest live record, so the boundary must
+    hang off that record for the resumed conversation to end
+    parent-history, boundary, new prompt — in that order.
+    """
+    cloned, clone_workspace = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            # Summary bookkeeping: not part of the chain.
+            json.dumps({"type": "summary", "leafUuid": "abc"}),
+            # Turn one, later abandoned by a retried prompt (a branch).
+            json.dumps(_chain_row("user", "u1", None, 1)),
+            json.dumps(_chain_row("assistant", "u2", "u1", 2)),
+            # The retried prompt branches from u1; the active chain runs through it.
+            json.dumps(_chain_row("user", "u3", "u1", 3)),
+            json.dumps(_chain_row("assistant", "u4", "u3", 4)),
+            # A sub-agent sidechain row after the chain: never the resume leaf.
+            json.dumps({**_chain_row("user", "side1", "u4", 5), "isSidechain": True}),
+            # The live chain ends on a system row, as a finished turn does.
+            json.dumps({**_chain_row("system", "u5", "u4", 6), "subtype": "stop_hook_summary"}),
+            # Trailing bookkeeping rows — the file's last lines, but not its leaf.
+            json.dumps({"type": "last-prompt", "leafUuid": "u5", "sessionId": "1"}),
+            json.dumps({"type": "api-request", "request": {}}),
+            json.dumps({"type": "file-history-snapshot", "messageId": "u5"}),
+        ],
+    )
+
+    assert cloned is not None
+    boundary = _boundary_record_of(cloned)
+    assert boundary["parentUuid"] == "u5"
+    assert boundary["cwd"] == str(clone_workspace)
+    # The stable uuid matches the rebuilt-transcript boundary for this session.
+    assert boundary["uuid"] == claude_native._synthetic_claude_transcript_uuid(
+        session_id="5cdbea97a2fb0c659bc09605401e2bb2",
+        external_session_id="22222222-2222-2222-2222-222222222222",
+        item=claude_native._side_chat_reference_boundary_item(SIDE_REFERENCE_ONLY_INSTRUCTIONS),
+        index=0,
+    )
+
+
+def test_clone_boundary_skips_progress_tail(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """``progress`` rows never become the resume leaf, matching Claude Code's writer."""
+    cloned, _ = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps(_chain_row("user", "u1", None, 1)),
+            json.dumps(_chain_row("assistant", "u2", "u1", 2)),
+            json.dumps(_chain_row("progress", "p1", "u2", 3)),
+            json.dumps(_chain_row("progress", "p2", "p1", 4)),
+        ],
+    )
+
+    assert cloned is not None
+    assert _boundary_record_of(cloned)["parentUuid"] == "u2"
+
+
+def test_clone_boundary_allows_attachment_tail(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An attachment row is a live chain end, so the boundary chains onto it."""
+    cloned, _ = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps(_chain_row("user", "u1", None, 1)),
+            json.dumps(_chain_row("assistant", "u2", "u1", 2)),
+            json.dumps(
+                {
+                    **_chain_row("attachment", "a1", "u2", 3),
+                    "attachment": {"type": "queued_command", "prompt": "Ready."},
+                }
+            ),
+        ],
+    )
+
+    assert cloned is not None
+    assert _boundary_record_of(cloned)["parentUuid"] == "a1"
+
+
+def test_clone_boundary_honors_checkpoint_after_rewind(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    After a rewind the boundary chains onto the checkpoint's live leaf.
+
+    The abandoned branch sits later in the file than the live leaf, so the
+    file's last chained record is the discarded tail. A rewound
+    ``last-prompt`` checkpoint names where Claude actually resumes.
+    """
+    cloned, _ = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps(_chain_row("user", "u1", None, 1)),
+            json.dumps(_chain_row("assistant", "u2", "u1", 2)),
+            # The abandoned turn: later in the file, but cut off by the rewind.
+            json.dumps(_chain_row("user", "u3", "u2", 3)),
+            json.dumps(_chain_row("assistant", "u4", "u3", 4)),
+            # The rewind: back to u2, before the abandoned prompt.
+            json.dumps(
+                {
+                    "type": "last-prompt",
+                    "leafUuid": "u2",
+                    "rewound": True,
+                    "cutUuid": "u3",
+                    "sessionId": "11111111-1111-1111-1111-111111111111",
+                }
+            ),
+        ],
+    )
+
+    assert cloned is not None
+    assert _boundary_record_of(cloned)["parentUuid"] == "u2"
+
+
+def test_clone_boundary_pins_explicit_end_of_file_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    An explicit checkpoint selecting u1, with nothing after it, pins the leaf.
+
+    Claude Code's checkpoint agreement only resets on a live record, so a
+    ``last-prompt`` row with ``explicit: true`` and no record after it still
+    selects its leaf on resume — everything later in the file, including
+    records on the chain past that point, is discarded. The boundary must
+    chain onto ``u1`` with them, or the side chat restores the discarded
+    turns.
+    """
+    cloned, _ = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps(_chain_row("user", "u1", None, 1)),
+            json.dumps(_chain_row("assistant", "a2", "u1", 2)),
+            json.dumps(_chain_row("user", "u3", "a2", 3)),
+            json.dumps(
+                {
+                    "type": "last-prompt",
+                    "lastPrompt": "Draft the plan.",
+                    "leafUuid": "u1",
+                    "explicit": True,
+                    "sessionId": "11111111-1111-1111-1111-111111111111",
+                }
+            ),
+        ],
+    )
+
+    assert cloned is not None
+    assert _boundary_record_of(cloned)["parentUuid"] == "u1"
+
+
+def test_clone_boundary_prefers_newest_record_for_mid_turn_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A checkpoint followed by live records chains onto the newest record.
+
+    Claude Code resets its checkpoint agreement on every live row, so a
+    transcript that continues past its last checkpoint (a parent forked
+    mid-turn) resumes from the newest record, not the stale checkpoint.
+    """
+    cloned, _ = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps(_chain_row("user", "u1", None, 1)),
+            json.dumps(_chain_row("assistant", "u2", "u1", 2)),
+            # Turn-end checkpoint, then the next (unfinished) turn's records.
+            json.dumps({"type": "last-prompt", "leafUuid": "u2", "sessionId": "1"}),
+            json.dumps(_chain_row("user", "u3", "u2", 3)),
+            json.dumps(_chain_row("assistant", "u4", "u3", 4)),
+        ],
+    )
+
+    assert cloned is not None
+    assert _boundary_record_of(cloned)["parentUuid"] == "u4"
+
+
+def test_clone_boundary_ignores_checkpoint_before_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A checkpoint from before a ``compact_boundary`` row is stale.
+
+    Claude Code clears its checkpoint state at a compaction boundary; the
+    post-compaction segment chains from the boundary, so the boundary record
+    must chain onto the compacted history, not the pre-compaction leaf.
+    """
+    cloned, _ = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps(_chain_row("user", "u1", None, 1)),
+            json.dumps(_chain_row("assistant", "u2", "u1", 2)),
+            # A checkpoint that predates the compaction below it.
+            json.dumps({"type": "last-prompt", "leafUuid": "u2", "sessionId": "1"}),
+            # The compaction boundary: no parentUuid, as Claude writes it.
+            json.dumps(
+                {
+                    "parentUuid": None,
+                    "isSidechain": False,
+                    "type": "system",
+                    "subtype": "compact_boundary",
+                    "content": "Conversation compacted",
+                    "level": "info",
+                    "uuid": "c1",
+                    "compactMetadata": {"trigger": "auto", "postTokens": 10},
+                    "timestamp": "2026-11-30T10:00:03.000Z",
+                }
+            ),
+            # The post-compaction segment, starting from the boundary.
+            json.dumps(_chain_row("user", "s1", "c1", 4)),
+            json.dumps(_chain_row("assistant", "s2", "s1", 5)),
+        ],
+    )
+
+    assert cloned is not None
+    assert _boundary_record_of(cloned)["parentUuid"] == "s2"
+
+
+def test_clone_boundary_chains_after_dangling_tool_use(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A parent interrupted mid-turn gets the boundary right after its dangling tool_use.
+
+    Both transcripts place the boundary between the interrupted call and the
+    side chat's own first turn; how Claude Code treats an unresolved trailing
+    call when it builds the request is its own behavior, not something these
+    record shapes assert.
+    """
+    cloned, clone_workspace = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps(_chain_row("user", "u1", None, 1)),
+            json.dumps(
+                {
+                    **_chain_row("assistant", "u2", "u1", 2),
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}
+                        ],
+                    },
+                }
+            ),
+        ],
+    )
+
+    assert cloned is not None
+    boundary = _boundary_record_of(cloned)
+    assert boundary["parentUuid"] == "u2"
+    # The rebuilt path orders its records the same way for the same tail: the
+    # dangling call, then the boundary, then the side chat's own first turn.
+    rebuilt = claude_native._claude_transcript_records_from_session_items(
+        [
+            {
+                "id": "5cdbea97a2fb0000",
+                "type": "function_call",
+                "name": "Bash",
+                "call_id": "toolu_1",
+                "arguments": "{}",
+            },
+            {
+                "id": "fb499e6b60525e56af49eff99a44dedf",
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Hi"}],
+            },
+        ],
+        session_id="5cdbea97a2fb0c659bc09605401e2bb2",
+        external_session_id="22222222-2222-2222-2222-222222222222",
+        cwd=clone_workspace,
+        bridge_dir=clone_workspace / "bridge",
+        reference_boundary=SIDE_REFERENCE_ONLY_INSTRUCTIONS,
+    )
+    assert [(r["type"], r.get("isMeta") is True) for r in rebuilt] == [
+        ("assistant", False),
+        ("user", True),
+        ("user", False),
+    ]
+
+
+def test_clone_boundary_clamps_timestamp_behind_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A clock behind the cloned history must not demote the boundary by timestamp."""
+    cloned, _ = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps(
+                {
+                    **_chain_row("user", "u1", None, 1),
+                    "timestamp": "2999-01-01T00:00:00.500Z",
+                }
+            ),
+        ],
+    )
+
+    assert cloned is not None
+    assert _boundary_record_of(cloned)["timestamp"] == "2999-01-01T00:00:00.500Z"
+
+
+def test_parse_claude_timestamp_compares_instants() -> None:
+    """Timestamps compare as instants, so a dropped fraction cannot reorder them."""
+    fractionless = claude_native._parse_claude_timestamp("2026-11-30T10:00:01Z")
+    fractionful = claude_native._parse_claude_timestamp("2026-11-30T10:00:01.000Z")
+    assert fractionless == fractionful
+    # Under string comparison the earlier instant with a fraction would sort
+    # above the later fraction-less one.
+    assert claude_native._parse_claude_timestamp("2026-11-30T10:00:00.500Z") < (
+        claude_native._parse_claude_timestamp("2026-11-30T10:00:01Z")
+    )
+    assert claude_native._parse_claude_timestamp("not a timestamp") is None
+
+
+@pytest.mark.parametrize(
+    "source_rows",
+    [
+        pytest.param(
+            [
+                {"type": "summary", "leafUuid": "abc"},
+                {"type": "api-request", "request": {}},
+            ],
+            id="no-chained-record",
+        ),
+    ],
+)
+def test_clone_declines_side_chat_boundary_without_chained_records(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source_rows: list[dict[str, Any]],
+) -> None:
+    """
+    A parent with no chained record is not cloned for a side chat.
+
+    Nothing on the file's chain means nothing resumes and nothing reaches
+    the model, so the clone is declined and no transcript is published —
+    the caller's rebuild path takes over.
+    """
+    cloned, clone_workspace = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[json.dumps(row) for row in source_rows],
+    )
+
+    assert cloned is None
+    target_dir = claude_native._claude_project_dir_for_cwd(clone_workspace)
+    assert not (target_dir / "22222222-2222-2222-2222-222222222222.jsonl").exists()
+    assert not list(target_dir.glob("*.tmp"))
+
+
+@pytest.mark.parametrize(
+    "source_rows",
+    [
+        pytest.param(
+            [
+                {
+                    "type": "user",
+                    "uuid": "m1",
+                    "parentUuid": None,
+                    "cwd": "/src",
+                    "isMeta": True,
+                    "message": {
+                        "role": "user",
+                        "content": "Use the parent's skill to run the checks.",
+                    },
+                    "timestamp": "2026-11-30T10:00:01.000Z",
+                },
+            ],
+            id="hidden-instruction-only",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "attachment",
+                    "uuid": "a1",
+                    "parentUuid": None,
+                    "cwd": "/src",
+                    "attachment": {"type": "queued_command", "prompt": "hi"},
+                    "timestamp": "2026-11-30T10:00:01.000Z",
+                },
+                {
+                    "type": "progress",
+                    "uuid": "p1",
+                    "parentUuid": "a1",
+                    "cwd": "/src",
+                    "timestamp": "2026-11-30T10:00:02.000Z",
+                },
+            ],
+            id="attachment-and-progress-only",
+        ),
+    ],
+)
+def test_clone_fences_history_with_no_visible_conversation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source_rows: list[dict[str, Any]],
+) -> None:
+    """
+    Copied history with no visible conversation still gets fenced.
+
+    Hidden (``isMeta``) messages reach the model — a parent whose only copied
+    message is a hidden skill instruction is fenced, not skipped. Attachment
+    rows ride the chain as rendered system context, so they are fenced too;
+    the trailing ``progress`` row never becomes the leaf.
+    """
+    cloned, _ = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[json.dumps(row) for row in source_rows],
+    )
+
+    assert cloned is not None
+    boundary = _boundary_record_of(cloned)
+    assert boundary["parentUuid"] == ("m1" if source_rows[0]["type"] == "user" else "a1")
+    # The boundary sits after the inherited content, separating it from
+    # anything the side chat sends next.
+    texts = [
+        (record["message"]["content"], record.get("isMeta") is True)
+        for record in map(json.loads, cloned.read_text(encoding="utf-8").splitlines())
+        if "message" in record
+    ]
+    expected = [(SIDE_REFERENCE_ONLY_INSTRUCTIONS, True)]
+    if source_rows[0]["type"] == "user":
+        expected = [("Use the parent's skill to run the checks.", True), *expected]
+    assert texts == expected
+
+
+def test_clone_boundary_write_failure_publishes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A failed boundary write leaves no clone and no partial file behind.
+
+    The boundary is written into the clone's temp file before it is
+    published, so a failure mid-write raises out of the clone, discards the
+    whole clone, and the caller falls back to the item-history rebuild.
+    """
+    import click
+
+    projects_dir = tmp_path / ".claude" / "projects"
+    source_workspace = tmp_path / "source repo"
+    source_workspace.mkdir()
+    clone_workspace = tmp_path / "clone worktree"
+    clone_workspace.mkdir()
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    target_uuid = "22222222-2222-2222-2222-222222222222"
+    source_project_dir = projects_dir / claude_native._sanitize_claude_project_name(
+        str(source_workspace.resolve())
+    )
+    source_project_dir.mkdir(parents=True)
+    (source_project_dir / f"{source_uuid}.jsonl").write_text(
+        json.dumps(_chain_row("user", "u1", None, 1)) + "\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+
+    def broken_record(*args: object, **kwargs: object) -> None:
+        raise click.ClickException("boundary record exploded")
+
+    monkeypatch.setattr(claude_native, "_side_chat_reference_boundary_record", broken_record)
+    with pytest.raises(click.ClickException, match="boundary record exploded"):
+        claude_native._clone_claude_transcript(
+            source_external_session_id=source_uuid,
+            target_external_session_id=target_uuid,
+            clone_workspace=clone_workspace.resolve(),
+            side_chat_boundary=claude_native._SideChatCloneBoundary(
+                omnigent_session_id="5cdbea97a2fb0c659bc09605401e2bb2",
+                text=SIDE_REFERENCE_ONLY_INSTRUCTIONS,
+                bridge_dir=clone_workspace / "bridge",
+            ),
+        )
+
+    target_dir = claude_native._claude_project_dir_for_cwd(clone_workspace.resolve())
+    assert not (target_dir / f"{target_uuid}.jsonl").exists()
+    assert not list(target_dir.glob("*.tmp"))
+
+
+def test_clone_carries_side_chat_boundary_from_real_shaped_fixture(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A transcript shaped like a real Claude Code 2.1.325 parent carries the boundary.
+
+    The fixture mirrors a real parent session's field set and row order —
+    full user/assistant envelopes with prompt/turn metadata, runs of
+    queued-command attachments around the prompt, a ``stop_hook_summary``
+    system row, and the trailing ``last-prompt``, ``api-request``,
+    ``atis-latch`` and ``cost-state`` bookkeeping, including a mid-file
+    checkpoint that names an attachment row — with every payload replaced, so
+    the clone path is exercised against realistic row shapes rather than
+    hand-written minimal ones.
+    """
+    fixture = (
+        Path(__file__).parent.parent.parent
+        / "fixtures"
+        / "claude_native"
+        / "side_chat_parent.jsonl"
+    )
+    source_lines = fixture.read_text(encoding="utf-8").splitlines()
+    cloned, _ = _clone_side_chat_source_with_boundary(
+        monkeypatch, tmp_path, source_lines=source_lines
+    )
+
+    assert cloned is not None
+    # The fixture's final checkpoint names its stop_hook_summary chain end.
+    assert _boundary_record_of(cloned)["parentUuid"] == "u-fixture-6"
+    records = [
+        json.loads(line)
+        for line in cloned.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    # Copied records keep the clone's own session id; cost-state rows drop out.
+    assert all(
+        record.get("sessionId") == "22222222-2222-2222-2222-222222222222"
+        for record in records
+        if record.get("sessionId")
+    )
+    assert all(record.get("type") != "cost-state" for record in records)
+
+
 def test_clone_claude_transcript_returns_none_when_source_missing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -10519,6 +11129,191 @@ def test_transcript_records_give_each_run_of_tool_calls_one_message_id() -> None
     assert calls["toolu_c"]["message"]["id"] not in (None, batch_id)
     assert results["toolu_a"]["parentUuid"] == calls["toolu_a"]["uuid"]
     assert results["toolu_b"]["parentUuid"] == calls["toolu_b"]["uuid"]
+
+
+@pytest.mark.parametrize(
+    ("copied_ids", "copied_type"),
+    [
+        (["5cdbea97a2fb0000"], "message"),
+        ([], "message"),
+        (["5cdbea97a2fb0000"], "reasoning"),
+    ],
+    ids=["after-copied-history", "nothing-copied", "copied-without-conversation"],
+)
+def test_transcript_records_mark_where_side_chat_history_ends(
+    copied_ids: list[str], copied_type: str
+) -> None:
+    """A hidden boundary follows the side chat's copied items and keeps the chain intact.
+
+    Copied items that carry no conversation (here a reasoning item, which
+    produces no transcript record) have nothing to fence off, so no boundary
+    is inserted.
+    """
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    items: list[dict[str, Any]] = [
+        {
+            "id": item_id,
+            "type": copied_type,
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Run the migration next."}],
+        }
+        for item_id in copied_ids
+    ]
+    items.append(
+        {
+            "id": "fb499e6b60525e56af49eff99a44dedf",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Hi"}],
+        }
+    )
+
+    records = claude_native._claude_transcript_records_from_session_items(
+        items,
+        session_id=session_id,
+        external_session_id="02857840-6362-408f-b41f-309e396ed7c6",
+        cwd=Path("/tmp/test"),
+        bridge_dir=Path("/tmp/test-bridge"),
+        reference_boundary="Inherited history is reference only.",
+    )
+
+    copied = (
+        [("Run the migration next.", False)] * len(copied_ids) if copied_type == "message" else []
+    )
+    fence = len(copied_ids) > 0 and copied_type == "message"
+    boundary = [("Inherited history is reference only.", True)] if fence else []
+    assert [
+        (record["message"]["content"], record.get("isMeta") is True) for record in records
+    ] == [*copied, *boundary, ("Hi", False)]
+    assert [record["parentUuid"] for record in records] == [
+        None,
+        *(record["uuid"] for record in records[:-1]),
+    ]
+
+
+@pytest.mark.parametrize(
+    "copied_item",
+    [
+        pytest.param(
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": ""}]},
+            id="empty-message",
+        ),
+        pytest.param(
+            {
+                "type": "message",
+                "role": "user",
+                "is_meta": True,
+                "content": [
+                    {"type": "input_text", "text": "Use the parent's skill to run the checks."}
+                ],
+            },
+            id="hidden-instruction",
+        ),
+    ],
+)
+def test_transcript_records_fence_copied_history_that_reaches_the_model(
+    copied_item: dict[str, Any],
+) -> None:
+    """
+    Copied history is fenced whenever it produced a record that reaches the model.
+
+    An empty message converts to no record at all, so nothing was inherited
+    and no boundary is inserted — the outcome matches the nothing-copied
+    case. A hidden instruction still reaches the model, so the boundary
+    separates it from the side chat's own greeting.
+    """
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    items: list[dict[str, Any]] = [
+        {**copied_item, "id": session_id[:12] + "0" * 4},
+        {
+            "id": "fb499e6b60525e56af49eff99a44dedf",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Hi"}],
+        },
+    ]
+
+    records = claude_native._claude_transcript_records_from_session_items(
+        items,
+        session_id=session_id,
+        external_session_id="02857840-6362-408f-b41f-309e396ed7c6",
+        cwd=Path("/tmp/test"),
+        bridge_dir=Path("/tmp/test-bridge"),
+        reference_boundary="Inherited history is reference only.",
+    )
+
+    if copied_item.get("is_meta") is True:
+        expected = [
+            ("Use the parent's skill to run the checks.", False),
+            ("Inherited history is reference only.", True),
+            ("Hi", False),
+        ]
+    else:
+        expected = [("Hi", False)]
+        assert all(record.get("isMeta") is not True for record in records)
+    assert [
+        (record["message"]["content"], record.get("isMeta") is True) for record in records
+    ] == expected
+    assert [record["parentUuid"] for record in records] == [
+        None,
+        *(record["uuid"] for record in records[:-1]),
+    ]
+
+
+def test_transcript_records_skip_boundary_when_compaction_replaces_copied_history() -> None:
+    """
+    A compaction after the copied conversation leaves the resumed chain unfenced.
+
+    The side chat's own compaction replaces all prior records, copied history
+    included, so the chain that will be resumed carries no inherited
+    conversation and no boundary is kept.
+    """
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    summary = "Summary of the conversation so far."
+    items: list[dict[str, Any]] = [
+        {
+            "id": session_id[:12] + "0" * 4,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Run the migration next."}],
+        },
+        {
+            "id": "cmp_side_chat",
+            "type": "compaction",
+            "token_count": 10,
+            "compacted_messages": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": summary}],
+                }
+            ],
+        },
+        {
+            "id": "b2e5c4f9a0d1e3f5a7b9c1d3e5f7a9b1",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Now list the files."}],
+        },
+    ]
+
+    records = claude_native._claude_transcript_records_from_session_items(
+        items,
+        session_id=session_id,
+        external_session_id="02857840-6362-408f-b41f-309e396ed7c6",
+        cwd=Path("/tmp/test"),
+        bridge_dir=Path("/tmp/test-bridge"),
+        reference_boundary="Inherited history is reference only.",
+    )
+
+    assert all(record.get("isMeta") is not True for record in records)
+    assert [record["type"] for record in records] == ["system", "user", "user"]
+    assert records[0]["subtype"] == "compact_boundary"
+    assert [
+        (record["message"]["content"], record.get("isMeta") is True)
+        for record in records
+        if "message" in record
+    ] == [(summary, False), ("Now list the files.", False)]
 
 
 def test_claude_transcript_records_handles_native_compaction_messages() -> None:

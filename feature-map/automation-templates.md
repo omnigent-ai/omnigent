@@ -193,7 +193,8 @@ to customize.
   and timezone are separate controls in the same row. Type a 12-hour or 24-hour time directly; the timezone
   opens its searchable dropdown. Custom schedules use the same typed time input.
   Advanced starts collapsed and contains Workspace or
-  Repository, Project, model/effort/permission settings, and Ends. Name remains
+  Repository, Project, model/effort/permission settings, Ends and, for a
+  schedule on a server that supports them, Retries and Overlapping runs. Name remains
   required and editable without opening Advanced; changing instructions preserves
   it. Configured overrides are summarized beside Advanced, and invalid
   settings reveal their controls. Escape closes the active selector or folder browser
@@ -201,9 +202,9 @@ to customize.
   Gallery cards use two columns on desktop and one on narrow screens.
 - `prefilled-link`: `/tasks?new=1&name=…&prompt=…&schedule=<RRULE>` opens New
   automation filled in for review; nothing is saved until the user saves, and New
-  afterwards starts empty. Gadgets don't use it: their **Make it an automation**
-  (`navigation.newAutomation`) and the gadget menu's **Create automation** open the
-  same form over the gadget.
+  afterwards starts empty. Spaces don't use it: their **Make it an automation**
+  (`navigation.newAutomation`) and the space menu's **Create automation** open the
+  same form over the space.
 
 ## How to get to it (user POV)
 
@@ -219,6 +220,23 @@ to customize.
   **Start a new session for each match**. With `automations_v2` on a server
   supporting sub-hour schedules, use Repeat → Interval
   for a connected host or a continued sandbox session.
+- **Retries:** when `/v1/info` reports `scheduled_task_retries`, which needs
+  `automations_v2` and the `automation_retries` release feature, Advanced has a
+  Retries row for a schedule: Off, or 1 to 5 retries, starting at 2 for a new
+  automation. It starts a run again, right away, when its startup failed before
+  the prompt reached the agent. A trigger has no Retries row, since it polls
+  again within minutes, and is created with none. The detail page's
+  Configuration lists Retries when they are on, and run history labels each
+  retry **Retry N**.
+- **Overlapping runs:** when `/v1/info` lists more than `allow` in
+  `scheduled_task_overlap_modes`, which needs `automations_v2` and the
+  `automation_overlap_mode` release feature, Advanced has an Overlapping runs
+  row for a schedule. It sets what a scheduled run does while the previous run
+  is still going (its session busy or waiting on an approval): **Start it
+  anyway**, the default, or **Skip it**. A skipped run appears in run history
+  with "The previous run was still going." Run now always starts. A trigger has
+  no such row. The detail page's Configuration lists the setting when it isn't
+  the default.
 - **MCP services:** when the server's MCP registry is on and `/v1/info` reports
   `scheduled_task_mcp_services`, Advanced has an MCP services row that opens
   the new-chat service list and its sign-in. A new automation starts with none,

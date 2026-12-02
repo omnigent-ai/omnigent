@@ -2305,7 +2305,8 @@ async def test_cancelled_request_still_finishes_an_independent_create(
 ):
     """A create cancelled once its session is stored still saves the first task and launches.
 
-    A runner reconciles and retries its own timed-out child create, so that one stops instead.
+    A runner reconciles and retries its own timed-out child create, so that one stops instead,
+    and its stored session is removed.
     """
     import asyncio
 
@@ -2361,6 +2362,7 @@ async def test_cancelled_request_still_finishes_an_independent_create(
         if placement == "child":
             assert interrupted == [session_id]
             assert store.list_pending_inputs(session_id) == []
+            assert store.get_conversation(session_id) is None
             return
         assert interrupted == []
         release_save.set()
@@ -2373,6 +2375,180 @@ async def test_cancelled_request_still_finishes_an_independent_create(
         release_save.set()
         release_launch.set()
         await auth_app.state.startup_inputs.shutdown()
+
+
+async def test_cancelled_child_create_is_removed_after_its_grant_lands(
+    auth_client, peers, db_uri, monkeypatch
+):
+    """A child create cancelled while its owner grant is written is undone once it lands.
+
+    The grant's thread outlives the cancelled await; deleting the session first would
+    leave its grant behind.
+    """
+    import asyncio
+    import threading
+
+    source, _, _ = peers
+    granting, landed, deleted = threading.Event(), threading.Event(), threading.Event()
+    granted: list[str] = []
+    grant = SqlAlchemyPermissionStore.grant
+    delete = SqlAlchemyConversationStore.delete_conversation
+
+    def held_grant(self, user_id, session_id, level, *args, **kwargs):
+        if level == LEVEL_OWNER and session_id != source["id"]:
+            granted.append(session_id)
+            granting.set()
+            assert landed.wait(5)
+        return grant(self, user_id, session_id, level, *args, **kwargs)
+
+    async def noted_delete(self, *args, **kwargs):
+        result = await delete(self, *args, **kwargs)
+        deleted.set()
+        return result
+
+    monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", held_grant)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", noted_delete)
+    request = asyncio.create_task(
+        auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(granting.wait, 5)
+        request.cancel()
+        # The undo waits for the grant, so nothing is deleted while it is held.
+        assert not await asyncio.to_thread(deleted.wait, 1)
+        # A second cancellation while the undo waits doesn't cut it short.
+        request.cancel()
+        landed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        landed.set()
+    [child_id] = granted
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(child_id) is None
+    grants, _ = SqlAlchemyPermissionStore(db_uri).list_for_session(child_id)
+    assert grants == []
+
+
+def _rows_for(db_uri, model, conversation_id):
+    from sqlalchemy import func, select
+
+    from omnigent.db.utils import get_or_create_engine
+
+    with get_or_create_engine(db_uri).connect() as connection:
+        return connection.execute(
+            select(func.count()).select_from(model).where(model.conversation_id == conversation_id)
+        ).scalar_one()
+
+
+@pytest.mark.parametrize("orchestration_environment", ["workflows"], indirect=True)
+@pytest.mark.parametrize("write", ["append", "set_labels", "initial_items", "workflow"])
+async def test_cancelled_child_create_settles_its_first_input_writes(
+    auth_client, auth_app, peers, db_uri, monkeypatch, write
+):
+    """A child cancelled mid first-input write is undone once that write lands.
+
+    The write's thread outlives the cancelled save, and appending items or labels needs
+    no live session row, so deleting first would leave them behind. ``initial_items`` is
+    the legacy seed a child under a runner-less parent appends instead, and ``workflow``
+    is the plan marker a child started as a workflow run appends.
+    """
+    import asyncio
+    import threading
+
+    from omnigent.db.db_models import (
+        SqlConversationItem,
+        SqlConversationLabel,
+        SqlSessionJournalEntry,
+    )
+    from omnigent.server.startup_inputs import STARTUP_LABEL
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    source, target, _ = peers
+    started, landed, deleted = threading.Event(), threading.Event(), threading.Event()
+    held: list[str] = []
+    method = "set_labels" if write == "set_labels" else "append"
+    original = getattr(SqlAlchemyConversationStore, method)
+    delete = SqlAlchemyConversationStore.delete_conversation
+
+    def held_write(self, session_id, payload, *args, **kwargs):
+        if write == "append":
+            first_input = payload and payload[0].response_id == PENDING_INPUT_RESPONSE_ID
+        elif write == "initial_items":
+            first_input = payload and payload[0].response_id == "seed"
+        elif write == "workflow":
+            first_input = payload and payload[0].response_id.startswith("journal_")
+        else:
+            first_input = STARTUP_LABEL in payload
+        if first_input and session_id not in (source["id"], target["id"]):
+            held.append(session_id)
+            started.set()
+            assert landed.wait(5)
+        return original(self, session_id, payload, *args, **kwargs)
+
+    async def noted_delete(self, *args, **kwargs):
+        result = await delete(self, *args, **kwargs)
+        deleted.set()
+        return result
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, method, held_write)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", noted_delete)
+    first = {"role": "user", "content": [{"type": "input_text", "text": "Go"}]}
+    if write == "initial_items":
+        from unittest.mock import AsyncMock
+
+        # With no runner to dispatch to, the child appends the seed itself.
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions._get_runner_client", AsyncMock(return_value=None)
+        )
+        body = {
+            "agent_id": source["agent_id"],
+            "parent_session_id": target["id"],
+            "initial_items": [{"type": "message", "data": first}],
+        }
+    elif write == "workflow":
+        saved = await auth_client.post(
+            "/v1/workflows",
+            json={
+                "name": "Review changes",
+                "description": "Review the local changes.",
+                "steps": [
+                    {"id": "review", "name": "Review the diff", "goal": "Find regressions."}
+                ],
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        body = {
+            "agent_id": source["agent_id"],
+            "parent_session_id": source["id"],
+            "workflow_id": saved.json()["id"],
+        }
+    else:
+        body = {
+            "agent_id": source["agent_id"],
+            "parent_session_id": source["id"],
+            "host_type": "managed",
+            "initial_input": {"type": "message", "data": first},
+        }
+    request = asyncio.create_task(auth_client.post("/v1/sessions", json=body))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        request.cancel()
+        # The undo waits for the write, so nothing is deleted while it is held.
+        assert not await asyncio.to_thread(deleted.wait, 1)
+        landed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        landed.set()
+        await auth_app.state.startup_inputs.shutdown()
+    [child_id] = held
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(child_id) is None
+    assert _rows_for(db_uri, SqlConversationItem, child_id) == 0
+    assert _rows_for(db_uri, SqlConversationLabel, child_id) == 0
+    assert _rows_for(db_uri, SqlSessionJournalEntry, child_id) == 0
 
 
 class _ListLabelSelection:

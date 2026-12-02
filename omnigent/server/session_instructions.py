@@ -1,9 +1,9 @@
 """Give a native session the registered features' instructions when it launches.
 
 Native harnesses read their instructions only at launch. A feature that has text
-for a session registers a :class:`SessionInstructionsProvider`; the server then
-adds the providers' joined text to the session-init message it sends the runner,
-and the runner's native launch adds it to the session's own instructions.
+for a session registers a :class:`SessionInstructionsProvider`. The server joins
+the providers' text and adds it to the session-init message it sends the runner,
+and the runner adds it to the session's own instructions when it launches.
 
 With no provider registered, nothing here reads anything, and the init message is
 exactly what it was before. A provider may also offer a cheap ``applies`` check,
@@ -37,10 +37,10 @@ class SessionInstructionsProvider(Protocol):
     """
 
     def current_instructions(self, conversation: Conversation) -> str | None:
-        """The session's text from this provider, or ``None`` when it has none.
+        """Return this provider's text for the session, or ``None`` if it has none.
 
-        Called from a worker thread each time the server initializes the session
-        on a runner, so keep it to bounded reads.
+        The server calls this on a worker thread each time it initializes the
+        session on a runner, so keep its reads quick and bounded.
         """
         ...
 
@@ -51,7 +51,7 @@ _providers: list[SessionInstructionsProvider] = []
 def register_session_instructions_provider(
     provider: SessionInstructionsProvider,
 ) -> Callable[[], None]:
-    """Register *provider*; returns a function that unregisters it."""
+    """Register *provider*, and return a function that unregisters it."""
     _providers.append(provider)
 
     def unregister() -> None:
@@ -62,14 +62,15 @@ def register_session_instructions_provider(
 
 
 def has_session_instructions_providers() -> bool:
-    """Whether any provider is registered; when not, callers skip all instructions work."""
+    """Return whether any provider is registered."""
     return bool(_providers)
 
 
 def current_session_instructions(conversation: Conversation) -> str | None:
-    """The providers' text for *conversation*, in registration order, or ``None``.
+    """Return the providers' text for *conversation*, joined in registration order.
 
-    A provider that fails is logged and skipped, so it can't stop the launch.
+    Returns ``None`` when no provider has text. A provider that fails is logged
+    and skipped, so it can't stop the launch.
     """
     return _read_providers(conversation, _applying(conversation))[0]
 
@@ -141,7 +142,7 @@ async def with_session_instructions(
     :param payload: A body from
         :func:`~omnigent.runner.session_init_protocol.build_runner_session_init_payload`.
     :param conversation: The session being initialized.
-    :param store_slots: The caller's bound on concurrent store reads, if it has one.
+    :param store_slots: The caller's limit on concurrent store reads, if it has one.
     :returns: *payload*, or a copy whose envelope carries ``session_instructions``.
     """
     envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)

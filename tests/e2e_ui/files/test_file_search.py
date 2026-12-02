@@ -34,7 +34,7 @@ _ALL_FILES = (_ALPHA_ONE, _ALPHA_TWO, _BETA)
 
 # A file under a subdirectory so the walk yields a matchable directory entry.
 _DIR_NAME = "widgets"
-_DIR_FILE = f"{_DIR_NAME}/gadget.py"
+_DIR_FILE = f"{_DIR_NAME}/space.py"
 
 
 def _put_file(base_url: str, session_id: str, path: str) -> None:
@@ -177,8 +177,8 @@ def test_search_matches_and_reveals_a_directory(
     folder_row = rail.get_by_role("button", name=f"{_DIR_NAME}/", exact=True)
     # Match the file result by its slash-free basename: _row builds a name-regex
     # and a slash inside a Playwright regex is invalid, but the substring match
-    # still resolves the full-path button ("widgets/gadget.py").
-    file_result = _row(rail, "gadget.py")
+    # still resolves the full-path button ("widgets/space.py").
+    file_result = _row(rail, "space.py")
     # The seeded folder must be listed before searching so the panel has
     # settled out of its mount-time re-render (see _search_for).
     expect(folder_row).to_be_visible(timeout=30_000)

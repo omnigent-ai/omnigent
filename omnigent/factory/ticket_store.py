@@ -51,6 +51,18 @@ NOTIFICATION_SKIPPED = 2
 NOTIFICATION_DIGEST = 3
 NOTIFICATION_AWAITING_WORKER = 4
 NOTIFICATION_ESCALATED = 5
+#: Every delivery state. The outbox reads and writes only these, so an outbox read runs
+#: at most one query for each of them.
+NOTIFICATION_STATES = frozenset(
+    {
+        NOTIFICATION_PENDING,
+        NOTIFICATION_QUEUED,
+        NOTIFICATION_SKIPPED,
+        NOTIFICATION_DIGEST,
+        NOTIFICATION_AWAITING_WORKER,
+        NOTIFICATION_ESCALATED,
+    }
+)
 
 #: Largest page each listing returns.
 TICKET_PAGE_MAX = 100
@@ -96,6 +108,14 @@ class Page(Generic[_ItemT]):
 
     items: list[_ItemT]
     next_cursor: str | None = None
+
+
+@dataclass(frozen=True)
+class DeleteProgress:
+    """Tickets deleted by this call and whether project cleanup has another page."""
+
+    deleted: int
+    has_more: bool
 
 
 @dataclass(frozen=True)
@@ -154,7 +174,8 @@ def parse_id(value: str | None) -> str | None:
     if not value:
         return None
     try:
-        return uuid_to_bytes(value).hex()
+        decoded = uuid_to_bytes(value)
+        return decoded.hex() if len(decoded) == 16 else None
     except InvalidUuidError:
         return None
 
@@ -164,6 +185,12 @@ def _require_id(value: str, name: str) -> str:
     if parsed is None:
         raise TicketStoreError(f"{name} is not an id")
     return parsed
+
+
+def _require_state(state: int) -> int:
+    if state not in NOTIFICATION_STATES:
+        raise TicketStoreError(f"unknown notification state {state!r}")
+    return state
 
 
 def _page_limit(limit: int, maximum: int) -> int:
@@ -443,6 +470,7 @@ class SqlAlchemyProjectTicketStore:
         """
         if kind not in EVENT_KINDS:
             raise TicketStoreError(f"unknown event kind {kind!r}")
+        _require_state(notification_state)
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
@@ -532,8 +560,11 @@ class SqlAlchemyProjectTicketStore:
         Each state is one bounded range scan of ``ix_project_ticket_events_notification``
         in index order; the scans merge into one page ordered by
         ``(workspace, project, ticket, position, id)``.
+
+        :raises TicketStoreError: When a state is not in :data:`NOTIFICATION_STATES`.
         """
         limit = _page_limit(limit, OUTBOX_PAGE_MAX)
+        wanted = list(dict.fromkeys(_require_state(state) for state in states))
         cursor: tuple[int, str, str, int, str] | None = None
         if after is not None:
             workspace, project, ticket, position, last_id = _split_cursor(after, 5)
@@ -553,13 +584,21 @@ class SqlAlchemyProjectTicketStore:
         )
         per_state: list[list[SqlProjectTicketEvent]] = []
         with self._session("list_pending_ticket_notifications") as session:
-            for state in dict.fromkeys(states):
+            for state in wanted:
                 stmt = select(SqlProjectTicketEvent).where(
                     SqlProjectTicketEvent.notification_state == state
                 )
                 if cursor is not None:
                     stmt = stmt.where(keyset_after(self._dialect, order, cursor))
-                stmt = stmt.order_by(*order).limit(limit + 1)
+                stmt = (
+                    stmt.with_hint(
+                        SqlProjectTicketEvent,
+                        "FORCE INDEX (ix_project_ticket_events_notification)",
+                        "mysql",
+                    )
+                    .order_by(*order)
+                    .limit(limit + 1)
+                )
                 per_state.append(list(session.execute(stmt).scalars()))
         merged = list(
             heapq.merge(
@@ -573,6 +612,11 @@ class SqlAlchemyProjectTicketStore:
                 ),
             )
         )
+        unique = {
+            (row.workspace_id, row.project_id, row.ticket_id, row.position, row.id): row
+            for row in merged
+        }
+        merged = list(unique.values())
         page = merged[:limit]
         next_cursor = None
         if len(merged) > limit and page:
@@ -593,7 +637,12 @@ class SqlAlchemyProjectTicketStore:
 
         Addresses the event by its full key, including its workspace, so the
         cross-workspace worker can call it.
+
+        :raises TicketStoreError: When *state* or *expected* is not in :data:`NOTIFICATION_STATES`.
         """
+        _require_state(state)
+        if expected is not None:
+            _require_state(expected)
 
         def write(session: Session) -> bool:
             row = session.get(
@@ -628,6 +677,7 @@ class SqlAlchemyProjectTicketStore:
 
         def write(session: Session) -> TicketSession | None:
             # The ticket's lock orders this after a delete's final pass, which then wins.
+            # Two first links to one session also run in turn, so the second finds the row.
             if session.get(SqlProjectTicket, key, with_for_update=True) is None:
                 return None
             row = session.get(SqlProjectTicketSession, (*key, session_id), with_for_update=True)
@@ -702,6 +752,8 @@ class SqlAlchemyProjectTicketStore:
         retry finishes rather than orphaned children. The last transaction holds the
         ticket's lock and removes whatever was added meanwhile, so an append or link
         racing the delete either lands before it and is removed, or finds no ticket.
+        That transaction removes at most a batch of each kind, and runs again until the
+        ticket has none left.
 
         :returns: Whether the ticket existed.
         """
@@ -711,29 +763,39 @@ class SqlAlchemyProjectTicketStore:
         for model, order in _CHILDREN:
             self._delete_children(model, order, key)
 
-        def write(session: Session) -> bool:
+        def write(session: Session) -> bool | None:
             row = session.get(SqlProjectTicket, key, with_for_update=True)
             if row is None:
                 return False
-            for model, _order in _CHILDREN:
-                session.execute(delete(model).where(*_child_filter(model, key)))
+            removed = [
+                _delete_child_batch(session, model, order, key) for model, order in _CHILDREN
+            ]
+            if max(removed) >= DELETE_BATCH:
+                # A full batch may have left rows behind; keep the ticket until they're gone.
+                return None
             session.delete(row)
             return True
 
-        return run_write_transaction(self._session_immediate, "delete_ticket", write)
+        while True:
+            existed = run_write_transaction(self._session_immediate, "delete_ticket", write)
+            if existed is not None:
+                return existed
 
-    def delete_project_tickets(self, project_id: str, *, max_tickets: int = DELETE_BATCH) -> int:
+    def delete_project_tickets(
+        self, project_id: str, *, max_tickets: int = DELETE_BATCH
+    ) -> DeleteProgress:
         """Delete up to *max_tickets* of a project's tickets with their activity.
 
-        Bounded per call; callers loop until it returns 0.
+        Bounded per call; callers continue while ``has_more`` is true, even if
+        another deleter removed every candidate and ``deleted`` is zero.
 
-        :returns: The number of tickets deleted.
+        :returns: The number deleted by this call and whether another page remains.
         """
         page = self.list_tickets(project_id, limit=min(max_tickets, TICKET_PAGE_MAX))
         deleted = 0
         for ticket in page.items:
             deleted += self.delete_ticket(project_id, ticket.id)
-        return deleted
+        return DeleteProgress(deleted=deleted, has_more=page.next_cursor is not None)
 
     # ── Internals ───────────────────────────────────────────────────────────
 
@@ -747,21 +809,12 @@ class SqlAlchemyProjectTicketStore:
     def _delete_children(self, model: Any, order: Any, key: tuple[int, str, str]) -> None:
         """Delete a ticket's rows of *model* in :data:`DELETE_BATCH`-sized transactions."""
         while True:
-            batch = (
-                select(order).where(*_child_filter(model, key)).order_by(order).limit(DELETE_BATCH)
+            removed = run_write_transaction(
+                self._session_immediate,
+                "delete_ticket_children",
+                lambda session: _delete_child_batch(session, model, order, key),
             )
-
-            def write(session: Session, batch: Any = batch) -> int:
-                ids = list(session.execute(batch).scalars())
-                if ids:
-                    session.execute(
-                        delete(model).where(*_child_filter(model, key), order.in_(ids))
-                    )
-                return len(ids)
-
-            if run_write_transaction(self._session_immediate, "delete_ticket_children", write) < (
-                DELETE_BATCH
-            ):
+            if removed < DELETE_BATCH:
                 return
 
 
@@ -778,6 +831,17 @@ def _child_filter(model: Any, key: tuple[int, str, str]) -> tuple[Any, ...]:
         model.project_id == project,
         model.ticket_id == ticket,
     )
+
+
+def _delete_child_batch(
+    session: Session, model: Any, order: Any, key: tuple[int, str, str]
+) -> int:
+    """Delete up to :data:`DELETE_BATCH` of a ticket's rows of *model*; returns how many."""
+    batch = select(order).where(*_child_filter(model, key)).order_by(order).limit(DELETE_BATCH)
+    ids = list(session.execute(batch).scalars())
+    if ids:
+        session.execute(delete(model).where(*_child_filter(model, key), order.in_(ids)))
+    return len(ids)
 
 
 def _check_actor(actor: EventActor) -> None:
