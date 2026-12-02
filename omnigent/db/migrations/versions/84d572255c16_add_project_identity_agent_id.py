@@ -1,0 +1,56 @@
+"""Add a nullable agent reference to project identities.
+
+Revision ID: 84d572255c16
+Revises: 46dcd45ae38a
+
+Additive, with no default, backfill, index or foreign key. Deploy the schema
+before enabling readers of the new column. Downgrade discards agent references.
+Each direction inspects the column so committed, unstamped DDL can be retried.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects import mysql
+
+revision: str = "84d572255c16"
+down_revision: str | None = "46dcd45ae38a"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+_TABLE = "project_identities"
+_COLUMN = "agent_id"
+
+
+def _has_column() -> bool:
+    return any(
+        column["name"] == _COLUMN for column in sa.inspect(op.get_bind()).get_columns(_TABLE)
+    )
+
+
+def upgrade() -> None:
+    """Append the nullable agent reference without rewriting existing rows."""
+    if _has_column():
+        return
+    if op.get_bind().dialect.name in {"sqlite", "cloudflare_d1"}:
+        op.execute(
+            f"ALTER TABLE {_TABLE} ADD COLUMN {_COLUMN} BLOB "
+            "CONSTRAINT ck_project_identities_agent_id_uuid "
+            "CHECK (agent_id IS NULL OR length(CAST(agent_id AS BLOB)) = 16)"
+        )
+    else:
+        op.add_column(
+            _TABLE,
+            sa.Column(
+                _COLUMN, sa.LargeBinary().with_variant(mysql.BINARY(16), "mysql"), nullable=True
+            ),
+        )
+
+
+def downgrade() -> None:
+    """Remove only the agent reference, preserving the identity rows."""
+    if _has_column():
+        op.drop_column(_TABLE, _COLUMN)
