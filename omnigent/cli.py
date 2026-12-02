@@ -1338,6 +1338,19 @@ def _default_space_location() -> str:
     return str(_local_data_dir() / "spaces")
 
 
+def _warn_retired_gadget_location(cfg: dict[str, Any]) -> None:  # type: ignore[explicit-any]
+    """Warn when a pre-rename config still sets ``gadget_location``.
+
+    The value is ignored: it neither names where spaces are kept nor falls back
+    to the old gadget directory. :func:`_space_location` and the account
+    migration both read the server config, so both warn through this.
+    """
+    if "gadget_location" in cfg:
+        logging.getLogger(__name__).warning(
+            "gadget_location has been retired; use space_location (the old value is ignored)"
+        )
+
+
 def _space_location(cfg: dict[str, Any], config_path: str | None) -> str:  # type: ignore[explicit-any]
     """Where ``omnigent server`` keeps spaces for this config.
 
@@ -1347,6 +1360,7 @@ def _space_location(cfg: dict[str, Any], config_path: str | None) -> str:  # typ
     :param config_path: The config file it came from, or ``None``.
     :returns: e.g. ``"/srv/omnigent/spaces"``.
     """
+    _warn_retired_gadget_location(cfg)
     location = cfg.get("space_location") or _default_space_location()
     if config_path and not Path(location).is_absolute():
         location = str(Path(config_path).parent / location)
@@ -13264,6 +13278,7 @@ def _migration_space_location(
     if config_path is not None:
         cfg = _load_config(config_path)
         if cfg.get("space_location"):
+            # Warns about a retired gadget_location alongside resolving the location.
             location = _space_location(cfg, config_path)
             if not Path(location).is_dir():
                 raise click.BadParameter(
@@ -13271,6 +13286,8 @@ def _migration_space_location(
                     param_hint="'--config'",
                 )
             return location
+        # A config without space_location never reaches _space_location's warning.
+        _warn_retired_gadget_location(cfg)
         # The default is under the data directory, which this process can't see the
         # server's value of, so a guess could skip the check.
         raise click.UsageError(

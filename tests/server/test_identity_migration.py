@@ -666,6 +666,31 @@ def test_cli_finds_the_spaces_where_the_servers_config_keeps_them(db_uri: str, t
     assert _space_service(db_uri, store, "alice").get(space["id"])["id"] == space["id"]
 
 
+def test_a_retired_gadget_location_setting_warns_and_is_ignored(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A pre-rename ``gadget_location`` setting warns and changes nothing: spaces stay
+    where ``space_location`` (or the default) says, never at the old value."""
+    from omnigent.cli import _default_space_location, _load_config, _space_location
+
+    config = tmp_path / "config.yaml"
+    config.write_text("gadget_location: old-gadgets\n")
+    cfg = _load_config(str(config))
+
+    with caplog.at_level("WARNING", logger="omnigent.cli"):
+        default = _space_location(cfg, str(config))
+        moved = _space_location(
+            {"gadget_location": "old-gadgets", "space_location": "new-spaces"}, None
+        )
+
+    assert default == _default_space_location()
+    assert moved == "new-spaces"
+    assert (
+        "gadget_location has been retired; use space_location (the old value is ignored)"
+        in caplog.text
+    )
+
+
 @pytest.mark.parametrize("config_text", ["port: 8000\n", "space_location: missing\n"])
 def test_cli_stops_when_the_config_does_not_name_an_existing_space_directory(
     db_uri: str, tmp_path, monkeypatch: pytest.MonkeyPatch, config_text: str
