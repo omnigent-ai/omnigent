@@ -223,6 +223,66 @@ async def _create_session(
     return resp.json()
 
 
+async def test_launch_pricing_history_negotiation_preserves_legacy_acknowledgements(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.launch_pricing import HarnessInvocation, LaunchPricingIdentity
+    from omnigent.runner.launch_pricing import RunnerLaunchPricing
+    from omnigent.runtime.harnesses.process_manager import _HarnessHttpClient
+
+    monkeypatch.setenv("OMNIGENT_LAUNCH_PRICING_CONTEXTS", "1")
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    session_id = session["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.set_runner_id(session_id, "runner-history")
+    ledger = store.launch_pricing
+    assert ledger is not None
+    admission = ledger.begin_admission(session_id, "runner-history")
+    identity = LaunchPricingIdentity(harness="claude-sdk")
+    first = HarnessInvocation(uuid.uuid4().hex, 1, identity)
+    second = HarnessInvocation(uuid.uuid4().hex, 2, identity)
+    pricing = RunnerLaunchPricing(client)
+    pricing.bind_admission(session_id, admission)
+    path = f"/v1/sessions/{session_id}/launch-pricing"
+    async with _HarnessHttpClient() as older, _HarnessHttpClient() as newer:
+        older.launch_pricing_invocation = first
+        newer.launch_pricing_invocation = second
+        current = await pricing.context_for(session_id, newer)
+        late = await pricing.context_for(session_id, older)
+        assert current is not None and late is not None and current != late
+        legacy_report = {
+            "admission_id": admission,
+            "invocation_id": second.id,
+            "sequence": second.sequence,
+            "identity": identity.model_dump(mode="json"),
+            "baseline": {},
+        }
+        acknowledged = await client.post(path, json=legacy_report)
+        assert acknowledged.status_code == 200, acknowledged.text
+        assert acknowledged.json() == {"context_id": current, "historical_before": "2"}
+
+        next_admission = ledger.begin_admission(session_id, "runner-history")
+        pricing.bind_admission(session_id, next_admission)
+        recovered = await client.post(path, json={**legacy_report, "admission_id": next_admission})
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.json() == {"context_id": current, "historical_before": "0"}
+        newer.launch_pricing_invocation = HarnessInvocation(uuid.uuid4().hex, 1, identity)
+        restarted = await pricing.context_for(session_id, newer)
+        assert restarted is not None and restarted not in {current, late}
+
+        stale = await client.post(
+            path,
+            json={**legacy_report, "invocation_id": uuid.uuid4().hex, "sequence": 5},
+        )
+        assert stale.status_code == 409, stale.text
+        monkeypatch.delenv("OMNIGENT_LAUNCH_PRICING_CONTEXTS")
+        disabled = await client.post(path, json=legacy_report)
+        assert disabled.status_code == 404, disabled.text
+        pricing.bind_admission(session_id, None)
+        assert await pricing.context_for(session_id, older) is None
+
+
 async def _wait_for_idle(
     client: httpx.AsyncClient,
     session_id: str,
