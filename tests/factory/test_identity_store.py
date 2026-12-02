@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import uuid
@@ -348,6 +349,39 @@ def test_a_manager_cant_set_placement_or_tool_overrides(
         project, plain.id, actor_user_id=OWNER, session_overrides={key: value}
     )
     assert updated is not None and updated.session_overrides == {key: value}
+
+    if key == "mcp_services":
+        original = {key: {"nested": [1]}}
+        store.update_identity(project, placed.id, actor_user_id=OWNER, session_overrides=original)
+        _refused(
+            ErrorCode.FORBIDDEN,
+            store.update_identity,
+            project,
+            placed.id,
+            actor_user_id=MANAGER,
+            session_overrides={key: {"nested": [True]}},
+        )
+        assert json.dumps(store.get_identity(project, placed.id).session_overrides) == json.dumps(
+            original
+        )
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "changed"),
+    [
+        (1, True, True),
+        (False, 0, True),
+        ([1], [True], True),
+        ({"nested": [0]}, {"nested": [False]}, True),
+        ({"a": 1, "b": [False]}, {"b": [False], "a": 1}, False),
+    ],
+)
+def test_owner_only_override_comparison_preserves_json_types(
+    before: Any, after: Any, changed: bool
+) -> None:
+    assert identity_store._owner_only_changes(
+        json.dumps({"mcp_services": before}), json.dumps({"mcp_services": after})
+    ) == (["mcp_services"] if changed else [])
 
 
 def test_a_manager_still_sets_model_effort_cost_and_routing(
