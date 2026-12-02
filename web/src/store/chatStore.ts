@@ -7436,16 +7436,16 @@ export async function startStreamPump(
   let nonSseAnswersSince: number | null = null;
   let previousStreamEpoch: string | null = null;
   const nativePreviewBaselines = new Map<string, string>();
-  // A host can be learned while an open is pending or backing off; the bind
-  // snapshot may predate that gap even without a successful open.
-  let hostReaddressed = false;
+  // A host learned while an open is pending or backing off, or an open that timed
+  // out, can leave the bind snapshot behind; reconcile even without a successful open.
+  let bindSnapshotStale = false;
   // The host the latest open was addressed to.
   let openedHost = getSessionHost(id);
   const unsubscribeHost = isDatabricksWorkspace()
     ? subscribeSessionHostChanges(() => {
         const host = getSessionHost(id);
         if (host !== null && host !== openedHost) {
-          hostReaddressed = true;
+          bindSnapshotStale = true;
           liveAttempt?.abort();
         }
       })
@@ -7488,6 +7488,13 @@ export async function startStreamPump(
       try {
         const idle = presenceIdle.idleNow();
         let streamRes: Response;
+        // An open the network never answers would otherwise park a visible tab
+        // here, since the wake fast-path runs only on visibility/online events.
+        let openTimedOut = false;
+        const openTimer = setTimeout(() => {
+          openTimedOut = true;
+          attempt.abort();
+        }, SSE_STALL_TIMEOUT_MS);
         try {
           streamRes = await openSessionStream(id, attempt.signal, { idle });
         } catch (err) {
@@ -7495,10 +7502,16 @@ export async function startStreamPump(
             if (controller.signal.aborted || isConversationDisposed(id)) break;
             // Only the attempt was aborted; reopen with current presence
             // and host routing without discarding the stream binding.
-            continue;
+            if (!openTimedOut) continue;
           }
           if (isConversationDisposed(id)) break;
-          console.warn(`Session ${id}: stream connect failed, will retry`, err);
+          if (openTimedOut) bindSnapshotStale = true;
+          console.warn(
+            openTimedOut
+              ? `Session ${id}: stream open got no response in ${SSE_STALL_TIMEOUT_MS} ms, will retry`
+              : `Session ${id}: stream connect failed, will retry`,
+            err,
+          );
           failedOpens += 1;
           // Offline failures are the network, not the sign-in, so only probe while online.
           if (navigator.onLine && (await streamSignInExpired(id, failedOpens, controller.signal))) {
@@ -7507,6 +7520,8 @@ export async function startStreamPump(
             break;
           }
           continue;
+        } finally {
+          clearTimeout(openTimer);
         }
 
         if (controller.signal.aborted || isConversationDisposed(id)) break;
@@ -7576,13 +7591,13 @@ export async function startStreamPump(
           continue;
         }
 
-        const reconnecting = hasConnected || hostReaddressed;
+        const reconnecting = hasConnected || bindSnapshotStale;
         const streamEpoch = streamRes.headers.get("x-omnigent-stream-epoch");
         if (!hasConnected) clearSseLog(id);
         hasConnected = true;
         streamOpened = true;
         noteSessionStreamOpen(id, reconnecting);
-        hostReaddressed = false;
+        bindSnapshotStale = false;
         failedOpens = 0;
         consecutive404s = 0;
         nonSseAnswersSince = null;

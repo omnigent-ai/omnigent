@@ -6345,12 +6345,26 @@ describe("chatStore — startStreamPump reconnect loop", () => {
   const getState = useChatStore.getState as unknown as Parameters<typeof startStreamPump>[3];
 
   /** Route `/stream` opens to controllable sinks; everything else hits the
-   *  default handler. Returns the growing list of opened stream sinks. */
-  function routeStreamOpens(epochs: readonly string[] = []): StreamSink[] {
+   *  default handler. Returns the growing list of opened stream sinks.
+   *  Opens numbered in `heldOpens` (1-based) never answer until aborted. */
+  function routeStreamOpens(
+    epochs: readonly string[] = [],
+    heldOpens: readonly number[] = [],
+  ): StreamSink[] {
     const sinks: StreamSink[] = [];
+    let opens = 0;
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       if (/\/v1\/sessions\/[^/]+\/stream$/.test(url)) {
+        opens += 1;
+        if (heldOpens.includes(opens)) {
+          // jsdom's DOMException is not an Error, unlike a browser's fetch abort.
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+            );
+          });
+        }
         const sink = pushableStream();
         sinks.push(sink);
         const response = mockResponse(null, { bodyStream: sink.stream });
@@ -7499,6 +7513,48 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await drainAsync(2);
     await loop;
   });
+
+  it.each([
+    ["first open", 1],
+    ["reconnect", 2],
+  ] as const)(
+    "retries a %s that never gets a response and reconciles the gap",
+    async (_label, heldOpen) => {
+      const preGap = [userMessage("held_pre", "before the drop")];
+      seedSession("conv_held_open", preGap);
+      const sinks = routeStreamOpens([], [heldOpen]);
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: "conv_held_open",
+        abortController: controller,
+        blocks: itemsToBlocks(preGap),
+      });
+
+      const loop = startStreamPump("conv_held_open", controller, setState, getState);
+      await drainAsync();
+      if (heldOpen === 2) {
+        sinks[0]!.error();
+        await drainAsync();
+      }
+      const answeredBefore = heldOpen - 1;
+      const gapItem = userMessage("held_gap", "committed while the open hangs");
+      seedSessionItems("conv_held_open", [...preGap, gapItem]);
+
+      // The visible tab abandons the held open at its deadline, then backs off
+      // like any failed open before retrying.
+      await vi.advanceTimersByTimeAsync(SSE_STALL_TIMEOUT_MS);
+      expect(sinks).toHaveLength(answeredBefore);
+      await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+      await drainAsync();
+      expect(sinks).toHaveLength(answeredBefore + 1);
+      expect(useChatStore.getState().blocks.map((b) => b.ctx.itemId)).toContain(gapItem.id);
+
+      sinks[answeredBefore]!.push("data: [DONE]\n\n");
+      sinks[answeredBefore]!.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
 
   it("acks an optimistic user bubble when reconnect backfills its committed item", async () => {
     const before = userMessage("ack_pre", "before the gap");
