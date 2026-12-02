@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import uuid
 from typing import Any
 
@@ -560,15 +561,28 @@ def test_every_read_names_a_key_or_carries_a_limit(
     try:
         identity = store.create_identity(project, actor_user_id=OWNER, name="Bounded")
         store.update_identity(project, identity.id, actor_user_id=OWNER, name="Still bounded")
+        store.get_identity(project, identity.id)
         store.list_identities(project)
     finally:
         sa.event.remove(store._engine, "before_cursor_execute", record)
-    unbounded = [
-        statement
-        for statement in statements
-        if "LIMIT" not in statement.upper() and "WHERE" not in statement.upper()
-    ]
-    assert statements and not unbounded
+    for statement in statements:
+        if "LIMIT" in statement.upper():
+            continue
+        # A project predicate alone still scans all of its identities. An unlimited
+        # read must name every column of the table's primary key with equality.
+        table = re.search(r"\bFROM (\w+)\b", statement, re.IGNORECASE)
+        assert table is not None, statement
+        table_name = table.group(1)
+        keys = (
+            ("workspace_id", "project_id", "id")
+            if table_name == "project_identities"
+            else ("workspace_id", "id")
+        )
+        where = statement.upper().split("WHERE", 1)[-1]
+        assert all(
+            re.search(rf"\b{table_name}\.{key}\s*=\s*", where, re.IGNORECASE) for key in keys
+        ), statement
+    assert statements
 
 
 def test_only_the_owner_in_person_sets_what_runs_as_the_owner(
