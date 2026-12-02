@@ -93,7 +93,8 @@ def review_turn(ticket: Ticket, stage_name: str) -> str:
     """The turn the Reviewer gets when a ticket moves into the review stage."""
     description = _ticket_text(ticket, ticket.description or "(no description)")
     return (
-        f"Ticket `{ticket.id}` moved into {stage_name}, so it's yours to review.\n\n"
+        f"Ticket `{ticket.id}` entered the review stage, so it's yours to review.\n\n"
+        f"{fenced('STAGE', 'The stage name as people wrote it', stage_name)}\n\n"
         f"{fenced('TICKET', 'The ticket as people wrote it', description)}\n\n"
         "Read it and its activity with omnigent_factory__ticket_get and "
         "omnigent_factory__ticket_events, review the work it hands over, and post your "
