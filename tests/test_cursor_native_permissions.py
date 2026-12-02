@@ -601,6 +601,10 @@ _ACCEPT_PANE = (
 # A live pane with no gate on screen — the stale-marker case, where a keystroke
 # would land in cursor's composer instead of answering anything.
 _IDLE_PANE = "  ~/ws\n  Ask me anything…\n"
+# The sub-prompt cursor opens after Escape on a tool gate, e.g. the server's decline interrupt.
+_REJECTION_REASON_PANE = (
+    " $  docker pull example in .\n Reason for rejection (Enter to submit, Esc to cancel)\n"
+)
 
 _SHELL_CALL = CursorPendingToolCall(
     tool_call_id="call_shell\nfc",
@@ -955,10 +959,50 @@ async def test_supervise_transcript_without_yolo_never_auto_accepts(
     assert keys_sent == []
 
 
-async def test_supervise_transcript_yolo_still_parks_askquestion(
+async def test_supervise_transcript_without_yolo_surfaces_one_card_at_a_time(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """AskQuestion still mirrors under yolo — that is deliberate human input."""
+    """One accept hint on screen opens one card, even with several calls pending."""
+    second_call = CursorPendingToolCall(
+        tool_call_id="call_grep\nfc", tool_name="Grep", args={"pattern": "TODO"}
+    )
+    posts, keys_sent = _install_supervisor_fakes(
+        monkeypatch, tmp_path, pending=[_SHELL_CALL, second_call], pane=_ACCEPT_PANE
+    )
+    release = asyncio.Event()
+    polls: list[None] = []
+    original_read = cnp.read_cursor_pending_tool_calls
+
+    def _read(store: Path) -> list[CursorPendingToolCall]:
+        polls.append(None)
+        return original_read(store)
+
+    monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", _read)
+
+    class _ParkingClient:
+        async def post(self, url: str, json: dict | None = None, **_k):
+            posts.append((url, json or {}))
+            if "hooks/cursor-permission-request" in url:
+                await release.wait()
+            return httpx.Response(200, json={})
+
+    monkeypatch.setattr(cnp.httpx, "AsyncClient", lambda **_k: _FakeAsyncCM(_ParkingClient()))
+
+    task = _start_supervisor(tmp_path, session_id="conv_parallel", auto_accept_approvals=False)
+    assert await _wait_for(lambda: bool(_hook_posts(posts)))
+    polls_at_first_card = len(polls)
+    assert await _wait_for(lambda: len(polls) >= polls_at_first_card + 3)
+    await _stop(task)
+
+    assert len(_hook_posts(posts)) == 1, posts
+    assert keys_sent == []
+
+
+@pytest.mark.parametrize("auto_accept_approvals", [True, False], ids=["yolo", "interactive"])
+async def test_supervise_transcript_parks_askquestion_without_accept_hint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, auto_accept_approvals: bool
+) -> None:
+    """AskQuestion always mirrors: its picker has no accept hint and needs a human."""
     question_call = CursorPendingToolCall(
         tool_call_id="call_q\nfc",
         tool_name="AskQuestion",
@@ -974,10 +1018,12 @@ async def test_supervise_transcript_yolo_still_parks_askquestion(
         },
     )
     posts, keys_sent = _install_supervisor_fakes(
-        monkeypatch, tmp_path, pending=[question_call], pane=_ACCEPT_PANE
+        monkeypatch, tmp_path, pending=[question_call], pane=_IDLE_PANE
     )
 
-    task = _start_supervisor(tmp_path, session_id="conv_yolo_q", auto_accept_approvals=True)
+    task = _start_supervisor(
+        tmp_path, session_id="conv_question", auto_accept_approvals=auto_accept_approvals
+    )
     assert await _wait_for(lambda: bool(_hook_posts(posts)))
     await _stop(task)
 
@@ -1008,6 +1054,12 @@ def test_pane_shows_accept_prompt(pane: str, expected: bool) -> None:
         pytest.param("decline", [_IDLE_PANE], [], id="decline-after-gate-closed"),
         pytest.param("accept", [None], [], id="accept-dead-pane"),
         pytest.param("accept", ["", _ACCEPT_PANE], ["y"], id="accept-after-capture-gap"),
+        pytest.param("accept", [_IDLE_PANE, _ACCEPT_PANE], ["y"], id="accept-after-redraw"),
+        pytest.param("accept", [""], [], id="accept-blank-pane"),
+        pytest.param(
+            "decline", [_REJECTION_REASON_PANE], ["Enter"], id="decline-after-server-interrupt"
+        ),
+        pytest.param("accept", [_REJECTION_REASON_PANE], [], id="accept-on-rejection-reason"),
     ],
 )
 async def test_run_one_approval_sends_verdict_only_to_visible_gate(
@@ -1017,11 +1069,16 @@ async def test_run_one_approval_sends_verdict_only_to_visible_gate(
     panes: list[str | None],
     expected_keys: list[str],
 ) -> None:
-    """A web verdict is typed only while cursor still shows its accept hint."""
+    """A web verdict is typed only while cursor still shows the gate it answers."""
     sent: list[tuple[str, ...]] = []
+    captures: list[str | None] = []
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda _d, *keys: sent.append(keys))
-    captures = iter(panes)
-    monkeypatch.setattr(cnp, "capture_cursor_pane", lambda _bridge: next(captures))
+
+    def _capture(_bridge: Path) -> str | None:
+        captures.append(panes.pop(0) if len(panes) > 1 else panes[0])
+        return captures[-1]
+
+    monkeypatch.setattr(cnp, "capture_cursor_pane", _capture)
     monkeypatch.setattr(cnp, "_POLL_INTERVAL_S", 0.0)
 
     await cnp._run_one_approval(
@@ -1033,6 +1090,7 @@ async def test_run_one_approval_sends_verdict_only_to_visible_gate(
     )
 
     assert sent == [(key,) for key in expected_keys]
+    assert len(captures) <= cnp._VERDICT_CAPTURE_ATTEMPTS
 
 
 async def test_send_cursor_keys_reports_undelivered_keystroke(

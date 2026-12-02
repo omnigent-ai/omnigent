@@ -20,9 +20,10 @@ tails cursor's chat ``store.db`` — the SAME store the forwarder mirrors — fo
 
 Detection lives in the transcript (keyed on the stable ``toolCallId``), NOT in
 pane scraping — which silently missed any prompt whose wording fell outside a
-regex. The pane delivers the keystroke verdict, and a tool gate surfaces (and
-receives a verdict) only while the pane shows cursor's accept hint: newer
-cursor-agent builds keep the pending marker on calls that run unprompted. This does
+regex. The pane delivers the keystroke verdict; a tool gate surfaces only while
+the pane shows cursor's accept hint, and its verdict is typed only while the gate
+is still on screen, since newer cursor-agent builds keep the pending marker on
+calls that run unprompted. This does
 NOT modify cursor's JS bundle and does NOT suppress cursor's native gate; the
 TUI prompt remains the source of truth and the benign fallback if store
 detection ever fails. Sessions launched with ``--yolo`` / ``--force`` / ``-f``
@@ -183,9 +184,12 @@ async def _run_one_approval(
     if result is None:
         return
     action = result.get("action")
-    if action in {"accept", "decline", "cancel"} and not await _accept_prompt_on_screen(
-        bridge_dir, attempts=_VERDICT_CAPTURE_ATTEMPTS
-    ):
+    if action not in {"accept", "decline", "cancel"}:
+        return
+    pane = await _gate_pane(
+        bridge_dir, attempts=_VERDICT_CAPTURE_ATTEMPTS, rejection_reason=action != "accept"
+    )
+    if pane is None:
         _logger.warning(
             "cursor approval verdict %r not delivered: no approval prompt on screen; "
             "session=%s elicitation_id=%s",
@@ -196,7 +200,10 @@ async def _run_one_approval(
         return
     if action == "accept":
         await _send_cursor_keys(bridge_dir, session_id, prompt.accept_key)
-    elif action in {"decline", "cancel"}:
+    elif _REJECTION_REASON_RE.search(pane):
+        # The server's decline interrupt already pressed Escape on the gate.
+        await _send_cursor_keys(bridge_dir, session_id, "Enter")
+    else:
         # Cursor's tool-reject doesn't dismiss on the decline key alone — it
         # opens a "Reason for rejection (Enter to submit, Esc to cancel)"
         # sub-prompt and waits there. Follow the decline key with Enter to
@@ -305,9 +312,8 @@ async def _post_external_elicitation_resolved(
 # no prompt-wording allowlist. The pane is still used to DELIVER the verdict
 # (send-keys ``y`` / ``Escape``) and to confirm that a gate is on screen.
 #
-# Verified against cursor-agent 2026.06.24; 2026.12.01 keeps the marker on every
-# in-flight call, so cards also need the accept hint below. The store schema is
-# private, so cursor's own TUI gate stays authoritative.
+# Cursor may keep the marker on every in-flight call, so cards and verdicts also
+# need the accept hint below; cursor's own TUI gate stays authoritative.
 # ─────────────────────────────────────────────────────────────────────────────
 
 # tmux keys for the verdict. The transcript records WHAT cursor is asking but
@@ -354,6 +360,8 @@ _VERDICT_CAPTURE_ATTEMPTS = 3
 _ACCEPT_KEY_HINT_RE = re.compile(
     rf"\(\s*{re.escape(_TRANSCRIPT_ACCEPT_KEY)}\s*(?:/[^)\n]*)?\)", re.IGNORECASE
 )
+# The sub-prompt the decline key opens; Enter submits it with an empty reason.
+_REJECTION_REASON_RE = re.compile(r"Reason for rejection.*Enter to submit", re.IGNORECASE)
 
 _YOLO_FLAGS = frozenset({"--yolo", "--force", "-f"})
 # Values that turn an explicit ``--yolo=<value>`` back off. Anything else in the
@@ -390,17 +398,23 @@ def _pane_shows_accept_prompt(pane: str) -> bool:
     return bool(_ACCEPT_KEY_HINT_RE.search(pane))
 
 
-async def _accept_prompt_on_screen(bridge_dir: Path, *, attempts: int = 1) -> bool:
-    """Return whether the pane shows cursor's accept hint, retrying blank captures."""
+async def _gate_pane(
+    bridge_dir: Path, *, attempts: int = 1, rejection_reason: bool = False
+) -> str | None:
+    """Return the pane once it shows cursor's accept hint, or ``None`` if it never does.
+
+    ``rejection_reason`` also accepts cursor's rejection-reason sub-prompt."""
     for attempt in range(attempts):
         pane = await asyncio.to_thread(capture_cursor_pane, bridge_dir)
         if pane is None:
-            return False
-        if pane.strip():
-            return _pane_shows_accept_prompt(pane)
+            return None
+        if _pane_shows_accept_prompt(pane) or (
+            rejection_reason and _REJECTION_REASON_RE.search(pane)
+        ):
+            return pane
         if attempt + 1 < attempts:
             await asyncio.sleep(_POLL_INTERVAL_S)
-    return False
+    return None
 
 
 @dataclass(frozen=True)
@@ -858,8 +872,9 @@ async def supervise_cursor_transcript_elicitations(
     stayed continuously pending for ``settle_s`` — auto-approved calls resolve
     inside cursor's gate-decision window and so never produce a (flashing) card,
     while a call that truly waits on a human persists well past it. A tool gate
-    also needs cursor's accept hint on screen: newer cursor-agent builds keep
-    the pending marker on calls that run without asking. A surfaced call is
+    also needs cursor's accept hint on screen, and only one tool-gate card is
+    open at a time: newer cursor-agent builds keep the pending marker on calls
+    that run without asking. A surfaced call is
     parked on the server hook exactly as the pane mirror does; on the web
     verdict it sends the ``y`` / ``Escape`` keystroke into the pane, and when a
     surfaced call later vanishes from the store while still parked (answered in
@@ -987,8 +1002,10 @@ async def supervise_cursor_transcript_elicitations(
                         if outcome is not _YoloAccept.SURFACE_CARD:
                             continue
                     elif not _is_question_call(call):
+                        if approval_waiting:
+                            continue
                         if prompt_on_screen is None:
-                            prompt_on_screen = await _accept_prompt_on_screen(bridge_dir)
+                            prompt_on_screen = await _gate_pane(bridge_dir) is not None
                         if not prompt_on_screen:
                             continue
                     elicitation_id = cursor_tool_call_elicitation_id(session_id, call.tool_call_id)
@@ -1020,6 +1037,7 @@ async def supervise_cursor_transcript_elicitations(
                         "task": task,
                     }
                     auto_accept_available = False
+                    approval_waiting = True
                     first_seen.pop(call.tool_call_id, None)
             except asyncio.CancelledError:
                 raise

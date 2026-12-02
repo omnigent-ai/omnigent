@@ -74,8 +74,10 @@ rather than `json.loads`-ing the whole row.
 **The marker alone is not proof of a gate on newer builds.** From cursor-agent 2026.12.01, the
 marker stays on every in-flight call until it completes, including calls Cursor runs without
 asking. A tool-approval card therefore also requires Cursor's parenthesised accept hint
-(`→ Run (once) (y)`) in the visible pane. A pending call with no hint on screen, or with a dead
-pane, gets no card; Cursor runs it, or the user answers in the embedded terminal.
+(`→ Run (once) (y)`) in the visible pane. Outside yolo sessions (below), a pending call with no
+hint on screen, or with a dead pane, gets no card; Cursor runs it, or the user answers in the
+embedded terminal. Because the pane renders one gate at a time, at most one tool-approval card
+is open at a time.
 `AskQuestion` keeps the marker-only path, because its picker has no `(y)` hint.
 
 ### Settle / debounce (small backstop)
@@ -89,10 +91,11 @@ discriminator is what let it shrink safely.)
 
 ### Keystroke delivery
 
-The pane is still used to *deliver* the verdict. An approval verdict is sent only while the
-accept hint is still on screen: if the gate closed while the card was open, no `y` or `Escape`
-is typed into Cursor's composer, and a blank capture is retried briefly before giving up. Two
-gotchas, both handled in `_send_cursor_keys`:
+The pane is still used to *deliver* the verdict. An approval verdict is sent only while its gate
+is still on screen (the accept hint, or for a decline the rejection-reason sub-prompt below): if
+the gate closed while the card was open, no `y` or `Escape` is typed into Cursor's composer. A capture without the hint is retried briefly before giving
+up, so a frame caught mid-redraw does not drop the verdict. Two gotchas, both handled in
+`_send_cursor_keys`:
 
 - **Send keys one at a time** with a short gap and a longer settle before `Enter` — the cursor
   TUI re-renders between keys and **drops a back-to-back burst** sent in one `tmux send-keys`
@@ -101,8 +104,10 @@ gotchas, both handled in `_send_cursor_keys`:
 - **Reject is a two-step.** Cursor's tool-reject doesn't dismiss on the decline key alone — it
   opens a *"Reason for rejection (Enter to submit, Esc to cancel)"* sub-prompt. The approval
   decline path sends the decline key **then `Enter`** to submit an empty reason, so the TUI
-  doesn't park at the reason input. (The `AskQuestion` picker's "Esc to skip" dismisses
-  cleanly, so the question decline is a single key.)
+  doesn't park at the reason input. The server interrupts the session (`Escape`) before it
+  returns a decline, so that sub-prompt is often already open; then only `Enter` is sent.
+  (The `AskQuestion` picker's "Esc to skip" dismisses cleanly, so the question decline is a
+  single key.)
 
 ### Yolo sessions (Run Everything)
 
@@ -198,10 +203,11 @@ in-memory. Byte-scanning the frames for embedded JSON reveals the pending tool c
   (and the marker present back to 2026.06.18). 2026.12.01 keeps the marker on in-flight calls,
   which is why cards now also require the on-screen accept hint. Failure stays benign (TUI gate
   authoritative).
-- **The accept hint does not name its call.** While one call's gate is visible, another pending
-  call that settled in the same poll can also surface a card, and approving it answers the
-  visible gate. On 2026.12.01 a card answered in the TUI also stays open until the tool finishes,
-  because its marker remains; a later verdict is dropped unless another gate is on screen.
+- **The accept hint does not name its call.** With several calls pending (parallel tool calls),
+  the one open card may describe a different call than the gate on screen, and approving it
+  answers the visible gate. On 2026.12.01 a card answered in the TUI can stay open until its tool
+  finishes, because its marker remains, and holds back the next card until then. A verdict sent
+  to it is dropped unless another gate is on screen.
 - **Why a `--yolo` session gates at all is unconfirmed.** cursor documents `--force` as "force
   allow commands unless explicitly denied", so a surviving gate may be one cursor deliberately
   held back (a user deny rule, or a server-side classifier). The auto-accept above answers it
