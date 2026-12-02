@@ -428,17 +428,18 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
             lead_url, json={"session_overrides": {"permission_mode": mode}}, headers=HEADERS
         )
         assert refused.status_code == 400, (mode, refused.text)
-    # Launch args can be stored, but the Lead's session refuses them and nothing starts.
+    # Invalid launch flags are rejected before changing the saved identity.
     stored = await client.patch(
         lead_url,
         json={"session_overrides": {"terminal_launch_args": ["--dangerously-skip-permissions"]}},
         headers=HEADERS,
     )
-    assert stored.status_code == 200, stored.text
+    assert stored.status_code == 400, stored.text
     assert (await _start(client, project_id, "orchestrator")).status_code == 400
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     lead = identities.get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead is not None and lead.active_session_id is None
+    assert lead.session_overrides == {}
 
     cleared = await client.patch(lead_url, json={"session_overrides": {}}, headers=HEADERS)
     assert cleared.status_code == 200, cleared.text
@@ -665,7 +666,7 @@ async def test_an_agent_spec_that_skips_approval_never_starts_an_identity_sessio
 
 @pytest.mark.parametrize("parent", PARENT_AGENT_IDS, ids=["native-parent", "sdk-parent"])
 async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
-    client_for: Any, db_uri: str, parent: str
+    client_for: Any, db_uri: str, parent: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
@@ -708,6 +709,29 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
     from omnigent.factory.role_launch import role_relaunch_args
 
     role_session = careful.json()
+    conversations = SqlAlchemyConversationStore(db_uri)
+    creator_headers = _agent_in(
+        db_uri, project_id, host_id=_online_host(client._transport.app, monkeypatch)
+    )
+    conversations.set_labels(
+        creator_headers[ORCHESTRATION_SOURCE_HEADER], {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
+    )
+    before = {row.id for row in conversations.list_conversations(limit=100).data}
+    for fields, headers in (
+        ({"parent_session_id": role_session["id"]}, HEADERS),
+        ({}, creator_headers),
+    ):
+        refused = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": IDENTITY_AGENT_ID,
+                "terminal_launch_args": ["--verbose"],
+                **fields,
+            },
+            headers=headers,
+        )
+        assert refused.status_code == 400 and "launch args" in refused.text, refused.text
+    assert {row.id for row in conversations.list_conversations(limit=100).data} == before
     for sub_agent in ("sneaky", "sdkbypass", "default_native"):
         child = await client.post(
             "/v1/sessions",
@@ -1198,11 +1222,37 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
 
 
 async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_person(
-    client_for: Any, db_uri: str
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
+    safe_specs = (
+        (uuid.uuid4().hex, "claude-native", "plan"),
+        (uuid.uuid4().hex, "codex-native", "read-only"),
+    )
+    for agent_id, harness, mode in safe_specs:
+        name = f"safe-{harness}"
+        executor = f"harness: {harness}\n    permission_mode: {mode}"
+        monkeypatch.setitem(AGENT_SPECS, agent_id, (name, executor))
+        monkeypatch.setitem(SUB_AGENTS, name, executor)
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     as_identity = {"project_id": project_id, "project_identity_id": identity_id}
+    for agent_id, harness, mode in safe_specs:
+        name = f"safe-{harness}"
+        for selection in (
+            {"agent_id": agent_id},
+            {"agent_id": SDK_PARENT_AGENT_ID, "sub_agent_name": name},
+        ):
+            response = await client.post(
+                "/v1/sessions", json={**as_identity, **selection}, headers=HEADERS
+            )
+            assert response.status_code == 201, response.text
+            session = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+            assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][mode]
+            assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+                project_id, identity_id, None, expected=session.id
+            )
     # Naming an agent whose spec skips approval isn't choosing that mode, whichever way
     # the spec says it.
     for agent_id in (BYPASS_AGENT_ID, YOLO_AGENT_ID, SDK_BYPASS_AGENT_ID):
@@ -1443,13 +1493,26 @@ async def test_role_launch_flags_are_checked_in_each_layer(
     overrides: dict[str, Any] = {}
     if layer == "identity":
         overrides["terminal_launch_args"] = [flag]
-    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
-        project_id,
-        identity_id,
-        actor_user_id=ALICE,
-        agent_id=NATIVE_AGENT_ID,
-        session_overrides=overrides,
-    )
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    if layer == "identity":
+        from dataclasses import replace
+
+        legacy = replace(
+            identities.get_identity(project_id, identity_id),
+            agent_id=NATIVE_AGENT_ID,
+            session_overrides=overrides,
+        )
+        monkeypatch.setattr(
+            SqlAlchemyProjectIdentityStore, "get_identity", lambda *args, **kwargs: legacy
+        )
+    else:
+        identities.update_identity(
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            agent_id=NATIVE_AGENT_ID,
+            session_overrides=overrides,
+        )
     if layer == "project":
         SqlAlchemyProjectStore(db_uri).update(
             project_id,

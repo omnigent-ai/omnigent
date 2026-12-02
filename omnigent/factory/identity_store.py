@@ -191,6 +191,9 @@ def _overrides(overrides: Mapping[str, Any]) -> str | None:
             raise _invalid("terminal_launch_args must be a list of strings")
         elif value is None:
             raise _invalid(f"omit {key} to inherit the project's setting")
+    from omnigent.factory.role_launch import require_role_launch_flags
+
+    require_role_launch_flags(overrides.get("terminal_launch_args"))
     if overrides.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES:
         raise _invalid("an identity's sessions can't use a mode that skips approval")
     if not overrides:

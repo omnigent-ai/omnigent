@@ -187,6 +187,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         {"model": ""},
         {"use_worktree": "yes"},
         {"terminal_launch_args": "--verbose"},
+        {"terminal_launch_args": ["--verbose"]},
         {"cost_control": None},
         {"permission_mode": "bypassPermissions"},
         {"mcp_services": os.urandom(5_000).hex()},
