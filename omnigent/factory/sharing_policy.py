@@ -19,15 +19,14 @@ from typing import Any
 
 from omnigent.entities import Project
 from omnigent.server import session_sharing
-from omnigent.server.auth import (
-    LEVEL_READ,
-    SharingMode,
-    level_rank,
-    level_satisfies,
-    workspace_sharing_blocked,
-)
+from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
 from omnigent.stores.conversation_store import ConversationStore
-from omnigent.stores.project_store.access import Grant, Page, ProjectAccessProvider
+from omnigent.stores.project_store.access import (
+    GRANTABLE_LEVELS,
+    Grant,
+    Page,
+    ProjectAccessProvider,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -46,10 +45,9 @@ def factory_sharing_mode(state: Any) -> SharingMode:
         return SharingMode.OFF
 
 
-def _capped(level: int | None, allowed: Iterable[int]) -> int | None:
-    """The highest level in *allowed* that *level* reaches by rank, if any."""
-    reached = [candidate for candidate in allowed if level_satisfies(level, candidate)]
-    return max(reached, key=level_rank, default=None)
+def _capped(level: int, allowed: Iterable[int]) -> int | None:
+    """The highest level in *allowed* at or below *level*, if any."""
+    return max((candidate for candidate in allowed if candidate <= level), default=None)
 
 
 class SharingPolicyProvider:
@@ -89,7 +87,8 @@ class SharingPolicyProvider:
             return True
 
     def _project_level(self, level: int | None, mode: SharingMode) -> int | None:
-        if mode == SharingMode.OFF:
+        # Levels compare as ints, so one that isn't READ, EDIT or MANAGE gives nothing.
+        if mode == SharingMode.OFF or level not in GRANTABLE_LEVELS:
             return None
         if mode in _READ_ONLY_MODES and self._caps_project_levels():
             return _capped(level, session_sharing.READ_ONLY_MODE_LEVELS)
@@ -146,7 +145,7 @@ class SharingPolicyProvider:
         levels = {
             session_id: LEVEL_READ
             for session_id, level in levels.items()
-            if level_satisfies(level, LEVEL_READ)
+            if level in GRANTABLE_LEVELS
         }
         if mode == SharingMode.RESTRICTED_READ_ONLY and levels:
             found = (

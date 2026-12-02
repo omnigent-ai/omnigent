@@ -32,7 +32,6 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AuthProvider,
     effective_admin,
-    level_satisfies,
     local_single_user_enabled,
 )
 from omnigent.server.permissions import (
@@ -43,7 +42,6 @@ from omnigent.server.permissions import (
 )
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.project_store.access import higher_level
 
 _LEVEL_NAMES = {1: "read", 2: "edit", 3: "manage", 4: "owner"}
 
@@ -367,9 +365,9 @@ def require_access_and_level_sync(
             # conversation, so reuse the rows already fetched, then add its project's.
             via_project = project_level(user_id, conv, level)
             if via_project is not None:
-                level = higher_level(level, via_project)
-            allowed = resolved_allows(access, required_level) or level_satisfies(
-                via_project, required_level
+                level = via_project if level is None else max(level, via_project)
+            allowed = resolved_allows(access, required_level) or (
+                via_project is not None and via_project >= required_level
             )
         else:
             # Sub-agent: access delegates to the parent chain. Defer to the

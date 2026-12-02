@@ -2058,7 +2058,7 @@ def create_app(
     :param project_access_provider: Project access beyond ownership (levels, shares and
         project-derived session access), consulted only while ``factory`` is on for the
         caller. ``None`` uses the ``project_shares`` table with a ``project_store``,
-        and otherwise the owner-only default, which keeps projects owner-private.
+        and otherwise the default, which gives the owner MANAGE and shares nothing.
         Either is capped by the sharing mode (``factory_sharing_mode`` on
         ``app.state`` when set, else ``sharing_mode``). Read-only modes cap project
         levels too, unless a deployment sets ``factory_cap_project_levels`` on
@@ -2835,7 +2835,7 @@ def create_app(
         project_access_provider = (
             SqlProjectShareProvider(project_store.storage_location)
             if project_store is not None
-            else OwnerOnlyProjectAccessProvider()
+            else DefaultProjectAccessProvider()
         )
     # The one place the sharing mode caps project access, for every caller.
     app.state.project_access_provider = SharingPolicyProvider(

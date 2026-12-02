@@ -16,13 +16,7 @@ from typing import Protocol
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.entities import Conversation, ResolvedAccess
-from omnigent.server.auth import (
-    LEVEL_MANAGE,
-    LEVEL_OWNER,
-    effective_admin,
-    level_rank,
-    level_satisfies,
-)
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -105,7 +99,7 @@ def project_level(
 ) -> int | None:
     """The session level *conversation*'s project gives *user_id*, when it could add to
     *own_level*; a project confers at most MANAGE, so MANAGE or more asks nothing."""
-    if level_rank(own_level) >= level_rank(LEVEL_MANAGE):
+    if own_level is not None and own_level >= LEVEL_MANAGE:
         return None
     return project_session_levels(user_id, [conversation]).get(conversation.id)
 
@@ -163,7 +157,8 @@ def check_session_access(
 
     if permission_store.check_access(user_id, conversation_id, required_level):
         return True
-    return level_satisfies(project_level(user_id, conv, None), required_level)
+    via_project = project_level(user_id, conv, None)
+    return via_project is not None and via_project >= required_level
 
 
 def resolved_allows(access: ResolvedAccess, required_level: int) -> bool:
