@@ -34,8 +34,9 @@ class SqlBetaFactoryDoc(OmnigentBase):
     One small versioned document per ``(project, kind, key)``, such as a KPI
     definition or a project's memory entry.
 
-    :param project_id: The owning project, or a reserved all-zero ID for workspace
-        scope and ``...01`` for per-user scope.
+    :param project_id: The owning project, or a reserved scope: all zeros for the
+        workspace's, or 8 bytes ending in ``01`` then 8 bytes of a user's hash for
+        that user's own.
     :param kind: Document kind code from the beta kind registry.
     :param doc_key: The document's key within its kind, as bytes.
     :param payload: ``{"v": n, ...}`` as one storage envelope.
