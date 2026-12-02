@@ -884,7 +884,7 @@ const WORKING_ROW_CLOSE: KeyframeAnimationOptions = {
  * The Working row, kept while it eases closed after the turn ends, so a
  * transcript scrolled to its end doesn't drop by the row's height in one frame.
  */
-export function WorkingIndicatorRow({ show }: { show: boolean }) {
+export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({ show }: { show: boolean }) {
   const rowRef = useRef<HTMLDivElement>(null);
   const [shown, setShown] = useState(show);
   const [closing, setClosing] = useState(false);
@@ -920,7 +920,7 @@ export function WorkingIndicatorRow({ show }: { show: boolean }) {
       <WorkingIndicator />
     </div>
   );
-}
+});
 
 /**
  * Decide whether to render the main chat's "Working…" indicator.
@@ -1920,7 +1920,7 @@ export function ScrollToBottomOnSend({ nonce }: { nonce: number }) {
 const POINTER_STATE_EVENTS = ["pointerdown", "pointerup", "pointercancel"] as const;
 
 /** Keep bottom-locked readers pinned when the viewport or the transcript changes height. */
-export function KeepBottomOnResize() {
+export const KeepBottomOnResize = memo(function KeepBottomOnResize() {
   const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> & {
     scrollRef?: React.RefObject<HTMLElement>;
   };
@@ -2000,7 +2000,7 @@ export function KeepBottomOnResize() {
   }, [scrollRef, contentRef, scrollToBottom, state]);
 
   return null;
-}
+});
 
 export function HistoryLoadingIndicator() {
   return (
@@ -2067,7 +2067,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-export function HistoryAutoLoader({
+export const HistoryAutoLoader = memo(function HistoryAutoLoader({
   scrollElement,
   rowCount,
 }: {
@@ -2344,7 +2344,7 @@ export function HistoryAutoLoader({
 
   // No visible control — history loads purely on reader input.
   return null;
-}
+});
 
 /** Top inset for a pinned anchor: 16px beyond the fade's fully opaque edge. */
 const PINNED_ANCHOR_TOP_GAP_PX = 96;
@@ -2686,7 +2686,7 @@ export function ConversationScrollRefBridge({
  * @param scroller - Scroll container + lock controls (ConversationScrollRefBridge).
  * @param hasMoreHistory - Whether older messages exist before the loaded window.
  */
-export function JumpToTopButton({
+export const JumpToTopButton = memo(function JumpToTopButton({
   containerEl,
   scroller,
   hasMoreHistory,
@@ -2841,4 +2841,4 @@ export function JumpToTopButton({
       </Button>
     </div>
   );
-}
+});
