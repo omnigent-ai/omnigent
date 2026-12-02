@@ -1038,8 +1038,8 @@ class FactoryRuntime:
 
         It runs for any project with a Factory namespace, even after the feature
         or project opt-in is turned off, so deletion leaves no core rows behind.
-        Beta rows are removed by the deleted-project
-        sweep, so beta latency and failures never enter this request.
+        Beta documents and events are removed by retention outside this request.
+        Queue storage needs deleted-project cleanup before a production consumer is enabled.
 
         :returns: ``False`` when tickets remain after this call's batches, so the
             caller must keep the project row and try again; otherwise ``True``.
