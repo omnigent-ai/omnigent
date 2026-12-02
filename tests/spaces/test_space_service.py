@@ -1175,6 +1175,68 @@ def test_ci_doctor_rule_guard_accepts_budgeted_records(spaces: Fixture) -> None:
         )
 
 
+def test_ci_doctor_plan_cadence_bounds(spaces: Fixture) -> None:
+    # The template's plan.cadence_s matches the sys_timer_set range: the schema refuses
+    # a cadence the timer tool would refuse (omnigent/tools/builtins/timer.py).
+    collections = {
+        "checks": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "plan": {
+                    "type": "object",
+                    "properties": {
+                        "cadence_s": {"type": "number", "minimum": 120, "maximum": 1000000},
+                    },
+                },
+            },
+        },
+    }
+    service = spaces.service()
+    app = service.create("Synthetic cadence bounds")
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": collections,
+        },
+    )
+    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+    for index, cadence in enumerate((120, 86400, 1000000)):
+        saved = rpc(
+            service,
+            app,
+            "create",
+            collection="checks",
+            id=f"ok-{index}",
+            value={"title": "service-web CI", "plan": {"cadence_s": cadence}},
+            operation_id=f"ok-{cadence}",
+        )
+        assert saved["value"]["plan"]["cadence_s"] == cadence
+    with pytest.raises(InvalidInput, match="does not match the checks schema"):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="checks",
+            id="over",
+            value={"title": "service-web CI", "plan": {"cadence_s": 1000001}},
+            operation_id="over",
+        )
+    with pytest.raises(InvalidInput, match="does not match the checks schema"):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="checks",
+            id="under",
+            value={"title": "service-web CI", "plan": {"cadence_s": 119}},
+            operation_id="under",
+        )
+
+
 def test_rule_state_is_bounded_by_its_bytes_not_a_record_count(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

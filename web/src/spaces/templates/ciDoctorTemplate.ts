@@ -86,7 +86,7 @@ export const CI_DOCTOR_CHECK_SCHEMA = {
         loop: list(text(500), 20),
         flake_definition: text(1000),
         lookback: text(200),
-        cadence_s: { type: "number", minimum: 120 },
+        cadence_s: { type: "number", minimum: 120, maximum: 1000000 },
         budget: text(500),
         risks: list(text(500), 20),
       },
@@ -1519,13 +1519,13 @@ export const CI_DOCTOR_GUIDE = [
   "Judge, investigating read-only through the connected tools and the repository's recent history:",
   "",
   "1. Scope: which repository, default branch (and optionally pull-request runs), which workflows and jobs. Write `workability.scope`.",
-  "2. Readable data: CI runs, per-test results and failure logs must be readable through a connected tool (a CI CLI or MCP server); name the tools. If nothing can read them, not workable.",
+  "2. Readable data: CI runs, per-test results and failure logs must be readable through a connected tool (a CI CLI or MCP server); name the tools. Nothing readable, not workable.",
   "3. Reproducing: a failing test can run locally, or a job re-run; name the command.",
   "4. Quarantine: the repository's skip or known-flaky mechanism (a list, tag or build exclusion), or note that it has none.",
   "5. Culprit path: recent default-branch history is available, so a first-seen commit can be compared with its base or bisected.",
-  "6. The flake definition, lookback, cadence (default daily) and the open-records cap.",
+  "6. The flake definition, lookback, cadence and the open-records cap.",
   "",
-  "Write `workability` (verdict `workable`, `caveats` or `not_workable`, `checks` with pass, warn or fail and notes, `reasons`). Without readable CI data or a culprit path, fill `unblockers` and set stage `not_feasible`. Otherwise write `plan`: one-sentence summary; markdown with the pass procedure and what needs approval; `loop` (the pass steps); `flake_definition`; `lookback`; `cadence_s` (86400 for daily); `budget` (the record budget); `risks`; and revision (1 or previous + 1). Set stage `planned`.",
+  "Write `workability` (verdict `workable`, `caveats` or `not_workable`, `checks` with pass, warn or fail and notes, `reasons`). Without readable CI data or a culprit path, fill `unblockers` and set stage `not_feasible`. Otherwise write `plan`: one-sentence summary; markdown with the pass procedure and what needs approval; `loop` (the pass steps); `flake_definition`; `lookback`; `cadence_s` (86400 for daily; 120 to 1,000,000, the timer's range); `budget` (the record budget); `risks`; and revision (1 or previous + 1). Set stage `planned`.",
   "",
   'On the first evaluation, rename the space from "CI doctor" to "CI doctor: <repo>" with `sys_space_rename` (repo part under 60 characters); keep any other name.',
   "",
@@ -1737,7 +1737,8 @@ export const CI_DOCTOR_REVISION: CreateSpaceRevisionRequest = {
         "mechanism the repository has or that it has none, and that recent default-branch history is " +
         "available for culprit search. Do not change code, run jobs, or touch shared environments. Write " +
         "`workability` and `scope`; then either set stage `not_feasible` with `reasons` and `unblockers`, or " +
-        "write `plan` (pass procedure, flake definition, lookback, cadence_s, budget) and set stage " +
+        "write `plan` (pass procedure, flake definition, lookback, cadence_s within 120 s to " +
+        "1,000,000 s, budget) and set stage " +
         "`planned`. params.context is extra information from the person: take it into account and add a " +
         "`feedback` entry (kind `agent`) saying what it changed. Summary: the verdict in one sentence, plus " +
         "the plan's summary or the main blocker. Split the investigation across subagents when that is " +
@@ -1791,7 +1792,7 @@ export const CI_DOCTOR_REVISION: CreateSpaceRevisionRequest = {
         "session and not the loop session, set the pass-cadence timer (sys_timer_set, repeat true, the " +
         "plan's cadence_s (default 86400, daily) into `cadence_timer_id`, and the hourly " +
         'stall check as the guide\'s "Checking for stalls" section says. If sys_timer_set reports `durable` false or refuses the interval (timers are kept only ' +
-        "for top-level sessions; intervals under 120 s are refused), say so in `status_note` and the " +
+        "for top-level sessions; the timer takes 120 to 1,000,000 s), say so in `status_note` and the " +
         "summary instead of claiming the schedule exists. The person approved the plan, not every step: quarantines, reverts, merges, disabling " +
         "tests or jobs, shared or production CI configuration, and anything else the plan lists need a " +
         "`needs_approval` task and respond_to_task. Opening fix, deflake or revert-proposal " +

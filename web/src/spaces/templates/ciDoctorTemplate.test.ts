@@ -970,6 +970,13 @@ describe("ci doctor revision", () => {
     expect(actionText("start_doctoring")).toMatch(
       /`durable` false or refuses the interval[^.]*instead of claiming the schedule exists/,
     );
+    expect(actionText("start_doctoring")).toMatch(/the timer takes 120 to 1,000,000 s/);
+    expect(CI_DOCTOR_CHECK_SCHEMA.properties.plan.properties.cadence_s).toEqual({
+      type: "number",
+      minimum: 120,
+      maximum: 1000000,
+    });
+    expect(guide).toMatch(/`cadence_s`[^.]*120 to 1,000,000/);
     expect(CI_DOCTOR_CHECK_SCHEMA.properties.cadence_timer_id).toEqual({
       type: "string",
       minLength: 1,
@@ -1037,7 +1044,7 @@ describe("ci doctor revision", () => {
     expect(workability).toMatch(/skip or known-flaky mechanism/);
     expect(workability).toMatch(/or note that it has none/);
     expect(workability).toMatch(/culprit path/);
-    expect(workability).toMatch(/cadence \(default daily\)/);
+    expect(workability).toMatch(/\bcadence\b/);
     const evaluate = CI_DOCTOR_REVISION.actions?.find(
       (action) => action.name === "evaluate_check",
     )?.description;
