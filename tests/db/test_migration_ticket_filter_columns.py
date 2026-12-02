@@ -46,19 +46,12 @@ _INDEXES = {
 
 def _migrate(engine: sa.Engine, step: str, target: str) -> None:
     config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    if (
-        engine.dialect.name == "cockroachdb"
-        or engine.get_execution_options().get("isolation_level") == "AUTOCOMMIT"
-    ):
-        # Preserve the supplied autocommit transport or the server's CRDB transaction.
-        with engine.connect() as conn:
-            if engine.dialect.name == "cockroachdb":
-                conn.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
-            config.attributes["connection"] = conn
-            getattr(command, step)(config, target)
-            conn.commit()
-    else:
+    with engine.connect() as conn:
+        if engine.dialect.name == "cockroachdb":
+            conn.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+        config.attributes["connection"] = conn
         getattr(command, step)(config, target)
+        conn.commit()
 
 
 @pytest.fixture
@@ -288,19 +281,34 @@ def test_lost_stamp_runs_no_ddl(
     statements: list[str] = []
 
     def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
-        if re.match(r"\s*(CREATE|ALTER|DROP)\b", statement, re.IGNORECASE):
-            statements.append(statement)
+        statements.append(statement)
 
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
         _migrate(engine, direction, target)
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
-    assert statements == []
+    assert any("alembic_version" in statement.lower() for statement in statements)
+    assert not any(
+        re.match(r"\s*(CREATE|ALTER|DROP)\b", statement, re.IGNORECASE) for statement in statements
+    )
 
 
+@pytest.mark.parametrize(
+    "failure_point",
+    [
+        "stamp",
+        pytest.param(
+            "second_column",
+            marks=pytest.mark.skipif(
+                _CONFIGURED_DIALECT not in {"mysql", "cockroachdb"},
+                reason="requires durable native column drops",
+            ),
+        ),
+    ],
+)
 def test_downgrade_retries_after_lost_stamp(
-    ticket_store_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
+    ticket_store_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch, failure_point: str
 ) -> None:
     engine = ticket_store_engine
     checks_and_indexes = _checks_and_indexes(engine)
@@ -317,22 +325,45 @@ def test_downgrade_retries_after_lost_stamp(
     _migrate(engine, "upgrade", _REVISION)
     if engine.dialect.name in {"sqlite", "cloudflare_d1"}:
         checks_and_indexes["checks"] = _checks_and_indexes(engine)["checks"]
-    update_to_step = HeadMaintainer.update_to_step
-    calls = 0
 
-    def interrupt_once(*args: Any, **kwargs: Any) -> Any:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RuntimeError("injected interruption before stamp")
-        return update_to_step(*args, **kwargs)
+    def interrupt_stamp(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("injected interruption before stamp")
+
+    column_drops = 0
+
+    def interrupt_column(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        nonlocal column_drops
+        if "DROP COLUMN" in statement.upper() and "project_tickets" in statement:
+            column_drops += 1
+            if column_drops == 2:
+                raise RuntimeError("injected interruption before second column")
 
     with monkeypatch.context() as patch:
-        patch.setattr(HeadMaintainer, "update_to_step", interrupt_once)
-        with pytest.raises(RuntimeError, match="injected interruption"):
-            _migrate(engine, "downgrade", _PREVIOUS)
-        _migrate(engine, "downgrade", _PREVIOUS)
-    assert calls == 2
+        if failure_point == "stamp":
+            patch.setattr(HeadMaintainer, "update_to_step", interrupt_stamp)
+        else:
+            sa.event.listen(engine, "before_cursor_execute", interrupt_column)
+        try:
+            with pytest.raises(RuntimeError, match="injected interruption"):
+                _migrate(engine, "downgrade", _PREVIOUS)
+        finally:
+            if failure_point == "second_column":
+                sa.event.remove(engine, "before_cursor_execute", interrupt_column)
+    if failure_point == "second_column":
+        assert column_drops == 2
+        columns = {column["name"] for column in sa.inspect(engine).get_columns("project_tickets")}
+        assert columns & set(_COLUMNS) == {"owner_id", "assignee_id"}
+        with engine.connect() as conn:
+            assert (
+                conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+                == _REVISION
+            )
+    _migrate(engine, "downgrade", _PREVIOUS)
+    with engine.connect() as conn:
+        assert (
+            conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+            == _PREVIOUS
+        )
     assert not sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
     assert _checks_and_indexes(engine) == checks_and_indexes
     with workspace_scope(0):

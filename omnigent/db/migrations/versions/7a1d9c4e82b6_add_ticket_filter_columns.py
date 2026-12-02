@@ -116,5 +116,6 @@ def downgrade() -> None:
     existing = {column["name"] for column in sa.inspect(bind).get_columns(_TABLE)}
     for name, _ in reversed(_COLUMNS):
         if name in existing:
-            op.drop_column(_TABLE, name)
+            with op.batch_alter_table(_TABLE, recreate="never") as batch_op:
+                batch_op.drop_column(name)
             _publish_schema_changes()
