@@ -41,6 +41,7 @@ from omnigent.inner.executor import (
     LiveMcpServerStatus,
     Message,
     ReasoningChunk,
+    RuntimeConnectionIssuer,
     SubAgentCompleted,
     SubAgentStarted,
     SubAgentToolCall,
@@ -233,6 +234,7 @@ class ExecutorAdapter(HarnessApp):
         self._harness_label = harness_label
         # Lazily-constructed inner executor, reused across turns for the conversation lifetime.
         self._executor: Executor | None = None
+        self._runtime_connections = RuntimeConnectionIssuer()
         # Per-turn turn context. The stable tool/elicitation/policy bridges read this at call
         # time so MCP handlers that closure-captured the bridge on turn 1 dispatch into the
         # current turn's ctx, not turn 1's dead ctx.
@@ -293,7 +295,11 @@ class ExecutorAdapter(HarnessApp):
         if request.max_output_tokens is not None:
             extra["max_tokens"] = int(request.max_output_tokens)
         # model_override is the per-request override; takes precedence over the spec default.
-        config = ExecutorConfig(model=request.model_override, extra=extra)
+        config = ExecutorConfig(
+            model=request.model_override,
+            extra=extra,
+            runtime_connections=self._runtime_connections,
+        )
         tools = _normalize_tool_schemas(request.tools or [])
         system_prompt = request.instructions or ""
         # Install stable bridges once on first use — the SDK closure-captures them from the first

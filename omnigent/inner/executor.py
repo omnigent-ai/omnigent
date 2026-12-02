@@ -11,6 +11,7 @@ import contextlib
 import enum
 import json
 import threading
+import uuid
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeAlias, runtime_checkable
@@ -100,12 +101,14 @@ class ExecutorConfig:
         model response.
     :param extra: Arbitrary executor-specific kwargs merged into the
         underlying SDK call, e.g. ``{"stepwise_internal_turns": True}``.
+    :param runtime_connections: Worker-owned issuer retained across inner executor resets.
     """
 
     model: str | None = None
     temperature: float = 0.0
     max_tokens: int = 100000
     extra: ExecutorExtra = field(default_factory=dict)
+    runtime_connections: RuntimeConnectionIssuer | None = field(default=None, kw_only=True)
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +186,28 @@ class ExecutorRuntimeConnection:
     id: str
     harness: str
     session_key: str
+    issuer_id: str | None = field(default=None, kw_only=True)
+    sequence: int | None = field(default=None, kw_only=True)
+
+
+class RuntimeConnectionIssuer:
+    """Order successful connections across executor replacements in one worker."""
+
+    def __init__(self) -> None:
+        self._id = uuid.uuid4().hex
+        self._sequence = 0
+        self._lock = threading.Lock()
+
+    def issue(self, *, harness: str, session_key: str) -> ExecutorRuntimeConnection:
+        with self._lock:
+            self._sequence += 1
+            return ExecutorRuntimeConnection(
+                id=uuid.uuid4().hex,
+                harness=harness,
+                session_key=session_key,
+                issuer_id=self._id,
+                sequence=self._sequence,
+            )
 
 
 @dataclass(frozen=True)

@@ -38,7 +38,6 @@ import shutil
 import sys
 import tempfile
 import time
-import uuid
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -52,7 +51,7 @@ from collections.abc import (
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from types import ModuleType
-from typing import Any, NamedTuple, Protocol, TypeAlias, cast
+from typing import Any, NamedTuple, Protocol, TypeAlias, TypedDict, cast
 from urllib.parse import urlsplit
 
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary, stable_user_id
@@ -112,6 +111,7 @@ from .executor import (
     LiveMcpServerUnknown,
     Message,
     ReasoningChunk,
+    RuntimeConnectionIssuer,
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
@@ -1087,6 +1087,11 @@ class _ManagedMcpRelay:
         shutil.rmtree(self._bridge_dir, ignore_errors=True)
         if self._socket_dir is not None:
             shutil.rmtree(self._socket_dir, ignore_errors=True)
+
+
+class _ConnectArguments(TypedDict, total=False):
+    static_api_key: str
+    runtime_connections: RuntimeConnectionIssuer
 
 
 @dataclass
@@ -2679,6 +2684,7 @@ class ClaudeSDKExecutor(Executor):
         self._ask_question_handler: AskQuestionHandler | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
         self._clients: dict[str, _ClaudeClientState] = {}
+        self._runtime_connections = RuntimeConnectionIssuer()
         self._pending_framework_context: dict[str, str] = {}
         # Session keys whose Claude harness process crashed and must not be reused.
         self._crashed_sessions: dict[str, str] = {}
@@ -2891,6 +2897,7 @@ class ClaudeSDKExecutor(Executor):
         options: SdkOptions,
         model: str | None,
         static_api_key: str | None = None,
+        runtime_connections: RuntimeConnectionIssuer | None = None,
     ) -> _ClaudeClient:
         state = self._clients.get(session_key)
         if state is None:
@@ -2985,8 +2992,8 @@ class ClaudeSDKExecutor(Executor):
                             _unset_env_var("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
                         )
                     await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT_SECONDS)
-                runtime_connection = ExecutorRuntimeConnection(
-                    id=uuid.uuid4().hex, harness="claude-sdk", session_key=session_key
+                runtime_connection = (runtime_connections or self._runtime_connections).issue(
+                    harness="claude-sdk", session_key=session_key
                 )
                 connected = True
             except TimeoutError as exc:
@@ -4486,13 +4493,18 @@ class ClaudeSDKExecutor(Executor):
             mcp_relay, cli_launcher = await self._prepare_managed_cli(
                 options, managed_relay_tools if managed_mcp else None
             )
+        connect_arguments: _ConnectArguments = {}
+        if static_api_key is not None:
+            connect_arguments["static_api_key"] = static_api_key
+        if cfg.runtime_connections is not None:
+            connect_arguments["runtime_connections"] = cfg.runtime_connections
         try:
             client = await self._get_or_create_client(
                 sdk,
                 session_key=session_key,
                 options=options,
                 model=model,
-                **({"static_api_key": static_api_key} if static_api_key is not None else {}),
+                **connect_arguments,
             )
         except BaseException:
             await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)

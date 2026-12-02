@@ -2621,7 +2621,8 @@ async def test_observed_and_dispatched_call_ids_match_for_openai_agents() -> Non
 
 
 @pytest.mark.asyncio
-async def test_executor_adapter_builds_config_from_request() -> None:
+@pytest.mark.parametrize("factory_on_thread", [False, True])
+async def test_executor_adapter_builds_config_from_request(factory_on_thread: bool) -> None:
     """Forwards request controls but not agent name as executor model."""
     from omnigent.inner.executor import Executor, ExecutorConfig, Message, ToolSpec, TurnComplete
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
@@ -2629,6 +2630,7 @@ async def test_executor_adapter_builds_config_from_request() -> None:
     from omnigent.server.schemas import CreateResponseRequest
 
     captured: dict[str, object] = {}
+    connections = []
 
     class _CaptureExecutor(Executor):
         async def run_turn(
@@ -2641,9 +2643,19 @@ async def test_executor_adapter_builds_config_from_request() -> None:
             assert config is not None
             captured["model"] = config.model
             captured["extra"] = dict(config.extra)
-            yield TurnComplete(response="ok")
+            assert config.runtime_connections is not None
+            connection = config.runtime_connections.issue(
+                harness="scripted", session_key="session"
+            )
+            connections.append(connection)
+            yield TurnComplete(
+                response="ok", usage={"input_tokens": 1}, runtime_connection=connection
+            )
 
-    adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: _CaptureExecutor(), executor_factory_on_thread=factory_on_thread
+    )
+    next_worker = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
     import asyncio
 
     ctx = TurnContext(
@@ -2655,9 +2667,30 @@ async def test_executor_adapter_builds_config_from_request() -> None:
         reasoning={"effort": "medium"},
         max_output_tokens=65536,
     )
-    await adapter.run_turn(request, ctx)
-    assert captured["extra"] == {"reasoning_effort": "medium", "max_tokens": 65536}
-    assert captured["model"] is None
+    try:
+        await adapter.run_turn(request, ctx)
+        assert captured["extra"] == {"reasoning_effort": "medium", "max_tokens": 65536}
+        assert captured["model"] is None
+        assert ctx.runtime_connection is connections[0]
+        original_executor = adapter._executor
+        assert original_executor is not None
+        adapter._abandon_executor(original_executor)
+        cleanup = adapter._abandoned_executor_cleanup
+        assert cleanup is not None and await cleanup
+        second = TurnContext("second", asyncio.Queue(), asyncio.Event())
+        await adapter.run_turn(request, second)
+        assert adapter._executor is not original_executor
+        assert second.runtime_connection is connections[1]
+        assert [item.sequence for item in connections] == [1, 2]
+        assert connections[0].issuer_id == connections[1].issuer_id
+        third = TurnContext("third", asyncio.Queue(), asyncio.Event())
+        await next_worker.run_turn(request, third)
+        assert third.runtime_connection is connections[2]
+        assert connections[2].sequence == 1
+        assert connections[2].issuer_id != connections[0].issuer_id
+    finally:
+        await adapter.on_shutdown()
+        await next_worker.on_shutdown()
 
 
 @pytest.mark.asyncio

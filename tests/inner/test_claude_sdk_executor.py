@@ -4475,13 +4475,15 @@ async def test_late_interrupt_failure_preserves_a_connected_replacement() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize("shared_issuer", [False, True])
 async def test_runtime_connections_follow_connected_clients_and_survive_model_changes(
     monkeypatch: pytest.MonkeyPatch,
+    shared_issuer: bool,
 ) -> None:
     from omnigent.inner import claude_sdk_executor as ex
 
     connections = Mock(wraps=ex.ExecutorRuntimeConnection)
-    monkeypatch.setattr(ex, "ExecutorRuntimeConnection", connections)
+    monkeypatch.setattr("omnigent.inner.executor.ExecutorRuntimeConnection", connections)
     connected: list[_SDKClient] = []
 
     class Client(_SDKClient):
@@ -4497,18 +4499,24 @@ async def test_runtime_connections_follow_connected_clients_and_survive_model_ch
     sdk.ClaudeSDKClient = Client
     executor = ex.ClaudeSDKExecutor()
     replacement = ex.ClaudeSDKExecutor()
+    issuer = ex.RuntimeConnectionIssuer() if shared_issuer else None
     options = sdk.ClaudeAgentOptions()
     assert not executor._clients and connections.call_count == 0
     try:
         first = await executor._get_or_create_client(
-            sdk, session_key="first", options=options, model=None
+            sdk, session_key="first", options=options, model=None, runtime_connections=issuer
         )
         original = executor._clients["first"].runtime_connection
         assert original is not None and original.harness == "claude-sdk"
         assert original.session_key == "first"
+        assert original.sequence == 1 and original.issuer_id is not None
         assert (
             await executor._get_or_create_client(
-                sdk, session_key="first", options=options, model="example-model"
+                sdk,
+                session_key="first",
+                options=options,
+                model="example-model",
+                runtime_connections=issuer,
             )
             is first
         )
@@ -4516,20 +4524,26 @@ async def test_runtime_connections_follow_connected_clients_and_survive_model_ch
         first.set_model.assert_awaited_once_with("example-model")
 
         await executor._get_or_create_client(
-            sdk, session_key="second", options=options, model=None
+            sdk, session_key="second", options=options, model=None, runtime_connections=issuer
         )
         sibling = executor._clients["second"].runtime_connection
         assert sibling is not None and sibling.session_key == "second"
         await executor.close_session("first")
-        await executor._get_or_create_client(sdk, session_key="first", options=options, model=None)
+        await executor._get_or_create_client(
+            sdk, session_key="first", options=options, model=None, runtime_connections=issuer
+        )
         relaunched = executor._clients["first"].runtime_connection
         await replacement._get_or_create_client(
-            sdk, session_key="first", options=options, model=None
+            sdk, session_key="first", options=options, model=None, runtime_connections=issuer
         )
         replaced = replacement._clients["first"].runtime_connection
         assert relaunched is not None and replaced is not None
         assert len({item.id for item in [original, sibling, relaunched, replaced]}) == 4
         assert connections.call_count == len(connected) == 4
+        assert [item.sequence for item in [original, sibling, relaunched]] == [1, 2, 3]
+        assert {item.issuer_id for item in [original, sibling, relaunched]} == {original.issuer_id}
+        assert replaced.sequence == (4 if shared_issuer else 1)
+        assert (replaced.issuer_id == original.issuer_id) is shared_issuer
     finally:
         await executor.close()
         await replacement.close()
@@ -4547,7 +4561,7 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_timeout(monke
 
     monkeypatch.setattr(cse, "_CONNECT_TIMEOUT_SECONDS", 0.2)
     connections = Mock(wraps=cse.ExecutorRuntimeConnection)
-    monkeypatch.setattr(cse, "ExecutorRuntimeConnection", connections)
+    monkeypatch.setattr("omnigent.inner.executor.ExecutorRuntimeConnection", connections)
 
     class _StubClient:
         def __init__(self, options, transport=None) -> None:
@@ -6088,8 +6102,8 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_error() -> No
     options = ClaudeAgentOptions()
 
     with (
-        patch.object(
-            ex, "ExecutorRuntimeConnection", wraps=ex.ExecutorRuntimeConnection
+        patch(
+            "omnigent.inner.executor.ExecutorRuntimeConnection", wraps=ex.ExecutorRuntimeConnection
         ) as connections,
         pytest.raises(RuntimeError) as excinfo,
     ):
