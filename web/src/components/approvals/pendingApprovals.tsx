@@ -153,75 +153,85 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
       : null;
   };
 
-  const makeSubmit = (item: InboxItem): SubmitApprovalFn => {
-    return (elicitationId, action, content, meta) => {
-      const attempt = item.elicitation.nativeDelivery?.attempt;
-      const fingerprint = requestFingerprint(item.elicitation);
-      const previous = pendingSubmissions.current.get(elicitationId);
-      if (previous && previous.attempt === attempt) return;
-      const verdict: ApprovalVerdict = {
-        action,
-        attempt,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      };
-      pendingSubmissions.current.set(elicitationId, verdict);
-      setResponded((prev) => ({ ...prev, [elicitationId]: verdict }));
-      setFailures((prev) => omitKey(prev, elicitationId));
-      const holdToken = beginLocalElicitationResolution(
-        elicitationId,
-        affectedSessionIds(
-          [item.row.id, item.resolveSessionId],
-          (knownSessionId) =>
-            queryClient.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
-        ),
-        { nativeDelivery: Boolean(item.elicitation.nativeDelivery) },
-      );
-      void approve(item.resolveSessionId, elicitationId, {
-        action,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      }).then(
-        () => {
-          if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
-          pendingSubmissions.current.delete(elicitationId);
-          acknowledgeLocalElicitationResolution(elicitationId, holdToken);
-          clearAskUserQuestionDraft(elicitationId);
-          void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-          // Read the session's prompts again: the answer may have been followed by a
-          // re-ask that the list row has not caught up with yet.
-          refetchPendingSnapshot(queryClient, item.row.id);
-        },
-        (error: unknown) => {
-          if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
-          pendingSubmissions.current.delete(elicitationId);
-          cancelLocalElicitationResolution(elicitationId, holdToken);
-          // Back to pending with the verdict kept, so the card says it wasn't sent and offers Retry.
-          setResponded((prev) => {
-            if (prev[elicitationId] !== verdict) return prev;
-            return omitKey(prev, elicitationId);
-          });
-          // A prompt id that now names a different request must not take this request's failure.
-          const current = currentFingerprints.current.get(elicitationId);
-          if (current !== undefined && current !== fingerprint) return;
-          setFailures((prev) => ({
-            ...prev,
-            [elicitationId]: {
-              fingerprint,
-              failure: {
-                reason: approvalSendFailureReason(error),
-                action,
-                ...(content === undefined ? {} : { content }),
-                ...(meta === undefined ? {} : { meta }),
-              },
-            },
-          }));
-        },
-      );
+  // Resolves to whether the POST succeeded; undefined when already in flight.
+  const submitVerdict = (
+    item: InboxItem,
+    ...[elicitationId, action, content, meta]: Parameters<SubmitApprovalFn>
+  ): Promise<boolean> | undefined => {
+    const attempt = item.elicitation.nativeDelivery?.attempt;
+    const fingerprint = requestFingerprint(item.elicitation);
+    const previous = pendingSubmissions.current.get(elicitationId);
+    if (previous && previous.attempt === attempt) return undefined;
+    const verdict: ApprovalVerdict = {
+      action,
+      attempt,
+      ...(content === undefined ? {} : { content }),
+      ...(meta === undefined ? {} : { _meta: meta }),
     };
+    pendingSubmissions.current.set(elicitationId, verdict);
+    setResponded((prev) => ({ ...prev, [elicitationId]: verdict }));
+    setFailures((prev) => omitKey(prev, elicitationId));
+    const holdToken = beginLocalElicitationResolution(
+      elicitationId,
+      affectedSessionIds(
+        [item.row.id, item.resolveSessionId],
+        (knownSessionId) =>
+          queryClient.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
+      ),
+      { nativeDelivery: Boolean(item.elicitation.nativeDelivery) },
+    );
+    return approve(item.resolveSessionId, elicitationId, {
+      action,
+      ...(content === undefined ? {} : { content }),
+      ...(meta === undefined ? {} : { _meta: meta }),
+    }).then(
+      () => {
+        if (pendingSubmissions.current.get(elicitationId) !== verdict) return true;
+        pendingSubmissions.current.delete(elicitationId);
+        acknowledgeLocalElicitationResolution(elicitationId, holdToken);
+        clearAskUserQuestionDraft(elicitationId);
+        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+        // Read the session's prompts again: the answer may have been followed by a
+        // re-ask that the list row has not caught up with yet.
+        refetchPendingSnapshot(queryClient, item.row.id);
+        return true;
+      },
+      (error: unknown) => {
+        if (pendingSubmissions.current.get(elicitationId) !== verdict) return false;
+        pendingSubmissions.current.delete(elicitationId);
+        cancelLocalElicitationResolution(elicitationId, holdToken);
+        // Back to pending with the verdict kept, so the card says it wasn't sent and offers Retry.
+        setResponded((prev) => {
+          if (prev[elicitationId] !== verdict) return prev;
+          return omitKey(prev, elicitationId);
+        });
+        // A prompt id that now names a different request must not take this request's failure.
+        const current = currentFingerprints.current.get(elicitationId);
+        if (current !== undefined && current !== fingerprint) return false;
+        setFailures((prev) => ({
+          ...prev,
+          [elicitationId]: {
+            fingerprint,
+            failure: {
+              reason: approvalSendFailureReason(error),
+              action,
+              ...(content === undefined ? {} : { content }),
+              ...(meta === undefined ? {} : { meta }),
+            },
+          },
+        }));
+        return false;
+      },
+    );
   };
 
-  return { verdictFor, failureFor, makeSubmit };
+  const makeSubmit =
+    (item: InboxItem): SubmitApprovalFn =>
+    (...args) => {
+      void submitVerdict(item, ...args);
+    };
+
+  return { verdictFor, failureFor, makeSubmit, submitVerdict };
 }
 
 function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
