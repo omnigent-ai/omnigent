@@ -44,6 +44,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import LEVEL_MANAGE, DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
@@ -147,7 +148,7 @@ async def _create_project(client: httpx.AsyncClient, headers: dict[str, str] | N
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("features", "namespace"),
-    [("", "on"), ("factory", None)],
+    [("", None), ("factory", None)],
     ids=["flag-off", "flag-on-project-not-opted-in"],
 )
 async def test_a_gated_off_project_delete_runs_no_factory_query(
@@ -157,17 +158,8 @@ async def test_a_gated_off_project_delete_runs_no_factory_query(
     project_id = await _create_project(client)
     _seed(db_uri, project_id, namespace=namespace)
     before = _factory_rows(db_uri, project_id)
-    statements: list[str] = []
-
-    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
-        statements.append(statement)
-
-    engine = get_or_create_engine(db_uri)
-    sa.event.listen(engine, "before_cursor_execute", record)
-    try:
+    with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
         response = await client.delete(f"/v1/projects/{project_id}")
-    finally:
-        sa.event.remove(engine, "before_cursor_execute", record)
 
     assert response.status_code == 200
     assert statements, "the project delete itself should have run"
@@ -179,7 +171,9 @@ async def test_a_gated_off_project_delete_runs_no_factory_query(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("namespace", ["on", "off"], ids=["turned-on", "turned-off"])
+@pytest.mark.parametrize(
+    "namespace", ["on", "off", "release-off"], ids=["turned-on", "turned-off", "release-off"]
+)
 async def test_deleting_a_factory_project_removes_its_data_first(
     client_for: Any,
     db_uri: str,
@@ -193,6 +187,8 @@ async def test_deleting_a_factory_project_removes_its_data_first(
         _seed(db_uri, target, namespace=namespace)
     before = _factory_rows(db_uri, project_id)
     assert all(before.values())
+    if namespace == "release-off":
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
 
     release = threading.Event()
     called = False

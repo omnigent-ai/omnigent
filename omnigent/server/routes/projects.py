@@ -290,7 +290,7 @@ def create_projects_router(
         await _require_private_source(request, user_id)
         # Factory data goes first, so a failed cleanup can be retried with the project.
         factory = getattr(request.app.state, "factory", None)
-        if factory is not None and factory.enabled_for(user_id):
+        if factory is not None:
             project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
             if project is not None and not await asyncio.to_thread(
                 factory.delete_project_data, project

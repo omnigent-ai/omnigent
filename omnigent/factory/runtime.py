@@ -724,15 +724,15 @@ class FactoryRuntime:
     def delete_project_data(self, project: Project) -> bool:
         """Remove *project*'s Factory data before the project row is deleted.
 
-        It runs when Factory is on for the owner and the project has a Factory
-        namespace, whether or not it's turned on, so a project that was turned off
-        leaves no core rows behind. Beta rows are removed by the deleted-project
+        It runs for any project with a Factory namespace, even after the feature
+        or project opt-in is turned off, so deletion leaves no core rows behind.
+        Beta rows are removed by the deleted-project
         sweep, so beta latency and failures never enter this request.
 
         :returns: ``False`` when tickets remain after this call's batches, so the
             caller must keep the project row and try again; otherwise ``True``.
         """
-        if FACTORY_CONFIG_KEY not in project.config or not self._enabled_for(project.user_id):
+        if FACTORY_CONFIG_KEY not in project.config:
             return True
         for _ in range(PROJECT_DELETE_MAX_BATCHES):
             if not self.tickets.delete_project_tickets(project.id).has_more:
