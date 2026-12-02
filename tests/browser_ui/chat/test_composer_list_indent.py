@@ -37,10 +37,22 @@ def test_tab_indents_list_items_and_otherwise_moves_focus(
     expect(composer).to_have_value("  - first\n    - second\n  - third")
     expect(composer).to_be_focused()
 
+    # Outdenting an item moves its child too, as one native undo step.
+    composer.press("Tab")
+    composer.press("Tab")
+    deep = "  - first\n    - second\n      - third"
+    expect(composer).to_have_value(deep)
+    composer.press("ArrowUp")
+    composer.press("Shift+Tab")
+    moved = "  - first\n  - second\n    - third"
+    expect(composer).to_have_value(moved)
+    composer.press("Control+z")
+    expect(composer).to_have_value(deep)
+    composer.press("Control+Shift+z")
+    expect(composer).to_have_value(moved)
+
     composer.press("Enter")
     expect(composer).to_have_value("")
     assert len(chat.event_posts) == 1
     event = chat.event_posts[0]["body"]
-    assert event["data"]["content"] == [
-        {"type": "input_text", "text": "  - first\n    - second\n  - third"}
-    ]
+    assert event["data"]["content"] == [{"type": "input_text", "text": moved}]

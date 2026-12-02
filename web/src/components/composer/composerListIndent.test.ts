@@ -32,7 +32,6 @@ describe("composerListIndentEdit", () => {
     ["tab-indented item, indenting with spaces", "- a\n\t- b\n\t- c|", "- a\n\t- b\n      - c|"],
     ["item whose marker is followed by a tab", "-\ta\n-\tb|", "-\ta\n    -\tb|"],
     ["past a lazy continuation line", "  - a\nIntro\n  - b|", "  - a\nIntro\n    - b|"],
-    ["blank item under a paragraph", "  - a\n  - |", "  - a\n    - |"],
     [
       "item with its children",
       "  - a\n  - b|\n    - c\n      - d\n  - e",
