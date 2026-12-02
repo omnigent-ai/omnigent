@@ -1353,20 +1353,21 @@ function FileViewerBody({
       setLargeMarkdownMode(null);
     }
   }
-  // Vega-Lite files preview as a chart, like notebooks: preview or JSON source.
-  const isChartFile = isFeatureEnabled(useServerInfo(), "vega_lite_charts") && isVegaLitePath(path);
-  const isPreviewable =
-    (lang === "markdown" && !markdownPreviewFallback) ||
-    lang === "html" ||
-    isNotebookPath(path) ||
-    isDataTablePath(path) ||
-    isChartFile;
   // Images and PDFs render through CodeViewer's own viewers regardless of view
   // mode; they have no source/diff representation, so diff is suppressed for
   // them (Monaco would otherwise render the base64 payload as garbage text).
   const isImage = isImageFile(path, fileQuery.data?.content_type);
   const isPdf = isPdfFile(path, fileQuery.data?.content_type);
   const isVideo = isVideoFile(path, fileQuery.data?.content_type);
+  // Vega-Lite files preview as a chart, like notebooks: preview or JSON source.
+  const isChartFile = isFeatureEnabled(useServerInfo(), "vega_lite_charts") && isVegaLitePath(path);
+  const isPreviewable =
+    !isVideo &&
+    ((lang === "markdown" && !markdownPreviewFallback) ||
+      lang === "html" ||
+      isNotebookPath(path) ||
+      isDataTablePath(path) ||
+      isChartFile);
   // 3D models render through CodeViewer's <ModelViewer> — like images and PDFs,
   // they have no meaningful source/diff/preview text representation, so diff is
   // suppressed and they always resolve to the (viewer-owning) source surface.
@@ -1387,6 +1388,7 @@ function FileViewerBody({
   // deleted file already opens in its diff.
   const showsChangesAction =
     !isDeletedFile && (onShowChanges ? isChangedFile : !isPdf && isDiffAvailable);
+  const canDownload = !labelledActions && !isDeletedFile && (!!fileQuery.data || isVideo);
   const revealTarget = useRevealTarget(path);
   const openInActions = useOpenInActions(isDeletedFile ? null : path);
   const repositoryContext = useRepositoryContext(conversationId, open && !isDeletedFile);
@@ -2008,8 +2010,8 @@ function FileViewerBody({
         writeFileViewPreference("diffLayout", diffLayout === "unified" ? "split" : "unified"),
     });
   }
-  // Secondary actions and view toggles share one "⋯" menu to keep the toolbar short; toggles
-  // keep it open.
+  // Secondary actions and view toggles share one "⋯" menu to keep the toolbar short;
+  // Download stays visible in the toolbar. Toggles keep the menu open.
   const settingsMenu: ToolbarOption[] = [
     {
       key: "search",
@@ -2046,16 +2048,6 @@ function FileViewerBody({
       icon: <FolderOpenIcon className="size-4" />,
       active: false,
       onSelect: () => revealInFileManager(revealTarget),
-    });
-  }
-  if (!labelledActions && !isDeletedFile && (fileQuery.data || isVideo)) {
-    settingsMenu.push({
-      key: "download",
-      label: "Download file",
-      tooltip: "Download",
-      icon: <DownloadIcon className="size-4" />,
-      active: false,
-      onSelect: downloadFile,
     });
   }
   // The menu already shows the file in the file manager, so only the editors join it.
@@ -2147,6 +2139,7 @@ function FileViewerBody({
     // the effect reads.
     [
       toolbarActions.map((a) => a.key).join(","),
+      `download:${canDownload ? 1 : 0}`,
       `back:${!frameless || mobileOverlay}`,
       `chip:${saveStatus !== "idle"}`,
       `nav:${showNavButtons}`,
@@ -2185,6 +2178,27 @@ function FileViewerBody({
     );
     return action.disabled ? <span className="inline-flex">{button}</span> : button;
   };
+
+  const renderDownloadButton = (interactive: boolean) =>
+    canDownload && (
+      <TooltipProvider>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Download file"
+              tabIndex={interactive ? undefined : -1}
+              onClick={interactive ? downloadFile : undefined}
+            >
+              <DownloadIcon className="size-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Download file</TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
+    );
 
   // The expanded inline row — rendered both offscreen (for measurement) and,
   // when it fits, as the visible toolbar. `interactive` is false for the
@@ -2422,6 +2436,7 @@ function FileViewerBody({
           <SaveStatusChip status={saveStatus} chipRef={toolbarChipRef} />
           {/* Collapse overflowing actions into "⋯". The offscreen clone measures the full row. */}
           <div className="flex items-center justify-end gap-1">
+            {renderDownloadButton(true)}
             {toolbarCollapsed && !project?.readRefusalError ? (
               <DropdownMenu
                 onOpenChange={(isOpen) => {
@@ -2544,6 +2559,7 @@ function FileViewerBody({
             aria-hidden
             className="pointer-events-none absolute left-[-9999px] top-0 flex flex-nowrap items-center gap-1"
           >
+            {renderDownloadButton(false)}
             {renderActionButtons(false)}
           </div>
           <span
@@ -2699,7 +2715,9 @@ function FileViewerBody({
                     wrapLines={wrapLines}
                     tocOpen={tocOpen}
                     onTocToggle={() => setTocOpen((prev) => !prev)}
-                    onRequestEditMode={lang === "markdown" ? handleRequestEditMode : undefined}
+                    onRequestEditMode={
+                      lang === "markdown" && !isVideo ? handleRequestEditMode : undefined
+                    }
                     attachToAgent={attachToAgent}
                   />
                 )
