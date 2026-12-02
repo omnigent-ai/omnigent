@@ -384,7 +384,9 @@ class ProjectStore(ABC):
         """Return an offer the caller made or received, or the open one without *transfer_id*.
 
         An open offer that lapsed, or whose owner or recipient no longer qualifies,
-        reads as ``expired``. Other members see nothing.
+        reads as ``expired``. Without *transfer_id*, the owner also gets an accepted
+        transfer whose handover was interrupted, so they can finish it. Other members
+        see nothing.
         """
         raise NotImplementedError
 

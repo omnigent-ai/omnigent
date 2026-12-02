@@ -208,7 +208,12 @@ def test_accepting_moves_ownership_and_returns_what_to_hand_over(
     assert _error(lambda: store.accept_transfer(project_id, transfer.id, user_id=MEMBER)) is (
         ErrorCode.CONFLICT
     )
+    # Until the handover is recorded complete, the new owner can find it to finish it.
+    unfinished = store.get_transfer(project_id, user_id=MEMBER)
+    assert unfinished is not None and unfinished.status == "accepted"
+    assert store.get_transfer(project_id, user_id=OWNER) is None
     store.record_transfer_handover(project_id, transfer.id, {"handover_complete": True})
+    assert store.get_transfer(project_id, user_id=MEMBER) is None
     recorded = store.get_transfer(project_id, transfer.id, user_id=OWNER)
     assert recorded is not None
     assert recorded.summary["handover_complete"] is True

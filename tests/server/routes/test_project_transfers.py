@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_slack_store import ProjectSlackStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -224,6 +225,8 @@ async def test_accepting_hands_the_project_over(
     multi_user_app.state.scheduled_task_store = tasks
     multi_user_app.state.project_slack_store = slack
     multi_user_app.state.host_registry = _Hosts(BOB)
+    # A real host store, so the config's malformed host ID is looked up and cleared.
+    multi_user_app.state.host_store = HostStore(db_uri)
     await client.patch(
         path,
         json={"config": {"host_id": "host-alice", "model": "example-model"}},

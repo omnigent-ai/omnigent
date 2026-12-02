@@ -155,6 +155,21 @@ describe("ProjectTransferSection", () => {
     );
   });
 
+  it("lets the new owner finish a handover that was interrupted", async () => {
+    viewAs(false, state({ ...offer, status: "accepted", summary: {} }));
+    vi.mocked(resolveProjectTransfer).mockResolvedValue(
+      state({ ...offer, status: "accepted", summary: { handover_complete: true } }),
+    );
+    renderWithClient(<ProjectTransferSection projectId="proj_1" />);
+
+    fireEvent.click(await screen.findByTestId("project-transfer-finish"));
+
+    await waitFor(() =>
+      expect(resolveProjectTransfer).toHaveBeenCalledWith("proj_1", "t1", "accept"),
+    );
+    expect(await screen.findByTestId("project-transfer-accepted")).toBeTruthy();
+  });
+
   it("shows nothing to other members or on a server without transfers", async () => {
     viewAs(true, state(null));
     const { container } = renderWithClient(<ProjectTransferSection projectId="proj_1" />);

@@ -292,6 +292,11 @@ export function ProjectTransferSection({ projectId }: { projectId: string }) {
     mutationFn: (transferId: string) => resolveProjectTransfer(projectId, transferId, "withdraw"),
     onSuccess: (next) => queryClient.setQueryData(projectTransferKey(projectId), next),
   });
+  // Accepting again finishes a handover that was interrupted, e.g. by a server restart.
+  const finish = useMutation({
+    mutationFn: (transferId: string) => resolveProjectTransfer(projectId, transferId, "accept"),
+    onSuccess: (next) => queryClient.setQueryData(projectTransferKey(projectId), next),
+  });
   if (!available || !project.data || !state.data) return null;
   const isOwner = project.data.shared !== true;
   const transfer = state.data.transfer;
@@ -304,7 +309,30 @@ export function ProjectTransferSection({ projectId }: { projectId: string }) {
         <ArrowRightLeftIcon className="size-4 text-muted-foreground" />
         <h3 className="font-medium text-ui">Ownership</h3>
       </div>
-      {accepted ? (
+      {accepted && accepted.summary?.handover_complete !== true ? (
+        <div className="flex flex-col gap-2" data-testid="project-transfer-unfinished">
+          <p className="text-sm">
+            You own this project, but handing it over didn't finish: the old owner's Lead, roles or
+            automations may still be running.
+          </p>
+          {errorText(finish.error) && (
+            <p className="text-destructive text-sm" role="alert">
+              {errorText(finish.error)}
+            </p>
+          )}
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              loading={finish.isPending}
+              onClick={() => finish.mutate(accepted.id)}
+              data-testid="project-transfer-finish"
+            >
+              Finish the handover
+            </Button>
+          </div>
+        </div>
+      ) : accepted ? (
         <p className="text-sm" role="status" data-testid="project-transfer-accepted">
           You own this project now. Its Lead and roles start on your host the next time they're
           needed. Paused automations and the Slack link wait for you to set them up again.

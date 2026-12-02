@@ -32,7 +32,7 @@ from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore, TransferHandover
 from omnigent.stores.project_store.access import same_user_id
-from omnigent.util.uuid import normalize_uuid
+from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -234,9 +234,14 @@ def create_project_transfers_router(
         return frozenset(private)
 
     async def _owns_host(host_id: str, user_id: str, host_store: Any) -> bool:
+        """Whether *user_id* owns *host_id*; a malformed ID in the config names no host."""
+        try:
+            normalized = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError:
+            return False
         if host_store is None:
             return False
-        host = await asyncio.to_thread(host_store.get_host, host_id)
+        host = await asyncio.to_thread(host_store.get_host, normalized)
         return host is not None and same_user_id(host.user_id, user_id)
 
     async def _hand_over(

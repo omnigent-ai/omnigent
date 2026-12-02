@@ -1581,18 +1581,38 @@ class SqlAlchemyProjectStore(ProjectStore):
                     .order_by(SqlProjectOwnershipTransfer.created_at.desc())
                     .limit(1)
                 )
-            if row is None:
-                return None
-            if not (
+            if row is not None and not (
                 same_user_id(row.from_user_id, user_id) or same_user_id(row.to_user_id, user_id)
             ):
                 return None
-            open_now = self._offer_still_open(session, project, row, now_epoch())
-            if row.status == "offered" and not open_now:
-                if transfer_id is None:
-                    return None
-                return self._transfer_entity(row, status="expired")
-            return self._transfer_entity(row)
+            if row is not None and row.status == "offered":
+                if self._offer_still_open(session, project, row, now_epoch()):
+                    return self._transfer_entity(row)
+                if transfer_id is not None:
+                    return self._transfer_entity(row, status="expired")
+                row = None
+            if row is None and transfer_id is None and project.user_id == user_id:
+                # The new owner still has to finish a handover that was interrupted.
+                row = self._unfinished_handover(session, project_id)
+            return self._transfer_entity(row) if row is not None else None
+
+    def _unfinished_handover(
+        self, session: Session, project_id: str
+    ) -> SqlProjectOwnershipTransfer | None:
+        """The project's latest accepted transfer, while its handover isn't recorded complete."""
+        row = session.scalar(
+            select(SqlProjectOwnershipTransfer)
+            .where(
+                SqlProjectOwnershipTransfer.workspace_id == current_workspace_id(),
+                SqlProjectOwnershipTransfer.project_id == project_id,
+                SqlProjectOwnershipTransfer.status == "accepted",
+            )
+            .order_by(SqlProjectOwnershipTransfer.resolved_at.desc())
+            .limit(1)
+        )
+        if row is None or (row.summary or {}).get("handover_complete"):
+            return None
+        return row
 
     def list_open_transfers_for(self, *, user_id: str) -> builtins.list[OwnershipTransfer]:
         with self._session("list_project_transfers_for_recipient") as session:
