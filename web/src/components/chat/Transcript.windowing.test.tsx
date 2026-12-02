@@ -356,7 +356,7 @@ it("does not replay an outgoing message jump in the incoming conversation", asyn
   expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
 });
 
-it("tells the bottom lock about virtualizer measurement corrections", async () => {
+async function expectLockedRowCorrection(direction: "forward" | "backward") {
   vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
   stubRowRects();
   const scrollEl = makeScroller();
@@ -387,7 +387,7 @@ it("tells the bottom lock about virtualizer measurement corrections", async () =
   const row = scrollEl.querySelector<HTMLElement>("[data-bubble-key]")!;
   const virtualizer = virtualizerState.current!;
   virtualizer.scrollOffset = scrollEl.scrollTop;
-  virtualizer.scrollDirection = "forward";
+  virtualizer.scrollDirection = direction;
   rawScroll.mockClear();
   writes.length = 0;
   const before = scrollEl.scrollTop;
@@ -398,7 +398,22 @@ it("tells the bottom lock about virtualizer measurement corrections", async () =
   // A 140px row remeasured at 100px shifts everything below it by 40px; the
   // lock's write must be exactly that correction, not a nudge of any other size.
   expect(writes).toEqual([before - 40]);
-});
+  // A row crossing the viewport top grows below the text being read, so nothing moves.
+  const crossing = virtualizer
+    .getVirtualItems()
+    .find((item) => item.end > virtualizer.scrollOffset!)!;
+  virtualizer.scrollOffset = crossing.start + crossing.size / 2;
+  await act(async () => {
+    virtualizer.resizeItem(crossing.index, crossing.size + 60);
+  });
+  expect(writes).toEqual([before - 40]);
+}
+
+it("tells the bottom lock about virtualizer measurement corrections", () =>
+  expectLockedRowCorrection("forward"));
+
+it("holds the reader when a row above the viewport is re-measured during an upward scroll", () =>
+  expectLockedRowCorrection("backward"));
 
 it("repins a transient clamp from a code block replacement only while following", async () => {
   vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });

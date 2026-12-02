@@ -9,7 +9,13 @@ import {
   useState,
 } from "react";
 import { flushSync } from "react-dom";
-import { elementScroll, measureElement, useVirtualizer } from "@tanstack/react-virtual";
+import {
+  elementScroll,
+  measureElement,
+  useVirtualizer,
+  type VirtualItem,
+  type Virtualizer,
+} from "@tanstack/react-virtual";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
   Conversation,
@@ -838,6 +844,20 @@ const BOTTOM_EPSILON_PX = 8;
 /** Space between virtualized rows, shared by the virtualizer's offsets and the list's layout. */
 const ROW_GAP_PX = 16;
 const RESTORE_CANCEL_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+// react-virtual's default resize correction without its skip while scrolling up: with native
+// anchoring off, that skip lets a row re-measured above the viewport move the text being read.
+function holdsReaderAcrossRowResize(
+  item: VirtualItem,
+  _delta: number,
+  instance: Virtualizer<HTMLElement, Element>,
+): boolean {
+  const viewportTop = (instance.scrollOffset ?? 0) + instance.scrollAdjustments;
+  const measuredSize = instance.itemSizeCache.get(item.key);
+  // A row crossing the top changed below it (a streaming reply growing), so it moves nothing read.
+  return measuredSize === undefined
+    ? item.start < viewportTop
+    : item.start + measuredSize <= viewportTop;
+}
 function bubbleIndexForItem(bubbles: readonly Bubble[], itemId: string): number {
   const index = bubbles.findIndex(
     (bubble) =>
@@ -1299,7 +1319,7 @@ export function VirtualBubbleList({
     // A pending index scroll belongs to the outgoing conversation.
     virtualizer.cancelScroll?.();
     if (!prependCommitRef.current)
-      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = holdsReaderAcrossRowResize;
     if (handoffHasTarget) {
       const c = ctxRef.current;
       c.stopScroll();
@@ -1509,7 +1529,7 @@ export function VirtualBubbleList({
         measureListOffsetRef.current?.(true);
     }
     prependCommitRef.current = false;
-    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = holdsReaderAcrossRowResize;
     const prevFirstKey = prevFirstKeyRef.current ?? fallbackRows[0]?.key;
     const prevSnapshot = fallbackRows.length > 0 ? fallbackRows : rowSnapshotRef.current;
     prevFirstKeyRef.current = firstBubbleKey;
