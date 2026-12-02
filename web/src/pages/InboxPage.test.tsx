@@ -2557,3 +2557,97 @@ describe("the Inbox in ⌘K", () => {
     expect(command("Reply to “Unread Session”…")).toBeUndefined();
   });
 });
+
+describe("InboxPage ticket requests", () => {
+  const PROJECT_ID = "0123456789abcdef0123456789abcdef";
+  const ask = {
+    project_id: PROJECT_ID,
+    project_name: "Payments",
+    ticket_id: "fedcba9876543210fedcba9876543210",
+    title: "Approve the rollout",
+    stage_id: "review",
+    reason: "ask",
+    position: 4,
+    raised_at: 1_700_000_200,
+    raised_by: null,
+  };
+  const cc = {
+    ...ask,
+    ticket_id: "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb",
+    title: "Rename the billing job",
+    reason: "cc",
+    position: 2,
+    raised_at: 1_700_000_100,
+    raised_by: "teammate@example.com",
+  };
+
+  /** Records every request; the Inbox route answers *items*, anything else 404. */
+  function serveRequests(items: unknown[]): string[] {
+    const paths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        paths.push(url.pathname);
+        const found = url.pathname === "/v1/factory/requests";
+        const body = found
+          ? { object: "list", data: items, next_cursor: null, asks_more: false }
+          : { error: { code: "not_found", message: "Not found." } };
+        return new Response(JSON.stringify(body), {
+          status: found ? 200 : 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    return paths;
+  }
+
+  it("asks Factory nothing and shows no tickets while the flag is off", async () => {
+    const paths = serveRequests([ask, cc]);
+    renderPage();
+    expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
+    expect(paths.filter((path) => path.startsWith("/v1/factory"))).toEqual([]);
+    expect(screen.queryByRole("region", { name: "Tickets" })).toBeNull();
+  });
+
+  it("lists exactly the tickets the server returns, and links each to its board", async () => {
+    serveRequests([ask, cc]);
+    renderPage(undefined, false, { factory: true });
+    const section = await screen.findByRole("region", { name: "Tickets" });
+    expect(within(section).getAllByTestId("inbox-ticket-request")).toHaveLength(2);
+    expect(
+      within(section).getByRole("button", { name: "Needs your answer: Approve the rollout" }),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      within(section).getByRole("button", { name: "Mentioned you: Rename the billing job" }),
+    );
+    expect(within(section).getByText("Payments · from teammate@example.com")).toBeInTheDocument();
+    expect(within(section).getByRole("link", { name: /Open ticket/ })).toHaveAttribute(
+      "href",
+      `/projects/Payments?ticket=${cc.ticket_id}`,
+    );
+    expect(screen.queryByText("Nothing waiting on you")).toBeNull();
+
+    // An ask waits on an answer; a cc is only news, so it isn't awaiting one.
+    selectTab("Awaiting response");
+    expect(
+      within(screen.getByRole("region", { name: "Tickets" })).getAllByTestId(
+        "inbox-ticket-request",
+      ),
+    ).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: "Needs your answer: Approve the rollout" }),
+    ).toBeInTheDocument();
+  });
+
+  it("shows no tickets when the server has none waiting", async () => {
+    const paths = serveRequests([]);
+    renderPage(undefined, false, { factory: true });
+    expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
+    expect(paths).toContain("/v1/factory/requests");
+    expect(screen.queryByRole("region", { name: "Tickets" })).toBeNull();
+  });
+});

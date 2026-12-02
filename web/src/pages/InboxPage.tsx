@@ -54,6 +54,7 @@ import {
   AlertTriangleIcon,
   ArrowRightIcon,
   ArrowUpIcon,
+  AtSignIcon,
   CheckIcon,
   CircleAlertIcon,
   CircleCheckIcon,
@@ -61,6 +62,7 @@ import {
   InboxIcon,
   LightbulbIcon,
   Loader2Icon,
+  MessageCircleQuestionIcon,
   SquarePenIcon,
   ChevronDownIcon,
   type LucideIcon,
@@ -87,6 +89,9 @@ import { showToast } from "@/components/ui/toast";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useSidebarData } from "@/hooks/useSidebarData";
+import { useTicketRequests } from "@/hooks/useTicketRequests";
+import type { TicketRequest } from "@/lib/factoryApi";
+import { projectHomePath, projectTicketPanelSearch } from "@/projectHome/projectHomeNavigation";
 import {
   clearUnreadOverride,
   isConversationUnseen,
@@ -262,6 +267,7 @@ export function InboxPage() {
   const navigate = useNavigate();
   const serverInfo = useServerInfo();
   const taskDetailsEnabled = isFeatureEnabled(serverInfo, "automations_v2");
+  const ticketRequests = useTicketRequests(isFeatureEnabled(serverInfo, "factory"));
   const [storedFilter, setFilter] = useState<InboxFilter>(readInboxFilter);
   const {
     available: advisorAvailable,
@@ -424,19 +430,27 @@ export function InboxPage() {
         ? listedSuggestions.filter(isAdvisorItem)
         : listedSuggestions
       : [];
+  // A ticket's ask waits on the caller's answer; a cc is news to read.
+  const visibleTicketRequests = ticketRequests.items.filter((item) =>
+    item.reason === "ask" ? showApprovals : showUnread,
+  );
   const visibleCount =
+    visibleTicketRequests.length +
     visibleApprovals.length +
     visibleComments.length +
     visibleUnread.length +
     visibleAutomations.length +
     visibleSuggestions.length;
   const totalCount =
+    ticketRequests.items.length +
     items.length +
     commentInbox.items.length +
     unreadItems.length +
     automationInbox.items.length +
     proactiveInbox.items.length;
   const summary = [
+    ticketRequests.items.length > 0 &&
+      (ticketRequests.items.length === 1 ? "1 ticket" : `${ticketRequests.items.length} tickets`),
     items.length > 0 && (items.length === 1 ? "1 approval" : `${items.length} approvals`),
     commentInbox.items.length > 0 &&
       (commentInbox.items.length === 1 ? "1 comment" : `${commentInbox.items.length} comments`),
@@ -623,6 +637,7 @@ export function InboxPage() {
         snapshotQueries.some((q) => q.isLoading) ||
         commentInbox.isLoading)) ||
     (showUnread && automationInbox.isLoading) ||
+    (!advisorOnly && ticketRequests.query.isLoading) ||
     (showSuggestions && (proactiveInbox.isLoading || (advisorOnly && advisorSettingsPending)));
   const failedSnapshots = snapshotQueries.filter((q) => q.isError);
   const failedSessionCount = advisorOnly
@@ -1329,6 +1344,20 @@ export function InboxPage() {
         </div>
       )}
 
+      {!advisorOnly && ticketRequests.query.isError && (
+        <div role="alert" className="mb-4 flex items-center gap-2 text-ui text-destructive">
+          Couldn’t load tickets waiting on you.
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void ticketRequests.query.refetch()}
+            componentId="inbox.retry_tickets"
+          >
+            Retry tickets
+          </Button>
+        </div>
+      )}
+
       {assembling && visibleCount === 0 && (
         <div className="flex items-center gap-2 py-12 text-ui text-muted-foreground">
           <Loader2Icon className="size-4 animate-spin" />
@@ -1356,6 +1385,33 @@ export function InboxPage() {
         )}
 
       <div className="flex flex-col gap-4">
+        {visibleTicketRequests.length > 0 && (
+          <section aria-label="Tickets" className="flex flex-col gap-2">
+            <h2 className="px-3 py-1.5 text-sm font-normal text-muted-foreground">Tickets</h2>
+            {visibleTicketRequests.map((item) => (
+              <TicketRequestCard
+                key={`${item.reason}:${item.project_id}:${item.ticket_id}:${item.position}`}
+                item={item}
+              />
+            ))}
+            {ticketRequests.asksMore && showApprovals && (
+              <p className="px-3 text-sm text-muted-foreground">
+                Some boards have more asks than the Inbox shows; their boards list them all.
+              </p>
+            )}
+            {ticketRequests.query.hasNextPage && (
+              <Button
+                variant="outline"
+                className="self-start"
+                disabled={ticketRequests.query.isFetchingNextPage}
+                onClick={() => void ticketRequests.query.fetchNextPage()}
+                componentId="inbox.load_more_tickets"
+              >
+                {ticketRequests.query.isFetchingNextPage ? "Loading…" : "Check more boards"}
+              </Button>
+            )}
+          </section>
+        )}
         {groups.map((group) => (
           <section key={group.label} aria-label={group.label} className="flex flex-col gap-2">
             <h2 className="px-3 py-1.5 text-sm font-normal text-muted-foreground">{group.label}</h2>
@@ -1506,6 +1562,46 @@ function InboxCard({
       </button>
       {expanded && <div className="flex flex-col gap-3 pr-4 pb-4 pl-[58px]">{children}</div>}
     </div>
+  );
+}
+
+/** A ticket that waits on the caller, or that cc'd them, linking to it on its board. */
+function TicketRequestCard({ item }: { item: TicketRequest }) {
+  const [expanded, setExpanded] = useState(false);
+  const ask = item.reason === "ask";
+  return (
+    <InboxCard
+      testId="inbox-ticket-request"
+      dataKind={`ticket-${item.reason}`}
+      tile={
+        <KindTile
+          icon={ask ? MessageCircleQuestionIcon : AtSignIcon}
+          tone={ask ? "yellow" : "gray"}
+        />
+      }
+      kindLabel={ask ? "Needs your answer" : "Mentioned you"}
+      title={item.title}
+      preview={item.project_name}
+      at={item.raised_at}
+      unread={!ask}
+      expanded={expanded}
+      onToggle={() => setExpanded(!expanded)}
+    >
+      <p className="text-sm text-muted-foreground">
+        {item.project_name}
+        {item.raised_by && ` · from ${item.raised_by}`}
+      </p>
+      <InboxActions>
+        <Button asChild variant="outline" size="xs" className={OUTLINE_ACTION}>
+          <Link
+            to={`${projectHomePath(item.project_name)}${projectTicketPanelSearch(item.ticket_id)}`}
+            componentId="inbox.ticket.open"
+          >
+            Open ticket <ArrowRightIcon className="size-3.5" />
+          </Link>
+        </Button>
+      </InboxActions>
+    </InboxCard>
   );
 }
 
