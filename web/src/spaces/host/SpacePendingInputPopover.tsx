@@ -105,19 +105,33 @@ export function SpacePendingInputPopover({
   }, []);
 
   const position = spaceComposerPosition(area, anchor, size);
-  const placement = isMobile ? "sheet" : `${position.left},${position.top}`;
+  // Anything that can put a different control under the pointer starts the delay again: the
+  // popover moving or resizing (a sheet grows upward), or its cards appearing or changing.
+  const arming = [
+    isMobile ? "sheet" : `${position.left},${position.top}`,
+    `${size.width}x${size.height}`,
+    ...items.map(
+      (item) =>
+        `${item.elicitation.elicitationId}@${item.elicitation.nativeDelivery?.attempt ?? ""}`,
+    ),
+  ].join("|");
   useEffect(() => {
     setArmed(false);
     const timer = window.setTimeout(() => setArmed(true), SPACE_PENDING_INPUT_ARM_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [placement]);
+  }, [arming]);
   const holdUntilArmed = (event: SyntheticEvent) => {
     if (armed) return;
     event.preventDefault();
     event.stopPropagation();
   };
+  // Keys that press a control; typing into a text field (which can resize the popover) goes on.
   const holdKeysUntilArmed = (event: KeyboardEvent) => {
-    if (event.key === "Enter" || event.key === " ") holdUntilArmed(event);
+    const target = event.target;
+    const typing =
+      target instanceof HTMLElement &&
+      (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "INPUT");
+    if (!typing && (event.key === "Enter" || event.key === " ")) holdUntilArmed(event);
   };
   return (
     <div

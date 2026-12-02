@@ -1002,6 +1002,30 @@ describe("omnigent SDK pending input", () => {
     expect(first).toHaveBeenCalledTimes(1);
   });
 
+  it("never hands a listener an older report after a newer one", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    client.sessions.onPendingInputChange(() => undefined);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [waiting] } });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    // A listener added now gets the current report on the next tick, unless a newer one comes first.
+    const late = vi.fn();
+    client.sessions.onPendingInputChange(late);
+    hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
+    await vi.waitFor(() => expect(late).toHaveBeenCalledWith([]));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 5);
+    });
+
+    expect(late.mock.calls).toEqual([[[]]]);
+  });
+
   it("tells onError when the viewer did not allow it", async () => {
     const runtime = loadRuntime();
     const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);

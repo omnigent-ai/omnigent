@@ -715,6 +715,7 @@ describe("SpaceFrame", () => {
       vi.mocked(sessionsApi.getSession).mockResolvedValue({
         pendingElicitations: [PROMPT],
       } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      vi.mocked(sessionsApi.approve).mockReset();
       vi.mocked(sessionsApi.approve).mockResolvedValue(
         {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
       );

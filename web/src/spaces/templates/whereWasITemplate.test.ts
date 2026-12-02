@@ -1162,6 +1162,40 @@ describe("where was I tasks", () => {
     expect(card()?.querySelector(".live-dot")?.getAttribute("data-live")).toBe("needs_input");
   });
 
+  it("keeps a session answered when a poll that started before the answer arrives after it", async () => {
+    let lateReply: (page: unknown) => void = () => undefined;
+    let calls = 0;
+    const { emit, ready, setPendingInput, pendingListenerCount } = startRadar({
+      pendingInput: true,
+      listSessions: () => {
+        calls += 1;
+        // The first poll's reply is held until after Omnigent reports the answer.
+        return new Promise((resolve) => {
+          lateReply = resolve;
+        });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+    const card = () => document.querySelector('.session[data-omnigent-label="Ramp checkout flag"]');
+
+    button("Show live status")?.click();
+    await waitFor(() => expect(pendingListenerCount()).toBe(1));
+    await waitFor(() => expect(calls).toBe(1));
+    setPendingInput([{ sessionId: "s1", kind: "question", count: 1, since: 1 }]);
+    await waitFor(() => expect(card()?.textContent).toContain("Awaiting response"));
+    // Answered, then the poll that read it waiting before the answer finally replies.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 5);
+    });
+    setPendingInput([]);
+    lateReply({ items: [{ id: "s1", status: "idle", needsInput: true }] });
+
+    await waitFor(() => expect(card()?.textContent).toContain("Idle"));
+    expect(card()?.textContent).not.toContain("Awaiting response");
+  });
+
   it("shows Awaiting response with Answer while Omnigent says a session waits, and Answer asks Omnigent to show it", async () => {
     const { emit, ready, setPendingInput, pendingListenerCount, shown } = startRadar({
       pendingInput: true,

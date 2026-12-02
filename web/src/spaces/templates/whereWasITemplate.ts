@@ -1016,9 +1016,10 @@ ${SPACE_KIT_HELPERS}
     (function read(cursor) {
       var params = { limit: 100 };
       if (cursor) params.after = cursor;
+      // A reading is as old as its request: one answered while it was in flight stays answered.
+      var at = Date.now();
       client.sessions.list(params).then(function (page) {
         if (walk !== live.walk) { live.polling = false; return; }
-        var at = Date.now();
         ((page && page.items) || []).forEach(function (session) {
           if (session && typeof session.id === 'string') live.seen[session.id] = { session: session, at: at };
         });

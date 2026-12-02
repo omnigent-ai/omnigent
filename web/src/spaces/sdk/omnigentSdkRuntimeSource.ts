@@ -788,11 +788,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   // subscribed. Only IDs, kinds, counts and times arrive; the host shows and takes the answer.
   var pendingInputListeners = [];
   var pendingInputItems = null;
+  // Counts the host's reports, so a listener's first call never brings an older one after a newer.
+  var pendingInputReports = 0;
   var pendingInputSubscribing = false;
   function copyPendingInput(items) {
     return Object.freeze(items.map(function (item) { return Object.freeze(Object.assign({}, item)); }));
   }
   function deliverPendingInput(items) {
+    pendingInputReports += 1;
     pendingInputItems = copyPendingInput(items);
     pendingInputListeners.slice().forEach(function (entry) {
       try { entry.listener(pendingInputItems); } catch (error) { setTimeout(function () { throw error; }, 0); }
@@ -806,7 +809,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     pendingInputListeners.push(entry);
     if (pendingInputItems !== null) {
       var current = pendingInputItems;
-      setTimeout(function () { if (pendingInputListeners.indexOf(entry) !== -1) listener(current); }, 0);
+      var report = pendingInputReports;
+      setTimeout(function () {
+        // A newer report already reached this listener: the one it was added with is out of date.
+        if (report === pendingInputReports && pendingInputListeners.indexOf(entry) !== -1) listener(current);
+      }, 0);
     } else if (!pendingInputSubscribing) {
       pendingInputSubscribing = true;
       call('sessions.v1.pendingInput', { subscribe: true }, {}).then(function (result) {

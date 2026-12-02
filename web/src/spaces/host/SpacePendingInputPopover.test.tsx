@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -79,16 +79,21 @@ function AnsweredIds() {
 
 function renderPopover(list: InboxItem[], onClose = vi.fn(), failed = false) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const tree = (next: InboxItem[]) => (
     <QueryClientProvider client={queryClient}>
-      <Harness list={list} onClose={onClose} failed={failed} />
+      <Harness list={next} onClose={onClose} failed={failed} />
       <AnsweredIds />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { onClose };
+  const view = render(tree(list));
+  return { onClose, setItems: (next: InboxItem[]) => view.rerender(tree(next)) };
 }
 
+const armed = () => screen.getByTestId("space-pending-input-cards").hasAttribute("data-armed");
+const waitUntilArmed = () => waitFor(() => expect(armed()).toBe(true));
+
 beforeEach(() => {
+  vi.mocked(sessionsApi.approve).mockReset();
   vi.mocked(sessionsApi.approve).mockResolvedValue(
     {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
   );
@@ -119,9 +124,7 @@ describe("SpacePendingInputPopover", () => {
     fireEvent.click(approveButton);
     expect(sessionsApi.approve).not.toHaveBeenCalled();
 
-    await waitFor(() =>
-      expect(screen.getByTestId("space-pending-input-cards")).toHaveAttribute("data-armed"),
-    );
+    await waitUntilArmed();
     fireEvent.click(approveButton);
 
     await waitFor(() =>
@@ -133,6 +136,41 @@ describe("SpacePendingInputPopover", () => {
     );
     // The local overlay holds the answer, so the sidebar, the Inbox and the space drop it now.
     await waitFor(() => expect(screen.getByTestId("answered")).toHaveTextContent("eli_1"));
+  });
+
+  it("holds cards that arrive after it armed, on a phone too, before they take answers", async () => {
+    vi.mocked(viewport.useIsMobileViewport).mockReturnValue(true);
+    // Opened while the session's prompts are still loading.
+    const { setItems } = renderPopover([]);
+    await waitUntilArmed();
+
+    setItems(items(conversation(), ["eli_1", "Deploy to staging?"]));
+    expect(armed()).toBe(false);
+    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
+    fireEvent.click(approveButton);
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+
+    await waitUntilArmed();
+    // A different prompt in its place starts the delay again.
+    setItems(items(conversation(), ["eli_2", "Deploy to prod?"]));
+    expect(armed()).toBe(false);
+    fireEvent.click(await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ }));
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+  });
+
+  it("closes when focus goes back into the space's frame", async () => {
+    const { onClose } = renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    try {
+      frame.focus();
+      act(() => {
+        window.dispatchEvent(new Event("blur"));
+      });
+      await waitFor(() => expect(onClose).toHaveBeenCalled());
+    } finally {
+      frame.remove();
+    }
   });
 
   it("closes on Escape, the close button and a click outside it", () => {
