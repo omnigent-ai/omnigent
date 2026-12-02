@@ -1,9 +1,9 @@
 """Factory's ticket rules over the ticket store: who may do what, and what it records.
 
 Routes and tools both call these functions with a :class:`FactoryCaller` and get
-plain data back. Reading needs Viewer; filing a ticket and commenting need
-Commenter; editing, moving, labeling, linking sessions and posting a final update
-need Editor. Access is
+plain data back. Reading needs Viewer; filing a ticket, commenting, editing, moving,
+labeling, linking sessions and posting a final update need Editor. Levels compare as
+ints: READ, EDIT and MANAGE, which the owner holds. Access is
 checked before anything else, so a call that would change nothing still answers
 only those allowed to make it.
 
@@ -45,7 +45,7 @@ from omnigent.factory.ticket_store import (
     parse_id,
     ticket_cursor,
 )
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ, level_satisfies
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 
 TITLE_MAX_CHARS = 160
 DESCRIPTION_MAX_CHARS = 3_000
@@ -87,7 +87,7 @@ def require_level(caller: FactoryCaller, min_level: int) -> None:
     """
     if caller.user_id is None and caller.project.user_id is not None:
         raise OmnigentError("Sign in to work on this board", code=ErrorCode.FORBIDDEN)
-    if not level_satisfies(caller.level, min_level):
+    if caller.level < min_level:
         raise OmnigentError(
             f"This needs {LEVEL_NAMES[min_level]} access to the project",
             code=ErrorCode.FORBIDDEN,
@@ -339,12 +339,9 @@ def create_ticket(
 ) -> dict[str, Any]:
     """File a ticket, in the project's initial stage unless *stage_id* names another.
 
-    A Commenter files with a title and description; labels, related tickets or
-    another stage need Editor.
+    Filing needs Editor, as do its labels, related tickets and another stage.
     """
-    require_level(caller, LEVEL_COMMENT)
-    if labels or related_ids:
-        require_level(caller, LEVEL_EDIT)
+    require_level(caller, LEVEL_EDIT)
     title = _text(title, "title", TITLE_MAX_CHARS)
     description = _description(description)
     stored = _labels(factory, caller.project.id, labels)
@@ -479,12 +476,11 @@ def comment_on_ticket(
     audience: str | None = None,
     final: bool = False,
 ) -> dict[str, Any]:
-    """Comment on a ticket; *final* posts its final update for the human, which needs
-    Editor, as editing the ticket does.
+    """Comment on a ticket (Editor); *final* posts its final update for the human.
 
     :returns: The ticket and the comment.
     """
-    require_level(caller, LEVEL_EDIT if final else LEVEL_COMMENT)
+    require_level(caller, LEVEL_EDIT)
     posted = _comment(caller, _text(text, "comment", COMMENT_MAX_CHARS), audience, final)
 
     def edit(project: Project | None, ticket: Ticket) -> TicketChange:

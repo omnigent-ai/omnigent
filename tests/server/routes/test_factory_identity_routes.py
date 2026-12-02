@@ -16,7 +16,7 @@ from omnigent.factory import tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.routes.test_factory_routes import (
     ALICE,
@@ -288,7 +288,6 @@ async def test_a_manager_is_refused_each_owner_only_identity_action_the_owner_ta
 ) -> None:
     """Owner-only actions check projects.user_id, so MANAGE alone never passes them."""
     from omnigent.factory import identities
-    from omnigent.factory.access import FactoryCaller
 
     _client, app, project_id = board
     factory = app.state.factory
@@ -362,7 +361,7 @@ async def test_a_renamed_role_keeps_its_tickets_and_its_old_name_stops_resolving
     factory = app.state.factory
     role = await _create(client, project_id, "Reviewer")
     project = factory.project(project_id)
-    owner = FactoryCaller(ALICE, project, LEVEL_OWNER)
+    owner = FactoryCaller(ALICE, project, LEVEL_MANAGE)
     by_name = [{"key": "assignee", "value": "Reviewer"}]
     filed = tickets.create_ticket(factory, owner, title="Review the login", labels=by_name)
     other = tickets.create_ticket(factory, owner, title="Review the export")

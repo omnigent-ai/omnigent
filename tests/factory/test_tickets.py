@@ -18,8 +18,8 @@ from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
-from omnigent.stores.project_store.access import OwnerOnlyProjectAccessProvider
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 OWNER = "owner@example.com"
@@ -34,7 +34,7 @@ FINAL = (
 @pytest.fixture
 def factory(db_uri: str) -> FactoryRuntime:
     return FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=OwnerOnlyProjectAccessProvider()
+        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
 
 
@@ -51,9 +51,10 @@ def project(db_uri: str, factory: FactoryRuntime) -> Project:
     return _project(db_uri, factory)
 
 
-def _as(project: Project, level: int = LEVEL_OWNER, *, agent: bool = False) -> FactoryCaller:
-    user = OWNER if level == LEVEL_OWNER else PEER
-    return FactoryCaller(user, project, level, uuid.uuid4().hex if agent else None)
+def _as(project: Project, level: int | None = None, *, agent: bool = False) -> FactoryCaller:
+    """The owner, who holds MANAGE, or with *level* a peer who holds that."""
+    user, held = (OWNER, LEVEL_MANAGE) if level is None else (PEER, level)
+    return FactoryCaller(user, project, held, uuid.uuid4().hex if agent else None)
 
 
 def _refused(call: Callable[[], object], code: str = ErrorCode.FORBIDDEN) -> OmnigentError:
@@ -80,8 +81,8 @@ def _actions(factory: FactoryRuntime, project: Project) -> list[tuple[int, Any]]
         (LEVEL_READ, lambda c: tickets.list_sessions(factory, c, ticket)),
         (LEVEL_READ, lambda c: tickets.related_tickets(factory, c, ticket)),
         (LEVEL_READ, lambda c: tickets.search_tickets(factory, c, "login")),
-        (LEVEL_COMMENT, lambda c: tickets.create_ticket(factory, c, title="Filed")),
-        (LEVEL_COMMENT, lambda c: tickets.comment_on_ticket(factory, c, ticket, text="Hi")),
+        (LEVEL_EDIT, lambda c: tickets.create_ticket(factory, c, title="Filed")),
+        (LEVEL_EDIT, lambda c: tickets.comment_on_ticket(factory, c, ticket, text="Hi")),
         (
             LEVEL_EDIT,
             lambda c: tickets.create_ticket(
@@ -101,7 +102,8 @@ def _actions(factory: FactoryRuntime, project: Project) -> list[tuple[int, Any]]
 
 
 def test_each_action_needs_its_level(factory: FactoryRuntime, project: Project) -> None:
-    below = {LEVEL_COMMENT: LEVEL_READ, LEVEL_EDIT: LEVEL_COMMENT}
+    # Commenting and filing need EDIT; there's no level between READ and EDIT.
+    below = {LEVEL_EDIT: LEVEL_READ}
     for level, action in _actions(factory, project):
         if level in below:
             caller = _as(project, below[level])
@@ -113,19 +115,19 @@ def test_each_action_needs_its_level(factory: FactoryRuntime, project: Project) 
 def test_nobody_is_anonymous_but_a_single_user_owner(
     db_uri: str, factory: FactoryRuntime, project: Project
 ) -> None:
-    anonymous = FactoryCaller(None, project, LEVEL_OWNER)
+    anonymous = FactoryCaller(None, project, LEVEL_MANAGE)
     for _level, action in _actions(factory, project):
         _refused(lambda action=action: action(anonymous))
     single_user = _project(db_uri, factory, owner=None)
     for _level, action in _actions(factory, single_user):
-        action(FactoryCaller(None, single_user, LEVEL_OWNER))
+        action(FactoryCaller(None, single_user, LEVEL_MANAGE))
 
 
 def test_an_empty_update_answers_only_those_allowed(
     factory: FactoryRuntime, project: Project
 ) -> None:
     ticket = _file(factory, project)
-    for caller in (_as(project, LEVEL_COMMENT), FactoryCaller(None, project, LEVEL_OWNER)):
+    for caller in (_as(project, LEVEL_READ), FactoryCaller(None, project, LEVEL_MANAGE)):
         _refused(lambda caller=caller: tickets.update_ticket(factory, caller, ticket))
         _refused(lambda caller=caller: tickets.update_ticket(factory, caller, uuid.uuid4().hex))
     before = tickets.get_ticket(factory, _as(project), ticket)
