@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Iterator
 
 import pytest
+import sqlalchemy as sa
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.preference_rows import upsert_preference_row
@@ -134,7 +135,25 @@ def test_rows_are_read_by_key_prefix_and_written_under_their_lock(
         for key in ("project_order", "shared.v1.meta", "factory_seem"):
             upsert_preference_row(session, user_id=PERSON, key=key, value="{}")
         session.commit()
-    first, cursor = store.boards(PERSON, limit=2)
+    reads = []
+
+    def record(connection, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            reads.append((statement, parameters))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        first, cursor = store.boards(PERSON, limit=2)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert len(reads) == 1
+    if engine.dialect.name == "sqlite":
+        with engine.connect() as connection:
+            plan = str(
+                connection.exec_driver_sql("EXPLAIN QUERY PLAN " + reads[0][0], reads[0][1]).all()
+            )
+        assert "key>? AND key<?" in plan, plan
     assert [project for project, _ in first] == projects[:2] and cursor == projects[1]
     rest, end = store.boards(PERSON, after=cursor)
     assert [project for project, _ in rest] == projects[2:] and end is None
@@ -144,6 +163,16 @@ def test_rows_are_read_by_key_prefix_and_written_under_their_lock(
     assert set(selected) == {projects[0], projects[2]}
     assert selected[projects[0]].seen == first[0][1].seen
     assert store.get_many("absent@example.test", projects) == []
+    collision = seen_key("0" * 32) + "-unrelated"
+    with write("seed_collision") as session:
+        upsert_preference_row(session, user_id=PERSON, key=collision, value="{}")
+        session.commit()
+    empty, continuation = store.boards(PERSON, limit=1)
+    assert empty == [] and continuation == "seen:" + collision
+    resumed, _ = store.boards(PERSON, after=continuation)
+    assert [project for project, _ in resumed] == projects
+    with pytest.raises(ValueError, match="invalid board cursor"):
+        store.boards(PERSON, after="invalid")
     with pytest.raises(ValueError, match="invalid board page"):
         store.get_many(PERSON, projects * 100)
 

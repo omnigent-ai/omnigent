@@ -34,7 +34,12 @@ from omnigent.factory.asks import ASK_MEMBERS_MAX, ASK_RESPONDERS_MAX, needs_hum
 from omnigent.factory.assignees import project_roles
 from omnigent.factory.mentions import mentioned_people, outside_code
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.seen import CC_MAX_AGE_SECONDS, SEEN_ROWS_PAGE_MAX, SeenState
+from omnigent.factory.seen import (
+    CC_MAX_AGE_SECONDS,
+    SEEN_ROWS_PAGE_MAX,
+    SeenState,
+    board_cursor_key,
+)
 from omnigent.factory.ticket_store import TICKET_PAGE_MAX, Ticket, parse_id
 from omnigent.runtime.telemetry import telemetry_enabled
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
@@ -277,9 +282,12 @@ def _request_cursor(
     after: str | None,
 ) -> tuple[list[str] | None, str | None, tuple[Any, ...] | None]:
     """Decode a frozen set of boards and the last consumed candidate within it."""
-    if after is None or parse_id(after) is not None:
-        return None, parse_id(after), None
+    if after is None:
+        return None, None, None
     try:
+        if not after.startswith("inbox:"):
+            board_cursor_key(after)
+            return None, after, None
         if len(after) > 8192 or not after.startswith("inbox:"):
             raise ValueError
         boards, next_page, candidate = json.loads(after[6:])
@@ -287,10 +295,7 @@ def _request_cursor(
             not isinstance(boards, list)
             or not 1 <= len(boards) <= SEEN_ROWS_PAGE_MAX
             or any(not isinstance(value, str) or parse_id(value) != value for value in boards)
-            or (
-                next_page is not None
-                and (not isinstance(next_page, str) or parse_id(next_page) != next_page)
-            )
+            or (next_page is not None and not isinstance(next_page, str))
             or not isinstance(candidate, list)
             or len(candidate) != 5
             or type(candidate[0]) is not int
@@ -302,6 +307,8 @@ def _request_cursor(
             or candidate[3] not in ("ask", "cc")
         ):
             raise ValueError
+        if next_page is not None:
+            board_cursor_key(next_page)
         return boards, next_page, tuple(candidate)
     except (ValueError, TypeError):
         raise OmnigentError("malformed cursor", code=ErrorCode.INVALID_INPUT) from None

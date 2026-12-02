@@ -54,6 +54,15 @@ def seen_key(project_id: str) -> str:
     return f"{SEEN_KEY_PREFIX}{project_id}"
 
 
+def board_cursor_key(cursor: str) -> str:
+    """Read a project cursor or a raw preference-key continuation."""
+    if project_id := parse_id(cursor):
+        return seen_key(project_id)
+    if cursor.startswith("seen:") and 5 < len(cursor) <= 133:
+        return cursor[5:]
+    raise ValueError("invalid board cursor")
+
+
 def _entries(value: object, fields: Sequence[str]) -> list[dict[str, Any]]:
     """The well-formed entries of a stored list, one per ticket."""
     entries: dict[str, dict[str, Any]] = {}
@@ -258,9 +267,8 @@ class SqlAlchemyFactorySeenStore:
     ) -> tuple[list[tuple[str, SeenState]], str | None]:
         """One page of *user_id*'s rows, by project id.
 
-        Reads within the user's primary-key prefix. Keys are matched by prefix rather
-        than by a key range, since databases may collate ``:`` and the keys after it
-        differently.
+        Seek between the smallest and largest UUID keys, keeping punctuation identical
+        at both bounds. Filter namespace collisions only after a bounded source page.
 
         :returns: ``(project id, state)`` pairs and the cursor for the next page.
         """
@@ -268,16 +276,29 @@ class SqlAlchemyFactorySeenStore:
         stmt = select(SqlPreference.key, SqlPreference.value).where(
             SqlPreference.workspace_id == current_workspace_id(),
             SqlPreference.user_id == user_id,
-            SqlPreference.key.startswith(SEEN_KEY_PREFIX, autoescape=True),
+            SqlPreference.key >= seen_key("0" * 32),
+            SqlPreference.key <= seen_key("f" * 32),
         )
         if after:
-            stmt = stmt.where(SqlPreference.key > seen_key(parse_id(after) or ""))
+            stmt = stmt.where(SqlPreference.key > board_cursor_key(after))
         stmt = stmt.order_by(SqlPreference.key).limit(limit + 1)
         with self._session("list_factory_seen") as session:
             rows = list(session.execute(stmt))
-        page = [(key.removeprefix(SEEN_KEY_PREFIX), SeenState.parse(value)) for key, value in rows]
-        cursor = page[limit - 1][0] if len(page) > limit else None
-        return page[:limit], cursor
+        page = []
+        for key, value in rows[:limit]:
+            project_id = key.removeprefix(SEEN_KEY_PREFIX)
+            if key.startswith(SEEN_KEY_PREFIX) and parse_id(project_id) == project_id:
+                page.append((project_id, SeenState.parse(value)))
+        cursor = None
+        if len(rows) > limit:
+            key = rows[limit - 1][0]
+            project_id = key.removeprefix(SEEN_KEY_PREFIX)
+            cursor = (
+                project_id
+                if key.startswith(SEEN_KEY_PREFIX) and parse_id(project_id) == project_id
+                else "seen:" + key
+            )
+        return page, cursor
 
     def delete_project(self, project_id: str, user_ids: Sequence[str]) -> int:
         """Delete the board's rows for *user_ids*, in batches of :data:`DELETE_BATCH`."""
