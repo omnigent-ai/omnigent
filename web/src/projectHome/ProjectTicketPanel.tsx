@@ -85,7 +85,7 @@ import {
 } from "./TicketAssigneePicker";
 import { TicketCopyLinkButton } from "./TicketCopyLinkButton";
 import { TicketOwnerPicker } from "./TicketOwnerPicker";
-import { TicketCostBadge } from "./ProjectCost";
+import { TicketCostBadge, TicketCostRow } from "./ProjectCost";
 import { PersonaAvatar } from "@/components/PersonaAvatar";
 import { SessionImage } from "@/components/SessionImage";
 import { MentionTextarea } from "./MentionTextarea";
@@ -253,7 +253,13 @@ function Panel({
             </div>
           </div>
           {footer && (
-            <div className="max-h-[45%] shrink-0 overflow-y-auto overscroll-contain border-t border-border/60 p-3">
+            <div
+              className={cn(
+                "max-h-[45%] shrink-0 overflow-y-auto overscroll-contain p-3",
+                // Two columns are set apart by space; the comment box already has its own border.
+                !twoColumns && "border-t border-border/60",
+              )}
+            >
               <div className={cn("mx-auto", twoColumns ? "max-w-[80ch]" : "max-w-[72ch]")}>
                 {footer}
               </div>
@@ -263,7 +269,7 @@ function Panel({
         {twoColumns && (
           <aside
             aria-label="Ticket properties"
-            className="w-88 shrink-0 space-y-6 overflow-y-auto overscroll-contain border-l border-border/60 p-5"
+            className="w-88 shrink-0 space-y-6 overflow-y-auto overscroll-contain p-5"
           >
             {aside}
           </aside>
@@ -591,7 +597,8 @@ function TicketDetails({
         )}
       </Panel>
     );
-  const stageControls = (
+  // The stage picker and Reopen. In the properties column the picker can shrink, so they share a row.
+  const stageControls = (fit = false) => (
     <>
       <Select
         value={ticket.stage_id}
@@ -606,7 +613,7 @@ function TicketDetails({
         <SelectTrigger
           size="sm"
           aria-label="Ticket stage"
-          className="h-7 shrink-0 border-border/60 bg-muted/30"
+          className={cn("h-7 border-border/60 bg-muted/30", fit ? "min-w-0" : "shrink-0")}
         >
           <SelectValue placeholder={ticket.stage_id} />
         </SelectTrigger>
@@ -623,6 +630,7 @@ function TicketDetails({
         <Button
           size="sm"
           variant="outline"
+          className="shrink-0"
           disabled={update.isPending}
           title={`Move back to ${stages[0].name}`}
           onClick={() => {
@@ -634,7 +642,6 @@ function TicketDetails({
           Reopen
         </Button>
       )}
-      <TicketCostBadge projectId={projectId} ticketId={ticketId} />
     </>
   );
   const assigneePicker = (className?: string) => (
@@ -701,7 +708,10 @@ function TicketDetails({
         className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-3 text-sm"
       >
         <span className="text-muted-foreground">Stage</span>
-        <div className="flex flex-wrap items-center gap-2">{stageControls}</div>
+        <div data-testid="ticket-panel-stage" className="flex min-w-0 items-center gap-2">
+          {stageControls(true)}
+        </div>
+        <TicketCostRow projectId={projectId} ticketId={ticketId} />
         {assigneePicker("contents")}
         {ownerPicker("contents")}
         {requester && (
@@ -719,8 +729,7 @@ function TicketDetails({
       </div>
       {propertyErrors}
       <TicketAgents projectId={projectId} ticket={ticket} compact={false} />
-      {/* A rule sets the attachments apart from the people; it hides when there are none. */}
-      <div className="space-y-6 border-t border-border/60 pt-6 empty:hidden">{attachments}</div>
+      {attachments}
     </>
   );
   return (
@@ -820,7 +829,8 @@ function TicketDetails({
                   data-testid="ticket-panel-meta"
                   className="flex flex-wrap items-center gap-x-2 gap-y-1.5"
                 >
-                  {stageControls}
+                  {stageControls()}
+                  <TicketCostBadge projectId={projectId} ticketId={ticketId} />
                   {assigneePicker()}
                   {ownerPicker()}
                   {labelControls()}

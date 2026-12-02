@@ -109,14 +109,18 @@ export function ProjectCostBadge({
   );
 }
 
-/** A ticket's all-time agent cost, the turns spent on it including sub-agents, as a pill. */
-export function TicketCostBadge({ projectId, ticketId }: { projectId: string; ticketId: string }) {
-  const query = useQuery({
+function useTicketCost(projectId: string, ticketId: string) {
+  return useQuery({
     queryKey: ["ticket-cost", projectId, ticketId],
     queryFn: () => getTicketCost(projectId, ticketId),
     refetchInterval: COST_REFRESH_MS,
     retry: false,
   });
+}
+
+/** A ticket's all-time agent cost, the turns spent on it including sub-agents, as a pill. */
+export function TicketCostBadge({ projectId, ticketId }: { projectId: string; ticketId: string }) {
+  const query = useTicketCost(projectId, ticketId);
   if (!query.data) return null;
   return (
     <Tooltip>
@@ -134,5 +138,24 @@ export function TicketCostBadge({ projectId, ticketId }: { projectId: string; ti
         {describeTicketCost(query.data)}
       </TooltipContent>
     </Tooltip>
+  );
+}
+
+/**
+ * A "Cost" label and the ticket's cost pill, as two cells of a properties grid. It shows once
+ * agents have worked on the ticket, including linked sessions with no price yet; a ticket with
+ * no agent work has no cost row.
+ */
+export function TicketCostRow({ projectId, ticketId }: { projectId: string; ticketId: string }) {
+  const query = useTicketCost(projectId, ticketId);
+  const cost = query.data;
+  if (!cost || (cost.cost_usd <= 0 && cost.session_count === 0)) return null;
+  return (
+    <>
+      <span className="text-muted-foreground">Cost</span>
+      <div className="flex">
+        <TicketCostBadge projectId={projectId} ticketId={ticketId} />
+      </div>
+    </>
   );
 }

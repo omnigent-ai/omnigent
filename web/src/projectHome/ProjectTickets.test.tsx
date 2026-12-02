@@ -2344,6 +2344,93 @@ describe("Project ticket board", () => {
       expect(screen.getByLabelText("Description (optional)")).toHaveValue("Keep the draft");
     });
 
+    it("lists Stage and Cost on their own rows, with no lines between the columns", async () => {
+      // The cost pill reads its own endpoint; answer only that one.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) =>
+          String(input).endsWith("/tickets/ticket/cost")
+            ? new Response(
+                JSON.stringify({
+                  cost_usd: 7.75,
+                  session_count: 1,
+                  unpriced_sessions: 0,
+                  sessions: [],
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+              )
+            : new Response("{}", { status: 404 }),
+        ),
+      );
+      ticket.stage_id = "done";
+      renderBoard(
+        <ProjectTicketPanel
+          projectName="Shipping"
+          ticketId="ticket"
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+          expanded
+          onExpandedChange={vi.fn()}
+        />,
+      );
+      const properties = await screen.findByRole("complementary", { name: "Ticket properties" });
+      // The stage picker and Reopen share one row; the cost has its own.
+      const stage = within(properties).getByTestId("ticket-panel-stage");
+      expect(stage).not.toHaveClass("flex-wrap");
+      expect(within(stage).getByRole("combobox", { name: "Ticket stage" })).toHaveClass("min-w-0");
+      expect(within(stage).getByRole("button", { name: /Reopen/ })).toBeInTheDocument();
+      expect(within(stage).queryByTestId("ticket-cost")).toBeNull();
+      const cost = await within(properties).findByTestId("ticket-cost");
+      expect(cost).toHaveTextContent("$7.75");
+      expect(cost.parentElement?.previousElementSibling).toHaveTextContent(/^Cost$/);
+      // Space alone sets the columns and sections apart.
+      expect(properties.className).not.toMatch(/\bborder-/);
+      expect(properties.querySelector(".border-t")).toBeNull();
+      expect(screen.getByLabelText("Add a comment").closest(".max-h-\\[45\\%\\]")).not.toHaveClass(
+        "border-t",
+      );
+    });
+
+    it("leaves out the Cost row when no agent has worked on the ticket", async () => {
+      // The server answers with a zero cost and no sessions for a ticket nobody worked on.
+      const fetchCost = vi.fn(async (input: RequestInfo | URL) =>
+        String(input).endsWith("/tickets/ticket/cost")
+          ? new Response(
+              JSON.stringify({
+                cost_usd: 0,
+                session_count: 0,
+                unpriced_sessions: 0,
+                sessions: [],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            )
+          : new Response("{}", { status: 404 }),
+      );
+      vi.stubGlobal("fetch", fetchCost);
+      renderBoard(
+        <ProjectTicketPanel
+          projectName="Shipping"
+          ticketId="ticket"
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+          expanded
+          onExpandedChange={vi.fn()}
+        />,
+      );
+      const properties = await screen.findByRole("complementary", { name: "Ticket properties" });
+      // Wait for the cost answer, so the row's absence isn't just the request still loading.
+      await waitFor(() =>
+        expect(fetchCost.mock.calls.some(([url]) => String(url).endsWith("/cost"))).toBe(true),
+      );
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(within(properties).getByText("Stage")).toBeInTheDocument();
+      expect(within(properties).queryByText("Cost")).toBeNull();
+    });
+
     it("keeps one column when an expanded panel is narrow", async () => {
       panelWidth = 880;
       renderBoard(
