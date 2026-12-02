@@ -288,7 +288,7 @@ async def test_a_shared_project_is_readable_without_its_defaults_but_not_writabl
     async with _client(app) as client:
         _, project_id = await _seed(db_uri, client, opted_in=True, level=level)
         fetched = (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).json()
-        listed = (await client.get("/v1/projects", headers=AS_BOB)).json()["data"]
+        listed = (await client.get("/v1/projects", headers=AS_BOB)).json()["shared_projects"]
         writes = [
             (await client.patch(f"/v1/projects/{project_id}", json={"name": "B"}, headers=AS_BOB)),
             (await client.delete(f"/v1/projects/{project_id}", headers=AS_BOB)),

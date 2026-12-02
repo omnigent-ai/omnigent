@@ -147,8 +147,8 @@ def create_projects_router(
         """List the caller's projects.
 
         Without ``limit`` or ``after`` this returns every project in the
-        caller's display order, as the sidebar needs, then the first page of
-        Factory projects shared with them, by name. When more are shared,
+        caller's display order, as the sidebar needs. The additive
+        ``shared_projects`` field holds the first shared page by name. When more are shared,
         ``shared_next_cursor`` continues them through
         ``GET /v1/factory/shared-projects``. With ``limit`` or ``after``, it
         returns one creation-ordered page of their own.
@@ -193,7 +193,8 @@ def create_projects_router(
         shared.sort(key=lambda entry: (entry["name"].casefold(), entry["id"]))
         listing: dict[str, Any] = {
             "object": "list",
-            "data": [_to_response(p) for p in projects] + shared,
+            "data": [_to_response(p) for p in projects],
+            "shared_projects": shared,
         }
         if shared_cursor is not None:
             listing["shared_next_cursor"] = shared_cursor

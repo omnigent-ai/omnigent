@@ -403,7 +403,9 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
             listed = await client.get("/v1/projects", headers=AS_BOB)
             assert got.status_code == 200 and listed.status_code == 200, (got.text, listed.text)
             return got.json()["permission_level"], [
-                row["permission_level"] for row in listed.json()["data"] if row["id"] == project_id
+                row["permission_level"]
+                for row in listed.json()["shared_projects"]
+                if row["id"] == project_id
             ]
 
         observed = []
