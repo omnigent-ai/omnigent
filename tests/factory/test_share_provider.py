@@ -388,7 +388,7 @@ def test_batches_read_leads_once_only_when_enabled(
     path: str,
     enabled: bool | None,
 ) -> None:
-    projects = [make_project(factory_on=enabled is True) for _ in range(4)]
+    projects = [make_project(factory_on=enabled is not None) for _ in range(4)]
     if enabled is False:
         settings = SqlAlchemyFactorySettingsStore(db_uri)
         for project in projects:
@@ -422,7 +422,7 @@ def test_single_project_without_enabled_does_not_read_identities(
     identity_queries: list[str],
     enabled: bool | None,
 ) -> None:
-    project = make_project(factory_on=False)
+    project = make_project(factory_on=enabled is False)
     if enabled is False:
         project = SqlAlchemyFactorySettingsStore(db_uri).update(
             project.id, actor_user_id=OWNER, changes={"enabled": False}
