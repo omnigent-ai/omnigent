@@ -204,7 +204,7 @@ describe("Sidebar selection in ⌘K", () => {
     expect(screen.getByTestId("location").textContent).toBe("/c/conv_c");
   });
 
-  it("pins the selection from the bar's Pin one at a time, bottom-up so Pinned keeps the sidebar's order", async () => {
+  it("pins the selection from the bar's Pin one at a time, top-down so Pinned keeps the sidebar's order", async () => {
     let finishFirstPin = () => {};
     writes.pin.mockImplementationOnce(
       () =>
@@ -220,11 +220,11 @@ describe("Sidebar selection in ⌘K", () => {
     fireEvent.click(screen.getByTestId("bulk-pin"));
 
     expect(screen.getByRole("button", { name: "Select sessions" })).toBeTruthy();
-    expect(writes.pin.mock.calls).toEqual([[{ id: "conv_c", pinned: true }]]);
+    expect(writes.pin.mock.calls).toEqual([[{ id: "conv_a", pinned: true }]]);
     await act(async () => finishFirstPin());
     expect(writes.pin.mock.calls).toEqual([
-      [{ id: "conv_c", pinned: true }],
       [{ id: "conv_a", pinned: true }],
+      [{ id: "conv_c", pinned: true }],
     ]);
   });
 
@@ -237,7 +237,7 @@ describe("Sidebar selection in ⌘K", () => {
     fireEvent.click(screen.getByRole("link", { name: /Beta/ }));
     await act(async () => command("Pin selected").run());
 
-    expect(writes.pin.mock.calls).toEqual([[{ id: "conv_b", pinned: true }]]);
+    expect(writes.pin.mock.calls).toEqual([[{ id: "conv_a", pinned: true }]]);
   });
 
   it("names the selection in each action's ID, so an action picked before it changed does nothing", async () => {

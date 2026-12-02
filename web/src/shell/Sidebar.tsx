@@ -8555,9 +8555,9 @@ function BulkActionBar({
   async function handlePin() {
     if (pinnableSelected.length === 0) return;
     onExit();
-    // Pinned lists newest first, so pinning bottom-up keeps the sidebar's order. A refused or
-    // failed pin has toasted why.
-    for (const c of [...pinnableSelected].reverse()) {
+    // Each pin lands at the bottom of Pinned, so pinning top-down keeps the sidebar's order. A
+    // refused or failed pin has toasted why.
+    for (const c of pinnableSelected) {
       try {
         // oxlint-disable-next-line no-await-in-loop -- pin writes can't overlap
         await pinSession({ id: c.id, pinned: true });
