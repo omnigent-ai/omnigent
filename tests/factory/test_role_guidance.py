@@ -6,11 +6,11 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Iterator
-from typing import Any
 
 import pytest
 
 from omnigent.entities import Conversation
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import (
     FactoryInstructionsProvider,
@@ -171,14 +171,13 @@ def test_the_mandate_is_the_project_s_instructions(name: str) -> None:
 
 
 def _project(db_uri: str, runtime: FactoryRuntime, *, opted_in: bool = True) -> str:
-    """A single-user project with a mandate; opting in also creates its Lead."""
+    """A single-user project; opting in creates its Lead and mandate."""
     project_id = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project_id, f"Board {project_id[:6]}", None)
-    changes: dict[str, Any] = {
-        "mandate": "Ship weekly.",
-        **({"enabled": True} if opted_in else {}),
-    }
-    runtime.settings.update(project_id, actor_user_id=None, changes=changes)
+    if opted_in:
+        runtime.settings.update(
+            project_id, actor_user_id=None, changes={"enabled": True, "mandate": "Ship weekly."}
+        )
     return project_id
 
 
@@ -265,11 +264,12 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
         project_id, actor_user_id=None, changes={"router_identity": LEAD_IDENTITY_UUID}
     )
     assert _parts(text(triage.id)) == ["ticket work"]
-    identities.delete_identity(project_id, LEAD_IDENTITY_UUID, actor_user_id=None)
-    fallback = identities.list_identities(project_id).items[0].id
+    with pytest.raises(OmnigentError) as refused:
+        identities.delete_identity(project_id, LEAD_IDENTITY_UUID, actor_user_id=None)
+    assert refused.value.code == ErrorCode.CONFLICT
+    assert _parts(text(LEAD_IDENTITY_UUID)) == ["routing", "coordination"]
     for identity in (triage, reviewer):
-        expected = ["routing", "ticket work"] if identity.id == fallback else ["ticket work"]
-        assert _parts(text(identity.id)) == expected
+        assert _parts(text(identity.id)) == ["ticket work"]
 
 
 @pytest.mark.parametrize("gate", ["flag-off", "not-opted-in"])

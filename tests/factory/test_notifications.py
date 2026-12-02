@@ -674,8 +674,11 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
     await board.worker.run_pass()
     delivered = {(turn.session_id, turn.workspace_id, turn.account) for turn in board.sent.turns}
     assert delivered == {(home_lead, 0, OWNER), (away_lead, 7, "away@example.com")}
+    # The initial project lookup warms the beta gate before owner-scoped delivery checks.
     assert set(board.flag_reads) == {
+        (OWNER, 0, None),
         (OWNER, 0, OWNER),
+        ("away@example.com", 7, None),
         ("away@example.com", 7, "away@example.com"),
     }
 
