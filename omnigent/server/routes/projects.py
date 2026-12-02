@@ -1101,8 +1101,9 @@ def create_projects_router(
     ) -> None:
         """Post the owner's own note on the ticket that asked for the change.
 
-        It answers the ticket's open question only when the proposing session asked
-        it; any other ask, such as a sign-off request, stays open for its own answer.
+        A routed person's note answers the ticket's open ask, so it's posted only when
+        no ask is open or the open one is the proposing session's question. Any other
+        ask, such as a sign-off request, stays open and the ticket gets no note.
         """
         if ticket_store is None or proposal.ticket_id is None:
             return
@@ -1114,11 +1115,13 @@ def create_projects_router(
             logger.info("Couldn't note a resolved persona proposal on its ticket: %s", exc)
             return
         ask = ticket.get("waiting_on") or {}
-        answers_ask = (
+        ask_open = any(label.get("key") == "needs-human" for label in ticket.get("labels") or [])
+        if ask_open and not (
             proposal.session_id is not None
             and ask.get("ask_kind") == "question"
             and ask.get("raised_by_session_id") == proposal.session_id
-        )
+        ):
+            return
         if proposal.identity_id == LEAD_IDENTITY_ID:
             target, timing = (
                 "the Lead's charter",
@@ -1141,10 +1144,7 @@ def create_projects_router(
                 ticket_store.comment,
                 project.id,
                 proposal.ticket_id,
-                # A work update records the outcome without answering anyone's ask.
-                CommentOnTicket(
-                    text=text, audience="human", kind="comment" if answers_ask else "execution"
-                ),
+                CommentOnTicket(text=text, audience="human"),
                 TicketActor(user_id),
             )
         except OmnigentError as exc:

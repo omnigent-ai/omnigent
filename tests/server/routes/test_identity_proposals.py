@@ -250,7 +250,7 @@ async def test_resolving_posts_the_owners_note_on_the_asking_ticket(
 async def test_resolving_leaves_an_ask_the_proposer_didnt_raise_open(
     multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    """Another session's question stays open; the owner's note is only a work update."""
+    """Another session's question stays open and waiting, so the ticket gets no note."""
     setup = await _setup(multi_user_client, db_uri)
     tickets = f"{setup['path']}/tickets"
     ticket = (
@@ -279,17 +279,18 @@ async def test_resolving_leaves_an_ask_the_proposer_didnt_raise_open(
     ).json()
     stored = stored.get("ticket", stored)
     assert "needs-human" in {label["key"] for label in stored["labels"]}
-    notes = (
-        await multi_user_client.get(
-            f"{tickets}/{ticket['id']}/events",
-            params={"kind": "execution"},
-            headers=_as_user(ALICE),
-        )
+    assert (
+        stored["waiting_on"] is not None and stored["waiting_on"]["raised_by_session_id"] == other
+    )
+    events = (
+        await multi_user_client.get(f"{tickets}/{ticket['id']}/events", headers=_as_user(ALICE))
     ).json()["data"]
-    assert [note["payload"]["text"] for note in notes] == [
-        "Dismissed the proposed change to the Reviewer role's instructions, so nothing changed."
-    ]
-    assert notes[0]["user_id"] == ALICE and notes[0]["session_id"] is None
+    assert not any(
+        event["user_id"] == ALICE
+        and event["session_id"] is None
+        and event["kind"] in ("comment", "execution")
+        for event in events
+    )
 
 
 async def test_removing_a_role_drops_its_proposals(
