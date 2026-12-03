@@ -1,0 +1,321 @@
+// The roles and sessions working a ticket, one card each: who it is, what it did
+// here, its session's actual status, and a way into its chat. Each status is a read
+// of the session under the viewer's own access; a session they can't read shows as
+// unavailable rather than guessed.
+
+import { useEffect, useMemo, useRef } from "react";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { BotIcon, ChevronRightIcon } from "lucide-react";
+import { SessionStateBadge } from "@/components/SessionStateBadge";
+import { Button } from "@/components/ui/button";
+import { fetchConversationById } from "@/hooks/useOpenSessionRow";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
+import {
+  factoryKeys,
+  listIdentities,
+  listTicketSessions,
+  type IdentityPage,
+  type ProjectIdentity,
+  type TicketAsk,
+  type TicketLabel,
+} from "@/lib/factoryApi";
+import { Link } from "@/lib/routing";
+import { findCachedListRow } from "@/lib/sessionListCache";
+import { getSessionSharePath } from "@/lib/shareLink";
+import { cn } from "@/lib/utils";
+import { conversationDisplayLabel } from "@/shell/sidebarNav";
+import { FactoryAvatar } from "./FactoryAvatar";
+import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
+import { projectTicketChatSearch } from "./projectHomeNavigation";
+
+/** How often an open ticket rereads its role sessions' status. */
+const SESSION_STATUS_REFRESH_MS = 30_000;
+const LEAD_INVOLVEMENT = "Coordinates work and handles questions";
+
+/** The project's roles, from the same query the Team dialog reads. */
+export function useFactoryIdentities(projectId: string) {
+  return useQuery({
+    queryKey: factoryKeys.identities(projectId),
+    queryFn: () => listIdentities(projectId),
+  });
+}
+
+/** Each role by the session it's bound to; a binding may have ended since. */
+export function rolesBySession(page: IdentityPage | undefined): Map<string, ProjectIdentity> {
+  return new Map(
+    (page?.data ?? []).flatMap((role) =>
+      role.active_session_id ? [[role.active_session_id, role] as const] : [],
+    ),
+  );
+}
+
+/** One card on a ticket: a session, the role it works as, and what it did here. */
+export interface TicketRoleCard {
+  sessionId: string | null;
+  role: ProjectIdentity | null;
+  involvement: string;
+}
+
+/**
+ * The ticket's cards: the Lead first, then linked sessions, then an assigned role and
+ * the session that asked the open question when they aren't linked yet. A session
+ * shows once.
+ */
+export function ticketRoleCards({
+  identities,
+  links,
+  labels,
+  askSessionId = null,
+}: {
+  identities: IdentityPage | undefined;
+  links: readonly { session_id: string; involvement: string | null }[];
+  labels: readonly TicketLabel[];
+  askSessionId?: string | null;
+}): TicketRoleCard[] {
+  const bySession = rolesBySession(identities);
+  const lead = identities?.data.find((role) => role.is_lead) ?? null;
+  const cards: TicketRoleCard[] = [];
+  const shown = new Set<string>();
+  if (lead) {
+    const leadLink = links.find((link) => link.session_id === lead.active_session_id);
+    cards.push({
+      sessionId: lead.active_session_id,
+      role: lead,
+      involvement: leadLink?.involvement || LEAD_INVOLVEMENT,
+    });
+    if (lead.active_session_id) shown.add(lead.active_session_id);
+  }
+  for (const link of links) {
+    if (shown.has(link.session_id)) continue;
+    shown.add(link.session_id);
+    cards.push({
+      sessionId: link.session_id,
+      role: bySession.get(link.session_id) ?? null,
+      involvement: link.involvement || "Linked to this ticket",
+    });
+  }
+  const assignee = ticketAssignee(labels);
+  const assigned = assignee
+    ? identities?.data.find((role) => !role.is_lead && assigneeIsRole(assignee, role))
+    : undefined;
+  if (assigned && !(assigned.active_session_id && shown.has(assigned.active_session_id))) {
+    cards.push({
+      sessionId: assigned.active_session_id,
+      role: assigned,
+      involvement: "Assigned to this ticket",
+    });
+    if (assigned.active_session_id) shown.add(assigned.active_session_id);
+  }
+  if (askSessionId && !shown.has(askSessionId)) {
+    cards.push({
+      sessionId: askSessionId,
+      role: bySession.get(askSessionId) ?? null,
+      involvement: "Asked the open question",
+    });
+  }
+  return cards;
+}
+
+/** The session's chat: beside the ticket on wide screens, the full session on phones. */
+function useChatHref(ticketId: string) {
+  const phone = useIsMobileViewport();
+  return (sessionId: string) =>
+    phone
+      ? getSessionSharePath(encodeURIComponent(sessionId))
+      : projectTicketChatSearch(ticketId, sessionId);
+}
+
+/** The session's status as its row reports it; nothing is assumed for one not read. */
+function statusText(
+  unavailable: boolean,
+  session: { archived?: boolean; status?: string } | undefined,
+  kind: string | undefined,
+): string {
+  if (unavailable) return "Unavailable";
+  if (!session) return "Loading…";
+  if (session.archived) return "Archived";
+  switch (kind) {
+    case "running":
+      return "Running";
+    case "error":
+      return "Error";
+    case "disconnected":
+      return "Disconnected";
+    case "awaiting":
+      return "Waiting for approval";
+  }
+  const status = session.status ?? "";
+  return status.charAt(0).toUpperCase() + status.slice(1);
+}
+
+function SessionCard({
+  card,
+  ticketId,
+  raisedAsk,
+  returnFocus,
+}: {
+  card: TicketRoleCard & { sessionId: string };
+  ticketId: string;
+  /** The card's session raised the ticket's open question. */
+  raisedAsk: boolean;
+  /** Its chat just closed, so focus comes back here; the board clears it when a chat opens. */
+  returnFocus: boolean;
+}) {
+  const linkRef = useRef<HTMLAnchorElement>(null);
+  useEffect(() => {
+    if (returnFocus) linkRef.current?.focus();
+  }, [returnFocus]);
+  const queryClient = useQueryClient();
+  const chatHref = useChatHref(ticketId);
+  const query = useQuery({
+    queryKey: ["conversation-backfill", card.sessionId],
+    queryFn: () => fetchConversationById(card.sessionId, queryClient),
+    initialData: () => findCachedListRow(queryClient, card.sessionId),
+    staleTime: SESSION_STATUS_REFRESH_MS,
+    refetchInterval: SESSION_STATUS_REFRESH_MS,
+    retry: false,
+  });
+  const session = query.data;
+  const badgeRows = useMemo(() => (session ? [session] : []), [session]);
+  const [state] = useSessionBadgeStates(badgeRows);
+  const unavailable = query.isError || session === null;
+  const live = !unavailable && session !== undefined && !session.archived;
+  const respond = live && (raisedAsk || state?.kind === "awaiting");
+  const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
+  const status = statusText(unavailable, session ?? undefined, state?.kind);
+  return (
+    <Link
+      ref={linkRef}
+      to={chatHref(card.sessionId)}
+      data-testid="factory-role-card"
+      data-chat-session={card.sessionId}
+      className={cn(
+        "flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset",
+        respond && "bg-brand-accent/10 hover:bg-brand-accent/15",
+      )}
+    >
+      {card.role ? (
+        <FactoryAvatar name={card.role.name} colorKey={card.role.id} className="mt-0.5" />
+      ) : (
+        <BotIcon aria-hidden className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+      )}
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm">
+        <span className="font-medium wrap-anywhere">{name}</span>
+        <span className="text-muted-foreground wrap-anywhere">{card.involvement}</span>
+        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs">
+          <span
+            data-testid="factory-role-status"
+            className="flex items-center gap-1.5 text-muted-foreground"
+          >
+            {live && state && <SessionStateBadge state={state} />}
+            {status}
+          </span>
+          <span
+            className={cn(
+              "inline-flex items-center gap-0.5 font-medium",
+              respond ? "text-brand-accent" : "text-muted-foreground",
+            )}
+          >
+            {respond ? "Respond" : "Open chat"}
+            <ChevronRightIcon aria-hidden className="size-3.5" />
+          </span>
+        </span>
+      </span>
+    </Link>
+  );
+}
+
+/** A role with no session bound: shown, but nothing to open; starting one stays in Team. */
+function UnboundRoleCard({ card }: { card: TicketRoleCard & { role: ProjectIdentity } }) {
+  return (
+    <div
+      data-testid="factory-role-card"
+      className="flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2"
+    >
+      <FactoryAvatar name={card.role.name} colorKey={card.role.id} className="mt-0.5" />
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm">
+        <span className="font-medium wrap-anywhere">{card.role.name}</span>
+        <span className="text-muted-foreground wrap-anywhere">{card.involvement}</span>
+        <span data-testid="factory-role-status" className="pt-0.5 text-xs text-muted-foreground">
+          No session
+        </span>
+      </span>
+    </div>
+  );
+}
+
+/** The roles and sessions on a ticket, with their status and chats. */
+export function FactoryTicketRoles({
+  projectId,
+  ticketId,
+  labels,
+  ask,
+  returnFocusSessionId = null,
+}: {
+  projectId: string;
+  ticketId: string;
+  labels: readonly TicketLabel[];
+  ask: TicketAsk | null | undefined;
+  /** The role chat just closed, whose card takes focus back. */
+  returnFocusSessionId?: string | null;
+}) {
+  const identities = useFactoryIdentities(projectId);
+  const sessions = useInfiniteQuery({
+    queryKey: [...factoryKeys.ticket(projectId, ticketId), "sessions"],
+    queryFn: ({ pageParam }) => listTicketSessions(projectId, ticketId, pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
+  });
+  function retrySessions() {
+    if (sessions.isFetchNextPageError) void sessions.fetchNextPage();
+    else void sessions.refetch();
+  }
+  const links = sessions.data?.pages.flatMap((page) => page.data) ?? [];
+  // Only a question raised by a session marks that session's card.
+  const askSessionId = ask?.reason === "question" ? (ask.raised_by_session_id ?? null) : null;
+  const cards = ticketRoleCards({ identities: identities.data, links, labels, askSessionId });
+  if (cards.length === 0 && !sessions.isError) return null;
+  return (
+    <section aria-label="Roles and sessions" className="-mx-2 flex flex-col gap-0.5">
+      <h3 className="px-2 text-sm font-medium text-muted-foreground">Roles and sessions</h3>
+      <ul className="flex flex-col">
+        {cards.map((card) => (
+          <li key={card.sessionId ?? `role:${card.role?.id}`}>
+            {card.sessionId !== null ? (
+              <SessionCard
+                card={{ ...card, sessionId: card.sessionId }}
+                ticketId={ticketId}
+                raisedAsk={card.sessionId === askSessionId}
+                returnFocus={card.sessionId === returnFocusSessionId}
+              />
+            ) : (
+              card.role && <UnboundRoleCard card={{ ...card, role: card.role }} />
+            )}
+          </li>
+        ))}
+      </ul>
+      {sessions.isError && (
+        <div role="alert" className="px-2 text-sm text-muted-foreground">
+          {links.length === 0
+            ? "Couldn’t load linked sessions."
+            : "Couldn’t load more linked sessions."}
+          <Button variant="ghost" size="xs" onClick={retrySessions}>
+            Try again
+          </Button>
+        </div>
+      )}
+      {sessions.hasNextPage && (
+        <Button
+          variant="ghost"
+          size="xs"
+          className="self-start"
+          disabled={sessions.isFetchingNextPage}
+          onClick={() => void sessions.fetchNextPage()}
+        >
+          {sessions.isFetchingNextPage ? "Loading…" : "Load more linked sessions"}
+        </Button>
+      )}
+    </section>
+  );
+}

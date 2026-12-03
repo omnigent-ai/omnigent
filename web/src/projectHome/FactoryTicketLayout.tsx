@@ -16,10 +16,13 @@ export function FactoryTicketLayout({
   onExpandedChange,
   onClose,
   properties,
+  actions,
   children,
 }: {
   title: string;
   titleContent?: ReactNode;
+  /** Header buttons before expand and close, such as copying the ticket's link. */
+  actions?: ReactNode;
   boardHref: string;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
@@ -51,6 +54,7 @@ export function FactoryTicketLayout({
             {title}
           </h2>
         )}
+        {actions}
         <Button
           type="button"
           variant="ghost"

@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
@@ -28,7 +29,12 @@ import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
-import { PROJECT_PANEL_TICKET_PARAM, projectTicketPanelSearch } from "./projectHomeNavigation";
+import { ProjectSessionPanel } from "./ProjectSessionPanel";
+import {
+  PROJECT_PANEL_CHAT_PARAM,
+  PROJECT_PANEL_TICKET_PARAM,
+  projectTicketPanelSearch,
+} from "./projectHomeNavigation";
 import { AmbiguousFactoryProjectError, useFactoryProject } from "./useFactoryProject";
 
 const SEARCH_DEBOUNCE_MS = 250;
@@ -134,6 +140,10 @@ function FactoryProjectHome({
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
+  // A role's chat opened from the ticket takes the panel's place; phones open the session.
+  const phone = useIsMobileViewport();
+  const chatSessionId =
+    ticketId !== null && !phone ? searchParams.get(PROJECT_PANEL_CHAT_PARAM) : null;
   const [expansion, setExpansion] = useState({ ticketId, expanded: false });
   // Each newly selected ticket starts restored, including browser-history navigation.
   if (expansion.ticketId !== ticketId) setExpansion({ ticketId, expanded: false });
@@ -146,21 +156,41 @@ function FactoryProjectHome({
   }
   const boardParams = new URLSearchParams(searchParams);
   boardParams.delete(PROJECT_PANEL_TICKET_PARAM);
+  boardParams.delete(PROJECT_PANEL_CHAT_PARAM);
   const boardHref = `?${boardParams}`;
   const closePanel = useCallback(() => {
     const next = new URLSearchParams(searchParams);
     next.delete(PROJECT_PANEL_TICKET_PARAM);
+    next.delete(PROJECT_PANEL_CHAT_PARAM);
     replaceSearchParams(next);
   }, [searchParams, replaceSearchParams]);
+  // Closing a chat returns focus to the role card that opened it.
+  const [chatReturn, setChatReturn] = useState<{ ticketId: string; sessionId: string } | null>(
+    null,
+  );
+  // Only the chat just closed returns focus: not after another ticket, or another chat opens.
+  const [shownChat, setShownChat] = useState(chatSessionId);
+  if (shownChat !== chatSessionId) {
+    setShownChat(chatSessionId);
+    if (chatSessionId !== null) setChatReturn(null);
+  }
+  if (chatReturn !== null && chatReturn.ticketId !== ticketId) setChatReturn(null);
+  const closeChat = useCallback(() => {
+    if (ticketId !== null && chatSessionId !== null)
+      setChatReturn({ ticketId, sessionId: chatSessionId });
+    const next = new URLSearchParams(searchParams);
+    next.delete(PROJECT_PANEL_CHAT_PARAM);
+    replaceSearchParams(next);
+  }, [ticketId, chatSessionId, searchParams, replaceSearchParams]);
   useEffect(() => {
     if (ticketId === null) return;
     function closeOnEscape(event: KeyboardEvent) {
-      if (
-        event.key === "Escape" &&
-        !event.defaultPrevented &&
-        !isKeyOwningOverlayOpen() &&
-        !(event.target instanceof HTMLElement && isTextEntry(event.target))
-      ) {
+      if (event.key !== "Escape" || event.defaultPrevented || isKeyOwningOverlayOpen()) return;
+      // As the sessions board's side panel does, Escape closes a chat from its composer too.
+      if (chatSessionId !== null) {
+        event.preventDefault();
+        closeChat();
+      } else if (!(event.target instanceof HTMLElement && isTextEntry(event.target))) {
         event.preventDefault();
         if (expanded) setExpansion({ ticketId, expanded: false });
         else closePanel();
@@ -168,7 +198,7 @@ function FactoryProjectHome({
     }
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [ticketId, closePanel, expanded]);
+  }, [ticketId, closePanel, closeChat, chatSessionId, expanded]);
 
   if (settings.isPending) {
     return (
@@ -229,20 +259,35 @@ function FactoryProjectHome({
             expanded ? "flex-1" : "w-full shrink-0 md:w-[28rem] md:max-w-[45vw] md:pl-0",
           )}
         >
-          <FactoryTicketPanel
-            key={ticketId}
-            projectId={projectId}
-            ticketId={ticketId}
-            stages={stages}
-            canEdit={canEditBoard(level)}
-            onClose={closePanel}
-            boardHref={boardHref}
-            expanded={expanded}
-            onExpandedChange={(next) => {
-              if (next) useProjectComposerStore.getState().setOpen(false);
-              setExpansion({ ticketId, expanded: next });
-            }}
-          />
+          {chatSessionId !== null && (
+            <ProjectSessionPanel
+              key={chatSessionId}
+              sessionId={chatSessionId}
+              onClose={closeChat}
+            />
+          )}
+          {/* Kept under the chat so its drafts survive, with its activity (and read marks) paused. */}
+          <div
+            hidden={chatSessionId !== null}
+            className={chatSessionId !== null ? undefined : "contents"}
+          >
+            <FactoryTicketPanel
+              key={ticketId}
+              projectId={projectId}
+              ticketId={ticketId}
+              stages={stages}
+              canEdit={canEditBoard(level)}
+              activityPaused={chatSessionId !== null}
+              onClose={closePanel}
+              returnFocusSessionId={chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null}
+              boardHref={boardHref}
+              expanded={expanded}
+              onExpandedChange={(next) => {
+                if (next) useProjectComposerStore.getState().setOpen(false);
+                setExpansion({ ticketId, expanded: next });
+              }}
+            />
+          </div>
         </aside>
       )}
     </div>

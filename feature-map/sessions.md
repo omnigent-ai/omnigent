@@ -170,9 +170,14 @@ the header menu), and each place is a separate entry point.
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
   place of session Kanban. Selecting a card opens ticket details, comments and
-  linked sessions. Viewers can read; Editors and Managers can create, edit and
-  move tickets. Older servers without ticket-service availability retain the
-  sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
+  linked sessions. Details render the description as Markdown and show labels,
+  the assignee, the open question (one-click answers for the person it waits on,
+  a "Waiting on" line for others), each role's session status and related
+  tickets. Viewers can read; Editors and Managers can create, edit, label, assign
+  and move tickets, and the server still refuses protected labels. Older servers
+  without ticket-service availability retain the sessions board
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
+  `web/src/projectHome/FactoryTicketDetails.test.tsx`).
   The board’s **Team** button opens the mandate, roles and role-session controls.
   The owner’s **Factory** switch in Project settings enables or disables the board
   (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
@@ -524,7 +529,10 @@ the header menu), and each place is a separate entry point.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
-  sessions from ticket detail. Choose **Expand** for more room, then **Restore**
+  sessions from ticket detail. A role card's **Open chat** or **Respond** opens
+  that session's chat over the ticket (`?chat=<session-id>`; full session on
+  phones); Escape or **Close** returns to the ticket. The link button copies the
+  ticket's URL. Choose **Expand** for more room, then **Restore**
   to return to the side panel; unsaved title, description and comment drafts
   survive both actions. Expanded panels at least 900 px wide show properties in
   a separately scrolling column; narrower panels and phones use one column.
@@ -1136,7 +1144,7 @@ plain `uv run pytest`, which starts a private server for the test.
 
 For the Factory board's gates, draft retention, ticket creation/search/detail and
 linked-session navigation, the focused non-browser contract is
-`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx`.
+`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx src/projectHome/FactoryTicketDetails.test.tsx`.
 This command needs no running server. The board requires runtime
 `factory_available` and an opted-in project. UI-only
 feature overrides cannot enable unavailable ticket routes.

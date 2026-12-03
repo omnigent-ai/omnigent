@@ -1,0 +1,367 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import type { FactoryStage } from "@/lib/factoryApi";
+import { FactoryTicketPanel } from "./FactoryTicketPanel";
+
+const mocks = vi.hoisted(() => ({
+  viewer: "ann.lee@example.com" as string | null,
+  phone: false,
+  copyText: vi.fn(async (_text: string) => undefined),
+}));
+vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => mocks.viewer }));
+vi.mock("@/lib/clipboard", () => ({ copyText: mocks.copyText }));
+vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => mocks.phone }));
+
+const PROJECT_ID = "0123456789abcdef0123456789abcdef";
+const TICKET_ID = "fedcba9876543210fedcba9876543210";
+const RELATED_ID = "11111111111111112222222222222222";
+const ENGINEER_ID = "b".repeat(32);
+const PROJECT = `/v1/projects/${PROJECT_ID}`;
+const TICKET = `${PROJECT}/tickets/${TICKET_ID}`;
+const STAGES: FactoryStage[] = [
+  { id: "open", name: "Open" },
+  { id: "done", name: "Done" },
+];
+
+interface Recorded {
+  method: string;
+  path: string;
+  body: unknown;
+}
+type Reply = [status: number, body: unknown];
+
+function ticket(overrides: Record<string, unknown> = {}) {
+  return {
+    id: TICKET_ID,
+    project_id: PROJECT_ID,
+    title: "Fix the login redirect",
+    description: "It loops after **sign-in**.",
+    stage_id: "open",
+    labels: [],
+    related_ids: [],
+    latest_update: null,
+    requested_by: "owner@example.com",
+    comment_count: 0,
+    last_position: 0,
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_100,
+    ask: null,
+    ...overrides,
+  };
+}
+
+function identity(id: string, name: string, overrides: Record<string, unknown> = {}) {
+  return {
+    id,
+    name,
+    is_lead: id === "orchestrator",
+    instructions: "",
+    session_overrides: {},
+    active_session_id: null,
+    created_by_session_id: null,
+    router: id === "orchestrator",
+    retired: null,
+    ...overrides,
+  };
+}
+
+const IDENTITIES = {
+  object: "list",
+  data: [
+    identity("orchestrator", "Lead", { active_session_id: "lead-1" }),
+    identity(ENGINEER_ID, "Engineer", { active_session_id: "eng-1" }),
+  ],
+  next_cursor: null,
+  router_identity_id: null,
+};
+
+const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+
+/** A server for one ticket; *override* answers a request first. */
+function serve(
+  shown: Record<string, unknown>,
+  override?: (method: string, path: string, body: unknown) => Reply | undefined,
+): Recorded[] {
+  const recorded: Recorded[] = [];
+  function answer(method: string, path: string, body: unknown): Reply {
+    const fromOverride = override?.(method, path, body);
+    if (fromOverride) return fromOverride;
+    if (path === TICKET && method === "GET") return [200, ticket(shown)];
+    if (path === TICKET && method === "PATCH") return [200, ticket(shown)];
+    if (path === `${TICKET}/events`) return [200, list([])];
+    if (path === `${TICKET}/sessions`) return [200, list([])];
+    if (path === `${TICKET}/seen`) return [200, { ticket_id: TICKET_ID, seen_position: 0 }];
+    if (path === `${TICKET}/comments`) return [200, { ticket: ticket(shown), comment: {} }];
+    if (path === `${PROJECT}/identities`) return [200, IDENTITIES];
+    return [404, { error: { code: "not_found", message: "Not found." } }];
+  }
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+      recorded.push({ method, path: url.pathname, body });
+      const [status, reply] = answer(method, url.pathname, body);
+      return new Response(JSON.stringify(reply), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    }),
+  );
+  return recorded;
+}
+
+function renderPanel(canEdit: boolean) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={[`/projects/Payments?ticket=${TICKET_ID}`]}>
+          <Routes>
+            <Route
+              path="/projects/:projectName"
+              element={
+                <FactoryTicketPanel
+                  projectId={PROJECT_ID}
+                  ticketId={TICKET_ID}
+                  stages={STAGES}
+                  canEdit={canEdit}
+                  boardHref="?"
+                  expanded={false}
+                  onExpandedChange={() => undefined}
+                  onClose={() => undefined}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  return screen.findByRole("heading", { name: "Fix the login redirect" });
+}
+
+function writes(recorded: Recorded[], method: string, path: string): unknown[] {
+  return recorded
+    .filter((request) => request.method === method && request.path === path)
+    .map((request) => request.body);
+}
+
+beforeEach(() => {
+  mocks.viewer = "ann.lee@example.com";
+  mocks.phone = false;
+  mocks.copyText.mockClear();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("Factory ticket details", () => {
+  it("renders the description as Markdown and copies the ticket's link", async () => {
+    serve({});
+    await renderPanel(false);
+    const description = screen.getByTestId("factory-ticket-description");
+    expect(description.querySelector('[data-streamdown="strong"]')).toHaveTextContent("sign-in");
+    fireEvent.click(screen.getByRole("button", { name: "Copy link to ticket" }));
+    await waitFor(() => expect(mocks.copyText).toHaveBeenCalledTimes(1));
+    expect(mocks.copyText.mock.calls[0][0]).toMatch(
+      new RegExp(`/projects/Payments\\?ticket=${TICKET_ID}$`),
+    );
+  });
+
+  it("adds and removes labels, and shows the server's refusal of a protected one", async () => {
+    const recorded = serve({ labels: [{ key: "risk", value: "" }] }, (method, path, body) => {
+      const added = (body as { add_labels?: { key: string }[] } | undefined)?.add_labels;
+      if (method === "PATCH" && path === TICKET && added?.[0]?.key === "kind") {
+        return [403, { error: { code: "forbidden", message: "Only a Manager can set kind" } }];
+      }
+      return undefined;
+    });
+    await renderPanel(true);
+    fireEvent.click(screen.getByRole("button", { name: "Edit labels" }));
+    const editor = await screen.findByRole("dialog");
+    fireEvent.change(within(editor).getByRole("textbox", { name: "Label" }), {
+      target: { value: "area" },
+    });
+    fireEvent.change(within(editor).getByRole("textbox", { name: "Value" }), {
+      target: { value: "auth" },
+    });
+    fireEvent.click(within(editor).getByRole("button", { name: "Add label" }));
+    await waitFor(() =>
+      expect(writes(recorded, "PATCH", TICKET)).toEqual([
+        { add_labels: [{ key: "area", value: "auth" }] },
+      ]),
+    );
+    fireEvent.change(within(editor).getByRole("textbox", { name: "Label" }), {
+      target: { value: "kind" },
+    });
+    fireEvent.click(within(editor).getByRole("button", { name: "Add label" }));
+    expect(await within(editor).findByRole("alert")).toHaveTextContent(
+      "You can't do this: Only a Manager can set kind",
+    );
+    fireEvent.click(within(editor).getByRole("button", { name: "Remove risk" }));
+    await waitFor(() =>
+      expect(writes(recorded, "PATCH", TICKET).at(-1)).toEqual({ remove_labels: ["risk"] }),
+    );
+  });
+
+  it("assigns a role from the picker, and the default role clears the assignee", async () => {
+    const recorded = serve({
+      labels: [{ key: "assignee", value: "Engineer", identity_id: ENGINEER_ID }],
+    });
+    await renderPanel(true);
+    const picker = await screen.findByRole("combobox", { name: "Assignee" });
+    await waitFor(() => expect(picker).toHaveTextContent("Engineer"));
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: "Lead (default)" }));
+    await waitFor(() =>
+      expect(writes(recorded, "PATCH", TICKET)).toEqual([{ remove_labels: ["assignee"] }]),
+    );
+  });
+
+  it("shows who has the ticket when no offered role matches", async () => {
+    serve({
+      labels: [{ key: "assignee", value: "Writer", identity_id: "c".repeat(32), retired: true }],
+    });
+    await renderPanel(true);
+    expect(await screen.findByRole("combobox", { name: "Assignee" })).toHaveTextContent(
+      "Writer (retired)",
+    );
+  });
+
+  it("shows a Viewer the labels and assignee without editing controls", async () => {
+    serve({
+      labels: [
+        { key: "assignee", value: "Engineer", identity_id: ENGINEER_ID },
+        { key: "approved", value: "0123456789abcdef0123456789abcdef01234567" },
+      ],
+    });
+    await renderPanel(false);
+    const labels = screen.getByTestId("factory-ticket-labels");
+    expect(within(labels).getByText("approved: 0123456")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit labels" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Assignee" })).toBeNull();
+    expect(
+      within(screen.getByTestId("factory-ticket-assignee")).getByText("Engineer"),
+    ).toBeVisible();
+  });
+
+  it("asks the person it waits on with one-click answers, and tells others whom it waits on", async () => {
+    const ask = {
+      reason: "question",
+      question: "Which rollout?\nA. Factory only\nB. Everywhere\nRecommended: A",
+      responders: ["ann.lee@example.com"],
+      position: 3,
+      raised_at: 1_700_000_050,
+      raised_by_user_id: null,
+      raised_by_session_id: "eng-1",
+    };
+    const recorded = serve({ labels: [{ key: "needs-human", value: "" }], ask });
+    await renderPanel(true);
+    const box = await screen.findByRole("region", { name: "Question for you" });
+    await waitFor(() => expect(box).toHaveTextContent("from Engineer, for Owner"));
+    expect(
+      within(screen.getByTestId("factory-ticket-labels")).getByText("Needs you"),
+    ).toBeVisible();
+    const recommended = within(box).getByRole("button", { name: /A\. Factory only/ });
+    expect(recommended).toHaveTextContent("Recommended");
+    fireEvent.click(recommended);
+    await waitFor(() =>
+      expect(writes(recorded, "POST", `${TICKET}/comments`)).toEqual([
+        { text: "Decision: A. Factory only" },
+      ]),
+    );
+    cleanup();
+    mocks.viewer = "cy@example.com";
+    serve({ labels: [{ key: "needs-human", value: "" }], ask });
+    await renderPanel(true);
+    expect(screen.queryByRole("region", { name: "Question for you" })).toBeNull();
+    expect(screen.getByTestId("factory-ticket-waiting")).toHaveTextContent(
+      "Waiting on Ann Lee: Which rollout? A. Factory only B. Everywhere Recommended: A",
+    );
+    // A responder who may only read is told why there's nothing to click.
+    cleanup();
+    mocks.viewer = "ann.lee@example.com";
+    serve({ labels: [{ key: "needs-human", value: "" }], ask });
+    await renderPanel(false);
+    const readOnly = await screen.findByRole("region", { name: "Question for you" });
+    expect(readOnly).toHaveTextContent("Answering needs Editor access to this project.");
+    expect(readOnly).toHaveTextContent("A. Factory only");
+    expect(within(readOnly).queryByRole("button")).toBeNull();
+  });
+
+  it("shows each role's actual session status and marks the one awaiting a response", async () => {
+    serve(
+      {
+        labels: [{ key: "needs-human", value: "" }],
+        ask: {
+          reason: "question",
+          question: "Ok?",
+          responders: ["owner@example.com"],
+          raised_by_user_id: null,
+          raised_by_session_id: "eng-1",
+        },
+      },
+      (method, path) => {
+        if (path === "/v1/sessions/lead-1") {
+          return [200, { id: "lead-1", title: "Lead", status: "running", labels: {} }];
+        }
+        if (path === "/v1/sessions/eng-1") {
+          return [200, { id: "eng-1", title: "Engineer", status: "idle", labels: {} }];
+        }
+        if (path === `${TICKET}/sessions` && method === "GET") {
+          return [200, list([{ session_id: "other-1", involvement: "Reviewed it" }])];
+        }
+        if (path === "/v1/sessions/other-1") return [403, { error: { message: "Forbidden" } }];
+        return undefined;
+      },
+    );
+    await renderPanel(false);
+    const roles = await screen.findByRole("region", { name: "Roles and sessions" });
+    const cards = () => within(roles).getAllByTestId("factory-role-card");
+    await waitFor(() => expect(cards()).toHaveLength(3));
+    const [lead, linked, asker] = cards();
+    expect(lead).toHaveTextContent("LeadCoordinates work and handles questions");
+    await waitFor(() => expect(lead).toHaveTextContent("RunningOpen chat"));
+    // A session the viewer can't read shows as unavailable, not with a guessed status.
+    await waitFor(() => expect(linked).toHaveTextContent("Reviewed itUnavailableOpen chat"));
+    expect(linked).toHaveAttribute("href", `/projects/Payments?ticket=${TICKET_ID}&chat=other-1`);
+    await waitFor(() =>
+      expect(asker).toHaveTextContent("EngineerAsked the open questionIdleRespond"),
+    );
+  });
+
+  it("opens a role's full session on phones, where no chat fits beside the ticket", async () => {
+    mocks.phone = true;
+    serve({});
+    await renderPanel(false);
+    const roles = await screen.findByRole("region", { name: "Roles and sessions" });
+    expect(await within(roles).findByRole("link", { name: /Lead/ })).toHaveAttribute(
+      "href",
+      "/c/lead-1",
+    );
+  });
+
+  it("lists related tickets with their stage, each opening in the panel", async () => {
+    serve({ related_ids: [RELATED_ID] }, (_method, path) => {
+      if (path === `${TICKET}/related`) {
+        return [
+          200,
+          list([ticket({ id: RELATED_ID, title: "Sign-in timeout", stage_id: "done" })]),
+        ];
+      }
+      return undefined;
+    });
+    await renderPanel(false);
+    const related = await screen.findByRole("region", { name: "Related tickets" });
+    const link = await within(related).findByRole("link", { name: /Sign-in timeout/ });
+    expect(link).toHaveTextContent("Done");
+    expect(link).toHaveAttribute("href", `/projects/Payments?ticket=${RELATED_ID}`);
+  });
+});

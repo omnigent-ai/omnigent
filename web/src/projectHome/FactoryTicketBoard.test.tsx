@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
@@ -26,6 +27,17 @@ vi.mock("@/shell/NewChatDialog", () => ({
 }));
 vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
   ProjectKanbanBoard: () => <p data-testid="sessions-board">Sessions</p>,
+}));
+vi.mock("@/projectHome/ProjectSessionPanel", () => ({
+  ProjectSessionPanel: ({ sessionId, onClose }: { sessionId: string; onClose: () => void }) => (
+    <section data-testid="project-session-panel">
+      Chat with {sessionId}
+      <textarea aria-label="Message" />
+      <button type="button" onClick={onClose}>
+        Close panel
+      </button>
+    </section>
+  ),
 }));
 
 vi.mock("@/lib/ticketActivityUpdates", () => ({ watchTicketActivity: vi.fn() }));
@@ -234,21 +246,23 @@ function renderHome(
           factory_available: "factoryAvailable" in options ? options.factoryAvailable : factory,
         }}
       >
-        <MemoryRouter initialEntries={[entry]}>
-          <Routes>
-            <Route
-              path="/projects/:projectName"
-              element={
-                <>
-                  <ProjectHomeHeaderActions projectName="Payments" />
-                  <ProjectHomePage />
-                </>
-              }
-            />
-            <Route path="/elsewhere" element={<p>Elsewhere</p>} />
-          </Routes>
-          <LocationProbe />
-        </MemoryRouter>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={[entry]}>
+            <Routes>
+              <Route
+                path="/projects/:projectName"
+                element={
+                  <>
+                    <ProjectHomeHeaderActions projectName="Payments" />
+                    <ProjectHomePage />
+                  </>
+                }
+              />
+              <Route path="/elsewhere" element={<p>Elsewhere</p>} />
+            </Routes>
+            <LocationProbe />
+          </MemoryRouter>
+        </TooltipProvider>
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
@@ -1330,22 +1344,23 @@ describe("Factory board cursor and draft handling", () => {
     );
     unavailable = false;
     fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
-    expect(await within(panel).findByRole("link", { name: "First session" })).toHaveAttribute(
+    // Each linked session is a role card that opens its chat over the ticket.
+    expect(await within(panel).findByRole("link", { name: /First session/ })).toHaveAttribute(
       "href",
-      "/c/first-session",
+      `/projects/Payments?ticket=${TICKET_ID}&chat=first-session`,
     );
     fireEvent.click(within(panel).getByRole("button", { name: "Load more linked sessions" }));
     expect(await within(panel).findByRole("alert")).toHaveTextContent(
       "Couldn’t load more linked sessions",
     );
-    expect(within(panel).getByRole("link", { name: "First session" })).toBeInTheDocument();
+    expect(within(panel).getByRole("link", { name: /First session/ })).toBeInTheDocument();
     moreUnavailable = false;
     fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
-    expect(await within(panel).findByRole("link", { name: "Second session" })).toHaveAttribute(
+    expect(await within(panel).findByRole("link", { name: /Second session/ })).toHaveAttribute(
       "href",
-      "/c/second-session",
+      `/projects/Payments?ticket=${TICKET_ID}&chat=second-session`,
     );
-    expect(within(panel).getByRole("link", { name: "First session" })).toBeInTheDocument();
+    expect(within(panel).getByRole("link", { name: /First session/ })).toBeInTheDocument();
     expect(recorded.map((request) => request.path)).toContain(
       `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/sessions?after=sessions-next&limit=50`,
     );
@@ -1601,6 +1616,91 @@ describe("Factory board retained state", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.getByTestId("location")).toHaveTextContent("?session=old-session");
     expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+  });
+
+  it("opens a role's chat in the ticket's place, and Escape or Close returns to the ticket and its draft", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        path === `/v1/projects/${PROJECT_ID}/identities`
+          ? [
+              200,
+              {
+                object: "list",
+                data: [
+                  {
+                    id: "orchestrator",
+                    name: "Lead",
+                    is_lead: true,
+                    instructions: "",
+                    session_overrides: {},
+                    active_session_id: "lead-1",
+                    created_by_session_id: null,
+                    router: true,
+                    retired: null,
+                  },
+                ],
+                next_cursor: null,
+                router_identity_id: null,
+              },
+            ]
+          : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
+      target: { value: "Half-typed" },
+    });
+    const openChat = async () => {
+      fireEvent.click(await within(panel).findByRole("link", { name: /Lead.*Open chat/ }));
+      expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("lead-1");
+      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}&chat=lead-1`);
+      expect(panel).not.toBeVisible();
+    };
+    await openChat();
+    // Escape closes the chat even from its composer, as the sessions board's panel does.
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Escape" });
+    expect(screen.queryByTestId("project-session-panel")).toBeNull();
+    expect(panel).toBeVisible();
+    expect(within(panel).getByRole("textbox", { name: "Comment" })).toHaveValue("Half-typed");
+    await waitFor(() =>
+      expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
+    );
+    await openChat();
+    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    expect(panel).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(`?ticket=${TICKET_ID}`);
+    await waitFor(() =>
+      expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
+    );
+    // Filing a ticket from an open chat opens the new ticket, not the old chat over it.
+    await openChat();
+    fireEvent.click(screen.getByRole("button", { name: /New ticket/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Follow-up" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${NEW_TICKET_ID}`),
+    );
+    expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
+  });
+
+  it("doesn't read or mark a ticket's activity while a chat covers it", async () => {
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`);
+    expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("lead-1");
+    expect(await screen.findByTestId("factory-ticket-panel")).not.toBeVisible();
+    const activity = () =>
+      recorded.filter(
+        (request) => request.path.includes("/events") || request.path.endsWith("/seen"),
+      );
+    expect(activity()).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    await waitFor(() =>
+      expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
+    );
   });
 
   it("keeps Escape inside a comment draft, and closes the panel when pressed outside text entry", async () => {

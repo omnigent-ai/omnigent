@@ -1,0 +1,154 @@
+// The ticket's open ask. For someone it waits on: the question, who asked and when,
+// and the choices it lists as one-click answers. For anyone else: one quiet line.
+// An answer is an ordinary comment; the server decides whether it answers the ask.
+
+import type { UseMutationResult } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { writeErrorMessage, type IdentityPage, type TicketAsk } from "@/lib/factoryApi";
+import { cn } from "@/lib/utils";
+import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import { TicketMarkdown } from "./FactoryTicketMarkdown";
+import { rolesBySession } from "./FactoryTicketRoles";
+import {
+  askAudience,
+  askRecommendation,
+  decisionComment,
+  decisionOptions,
+  questionStem,
+  waitingOnText,
+} from "./factoryTicketDecision";
+import { personLabel } from "./factoryTicketLabels";
+
+const QUESTION_REASON = "question";
+
+function askerName(
+  ask: TicketAsk,
+  identities: IdentityPage | undefined,
+  viewerId: string | null,
+): string | null {
+  if (ask.raised_by_user_id) return personLabel(ask.raised_by_user_id, viewerId);
+  if (!ask.raised_by_session_id) return null;
+  return rolesBySession(identities).get(ask.raised_by_session_id)?.name ?? "an agent";
+}
+
+export function FactoryTicketDecision({
+  ask,
+  viewerId,
+  requestedBy,
+  identities,
+  canAnswer,
+  answer,
+}: {
+  ask: TicketAsk;
+  viewerId: string | null;
+  requestedBy: string | null;
+  identities: IdentityPage | undefined;
+  /** Whether the viewer may comment, which is how an answer is posted. */
+  canAnswer: boolean;
+  answer: UseMutationResult<unknown, Error, string>;
+}) {
+  const audience = askAudience(ask, viewerId);
+  const question = (ask.question ?? "").trim();
+  const isQuestion = ask.reason === QUESTION_REASON;
+  if (audience.kind !== "you") {
+    return (
+      <p
+        role="note"
+        aria-label="Waiting on"
+        data-testid="factory-ticket-waiting"
+        className="rounded-md bg-muted/60 px-3 py-2 text-sm whitespace-pre-wrap text-muted-foreground"
+      >
+        {waitingOnText(audience)}
+        {question ? `: ${question}` : isQuestion ? "" : ` for ${ask.reason}`}
+      </p>
+    );
+  }
+  const asker = askerName(ask, identities, viewerId);
+  const forWhom = requestedBy ? personLabel(requestedBy, viewerId) : null;
+  // A sign-off ask is answered by adding its label, so its choices aren't buttons here;
+  // someone who can't answer keeps the choices in the question.
+  const options = isQuestion && canAnswer ? decisionOptions(question) : [];
+  const recommendation = askRecommendation(question, options);
+  const stem = questionStem(question, recommendation?.line ?? null, options.length > 0);
+  const title = isQuestion ? "Question for you" : "Decision needed";
+  return (
+    <section
+      aria-label={title}
+      data-testid="factory-ticket-decision"
+      className="flex flex-col gap-2.5 rounded-lg border border-brand-accent/30 bg-brand-accent/[0.06] p-3 dark:bg-brand-accent/10"
+    >
+      <p className="text-xs">
+        <span className="font-medium text-brand-accent">{title}</span>
+        <span className="text-muted-foreground">
+          {asker && ` · from ${asker}`}
+          {forWhom && forWhom !== asker && `, for ${forWhom}`}
+          {typeof ask.raised_at === "number" && (
+            <>
+              {" · "}
+              <SessionUpdatedLabel updatedAt={ask.raised_at} />
+            </>
+          )}
+        </span>
+      </p>
+      {stem ? (
+        <TicketMarkdown className="font-medium">{stem}</TicketMarkdown>
+      ) : (
+        <p className="text-sm font-medium">This ticket needs your response.</p>
+      )}
+      {recommendation && (
+        <p className="text-sm text-muted-foreground" data-testid="factory-ticket-recommendation">
+          Recommended: {recommendation.text}
+        </p>
+      )}
+      {!isQuestion && (
+        <p className="text-sm text-muted-foreground">It waits on the {ask.reason} sign-off.</p>
+      )}
+      {!canAnswer && (
+        <p className="text-sm text-muted-foreground">
+          Answering needs Editor access to this project.
+        </p>
+      )}
+      {canAnswer && options.length > 0 && (
+        <div className="flex flex-col gap-1.5" data-testid="factory-ticket-decision-options">
+          {options.map((option) => {
+            const recommended = option.label === recommendation?.label;
+            return (
+              <Button
+                key={option.label}
+                type="button"
+                size="sm"
+                variant="outline"
+                title={option.detail ? `${option.label} ${option.detail}` : undefined}
+                className={cn(
+                  "h-auto min-h-8 w-full justify-start gap-2 py-1.5 text-left whitespace-normal",
+                  recommended && "border-brand-accent/60",
+                )}
+                disabled={answer.isPending}
+                onClick={() => answer.mutate(decisionComment(option))}
+              >
+                <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                  <span>{option.label}</span>
+                  {option.detail && (
+                    <span className="line-clamp-2 text-xs font-normal text-muted-foreground">
+                      {option.detail}
+                    </span>
+                  )}
+                </span>
+                {recommended && (
+                  <span className="shrink-0 text-xs font-medium text-brand-accent">
+                    Recommended
+                  </span>
+                )}
+              </Button>
+            );
+          })}
+        </div>
+      )}
+      {answer.isError && (
+        <p role="alert" className="text-sm text-destructive">
+          {writeErrorMessage(answer.error)}
+        </p>
+      )}
+    </section>
+  );
+}
