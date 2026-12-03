@@ -284,13 +284,16 @@ def create_projects_router(
         """Delete one of the caller's projects.
 
         Member sessions are not deleted; they are left for the caller to
-        unfile (clearing their ``project_id``).
+        unfile (clearing their ``project_id``). Factory tickets must first be
+        explicitly removed through POST ``/projects/{project_id}/tickets:delete-all``
+        until its ``remaining`` count is zero; this DELETE never removes tickets.
 
         :param request: The incoming request, used to identify the user.
         :param project_id: The project to delete.
         :returns: ``{"id": ..., "object": "project.deleted", "deleted": True}``.
         :raises OmnigentError: 401 if unauthenticated, 404 if not found / not
-            owned by the caller.
+            owned by the caller; 409 if tickets remain or another bounded
+            share-cleanup batch requires retrying DELETE.
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)

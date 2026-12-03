@@ -20,7 +20,6 @@ function mockResponse(body: unknown, init?: { ok?: boolean; status?: number }): 
     status: init?.status ?? 200,
     statusText: "OK",
     json: async () => body,
-    clone: () => mockResponse(body, init),
   } as unknown as Response;
 }
 

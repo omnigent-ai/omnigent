@@ -19,7 +19,6 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from omnigent.factory import inbox, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
-from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, RELATED_IDS_MAX, TICKET_PAGE_MAX
 from omnigent.server.auth import LEVEL_EDIT
 
@@ -143,7 +142,11 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     async def delete_all_tickets(
         request: Request, project_id: str, dry_run: bool = False
     ) -> dict[str, int]:
-        """Preview or delete one bounded batch, for a human owner or Manager."""
+        """Preview or delete one bounded batch, for a human owner or Manager.
+
+        Repeat until ``remaining`` is zero before DELETE of a Factory project.
+        Each write removes at most 5,000 rows; ``dry_run`` never changes data.
+        """
         caller = await require_project(request, project_id, access, cleanup=True)
         factory = request.app.state.factory
 
@@ -156,10 +159,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
                     "removed_rows": 0,
                     "remaining": factory.tickets.count_project_tickets(project_id),
                 }
-            if caller.is_owner and factory_settings(caller.project.config).get("enabled") is True:
-                factory.settings.update(
-                    project_id, actor_user_id=caller.user_id, changes={"enabled": False}
-                )
+            if caller.is_owner:
+                factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
             return factory.tickets.delete_project_ticket_batch(project_id)
 
         return await asyncio.to_thread(clear)

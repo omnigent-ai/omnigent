@@ -35,7 +35,7 @@ from omnigent.db.db_models import (
     SqlProjectTicket,
     current_workspace_id,
 )
-from omnigent.db.envelope_rows import flush_envelope_rows
+from omnigent.db.envelope_rows import flush_envelope_rows, get_envelope_row
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -414,12 +414,10 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, list(checked), actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
-            lead = session.scalar(
-                select(SqlProjectIdentity.id).where(
-                    SqlProjectIdentity.workspace_id == current_workspace_id(),
-                    SqlProjectIdentity.project_id == project_id,
-                    SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
-                )
+            lead = get_envelope_row(
+                session,
+                SqlProjectIdentity,
+                (current_workspace_id(), project_id, LEAD_IDENTITY_UUID),
             )
             if lead is None:
                 if enabled is not True:
@@ -451,6 +449,28 @@ class SqlAlchemyFactorySettingsStore:
             return project_entity(row)
 
         return run_write_transaction(self._session, "update_factory_settings", write)
+
+    def disable_for_cleanup(self, project_id: str, *, actor_user_id: str | None) -> Project | None:
+        """Disable an owned project even when partial deletion already removed its Lead."""
+        parsed = parse_id(project_id)
+        if parsed is None:
+            return None
+
+        def write(session: Session) -> Project | None:
+            require_active_account(session, actor_user_id)
+            row = session.get(SqlProject, (current_workspace_id(), parsed), with_for_update=True)
+            if row is None:
+                return None
+            _require_allowed(row, ["enabled"], actor_user_id, None)
+            config = decode_config(row.config)
+            settings = factory_settings(config)
+            if settings.get("enabled") is True:
+                config[FACTORY_CONFIG_KEY] = {**settings, "enabled": False}
+                row.config = encode_config(config)
+                row.updated_at = now_epoch()
+            return project_entity(row)
+
+        return run_write_transaction(self._session, "disable_factory_for_cleanup", write)
 
     def set_retired(
         self,

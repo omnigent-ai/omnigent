@@ -442,7 +442,12 @@ async def test_retention_asks_the_gate_before_each_run(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disabled", [False, True])
 async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
-    runtime_init: None, db_uri: str, tmp_path: Path, beta_doc_kind: str, disabled: bool
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    beta_doc_kind: str,
+    disabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Deleting a project is owner-only: it checks ``projects.user_id``, never MANAGE."""
     app = _app(
@@ -500,6 +505,21 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
             assert app.state.factory.project(project_id).config["factory"]["enabled"] is (
                 not disabled
             )
+            from omnigent.factory import share_provider
+
+            monkeypatch.setattr(share_provider, "DELETE_BATCH", 2)
+            partial = await client.delete(f"/v1/projects/{project_id}", headers=owner)
+            assert partial.status_code == 409
+            assert _factory_rows(db_uri, project_id)["project_identities"] == 0
+            with pytest.raises(OmnigentError) as ordinary_settings:
+                app.state.factory.settings.update(
+                    project_id, actor_user_id=OWNER, changes={"enabled": False}
+                )
+            assert ordinary_settings.value.code == ErrorCode.CONFLICT
+            retry = await client.post(cleanup_path, headers=owner)
+            assert retry.status_code == 200 and retry.json()["remaining"] == 0
+            assert app.state.factory.project(project_id).config["factory"]["enabled"] is False
+            assert _factory_rows(db_uri, project_id)["project_identities"] == 0
             deleted = await client.delete(f"/v1/projects/{project_id}", headers=owner)
             assert deleted.status_code == 200
             assert all(

@@ -106,6 +106,16 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     assert identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
     assert settings.update(uuid.uuid4().hex, actor_user_id=OWNER, changes={}) is None
     assert settings.update("not-an-id", actor_user_id=OWNER, changes={}) is None
+    with pytest.raises(OmnigentError) as refused_cleanup:
+        settings.disable_for_cleanup(project_id, actor_user_id=MANAGER)
+    assert refused_cleanup.value.code == ErrorCode.FORBIDDEN
+    cleaned = settings.disable_for_cleanup(project_id, actor_user_id=OWNER)
+    assert cleaned is not None and cleaned.config["factory"]["enabled"] is False
+    assert cleaned.config["model"] == "m1"
+    assert settings.disable_for_cleanup(project_id, actor_user_id=OWNER) == cleaned
+    assert identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
+    assert settings.disable_for_cleanup(uuid.uuid4().hex, actor_user_id=OWNER) is None
+    assert settings.disable_for_cleanup("not-an-id", actor_user_id=OWNER) is None
 
 
 def test_first_enable_rolls_back_when_inserting_the_lead_fails(
