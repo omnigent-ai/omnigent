@@ -292,7 +292,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     document.addEventListener(
       'keydown',
       function (event) {
-        if (VIEWER_SCROLL_KEYS.indexOf(event.key) !== -1) noteViewerScroll();
+        // Shift or Ctrl with a navigation key extends a selection instead of scrolling.
+        var extendsSelection = event.shiftKey || event.ctrlKey || event.metaKey || event.altKey;
+        if (!extendsSelection && VIEWER_SCROLL_KEYS.indexOf(event.key) !== -1) noteViewerScroll();
       },
       true
     );

@@ -1449,17 +1449,6 @@ describe("omnigent SDK selection reports", () => {
       });
   }
 
-  it("reports a selection that changes without a mouse or key release, as a keyboard or touch selection does", async () => {
-    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
-    const { hostPort } = await connected(runtime);
-
-    selectText(doc, selection, "signups climbed");
-    doc.dispatchEvent(new Event("selectionchange"));
-    await vi.advanceTimersByTimeAsync(300);
-
-    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
-  });
-
   it("reports a changing selection once, 250 ms after its last change", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
@@ -1588,6 +1577,37 @@ describe("omnigent SDK selection reports", () => {
     doc.dispatchEvent(new Event("scroll"));
     await vi.advanceTimersByTimeAsync(400);
 
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("keeps a pending selection when a Shift+arrow key scrolls, as selection-extending keys do", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", shiftKey: true, bubbles: true }),
+    );
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("reports a pending selection on a Shift release, and not again when nothing is pending", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    doc.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", shiftKey: false, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+
+    doc.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", shiftKey: false, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
     expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
   });
 

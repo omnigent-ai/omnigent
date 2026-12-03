@@ -1,17 +1,7 @@
-"""E2E: a selection inside a space offers Reply without a mouse release.
+"""Selection delivery through the sandboxed SDK bridge, and keyboard access to host actions.
 
-Text selected inside a space's sandboxed frame reaches the host, which shows Reply,
-Ask in side chat and Add comment for it. Keyboard selections and selections that
-change without a release (a touch long-press, a moved selection handle) travel the
-same bridge. These drive the real SPA, the frame's SDK bridge and the host popup:
-
-- keyboard only: Tab into the frame, Ctrl+A, and the actions appear, announced
-  in the live region, and Tab from the frame reaches Reply;
-- touch emulation: a tap focuses the frame, then the page selects text
-  programmatically while no mouse, pointer or touch release is delivered, and the
-  actions still appear.
-
-No LLM runs; the space is published straight through the revisions API.
+Publishes a static space without an LLM. Touch is approximated: the test taps to focus the
+frame and selects programmatically, so no native long-press or handle drag runs.
 """
 
 from __future__ import annotations
