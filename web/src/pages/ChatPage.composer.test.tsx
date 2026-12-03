@@ -11525,6 +11525,10 @@ describe("Composer with the CodeMirror release flag on", () => {
       );
       // The checked row is the model already applied: confirming it is a
       // completion, not a re-send that would clear effort or re-confirm.
+      const enterItem = within(screen.getByTestId("slash-argument-footer"))
+        .getByText("↵")
+        .closest("[data-slot='shortcut-keys']")?.parentElement;
+      expect(enterItem).toHaveTextContent("close");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
       expect(setEffort).not.toHaveBeenCalled();
@@ -11592,6 +11596,8 @@ describe("Composer with the CodeMirror release flag on", () => {
       fireEvent.change(fileInput, {
         target: { files: [new File(["text"], "note.txt", { type: "text/plain" })] },
       });
+      // The attachment closes the list and gates it off.
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
       type(editor, "/model tw");
       fireEvent.keyDown(editor, { key: "Enter" });
       submitComposerForm(editor);
@@ -11625,6 +11631,10 @@ describe("Composer with the CodeMirror release flag on", () => {
       await waitFor(() =>
         expect(setModel).toHaveBeenCalledWith("tw", { expectConfirmation: true }),
       );
+      // Settle the builtin request before the next native pick: the mock does
+      // not reproduce the store's pending guard, so an unresolved one would
+      // linger past the test.
+      await act(async () => flights[1].resolve());
       // The second session starts its own tracked pick while A's is pending.
       type(editor, "/model one");
       fireEvent.keyDown(editor, { key: "Enter" });
@@ -11746,6 +11756,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model off");
       const menu = screen.getByTestId("slash-argument-menu");
       expect(within(menu).getByRole("status")).toHaveTextContent("does not support resetting");
+      expect(within(menu).getByTestId("slash-argument-footer")).toHaveTextContent("reset");
       expect(
         within(menu).getByRole("option", { name: /does not support resetting/ }),
       ).toBeVisible();
@@ -11936,17 +11947,6 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(props.onSend).not.toHaveBeenCalled();
       expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
     });
-    it("closes choices when an attachment is added", async () => {
-      const { editor } = await modelComposer();
-      type(editor, "/model ");
-      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
-      const fileInput = document.querySelector('input[type="file"]');
-      if (fileInput === null) throw new Error("The file input is not mounted");
-      fireEvent.change(fileInput, {
-        target: { files: [new File(["text"], "note.txt", { type: "text/plain" })] },
-      });
-      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
-    });
     it("does not offer choices for a quoted document", async () => {
       const { editor, ref, props } = await modelComposer();
       const handle = ref.current;
@@ -11973,6 +11973,11 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(within(menu).getByRole("status")).toHaveTextContent("Unavailable");
       expect(within(menu).getByRole("option", { name: "Unavailable" })).toBeVisible();
       expect(screen.queryByTestId("slash-argument-retry")).toBeNull();
+      // The session's error disables the rows, so a click applies nothing.
+      const row = within(menu).getByTestId("slash-argument-option-one");
+      expect(row).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(row);
+      expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
     });
     it("shows loading and an explicitly navigated Retry", async () => {
       const retry = vi.fn();

@@ -67,9 +67,16 @@ function enterFooterHint(
   active: ModelPickerRow | undefined,
   onRetryRow: boolean,
   filter: string,
+  typedHint: string | null | undefined,
 ): string | null {
   if (onRetryRow) return "retry";
-  if (active !== undefined && !active.disabled) return "apply";
+  if (active !== undefined && !active.disabled) {
+    // Confirming the current choice with nothing typed only closes the list.
+    if (filter === "" && active.checked) return "close";
+    return "apply";
+  }
+  // A reset-keyword filter with no highlight hands Enter to the reset handler.
+  if (filter !== "" && typedHint != null) return "reset";
   if (filter !== "") return "use as typed";
   return null;
 }
@@ -114,7 +121,7 @@ export function SlashArgumentMenu({
   const onRetryRow = showRetryRow && activeIndex === options.length;
   const enterAction = pending
     ? null
-    : enterFooterHint(options[activeIndex], onRetryRow, stage.filter);
+    : enterFooterHint(options[activeIndex], onRetryRow, stage.filter, typedHint);
   const tabAction = tabCompletesRow(options[activeIndex]) ? "complete" : null;
   let hint: string | null = null;
   if (pending && (status !== "ready" || showRows)) hint = PENDING_TEXT;
