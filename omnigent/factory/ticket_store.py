@@ -1191,7 +1191,7 @@ def _settle_handoffs(
 ) -> None:
     """Mark the ticket's comments before position *before* that wait on *session_id*
     as answered by it, in the caller's transaction. A comment that no other session
-    still needs to answer stops waiting and is marked queued.
+    still needs to answer is marked queued once its delivery is complete.
 
     Only the newest page in each delivery state is read and locked (see
     :func:`_awaiting_events`), whoever the comments wait on, so a reply's transaction
@@ -1207,7 +1207,7 @@ def _settle_handoffs(
             **row.payload,
             HANDOFF_PAYLOAD_KEY: {"pending": remaining, "answered": [*answered, session_id]},
         }
-        if not remaining:
+        if not remaining and row.notification_state == NOTIFICATION_AWAITING_WORKER:
             row.notification_state = NOTIFICATION_QUEUED
 
 

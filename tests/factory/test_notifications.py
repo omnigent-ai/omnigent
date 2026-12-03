@@ -309,27 +309,29 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_after_retirement", [False, True])
+@pytest.mark.parametrize("retry_case", [None, "retirement", "last_reply"])
 async def test_mentions_go_to_each_named_role_or_else_the_router(
-    board: _Board, retry_after_retirement: bool
+    board: _Board, retry_case: str | None
 ) -> None:
     project = board.project()
     lead = board.lead(project)
     builder = board.role(project, "Builder")
     tester = board.role(project, "Tester")
-    if not retry_after_retirement:
+    if retry_case is None:
         board.role(project, "Designer", running=False)
     worker = board.session(project)
     ticket = board.ticket(project, worker)
     mention = (
-        "@builder and @Tester, see @Lead above."
-        if retry_after_retirement
+        "@builder, see @Lead above."
+        if retry_case == "last_reply"
+        else "@builder and @Tester, see @Lead above."
+        if retry_case == "retirement"
         else "@builder and @Tester, see `@Lead` above."
     )
     board.comment(project, ticket, mention)
-    if not retry_after_retirement:
+    if retry_case is None:
         board.comment(project, ticket, "@Designer can you look?")
-    if retry_after_retirement:
+    if retry_case is not None:
 
         async def partial(session: Any, text: str, **options: Any) -> bool | None:
             if session.id in (tester.active_session_id, lead) and MENTIONED in text:
@@ -341,12 +343,14 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
         assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
         reply = board.comment(project, ticket, "My part is done.", by=builder.active_session_id)
         assert reply["payload"]["audience"] == "human"
-        board.factory.settings.set_retired(
-            project.id,
-            tester.id,
-            actor_user_id=OWNER,
-            retirement={"retired_at": 1, "reason": "Done"},
-        )
+        assert board.states(project, ticket)[0] == NOTIFICATION_HANDOFF_PENDING
+        if retry_case == "retirement":
+            board.factory.settings.set_retired(
+                project.id,
+                tester.id,
+                actor_user_id=OWNER,
+                retirement={"retired_at": 1, "reason": "Done"},
+            )
         await board.worker.run_pass()
         assert board.states(project, ticket)[0] == NOTIFICATION_HANDOFF_PENDING
         board.sent.turns.clear()

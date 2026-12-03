@@ -788,6 +788,7 @@ def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
     monkeypatch.setattr(ticket_store, "EVENT_PAGE_MAX", 2)
     ticket = _create(store, project, "Handoffs")
     worker, other = uuid.uuid4().hex, uuid.uuid4().hex
+    events = {}
 
     def handoff(to: str, state: int) -> str:
         event = store.append_event(
@@ -798,6 +799,7 @@ def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
             event, NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[to]
         )
         assert store.set_notification_state(event, state)
+        events[event.id] = event
         return event.id
 
     # More than a page in each state, oldest first, with another session's handoffs
@@ -841,9 +843,12 @@ def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
         o1: (awaiting, [other]),
         w3: done,
         o2: (pending, [other]),
-        w4: done,
+        w4: (pending, []),
         o3: (pending, [other]),
     }
+    assert store.set_notification_state(
+        events[w4], awaiting, expected=NOTIFICATION_HANDOFF_PENDING
+    )
     # Older handoffs settle on later replies, once the newer ones are answered.
     assert len(reply(other)) == 2
     assert handoffs() == {
@@ -851,10 +856,14 @@ def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
         w2: (awaiting, [worker]),
         o1: done,
         w3: done,
-        o2: done,
+        o2: (pending, []),
         w4: done,
-        o3: done,
+        o3: (pending, []),
     }
+    for event_id in (o2, o3):
+        assert store.set_notification_state(
+            events[event_id], awaiting, expected=NOTIFICATION_HANDOFF_PENDING
+        )
     assert store.awaiting_worker(project, ticket.id, session_id=worker)
     assert len(reply(worker)) == 2
     assert list(handoffs().values()) == [done] * 7
