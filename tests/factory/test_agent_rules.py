@@ -9,7 +9,7 @@ import pytest
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import runtime as runtime_module
-from omnigent.factory.agent_rules import role_spec_launch_args
+from omnigent.factory.agent_rules import require_spec_keeps_approval, role_spec_launch_args
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.spec import AgentSpec, ExecutorSpec
 from omnigent.stores.conversation_store import (
@@ -23,32 +23,87 @@ from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 
 
 @pytest.mark.parametrize(
-    ("mode", "labels", "launch_args", "allowed"),
+    ("harness", "mode", "labels", "launch_args", "allowed"),
     [
-        ("plan", {}, None, True),
-        ("bypassPermissions", {}, None, False),
-        ("plan", {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, None, False),
-        ("plan", {}, ["--extra-option"], False),
+        ("claude-native", "plan", {}, None, True),
+        ("claude-native", "bypassPermissions", {}, None, False),
+        ("claude-native", "plan", {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, None, False),
+        ("claude-native", "plan", {}, ["--extra-option"], False),
+        ("cursor", None, {}, None, False),
+        ("cursor", "", {}, None, False),
+        ("cursor", "auto", {}, None, False),
+        ("cursor", "unknown", {}, None, False),
+        ("cursor", "ask", {}, None, True),
     ],
 )
 def test_uploaded_role_launch_settings_are_validated_together(
-    mode: str, labels: dict[str, str], launch_args: list[str] | None, allowed: bool
+    harness: str,
+    mode: str | None,
+    labels: dict[str, str],
+    launch_args: list[str] | None,
+    allowed: bool,
 ) -> None:
+    config = {"harness": harness}
+    if mode is not None:
+        config["permission_mode"] = mode
     spec = AgentSpec(
         spec_version=1,
         name="worker",
-        executor=ExecutorSpec(
-            type="omnigent", config={"harness": "claude-native", "permission_mode": mode}
-        ),
+        executor=ExecutorSpec(type="omnigent", config=config),
     )
     if allowed:
-        assert role_spec_launch_args(spec, labels, launch_args, "This role's child") == [
-            "--permission-mode",
-            "plan",
-        ]
+        expected = ["--permission-mode", "plan"] if harness == "claude-native" else None
+        assert role_spec_launch_args(spec, labels, launch_args, "This role's child") == expected
     else:
         with pytest.raises(OmnigentError) as rejected:
             role_spec_launch_args(spec, labels, launch_args, "This role's child")
+        assert rejected.value.code == ErrorCode.INVALID_INPUT
+
+
+@pytest.mark.parametrize("sub_agent", [False, True])
+@pytest.mark.parametrize("mode", [None, "ask"])
+@pytest.mark.parametrize("harness_source", ["executor-type", "session-override"])
+def test_role_cursor_permission_uses_the_effective_harness(
+    harness_source: str, mode: str | None, sub_agent: bool
+) -> None:
+    config = {} if mode is None else {"permission_mode": mode}
+    effective = AgentSpec(
+        spec_version=1,
+        name="worker",
+        executor=ExecutorSpec(
+            type="cursor" if harness_source == "executor-type" else "omnigent",
+            config=config,
+        ),
+    )
+    spec = (
+        AgentSpec(
+            spec_version=1,
+            name="parent",
+            executor=ExecutorSpec(type="omnigent"),
+            sub_agents=[effective],
+        )
+        if sub_agent
+        else effective
+    )
+    override = "cursor" if harness_source == "session-override" else None
+    if mode == "ask":
+        assert (
+            require_spec_keeps_approval(
+                spec,
+                "This role",
+                sub_agent_name="worker" if sub_agent else None,
+                harness_override=override,
+            )
+            is effective
+        )
+    else:
+        with pytest.raises(OmnigentError) as rejected:
+            require_spec_keeps_approval(
+                spec,
+                "This role",
+                sub_agent_name="worker" if sub_agent else None,
+                harness_override=override,
+            )
         assert rejected.value.code == ErrorCode.INVALID_INPUT
 
 

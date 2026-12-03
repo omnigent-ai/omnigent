@@ -321,6 +321,7 @@ def register_agent_routes(
                 agent,
                 "This identity",
                 sub_agent_name=conv.sub_agent_name,
+                harness_override=conv.harness_override,
             )
         if redacted:
             bundle_bytes = await asyncio.to_thread(
@@ -525,7 +526,12 @@ def register_agent_routes(
         if role_requires_approval(conv.labels):
             from omnigent.factory.agent_rules import require_spec_keeps_approval
 
-            require_spec_keeps_approval(spec, "This identity", sub_agent_name=conv.sub_agent_name)
+            require_spec_keeps_approval(
+                spec,
+                "This identity",
+                sub_agent_name=conv.sub_agent_name,
+                harness_override=conv.harness_override,
+            )
 
         from omnigent.runner.routing import routing_host_id
         from omnigent.server.runtime_compatibility import (
