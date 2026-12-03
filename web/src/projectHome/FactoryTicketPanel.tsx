@@ -28,6 +28,7 @@ import {
   type TicketEdit,
 } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
@@ -53,11 +54,24 @@ export function FactoryTicketPanel({
   stages: FactoryStage[];
   canEdit: boolean;
 } & TicketPanelLayoutProps) {
+  const [unavailable, setUnavailable] = useState(false);
+  useEffect(() => {
+    setUnavailable(false);
+    return sessionUpdatesSocket.subscribe((frame) => {
+      if (
+        frame.type === "ticket_removed" &&
+        frame.project_id === projectId &&
+        frame.ticket_id === ticketId
+      ) {
+        setUnavailable(true);
+      }
+    });
+  }, [projectId, ticketId]);
   const ticketQuery = useQuery({
     queryKey: factoryKeys.ticket(projectId, ticketId),
     queryFn: () => getTicket(projectId, ticketId),
   });
-  const ticket = ticketQuery.data;
+  const ticket = unavailable ? undefined : ticketQuery.data;
   const editor = useTicketEditor(projectId, ticketId);
   const {
     formId,
@@ -75,10 +89,18 @@ export function FactoryTicketPanel({
     return (
       <FactoryTicketLayout title="Ticket" {...layout}>
         {() =>
-          ticketQuery.isError ? (
+          ticketQuery.isError || unavailable ? (
             <div role="alert" className="flex flex-col items-start gap-2 text-sm">
               <span className="text-muted-foreground">Couldn’t load this ticket.</span>
-              <Button variant="outline" size="sm" onClick={() => void ticketQuery.refetch()}>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  void ticketQuery.refetch().then((result) => {
+                    if (result.isSuccess) setUnavailable(false);
+                  })
+                }
+              >
                 Try again
               </Button>
             </div>

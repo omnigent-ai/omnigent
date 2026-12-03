@@ -1,0 +1,60 @@
+import { useEffect, useState } from "react";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
+
+interface PushState {
+  key: string;
+  position: number | null;
+  live: boolean;
+  removed: boolean;
+}
+
+/** A socket is healthy for a ticket only after that ticket's watch is acknowledged. */
+export function useTicketActivityPush(projectId: string, ticketId: string, enabled: boolean) {
+  const key = `${projectId}:${ticketId}`;
+  const [generation, retry] = useState(0);
+  const [state, setState] = useState<PushState>({
+    key,
+    position: null,
+    live: false,
+    removed: false,
+  });
+  useEffect(() => {
+    setState({ key, position: null, live: false, removed: false });
+    if (!enabled) return;
+    const stopStatus = sessionUpdatesSocket.subscribeStatus(() => {
+      if (!sessionUpdatesSocket.isConnected()) setState((current) => ({ ...current, live: false }));
+    });
+    const stopWatch = watchTicketActivity(
+      { project_id: projectId, ticket_id: ticketId },
+      (frame) => {
+        if (frame.type === "snapshot") {
+          setState((current) => ({ ...current, live: false }));
+        } else if (
+          (frame.type === "ticket_activity" || frame.type === "ticket_removed") &&
+          frame.project_id === projectId &&
+          frame.ticket_id === ticketId
+        ) {
+          if (frame.type === "ticket_removed") {
+            setState((current) => ({ ...current, live: false, removed: true }));
+          } else if (Number.isSafeInteger(frame.position) && frame.position >= 0) {
+            setState((current) => ({
+              ...current,
+              position: Math.max(current.position ?? -1, frame.position),
+              live: true,
+              removed: false,
+            }));
+          }
+        }
+      },
+    );
+    return () => {
+      stopWatch();
+      stopStatus();
+    };
+  }, [projectId, ticketId, key, enabled, generation]);
+  return {
+    ...(state.key === key ? state : { key, position: null, live: false, removed: false }),
+    retry: () => retry((current) => current + 1),
+  };
+}

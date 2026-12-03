@@ -103,6 +103,7 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 export interface ServerInfo {
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
+  ticket_activity_push?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;

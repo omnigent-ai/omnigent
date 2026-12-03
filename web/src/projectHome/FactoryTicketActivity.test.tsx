@@ -6,6 +6,8 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, listTicketEvents, markTicketSeen, type TicketEvent } from "@/lib/factoryApi";
 import type * as FactoryApi from "@/lib/factoryApi";
+import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
+import type { SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 
 vi.mock("@/lib/factoryApi", async (original) => ({
@@ -13,6 +15,9 @@ vi.mock("@/lib/factoryApi", async (original) => ({
   listTicketEvents: vi.fn(),
   markTicketSeen: vi.fn(),
 }));
+
+vi.mock("@/lib/ticketActivityUpdates", () => ({ watchTicketActivity: vi.fn() }));
+let pushFrame: ((frame: SessionUpdatesFrame) => void) | undefined;
 
 const fetchEvents = vi.mocked(listTicketEvents);
 const observers: {
@@ -35,7 +40,7 @@ function entry(position: number): TicketEvent {
   };
 }
 
-function open({ newest = true, search = "", lastPosition = 10 } = {}) {
+function open({ newest = true, search = "", push = false, lastPosition = 10 } = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
@@ -45,7 +50,11 @@ function open({ newest = true, search = "", lastPosition = 10 } = {}) {
     ...render(
       <QueryClientProvider client={client}>
         <CapabilitiesProvider
-          info={{ ...FALLBACK_SERVER_INFO, factory_ticket_events_newest_first: newest }}
+          info={{
+            ...FALLBACK_SERVER_INFO,
+            factory_ticket_events_newest_first: newest,
+            ticket_activity_push: push,
+          }}
         >
           <MemoryRouter initialEntries={[`/projects/Example?ticket=ticket${search}`]}>
             <Link to="?ticket=ticket&event=2">Jump to event 2</Link>
@@ -77,6 +86,13 @@ function intersect() {
 beforeEach(() => {
   observers.length = 0;
   fetchEvents.mockReset();
+  pushFrame = undefined;
+  vi.mocked(watchTicketActivity).mockImplementation((_ticket, listener) => {
+    pushFrame = listener;
+    return () => {
+      pushFrame = undefined;
+    };
+  });
   vi.mocked(markTicketSeen)
     .mockReset()
     .mockImplementation(async (_project, ticket, position) => ({
@@ -105,9 +121,109 @@ afterEach(() => {
   clients.splice(0).forEach((client) => client.clear());
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("Factory activity paging", () => {
+  it("makes no timed reads for an acknowledged idle ticket", async () => {
+    vi.useFakeTimers();
+    fetchEvents.mockResolvedValue({ data: [entry(1)], next_cursor: null });
+    open({ push: true });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    act(() =>
+      pushFrame?.({
+        type: "ticket_activity",
+        project_id: "project",
+        ticket_id: "ticket",
+        position: 1,
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Comment 1")).toBeInTheDocument();
+  });
+
+  it("coalesces duplicate and out-of-order notices while preserving older history and scroll", async () => {
+    vi.useFakeTimers();
+    fetchEvents.mockImplementation(async (_project, _ticket, after, _newest, since) => {
+      if (since !== undefined) return { data: [entry(4), entry(5)], next_cursor: null };
+      return after === null
+        ? { data: [entry(3), entry(2)], next_cursor: "older" }
+        : { data: [entry(1), entry(0)], next_cursor: null };
+    });
+    const { client } = open({ push: true });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    intersect();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    const cacheKey = [...factoryKeys.ticket("project", "ticket"), "events", true];
+    const before = client.getQueryData<{ pages: unknown[]; pageParams: unknown[] }>(cacheKey)!;
+    const scroller = screen.getByTestId("activity-scroller");
+    scroller.scrollTop = 42;
+    act(() => {
+      for (const position of [5, 5, 4])
+        pushFrame?.({
+          type: "ticket_activity",
+          project_id: "project",
+          ticket_id: "ticket",
+          position,
+        });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(3);
+    expect(fetchEvents).toHaveBeenLastCalledWith("project", "ticket", null, false, 3);
+    const after = client.getQueryData<typeof before>(cacheKey)!;
+    expect(after.pages[1]).toBe(before.pages[1]);
+    expect(after.pageParams).toEqual(before.pageParams);
+    expect(
+      screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
+    ).toEqual(["0", "1", "2", "3", "4", "5"]);
+    expect(scroller.scrollTop).toBe(42);
+  });
+
+  it("falls back while an older leader gives no ticket acknowledgement, then stops after catch-up", async () => {
+    vi.useFakeTimers();
+    fetchEvents
+      .mockResolvedValueOnce({ data: [entry(1)], next_cursor: null })
+      .mockResolvedValue({ data: [entry(2)], next_cursor: null });
+    open({ push: true });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    act(() => pushFrame?.({ type: "snapshot", items: [] }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5100);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(2);
+    act(() =>
+      pushFrame?.({
+        type: "ticket_activity",
+        project_id: "project",
+        ticket_id: "ticket",
+        position: 2,
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(2);
+    act(() => pushFrame?.({ type: "ticket_removed", project_id: "project", ticket_id: "ticket" }));
+    expect(screen.queryByText("Comment 2")).not.toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(2);
+  });
+
   it("marks only rendered events read and retains unread dots beyond a partial legacy page", async () => {
     let resolvePage!: (page: { data: TicketEvent[]; next_cursor: string | null }) => void;
     fetchEvents.mockImplementationOnce(

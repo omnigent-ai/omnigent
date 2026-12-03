@@ -28,6 +28,8 @@ import {
   type SharedUpdatesEnvironment,
   type TabChannel,
   type UpdatesTransport,
+  type TicketWatch,
+  ticketWatchKey,
 } from "@/lib/sharedSessionUpdates";
 
 /** A frame pushed by the server over the updates stream. */
@@ -39,7 +41,9 @@ export type SessionUpdatesFrame =
   | { type: "access_changed"; ids: string[] }
   | { type: "hosts_changed" }
   | { type: "projects_changed" }
-  | { type: "heartbeat" };
+  | { type: "heartbeat" }
+  | { type: "ticket_activity"; project_id: string; ticket_id: string; position: number }
+  | { type: "ticket_removed"; project_id: string; ticket_id: string };
 
 type FrameListener = (frame: SessionUpdatesFrame) => void;
 
@@ -101,6 +105,9 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private ws: WebSocket | null = null;
   private watched: string[] = [];
   private watchedKey = "";
+  private tickets: TicketWatch[] = [];
+  private ticketsKey = "";
+  private ticketsEnabled = false;
   private readonly listeners = new Set<FrameListener>();
   private readonly statusListeners = new Set<() => void>();
   private connected = false;
@@ -197,6 +204,15 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (key === this.watchedKey && options?.force !== true) return;
     this.watchedKey = key;
     this.watched = ids;
+    this.sendWatch();
+  }
+
+  setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
+    const key = tickets.map(ticketWatchKey).sort().join(",");
+    if (key === this.ticketsKey && options?.force !== true) return;
+    if (tickets.length > 0) this.ticketsEnabled = true;
+    this.tickets = tickets;
+    this.ticketsKey = key;
     this.sendWatch();
   }
 
@@ -333,7 +349,13 @@ export class SessionUpdatesSocket implements UpdatesTransport {
 
   private sendWatch(): void {
     if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: "watch", session_ids: this.watched }));
+      this.ws.send(
+        JSON.stringify({
+          type: "watch",
+          session_ids: this.watched,
+          ...(this.ticketsEnabled ? { tickets: this.tickets } : {}),
+        }),
+      );
       this.unansweredWatches.push(this.watched);
     }
   }

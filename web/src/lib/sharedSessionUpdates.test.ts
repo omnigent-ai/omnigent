@@ -12,6 +12,7 @@ import {
   type SharedUpdatesEnvironment,
   type TabChannel,
   type UpdatesTransport,
+  type TicketWatch,
 } from "./sharedSessionUpdates";
 
 // Several tabs in one test process. The browser pieces a real tab would share
@@ -121,6 +122,10 @@ class FakeTransport implements UpdatesTransport {
   running = false;
   connected = false;
   watched: string[] = [];
+  tickets: TicketWatch[] = [];
+  setWatchedTickets(tickets: TicketWatch[]): void {
+    this.tickets = tickets;
+  }
   serverLags = false;
   /** Every watch-set sent to the server, in order. */
   readonly watches: string[][] = [];
@@ -259,6 +264,38 @@ describe("SharedSessionUpdates", () => {
     expect(first.transport.running).toBe(true);
     expect(second.transport.running).toBe(false);
     expect(first.transport.watched.toSorted()).toEqual(["a", "b", "c"]);
+  });
+
+  it("merges ticket watches without evicting a previously acknowledged ticket at the cap", async () => {
+    const first = openTab([]);
+    await settle();
+    const second = openTab([]);
+    await settle();
+    const tickets = Array.from({ length: 10 }, (_, index) => ({
+      project_id: "project",
+      ticket_id: String(index),
+    }));
+    second.updates.setWatchedTickets(tickets);
+    expect(first.transport.tickets).toEqual(tickets);
+    first.updates.setWatchedTickets([{ project_id: "project", ticket_id: "new" }]);
+    expect(first.transport.tickets).toEqual(tickets);
+    second.updates.setWatchedTickets([]);
+    expect(first.transport.tickets).toEqual([{ project_id: "project", ticket_id: "new" }]);
+  });
+
+  it("sends follower ticket frames through the existing shared connection", async () => {
+    const first = openTab([]);
+    await settle();
+    const second = openTab([]);
+    await settle();
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    second.updates.setWatchedTickets([ticket]);
+    expect(second.transport.running).toBe(false);
+    const frame = { type: "ticket_activity" as const, ...ticket, position: 4 };
+    first.transport.push(frame);
+    expect(second.frames.at(-1)).toEqual(frame);
+    second.updates.stop();
+    expect(first.transport.tickets).toEqual([]);
   });
 
   it("gives each tab only the rows it is showing", async () => {
