@@ -893,8 +893,7 @@ class ImmutableDocumentStore:
         actor: str,
         digest: str,
     ) -> Document | DeleteResult:
-        head = self._load_head(ref)
-        self._check_version_token(if_version, ref, head)
+        head = self._check_version_token(if_version, ref, self._load_head(ref))
         # The whole replay window, even when the caller names the current version: an
         # operation ID used a few revisions ago for something else is reuse, refused, and
         # its first request keeps its replay.
@@ -1848,8 +1847,8 @@ class ImmutableDocumentStore:
         body = f"{scope}.{revision.generation}.{revision.revision}.{revision.digest[:32]}"
         return _VERSION_PREFIX + _b64encode(body)
 
-    def _check_version_token(self, token: Any, ref: _Ref, head: _Head | None) -> None:
-        """Check a write's token against the record's loaded *head*.
+    def _check_version_token(self, token: Any, ref: _Ref, head: _Head | None) -> _Head:
+        """Check a write's token against the record's loaded *head*; return the head.
 
         A token that is malformed or names another record is NOT_FOUND when the record is
         missing or deleted. A valid token is left to the write, so a retry of an earlier
@@ -1866,6 +1865,7 @@ class ImmutableDocumentStore:
             raise
         if head is None:
             raise NotFound("document does not exist")
+        return head
 
     def _validate_version(self, token: Any, ref: _Ref) -> int:
         """Reject malformed tokens and tokens issued for another record or store."""
