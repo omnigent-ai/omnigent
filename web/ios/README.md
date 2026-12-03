@@ -210,12 +210,12 @@ its size and text, and writes it to the `group.ai.omnigent.ios` App Group
 automation names are marked privacy-sensitive, so the system can redact them on a
 locked device.
 
-The summary is as fresh as the last time the app was open: each widget says
-when it was updated, asks you to open the app after 6 hours, and moves its
-automation countdown on by itself when a run time passes. Signing out, from the
+The summary is as fresh as the last time the app was open. Medium and large
+widgets say when it was updated and ask you to open the app after 6 hours; small
+and Lock Screen widgets have no room for that line. The automation countdown moves
+on by itself when a run time passes. Signing out, from the
 web app or the native menu, and switching to another server clear it. Widgets
-can't approve prompts or run automations yet; both need the server to push to
-the device. A plan's progress comes from up to 500 of the session's
+can't approve prompts or run automations yet. A plan's progress comes from up to 500 of the session's
 newest journal entries, so a step finished before a much later replan can show as
 open.
 
