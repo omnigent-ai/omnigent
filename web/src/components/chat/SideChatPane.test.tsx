@@ -17,7 +17,7 @@ import { MemoryRouter } from "react-router-dom";
 import type { ReactNode } from "react";
 import type { ComposerMicButtonProps } from "@/components/ComposerMicButton";
 import { toast } from "sonner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import * as filesApi from "@/lib/filesApi";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -31,7 +31,20 @@ import {
 } from "@/components/composer/composerHighlight";
 import type { Comment } from "@/hooks/useComments";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
-import { clearSessionDrafts, getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
+import {
+  clearSessionDrafts,
+  getSessionDraft,
+  hasSessionDraft,
+  keepUnloadedDraftFiles,
+  loadSessionDraftFiles,
+  setSessionDraft,
+} from "@/lib/sessionDrafts";
+import {
+  resetStoredAttachments,
+  saveAttachments,
+  savedAttachmentsSettled,
+} from "@/lib/storedAttachments";
+import { IDBKeyRange as FakeIDBKeyRange, indexedDB as fakeIndexedDB } from "fake-indexeddb";
 import * as sessionsApi from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 import type * as ChatStoreModule from "@/store/chatStore";
@@ -1783,6 +1796,52 @@ describe("grid cell composer shares its session's draft", () => {
     // Remounting the cell starts empty: nothing from the sent draft comes back.
     renderHook(() => useSharedSessionDraft(childId));
     expect(useChatStore.getState().sideChatComposers[gridCellComposerKey(childId)]).toBeUndefined();
+  });
+
+  it("sends the shared draft's attachment still loading with the cell's message once it loads", async () => {
+    vi.stubGlobal("indexedDB", fakeIndexedDB);
+    vi.stubGlobal("IDBKeyRange", FakeIDBKeyRange);
+    // A save still reading its file holds back the load queued behind it.
+    let readSlow: ((bytes: ArrayBuffer) => void) | undefined;
+    onTestFinished(async () => {
+      readSlow?.(new ArrayBuffer(3));
+      await resetStoredAttachments();
+      vi.unstubAllGlobals();
+    });
+    const [savedId] = saveAttachments([new File(["notes"], "notes.txt", { type: "text/plain" })]);
+    await savedAttachmentsSettled();
+    const slow = new File(["log"], "build.log", { type: "text/plain" });
+    slow.arrayBuffer = () =>
+      new Promise((resolve) => {
+        readSlow = resolve;
+      });
+    saveAttachments([slow]);
+    // The session's draft as a reloaded page reads it: text shown, its attachment still loading.
+    keepUnloadedDraftFiles(childId, [savedId!]);
+    const loading = loadSessionDraftFiles();
+    const bridge = bridgedCell({ text: "look at this", files: [] });
+
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.getByTestId("side-chat-send")).toBeDisabled();
+    await vi.waitFor(() => expect(readSlow).toBeDefined());
+    await act(async () => {
+      readSlow!(new ArrayBuffer(3));
+      await loading;
+    });
+
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const [message, , sent] = vi.mocked(send).mock.calls[0]!;
+    expect([message, (sent ?? []).map((file: File) => file.name)]).toEqual([
+      "look at this",
+      ["notes.txt"],
+    ]);
+    // Nothing of the sent draft comes back to the cell's next one.
+    expect(hasSessionDraft(childId)).toBe(false);
+    expect(
+      useChatStore.getState().sideChatComposers[gridCellComposerKey(childId)]?.files ?? [],
+    ).toEqual([]);
+    bridge.unmount();
   });
 
   it("sends a pasted chip's file with the cell's message, directly", () => {

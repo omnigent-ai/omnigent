@@ -39,8 +39,10 @@ off unique sentinel strings — no dependence on model output.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import httpx
+import pytest
 from playwright.sync_api import Page, expect
 
 from tests._helpers.polling import poll_until
@@ -65,6 +67,8 @@ _FLUSH_MSG_B = f"{_FLUSH_TOKEN_B} queued behind it"
 _FLUSH_REPLY_A = "sentinel-flush-reply-3f7b"
 
 _COMPOSER_PLACEHOLDER = "Send a message…"
+
+_IMAGE = Path(__file__).resolve().parents[2] / "resources" / "test_image.png"
 
 # Records, once per painted frame, the opacity of the action row under the reply
 # that carries ``reply``. Sampled after layout, before paint.
@@ -266,12 +270,14 @@ def test_reply_actions_stay_hidden_while_a_queued_follow_up_sends(
     assert max(opacities) < 0.5, f"the reply's action row showed: {opacities}"
 
 
+@pytest.mark.parametrize("edit_before_reload", [False, True], ids=["queued", "edited"])
 def test_queued_message_returns_to_the_composer_after_a_reload(
     page: Page,
     seeded_session: tuple[str, str],
     mock_llm_server_url: str,
+    edit_before_reload: bool,
 ) -> None:
-    """A message queued behind a running turn is back in the composer after a reload."""
+    """A queued message, with its image, is back in the composer after a reload."""
     base_url, session_id = seeded_session
     # Title generation sends the same text and can take a gate of its own.
     configure_mock_llm(
@@ -288,13 +294,22 @@ def test_queued_message_returns_to_the_composer_after_a_reload(
         poll_until(
             lambda: httpx.get(f"{mock_llm_server_url}/gate/pending", timeout=5.0).json()["pending"]
         )
+        page.locator('input[type="file"][accept*="image/"]').set_input_files(str(_IMAGE))
+        image_chip = page.get_by_role("button", name=f"Remove {_IMAGE.name}")
+        expect(image_chip).to_be_visible(timeout=10_000)
         _send(page, _RELOAD_MSG_B)
         expect(page.get_by_test_id("composer-queued-strip")).to_contain_text(_RELOAD_MSG_B)
+        expect(page.get_by_test_id("queued-message-attachments")).to_contain_text(_IMAGE.name)
+        composer = page.get_by_label("Message the agent")
+        if edit_before_reload:
+            page.get_by_role("button", name="Edit queued message").click()
+            expect(composer).to_have_value(_RELOAD_MSG_B)
+            expect(image_chip).to_be_visible()
 
         page.reload()
 
-        composer = page.get_by_label("Message the agent")
-        expect(composer).to_have_value(_RELOAD_MSG_B, timeout=30_000)
+        expect(image_chip).to_be_visible(timeout=30_000)
+        expect(composer).to_have_value(_RELOAD_MSG_B)
     finally:
         for _ in range(4):
             httpx.post(f"{mock_llm_server_url}/gate/release", timeout=5.0)

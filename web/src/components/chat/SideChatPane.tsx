@@ -146,7 +146,11 @@ import {
 } from "@/lib/composerMentions";
 import { clearLocalReviewContexts } from "@/lib/localReviewContext";
 import {
+  deferUnloadedDraftFiles,
+  discardUnloadedDraftFiles,
   getSessionDraft,
+  hasUnloadedDraftFiles,
+  sessionDraftFilesLoaded,
   setSessionMentions,
   useSessionMentions,
   useSessionReviewComments,
@@ -1019,8 +1023,10 @@ function SideChatComposer({
     const shown = gridCell ? { ...restored, text: recallGridDraft(restored.text).text } : restored;
     if (
       restoredSendDraftUnchanged(shown, restored.stableId, current.text, current.files, undefined)
-    )
+    ) {
+      if (gridCell) discardUnloadedDraftFiles(childId);
       clearComposer(composerKey);
+    }
   }, [fullSession, childId, composerKey, restoredSendDraft, clearComposer, gridCell]);
   const setText = useCallback(
     (next: string) => updateComposer(composerKey, (current) => ({ ...current, text: next })),
@@ -1369,8 +1375,26 @@ function SideChatComposer({
       .finally(() => setInterrupting(false));
   };
 
+  // A grid cell's send waiting for its session draft's attachments to load, then the send to make.
+  const [sendAwaitingFiles, setSendAwaitingFiles] = useState<ComposerSendOptions | null>(null);
+  const [sendReady, setSendReady] = useState<ComposerSendOptions | null>(null);
+  useEffect(() => {
+    if (sendAwaitingFiles === null) return;
+    let current = true;
+    void sessionDraftFilesLoaded().then(() => {
+      if (!current) return;
+      // The shared draft has brought loaded files into the cell; unread ones wait for a later page.
+      deferUnloadedDraftFiles(childId);
+      setSendAwaitingFiles(null);
+      setSendReady(sendAwaitingFiles);
+    });
+    return () => {
+      current = false;
+    };
+  }, [sendAwaitingFiles, childId]);
+
   const submit = ({ queue = false }: ComposerSendOptions = {}) => {
-    if (settingsSavePending()) return;
+    if (settingsSavePending() || sendAwaitingFiles !== null) return;
     const trimmed = outgoingText;
     const refused = () => {
       if (highlight.refusal === null) return false;
@@ -1384,6 +1408,12 @@ function SideChatComposer({
       return;
     }
     if (!canSend || agentId === null || refused()) return;
+    // A grid cell shares its session's draft, whose restored attachments can still be loading;
+    // they belong to this message, so it waits for them.
+    if (gridCell && hasUnloadedDraftFiles(childId)) {
+      setSendAwaitingFiles({ queue });
+      return;
+    }
     // On in-process harnesses /help and skills resolve locally; native TUIs
     // (claude-native, codex-native) read the text themselves, and a quote, attachment,
     // tag or review comment is always an ordinary message.
@@ -1464,6 +1494,15 @@ function SideChatComposer({
       ...(composed.replyDraft ? { replyDraft: composed.replyDraft } : {}),
     }).finally(refreshLabels);
   };
+
+  // Runs after the render that brought the loaded files into the cell, so they go with it.
+  const submitRef = useRef(submit);
+  submitRef.current = submit;
+  useEffect(() => {
+    if (sendReady === null) return;
+    setSendReady(null);
+    submitRef.current(sendReady);
+  }, [sendReady]);
 
   const handleKeyDown = (event: ComposerKeyboardEvent, intent: ComposerKeyIntent) => {
     // Mod+Enter inverts Always steer mid-turn: with it on, the draft waits in the queue
@@ -1750,7 +1789,11 @@ function SideChatComposer({
                 }
                 interrupt={showInterrupt}
                 busy={showInterrupt && interrupting}
-                disabled={showInterrupt ? interrupting || !interruptReady : !canSend || !ready}
+                disabled={
+                  showInterrupt
+                    ? interrupting || !interruptReady
+                    : !canSend || !ready || sendAwaitingFiles !== null
+                }
                 onClick={showInterrupt ? interruptSideChat : () => submit()}
                 data-testid={showInterrupt ? "side-chat-interrupt" : "side-chat-send"}
               />

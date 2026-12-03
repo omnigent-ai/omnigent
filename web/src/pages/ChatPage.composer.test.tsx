@@ -21,6 +21,7 @@ import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChange
 import type * as ComposerSectionSettingsModule from "@/components/composer/composerSectionSettings";
 import type * as UseSessionModule from "@/hooks/useSession";
 import type * as UseHostsModule from "@/hooks/useHosts";
+import type * as SessionDraftsModule from "@/lib/sessionDrafts";
 import type * as UseHarnessInventoryModule from "@/hooks/useHarnessInventory";
 import type * as UseSessionLiveMcpServersModule from "@/hooks/useSessionLiveMcpServers";
 import type * as UseAgentsModule from "@/hooks/useAgents";
@@ -69,8 +70,16 @@ import {
   clearSessionDrafts,
   getSessionDraft,
   hasSessionDraft,
+  keepUnloadedDraftFiles,
+  loadSessionDraftFiles,
   setSessionDraft,
 } from "@/lib/sessionDrafts";
+import {
+  resetStoredAttachments,
+  saveAttachments,
+  savedAttachmentsSettled,
+} from "@/lib/storedAttachments";
+import { IDBKeyRange as FakeIDBKeyRange, indexedDB as fakeIndexedDB } from "fake-indexeddb";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -107,6 +116,12 @@ import {
 // to avoid needing a QueryClientProvider around every bare render.
 // Counts renders of the composer's ⌘K settings, which render nothing themselves.
 const composerPaletteSettings = vi.hoisted(() => ({ renders: 0 }));
+// When the drafts' saved attachments have loaded; a test can hold them back.
+const draftFiles = vi.hoisted(() => ({ loaded: Promise.resolve() }));
+vi.mock("@/lib/sessionDrafts", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionDraftsModule>()),
+  sessionDraftFilesLoaded: () => draftFiles.loaded,
+}));
 // The dictation handlers the composer gives its mic button, which renders as usual.
 const mic = vi.hoisted(() => ({
   current: null as ComposerMicButtonModule.ComposerMicButtonProps | null,
@@ -7952,7 +7967,9 @@ describe("Composer reply quotes", () => {
   ])(
     "adds %s recovered on load after the draft the reload kept, sending neither",
     async (_, replyDraft, joined) => {
-      setSessionDraft("conv_test", { text: "also check the docs", files: [] });
+      const notes = new File(["notes"], "notes.txt", { type: "text/plain" });
+      const screenshot = new File(["png"], "screenshot.png", { type: "image/png" });
+      setSessionDraft("conv_test", { text: "also check the docs", files: [notes] });
       const props = composerProps();
       render(<Composer {...props} />);
       expect(textarea()).toHaveValue("also check the docs");
@@ -7962,7 +7979,7 @@ describe("Composer reply quotes", () => {
           failedSendDraft: {
             conversationId: "conv_test",
             text: replyDraft ? serializeReplyDraft(replyDraft) : "run the linter next",
-            files: [],
+            files: [screenshot],
             stableId: "stable_queued",
             ...(replyDraft ? { replyDraft } : {}),
             serverRefused: false,
@@ -7977,8 +7994,133 @@ describe("Composer reply quotes", () => {
       expect(useChatStore.getState().pendingRetryStableId).toBeNull();
       expect(useChatStore.getState().restoredSendDraft).toBeNull();
       await waitFor(() => expect(getSessionDraft("conv_test")?.text).toBe(joined));
+      expect(getSessionDraft("conv_test")?.files).toEqual([notes, screenshot]);
+      expect(screen.getByLabelText("Remove notes.txt")).toBeInTheDocument();
+      expect(screen.getByLabelText("Remove screenshot.png")).toBeInTheDocument();
     },
   );
+
+  it("adds a draft's saved attachments that load after the user attached another", async () => {
+    let loaded!: () => void;
+    draftFiles.loaded = new Promise((resolve) => {
+      loaded = resolve;
+    });
+    onTestFinished(() => {
+      draftFiles.loaded = Promise.resolve();
+    });
+    setSessionDraft("conv_test", { text: "look at this", files: [] });
+    render(<Composer {...composerProps()} />);
+    const diagram = new File(["png"], "diagram.png", { type: "image/png" });
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [diagram] },
+    });
+
+    // The previous page's attachment finishes loading into the draft.
+    const notes = new File(["notes"], "notes.txt", { type: "text/plain" });
+    setSessionDraft("conv_test", { text: "look at this", files: [diagram, notes] });
+    await act(async () => loaded());
+
+    await waitFor(() => expect(screen.getByLabelText("Remove notes.txt")).toBeInTheDocument());
+    expect(screen.getByLabelText("Remove diagram.png")).toBeInTheDocument();
+    expect(getSessionDraft("conv_test")?.files).toEqual([diagram, notes]);
+  });
+
+  /**
+   * The draft a reloaded page restores, in IndexedDB this test owns: its text is shown and its
+   * saved attachment still loading, until `finishLoading`.
+   */
+  async function restoreDraftWithLoadingAttachment(text: string) {
+    vi.stubGlobal("indexedDB", fakeIndexedDB);
+    vi.stubGlobal("IDBKeyRange", FakeIDBKeyRange);
+    // A save still reading its file holds back the load queued behind it.
+    let readSlow: ((bytes: ArrayBuffer) => void) | undefined;
+    onTestFinished(async () => {
+      // A test that stopped early mustn't leave the next one's storage queued behind it.
+      readSlow?.(new ArrayBuffer(3));
+      draftFiles.loaded = Promise.resolve();
+      clearSessionDrafts();
+      await resetStoredAttachments();
+      vi.unstubAllGlobals();
+    });
+    const [savedId] = saveAttachments([new File(["notes"], "notes.txt", { type: "text/plain" })]);
+    await savedAttachmentsSettled();
+    const slow = new File(["log"], "build.log", { type: "text/plain" });
+    slow.arrayBuffer = () =>
+      new Promise((resolve) => {
+        readSlow = resolve;
+      });
+    saveAttachments([slow]);
+    // What the page read from the draft's record: its text, and a file it hasn't loaded yet.
+    keepUnloadedDraftFiles("conv_test", [savedId!]);
+    setSessionDraft("conv_test", { text, files: [] });
+    const loading = loadSessionDraftFiles();
+    draftFiles.loaded = loading;
+    return {
+      savedId: savedId!,
+      finishLoading: async () => {
+        await vi.waitFor(() => expect(readSlow).toBeDefined());
+        readSlow!(new ArrayBuffer(3));
+        await loading;
+      },
+    };
+  }
+
+  const storedDraft = (conversationId: string) =>
+    JSON.parse(sessionStorage.getItem("omnigent.sessionDrafts") ?? "{}")[conversationId];
+
+  it("keeps a restored draft's loading attachment when only its caption is deleted", async () => {
+    const { savedId, finishLoading } = await restoreDraftWithLoadingAttachment("look at this");
+    render(<Composer {...composerProps()} />);
+    expect(textarea()).toHaveValue("look at this");
+
+    fireEvent.change(textarea(), { target: { value: "" } });
+    expect(hasSessionDraft("conv_test")).toBe(true);
+    expect(storedDraft("conv_test")).toEqual({ text: "", fileIds: [savedId] });
+    await act(finishLoading);
+
+    await waitFor(() => expect(screen.getByLabelText("Remove notes.txt")).toBeInTheDocument());
+    expect(getSessionDraft("conv_test")?.files.map((file) => file.name)).toEqual(["notes.txt"]);
+    expect(storedDraft("conv_test")).toEqual({ text: "", fileIds: [savedId] });
+  });
+
+  it("sends a restored draft's loading attachment with its message once it loads", async () => {
+    const { finishLoading } = await restoreDraftWithLoadingAttachment("look at this");
+    const props = composerProps();
+    render(<Composer {...props} />);
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    await act(finishLoading);
+
+    await waitFor(() => expect(props.onSend).toHaveBeenCalledTimes(1));
+    const [text, sent] = vi.mocked(props.onSend).mock.calls[0]!;
+    expect([text, (sent ?? []).map((file: File) => file.name)]).toEqual([
+      "look at this",
+      ["notes.txt"],
+    ]);
+    // The next draft starts clean.
+    expect(textarea()).toHaveValue("");
+    expect(screen.queryByLabelText("Remove notes.txt")).toBeNull();
+    expect(getSessionDraft("conv_test")).toBeUndefined();
+    expect(storedDraft("conv_test")).toBeUndefined();
+  });
+
+  it("sends the caption of a draft whose attachment can't be read, leaving it for a later page", async () => {
+    const { savedId } = await restoreDraftWithLoadingAttachment("look at this");
+    // This page's load is over and couldn't read the attachment.
+    draftFiles.loaded = Promise.resolve();
+    const props = composerProps();
+    render(<Composer {...props} />);
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    await waitFor(() => expect(props.onSend).toHaveBeenCalledWith("look at this", undefined));
+    // The next message typed here doesn't take it; the draft's record keeps it for a later page.
+    fireEvent.change(textarea(), { target: { value: "next question" } });
+    expect(getSessionDraft("conv_test")?.files).toEqual([]);
+    expect(storedDraft("conv_test")).toEqual({ text: "next question", fileIds: [savedId] });
+  });
 
   it("drops a failed-send draft whose message already committed under its stable id", () => {
     const stableId = "e".repeat(32);

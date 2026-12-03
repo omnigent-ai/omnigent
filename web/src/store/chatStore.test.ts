@@ -1,3 +1,4 @@
+import "fake-indexeddb/auto";
 import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
@@ -63,12 +64,19 @@ import {
   setTerminalLaunching,
 } from "@/lib/terminals";
 import {
+  resetStoredAttachments,
+  saveAttachments,
+  savedAttachmentsSettled,
+} from "@/lib/storedAttachments";
+import {
   clearUnsentSends,
+  loadSendAttachments,
   peekQueuedSends,
   peekUnsentSend,
   peekUnsentSends,
   rememberQueuedSends,
   rememberUnsentSend,
+  type UnsentSend,
 } from "@/lib/unsentSends";
 import { QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
@@ -16118,37 +16126,68 @@ describe("a send cut off by a reload", () => {
     clearUnsentSends();
     vi.mocked(getCurrentUserId).mockReturnValue("user_a");
   });
-  afterEach(() => {
+  afterEach(async () => {
     clearUnsentSends();
     vi.mocked(getCurrentUserId).mockReturnValue(null);
+    clearSessionDrafts();
+    // Saves started by a test land in the database the next one reads.
+    await resetStoredAttachments();
   });
 
-  it("records the message while its POST is open and forgets it once answered", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    let answer: (() => void) | undefined;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
-        return new Promise<Response>((resolve) => {
-          answer = () => resolve(mockResponse({ queued: true, item_id: "ci_mock" }));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
+  it.each([
+    ["text and an image", "rerun the failing test"],
+    ["an image alone", ""],
+  ])(
+    "records a message with %s while its POST is open and forgets it once answered",
+    async (_, text) => {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+      });
+      let answer: (() => void) | undefined;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/v1/sessions/conv_existing/resources/files")) {
+          return mockResponse({
+            id: "file_real_abc123",
+            name: "photo.png",
+            metadata: { filename: "photo.png", bytes: 10, created_at: 0 },
+          });
+        }
+        if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
+          return new Promise<Response>((resolve) => {
+            answer = () => resolve(mockResponse({ queued: true, item_id: "ci_mock" }));
+          });
+        }
+        return defaultFetchHandler(input, init);
+      });
 
-    const sending = useChatStore.getState().send("rerun the failing test", "agent_xyz");
-    await vi.waitFor(() => expect(answer).toBeDefined());
-    expect(peekUnsentSend("conv_existing")).toEqual({
-      stableId: expect.any(String),
-      text: "rerun the failing test",
-      authorId: "user_a",
-    });
-    answer!();
-    await sending;
-    expect(peekUnsentSend("conv_existing")).toBeNull();
-  });
+      const photo = new File(["fake-bytes"], "photo.png", { type: "image/png" });
+      const sending = useChatStore.getState().send(text, "agent_xyz", [photo]);
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      const record = peekUnsentSend("conv_existing")!;
+      expect(record).toEqual({
+        stableId: expect.any(String),
+        text,
+        authorId: "user_a",
+        fileIds: [expect.any(String)],
+      });
+      const saved = await loadSendAttachments([record]);
+      expect(saved!.get(record.stableId)?.map((file) => file.name)).toEqual(["photo.png"]);
+      // The next page has the record, but not this page's open POST.
+      rememberUnsentSend("conv_reload", record);
+      answer!();
+      await sending;
+      expect(peekUnsentSend("conv_existing")).toBeNull();
+
+      seedSession("conv_reload", []);
+      await useChatStore.getState().switchTo("conv_reload");
+
+      await vi.waitFor(() => expect(useChatStore.getState().failedSendDraft).not.toBeNull());
+      const draft = useChatStore.getState().failedSendDraft!;
+      expect(draft.text).toBe(text);
+      expect(draft.files.map((file) => file.name)).toEqual(["photo.png"]);
+    },
+  );
 
   it("doesn't keep a side chat's send, which its composer can't take back", async () => {
     seedSession("conv_child");
@@ -16265,7 +16304,11 @@ describe("a send cut off by a reload", () => {
       stableId: "stable_reload",
       serverRefused: false,
       recovered: true,
+      recoveredFrom: { unsent: ["stable_reload"], queued: [] },
     });
+    // The record stays until a composer takes the draft, so a reload before then still finds it.
+    expect(peekUnsentSend("conv_reload")).not.toBeNull();
+    takeFailedSendDraft("conv_reload", false);
     expect(peekUnsentSend("conv_reload")).toBeNull();
   });
 
@@ -16274,22 +16317,42 @@ describe("a send cut off by a reload", () => {
     await useChatStore.getState().switchTo("conv_queue");
     useChatStore.setState({ sessionStatus: "running" });
 
+    const screenshot = new File(["png"], "screenshot.png", { type: "image/png" });
     useChatStore.getState().enqueueMessage("run the linter next");
-    useChatStore.getState().enqueueMessage("then the type checker");
+    useChatStore.getState().enqueueMessage("then the type checker", [screenshot]);
 
     const [first, second] = useChatStore.getState().queuedMessages;
+    // Edit takes the queued message back with this very file.
+    expect(second!.files?.[0]).toBe(screenshot);
     expect(peekQueuedSends("conv_queue")).toEqual([
       { stableId: first!.stableId, text: "run the linter next", authorId: "user_a" },
-      { stableId: second!.stableId, text: "then the type checker", authorId: "user_a" },
+      {
+        stableId: second!.stableId,
+        text: "then the type checker",
+        authorId: "user_a",
+        fileIds: [expect.any(String)],
+      },
     ]);
     useChatStore.getState().dequeueMessage(first!.queueId);
-    expect(peekQueuedSends("conv_queue").map((send) => send.text)).toEqual([
-      "then the type checker",
-    ]);
+    const kept = peekQueuedSends("conv_queue");
+    expect(kept.map((send) => send.text)).toEqual(["then the type checker"]);
     // Signed out: the record follows the queue but takes no new text.
     vi.mocked(getCurrentUserId).mockReturnValue(null);
     useChatStore.getState().enqueueMessage("and the formatter");
     expect(peekQueuedSends("conv_queue")).toEqual([]);
+
+    // The next page, which starts with an empty queue, brings the message back with its image.
+    vi.mocked(getCurrentUserId).mockReturnValue("user_a");
+    await savedAttachmentsSettled();
+    rememberQueuedSends("conv_reload", kept);
+    useChatStore.setState({ queuedMessages: [] });
+    seedSession("conv_reload", []);
+    await useChatStore.getState().switchTo("conv_reload");
+    await vi.waitFor(() => expect(useChatStore.getState().failedSendDraft).not.toBeNull());
+    expect(useChatStore.getState().failedSendDraft).toMatchObject({
+      text: "then the type checker",
+      files: [expect.objectContaining({ name: "screenshot.png" })],
+    });
   });
 
   it("doesn't keep a side chat's queue, which its composer can't take back", () => {
@@ -16343,7 +16406,10 @@ describe("a send cut off by a reload", () => {
       stableId: "stable_queued",
       serverRefused: false,
       recovered: true,
+      recoveredFrom: { unsent: [], queued: ["stable_queued"] },
     });
+    expect(peekQueuedSends("conv_reload")).toHaveLength(1);
+    takeFailedSendDraft("conv_reload", false);
     expect(peekQueuedSends("conv_reload")).toEqual([]);
   });
 
@@ -16400,12 +16466,249 @@ describe("a send cut off by a reload", () => {
       },
       serverRefused: false,
       recovered: true,
+      recoveredFrom: { unsent: ["stable_reload"], queued: ["stable_queued"] },
     });
+    takeFailedSendDraft("conv_reload", false);
     expect(peekUnsentSend("conv_reload")).toBeNull();
     // Queued again while the agent works, the joined text is kept whole.
     useChatStore.setState({ sessionStatus: "running" });
     useChatStore.getState().enqueueMessage(restored);
     expect(peekQueuedSends("conv_reload").map((send) => send.text)).toEqual([restored]);
+  });
+
+  it("brings back the attachments of an unanswered send and the queue behind it", async () => {
+    seedSession("conv_reload", []);
+    const screenshot = new File(["png"], "screenshot.png", { type: "image/png" });
+    const log = new File(["log"], "build.log", { type: "text/plain" });
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_reload",
+      text: "rerun the failing test",
+      authorId: "user_a",
+      files: [screenshot],
+    });
+    rememberQueuedSends("conv_reload", [
+      { stableId: "stable_queued", text: "then explain this", authorId: "user_a", files: [log] },
+    ]);
+    await savedAttachmentsSettled();
+    const records = [...peekUnsentSends("conv_reload"), ...peekQueuedSends("conv_reload")];
+
+    await useChatStore.getState().switchTo("conv_reload");
+
+    await vi.waitFor(() => expect(useChatStore.getState().failedSendDraft).not.toBeNull());
+    const draft = useChatStore.getState().failedSendDraft!;
+    expect(draft.text).toBe("rerun the failing test\n\nthen explain this");
+    expect(
+      await Promise.all(draft.files.map(async (file) => [file.name, file.type, await file.text()])),
+    ).toEqual([
+      ["screenshot.png", "image/png", "png"],
+      ["build.log", "text/plain", "log"],
+    ]);
+    // As the composer does, which consumes the records.
+    takeFailedSendDraft("conv_reload", false);
+    expect(peekUnsentSend("conv_reload")).toBeNull();
+    expect(peekQueuedSends("conv_reload")).toEqual([]);
+    // A duplicated tab's copies of the records may still name the files, so they stay saved.
+    expect([...(await loadSendAttachments(records))!.keys()]).toEqual([
+      "stable_reload",
+      "stable_queued",
+    ]);
+  });
+
+  it("brings back the text of a send whose saved attachments are gone", async () => {
+    seedSession("conv_reload", []);
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_reload",
+      text: "rerun the failing test",
+      authorId: "user_a",
+      files: [new File(["png"], "screenshot.png", { type: "image/png" })],
+    });
+    await resetStoredAttachments();
+
+    await useChatStore.getState().switchTo("conv_reload");
+
+    await vi.waitFor(() => expect(useChatStore.getState().failedSendDraft).not.toBeNull());
+    expect(useChatStore.getState().failedSendDraft).toMatchObject({
+      text: "rerun the failing test",
+      files: [],
+    });
+    // As the composer does, which consumes the records.
+    takeFailedSendDraft("conv_reload", false);
+    expect(peekUnsentSend("conv_reload")).toBeNull();
+  });
+
+  it("keeps a send whose attachments load behind another failed send until that one is taken", async () => {
+    seedSession("conv_reload", []);
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_reload",
+      text: "rerun the failing test",
+      authorId: "user_a",
+      files: [new File(["png"], "screenshot.png", { type: "image/png" })],
+    });
+    // A save still reading its file holds back the load queued behind it.
+    let readFile!: (bytes: ArrayBuffer) => void;
+    const slowFile = new File(["log"], "build.log", { type: "text/plain" });
+    slowFile.arrayBuffer = () =>
+      new Promise((resolve) => {
+        readFile = resolve;
+      });
+    saveAttachments([slowFile]);
+    // A test that stopped early mustn't leave the next one's storage queued behind it.
+    onTestFinished(() => readFile?.(new ArrayBuffer(3)));
+
+    await useChatStore.getState().switchTo("conv_reload");
+    const failed = {
+      conversationId: "conv_reload",
+      text: "run the linter next",
+      files: [],
+      stableId: "stable_failed",
+      serverRefused: false,
+    };
+    conversationRegistry.peek("conv_reload")!.setState({ failedSendDraft: failed });
+    await vi.waitFor(() => expect(readFile).toBeDefined());
+    readFile(new ArrayBuffer(3));
+    await savedAttachmentsSettled();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    expect(useChatStore.getState().failedSendDraft).toBe(failed);
+    expect(peekUnsentSend("conv_reload")).not.toBeNull();
+    expect(takeFailedSendDraft("conv_reload", false)).toBe(failed);
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().failedSendDraft).toMatchObject({
+        text: "rerun the failing test",
+        files: [expect.objectContaining({ name: "screenshot.png" })],
+      }),
+    );
+    expect(peekUnsentSend("conv_reload")).not.toBeNull();
+    takeFailedSendDraft("conv_reload", false);
+    expect(peekUnsentSend("conv_reload")).toBeNull();
+  });
+
+  it("keeps the records of a send whose attachments load after the user switched away", async () => {
+    seedSession("conv_reload", []);
+    seedSession("conv_elsewhere", []);
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_reload",
+      text: "rerun the failing test",
+      authorId: "user_a",
+      files: [new File(["png"], "screenshot.png", { type: "image/png" })],
+    });
+    await savedAttachmentsSettled();
+    const record = peekUnsentSend("conv_reload")!;
+    let readFile: ((bytes: ArrayBuffer) => void) | undefined;
+    const slowFile = new File(["log"], "build.log", { type: "text/plain" });
+    slowFile.arrayBuffer = () =>
+      new Promise((resolve) => {
+        readFile = resolve;
+      });
+    saveAttachments([slowFile]);
+    onTestFinished(() => readFile?.(new ArrayBuffer(3)));
+
+    // The session's attachments are still loading when the user opens another one, so no composer
+    // takes the restored message.
+    await useChatStore.getState().switchTo("conv_reload");
+    await useChatStore.getState().switchTo("conv_elsewhere");
+    await vi.waitFor(() => expect(readFile).toBeDefined());
+    readFile!(new ArrayBuffer(3));
+    await vi.waitFor(() =>
+      expect(conversationRegistry.peek("conv_reload")?.getState().failedSendDraft).toMatchObject({
+        text: "rerun the failing test",
+      }),
+    );
+
+    // Its record is still there for the next page, which brings the message back.
+    expect(peekUnsentSend("conv_reload")).toEqual(record);
+    rememberUnsentSend("conv_next_page", record);
+    seedSession("conv_next_page", []);
+    await useChatStore.getState().switchTo("conv_next_page");
+    await vi.waitFor(() => expect(useChatStore.getState().failedSendDraft).not.toBeNull());
+    expect(useChatStore.getState().failedSendDraft).toMatchObject({
+      text: "rerun the failing test",
+      files: [expect.objectContaining({ name: "screenshot.png" })],
+    });
+  });
+
+  it.each([
+    ["an unanswered send with text and the queued image-only message behind it", "with text"],
+    ["an unanswered image-only send", "image-only"],
+  ])("keeps the attachments of %s for a page that can read storage", async (_, variant) => {
+    seedSession("conv_reload", []);
+    const screenshot = new File(["png"], "screenshot.png", { type: "image/png" });
+    const log = new File(["log"], "build.log", { type: "text/plain" });
+    const text = variant === "with text" ? "rerun the failing test" : "";
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_reload",
+      text,
+      authorId: "user_a",
+      files: [screenshot],
+    });
+    if (variant === "with text") {
+      rememberQueuedSends("conv_reload", [
+        { stableId: "stable_queued", text: "", authorId: "user_a", files: [log] },
+      ]);
+    }
+    await savedAttachmentsSettled();
+
+    // This page can't read storage.
+    const indexedDB = globalThis.indexedDB;
+    vi.stubGlobal("indexedDB", undefined);
+    await useChatStore.getState().switchTo("conv_reload");
+    if (variant === "with text") {
+      await vi.waitFor(() => expect(useChatStore.getState().failedSendDraft).not.toBeNull());
+      expect(useChatStore.getState().failedSendDraft).toMatchObject({ text, files: [] });
+      // The composer takes the text; the files it couldn't read go to its draft.
+      takeFailedSendDraft("conv_reload", false);
+    } else {
+      await vi.waitFor(() => expect(peekUnsentSend("conv_reload")).toBeNull());
+      expect(useChatStore.getState().failedSendDraft).toBeNull();
+    }
+    // The text comes back once; the composer's draft names the files instead of the records.
+    expect(peekUnsentSend("conv_reload")).toBeNull();
+    expect(peekQueuedSends("conv_reload")).toEqual([]);
+    const named = JSON.parse(sessionStorage.getItem("omnigent.sessionDrafts")!).conv_reload;
+    expect(named.fileIds).toHaveLength(variant === "with text" ? 2 : 1);
+    vi.stubGlobal("indexedDB", indexedDB);
+
+    // A later page can read it, and its composer gets the files.
+    vi.resetModules();
+    const drafts = await import("@/lib/sessionDrafts");
+    await drafts.sessionDraftFilesLoaded();
+    expect(drafts.getSessionDraft("conv_reload")?.files.map((file) => file.name)).toEqual(
+      variant === "with text" ? ["screenshot.png", "build.log"] : ["screenshot.png"],
+    );
+  });
+
+  it("doesn't bring back a send that was delivered while its restore waited", async () => {
+    seedSession("conv_reload", []);
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_reload",
+      text: "rerun the failing test",
+      authorId: "user_a",
+      files: [new File(["png"], "screenshot.png", { type: "image/png" })],
+    });
+    await useChatStore.getState().switchTo("conv_reload");
+    const failed = {
+      conversationId: "conv_reload",
+      text: "run the linter next",
+      files: [],
+      stableId: "stable_failed",
+      serverRefused: false,
+    };
+    conversationRegistry.peek("conv_reload")!.setState({ failedSendDraft: failed });
+    await savedAttachmentsSettled();
+
+    // The stream shows the message delivered before the other failed send is taken.
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "stable_reload",
+      itemType: "message",
+      data: { role: "user", content: [{ type: "input_text", text: "rerun the failing test" }] },
+    });
+    expect(takeFailedSendDraft("conv_reload", false)).toBe(failed);
+    await vi.waitFor(() => expect(peekUnsentSend("conv_reload")).toBeNull());
+
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
   });
 
   it("restores the queue once the unanswered send ahead of it proves delivered", async () => {
@@ -16427,6 +16730,8 @@ describe("a send cut off by a reload", () => {
       text: "run the linter next",
       stableId: "stable_queued",
     });
+    // As the composer does, which consumes the records.
+    takeFailedSendDraft("conv_reload", false);
     expect(peekUnsentSend("conv_reload")).toBeNull();
     expect(peekQueuedSends("conv_reload")).toEqual([]);
   });
@@ -16545,6 +16850,7 @@ describe("a send cut off by a reload", () => {
           text: "still unsent",
           stableId: unresolvedId,
         });
+      takeFailedSendDraft("conv_reload", false);
       expect(peekUnsentSends("conv_reload")).toEqual([]);
       expect(peekQueuedSends("conv_reload")).toEqual([]);
     },
@@ -16635,6 +16941,8 @@ describe("a send cut off by a reload", () => {
       text: "rerun the failing test",
       stableId: "stable_reload",
     });
+    // As the composer does, which consumes the records.
+    takeFailedSendDraft("conv_reload", false);
     expect(peekUnsentSend("conv_reload")).toBeNull();
   });
 
@@ -16658,6 +16966,65 @@ describe("a send cut off by a reload", () => {
 
     expect(useChatStore.getState().failedSendDraft).toBeNull();
     expect(peekUnsentSend("conv_reload")).toBeNull();
+  });
+
+  describe("a message with an image, across a reload", () => {
+    const screenshot = () =>
+      new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], "screenshot.png", {
+        type: "image/png",
+      });
+    const fileNames = (files: readonly File[] | undefined) => (files ?? []).map((f) => f.name);
+
+    /**
+     * Bind `conversationId` as a reloaded page would, from `queued` records alone: this page's
+     * queue is emptied and the records are moved to a session it hasn't bound yet.
+     */
+    async function reloadWithQueued(conversationId: string, queued: UnsentSend[]) {
+      await savedAttachmentsSettled();
+      rememberQueuedSends(conversationId, queued);
+      useChatStore.setState({ queuedMessages: [] });
+      seedSession(conversationId, []);
+      await useChatStore.getState().switchTo(conversationId);
+      await vi.waitFor(() => expect(useChatStore.getState().failedSendDraft).not.toBeNull());
+      return useChatStore.getState().failedSendDraft!;
+    }
+
+    it("gives the image back when Stop takes back a first message held for startup, for a reload too", async () => {
+      seedSession("conv_hold", []);
+      await useChatStore.getState().switchTo("conv_hold");
+      // The session's harness isn't known yet, so the send is held locally.
+      useChatStore.setState({
+        sessionModelSeeded: true,
+        sessionHarness: null,
+        startupPending: false,
+      });
+      void useChatStore.getState().send("look at this screenshot", "agent_xyz", [screenshot()]);
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().pendingUserMessages.some((p) => p.initialDraft)).toBe(true),
+      );
+      useChatStore.getState().stop();
+      const failed = useChatStore.getState().failedSendDraft;
+      expect(failed?.text).toBe("look at this screenshot");
+      expect(fileNames(failed?.files)).toEqual(["screenshot.png"]);
+      // Stop writes the message back to the session's draft, whose record names the image.
+      const stored = JSON.parse(sessionStorage.getItem("omnigent.sessionDrafts")!).conv_hold;
+      expect(stored).toEqual({ text: "look at this screenshot", fileIds: [expect.any(String)] });
+    });
+
+    it("brings a queued image-only message back", async () => {
+      seedSession("conv_queue", []);
+      await useChatStore.getState().switchTo("conv_queue");
+      useChatStore.setState({ sessionStatus: "running" });
+      useChatStore.getState().enqueueMessage("", [screenshot()]);
+      expect(peekQueuedSends("conv_queue")).toEqual([
+        expect.objectContaining({ text: "", fileIds: [expect.any(String)] }),
+      ]);
+
+      const draft = await reloadWithQueued("conv_reload", peekQueuedSends("conv_queue"));
+
+      expect(draft.text).toBe("");
+      expect(fileNames(draft.files)).toEqual(["screenshot.png"]);
+    });
   });
 });
 

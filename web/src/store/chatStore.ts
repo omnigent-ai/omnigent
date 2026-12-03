@@ -154,6 +154,7 @@ import {
 import { recordOptimisticTitle } from "@/lib/optimisticTitles";
 import {
   getSessionDraft,
+  keepUnloadedDraftFiles,
   sessionDraftRevision,
   sessionDraftWasWritten,
   setSessionDraft,
@@ -161,10 +162,12 @@ import {
 } from "@/lib/sessionDrafts";
 import {
   forgetUnsentSend,
+  loadSendAttachments,
   peekQueuedSends,
   peekUnsentSends,
   rememberQueuedSends,
   rememberUnsentSend,
+  type UnsentSend,
 } from "@/lib/unsentSends";
 import {
   isSideChatCommand,
@@ -1070,6 +1073,11 @@ export interface ConversationState {
      * is left, so the composer adds it after newer input instead of dropping it.
      */
     recovered?: boolean;
+    /**
+     * The records a recovered draft came from. They stay until a composer takes
+     * the draft, so a reload before then still finds the message.
+     */
+    recoveredFrom?: RecoveredRecords;
   } | null;
   /**
    * Stable id set by the failedSendDraft restore path so the next send()
@@ -3263,15 +3271,17 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       );
       postedSessionId = sessionId;
       // Until this send settles, the server may hold the message without persisting
-      // it, so keep its text where a reload can find it (see `unsentSendToRestore`).
+      // it, so keep it where a reload can find it (see `unsentSendToRestore`).
       // Only once identity names the sender: unlike `getCurrentAuthorId`, this id
       // tells the single-user `local` viewer apart from one not yet resolved.
       const senderId = getCurrentUserId();
-      if (!compacts && sentOnScreen && senderId !== null && text.trim() && !opts?.external) {
+      const carriesInput = text.trim() !== "" || (files?.length ?? 0) > 0;
+      if (!compacts && sentOnScreen && senderId !== null && carriesInput && !opts?.external) {
         rememberUnsentSend(sessionId, {
           stableId,
           text,
           authorId: senderId,
+          files,
           ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
         });
       }
@@ -5239,7 +5249,7 @@ useChatStore.subscribe((state, previous) => {
   for (const id of entryDrainedQueues) scheduleEntryFlush(id);
 });
 // The queue lives only in memory; keep each session's queued messages for a reload (see
-// `unsentSendToRestore`). Attachments stay behind, as for an unanswered send.
+// `unsentSendToRestore`).
 useChatStore.subscribe((state, previous) => {
   if (state.queuedMessages === previous.queuedMessages) return;
   const authorId = getCurrentUserId();
@@ -5254,9 +5264,17 @@ useChatStore.subscribe((state, previous) => {
       m.stableId === undefined ||
       m.command !== undefined ||
       m.offScreen ||
-      !m.text.trim()
+      (!m.text.trim() && !m.files?.length)
         ? []
-        : [{ stableId: m.stableId, text: m.text, authorId, replyDraft: m.replyDraft }],
+        : [
+            {
+              stableId: m.stableId,
+              text: m.text,
+              authorId,
+              replyDraft: m.replyDraft,
+              files: m.files,
+            },
+          ],
     );
     rememberQueuedSends(id, [...earlier, ...kept]);
   }
@@ -8982,6 +9000,12 @@ export function takeFailedSendDraft(
   const appended = hasDraft && appendsRecovered && failed.recovered === true;
   const restore = (!hasDraft || appended) && !delivered;
   const tracked = restore && !appended;
+  if (failed.recoveredFrom) {
+    // The composer holds the message now, or has dropped it: its records can go.
+    consumeRecoveredRecords(conversationId, failed.recoveredFrom);
+    if (restore && failed.recoveredFrom.unreadFileIds)
+      keepUnloadedDraftFiles(conversationId, failed.recoveredFrom.unreadFileIds);
+  }
   const patch: Partial<ConversationState> = { failedSendDraft: null };
   if (!delivered) patch.pendingRetryStableId = tracked ? (failed.stableId ?? null) : null;
   // A discarded failure must not untrack an earlier draft still in the composer.
@@ -9074,6 +9098,26 @@ async function boundedSendVerdict(
   }
 }
 
+/** Attachments loaded for a restore by stable id, or null if storage couldn't be read. */
+type RestoredAttachments = ReadonlyMap<string, File[]> | null;
+
+/** The unanswered-send and queued records a recovered draft came from (see `unsentSendToRestore`). */
+interface RecoveredRecords {
+  unsent: readonly string[];
+  queued: readonly string[];
+  /** Attachments storage couldn't read; the composer's draft names them for a later page. */
+  unreadFileIds?: readonly string[];
+}
+
+function consumeRecoveredRecords(conversationId: string, from: RecoveredRecords): void {
+  for (const stableId of from.unsent) forgetUnsentSend(conversationId, stableId);
+  if (from.queued.length === 0) return;
+  rememberQueuedSends(
+    conversationId,
+    peekQueuedSends(conversationId).filter((send) => !from.queued.includes(send.stableId)),
+  );
+}
+
 /**
  * The send a previous page of this tab left unanswered, as a failed-send draft.
  *
@@ -9085,15 +9129,19 @@ async function boundedSendVerdict(
  * id or a terminal input's submission identity. Matching text is no proof:
  * another message can say the same thing. Messages the
  * page still held in its queue come back the same way, joined after any such send.
+ * Attachments saved with the messages come back with them, once they load.
  *
  * @param conversationId - The session being bound.
  * @param items - The snapshot's committed items.
+ * @param attachments - The messages' loaded attachments, if loaded.
  * @returns The draft to restore, or `null`.
  */
 function unsentSendToRestore(
   conversationId: string,
   items: readonly ConversationItem[],
+  attachments?: RestoredAttachments,
 ): ConversationState["failedSendDraft"] {
+  if (attachments === undefined && attachmentRestores.has(conversationId)) return null;
   // A send still open in this tab, or a message parked on its bubble, owns its own record.
   const current = conversationRegistry.peek(conversationId)?.getState();
   const parkedHere = current?.failedUploads ?? [];
@@ -9113,13 +9161,17 @@ function unsentSendToRestore(
     restoreUnsentSendOnceIdentified(conversationId, items);
     return null;
   }
-  for (const record of unsent) forgetUnsentSend(conversationId, record.stableId);
-  if (queued.length > 0) {
-    rememberQueuedSends(
-      conversationId,
-      stored.filter((send) => queuedHere.has(send.stableId)),
-    );
+  // The composer takes the draft whole, so load its attachments before consuming the records.
+  if (attachments === undefined && [...unsent, ...queued].some((send) => send.fileIds?.length)) {
+    restoreUnsentSendWithAttachments(conversationId, items, [...unsent, ...queued]);
+    return null;
   }
+  // Consumed once something lasting holds the message: the composer that takes the draft, or
+  // here when there's nothing to show.
+  const recoveredFrom: RecoveredRecords = {
+    unsent: unsent.map((record) => record.stableId),
+    queued: queued.map((send) => send.stableId),
+  };
   const deliveredIds = new Set(
     items.flatMap((item) => [
       item.id,
@@ -9143,21 +9195,35 @@ function unsentSendToRestore(
     (send) => send.authorId === viewerId && !deliveredIds.has(send.stableId),
   );
   const [first] = sends;
-  if (first === undefined) return null;
+  if (first === undefined) {
+    consumeRecoveredRecords(conversationId, recoveredFrom);
+    return null;
+  }
   // Joined as drafts, not text, so each message keeps its reply cards.
   const joined = sends
     .map((send) => restoreReplyDraft(send.text, send.replyDraft))
     .reduce(appendReplyDraft);
   const replyDraft = snapshotReplyDraft(joined);
+  const text = serializeReplyDraft(joined);
+  const files = sends.flatMap((send) => attachments?.get(send.stableId) ?? []);
+  const unreadFileIds = attachments === null ? sends.flatMap((send) => send.fileIds ?? []) : [];
+  // An image-only message whose files expired has nothing to show; one whose files storage
+  // couldn't read has its composer's draft name them, which brings them back on a later page.
+  if (text.trim() === "" && files.length === 0) {
+    keepUnloadedDraftFiles(conversationId, unreadFileIds);
+    consumeRecoveredRecords(conversationId, recoveredFrom);
+    return null;
+  }
   return {
     conversationId,
-    text: serializeReplyDraft(joined),
-    files: [],
+    text,
+    files,
     // A resend of one message reuses its id, which the server dedupes; joined text is a new message.
     ...(sends.length === 1 ? { stableId: first.stableId } : {}),
     ...(replyDraft ? { replyDraft } : {}),
     serverRefused: false,
     recovered: true,
+    recoveredFrom: { ...recoveredFrom, ...(unreadFileIds.length > 0 ? { unreadFileIds } : {}) },
   };
 }
 
@@ -9176,13 +9242,67 @@ function restoreUnsentSendOnceIdentified(
   const unsubscribe = subscribeIdentity(() => {
     if (getCurrentUserId() === null) return;
     unsubscribe();
-    // An evicted session keeps the record for its next bind.
-    if (isConversationDisposed(conversationId)) return;
-    const draft = unsentSendToRestore(conversationId, items);
-    if (draft === null) return;
-    setterFor(conversationId)((state) =>
-      state.failedSendDraft === null ? { failedSendDraft: draft } : {},
-    );
+    applyRestoredUnsentSend(conversationId, items);
+  });
+}
+
+// Sessions whose restore waits for its messages' saved attachments.
+const attachmentRestores = new Set<string>();
+
+/**
+ * Finish a restore `unsentSendToRestore` put off until the attachments saved
+ * with its messages load.
+ *
+ * @param conversationId - The session whose bind put the restore off.
+ * @param items - That bind's snapshot items.
+ * @param sends - The records the restore found.
+ */
+function restoreUnsentSendWithAttachments(
+  conversationId: string,
+  items: readonly ConversationItem[],
+  sends: readonly UnsentSend[],
+): void {
+  attachmentRestores.add(conversationId);
+  void loadSendAttachments(sends).then((attachments) => {
+    attachmentRestores.delete(conversationId);
+    applyRestoredUnsentSend(conversationId, items, attachments);
+  });
+}
+
+/** Put a restore finished after its bind painted straight onto the session's entry. */
+function applyRestoredUnsentSend(
+  conversationId: string,
+  items: readonly ConversationItem[],
+  attachments?: RestoredAttachments,
+): void {
+  // An evicted session keeps the record for its next bind.
+  if (isConversationDisposed(conversationId)) return;
+  // Restoring consumes the records, so wait until the composer has taken another failed send.
+  if (conversationRegistry.peek(conversationId)?.getState().failedSendDraft) {
+    restoreUnsentSendOnceDraftTaken(conversationId, items, attachments);
+    return;
+  }
+  const draft = unsentSendToRestore(conversationId, items, attachments);
+  if (draft !== null) setterFor(conversationId)({ failedSendDraft: draft });
+}
+
+/** Retry `applyRestoredUnsentSend` once the session's failed-send draft has been taken. */
+function restoreUnsentSendOnceDraftTaken(
+  conversationId: string,
+  items: readonly ConversationItem[],
+  attachments?: RestoredAttachments,
+): void {
+  const stop = () => {
+    unsubscribe();
+    unsubscribeDisposed();
+  };
+  const unsubscribe = conversationRegistry.subscribe((id) => {
+    if (id !== conversationId || conversationRegistry.peek(id)?.getState().failedSendDraft) return;
+    stop();
+    applyRestoredUnsentSend(conversationId, items, attachments);
+  });
+  const unsubscribeDisposed = conversationRegistry.subscribeDisposed((id) => {
+    if (id === conversationId) stop();
   });
 }
 
