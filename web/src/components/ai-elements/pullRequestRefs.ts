@@ -32,7 +32,7 @@ const caseless = (word: string) =>
   word.replace(/[a-z]/g, (letter) => `[${letter.toUpperCase()}${letter}]`);
 export const PULL_REQUEST_REF = new RegExp(
   `(^|[^\\p{L}\\p{N}\\p{M}_&/#.-]|[${UNSPACED_SCRIPT}])(?:` +
-    "(?:([A-Za-z0-9][A-Za-z0-9-]{0,38})\\/([A-Za-z0-9._-]{1,100}))?#(\\d+)" +
+    "(?:([A-Za-z0-9][A-Za-z0-9_-]{0,38})\\/([A-Za-z0-9._-]{1,100}))?#(\\d+)" +
     `(?!(?![${UNSPACED_SCRIPT}])[\\p{L}\\p{N}\\p{M}_]|\\.[\\p{L}\\p{N}])` +
     `|(?:${caseless("pr")}|${caseless("pull")}${WORD_GAP}${caseless("request")})(${caseless("s")})?` +
     `${WORD_GAP}(\\d+)${WORD_NUMBER_END}((?:${WORD_LIST_SEPARATOR}\\d+${WORD_NUMBER_END})*))`,
@@ -46,8 +46,9 @@ const WORD_REF_HREF_NUMBER = /^pr-(\d+)$/;
 const UNSPACED_CHAR = new RegExp(`^[${UNSPACED_SCRIPT}]$`, "u");
 const PATH_SEPARATOR = /[/\\]/;
 const PULL_REQUEST_NUMBER = /^[1-9]\d{0,9}$/;
-// GitHub owners can't end in `-`.
-const GITHUB_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+// GitHub owners can't end in `-`. A managed user's login adds one `_` and its enterprise's short
+// code, as in `name_corp`; nothing tells that from a name like `my_pkg`, which links too.
+const GITHUB_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:_[A-Za-z0-9]+)?$/;
 const GITHUB_REPO = /^[A-Za-z0-9._-]{1,100}$/;
 // `docs/setup.md#3` and `assets/logo.png#3` are file paths; an extensionless `src/foo#12`
 // still links. This also leaves dotted repos like `vercel/next.js#1` as text; a wrong link

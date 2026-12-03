@@ -67,6 +67,12 @@ describe("splitPullRequestRefs", () => {
     ["omnigent-ai/omnigent#9882", [`${PULL_REQUEST_REF_HREF_PREFIX}omnigent-ai/omnigent/9882`]],
     ["octocat/hello-world#5", [`${PULL_REQUEST_REF_HREF_PREFIX}octocat/hello-world/5`]],
     ["octo-org/.github#12", [`${PULL_REQUEST_REF_HREF_PREFIX}octo-org/.github/12`]],
+    // A managed user's login is the user's name, `_`, and the enterprise's short code.
+    ["name_corp/app#12", [`${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/12`]],
+    ["octo-user_acme/app#2", [`${PULL_REQUEST_REF_HREF_PREFIX}octo-user_acme/app/2`]],
+    ["See name_corp/app#12.", [`${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/12`]],
+    // Accepted: a name with one `_` reads the same as a managed user's login.
+    ["my_pkg/utils#12", [`${PULL_REQUEST_REF_HREF_PREFIX}my_pkg/utils/12`]],
     // Accepted: an all-digit hex color reads the same as a PR number.
     ["#123456", [`${PULL_REQUEST_REF_HREF_PREFIX}123456`]],
     ["Fixed in #1234", [`${PULL_REQUEST_REF_HREF_PREFIX}1234`]],
@@ -121,6 +127,10 @@ describe("splitPullRequestRefs", () => {
     ["PRs 1,\n2", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-1`]],
     // An owner that starts like the word form is still an explicit reference.
     ["pr-team/app#12", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-team/app/12`]],
+    [
+      "PR 12 and name_corp/app#34",
+      [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`, `${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/34`],
+    ],
   ])("links %j", (text, hrefs) => {
     expect(refHrefs(text)).toEqual(hrefs);
   });
@@ -150,6 +160,21 @@ describe("splitPullRequestRefs", () => {
     "feature/login#12",
     "docs/README#3",
     "acme-/app#12",
+    // A managed user's login has one `_`, between a name and a short code.
+    "acme_/app#12",
+    "_acme/app#12",
+    "a_b_c/app#1",
+    "a__b/c#1",
+    "acme-_corp/app#12",
+    // Emails and paths through an underscored name stay text.
+    "name_corp@example.com#12",
+    "name_corp@example.com/app#12",
+    "src/name_corp/app#12",
+    "./name_corp/app#12",
+    "~/name_corp/app#12",
+    "C:\\name_corp\\app#12",
+    "name_corp/app.md#12",
+    "github.com/name_corp/app#12",
     "naïve/app#12",
     "résumé#1234",
     "docs/说明#1234",
@@ -385,6 +410,10 @@ describe("parsePullRequestRefHref", () => {
       repo: "pr-team/app",
       number: "12",
     });
+    expect(parsePullRequestRefHref(`${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/12`)).toEqual({
+      repo: "name_corp/app",
+      number: "12",
+    });
     for (const href of [
       undefined,
       "#omnigent-file",
@@ -393,6 +422,9 @@ describe("parsePullRequestRefHref", () => {
       `${PULL_REQUEST_REF_HREF_PREFIX}a/../12`,
       `${PULL_REQUEST_REF_HREF_PREFIX}pr-012`,
       `${PULL_REQUEST_REF_HREF_PREFIX}pr-`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}name_/app/12`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}_name/app/12`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}a_b_c/app/12`,
       "https://github.com/acme/app/pull/12",
       // A hand-written fragment can't forge a parked reference.
       "#omnigent-pr-1234",
@@ -405,6 +437,9 @@ describe("parsePullRequestRefHref", () => {
 describe("gitHubPullRequestUrl", () => {
   it("builds a github.com pull URL only from well-formed parts", () => {
     expect(gitHubPullRequestUrl("acme/app", "12")).toBe("https://github.com/acme/app/pull/12");
+    expect(gitHubPullRequestUrl("name_corp/app", "12")).toBe(
+      "https://github.com/name_corp/app/pull/12",
+    );
     const malformed = ["a/b?x", "../x", "a/..", "a/b/c", "javascript:alert(1)", "a/b#c", "a b/c"];
     for (const repo of malformed) {
       expect(gitHubPullRequestUrl(repo, "12")).toBeNull();
@@ -425,6 +460,8 @@ describe("linkedPullRequestUrl", () => {
       prs: [
         linked("https://github.com/acme/app/pull/4242"),
         linked("https://github.com/other/lib/pull/14971", "created"),
+        // A managed user's repository.
+        linked("https://github.com/name_corp/app/pull/12"),
       ],
     });
     expect(pullRequestRefUrl({ repo: null, number: "4242" }, session)).toBe(
@@ -433,6 +470,9 @@ describe("linkedPullRequestUrl", () => {
     // Not the workspace's repo: the link names where the PR actually is.
     expect(pullRequestRefUrl({ repo: null, number: "14971" }, session)).toBe(
       "https://github.com/other/lib/pull/14971",
+    );
+    expect(pullRequestRefUrl({ repo: null, number: "12" }, session)).toBe(
+      "https://github.com/name_corp/app/pull/12",
     );
   });
 
