@@ -1333,6 +1333,52 @@ def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
         store.list_tickets(project)
 
 
+def test_project_cleanup_locks_only_the_ticket_it_works_on(
+    store: SqlAlchemyProjectTicketStore, project: str, db_uri: str
+) -> None:
+    SqlAlchemyProjectStore(db_uri).create(project, "Cleanup", PERSON.user_id)
+    tickets = sorted(
+        [_create(store, project, "Large history"), _create(store, project, "Later ticket")],
+        key=lambda ticket: ticket.id,
+    )
+    with store._session("seed_large_history") as session:
+        session.execute(
+            sa.insert(SqlProjectTicketEvent),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project,
+                    "ticket_id": tickets[0].id,
+                    "id": uuid.uuid4().hex,
+                    "position": index + 1,
+                    "kind": 2,
+                    "payload": {},
+                    "created_at": 0,
+                    "notification_state": 0,
+                }
+                for index in range(ticket_store.DELETE_BATCH + 1)
+            ],
+        )
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.delete_project_ticket_batch(project) == {
+            "deleted": 0,
+            "removed_rows": ticket_store.DELETE_BATCH,
+            "remaining": 2,
+        }
+    ticket_reads = [query for query in _selects(statements) if "FROM project_tickets" in query]
+    candidates = ticket_reads[0]
+    assert "ORDER BY project_tickets.id" in candidates and "LIMIT" in candidates
+    assert "FOR UPDATE" not in candidates
+    if store._engine.dialect.name != "sqlite":
+        locks = [query for query in statements if "FOR UPDATE" in query]
+        assert "FROM projects" in locks[0]
+        ticket_locks = [query for query in locks if "FROM project_tickets" in query]
+        assert len(ticket_locks) == 1
+        assert "project_tickets.id =" in ticket_locks[0]
+        assert "LIMIT" not in ticket_locks[0]
+    assert store.get_ticket(project, tickets[1].id) == tickets[1]
+
+
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_project_cleanup_bounds_rows_and_keeps_other_workspaces(
     store: SqlAlchemyProjectTicketStore,
