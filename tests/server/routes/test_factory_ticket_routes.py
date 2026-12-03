@@ -255,6 +255,7 @@ async def test_the_summary_counts_each_stage_up_to_a_bound(
     client, _project_id, board = board
     for index in range(3):
         _ok(await client.post(board, json={"title": f"t{index}"}, headers=AS_ALICE))
+    _ok(await client.post(board, json={"title": "shipped", "stage_id": "done"}, headers=AS_ALICE))
     monkeypatch.setattr(tickets, "SUMMARY_STAGE_COUNT_MAX", 2)
     with recorded_statements(db_uri) as statements:
         summary = _ok(await client.get(f"{board}/summary", headers=AS_ALICE))
@@ -266,9 +267,9 @@ async def test_the_summary_counts_each_stage_up_to_a_bound(
         "count": 2,
         "more": True,
     }
-    # The default stages end in Done, which delivers; none of these reached it.
+    # The default stages end in Done, which delivers.
     assert (summary["delivered"], summary["cancelled"]) == (
-        {"count": 0, "more": False},
+        {"count": 1, "more": False},
         {"count": 0, "more": False},
     )
     counted = [statement for statement in statements if "project_tickets" in statement]
