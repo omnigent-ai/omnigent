@@ -221,10 +221,19 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         ticket_id: TicketId,
         caller: reader,
         after: Cursor = None,
+        newest_first: bool = False,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=EVENT_PAGE_MAX),
     ) -> dict[str, Any]:
-        """A ticket's activity, oldest first."""
-        page = await run(request, caller, tickets.list_events, ticket_id, after=after, limit=limit)
+        """Activity in position order; *newest_first* pages backwards through older events."""
+        page = await run(
+            request,
+            caller,
+            tickets.list_events,
+            ticket_id,
+            after=after,
+            limit=limit,
+            newest_first=newest_first,
+        )
         return _listing(page)
 
     @router.get(ticket_path + "/sessions")

@@ -51,6 +51,7 @@ export interface Ticket {
 
 export interface TicketEvent {
   id: string;
+  position: number;
   kind: string;
   user_id: string | null;
   session_id: string | null;
@@ -177,13 +178,20 @@ export function getTicket(projectId: string, ticketId: string): Promise<Ticket> 
   return request(ticketPath(projectId, ticketId));
 }
 
-/** One page of a ticket's activity, oldest first. */
+/** One page of activity in the requested direction; after continues that direction. */
 export function listTicketEvents(
   projectId: string,
   ticketId: string,
   after: string | null,
+  newestFirst = false,
 ): Promise<Page<TicketEvent>> {
-  return request(ticketPath(projectId, ticketId, `/events${query({ after, limit: PAGE })}`));
+  return request(
+    ticketPath(
+      projectId,
+      ticketId,
+      `/events${query({ after, limit: PAGE, newest_first: newestFirst ? "true" : undefined })}`,
+    ),
+  );
 }
 
 export function listTicketSessions(

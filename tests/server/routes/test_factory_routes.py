@@ -712,3 +712,16 @@ async def test_agent_write_guard_bounds_grant_pages_and_fails_closed(
     monkeypatch.setattr(provider, "grants", grants)
     assert app.state.factory.shares_input(ALICE, session) is (ending != "complete")
     assert calls == [None, "1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features,supported", [("", False), ("factory", True)])
+async def test_event_paging_capability_requires_no_factory_queries(
+    server: Any, db_uri: str, features: str, supported: bool
+) -> None:
+    client, _provider, _app = await server(features)
+    with recorded_statements(db_uri) as statements:
+        response = await client.get("/v1/info", headers=AS_BOB)
+    assert response.status_code == 200
+    assert response.json()["factory_ticket_events_newest_first"] is supported
+    assert _counted(statements) == []

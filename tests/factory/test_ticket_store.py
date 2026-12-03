@@ -304,6 +304,18 @@ def test_events_take_consecutive_positions_and_count_comments(
     assert current is not None and (current.comment_count, current.latest_update) == (3, "note 4")
     pages = _pages(lambda after: store.list_events(project, ticket.id, after=after, limit=2))
     assert [event.position for page in pages for event in page] == list(range(6))
+    with _statements(store) as statements:
+        backwards = _pages(
+            lambda after: store.list_events(
+                project, ticket.id, after=after, limit=2, newest_first=True
+            )
+        )
+    assert [event.position for page in backwards for event in page] == list(reversed(range(6)))
+    assert len(_selects(statements)) == 3
+    assert all(
+        "LIMIT" in statement.upper() and "DESC" in statement.upper()
+        for statement in _selects(statements)
+    )
     latest = store.latest_event(project, ticket.id, "comment")
     assert latest is not None and latest.payload == {"text": "note 4"}
     with pytest.raises(TicketStoreError):
