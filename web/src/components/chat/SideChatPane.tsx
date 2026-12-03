@@ -610,7 +610,10 @@ export function SideChatPane({
       <div
         ref={paneRef}
         tabIndex={fullSession ? undefined : -1}
-        className="side-chat-backdrop flex h-full min-h-0 flex-col outline-none"
+        className={cn(
+          "side-chat-backdrop flex h-full min-h-0 flex-col",
+          !fullSession && "outline-none",
+        )}
         data-side-chat-pane=""
       >
         {replaceDraftDialog}

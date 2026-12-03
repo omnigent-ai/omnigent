@@ -816,6 +816,7 @@ describe("typing after a click in a side chat", () => {
     renderPane(<SideChatPane childId={childId} fullSession />);
     const pane = document.querySelector<HTMLElement>("[data-side-chat-pane]")!;
     expect(pane).not.toHaveAttribute("tabindex");
+    expect(pane).not.toHaveClass("outline-none");
     const input = screen.getByTestId("side-chat-input");
     expect(input).toBeEnabled();
     // Typed from a control in its transcript, a side chat's keys would move to its composer.
