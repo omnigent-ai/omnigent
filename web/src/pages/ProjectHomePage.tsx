@@ -15,7 +15,6 @@ import {
 import { FactoryProjectGate } from "@/projectHome/FactoryTicketBoard";
 import { ProjectKanbanBoard } from "@/projectHome/ProjectKanbanBoard";
 import { ProjectSessionPanel } from "@/projectHome/ProjectSessionPanel";
-import { useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
 
 const SESSION_PANEL_DEFAULT_WIDTH_VW = 40;
@@ -29,7 +28,6 @@ const SESSION_PANEL_MIN_WIDTH_PX = 360;
 export function ProjectHomePage() {
   const { projectName = "" } = useParams<{ projectName: string }>();
   const isMobile = useIsMobileViewport();
-  const factoryFeature = useFactoryFeature();
   const composerOpen = useProjectComposerStore((state) => state.open) && !isMobile;
   const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
   useEffect(() => () => setComposerOpen(false), [setComposerOpen]);
@@ -62,6 +60,7 @@ export function ProjectHomePage() {
         <NewChatLandingScreen
           projectName={projectName}
           onSessionStarted={() => setComposerOpen(false)}
+          onClose={() => setComposerOpen(false)}
         />
       </div>
     </div>
@@ -88,17 +87,13 @@ export function ProjectHomePage() {
         extraTop={isMobile ? "0.75rem" : "calc(3rem - var(--project-board-header-offset, 0px))"}
         extraBottom="0px"
       >
-        {factoryFeature ? (
-          <FactoryProjectGate
-            projectName={projectName}
-            searchQuery={searchQuery}
-            sessionsBoard={sessionsBoard}
-            composer={composer}
-            overlayClearance={overlayClearance}
-          />
-        ) : (
-          sessionsBoard
-        )}
+        <FactoryProjectGate
+          projectName={projectName}
+          searchQuery={searchQuery}
+          sessionsBoard={sessionsBoard}
+          composer={composer}
+          overlayClearance={overlayClearance}
+        />
       </PageScroll>
     </div>
   );

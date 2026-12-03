@@ -1,7 +1,7 @@
 // A ticket's detail beside the board: its description, open ask, linked sessions
 // and activity. Editors edit, move and comment; everyone else reads.
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import {
   useInfiniteQuery,
   useMutation,
@@ -9,12 +9,19 @@ import {
   useQueryClient,
   type InfiniteData,
 } from "@tanstack/react-query";
-import { XIcon } from "lucide-react";
+import { PencilIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   commentOnTicket,
   factoryKeys,
@@ -60,6 +67,7 @@ export function FactoryTicketPanel({
   });
   useMarkSeen(projectId, ticketId, ticket.data?.last_position);
   const title = ticket.data?.title ?? "Ticket";
+  const editor = useTicketEditor(projectId, ticketId);
   return (
     <section
       aria-label={title}
@@ -67,7 +75,22 @@ export function FactoryTicketPanel({
       className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[16px] border bg-background"
     >
       <header className="flex shrink-0 items-start gap-2 border-b px-4 py-3">
-        <h2 className="min-w-0 flex-1 font-medium break-words">{title}</h2>
+        {canEdit && editor.editing && !ticket.isError ? (
+          <Input
+            aria-label="Title"
+            form={editor.formId}
+            value={editor.title}
+            maxLength={160}
+            autoFocus
+            disabled={editor.writePending}
+            className="min-w-0 flex-1 font-medium"
+            onChange={(event) => editor.setTitle(event.target.value)}
+          />
+        ) : (
+          <h2 className="flex min-h-8 min-w-0 flex-1 items-center font-medium break-words">
+            {title}
+          </h2>
+        )}
         <Button
           type="button"
           variant="ghost"
@@ -91,12 +114,7 @@ export function FactoryTicketPanel({
           </div>
         ) : (
           <>
-            <TicketDetails
-              projectId={projectId}
-              ticket={ticket.data}
-              stages={stages}
-              canEdit={canEdit}
-            />
+            <TicketDetails ticket={ticket.data} stages={stages} canEdit={canEdit} editor={editor} />
             <LinkedSessions projectId={projectId} ticketId={ticketId} />
             <TicketActivity projectId={projectId} ticketId={ticketId} canEdit={canEdit} />
           </>
@@ -156,50 +174,98 @@ function WriteError({ error }: { error: unknown }) {
   );
 }
 
+function useTicketEditor(projectId: string, ticketId: string) {
+  const formId = useId();
+  const [editing, setEditing] = useState(false);
+  const editButtonRef = useRef<HTMLButtonElement>(null);
+  const wasEditing = useRef(false);
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const edit = useTicketWrite(
+    projectId,
+    ticketId,
+    (changes: TicketEdit) => updateTicket(projectId, ticketId, changes),
+    () => setEditing(false),
+  );
+  const changeStage = useTicketWrite(projectId, ticketId, (stageId: string) =>
+    updateTicket(projectId, ticketId, { stage_id: stageId }),
+  );
+  const writePending = edit.isPending || changeStage.isPending;
+  useEffect(() => {
+    if (editing) wasEditing.current = true;
+    else if (wasEditing.current && !writePending) {
+      if (document.activeElement === document.body) editButtonRef.current?.focus();
+      wasEditing.current = false;
+    }
+  }, [editing, writePending]);
+  return {
+    formId,
+    editButtonRef,
+    editing,
+    setEditing,
+    title,
+    setTitle,
+    description,
+    setDescription,
+    edit,
+    changeStage,
+    writePending,
+    start: (ticket: Ticket) => {
+      setTitle(ticket.title);
+      setDescription(ticket.description);
+      edit.reset();
+      setEditing(true);
+    },
+  };
+}
+
 function TicketDetails({
-  projectId,
   ticket,
   stages,
   canEdit,
+  editor,
 }: {
-  projectId: string;
   ticket: Ticket;
   stages: FactoryStage[];
   canEdit: boolean;
+  editor: ReturnType<typeof useTicketEditor>;
 }) {
-  const [editing, setEditing] = useState(false);
-  const [title, setTitle] = useState(ticket.title);
-  const [description, setDescription] = useState(ticket.description);
-  const edit = useTicketWrite(
-    projectId,
-    ticket.id,
-    (changes: TicketEdit) => updateTicket(projectId, ticket.id, changes),
-    (changes) => {
-      if (changes.stage_id === undefined) setEditing(false);
-    },
-  );
+  const {
+    formId,
+    editing,
+    setEditing,
+    title,
+    description,
+    setDescription,
+    edit,
+    changeStage,
+    writePending,
+  } = editor;
   const stage = stages.find((candidate) => candidate.id === ticket.stage_id);
   function save(event: FormEvent) {
     event.preventDefault();
-    edit.mutate({ title: title.trim(), description });
+    if (canEdit && title.trim() && !writePending) edit.mutate({ title: title.trim(), description });
   }
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
         {canEdit ? (
-          <select
-            aria-label="Stage"
+          <Select
             value={ticket.stage_id}
-            disabled={edit.isPending}
-            onChange={(event) => edit.mutate({ stage_id: event.target.value })}
-            className="h-8 rounded-md border border-input bg-transparent px-2 text-sm text-foreground"
+            disabled={writePending}
+            onValueChange={(value) => changeStage.mutate(value)}
           >
-            {stages.map((candidate) => (
-              <option key={candidate.id} value={candidate.id}>
-                {candidate.name}
-              </option>
-            ))}
-          </select>
+            <SelectTrigger aria-label="Stage" size="sm">
+              <SelectValue>{stage?.name ?? ticket.stage_id}</SelectValue>
+            </SelectTrigger>
+            <SelectContent position="popper" side="bottom" align="start">
+              {stages.map((candidate) => (
+                <SelectItem key={candidate.id} value={candidate.id}>
+                  {candidate.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         ) : (
           <Badge variant="outline">{stage?.name ?? ticket.stage_id}</Badge>
         )}
@@ -207,50 +273,52 @@ function TicketDetails({
         <SessionUpdatedLabel updatedAt={ticket.updated_at} />
         {canEdit && !editing && (
           <Button
+            ref={editor.editButtonRef}
             variant="outline"
-            size="xs"
+            size="sm"
             className="ml-auto"
-            onClick={() => {
-              setTitle(ticket.title);
-              setDescription(ticket.description);
-              edit.reset();
-              setEditing(true);
-            }}
+            disabled={writePending}
+            onClick={() => editor.start(ticket)}
           >
-            Edit
+            <PencilIcon /> Edit
           </Button>
         )}
       </div>
-      {editing ? (
-        <form onSubmit={save} className="flex flex-col gap-2">
-          <Input
-            aria-label="Title"
-            value={title}
-            maxLength={160}
-            onChange={(event) => setTitle(event.target.value)}
-          />
-          <Textarea
-            aria-label="Description"
-            value={description}
-            maxLength={3000}
-            rows={6}
-            onChange={(event) => setDescription(event.target.value)}
-          />
-          <div className="flex gap-2">
-            <Button type="submit" size="sm" disabled={!title.trim() || edit.isPending}>
-              Save
-            </Button>
-            <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(false)}>
-              Cancel
-            </Button>
-          </div>
-        </form>
-      ) : (
-        <p className="text-sm whitespace-pre-wrap">
-          {ticket.description || <span className="text-muted-foreground">No description</span>}
-        </p>
-      )}
+      <section aria-label="Description" className="flex flex-col gap-2">
+        <h3 className="text-sm font-medium text-muted-foreground">Description</h3>
+        {canEdit && editing ? (
+          <form id={formId} onSubmit={save} className="flex flex-col gap-3">
+            <Textarea
+              aria-label="Description"
+              value={description}
+              maxLength={3000}
+              rows={6}
+              disabled={writePending}
+              onChange={(event) => setDescription(event.target.value)}
+            />
+            <div className="flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={writePending}
+                onClick={() => setEditing(false)}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" disabled={!title.trim() || writePending}>
+                {edit.isPending ? "Saving…" : "Save"}
+              </Button>
+            </div>
+          </form>
+        ) : (
+          <p className="text-sm whitespace-pre-wrap">
+            {ticket.description || <span className="text-muted-foreground">No description</span>}
+          </p>
+        )}
+      </section>
       {edit.isError && <WriteError error={edit.error} />}
+      {changeStage.isError && <WriteError error={changeStage.error} />}
       {ticket.ask && (
         <div className="rounded-lg border border-status-yellow/40 bg-status-yellow/10 p-3 text-sm">
           <p className="font-medium">Waiting on a person</p>

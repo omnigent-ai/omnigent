@@ -1,42 +1,30 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PlusIcon } from "lucide-react";
+import { useCallback, useEffect, type ReactNode } from "react";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
-import { Textarea } from "@/components/ui/textarea";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
   canEditBoard,
-  createTicket,
   factoryKeys,
   getFactorySettings,
   getReadState,
   getTicketSummary,
   listTickets,
   searchTickets,
-  writeErrorMessage,
   type FactoryStage,
   type Ticket,
 } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { PROJECT_PANEL_TICKET_PARAM, projectTicketPanelSearch } from "./projectHomeNavigation";
-import { useFactoryProject } from "./useFactoryProject";
+import { AmbiguousFactoryProjectError, useFactoryProject } from "./useFactoryProject";
 
 const SEARCH_DEBOUNCE_MS = 250;
 const NEEDS_HUMAN_LABEL = "needs-human";
@@ -91,7 +79,11 @@ export function FactoryProjectGate({
     return (
       <FactoryBoardPlaceholder composer={composer}>
         <div role="alert" className="flex flex-1 flex-col items-center gap-3 p-6">
-          <p>Couldn’t load this project’s board.</p>
+          <p>
+            {error instanceof AmbiguousFactoryProjectError
+              ? error.message
+              : "Couldn’t load this project’s board."}
+          </p>
           <Button variant="outline" size="sm" onClick={retry}>
             Try again
           </Button>
@@ -185,7 +177,6 @@ function FactoryProjectHome({
           projectId={projectId}
           projectName={projectName}
           stages={stages}
-          canEdit={canEditBoard(level)}
           searchQuery={searchQuery}
           selectedTicketId={ticketId}
           overlayClearance={overlayClearance}
@@ -216,7 +207,6 @@ function FactoryTicketBoard({
   projectId,
   projectName,
   stages,
-  canEdit,
   searchQuery,
   selectedTicketId,
   overlayClearance,
@@ -224,7 +214,6 @@ function FactoryTicketBoard({
   projectId: string;
   projectName: string;
   stages: FactoryStage[];
-  canEdit: boolean;
   searchQuery: string;
   selectedTicketId: string | null;
   overlayClearance?: string;
@@ -241,14 +230,16 @@ function FactoryTicketBoard({
     getNextPageParam: (page) => page.next_cursor,
     enabled: searchTerm !== "",
   });
-  const results = search.data?.pages.flatMap((page) => page.data) ?? [];
+  const results = (search.data?.pages.flatMap((page) => page.data) ?? []).filter((ticket) =>
+    stages.some((stage) => stage.id === ticket.stage_id),
+  );
   let searchStatus = `${results.length}${search.hasNextPage ? "+" : ""} matching tickets`;
   if (search.isPending) searchStatus = "Searching…";
   else if (search.isError) searchStatus = "Couldn’t search tickets.";
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {(canEdit || searchTerm !== "") && (
+      {searchTerm !== "" && (
         <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
           {searchTerm !== "" && (
             <p className="text-sm text-muted-foreground" aria-live="polite">
@@ -266,7 +257,6 @@ function FactoryTicketBoard({
               Try again
             </Button>
           )}
-          {canEdit && <NewTicketButton projectId={projectId} />}
         </div>
       )}
       <div
@@ -513,86 +503,5 @@ function TicketCard({
         <SessionUpdatedLabel updatedAt={ticket.updated_at} />
       </span>
     </Link>
-  );
-}
-
-function NewTicketButton({ projectId }: { projectId: string }) {
-  const [open, setOpen] = useState(false);
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const queryClient = useQueryClient();
-  const [searchParams] = useSearchParams();
-  const replaceSearchParams = useReplaceSearchParams();
-  const file = useMutation({
-    mutationFn: (draft: { title: string; description: string }) =>
-      createTicket(projectId, { title: draft.title.trim(), description: draft.description }),
-    onSuccess: (_ticket, draft) => {
-      void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
-      setTitle((current) => (current === draft.title ? "" : current));
-      setDescription((current) => (current === draft.description ? "" : current));
-    },
-  });
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!title.trim()) return;
-    file.mutate(
-      { title, description },
-      {
-        onSuccess: (ticket) => {
-          setOpen(false);
-          const next = new URLSearchParams(searchParams);
-          next.set(PROJECT_PANEL_TICKET_PARAM, ticket.id);
-          replaceSearchParams(next);
-        },
-      },
-    );
-  }
-
-  return (
-    <>
-      <Button size="sm" className="ml-auto" onClick={() => setOpen(true)}>
-        <PlusIcon /> New ticket
-      </Button>
-      <Dialog
-        open={open}
-        onOpenChange={(next) => {
-          setOpen(next);
-          if (!next) file.reset();
-        }}
-      >
-        <DialogContent>
-          <form onSubmit={submit} className="flex flex-col gap-3">
-            <DialogHeader>
-              <DialogTitle>New ticket</DialogTitle>
-            </DialogHeader>
-            <Input
-              aria-label="Title"
-              placeholder="Title"
-              value={title}
-              maxLength={160}
-              onChange={(event) => setTitle(event.target.value)}
-            />
-            <Textarea
-              aria-label="Description"
-              placeholder="Description"
-              value={description}
-              maxLength={3000}
-              rows={6}
-              onChange={(event) => setDescription(event.target.value)}
-            />
-            {file.isError && (
-              <p role="alert" className="text-sm text-destructive">
-                {writeErrorMessage(file.error)}
-              </p>
-            )}
-            <DialogFooter>
-              <Button type="submit" disabled={!title.trim() || file.isPending}>
-                {file.isPending ? "Filing…" : "File ticket"}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-    </>
   );
 }

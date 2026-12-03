@@ -500,6 +500,13 @@ the header menu), and each place is a separate entry point.
 
 ## How to get to it (user POV)
 
+- For an opted-in Factory project on a ticket-capable server, open
+  `/projects/<project-name>`. An owned project takes precedence; otherwise the
+  name must identify exactly one shared project. Select a ticket card to open
+  `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
+  Its chevron menu offers **New session**. Edit the title in place, change the
+  stage from its picker, and follow linked sessions from ticket detail.
+
 - For answering a session's waiting prompt from a space, with the `spaces` feature on, make a
   space from the **Where was I** template, run a scan, and press **Show live status**; choose
   **Allow** when it asks to see your sessions. A session card whose session waits for you
@@ -1073,6 +1080,13 @@ recent sessions. Continue pressing Tab (or Shift+Tab) to cycle, release Control
 to switch, or press Escape to cancel.
 
 ## Driving it with the repro environment
+
+For the Factory board's gates, draft retention, ticket creation/search/detail and
+linked-session navigation, the focused non-browser contract is
+`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx`.
+This command needs no running server. The board requires runtime
+`factory_available` and an opted-in project. UI-only
+feature overrides cannot enable unavailable ticket routes.
 
 Preconditions: a running instance (`verify-env start`, then `verify-env
 doctor`), the built web UI, and at least one session (the `seeded_session`

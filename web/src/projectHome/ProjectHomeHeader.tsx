@@ -32,7 +32,8 @@ import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
 import { SessionMenuHeader } from "@/shell/SessionMenuHeader";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { projectHomePath } from "./projectHomeNavigation";
-import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
+import { useFactoryProject } from "./useFactoryProject";
+import { FactoryProjectActions } from "./FactoryProjectActions";
 
 interface ProjectComposerState {
   open: boolean;
@@ -92,11 +93,26 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
 /** The header's right-hand actions; phones add the project actions as the session page's icon buttons. */
 export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
-  const factoryFeature = useFactoryFeature();
+  const navigate = useNavigate();
+  const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
+  const { projectId, pending, error, canEdit } = useFactoryProject(projectName);
+  let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
+  if (pending || error) searchLabel = "Search project";
   return (
     <>
-      {factoryFeature ? <FactoryBoardSearch projectName={projectName} /> : <ProjectBoardSearch />}
-      <ProjectNewSessionButton projectName={projectName} />
+      <ProjectBoardSearch label={searchLabel} />
+      {projectId !== null && canEdit ? (
+        <FactoryProjectActions
+          key={projectId}
+          projectId={projectId}
+          onNewSession={() => {
+            if (isMobile) void navigate(`/?project=${encodeURIComponent(projectName)}`);
+            else setComposerOpen(true);
+          }}
+        />
+      ) : (
+        <ProjectNewSessionButton projectName={projectName} />
+      )}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
     </>
   );
@@ -206,13 +222,6 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
       {dialogs}
     </div>
   );
-}
-
-/** A Factory project's board search finds its tickets. */
-function FactoryBoardSearch({ projectName }: { projectName: string }) {
-  const { projectId, pending, error } = useFactoryProject(projectName);
-  if (pending || error) return <ProjectBoardSearch label="Search project" />;
-  return <ProjectBoardSearch label={projectId !== null ? "Search tickets" : "Filter sessions"} />;
 }
 
 /** Filters the board to matching cards. Desktop only; the phone header has no room. */

@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -120,16 +121,18 @@ describe("ProjectHomeTitle", () => {
   it("hides the title and moves the project actions beside New session on phones", () => {
     mocks.isMobile = true;
     render(
-      <MemoryRouter initialEntries={["/projects/Payments"]}>
-        <TooltipProvider>
-          <header>
-            <ProjectHomeTitle projectName="Payments" />
-          </header>
-          <nav aria-label="Header actions">
-            <ProjectHomeHeaderActions projectName="Payments" />
-          </nav>
-        </TooltipProvider>
-      </MemoryRouter>,
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={["/projects/Payments"]}>
+          <TooltipProvider>
+            <header>
+              <ProjectHomeTitle projectName="Payments" />
+            </header>
+            <nav aria-label="Header actions">
+              <ProjectHomeHeaderActions projectName="Payments" />
+            </nav>
+          </TooltipProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
     );
     expect(screen.getByRole("heading", { name: "Payments" })).toHaveClass("sr-only");
     expect(screen.getByRole("banner").querySelectorAll("button")).toHaveLength(0);
@@ -185,22 +188,47 @@ describe("ProjectNewSessionButton", () => {
   });
 });
 
+it("keeps search focus and text when server capabilities finish loading", async () => {
+  const client = new QueryClient();
+  function Header({ loading }: { loading: boolean }) {
+    return (
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider info={loading ? "loading" : FALLBACK_SERVER_INFO}>
+          <MemoryRouter>
+            <ProjectHomeHeaderActions projectName="Payments" />
+          </MemoryRouter>
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    );
+  }
+  const view = render(<Header loading />);
+  const search = screen.getByRole("searchbox", { name: "Search project" });
+  search.focus();
+  fireEvent.change(search, { target: { value: "draft filter" } });
+  view.rerender(<Header loading={false} />);
+  expect(screen.getByRole("searchbox", { name: "Filter sessions" })).toBe(search);
+  expect(search).toHaveFocus();
+  expect(search).toHaveValue("draft filter");
+});
+
 describe("the project's ⌘K commands", () => {
   function renderTitle(flag: boolean) {
     const info = { ...FALLBACK_SERVER_INFO, features: { quick_pick_palette: flag } };
     render(
-      <CapabilitiesProvider info={info}>
-        <MemoryRouter initialEntries={["/projects/Payments"]}>
-          <TooltipProvider>
-            {mocks.isMobile ? (
-              <ProjectHomeHeaderActions projectName="Payments" />
-            ) : (
-              <ProjectHomeTitle projectName="Payments" />
-            )}
-          </TooltipProvider>
-          <LocationProbe />
-        </MemoryRouter>
-      </CapabilitiesProvider>,
+      <QueryClientProvider client={new QueryClient()}>
+        <CapabilitiesProvider info={info}>
+          <MemoryRouter initialEntries={["/projects/Payments"]}>
+            <TooltipProvider>
+              {mocks.isMobile ? (
+                <ProjectHomeHeaderActions projectName="Payments" />
+              ) : (
+                <ProjectHomeTitle projectName="Payments" />
+              )}
+            </TooltipProvider>
+            <LocationProbe />
+          </MemoryRouter>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
     );
   }
   const commands = () =>
