@@ -23,12 +23,13 @@ from omnigent.entities import Conversation
 from omnigent.factory.beta import tools as beta_tools
 from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_hooks
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_EDIT, UnifiedAuthProvider
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
@@ -379,6 +380,49 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
                 )
                 assert session_hooks.flush_session_hooks()
             assert statements == []
+            assert events == []
+
+            class OwnerFlags(FeatureFlags):
+                def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+                    return (
+                        user_id == ALICE
+                        if feature is Feature.FACTORY
+                        else super().enabled_for(feature, user_id)
+                    )
+
+            app.state.feature_flags = OwnerFlags()
+            peer = "peer@example.com"
+            shared = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+            assert shared is not None
+            SqlProjectShareProvider(db_uri).grant(shared, peer, LEVEL_EDIT, actor=ALICE)
+            peer_session = (await create_test_agent(client, user=peer))["_session_id"]
+            conversations.set_conversation_project(peer_session, project)
+            peer_conversation = conversations.get_conversation(peer_session)
+            assert peer_conversation is not None
+            assert not app.state.factory.enabled_for(peer)
+            _record_daily_cost(peer_conversation, 0.25, conversations)
+            await session_hooks.notify_stored_turn_end(
+                peer_session,
+                "completed",
+                conversations,
+                owner_id=peer,
+                before_position=peer_conversation.next_position,
+            )
+            assert session_hooks.flush_session_hooks()
+            cost, turn = events
+            assert (cost.conversation.id, cost.owner_id) == (peer_session, peer)
+            assert (turn.conversation.id, turn.owner_id) == (peer_session, peer)
+            events.clear()
+            settings.update(project, actor_user_id=ALICE, changes={"enabled": False})
+            _record_daily_cost(peer_conversation, 0.25, conversations)
+            await session_hooks.notify_stored_turn_end(
+                peer_session,
+                "completed",
+                conversations,
+                owner_id=peer,
+                before_position=peer_conversation.next_position,
+            )
+            assert session_hooks.flush_session_hooks()
             assert events == []
         finally:
             app.state.factory.close()
