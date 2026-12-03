@@ -77,6 +77,8 @@ const {
   fetchProjectSessionIdsMock,
   conversationsRef,
   pinnedIdsRef,
+  pinnedQueryStateRef,
+  refetchPinsSpy,
   projectSessionsMock,
   projectSessionsLoadingRef,
   projectSessionsNextPage,
@@ -107,6 +109,8 @@ const {
   // key, which the one-time migration clears on mount) so a seeded pin survives
   // the first render. `seedPins` sets it; the toggle mock mutates it.
   pinnedIdsRef: { current: [] as string[] },
+  pinnedQueryStateRef: { current: "loaded" as "loaded" | "loading" | "failed" },
+  refetchPinsSpy: vi.fn(),
   // Per-project override: when a test sets projectSessionsMock[name], the folder
   // serves exactly those rows instead of deriving from the global list — used to
   // prove a folder fetches its members independently of the global window.
@@ -145,6 +149,13 @@ vi.mock("@/hooks/useConversations", async () => {
   return {
     ...conversationHooksMock(),
     usePinnedConversations: () => {
+      if (pinnedQueryStateRef.current !== "loaded")
+        return {
+          data: undefined,
+          isSuccess: false,
+          isError: pinnedQueryStateRef.current === "failed",
+          refetch: refetchPinsSpy,
+        };
       const idSet = new Set(pinnedIdsRef.current);
       return {
         data: {
@@ -391,6 +402,8 @@ beforeEach(() => {
   projectSessionsLoadingRef.current = false;
   projectSessionsNextPage.current = {};
   pinnedIdsRef.current = [];
+  pinnedQueryStateRef.current = "loaded";
+  refetchPinsSpy.mockReset();
   // Default to a multi-user server so the tab-based tests see the tabs.
   isServerLocalMock.mockReturnValue(false);
   // The bound session's startup signal (send in flight / PTY pending) feeds
@@ -3220,6 +3233,39 @@ describe("Sidebar project sections", () => {
     expect(within(projectSection).queryByText("conv_pinned")).toBeNull();
     expect(within(projectSection).queryByText("conv_peer")).toBeNull();
   });
+
+  it.each(["loading", "failed"] as const)(
+    "keeps labelled pins in their usual sections while the pinned list is %s",
+    (state) => {
+      // Loaded rows carry pin labels for only some pins, so they must not form a partial Pinned list.
+      projectsMock.push("Alpha");
+      const pinLabel = { [PINNED_LABEL_KEY]: "1" };
+      mockConversations([
+        conv("conv_pinned", "Claude Code", { labels: pinLabel }),
+        conv("conv_filed_pin", "Claude Code", { labels: { ...pinLabel, omni_project: "Alpha" } }),
+      ]);
+      pinnedQueryStateRef.current = state;
+      renderSidebar();
+
+      const sessions = screen.getByText("Sessions").closest("section")!;
+      expect(within(sessions).getByText("conv_pinned")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /^Alpha/ }));
+      const folder = screen.getByText("Alpha").closest("section")!;
+      expect(within(folder).getByText("conv_filed_pin")).toBeInTheDocument();
+
+      if (state === "loading") {
+        expect(screen.queryByText("Pinned")).toBeNull();
+        return;
+      }
+      const pinned = screen.getByText("Pinned").closest("section")!;
+      expect(within(pinned).queryAllByRole("link")).toHaveLength(0);
+      expect(within(pinned).getByRole("status")).toHaveTextContent(
+        "Pinned sessions could not be loaded.",
+      );
+      fireEvent.click(within(pinned).getByRole("button", { name: "Retry" }));
+      expect(refetchPinsSpy).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("does not render a project section when useProjects returns nothing", () => {
     // A session with a stale project label but no matching project entry stays

@@ -640,3 +640,114 @@ def test_admin_identity_resolves_after_shared_sessions_and_pins(
     expect(page.get_by_text("Owned admin pin", exact=True)).to_be_visible()
     page.wait_for_load_state("networkidle")
     assert len(list_requests) == before_identity
+
+
+_RECORD_PINNED_SECTION = """
+window.__pinnedSectionStates = [];
+new MutationObserver(() => {
+  const section = [...document.querySelectorAll("section")].find((candidate) =>
+    candidate.querySelector("h2")?.textContent.trim().startsWith("Pinned"),
+  );
+  const links = section ? [...section.querySelectorAll('a[href^="/c/"]')] : [];
+  const ids = links.map((link) => link.getAttribute("href").slice(3));
+  const state = ids.join(",");
+  if (window.__pinnedSectionStates.at(-1) !== state) window.__pinnedSectionStates.push(state);
+}).observe(document, { childList: true, subtree: true });
+"""
+
+
+@pytest.mark.parametrize("pins_unavailable", [False, True], ids=["slow-pins", "pins-503"])
+def test_pinned_section_never_lists_part_of_the_pins(
+    page: Page, request: pytest.FixtureRequest, pins_unavailable: bool
+) -> None:
+    base_url = request.config.getoption("--ui-base-url") or request.getfixturevalue("live_server")
+
+    def row(number: int, title: str, labels: dict[str, str]) -> dict[str, object]:
+        return {
+            "id": f"{number:032x}",
+            "object": "conversation",
+            "title": title,
+            "labels": labels,
+            "owner": "local",
+            "permission_level": 4,
+            "created_at": 1,
+        }
+
+    pins = [row(n, f"Pinned {n:02d}", {"omnigent.pinned": str(1_000 + n)}) for n in range(1, 13)]
+    others = [row(100 + n, f"Recent {n:02d}", {}) for n in range(1, 41)]
+    recently_active = [pins[1], pins[4], pins[8]]
+    by_recency = [
+        recently_active[0],
+        *others[:5],
+        recently_active[1],
+        *others[5:15],
+        recently_active[2],
+        *others[15:],
+        *(pin for pin in pins if pin not in recently_active),
+    ]
+    for index, session in enumerate(by_recency):
+        session["updated_at"] = 10_000 - index
+    pins_ready = False
+    held: list[Route] = []
+    failed_pin_requests = 0
+
+    def respond(route: Route) -> None:
+        params = parse_qs(urlparse(route.request.url).query)
+        has_more = False
+        if params.get("visibility") == ["shared"] and "pinned" not in params:
+            rows: list[dict[str, object]] = []
+        elif "pinned" in params:
+            rows = pins if params.get("visibility") == ["mine"] else []
+        else:
+            ids = [session["id"] for session in by_recency]
+            start = ids.index(params["after"][0]) + 1 if "after" in params else 0
+            rows = by_recency[start : start + int(params.get("limit", ["30"])[0])]
+            has_more = start + len(rows) < len(by_recency)
+        route.fulfill(
+            json={
+                "data": rows,
+                "has_more": has_more,
+                "first_id": rows[0]["id"] if rows else None,
+                "last_id": rows[-1]["id"] if rows else None,
+            }
+        )
+
+    def sessions(route: Route) -> None:
+        nonlocal failed_pin_requests
+        if "pinned" in parse_qs(urlparse(route.request.url).query) and not pins_ready:
+            if pins_unavailable:
+                failed_pin_requests += 1
+                route.fulfill(status=503, body="Pins unavailable")
+            else:
+                held.append(route)
+            return
+        respond(route)
+
+    page.route_web_socket("**/v1/sessions/updates*", lambda _socket: None)
+    page.route("**/v1/sessions?*", sessions)
+    page.add_init_script(_RECORD_PINNED_SECTION)
+    page.goto(base_url, wait_until="domcontentloaded")
+    expect(page.get_by_text("Recent 01", exact=True)).to_be_visible()
+    page.wait_for_timeout(2_000)
+    pinned_links = (
+        page.locator("section")
+        .filter(has=page.get_by_role("button", name="Pinned", exact=True))
+        .locator('a[href^="/c/"]')
+    )
+    if pins_unavailable:
+        assert failed_pin_requests > 0
+    else:
+        assert held
+        pins_ready = True
+        for route in held:
+            respond(route)
+        expect(pinned_links).to_have_count(len(pins))
+
+    pin_ids = {pin["id"] for pin in pins}
+    titles = {session["id"]: session["title"] for session in by_recency}
+    partial_states = [
+        [titles[session_id] for session_id in state.split(",")]
+        for state in page.evaluate("window.__pinnedSectionStates")
+        if state and set(state.split(",")) != pin_ids
+    ]
+    assert not partial_states, f"Pinned section listed only some of the 12 pins: {partial_states}"

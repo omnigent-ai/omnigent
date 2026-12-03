@@ -2032,7 +2032,14 @@ function ProjectFolder({
     visibleCount: number,
   ) => void;
 }) {
-  const { registerFolder, sortBy, customOrder, applyLocalResolutions } = useSidebarData();
+  const {
+    registerFolder,
+    sortBy,
+    customOrder,
+    applyLocalResolutions,
+    pinned: pinnedQuery,
+  } = useSidebarData();
+  const pinsLoaded = pinnedQuery.data !== undefined;
   const viewerId = useViewerId();
   const query = useProjectSessions(name, expanded && !placeholder, sortBy, archived);
   const watchedRows = useMemo(
@@ -2061,7 +2068,7 @@ function ProjectFolder({
           (c) =>
             (c.archived === true) === archived &&
             sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns) &&
-            (archived || !isSessionPinned(c, pinnedSet)),
+            (archived || !(pinsLoaded && isSessionPinned(c, pinnedSet))),
         ),
         activeOverride,
         frozenSortKeys,
@@ -2074,6 +2081,7 @@ function ProjectFolder({
     windowConversations,
     applyLocalResolutions,
     pinnedSet,
+    pinsLoaded,
     activeOverride,
     frozenSortKeys,
     sortBy,
@@ -2590,7 +2598,10 @@ function ConversationList({
     loadedRows,
     sharedActive,
     splitShared,
+    pinned: pinnedQuery,
   } = useSidebarData();
+  // Window rows carry labels for only some pins, so pins are placed once the pinned list loads.
+  const pinsLoaded = pinnedQuery.data !== undefined;
   const updateView = useStableCallback((patch: Partial<SidebarViewPreferences>) => {
     // Regrouping swaps which sections (and selection scopes) exist, so leave
     // selection the way a Display switch does.
@@ -2914,9 +2925,11 @@ function ConversationList({
     // the Shared tab, a shared pin stays visible on My sessions, and the pins
     // don't vanish on the Archived tab either. (An archived session is never
     // pinned into the live sections — hence notArchived, not allWithPinned.)
-    const pinned = orderSessionFamilies(
-      orderByPinnedTimestamp(notArchived.filter((c) => isSessionPinned(c, pinnedSet))),
-    );
+    const pinned = pinsLoaded
+      ? orderSessionFamilies(
+          orderByPinnedTimestamp(notArchived.filter((c) => isSessionPinned(c, pinnedSet))),
+        )
+      : [];
     const pinnedIdSet = new Set(pinned.map((c) => c.id));
 
     // Folders use live members on All / My and archives on Archived. Filing is
@@ -3060,6 +3073,7 @@ function ConversationList({
     activeRootSessionId,
     pinnedConversations,
     pinnedSet,
+    pinsLoaded,
     activeOverride,
     frozenKeys,
     frozenStatus,
@@ -3252,7 +3266,7 @@ function ConversationList({
     for (const draft of nestedDrafts) {
       if (revealedDrafts.current.has(draft.key)) continue;
       const source = allConversations.find((row) => row.id === draft.source.id) ?? draft.source;
-      const pinned = isSessionPinned(source, pinnedSet);
+      const pinned = pinsLoaded && isSessionPinned(source, pinnedSet);
       const projectName =
         projects.find((project) => project.id !== null && project.id === source.project_id)?.name ??
         source.labels[PROJECT_LABEL_KEY];
@@ -3276,6 +3290,7 @@ function ConversationList({
     nestedDrafts,
     allConversations,
     pinnedSet,
+    pinsLoaded,
     projects,
     grouped,
     expandProject,
@@ -3757,6 +3772,15 @@ function ConversationList({
       Loading…
     </p>
   ) : undefined;
+  const pinnedStatus =
+    pinnedQuery.isError && !pinsLoaded ? (
+      <p role="status" className="px-2 py-1 text-destructive text-ui">
+        Pinned sessions could not be loaded.{" "}
+        <button type="button" onClick={() => void pinnedQuery.refetch()}>
+          Retry
+        </button>
+      </p>
+    ) : undefined;
   const showShared = activeTab === "shared";
   // The Shared section replaces Sessions on the Shared filter (release-flagged).
   const sharedListOnly = groupingUi && !grouped && showShared;
@@ -4164,7 +4188,7 @@ function ConversationList({
                 </>
               ) : (
                 <>
-                  {sections.pinned.length > 0 && (
+                  {(sections.pinned.length > 0 || pinnedStatus) && (
                     // Drop a session here to pin it — pin-precedence then floats it
                     // out of any project into this section. Active only while dragging
                     // an unpinned session; outline-only highlight.
@@ -4186,6 +4210,7 @@ function ConversationList({
                           selectedIds={selectedIds}
                           onToggleSelected={onToggleSelected}
                           onProjectAssigned={expandProject}
+                          footer={pinnedStatus}
                         />
                       </PinOrderContext.Provider>
                     </PinDropZone>
