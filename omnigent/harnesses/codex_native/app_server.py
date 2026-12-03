@@ -3973,7 +3973,7 @@ def _trust_codex_project(codex_home: Path, cwd: Path) -> None:
     project_key = str(cwd.resolve())
     project = projects.get(project_key)
     if project is None:
-        project = tomlkit.table()
+        project = tomlkit.inline_table()
         projects[project_key] = project
     project["trust_level"] = "trusted"
     config_path.write_text(tomlkit.dumps(document), encoding="utf-8")
