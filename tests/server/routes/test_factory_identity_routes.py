@@ -471,6 +471,15 @@ async def test_identity_start_inherits_project_launch_defaults(
     )
     assert explicit.body.model_override == "request-model"
 
+    project = projects.get(project_id, user_id=ALICE)
+    assert project is not None
+    projects.update(
+        project_id, user_id=ALICE, config={**project.config, "permission_mode": ["default"]}
+    )
+    refused = await client.post(_url(project_id, f"/{identity_id}/session"), headers=AS_ALICE)
+    assert refused.status_code == 400, refused.text
+    assert "permission_mode must be a string or null" in refused.json()["error"]["message"]
+
 
 async def test_the_service_rechecks_levels_for_callers_that_skip_the_routes(
     board: Any, db_uri: str

@@ -62,6 +62,9 @@ def identity_create_fields(
         fields["git"] = {"branch_name": f"worktree-{uuid.uuid4().hex[:12]}"}
         if base_branch:
             fields["git"]["base_branch"] = base_branch
-    if fields.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES:
+    mode = fields.get("permission_mode")
+    if mode is not None and not isinstance(mode, str):
+        raise _invalid("An identity session permission_mode must be a string or null")
+    if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         raise _invalid("An identity's sessions can't use a mode that skips approval")
     return fields
