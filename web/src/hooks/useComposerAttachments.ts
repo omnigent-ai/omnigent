@@ -72,6 +72,8 @@ export interface ComposerAttachmentsApi {
    * (see insertPastedText).
    */
   onPaste: (e: ComposerPasteEvent) => void;
+  /** Whether CodeMirror will attach this text paste under the current policy. */
+  isLargePasteAttachment: (data: DataTransfer) => boolean;
   clearError: () => void;
   clear: () => void;
 }
@@ -179,6 +181,16 @@ export function useComposerAttachments({
     [addFiles],
   );
 
+  const acceptedLargePaste = useCallback((data: DataTransfer): File | null => {
+    const file = largePasteAsFile(data, filesRef.current.map(attachmentFilename));
+    return file && validateAttachments([file], policyRef.current).errors.length === 0 ? file : null;
+  }, []);
+  const isLargePasteAttachment = useCallback(
+    (data: DataTransfer) =>
+      onPasteChipsRef.current !== undefined && acceptedLargePaste(data) !== null,
+    [acceptedLargePaste],
+  );
+
   const onPaste = useCallback(
     (e: ComposerPasteEvent) => {
       // Chips need the editor that is mounted: a paste into a textarea still rendered during a
@@ -188,14 +200,8 @@ export function useComposerAttachments({
       if (pasted.length === 0) {
         // A large text the file policy rejects stays inline, so the text is never lost.
         // A large paste the tray takes must not repeat a file name already there.
-        const largeText = insertChips
-          ? largePasteAsFile(e.clipboardData, filesRef.current.map(attachmentFilename))
-          : null;
-        if (
-          insertChips === undefined ||
-          largeText === null ||
-          validateAttachments([largeText], policyRef.current).errors.length > 0
-        ) {
+        const largeText = insertChips ? acceptedLargePaste(e.clipboardData) : null;
+        if (insertChips === undefined || largeText === null) {
           insertPastedText(e);
           return;
         }
@@ -215,7 +221,7 @@ export function useComposerAttachments({
       }
       addFiles(pasted);
     },
-    [addFiles, insertChipsAndAttach],
+    [addFiles, insertChipsAndAttach, acceptedLargePaste],
   );
 
   const clearError = useCallback(() => setAttachmentError(null), []);
@@ -236,6 +242,7 @@ export function useComposerAttachments({
     replaceFiles,
     restoreFiles,
     onPaste,
+    isLargePasteAttachment,
     clearError,
     clear,
   };

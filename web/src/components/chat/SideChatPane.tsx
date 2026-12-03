@@ -1243,6 +1243,9 @@ function SideChatComposer({
     attachMention,
     openMentionDir,
     attachSession,
+    mentionTokens,
+    clipboardMentions,
+    noteTextChange: noteMentionTextChange,
     handleKeyDown: handleMentionKeyDown,
     handleTokenBackspace,
     dismiss: dismissMention,
@@ -1255,6 +1258,9 @@ function SideChatComposer({
     setText,
     textareaRef,
     isMobile,
+    fileMentionsEnabled,
+    sessionMentionsEnabled: gridCell,
+    hasReplyQuotes: quotes.length > 0,
     tags: gridCell
       ? {
           mentions: sessionMentions ?? NO_TAGGED_MENTIONS,
@@ -1351,7 +1357,7 @@ function SideChatComposer({
     classifyValue: gridCell
       ? buildOutgoingMessage({ quotes, text }, outgoingText, sendContext).text
       : serializeReplyDraft({ quotes, text: outgoingText }),
-    // Tagged mentions aren't painted as pills here.
+    // The textarea mirror stays plain; CodeMirror receives the grid tokens below.
     mentionTokens: [],
     textareaRef: tailTextareaRef,
     textareaNode: tailTextareaNode,
@@ -1587,6 +1593,7 @@ function SideChatComposer({
           ref: bindTailTextarea,
           value: text,
           onChange: (event) => {
+            noteMentionTextChange(event);
             if (commandNotice !== null) setCommandNotice(null);
             slashCompletion.onSelectionChange(event.currentTarget);
             setText(event.currentTarget.value);
@@ -1617,6 +1624,8 @@ function SideChatComposer({
           onKeyDown: handleKeyDown,
           onPaste,
           ...highlight.input,
+          mentionTokens: quotes.length === 0 ? mentionTokens : [],
+          clipboardMentions,
           className: cn(quotes.length && "max-h-none overflow-y-hidden", highlight.input.className),
         }}
         slots={{

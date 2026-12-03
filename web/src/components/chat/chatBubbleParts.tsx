@@ -84,6 +84,7 @@ import {
 } from "@/components/composer/composerHighlight";
 import { readableSentText, replaceSentMentions } from "@/lib/composerMentions";
 import { mentionPillMarkdown } from "@/lib/mentionPills";
+import { copySelectedTranscriptChip } from "@/lib/composerMentionClipboard";
 import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
 import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
 import {
@@ -1425,6 +1426,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
             {(text || fileChips.length > 0) && (
               <MessageContent
                 data-testid="user-message-content"
+                onCopy={copySelectedTranscriptChip}
                 className={flashing ? "animate-message-highlight" : undefined}
                 // Another contributor's bubble takes their avatar color at low
                 // alpha instead of the default bg-muted.

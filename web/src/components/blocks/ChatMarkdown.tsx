@@ -60,6 +60,7 @@ import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { cn } from "@/lib/utils";
 import { parseMentionPillTitle } from "@/lib/mentionPills";
+import { mentionMarkerFor, sessionMentionMarker } from "@/lib/composerMentions";
 import {
   useFileViewer,
   useFileViewerConversationId,
@@ -808,19 +809,24 @@ function FileMentionPill({
   path,
   isDir,
   lineSpan,
+  marker,
   children,
 }: {
   path: string;
   isDir: boolean;
   lineSpan?: string;
+  marker?: string;
   children: React.ReactNode;
 }) {
   const { open } = useWorkspaceFileOpener(path, true);
   const Icon = isDir ? FolderIcon : FileTextIcon;
+  const mentionPath = `${path}${isDir ? "/" : ""}${lineSpan ? `:${lineSpan}` : ""}`;
   return (
     <button
       type="button"
       data-testid="mention-pill"
+      data-omnigent-mention={marker ?? mentionMarkerFor(null, mentionPath)}
+      data-omnigent-token={`@${mentionPath}`}
       className={MENTION_PILL_CLASS}
       // Disabled until the existence check says how to open the path.
       aria-disabled={open ? undefined : true}
@@ -843,19 +849,25 @@ function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) 
   if (!target) return <WorkspaceFileLink {...props} />;
   if (target.kind === "file") {
     return (
-      <FileMentionPill path={target.path} isDir={target.isDir} lineSpan={target.lineSpan}>
+      <FileMentionPill
+        path={target.path}
+        isDir={target.isDir}
+        lineSpan={target.lineSpan}
+        marker={target.marker}
+      >
         {props.children}
       </FileMentionPill>
     );
   }
   return (
-    <SessionMentionPill id={target.id} isSubagent={target.isSubagent}>
+    <SessionMentionPill id={target.id} isSubagent={target.isSubagent} mentionTitle={target.title}>
       {props.children}
     </SessionMentionPill>
   );
 }
 
 interface SessionMentionPillProps {
+  mentionTitle?: string;
   id: string;
   isSubagent: boolean;
   children: React.ReactNode;
@@ -873,6 +885,14 @@ export function SessionMentionPill(props: SessionMentionPillProps) {
   );
 }
 
+function sessionMentionAttributes({ id, isSubagent, mentionTitle }: SessionMentionPillProps) {
+  if (mentionTitle === undefined) return {};
+  return {
+    "data-omnigent-mention": sessionMentionMarker({ id, title: mentionTitle, isSubagent }),
+    "data-omnigent-token": `@${mentionTitle}`,
+  };
+}
+
 // The routing seam's Link rebases the href under an embed's mount, routes plain
 // clicks in-app and leaves modified clicks (new tab) to the browser.
 function RoutedSessionMentionPill({
@@ -880,10 +900,12 @@ function RoutedSessionMentionPill({
   isSubagent,
   children,
   className,
+  mentionTitle,
 }: SessionMentionPillProps) {
   return (
     <Link
       to={`/c/${encodeURIComponent(id)}`}
+      {...sessionMentionAttributes({ id, isSubagent, mentionTitle, children })}
       data-testid="mention-pill"
       className={cn(MENTION_PILL_CLASS, className)}
       title={isSubagent ? "Subagent" : "Session"}
@@ -894,9 +916,16 @@ function RoutedSessionMentionPill({
   );
 }
 
-function SessionPillLink({ id, isSubagent, children, className }: SessionMentionPillProps) {
+function SessionPillLink({
+  id,
+  isSubagent,
+  children,
+  className,
+  mentionTitle,
+}: SessionMentionPillProps) {
   return (
     <a
+      {...sessionMentionAttributes({ id, isSubagent, mentionTitle, children })}
       data-testid="mention-pill"
       href={withBasePath(`/c/${encodeURIComponent(id)}`)}
       className={cn(MENTION_PILL_CLASS, className)}

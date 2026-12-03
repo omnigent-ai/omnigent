@@ -403,7 +403,7 @@ export function withSessionMentionHint(text: string, tagsSessions: boolean): str
 /** A mention found in a sent message. */
 export type SentMention =
   | { kind: "session"; id: string; title: string; isSubagent: boolean }
-  | { kind: "file"; path: string };
+  | { kind: "file"; path: string; marker?: string };
 
 // An absolute filesystem path (POSIX, Windows drive or UNC). Composer file
 // mentions are workspace-relative, so an absolute marker is a native executor's
@@ -470,10 +470,12 @@ export function replaceSentMentions(
       : withoutHint.replace(SENT_SESSION_RE, (_m, title: string, id: string, sub: string) =>
           render({ kind: "session", id, title, isSubagent: sub === "yes" }),
         );
-  return withSessions.replace(SENT_ATTACHED_RE, (_m, raw: string, trail: string) => {
+  return withSessions.replace(SENT_ATTACHED_RE, (match, raw: string, trail: string) => {
     const path = raw.trim();
     if (!path || isAbsolutePath(path)) return "";
-    return render({ kind: "file", path }) + trail;
+    return (
+      render({ kind: "file", path, marker: match.slice(0, match.length - trail.length) }) + trail
+    );
   });
 }
 
@@ -635,11 +637,21 @@ export function tagTokensOf(tags: LiveMentions | undefined): string[] {
 export function mergeTaggedDrafts(
   first: TaggedMentions | undefined,
   second: { text: string; mentions?: TaggedMentions },
+  reservedTokens: readonly string[] = [],
 ): { text: string; mentions: TaggedMentions | undefined } {
-  if (!second.mentions) return { text: second.text, mentions: first };
+  if (!second.mentions) {
+    return {
+      text: second.text,
+      mentions: first && { files: first.files, sessions: first.sessions },
+    };
+  }
   const files = [...(first?.files ?? [])];
   const sessions = [...(first?.sessions ?? [])];
-  const taken = [...files.map(fileMentionToken), ...sessions.map(sessionTokenOf)];
+  const taken = [
+    ...files.map(fileMentionToken),
+    ...sessions.map(sessionTokenOf),
+    ...reservedTokens,
+  ];
   const secondTokens = [
     ...second.mentions.files.map(fileMentionToken),
     ...second.mentions.sessions.map(sessionTokenOf),
@@ -673,9 +685,9 @@ export function mergeTaggedDrafts(
     sessions.push({ ...session, token: next });
     claim(token, next);
   }
-  // Scan every token of ``second`` so a longer one is never split by a shorter rename.
+  // Scan both namespaces so a longer token is never split by a shorter rename.
   let text = second.text;
-  for (const range of findMentionTokens(text, secondTokens).reverse()) {
+  for (const range of findMentionTokens(text, [...secondTokens, ...taken]).reverse()) {
     const next = renamed.get(range.token);
     if (next !== undefined) text = text.slice(0, range.start) + next + text.slice(range.end);
   }

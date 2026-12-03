@@ -177,6 +177,8 @@ import { insertComposerText } from "@/lib/composerText";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { ATTACHMENT_SIZE_LIMITS_MB } from "@/lib/attachments";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { BubbleView } from "@/components/chat/chatBubbleParts";
 
 function composerProps(overrides: Partial<Parameters<typeof Composer>[0]> = {}) {
   return {
@@ -1108,6 +1110,169 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     cleanup();
     resetCodeMirrorComposerLoadForTests();
     vi.restoreAllMocks();
+  });
+
+  it("restores transcript pills and sends their original markers", async () => {
+    const onSend = vi.fn();
+    const marker = '[Session: "Planning session" id=s_one subagent=yes]';
+    renderWithTooltips(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <QueryClientProvider client={new QueryClient()}>
+          <BubbleView
+            bubble={{
+              kind: "user",
+              itemId: "source",
+              content: [
+                {
+                  type: "input_text",
+                  text: `Ask ${marker} about [Attached: src/a.ts].\n\n${SESSION_MENTION_HINT}`,
+                },
+              ],
+            }}
+            isLastAssistant={false}
+          />
+          <Composer {...composerProps({ onSend })} />
+        </QueryClientProvider>
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
+    );
+    const paragraph = screen.getByTestId("user-message-content").querySelector("p")!;
+    const range = document.createRange();
+    range.selectNodeContents(paragraph);
+    const copy = document.createElement("div");
+    copy.append(range.cloneContents());
+    const values: Record<string, string> = {
+      "text/plain": range.toString(),
+      "text/html": copy.innerHTML,
+    };
+    const editor = screen.getByLabelText("Message the agent");
+    fireEvent.paste(editor, {
+      clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
+    });
+    expect(tokens()).toEqual(["@Planning session", "@src/a.ts"]);
+    fireEvent.submit(editor.closest("form")!);
+    expect(onSend).toHaveBeenCalledWith(
+      `Ask ${marker} about [Attached: src/a.ts].\n\n${SESSION_MENTION_HINT}`,
+      undefined,
+    );
+  });
+
+  it("pastes mention labels without tags into a reply-quote draft", async () => {
+    const onSend = vi.fn();
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    renderWithTooltips(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <Composer {...composerProps({ onSend })} ref={ref} />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
+    );
+    act(() => ref.current?.appendReplyQuote("Quoted text"));
+    const editor = screen.getByLabelText("Message the agent");
+    const values: Record<string, string> = {
+      "text/plain": "@Plan",
+      "text/html":
+        '<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>',
+    };
+    fireEvent.paste(editor, {
+      clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
+    });
+    expect(tokens()).toEqual([]);
+    fireEvent.submit(editor.closest("form")!);
+    expect(onSend).toHaveBeenCalledOnce();
+    expect(onSend.mock.calls[0][0]).toContain("@Plan");
+    expect(onSend.mock.calls[0][0]).not.toContain("[Session:");
+  });
+
+  it("keeps rich clipboard paste plain when the CodeMirror flag is off", () => {
+    const onSend = vi.fn();
+    renderWithTooltips(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { chat_composer_codemirror: false } }}
+      >
+        <Composer {...composerProps({ onSend })} />
+      </CapabilitiesProvider>,
+    );
+    const values: Record<string, string> = {
+      "text/plain": "@Plan",
+      "text/html":
+        '<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>',
+    };
+    const input = textarea();
+    fireEvent.paste(input, {
+      clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
+    });
+    expect(input.value).toBe("@Plan");
+    fireEvent.submit(input.closest("form")!);
+    expect(onSend).toHaveBeenCalledWith("@Plan", undefined);
+  });
+
+  it("cuts and pastes a file chip before sending", async () => {
+    const onSend = vi.fn();
+    renderWithTooltips(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <Composer {...composerProps({ onSend })} />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
+    );
+    const editor = screen.getByLabelText("Message the agent");
+    const target = composerTargetOf(editor)!;
+    act(() => {
+      insertComposerText(target, "Review @");
+    });
+    fireEvent.click(screen.getByTitle("Attach readme.md"));
+    const values: Record<string, string> = {};
+    const clipboardData = {
+      items: [],
+      getData: (mimeType: string) => values[mimeType] ?? "",
+      setData: (mimeType: string, value: string) => {
+        values[mimeType] = value;
+      },
+    };
+    try {
+      act(() => {
+        target.focus();
+        target.setSelectionRange(7, 17);
+      });
+      fireEvent.cut(editor, { clipboardData });
+      expect(target.value).toBe("Review  ");
+      act(() => {
+        target.setSelectionRange(7, 7);
+      });
+      fireEvent.paste(editor, { clipboardData });
+      expect(tokens()).toEqual(["@readme.md"]);
+      fireEvent.submit(editor.closest("form")!);
+      expect(onSend).toHaveBeenCalledWith("Review [Attached: readme.md]", undefined);
+    } finally {
+      document.getSelection()?.removeAllRanges();
+    }
+  });
+
+  it("keeps a rich large paste on the existing file-attachment path", async () => {
+    renderWithTooltips(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <Composer {...composerProps()} />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
+    );
+    const editor = screen.getByLabelText("Message the agent");
+    const text = "x".repeat(4000) + " @Plan";
+    const values: Record<string, string> = {
+      "text/plain": text,
+      "text/html": `${"x".repeat(4000)} <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
+    };
+    fireEvent.paste(editor, {
+      clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
+    });
+    expect(composerTargetOf(editor)?.value).toBe("@pasted-text.txt ");
+    expect(screen.getByRole("button", { name: "Remove pasted-text.txt" })).toBeInTheDocument();
   });
 
   it("shows an attached file as a pill inside the editor", async () => {

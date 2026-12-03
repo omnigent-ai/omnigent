@@ -2825,6 +2825,7 @@ function NewChatLandingContent({
     removeFile,
     restoreFiles,
     onPaste,
+    isLargePasteAttachment,
     clearError,
   } = useComposerAttachments({
     initialFiles: handoff?.files ?? restoredDraft?.files ?? [],
@@ -5722,6 +5723,7 @@ function NewChatLandingContent({
     mentionedAttachments,
     dechipFile,
     mentionTokens,
+    clipboardMentions,
     ownedChipTokens,
     resetMentions,
     noteTextChange: noteMentionTextChange,
@@ -5736,6 +5738,9 @@ function NewChatLandingContent({
     text: message,
     setText: setMessage,
     textareaRef,
+    fileMentionsEnabled: mentionEnabled,
+    sessionMentionsEnabled: true,
+    isLargePasteAttachment,
     initialMentions:
       restoresDraftText || appendsToRestoredDraft ? restoredDraft?.mentions : undefined,
   });
@@ -7740,6 +7745,7 @@ function NewChatLandingContent({
                 value: message,
                 ...highlight.input,
                 mentionTokens,
+                clipboardMentions,
                 onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
                 onChange: (e) => {
                   noteMentionTextChange(e);

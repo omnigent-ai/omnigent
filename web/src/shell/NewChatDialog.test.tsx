@@ -14224,6 +14224,47 @@ describe("New Chat composer engine", () => {
     );
   });
 
+  it("pastes and sends a session chip from New Chat", async () => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    renderLanding({
+      features: {
+        harness_install: false,
+        codex_plan_at_launch: true,
+        chat_composer_codemirror: true,
+      },
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-input")).toHaveClass("cm-content"),
+    );
+    const editor = screen.getByTestId("new-chat-landing-input");
+    const values: Record<string, string> = {
+      "text/plain": "Ask @Plan",
+      "text/html":
+        'Ask <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>',
+    };
+    fireEvent.paste(editor, {
+      clipboardData: { items: [], getData: (type: string) => values[type] ?? "" },
+    });
+    expect(editor.querySelector('[data-testid="composer-mention-token"]')).toHaveTextContent(
+      "@Plan",
+    );
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() =>
+      expect(setPendingInitialPromptMock).toHaveBeenCalledWith(
+        "conv_new",
+        expect.objectContaining({
+          text: expect.stringMatching(
+            /^Ask \[Session: "Plan" id=s_one subagent=no\]\n\n\[Tagged sessions:/,
+          ),
+        }),
+      ),
+    );
+  });
+
   it("keeps the textarea-only mirror class off the editor once a session is tagged", async () => {
     resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
     mockAgents([

@@ -47,6 +47,8 @@ import {
   stripQuoteMarks,
 } from "@/lib/replyDraftDocument";
 import { cn } from "@/lib/utils";
+import { clipboardFiles } from "@/lib/attachments";
+import { copyMentionSelection, readMentionClipboard } from "@/lib/composerMentionClipboard";
 
 import type {
   ComposerEditorSurface,
@@ -764,6 +766,29 @@ function CodeMirrorComposer({
     if (!host) return;
     const event = (): ComposerInputEvent => ({ currentTarget: surfaceRef.current! });
     const initial = latest.current;
+    const copyOrCut = (clipboardEvent: ClipboardEvent, editor: EditorView): boolean => {
+      const clipboard = clipboardEvent.clipboardData;
+      const mentions = latest.current.clipboardMentions?.mentions;
+      const { from, to } = editor.state.selection.main;
+      const selection = editor.contentDOM.ownerDocument.getSelection();
+      if (
+        !clipboard ||
+        !mentions ||
+        from === to ||
+        editor.state.readOnly ||
+        !selection?.anchorNode ||
+        !selection.focusNode ||
+        !editor.contentDOM.contains(selection.anchorNode) ||
+        !editor.contentDOM.contains(selection.focusNode)
+      )
+        return false;
+      if (!copyMentionSelection(clipboard, editor.state.doc.toString(), from, to, mentions))
+        return false;
+      if (clipboardEvent.type === "cut")
+        editor.dispatch({ changes: { from, to }, userEvent: "delete.cut" });
+      clipboardEvent.preventDefault();
+      return true;
+    };
     const view = new EditorView({
       parent: host,
       state: EditorState.create({
@@ -796,8 +821,25 @@ function CodeMirrorComposer({
                 latest.current.onKeyDown?.(composerEvent);
                 return keyEvent.defaultPrevented;
               },
-              paste(pasteEvent) {
+              copy: copyOrCut,
+              cut: copyOrCut,
+              paste(pasteEvent, editor) {
                 if (!pasteEvent.clipboardData) return false;
+                const clipboard = pasteEvent.clipboardData;
+                const capability = latest.current.clipboardMentions;
+                const text = clipboard.getData("text/plain");
+                if (
+                  capability &&
+                  !editor.state.readOnly &&
+                  clipboardFiles(clipboard).length === 0 &&
+                  !capability.isLargePasteAttachment?.(clipboard)
+                ) {
+                  const draft = readMentionClipboard(text, clipboard.getData("text/html"));
+                  if (draft && capability.paste(surfaceRef.current!, draft)) {
+                    pasteEvent.preventDefault();
+                    return true;
+                  }
+                }
                 latest.current.onPaste?.({
                   clipboardData: pasteEvent.clipboardData,
                   currentTarget: surfaceRef.current!,

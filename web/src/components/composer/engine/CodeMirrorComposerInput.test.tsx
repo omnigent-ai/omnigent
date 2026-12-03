@@ -894,3 +894,111 @@ describe("CodeMirrorComposerInput reply quotes", () => {
     expect(target().value).toBe(b + value);
   });
 });
+
+describe("mention clipboard events", () => {
+  const mentions = { files: [{ path: "readme.md", isDir: false }], sessions: [] };
+  const html =
+    '<span data-omnigent-token="@readme.md" data-omnigent-mention="[Attached: readme.md]">@readme.md</span>';
+  const data = (text = "@readme.md", items: unknown[] = []) => ({
+    items,
+    getData: (type: string) => (type === "text/plain" ? text : html),
+    setData: vi.fn(),
+    clearData: vi.fn(),
+  });
+  const capability = () => ({
+    mentions,
+    isLargePasteAttachment: (transfer: DataTransfer) =>
+      transfer.getData("text/plain").length >= 4000,
+    paste: vi.fn(() => true),
+  });
+
+  it.each(["copy", "cut"] as const)("exports whole chips on %s", (kind) => {
+    const clipboardMentions = capability();
+    const { content, target } = mount({
+      value: "Ask @readme.md now",
+      mentionTokens: ["@readme.md"],
+      clipboardMentions,
+    });
+    const transfer = data();
+    try {
+      act(() => {
+        target().focus();
+        target().setSelectionRange(4, 14);
+      });
+      fireEvent[kind](content, { clipboardData: transfer });
+      expect(transfer.setData).toHaveBeenCalledWith("text/plain", "@readme.md");
+      expect(transfer.setData).toHaveBeenCalledWith(
+        "text/html",
+        expect.stringContaining("[Attached: readme.md]"),
+      );
+      expect(target().value).toBe(kind === "cut" ? "Ask  now" : "Ask @readme.md now");
+      if (kind === "cut") {
+        act(() => {
+          undo(EditorView.findFromDOM(content)!);
+        });
+        expect(target().value).toBe("Ask @readme.md now");
+      }
+    } finally {
+      document.getSelection()?.removeAllRanges();
+    }
+  });
+
+  it.each(["copy", "cut"] as const)("leaves read-only %s to CodeMirror", (kind) => {
+    const transfer = data();
+    const { content, target } = mount({
+      value: "@readme.md",
+      readOnly: true,
+      clipboardMentions: capability(),
+    });
+    try {
+      act(() => {
+        target().focus();
+        target().setSelectionRange(0, 10);
+      });
+      fireEvent[kind](content, { clipboardData: transfer });
+      expect(target().value).toBe("@readme.md");
+      expect(transfer.setData).not.toHaveBeenCalledWith("text/html", expect.anything());
+    } finally {
+      document.getSelection()?.removeAllRanges();
+    }
+  });
+
+  it("leaves a chip-free cut to CodeMirror", () => {
+    const transfer = data();
+    const { content, target } = mount({ value: "plain text", clipboardMentions: capability() });
+    try {
+      act(() => {
+        target().focus();
+        target().setSelectionRange(0, 5);
+      });
+      fireEvent.cut(content, { clipboardData: transfer });
+      expect(target().value).toBe(" text");
+      expect(transfer.setData).not.toHaveBeenCalledWith("text/html", expect.anything());
+    } finally {
+      document.getSelection()?.removeAllRanges();
+    }
+  });
+
+  it.each(["file", "large"] as const)("prioritizes %s paste over mention recovery", (kind) => {
+    const clipboardMentions = capability();
+    const onPaste = vi.fn((event: ComposerPasteEvent) => event.preventDefault());
+    const { content } = mount({ onPaste, clipboardMentions });
+    const file = new File(["image"], "image.png", { type: "image/png" });
+    const transfer =
+      kind === "file"
+        ? data("@readme.md", [{ kind: "file", getAsFile: () => file }])
+        : data("x".repeat(4000));
+    fireEvent.paste(content, { clipboardData: transfer });
+    expect(onPaste).toHaveBeenCalledOnce();
+    expect(clipboardMentions.paste).not.toHaveBeenCalled();
+  });
+
+  it("recovers mentions before normal paste", () => {
+    const clipboardMentions = capability();
+    const onPaste = vi.fn();
+    const { content } = mount({ onPaste, clipboardMentions });
+    fireEvent.paste(content, { clipboardData: data() });
+    expect(clipboardMentions.paste).toHaveBeenCalledOnce();
+    expect(onPaste).not.toHaveBeenCalled();
+  });
+});

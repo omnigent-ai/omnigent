@@ -3,6 +3,8 @@
 // works the same whether the editable surface is today's <textarea> or another editor.
 
 import type { Ref } from "react";
+import type { LiveMentions } from "@/lib/composerMentions";
+import type { MentionClipboardDraft } from "@/lib/composerMentionClipboard";
 
 /**
  * An editable surface that isn't a <textarea>. It mirrors the textarea API the composer uses,
@@ -172,6 +174,12 @@ export interface ComposerInputProps {
   inputId?: string;
   /** Tagged @-mention tokens to present as one unit, such as "@README.md". */
   mentionTokens?: readonly string[];
+  /** Clipboard support owned by the mention browser; used only by CodeMirror. */
+  clipboardMentions?: {
+    mentions: LiveMentions;
+    isLargePasteAttachment?: (data: DataTransfer) => boolean;
+    paste: (target: ComposerTextTarget, draft: MentionClipboardDraft) => boolean;
+  };
   /** The value is a reply draft's document, whose quote tokens the editor shows as cards. */
   replyQuotes?: boolean;
   /** Leading command to tint, such as "/context"; a `{token, start}` pins it to an offset. */

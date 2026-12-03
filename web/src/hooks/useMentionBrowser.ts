@@ -2,6 +2,7 @@ import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "re
 import {
   historyDirectionOf,
   type ComposerInputEvent,
+  type ComposerInputProps,
   type ComposerKeyboardEvent,
   type ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
@@ -13,6 +14,7 @@ import {
   fileMentionToken,
   findMentionTokens,
   mentionTokenAtCaret,
+  mergeTaggedDrafts,
   newFileMentionToken,
   NO_SESSION_MENTIONS,
   SESSION_MENTION_CAP,
@@ -99,6 +101,11 @@ export interface MentionBrowserParams {
   text: string;
   setText: (next: string) => void;
   textareaRef: RefObject<ComposerTextTarget | null>;
+  /** Whether this surface may tag files or sessions, and whether its draft has reply quotes. */
+  fileMentionsEnabled?: boolean;
+  sessionMentionsEnabled?: boolean;
+  hasReplyQuotes?: boolean;
+  isLargePasteAttachment?: (data: DataTransfer) => boolean;
   /** On mobile, Enter inserts a newline rather than acting on the menu. */
   isMobile?: boolean;
   /** Tags restored with a saved draft, used for the first render only. */
@@ -171,6 +178,7 @@ export interface MentionBrowser {
   dechipFile: (file: File) => void;
   /** Tokens of everything tagged so far, for highlighting and Backspace. */
   mentionTokens: string[];
+  clipboardMentions: NonNullable<ComposerInputProps["clipboardMentions"]>;
   /**
    * Tag files from outside the menu (the file viewer's "Attach to agent"), reusing each one's
    * token if it is already tagged or was released; returns the tokens, in order.
@@ -214,6 +222,10 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     initialMentions,
     segments,
     tags,
+    fileMentionsEnabled = false,
+    sessionMentionsEnabled = false,
+    hasReplyQuotes = false,
+    isLargePasteAttachment,
   } = params;
   const [mentionIndex, setMentionIndex] = useState(-1);
   const [localItems, setLocalItems] = useState<MentionItem[]>(() => initialMentions?.files ?? []);
@@ -714,6 +726,74 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     return false;
   };
 
+  const clipboardMentions: MentionBrowser["clipboardMentions"] = {
+    mentions: {
+      files: mentionedItems,
+      sessions: mentionedSessions,
+      attachments: mentionedAttachments,
+    },
+    isLargePasteAttachment,
+    paste: (target, draft) => {
+      if (hasReplyQuotes) return false;
+      const owned = mergeTags(activeRef.current, releasedRef.current);
+      const activeIds = new Set(activeRef.current.sessions.map((session) => session.id));
+      const sessions = sessionMentionsEnabled
+        ? draft.mentions.sessions.filter((session) => {
+            if (activeIds.has(session.id)) return true;
+            if (activeIds.size >= SESSION_MENTION_CAP) return false;
+            activeIds.add(session.id);
+            return true;
+          })
+        : [];
+      const files = fileMentionsEnabled ? draft.mentions.files : [];
+      if (!files.length && !sessions.length) return false;
+      const allowed = new Set([...files.map(fileMentionToken), ...sessions.map(sessionTagToken)]);
+      let pastedText = draft.text;
+      for (const range of [...draft.ranges].reverse()) {
+        if (!allowed.has(range.token))
+          pastedText =
+            pastedText.slice(0, range.start) + range.original + pastedText.slice(range.end);
+      }
+      const merged = mergeTaggedDrafts(
+        owned,
+        { text: pastedText, mentions: { files, sessions } },
+        owned.attachments.map((item) => item.token),
+      );
+      const fileKeys = new Set(files.map(composerAttachmentKey));
+      const sessionIds = new Set(sessions.map((session) => session.id));
+      const restored = {
+        files: releasedRef.current.files.filter((file) =>
+          fileKeys.has(composerAttachmentKey(file)),
+        ),
+        sessions: releasedRef.current.sessions.filter((session) => sessionIds.has(session.id)),
+      };
+      const fresh = {
+        files: (merged.mentions?.files ?? []).filter(
+          (file) =>
+            !owned.files.some(
+              (item) => composerAttachmentKey(item) === composerAttachmentKey(file),
+            ),
+        ),
+        sessions: (merged.mentions?.sessions ?? []).filter(
+          (session) => !owned.sessions.some((item) => item.id === session.id),
+        ),
+      };
+      if (!insertComposerText(target, merged.text, undefined, undefined, { separateUndo: true }))
+        return false;
+      setMention(null);
+      setMentionIndex(-1);
+      reclaim(restored);
+      if (fresh.files.length) setMentionedItems((previous) => [...previous, ...fresh.files]);
+      if (fresh.sessions.length)
+        setMentionedSessions((previous) => [...previous, ...fresh.sessions]);
+      activeRef.current = mergeTags(activeRef.current, {
+        files: [...restored.files, ...fresh.files],
+        sessions: [...restored.sessions, ...fresh.sessions],
+      });
+      return true;
+    },
+  };
+
   return {
     mentionIndex,
     mentionOpen,
@@ -729,6 +809,7 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     mentionedAttachments,
     dechipFile,
     mentionTokens,
+    clipboardMentions,
     tagFiles,
     ownedMentionTokens,
     ownedChipTokens,

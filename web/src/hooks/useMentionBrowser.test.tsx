@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { useRef, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type {
   ComposerInputEvent,
   ComposerKeyboardEvent,
@@ -16,8 +16,14 @@ import {
   setSessionDraft,
   setSessionMentions,
 } from "@/lib/sessionDrafts";
-import type { MentionState, SessionMention, TaggedMentions } from "@/lib/composerMentions";
+import {
+  SESSION_MENTION_CAP,
+  type MentionState,
+  type SessionMention,
+  type TaggedMentions,
+} from "@/lib/composerMentions";
 import { useMentionBrowser } from "./useMentionBrowser";
+import { readMentionClipboard } from "@/lib/composerMentionClipboard";
 
 const childId = "conv_hook_child";
 const readme = { path: "readme.md", isDir: false, token: "@readme.md" };
@@ -654,4 +660,131 @@ describe("pasted chips", () => {
     expect(result.current.ownedChipTokens()).toEqual([]);
     expect(input.value).toBe("@a.png ");
   });
+});
+
+describe("mention clipboard eligibility", () => {
+  const file = { path: "file.txt", isDir: false };
+  const session = { id: "session_plan", title: "Plan", isSubagent: false };
+  const draft = {
+    text: "@file.txt @Plan",
+    ranges: [],
+    mentions: { files: [file], sessions: [session] },
+  };
+
+  function setup(
+    options: {
+      fileMentionsEnabled?: boolean;
+      sessionMentionsEnabled?: boolean;
+      hasReplyQuotes?: boolean;
+      initialMentions?: TaggedMentions;
+    } = {},
+    text = "",
+  ) {
+    const input = createFakeComposerSurface(text);
+    onTestFinished(() => {
+      input.unregister();
+      input.element.remove();
+    });
+    const setMention = vi.fn();
+    const hook = renderHook(() =>
+      useMentionBrowser({
+        mention: null,
+        setMention,
+        mentionEntries: [],
+        text: input.value,
+        setText: () => {},
+        textareaRef: { current: input },
+        ...options,
+      }),
+    );
+    return { input, setMention, ...hook };
+  }
+
+  it.each([
+    [
+      "reply quotes",
+      { fileMentionsEnabled: true, sessionMentionsEnabled: true, hasReplyQuotes: true },
+    ],
+    ["no-tag surfaces", { fileMentionsEnabled: false, sessionMentionsEnabled: false }],
+  ])("leaves %s to plain paste", (_scenario, options) => {
+    const { input, result } = setup(options);
+    let handled = true;
+    act(() => {
+      handled = result.current.clipboardMentions.paste(input, draft);
+    });
+    expect(handled).toBe(false);
+    expect(input.value).toBe("");
+    expect(result.current.mentionedItems).toEqual([]);
+    expect(result.current.mentionedSessions).toEqual([]);
+  });
+
+  it("leaves unsupported files as labels while retaining allowed sessions", () => {
+    const { input, result, setMention } = setup({ sessionMentionsEnabled: true });
+    act(() => {
+      result.current.clipboardMentions.paste(input, draft);
+    });
+    expect(setMention).toHaveBeenCalledWith(null);
+    expect(input.value).toBe("@file.txt @Plan");
+    expect(result.current.mentionedItems).toEqual([]);
+    expect(result.current.mentionedSessions.map((item) => item.id)).toEqual([session.id]);
+  });
+
+  it("keeps an ineligible forged label unchanged beside an allowed chip", () => {
+    const { input, result } = setup({ sessionMentionsEnabled: true });
+    const html =
+      '<span data-omnigent-token="@fake" data-omnigent-mention="[Attached: real.txt]">@fake</span> <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=session_plan subagent=no]">@Plan</span>';
+    const parsed = readMentionClipboard("@fake @Plan", html)!;
+    act(() => {
+      result.current.clipboardMentions.paste(input, parsed);
+    });
+    expect(input.value).toBe("@fake @Plan");
+    expect(result.current.mentionedItems).toEqual([]);
+    expect(result.current.mentionedSessions.map((item) => item.id)).toEqual([session.id]);
+  });
+
+  it("leaves a session as plain text when the cap is full", () => {
+    const sessions = Array.from({ length: SESSION_MENTION_CAP }, (_, index) => ({
+      id: `id_${index}`,
+      title: `Title${index}`,
+      isSubagent: false,
+    }));
+    const { input, result } = setup(
+      { sessionMentionsEnabled: true, initialMentions: { files: [], sessions } },
+      sessions.map((item) => `@${item.title}`).join(" ") + " ",
+    );
+    let handled = true;
+    act(() => {
+      handled = result.current.clipboardMentions.paste(input, {
+        text: "@Plan",
+        ranges: [],
+        mentions: { files: [], sessions: [session] },
+      });
+    });
+    expect(handled).toBe(false);
+    expect(result.current.mentionedSessions).toHaveLength(SESSION_MENTION_CAP);
+  });
+
+  it.each(["active", "released"] as const)(
+    "reserves %s attachment tokens for pasted sessions",
+    (state) => {
+      const { input, result, rerender } = setup({ sessionMentionsEnabled: true });
+      act(() => {
+        result.current.attachPastedFiles([new File([""], "Plan")], input, []);
+      });
+      if (state === "released") {
+        input.value = "";
+        input.setSelectionRange(0, 0);
+        rerender();
+      }
+      act(() => {
+        result.current.clipboardMentions.paste(input, {
+          text: "@Plan",
+          ranges: [],
+          mentions: { files: [], sessions: [session] },
+        });
+      });
+      expect(input.value).toBe(`${state === "active" ? "@Plan " : ""}@Plan (sessio)`);
+      expect(result.current.mentionedSessions[0]?.token).toBe("@Plan (sessio)");
+    },
+  );
 });

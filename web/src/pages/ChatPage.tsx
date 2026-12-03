@@ -3124,6 +3124,7 @@ function ComposerImpl(
     replaceFiles,
     restoreFiles,
     onPaste,
+    isLargePasteAttachment,
     clearError,
     clear: clearAttachments,
     accept: fileAccept,
@@ -3511,6 +3512,7 @@ function ComposerImpl(
     mentionedAttachments,
     dechipFile,
     mentionTokens,
+    clipboardMentions,
     tagFiles,
     ownedMentionTokens,
     ownedChipTokens,
@@ -3532,6 +3534,10 @@ function ComposerImpl(
     textareaRef,
     isMobile,
     segments: [draft.text, ...draft.quotes.map((quote) => quote.before)],
+    fileMentionsEnabled: mentionEnabled,
+    sessionMentionsEnabled: true,
+    hasReplyQuotes: draft.quotes.length > 0,
+    isLargePasteAttachment,
   });
 
   // Depends on mentionedItems (from the hook above), so it's computed here.
@@ -5022,6 +5028,7 @@ function ComposerImpl(
           // Same rules as the textarea mirror: quoted replies get no pills, and files stop the command tint.
           commandToken: highlight.input.commandToken,
           mentionTokens: draft.quotes.length === 0 ? mentionTokens : [],
+          clipboardMentions,
           onChange: (e) => handleTextChange(null, e),
           onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
           onFocus: (e) => {
