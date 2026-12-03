@@ -72,14 +72,6 @@ class SqlBetaFactoryDoc(OmnigentBase):
             uuids=("project_id",),
             integers=("workspace_id", "kind", "updated_at", "expires_day"),
         ),
-        Index(
-            "ix_beta_factory_docs_oldest",
-            "workspace_id",
-            "project_id",
-            "kind",
-            "updated_at",
-            "doc_key",
-        ),
         # The purge job's bounded batches of expired documents, oldest day first.
         Index(
             "ix_beta_factory_docs_expiry",

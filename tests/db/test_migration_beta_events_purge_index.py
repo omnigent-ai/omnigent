@@ -272,21 +272,65 @@ def test_postgres_rebuilds_an_invalid_concurrent_index(db_uri: str, engine: Engi
 
 
 @pytest.mark.parametrize(
-    ("table", "index", "revision", "previous", "retain_index"),
+    ("table", "index", "revision", "previous", "retain_index", "removes_index"),
     [
-        ("agents", "ix_agents_owner_project_created", "b6331f2646e7", "84d572255c16", False),
-        (_TABLE, _NEW_INDEX, _REVISION, _PREVIOUS, False),
-        ("beta_factory_docs", "ix_beta_factory_docs_oldest", "c4e8a136d702", _REVISION, False),
+        (
+            "agents",
+            "ix_agents_owner_project_created",
+            "b6331f2646e7",
+            "84d572255c16",
+            False,
+            False,
+        ),
+        (_TABLE, _NEW_INDEX, _REVISION, _PREVIOUS, False, False),
+        (
+            "beta_factory_docs",
+            "ix_beta_factory_docs_oldest",
+            "c4e8a136d702",
+            _REVISION,
+            False,
+            False,
+        ),
+        (
+            "beta_factory_docs",
+            "ix_beta_factory_docs_oldest",
+            "d8f2a6c913b0",
+            "7a1d9c4e82b6",
+            True,
+            True,
+        ),
         (
             "project_ticket_sessions",
             "ix_project_ticket_sessions_created",
             "e65ac7910b42",
             "c4e8a136d702",
             False,
+            False,
         ),
-        ("project_tickets", "ix_project_tickets_owner", "7a1d9c4e82b6", "e65ac7910b42", True),
-        ("project_tickets", "ix_project_tickets_assignee", "7a1d9c4e82b6", "e65ac7910b42", True),
-        ("project_tickets", "ix_project_tickets_kind", "7a1d9c4e82b6", "e65ac7910b42", True),
+        (
+            "project_tickets",
+            "ix_project_tickets_owner",
+            "7a1d9c4e82b6",
+            "e65ac7910b42",
+            True,
+            False,
+        ),
+        (
+            "project_tickets",
+            "ix_project_tickets_assignee",
+            "7a1d9c4e82b6",
+            "e65ac7910b42",
+            True,
+            False,
+        ),
+        (
+            "project_tickets",
+            "ix_project_tickets_kind",
+            "7a1d9c4e82b6",
+            "e65ac7910b42",
+            True,
+            False,
+        ),
     ],
 )
 def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
@@ -297,10 +341,11 @@ def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
     revision: str,
     previous: str,
     retain_index: bool,
+    removes_index: bool,
 ) -> None:
     if engine.dialect.name != "postgresql":
         pytest.skip("PostgreSQL schema-qualified index resolution")
-    _migrate(db_uri, engine, command.downgrade, revision)
+    _migrate(db_uri, engine, command.downgrade, previous if removes_index else revision)
     with engine.begin() as connection:
         connection.execute(sa.text("CREATE SCHEMA migration_shadow"))
         connection.execute(sa.text("CREATE TABLE migration_shadow.unrelated (value integer)"))
@@ -320,15 +365,10 @@ def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
     try:
         _migrate(db_uri, shadow_engine, command.upgrade, revision)
         with engine.connect() as connection:
-            assert (
-                connection.execute(
-                    sa.text(
-                        "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"
-                    ),
-                    {"name": f"public.{index}"},
-                ).scalar_one()
-                is True
-            )
+            assert connection.execute(
+                sa.text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"),
+                {"name": f"public.{index}"},
+            ).scalar_one_or_none() is (None if removes_index else True)
         assert sa.inspect(engine).has_index("unrelated", index, schema="migration_shadow")
         _migrate(db_uri, shadow_engine, command.downgrade, previous)
         assert sa.inspect(engine).has_index(table, index, schema="public") is retain_index

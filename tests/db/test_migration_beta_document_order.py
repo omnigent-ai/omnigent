@@ -65,6 +65,7 @@ def test_postgres_rebuilds_an_invalid_oldest_index(
     if engine.dialect.name != "postgresql":
         pytest.skip("PostgreSQL concurrent index recovery")
     docs, row, previous, revision, index_name, columns = ordered_index
+    _migrate(db_uri, engine, command.downgrade, revision)
     with engine.begin() as connection:
         connection.execute(docs.insert(), row)
         connection.execute(
@@ -121,9 +122,9 @@ def test_oldest_index_retries_unstamped_ddl_without_losing_documents(
         assert [dict(item._mapping) for item in connection.execute(sa.select(docs))] == [row]
 
 
-@pytest.mark.parametrize("workload", ["attention", "stream", "all-streams", "ticket-sessions"])
+@pytest.mark.parametrize("workload", ["stream", "all-streams", "ticket-sessions"])
 def test_retention_and_eviction_plans_use_ordered_indexes(engine: Engine, workload: str) -> None:
-    docs, events = SqlBetaFactoryDoc, SqlBetaFactoryEvent
+    events = SqlBetaFactoryEvent
     with engine.begin() as connection:
         if workload == "ticket-sessions":
             links = SqlProjectTicketSession
@@ -152,29 +153,6 @@ def test_retention_and_eviction_plans_use_ordered_indexes(engine: Engine, worklo
                 .limit(20)
             )
             expected, table = "ix_project_ticket_sessions_created", links.__tablename__
-        elif workload == "attention":
-            connection.execute(
-                sa.insert(docs),
-                [
-                    {
-                        "workspace_id": 7,
-                        "project_id": "a" * 32,
-                        "kind": 3,
-                        "doc_key": f"session{index:04d}".encode(),
-                        "payload": {"v": 1},
-                        "updated_at": index,
-                        "expires_day": 20_000,
-                    }
-                    for index in range(1000)
-                ],
-            )
-            query = (
-                sa.select(docs.doc_key)
-                .where(docs.workspace_id == 7, docs.project_id == "a" * 32, docs.kind == 3)
-                .order_by(docs.updated_at, docs.doc_key)
-                .limit(1)
-            )
-            expected, table = _INDEX, docs.__tablename__
         else:
             connection.execute(
                 sa.insert(events),
@@ -216,7 +194,6 @@ def test_retention_and_eviction_plans_use_ordered_indexes(engine: Engine, worklo
         plan = "\n".join(str(tuple(row)) for row in rows)
     if dialect == "sqlite":
         filters = {
-            "attention": "workspace_id=? AND project_id=? AND kind=?",
             "ticket-sessions": "workspace_id=? AND project_id=? AND ticket_id=? AND created_at<?",
             "stream": "stream=? AND day<?",
             "all-streams": "day<?",

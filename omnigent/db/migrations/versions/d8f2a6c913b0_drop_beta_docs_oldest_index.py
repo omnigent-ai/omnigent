@@ -1,0 +1,82 @@
+"""Drop the unused oldest-first beta document index.
+
+Revision ID: d8f2a6c913b0
+Revises: 7a1d9c4e82b6
+
+Document caps use counter rows, so no query needs this index. Apply this schema
+change independently of service deployments. Downgrade restores the index and
+preserves every document in both directions.
+"""
+
+from __future__ import annotations
+
+import sqlalchemy as sa
+from alembic import op
+
+revision: str = "d8f2a6c913b0"
+down_revision: str | None = "7a1d9c4e82b6"
+branch_labels: tuple[str, ...] | None = None
+depends_on: tuple[str, ...] | None = None
+
+_TABLE = "beta_factory_docs"
+_INDEX = "ix_beta_factory_docs_oldest"
+_COLUMNS = ["workspace_id", "project_id", "kind", "updated_at", "doc_key"]
+
+
+def _publish_schema_changes() -> None:
+    """Publish CockroachDB DDL before another schema step needs it."""
+    bind = op.get_bind()
+    if bind.dialect.name == "cockroachdb":
+        bind.commit()
+        bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+
+
+def _postgres_index() -> tuple[bool, str] | None:
+    return (
+        op.get_bind()
+        .execute(
+            sa.text(
+                "SELECT i.indisvalid, n.nspname FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name"
+            ),
+            {"table": _TABLE, "name": _INDEX},
+        )
+        .tuples()
+        .one_or_none()
+    )
+
+
+def upgrade() -> None:
+    """Drop the unused index, including an interrupted concurrent build."""
+    _publish_schema_changes()
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        with op.get_context().autocommit_block():
+            index = _postgres_index()
+            if index is not None:
+                op.drop_index(
+                    _INDEX, table_name=_TABLE, schema=index[1], postgresql_concurrently=True
+                )
+    elif sa.inspect(bind).has_index(_TABLE, _INDEX):
+        op.drop_index(_INDEX, table_name=_TABLE)
+        _publish_schema_changes()
+
+
+def downgrade() -> None:
+    """Restore the original index from its frozen definition."""
+    _publish_schema_changes()
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        with op.get_context().autocommit_block():
+            index = _postgres_index()
+            if index is not None and not index[0]:
+                op.drop_index(
+                    _INDEX, table_name=_TABLE, schema=index[1], postgresql_concurrently=True
+                )
+            if index is None or not index[0]:
+                op.create_index(_INDEX, _TABLE, _COLUMNS, postgresql_concurrently=True)
+    elif not sa.inspect(bind).has_index(_TABLE, _INDEX):
+        op.create_index(_INDEX, _TABLE, _COLUMNS)
+        _publish_schema_changes()
