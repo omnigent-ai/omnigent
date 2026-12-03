@@ -22,6 +22,7 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 import omnigent
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import hooks, kinds, routes, tools, workers
+from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
@@ -265,7 +266,7 @@ async def test_the_spend_route_needs_read_access_and_returns_integer_micros(
     entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
     assert entity is not None
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
-    key = f"{day_of(time.time())}:root"
+    key = total_key(day_of(time.time()), "root")
     app.state.factory.beta.add_to_totals(project, "cost_day", {key: 123}, field="micros")
     response = await client.get(url, headers=bob)
     assert response.status_code == 200

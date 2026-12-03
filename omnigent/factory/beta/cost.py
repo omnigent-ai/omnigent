@@ -20,8 +20,12 @@ A total that can't be read is never written over: the flush leaves its document 
 it is and drops that key's amount, and the spend view reports that it left totals
 out.
 
-With the ``factory`` flag off for a session's owner, or its project not opted in,
-nothing is buffered, written or read.
+Only Factory sessions' costs reach the buffer. Before a flush reads anything, it
+checks that Factory may be on anywhere on this server and that beta storage is
+ready, and then asks the project's gate, which checks the project owner's
+``factory`` flag and the project's opt-in. The session's own owner isn't asked, so
+the costs of a member the project is shared with count toward its total. With
+Factory off for the project, nothing is written or read.
 """
 
 # No ``from __future__ import annotations``: FastAPI reads the route's annotations.
@@ -67,21 +71,25 @@ _KIND = "cost_day"
 _FIELD = "micros"
 
 
-class _Total(NamedTuple):
-    """Where a buffered amount goes: one ``cost_day`` document.
+def total_key(day: int, root: str) -> str:
+    """The ``cost_day`` key of root session *root*'s total for *day*.
 
-    *owner* is the session's owner, whose ``factory`` flag the flush asks.
+    The day comes first, as six digits, so the keys sort by day.
     """
+    return f"{day:06d}:{root}"
+
+
+class _Total(NamedTuple):
+    """Where a buffered amount goes: one ``cost_day`` document."""
 
     workspace: int
     project: str
-    owner: str | None
     day: int
     root: str
 
     @property
     def key(self) -> str:
-        return f"{self.day}:{self.root}"
+        return total_key(self.day, self.root)
 
 
 class CostBuffer:
@@ -126,13 +134,15 @@ class CostBuffer:
         if project is None:
             return
         day, root = day_of(self._clock()), event.conversation.root_conversation_id
-        if not math.isfinite(event.delta_usd) or not DOC_KINDS[_KIND].key.matches(f"{day}:{root}"):
+        if not math.isfinite(event.delta_usd) or not DOC_KINDS[_KIND].key.matches(
+            total_key(day, root)
+        ):
             self._drop(1)
             return
         micros = round(event.delta_usd * 1_000_000)
         if not micros:
             return
-        total = _Total(current_workspace_id(), project, event.owner_id, day, root)
+        total = _Total(current_workspace_id(), project, day, root)
         with self._lock:
             accepted = not self._closed and (
                 total in self._totals or len(self._totals) < self._capacity
@@ -152,15 +162,15 @@ class CostBuffer:
             with self._lock:
                 taken, self._totals = self._totals, {}
                 final = self._closed
-            groups: dict[tuple[int, str, str | None], list[_Total]] = {}
+            groups: dict[tuple[int, str], list[_Total]] = {}
             for total in taken:
-                groups.setdefault((total.workspace, total.project, total.owner), []).append(total)
+                groups.setdefault((total.workspace, total.project), []).append(total)
             written, retry = 0, dict[_Total, int]()
-            for (workspace, project, owner), totals in groups.items():
+            for (workspace, project), totals in groups.items():
                 for start in range(0, len(totals), ADD_MAX):
                     chunk = {total.key: total for total in totals[start : start + ADD_MAX]}
                     result = self._write(
-                        workspace, project, owner, {key: taken[t] for key, t in chunk.items()}
+                        workspace, project, {key: taken[t] for key, t in chunk.items()}
                     )
                     if result is None:
                         self._drop(len(chunk))
@@ -186,9 +196,7 @@ class CostBuffer:
                         self._totals[total] = self._totals.get(total, 0) + micros
             return written
 
-    def _write(
-        self, workspace: int, project: str, owner: str | None, amounts: dict[str, int]
-    ) -> Additions | None:
+    def _write(self, workspace: int, project: str, amounts: dict[str, int]) -> Additions | None:
         """Add one project's amounts to their totals.
 
         :returns: What the store did with each key, or ``None`` when nothing was written
@@ -197,10 +205,11 @@ class CostBuffer:
         runtime = self._runtime
         with workspace_scope(workspace):
             try:
-                # Flushes have no account in scope, so the session owner's flag is
-                # asked before the project's gate can read the project.
+                # The first two checks run no query. The project's gate then asks the
+                # project owner's flag, not the session owner's, so a shared member's
+                # costs count toward the project they worked in.
                 if not (
-                    runtime.enabled_for(owner)
+                    runtime.may_be_enabled()
                     and runtime.beta_ready()
                     and runtime.beta_open(project)
                 ):
@@ -273,9 +282,11 @@ def spend(
 ) -> dict[str, Any]:
     """The project's integer micro-dollar totals for each UTC day of the last *days*.
 
-    Days count days since the Unix epoch, and the window ends today. Only the window's
-    ``cost_day`` documents are read, one day's key prefix at a time. Totals that can't
-    be read are left out, and the result says so.
+    Days count days since the Unix epoch, and the window ends today. The window's
+    ``cost_day`` documents are read as one range of keys, from the first day's to the
+    last day's, a page at a time, so the number of queries grows with the number of
+    totals and not with the number of days. Totals that can't be read are left out,
+    and the result says so.
 
     :raises BetaStoreError: When *days* isn't between 1 and :data:`SPEND_DAYS_MAX`.
     """
@@ -284,24 +295,30 @@ def spend(
     today = day_of(time.time() if now is None else now)
     first = today - days + 1
     by_day = dict.fromkeys(range(first, today + 1), 0)
-    unreadable = 0
-    for day in by_day:
-        after = None
-        # Each page starts past the last one's final key, and a day holds at most the
-        # kind's cap of documents, so this ends.
-        while True:
-            page = store.list_docs(
-                project_id, _KIND, prefix=f"{day}:", after=after, limit=PAGE_MAX
-            )
-            unreadable += page.unreadable
-            for doc in page.items:
-                micros = doc.payload.get(_FIELD)
-                if doc.payload["v"] == 1 and type(micros) is int:
-                    by_day[day] += micros
-                else:
-                    unreadable += 1
-            if (after := page.next_cursor) is None:
-                break
+    key_format = DOC_KINDS[_KIND].key
+    unreadable, after = 0, None
+    # The keys run from the first day's key prefix through the last day's. Each page
+    # starts past the last one's final key, and the project holds at most the kind's
+    # cap of documents, so this ends.
+    while True:
+        page = store.list_docs(
+            project_id,
+            _KIND,
+            first_prefix=total_key(first, ""),
+            last_prefix=total_key(today, ""),
+            after=after,
+            limit=PAGE_MAX,
+        )
+        unreadable += page.unreadable
+        for doc in page.items:
+            day = int(doc.key.partition(":")[0]) if key_format.matches(doc.key) else None
+            micros = doc.payload.get(_FIELD)
+            if day in by_day and doc.payload["v"] == 1 and type(micros) is int:
+                by_day[day] += micros
+            else:
+                unreadable += 1
+        if (after := page.next_cursor) is None:
+            break
     reasons = ["lossy_collection"]
     if unreadable:
         reasons.append("unreadable_totals")

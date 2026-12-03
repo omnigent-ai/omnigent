@@ -443,6 +443,13 @@ def _key(spec: DocKind, key: str) -> bytes:
     return raw
 
 
+def _past_prefix(prefix: str) -> bytes:
+    """An upper bound for the keys that start with *prefix*: they all sort before it."""
+    start = prefix.encode()
+    # UTF-8 never holds 0xff, so bumping the last byte bounds the prefix.
+    return start[:-1] + bytes([start[-1] + 1])
+
+
 def _limit(limit: int) -> int:
     if limit < 1:
         raise BetaStoreError("limit must be positive")
@@ -699,13 +706,21 @@ class SqlAlchemyBetaFactoryStore:
         kind: str,
         *,
         prefix: str = "",
+        first_prefix: str = "",
+        last_prefix: str = "",
         after: str | None = None,
         limit: int = 50,
     ) -> Page[Doc]:
-        """A kind's documents in key order, optionally only keys starting with *prefix*."""
+        """A kind's documents in key order, optionally only keys starting with *prefix*.
+
+        *first_prefix* and *last_prefix* list a range of keys: every key from the first
+        one that starts with *first_prefix* through the last one that starts with
+        *last_prefix*. Leave either out to leave that end of the range open. However
+        many prefixes the range spans, each page is one read of a primary-key range.
+        """
         project, limit = _project(project_id), _limit(limit)
         spec = _doc_kind(kind, project)
-        if not _KEY_PREFIX.fullmatch(prefix):
+        if not all(_KEY_PREFIX.fullmatch(text) for text in (prefix, first_prefix, last_prefix)):
             raise BetaStoreError("a key prefix holds only characters keys may hold")
         if not self._gate(project):
             return Page([])
@@ -713,6 +728,9 @@ class SqlAlchemyBetaFactoryStore:
         stmt = (
             select(*_DOC_COLUMNS)
             .prefix_with(_HINT, dialect="mysql")
+            # MySQL could otherwise read the kind's documents through the index by age
+            # and sort them, instead of reading only the key range in key order.
+            .with_hint(SqlBetaFactoryDoc, "FORCE INDEX (PRIMARY)", "mysql")
             .where(
                 SqlBetaFactoryDoc.workspace_id == current_workspace_id(),
                 SqlBetaFactoryDoc.project_id == project,
@@ -720,9 +738,11 @@ class SqlAlchemyBetaFactoryStore:
             )
         )
         if prefix:
-            start = prefix.encode()
-            # UTF-8 never holds 0xff, so bumping the last byte bounds the prefix.
-            stmt = stmt.where(key >= start, key < start[:-1] + bytes([start[-1] + 1]))
+            stmt = stmt.where(key >= prefix.encode(), key < _past_prefix(prefix))
+        if first_prefix:
+            stmt = stmt.where(key >= first_prefix.encode())
+        if last_prefix:
+            stmt = stmt.where(key < _past_prefix(last_prefix))
         if after is not None:
             try:
                 stmt = stmt.where(key > bytes.fromhex(after))
