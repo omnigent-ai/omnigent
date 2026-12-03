@@ -111,7 +111,7 @@ RELATED_IDS_MAX = 32
 #: Rows each delete transaction removes.
 DELETE_BATCH = 200
 FILTER_BACKFILL_BATCH = 100
-# U3 raises this after every deployment has the write-through implementation.
+# Bump to force a refill once every deployment writes filter columns through.
 TICKET_FILTER_GENERATION = 1
 TICKET_FILTERS_READY = "ticket_filters_ready"
 
@@ -928,6 +928,7 @@ class SqlAlchemyProjectTicketStore:
             for row in rows:
                 _keep_filter_columns(session, row, config=config)
             if not enabled() or not enabled_for(project.user_id):
+                session.rollback()
                 return None
             ready = len(rows) < FILTER_BACKFILL_BATCH
             if ready:

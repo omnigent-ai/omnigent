@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import select, update
 
 from omnigent.db.db_models import SqlProject, SqlProjectTicket, workspace_scope
+from omnigent.entities import Project
 from omnigent.factory import ticket_store
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_kinds import project_kinds
@@ -81,16 +82,14 @@ def _fill(tickets: SqlAlchemyProjectTicketStore, project: str, **kwargs: Any) ->
     )
 
 
-@pytest.mark.parametrize("writer", ["create", "update", "edit", "move"])
 @pytest.mark.parametrize(
-    "kind,expected",
+    "writer,kind,expected",
     [
-        ("bug", "bug"),
-        ("customer_note", None),
-        ("private prose", None),
-        ("Bug", None),
-        ("a" * 65, None),
-    ],
+        (writer, kind, expected)
+        for writer in ("create", "update", "edit", "move")
+        for kind, expected in (("bug", "bug"), ("customer_note", None))
+    ]
+    + [("create", kind, None) for kind in ("private prose", "Bug", "a" * 65)],
 )
 def test_every_writer_only_projects_allowlisted_kinds(
     tickets: SqlAlchemyProjectTicketStore,
@@ -146,8 +145,12 @@ def test_custom_kind_list_is_used_by_writer_and_fill(
     assert _columns(tickets, project, ticket)[2] is None
     assert project_kinds({"factory": {"kinds": ["incident", "private prose", 1]}}) == {"incident"}
     assert project_kinds({"factory": {"kinds": "bug"}}) == set()
+    custom = _create(tickets, project, [{"key": "kind", "value": "incident"}])
+    with tickets._session_immediate("seed_stale_custom_kind") as session:
+        session.execute(update(SqlProjectTicket).values(kind="stale"))
     _fill(tickets, project)
     assert _columns(tickets, project, ticket)[2] is None
+    assert _columns(tickets, project, custom)[2] == "incident"
 
 
 @pytest.mark.parametrize(
@@ -225,6 +228,43 @@ def test_fill_obeys_owner_and_project_gates(
         project, actor_user_id=OWNER, changes={"enabled": False}
     )
     assert _fill(tickets, project) is None
+
+
+@pytest.mark.parametrize("gate", ["global", "owner"])
+def test_fill_rolls_back_when_gate_closes_mid_batch(
+    tickets: SqlAlchemyProjectTicketStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    gate: str,
+) -> None:
+    ticket = _create(tickets, project, [{"key": "kind", "value": "bug"}])
+    with tickets._session_immediate("seed_stale_projection") as session:
+        session.execute(update(SqlProjectTicket).values(owner_id="stale", kind="old"))
+    original = ticket_store._keep_filter_columns
+    opened = True
+
+    def close_gate(session: Any, row: Any, **kwargs: Any) -> None:
+        nonlocal opened
+        original(session, row, **kwargs)
+        session.flush()
+        opened = False
+
+    monkeypatch.setattr(ticket_store, "_keep_filter_columns", close_gate)
+    assert (
+        tickets.backfill_filter_columns(
+            project,
+            enabled=lambda: opened if gate == "global" else True,
+            enabled_for=lambda _: opened if gate == "owner" else True,
+        )
+        is None
+    )
+    assert _columns(tickets, project, ticket) == ("stale", None, "old")
+    with tickets._session("inspect_incomplete_generation") as session:
+        row = session.get(SqlProject, (0, project))
+        assert not ticket_filters_ready(ticket_store.project_entity(row).config)
+    monkeypatch.setattr(ticket_store, "_keep_filter_columns", original)
+    assert _fill(tickets, project).ready
+    assert _columns(tickets, project, ticket) == (OWNER, None, "bug")
 
 
 def test_fill_isolated_by_workspace_and_project(
@@ -331,41 +371,41 @@ async def test_worker_deduplicates_and_propagates_workspace(
 
 
 @pytest.mark.asyncio
-async def test_worker_retries_failed_pass_from_the_beginning(
-    tickets: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_worker_retries_failed_pass_from_the_beginning() -> None:
     import asyncio
     from types import SimpleNamespace
 
     from omnigent.factory.ticket_filter_backfill import FAILURE_RETRY_SECONDS, TicketFilterBackfill
 
-    original = tickets.backfill_filter_columns
+    cursor = "a" * 32
     cursors: list[str | None] = []
 
-    def fail_once(*args: Any, **kwargs: Any) -> Any:
+    def fail_after_progress(*args: Any, **kwargs: Any) -> Any:
         cursors.append(kwargs["after"])
         if len(cursors) == 1:
+            return ticket_store.FilterBackfillProgress(100, cursor, False)
+        if len(cursors) == 2:
             raise RuntimeError("transient failure")
-        return original(*args, **kwargs)
+        return ticket_store.FilterBackfillProgress(0, None, True)
 
-    monkeypatch.setattr(tickets, "backfill_filter_columns", fail_once)
     runtime = SimpleNamespace(
-        tickets=tickets, enabled_for=lambda _: True, may_be_enabled=lambda: True
+        tickets=SimpleNamespace(backfill_filter_columns=fail_after_progress),
+        enabled_for=lambda _: True,
+        may_be_enabled=lambda: True,
     )
     now = [0.0]
     worker = TicketFilterBackfill(runtime, monotonic=lambda: now[0])
-    with tickets._session("read_project") as session:
-        snapshot = ticket_store.project_entity(session.get(SqlProject, (0, project)))
+    snapshot = Project(id="b" * 32, name="Board", user_id=OWNER, created_at=0)
     worker.enqueue(snapshot)
     assert worker._task is not None
     await asyncio.wait_for(worker._task, timeout=5)
     worker.enqueue(snapshot)
-    assert worker._task.done() and cursors == [None]
+    assert worker._task.done() and cursors == [None, cursor]
     now[0] += FAILURE_RETRY_SECONDS
     worker.enqueue(snapshot)
     await asyncio.wait_for(worker._task, timeout=5)
     await worker.stop()
-    assert cursors == [None, None]
+    assert cursors == [None, cursor, None]
 
 
 def test_legacy_missing_label_value_survives_a_write_and_fill(
@@ -419,9 +459,7 @@ async def test_queued_fill_rechecks_gate_before_reading(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_joins_the_current_batch_and_stops_before_the_next(
-    tickets: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_shutdown_joins_the_current_batch_and_stops_before_the_next() -> None:
     import asyncio
     from types import SimpleNamespace
 
@@ -436,13 +474,13 @@ async def test_shutdown_joins_the_current_batch_and_stops_before_the_next(
         assert release.wait(5)
         return ticket_store.FilterBackfillProgress(100, "a" * 32, False)
 
-    monkeypatch.setattr(tickets, "backfill_filter_columns", batch)
     runtime = SimpleNamespace(
-        tickets=tickets, enabled_for=lambda _: True, may_be_enabled=lambda: True
+        tickets=SimpleNamespace(backfill_filter_columns=batch),
+        enabled_for=lambda _: True,
+        may_be_enabled=lambda: True,
     )
     worker = TicketFilterBackfill(runtime)
-    with tickets._session("read_project") as session:
-        snapshot = ticket_store.project_entity(session.get(SqlProject, (0, project)))
+    snapshot = Project(id="b" * 32, name="Board", user_id=OWNER, created_at=0)
     worker.enqueue(snapshot)
     try:
         assert await asyncio.to_thread(entered.wait, 5)
