@@ -1433,7 +1433,7 @@ def test_notification_page_isolates_damaged_payloads(
     payload: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from omnigent.db import envelope
+    from omnigent.db import envelope, envelope_rows
     from omnigent.db.db_models import PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
     from omnigent.db.envelope import EnvelopeDecodeError, seal_envelopes
     from tests.db.test_envelope import _BatchCipher
@@ -1472,7 +1472,9 @@ def test_notification_page_isolates_damaged_payloads(
         )
     pending = store.pending_notifications([NOTIFICATION_PENDING]).items
     cipher.calls.clear()
+    before = envelope_rows.UNREADABLE_ROWS[SqlProjectTicketEvent.__tablename__]
     opened = store.notification_events(pending)
+    assert envelope_rows.UNREADABLE_ROWS[SqlProjectTicketEvent.__tablename__] == before + 1
     assert cipher.calls == [("decrypt", 0, len(pending) - int(isinstance(payload, bytes)))]
     assert isinstance(opened[bad.id], EnvelopeDecodeError)
     assert opened[good.id] == good

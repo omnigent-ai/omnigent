@@ -46,6 +46,7 @@ from omnigent.db.envelope_rows import (
     flush_envelope_rows,
     get_envelope_row,
     open_envelope_rows_with_values,
+    record_unreadable_row,
     select_envelope_rows,
 )
 from omnigent.db.keyset import keyset_after
@@ -1131,10 +1132,13 @@ class SqlAlchemyProjectTicketStore:
             )
             result: dict[str, TicketEvent | EnvelopeDecodeError] = {}
             for (row, _stored), payload in zip(rows, payloads, strict=True):
+                if not isinstance(payload, dict | EnvelopeDecodeError):
+                    payload = EnvelopeDecodeError("notification payload must be an object")
                 if isinstance(payload, EnvelopeDecodeError):
+                    record_unreadable_row(
+                        table, (workspace, row.project_id, row.ticket_id, row.id)
+                    )
                     result[row.id] = payload
-                elif not isinstance(payload, dict):
-                    result[row.id] = EnvelopeDecodeError("notification payload must be an object")
                 else:
                     set_committed_value(row, "payload", payload)
                     result[row.id] = _event(row, self._session_ids)
