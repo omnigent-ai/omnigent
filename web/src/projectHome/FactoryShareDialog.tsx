@@ -196,7 +196,10 @@ export function FactoryShareDialog({
 
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent className="sm:max-w-lg" data-testid="factory-share-dialog">
+      <DialogContent
+        className="flex max-h-[85dvh] flex-col sm:max-w-lg"
+        data-testid="factory-share-dialog"
+      >
         <DialogHeader>
           <DialogTitle>Share {projectName}</DialogTitle>
           <DialogDescription>
@@ -235,131 +238,130 @@ export function FactoryShareDialog({
             Share
           </Button>
         </form>
-        {selfChange && (
-          <Alert role="alertdialog" aria-label="Change your own access" className="bg-muted/50">
-            <InfoIcon />
-            <AlertTitle>
-              {selfChange.level === null ? "Remove your own access?" : "Give up Manager?"}
-            </AlertTitle>
-            <AlertDescription>
-              <p>
-                {selfChange.level === null
-                  ? "You won’t be able to open this project again unless someone shares it with you."
-                  : "You won’t be able to manage its team or who has access unless someone makes you a Manager again."}
-              </p>
-              <div className="mt-2 flex gap-2">
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  loading={busy}
-                  onClick={() => apply(selfChange, true)}
-                >
-                  {selfChange.level === null ? "Remove my access" : "Give up Manager"}
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => setSelfChange(null)}>
-                  Cancel
-                </Button>
-              </div>
-            </AlertDescription>
-          </Alert>
-        )}
-        {error && (
-          <p role="alert" className="text-sm text-destructive">
-            {error}
-          </p>
-        )}
-        {/* Only the list scrolls, so the user field's suggestions aren't clipped. */}
-        <ul
-          aria-label="People with access"
-          className="flex max-h-[min(18rem,35dvh)] flex-col gap-2 overflow-y-auto"
-        >
-          <li className="flex items-center justify-between gap-2 text-sm">
-            <span className="truncate">{owner ? "You" : "The project owner"}</span>
-            <span className="text-muted-foreground">Owner</span>
-          </li>
-          {listed.map((share) => (
-            <li key={share.user_id} className="flex items-center gap-2 text-sm">
-              <span className="flex min-w-0 flex-1 flex-col">
-                <span className="truncate">
-                  {share.user_id}
-                  {isSelf(share.user_id) && <span className="text-muted-foreground"> (you)</span>}
-                </span>
-                {share.factory_enabled === false && (
-                  <span className="text-xs text-muted-foreground">
-                    Factory is off for their account: they can use this project, but not create
-                    their own.
-                  </span>
-                )}
-              </span>
-              <Select
-                value={share.level}
-                onValueChange={(next) =>
-                  apply({
-                    userId: share.user_id,
-                    level: next as FactoryShareLevel,
-                    fromForm: false,
-                  })
-                }
-                disabled={busy}
-              >
-                <SelectTrigger
-                  size="sm"
-                  className="w-28 shrink-0"
-                  aria-label={`Level for ${share.user_id}`}
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <LevelOptions />
-              </Select>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label={`Stop sharing with ${share.user_id}`}
-                disabled={busy}
-                onClick={() => apply({ userId: share.user_id, level: null, fromForm: false })}
-              >
-                <Trash2Icon />
-              </Button>
-            </li>
-          ))}
-          {shares.isSuccess && listed.length === 0 && (
-            <li className="text-sm text-muted-foreground">Not shared with anyone yet.</li>
+        {/* Below the form scrolls, so the user field's suggestions aren't clipped. */}
+        <div className="-mx-1 flex min-h-0 flex-col gap-4 overflow-y-auto px-1">
+          {selfChange && (
+            <Alert role="alertdialog" aria-label="Change your own access" className="bg-muted/50">
+              <InfoIcon />
+              <AlertTitle>
+                {selfChange.level === null ? "Remove your own access?" : "Give up Manager?"}
+              </AlertTitle>
+              <AlertDescription>
+                <p>
+                  {selfChange.level === null
+                    ? "You won’t be able to open this project again unless someone shares it with you."
+                    : "You won’t be able to manage its team or who has access unless someone makes you a Manager again."}
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    loading={busy}
+                    onClick={() => apply(selfChange, true)}
+                  >
+                    {selfChange.level === null ? "Remove my access" : "Give up Manager"}
+                  </Button>
+                  <Button size="sm" variant="outline" onClick={() => setSelfChange(null)}>
+                    Cancel
+                  </Button>
+                </div>
+              </AlertDescription>
+            </Alert>
           )}
-        </ul>
-        {shares.isPending && (
-          <Spinner className="size-4 text-muted-foreground" aria-label="Loading who has access" />
-        )}
-        {shares.isError && (
-          <div role="alert" className="flex items-center gap-2 text-sm text-muted-foreground">
-            {shares.data === undefined
-              ? `Couldn’t load who has access. ${writeErrorMessage(shares.error)}`
-              : shares.isFetchNextPageError
-                ? "Couldn’t load more people."
-                : "Couldn’t refresh who has access."}
+          {error && (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          )}
+          <ul aria-label="People with access" className="flex flex-col gap-2">
+            <li className="flex items-center justify-between gap-2 text-sm">
+              <span className="truncate">{owner ? "You" : "The project owner"}</span>
+              <span className="text-muted-foreground">Owner</span>
+            </li>
+            {listed.map((share) => (
+              <li key={share.user_id} className="flex items-center gap-2 text-sm">
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate">
+                    {share.user_id}
+                    {isSelf(share.user_id) && <span className="text-muted-foreground"> (you)</span>}
+                  </span>
+                  {share.factory_enabled === false && (
+                    <span className="text-xs text-muted-foreground">
+                      Factory is off for their account: they can use this project, but not create
+                      their own.
+                    </span>
+                  )}
+                </span>
+                <Select
+                  value={share.level}
+                  onValueChange={(next) =>
+                    apply({
+                      userId: share.user_id,
+                      level: next as FactoryShareLevel,
+                      fromForm: false,
+                    })
+                  }
+                  disabled={busy}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    className="w-28 shrink-0"
+                    aria-label={`Level for ${share.user_id}`}
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <LevelOptions />
+                </Select>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={`Stop sharing with ${share.user_id}`}
+                  disabled={busy}
+                  onClick={() => apply({ userId: share.user_id, level: null, fromForm: false })}
+                >
+                  <Trash2Icon />
+                </Button>
+              </li>
+            ))}
+            {shares.isSuccess && listed.length === 0 && (
+              <li className="text-sm text-muted-foreground">Not shared with anyone yet.</li>
+            )}
+          </ul>
+          {shares.isPending && (
+            <Spinner className="size-4 text-muted-foreground" aria-label="Loading who has access" />
+          )}
+          {shares.isError && (
+            <div role="alert" className="flex items-center gap-2 text-sm text-muted-foreground">
+              {shares.data === undefined
+                ? `Couldn’t load who has access. ${writeErrorMessage(shares.error)}`
+                : shares.isFetchNextPageError
+                  ? "Couldn’t load more people."
+                  : "Couldn’t refresh who has access."}
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => {
+                  refreshAccess();
+                  void (shares.isFetchNextPageError ? shares.fetchNextPage() : shares.refetch());
+                }}
+              >
+                Try again
+              </Button>
+            </div>
+          )}
+          {shares.hasNextPage && !shares.isFetchNextPageError && (
             <Button
-              variant="outline"
+              variant="ghost"
               size="xs"
-              onClick={() => {
-                refreshAccess();
-                void (shares.isFetchNextPageError ? shares.fetchNextPage() : shares.refetch());
-              }}
+              className="self-start text-muted-foreground"
+              disabled={shares.isFetchingNextPage}
+              onClick={() => void shares.fetchNextPage()}
             >
-              Try again
+              {shares.isFetchingNextPage ? "Loading…" : "Show more"}
             </Button>
-          </div>
-        )}
-        {shares.hasNextPage && !shares.isFetchNextPageError && (
-          <Button
-            variant="ghost"
-            size="xs"
-            className="self-start text-muted-foreground"
-            disabled={shares.isFetchingNextPage}
-            onClick={() => void shares.fetchNextPage()}
-          >
-            {shares.isFetchingNextPage ? "Loading…" : "Show more"}
-          </Button>
-        )}
+          )}
+        </div>
       </DialogContent>
     </Dialog>
   );

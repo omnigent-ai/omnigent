@@ -103,8 +103,11 @@ function serve(
   return recorded;
 }
 
-function renderShare({ level = LEVEL_MANAGE, owner = true } = {}) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderShare({ level = LEVEL_MANAGE, owner = true, queryDefaults = false } = {}) {
+  // `queryDefaults` keeps the library's retries, so the dialog's own retry choice applies.
+  const client = new QueryClient(
+    queryDefaults ? {} : { defaultOptions: { queries: { retry: false } } },
+  );
   const invalidate = vi.spyOn(client, "invalidateQueries");
   render(
     <QueryClientProvider client={client}>
@@ -320,30 +323,56 @@ describe("Factory project sharing", () => {
     },
   );
 
-  it("rereads the caller's access when the dialog closes before their removal lands", async () => {
-    signedIn.id = BOB;
-    let release = () => {};
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
+  it.each([
+    ["removal", "DELETE", "Remove my access"],
+    ["downgrade", "PUT", "Give up Manager"],
+  ])(
+    "rereads the caller's access when the dialog closes before their %s lands",
+    async (change, heldMethod, confirm) => {
+      signedIn.id = BOB;
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      serve([share(BOB, "manager")], {
+        override: async (method) => {
+          if (method === heldMethod) await held;
+          return undefined;
+        },
+      });
+      const invalidate = renderShare({ owner: false });
+      const dialog = await openShare();
+      if (change === "removal")
+        fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${BOB}` }));
+      else await pickOption(dialog, `Level for ${BOB}`, "Viewer");
+      fireEvent.click(within(dialog).getByRole("button", { name: confirm }));
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("factory-share-dialog")).toBeNull());
+      expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["factory-shared-project"] });
+      release();
+      await waitFor(() =>
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: ["factory-shared-project"] }),
+      );
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    },
+  );
+
+  it("doesn't retry a list read the server refuses", async () => {
+    const recorded = serve([], {
+      override: (method) =>
+        method === "GET"
+          ? [
+              403,
+              { error: { code: "forbidden", message: "This needs Manager access to the project" } },
+            ]
+          : undefined,
     });
-    serve([share(BOB, "manager")], {
-      override: async (method) => {
-        if (method === "DELETE") await held;
-        return undefined;
-      },
-    });
-    const invalidate = renderShare({ owner: false });
+    renderShare({ queryDefaults: true });
     const dialog = await openShare();
-    fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${BOB}` }));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Remove my access" }));
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByTestId("factory-share-dialog")).toBeNull());
-    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["factory-shared-project"] });
-    release();
-    await waitFor(() =>
-      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["factory-shared-project"] }),
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "You can't do this: This needs Manager access to the project",
     );
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    expect(recorded.filter((call) => call.method === "GET")).toHaveLength(1);
   });
 
   it("treats only the caller's exact id as their own", async () => {
