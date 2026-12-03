@@ -37,7 +37,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
-from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+from omnigent.util.uuid import parse_uuid as parse_id
 
 #: Stored event kind codes. Codes are stable; add new kinds at the end.
 EVENT_KINDS: dict[str, int] = {
@@ -214,17 +214,6 @@ class TicketSession:
     session_id: str
     involvement: str | None
     created_at: int
-
-
-def parse_id(value: str | None) -> str | None:
-    """The bare hex form of a uuid in any accepted spelling, or ``None`` if *value* isn't one."""
-    if not value:
-        return None
-    try:
-        decoded = uuid_to_bytes(value)
-        return decoded.hex() if len(decoded) == 16 else None
-    except InvalidUuidError:
-        return None
 
 
 def _require_id(value: str, name: str) -> str:

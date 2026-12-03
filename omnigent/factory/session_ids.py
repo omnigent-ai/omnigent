@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+from omnigent.util.uuid import parse_uuid
 
 
 class SessionIdCodec(Protocol):
@@ -30,13 +30,7 @@ class _UuidSessionIds:
     """Session ids that are uuids, in any spelling, stored as their bare hex."""
 
     def to_stored(self, session_id: str | None) -> str | None:
-        if not session_id:
-            return None
-        try:
-            decoded = uuid_to_bytes(session_id)
-            return decoded.hex() if len(decoded) == 16 else None
-        except InvalidUuidError:
-            return None
+        return parse_uuid(session_id)
 
     def to_public(self, stored: str) -> str:
         return stored

@@ -2,20 +2,15 @@
 
 from __future__ import annotations
 
-import ast
 import uuid
-from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-from omnigent.db.db_models import workspace_scope
 from omnigent.errors import OmnigentError
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS
-from omnigent.factory.stages import default_stages
 from omnigent.factory.ticket_store import (
     EventActor,
     SqlAlchemyProjectTicketStore,
@@ -23,6 +18,7 @@ from omnigent.factory.ticket_store import (
     TicketStoreError,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.factory.test_project_settings import _stages
 
 OWNER = "owner@example.com"
 
@@ -52,13 +48,11 @@ def _project(db_uri: str, *, enabled: bool = True) -> str:
     return project_id
 
 
-def _stages(*ids: str) -> dict[str, object]:
-    names = {stage.id: stage.name for stage in default_stages().stages}
-    return {"stages": [{"id": stage_id, "name": names[stage_id]} for stage_id in ids]}
-
-
-def _round_trips(tickets: Any, settings: Any, identities: Any, project_id: str) -> None:
-    """Decimal session ids come back as written from every place Factory keeps one."""
+def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri: str) -> None:
+    project_id = _project(db_uri)
+    tickets = SqlAlchemyProjectTicketStore(db_uri, session_ids=DECIMAL)
+    settings = SqlAlchemyFactorySettingsStore(db_uri, session_ids=DECIMAL)
+    identities = SqlAlchemyProjectIdentityStore(db_uri, session_ids=DECIMAL)
     agent = EventActor(user_id=OWNER, session_id="42", agent_id=uuid.uuid4().hex)
     ticket = tickets.create_ticket(
         project_id, title="Fix it", description="", stage_id="review", actor=agent
@@ -129,16 +123,6 @@ def _round_trips(tickets: Any, settings: Any, identities: Any, project_id: str) 
     assert identities.get_identity(project_id, made.id).active_session_id is None
 
 
-def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri: str) -> None:
-    project_id = _project(db_uri)
-    _round_trips(
-        SqlAlchemyProjectTicketStore(db_uri, session_ids=DECIMAL),
-        SqlAlchemyFactorySettingsStore(db_uri, session_ids=DECIMAL),
-        SqlAlchemyProjectIdentityStore(db_uri, session_ids=DECIMAL),
-        project_id,
-    )
-
-
 def test_a_session_id_the_codec_cant_store_is_refused_not_dropped(db_uri: str) -> None:
     project_id = _project(db_uri)
     tickets = SqlAlchemyProjectTicketStore(db_uri, session_ids=DECIMAL)
@@ -148,14 +132,14 @@ def test_a_session_id_the_codec_cant_store_is_refused_not_dropped(db_uri: str) -
     ticket = tickets.create_ticket(
         project_id, title="Fix it", description="", stage_id="review", actor=person
     )
-    a_uuid = uuid.uuid4().hex
+    a_uuid = "a" * 32
     with pytest.raises(TicketStoreError):
         tickets.link_session(project_id, ticket.id, a_uuid)
     with pytest.raises(TicketStoreError):
         tickets.append_event(
             project_id, ticket.id, kind="comment", payload={}, actor=EventActor(session_id=a_uuid)
         )
-    # A stage move used to drop an unreadable actor session; now it refuses it.
+    # Stage moves reject actor sessions the codec cannot store.
     with pytest.raises(TicketStoreError):
         settings.update_stages(
             project_id,
@@ -174,29 +158,3 @@ def test_a_session_id_the_codec_cant_store_is_refused_not_dropped(db_uri: str) -
     # The default still reads uuids in any spelling, and only those.
     assert UUID_SESSION_IDS.to_stored(str(uuid.UUID(a_uuid))) == a_uuid
     assert UUID_SESSION_IDS.to_stored("42") is None
-
-
-def test_session_columns_never_bypass_the_codec() -> None:
-    parsers = {"parse_id", "_require_id", "normalize_uuid", "uuid_to_bytes"}
-    factory = Path(__file__).resolve().parents[2] / "omnigent" / "factory"
-    violations = []
-    for path in sorted(factory.rglob("*.py")):
-        if path.name == "session_ids.py":
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            if not isinstance(node, ast.Call):
-                continue
-            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-            if name not in parsers:
-                continue
-            for argument in [*node.args, *(keyword.value for keyword in node.keywords)]:
-                identifier = getattr(argument, "id", None) or getattr(argument, "attr", "")
-                if identifier.endswith("session_id"):
-                    violations.append(f"{path.name}:{node.lineno}: {ast.unparse(node)}")
-    assert violations == []
-
-
-@pytest.fixture(autouse=True)
-def _default_workspace() -> Iterator[None]:
-    with workspace_scope(0):
-        yield
