@@ -230,6 +230,39 @@ class SqlAlchemyCommentStore(CommentStore):
                 for conversation_id, count, last_updated in session.execute(stmt)
             }
 
+    def delete_conversation_batch(self, conversation_id: str, *, limit: int) -> int:
+        """Delete a bounded batch of a conversation's comments. See base class for contract."""
+        if not 1 <= limit <= MAX_COMMENT_PAGE_SIZE:
+            raise ValueError(f"limit must be between 1 and {MAX_COMMENT_PAGE_SIZE}")
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> int:
+            # The workspace/conversation/id primary key bounds this read to *limit* rows.
+            ids = list(
+                session.execute(
+                    select(SqlComment.id)
+                    .where(
+                        SqlComment.workspace_id == workspace_id,
+                        SqlComment.conversation_id == conversation_id,
+                    )
+                    .order_by(SqlComment.id)
+                    .limit(limit)
+                ).scalars()
+            )
+            if ids:
+                session.execute(
+                    delete(SqlComment).where(
+                        SqlComment.workspace_id == workspace_id,
+                        SqlComment.conversation_id == conversation_id,
+                        SqlComment.id.in_(ids),
+                    )
+                )
+            return len(ids)
+
+        return run_write_transaction(
+            self._session_immediate, "delete_conversation_comment_batch", write
+        )
+
     def remove_conversation(self, conversation_id: str) -> None:
         """Delete all comments for a conversation. See base class for contract."""
         stmt = delete(SqlComment).where(

@@ -388,3 +388,50 @@ def test_delete_session_files_batch_bounds_each_transaction(
     assert all(file_store.is_blob_key_orphaned(f.id) for f in solo)
     with pytest.raises(ValueError):
         file_store.delete_session_files_batch(src_session, limit=0)
+
+
+def test_merge_source_metadata_changes_one_nested_dict_of_a_session_file(
+    file_store: SqlAlchemyFileStore,
+) -> None:
+    """Merging keeps other keys and the session, drops ``None`` values, and checks size."""
+    session_id = "6a14d7c2e3a0f8b5c1d9e7f6a5b4c3d2"
+    other_session = "7b25e8d3f4b1a9c6d2e0f8a7b6c5d4e3"
+    saved = file_store.create(
+        "notes.md",
+        5,
+        session_id=session_id,
+        source_metadata={"factory": {"kind": "upload", "folder": "old"}, "width": 3},
+    )
+
+    moved = file_store.merge_source_metadata(
+        saved.id, session_id, "factory", {"folder": "design/research"}, max_bytes=1_000
+    )
+    assert moved is not None and moved.session_id == session_id
+    assert moved.source_metadata == {
+        "factory": {"kind": "upload", "folder": "design/research"},
+        "width": 3,
+    }
+    top = file_store.merge_source_metadata(
+        saved.id, session_id, "factory", {"folder": None}, max_bytes=1_000
+    )
+    assert top is not None and top.source_metadata == {"factory": {"kind": "upload"}, "width": 3}
+    assert file_store.get(saved.id) == top
+
+    # Another session's file, or a missing one, is left alone.
+    assert (
+        file_store.merge_source_metadata(
+            saved.id, other_session, "factory", {"folder": "x"}, max_bytes=1_000
+        )
+        is None
+    )
+    assert (
+        file_store.merge_source_metadata(
+            "0017bdafc0b60ad65aff5ea44c8e294d", session_id, "factory", {}, max_bytes=1_000
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="too large"):
+        file_store.merge_source_metadata(
+            saved.id, session_id, "factory", {"folder": "x" * 100}, max_bytes=50
+        )
+    assert file_store.get(saved.id) == top

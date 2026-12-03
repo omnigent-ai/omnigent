@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from omnigent.server.auth import AuthProvider
     from omnigent.stores import AgentStore
     from omnigent.stores.artifact_store import ArtifactStore
+    from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
 
@@ -235,6 +236,7 @@ class FactoryRuntime:
     :param agent_cache: Reads those agents' specs.
     :param artifact_store: Holds agent bundles and project file bytes.
     :param file_store: Keeps project file rows under each project's files scope.
+    :param comment_store: Keeps review comments on project files, keyed by the files scope.
     :param monotonic: The clock the beta gate's cache ages by.
     :param session_ids: Deployment session-id codec, resolved when each store opens.
     :param beta_ready: Whether beta storage is ready on this server, asked by every beta
@@ -255,6 +257,7 @@ class FactoryRuntime:
         agent_cache: AgentCache | None = None,
         artifact_store: ArtifactStore | None = None,
         file_store: FileStore | None = None,
+        comment_store: CommentStore | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         beta_ready: Callable[[], bool] | None = None,
         session_ids: Callable[[], SessionIdCodec] | None = None,
@@ -265,6 +268,7 @@ class FactoryRuntime:
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
         self.file_store = file_store
+        self.comment_store = comment_store
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._access_provider = access_provider
@@ -1172,14 +1176,15 @@ class FactoryRuntime:
             self._stop_beta_hooks = hooks.register(self)
 
     def prepare_project_deletion(self, project: Project) -> bool:
-        """Drain files while the project still exists so incomplete cleanup can retry."""
+        """Drain files, folders and file comments while the project still exists so
+        incomplete cleanup can retry."""
         if FACTORY_CONFIG_KEY not in project.config:
             return True
         if self.tickets.count_project_tickets(project.id, limit=1):
             return False
         if not self._delete_project_files(project.id):
             return False
-        return True
+        return self._delete_project_file_review(project.id)
 
     def delete_project_data(
         self, project: Project, *, user_ids: Sequence[str] | None = None
@@ -1220,6 +1225,20 @@ class FactoryRuntime:
             self.artifact_store,
             project_id,
             max_batches=PROJECT_DELETE_MAX_BATCHES,
+        )
+
+    def _delete_project_file_review(self, project_id: str) -> bool:
+        """Delete the project's folders and file comments in bounded batches; ``False``
+        while some remain."""
+        from omnigent.factory.file_comments import delete_project_comments
+        from omnigent.factory.file_folders import delete_project_folders
+
+        if self.file_store is not None and not delete_project_folders(
+            self.file_store, project_id, max_batches=PROJECT_DELETE_MAX_BATCHES
+        ):
+            return False
+        return self.comment_store is None or delete_project_comments(
+            self.comment_store, project_id, max_batches=PROJECT_DELETE_MAX_BATCHES
         )
 
     def delete_ticket(self, project_id: str, ticket_id: str) -> bool:

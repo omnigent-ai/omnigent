@@ -1,0 +1,409 @@
+"""Folders and review comments on Factory project files: kept in file metadata, folder
+placeholders and the core comments table under reserved scopes, read in bounded pages
+and only through Factory's routes, at each route's level."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory import file_comments, file_folders, files
+from omnigent.factory import runtime as runtime_module
+from omnigent.factory.ticket_store import TicketEventCapError
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.routes.comments import create_comments_router
+from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
+from tests.server.routes.test_factory_file_routes import (  # noqa: F401
+    _created,
+    _ok,
+    _ticking_clock,
+    _upload,
+    board,
+)
+from tests.server.routes.test_factory_routes import (
+    AS_ALICE,
+    AS_BOB,
+    _from_agent,
+    _project,
+    _share,
+)
+from tests.server.test_project_access_provider import ALICE, BOB
+
+pytestmark = pytest.mark.asyncio
+
+
+def _with_comments(app: FastAPI, db_uri: str) -> SqlAlchemyCommentStore:
+    """Give the app's Factory the server's comment store, with the core comment routes."""
+    store = SqlAlchemyCommentStore(db_uri)
+    app.state.factory.comment_store = store
+    app.include_router(
+        create_comments_router(
+            store,
+            UnifiedAuthProvider(source="header"),
+            SqlAlchemyPermissionStore(db_uri),
+            SqlAlchemyConversationStore(db_uri),
+        ),
+        prefix="/v1",
+    )
+    return store
+
+
+async def test_files_keep_a_folder_in_their_metadata_and_list_by_it(
+    board: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    client, _app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    folders_url = f"{url}/folders"
+    spec = _created(
+        await _upload(client, url, title="Spec", folder=" design / research ", description="v1")
+    )
+    assert spec["folder"] == "design/research"
+    top = _created(await _upload(client, url, "top.md"))
+    assert top["folder"] == ""
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    ticket = _ok(await client.post(tickets_url, json={"title": "Review"}, headers=AS_ALICE))
+    attached = _created(
+        await _upload(client, f"{tickets_url}/{ticket['id']}/attachments", folder="design")
+    )
+    assert (attached["folder"], attached["ticket_id"]) == ("design", ticket["id"])
+
+    # A folder filter keeps that folder's own files from the bounded page, not subfolders'.
+    for folder, expected in (("design/research", [spec]), ("design", [attached]), ("", [top])):
+        listed = _ok(await client.get(url, params={"folder": folder}, headers=AS_ALICE))
+        assert [item["id"] for item in listed["data"]] == [item["id"] for item in expected]
+    paged = _ok(await client.get(url, params={"folder": "design", "limit": 1}, headers=AS_ALICE))
+    assert paged["data"] == [attached] and paged["next_cursor"] is not None
+    # Saving into a folder registered it and its parent, so the folder tree lists them.
+    with recorded_statements(db_uri) as statements:
+        folders = _ok(await client.get(folders_url, headers=AS_ALICE))
+    assert sorted(item["path"] for item in folders["data"]) == ["design", "design/research"]
+    scans = [statement for statement in statements if "FROM files" in statement]
+    assert scans and all("files.session_id = ?" in statement for statement in scans)
+
+    # Moving changes only the folder, keeps the file's other metadata, and registers it.
+    moved = _ok(
+        await client.patch(
+            f"{url}/{spec['id']}", json={"folder": "archive/2026"}, headers=AS_ALICE
+        )
+    )
+    assert moved == {**spec, "folder": "archive/2026"}
+    assert _ok(await client.get(f"{url}/{spec['id']}", headers=AS_ALICE)) == moved
+    back = _ok(await client.patch(f"{url}/{spec['id']}", json={"folder": "/"}, headers=AS_ALICE))
+    assert back["folder"] == "" and back["title"] == "Spec"
+    paths = [item["path"] for item in _ok(await client.get(folders_url, headers=AS_ALICE))["data"]]
+    assert sorted(paths) == ["archive", "archive/2026", "design", "design/research"]
+
+    # Empty folders can be made, and removing one leaves its subfolders and files alone.
+    made = _created(await client.post(folders_url, json={"path": " plans/ q1 "}, headers=AS_ALICE))
+    assert made == {"object": "factory.folder", "path": "plans/q1"}
+    assert (
+        _created(await client.post(folders_url, json={"path": "plans/q1"}, headers=AS_ALICE))
+        == made
+    )
+    removed = _ok(await client.delete(folders_url, params={"path": "design/"}, headers=AS_ALICE))
+    assert removed == {"path": "design", "object": "factory.folder.deleted", "deleted": True}
+    gone = await client.delete(folders_url, params={"path": "design"}, headers=AS_ALICE)
+    assert gone.status_code == 404
+    paths = [item["path"] for item in _ok(await client.get(folders_url, headers=AS_ALICE))["data"]]
+    assert sorted(paths) == ["archive", "archive/2026", "design/research", "plans", "plans/q1"]
+    # The removed folder is still named by its file, from which clients show it.
+    assert _ok(await client.get(f"{url}/{attached['id']}", headers=AS_ALICE))["folder"] == "design"
+    first = _ok(await client.get(folders_url, params={"limit": 2}, headers=AS_ALICE))
+    rest = _ok(
+        await client.get(folders_url, params={"after": first["next_cursor"]}, headers=AS_ALICE)
+    )
+    assert [item["path"] for item in first["data"] + rest["data"]] == paths
+
+    for bad in ("../x", "a/" * file_folders.FOLDER_MAX_DEPTH + "z", "x" * 81, "a\x00b"):
+        response = await client.patch(f"{url}/{top['id']}", json={"folder": bad}, headers=AS_ALICE)
+        assert response.status_code == 400, bad
+        assert (
+            await client.post(folders_url, json={"path": bad}, headers=AS_ALICE)
+        ).status_code == 400, bad
+    assert (await _upload(client, url, folder="..")).status_code == 400
+    assert (
+        await client.post(folders_url, json={"path": " / "}, headers=AS_ALICE)
+    ).status_code == 400
+    # Placeholders are never project files.
+    listed = _ok(await client.get(url, params={"limit": 100}, headers=AS_ALICE))
+    assert {item["id"] for item in listed["data"]} == {spec["id"], top["id"], attached["id"]}
+    placeholder = SqlAlchemyFileStore(db_uri).list(file_folders.folders_scope(project_id)).data[0]
+    assert (await client.get(f"{url}/{placeholder.id}", headers=AS_ALICE)).status_code == 404
+
+
+async def test_a_viewer_reads_folders_and_an_agent_moves_only_agents_files(
+    board: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    client, _app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    folders_url = f"{url}/folders"
+    upload = _created(await _upload(client, url, folder="docs"))
+    _share(db_uri, project_id, LEVEL_READ)
+    for read in (folders_url, f"{url}?folder=docs"):
+        assert (await client.get(read, headers=AS_BOB)).status_code == 200, read
+    move = {"json": {"folder": "elsewhere"}, "headers": AS_BOB}
+    assert (await client.patch(f"{url}/{upload['id']}", **move)).status_code == 403
+    assert (
+        await client.post(folders_url, json={"path": "new"}, headers=AS_BOB)
+    ).status_code == 403
+    assert (
+        await client.delete(folders_url, params={"path": "docs"}, headers=AS_BOB)
+    ).status_code == 403
+
+    _share(db_uri, project_id, LEVEL_EDIT)
+    agent = _from_agent(db_uri, BOB)
+    artifact = _created(await _upload(client, url, "log.txt", b"ok", "text/plain", headers=agent))
+    refused = await client.patch(f"{url}/{upload['id']}", json={"folder": "x"}, headers=agent)
+    assert refused.status_code == 403 and "agents saved" in refused.text
+    moved = await client.patch(f"{url}/{artifact['id']}", json={"folder": "logs"}, headers=agent)
+    assert _ok(moved)["folder"] == "logs"
+    # Agents add folders but leave removing them to people.
+    assert (
+        await client.post(folders_url, json={"path": "runs"}, headers=agent)
+    ).status_code == 201
+    kept = await client.delete(folders_url, params={"path": "docs"}, headers=agent)
+    assert kept.status_code == 403
+    # Bob, now an Editor, moves Alice's upload in person.
+    assert _ok(await client.patch(f"{url}/{upload['id']}", **move))["folder"] == "elsewhere"
+    # Another project's file isn't in this one's scope.
+    other = await _project(client, db_uri)
+    elsewhere = _created(await _upload(client, f"/v1/projects/{other}/files"))
+    missing = await client.patch(
+        f"{url}/{elsewhere['id']}", json={"folder": "x"}, headers=AS_ALICE
+    )
+    assert missing.status_code == 404
+
+
+async def test_file_comments_live_under_the_files_scope_at_each_level(
+    board: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    client, app, project_id = board
+    store = _with_comments(app, db_uri)
+    url = f"/v1/projects/{project_id}/files"
+    doc = _created(await _upload(client, url, "design.md", b"# Design\nUse folders."))
+    other = _created(await _upload(client, url, "other.md"))
+    comments = f"{url}/{doc['id']}/comments"
+    anchor = {"start_index": 9, "end_index": 20, "anchor_content": "Use folders"}
+    alices = _created(
+        await client.post(comments, json={"body": "Why?", **anchor}, headers=AS_ALICE)
+    )
+    assert (alices["path"], alices["created_by"], alices["status"]) == (doc["id"], ALICE, "draft")
+    assert alices["conversation_id"] == files.files_scope(project_id)
+    _created(
+        await client.post(
+            f"{url}/{other['id']}/comments", json={"body": "x", **anchor}, headers=AS_ALICE
+        )
+    )
+
+    _share(db_uri, project_id, LEVEL_READ)
+    listed = _ok(await client.get(comments, headers=AS_BOB))
+    assert listed == {"object": "list", "data": [alices], "next_cursor": None}
+    viewer_write = await client.post(comments, json={"body": "+1", **anchor}, headers=AS_BOB)
+    assert viewer_write.status_code == 403
+    _share(db_uri, project_id, LEVEL_EDIT)
+    bobs = _created(await client.post(comments, json={"body": "Agreed", **anchor}, headers=AS_BOB))
+    # Pages read the scope's comments in id order and keep this file's.
+    seen: list[str] = []
+    after: str | None = None
+    for _ in range(4):
+        page = _ok(
+            await client.get(comments, params={"limit": 1, "after": after}, headers=AS_ALICE)
+        )
+        seen += [item["id"] for item in page["data"]]
+        if (after := page["next_cursor"]) is None:
+            break
+    assert sorted(seen) == sorted([alices["id"], bobs["id"]])
+
+    # Any Editor resolves; only the author rewrites; the author or a Manager deletes.
+    alice_comment = f"{comments}/{alices['id']}"
+    resolved = await client.patch(alice_comment, json={"status": "addressed"}, headers=AS_BOB)
+    assert _ok(resolved)["status"] == "addressed"
+    rewrite = await client.patch(alice_comment, json={"body": "Mine now"}, headers=AS_BOB)
+    assert rewrite.status_code == 403
+    assert (await client.delete(alice_comment, headers=AS_BOB)).status_code == 403
+    edited = _ok(
+        await client.patch(alice_comment, json={"body": "Why folders?"}, headers=AS_ALICE)
+    )
+    assert (edited["body"], edited["status"]) == ("Why folders?", "addressed")
+    assert (
+        await client.patch(alice_comment, json={"status": "done"}, headers=AS_ALICE)
+    ).status_code == 422
+    deleted = _ok(await client.delete(f"{comments}/{bobs['id']}", headers=AS_ALICE))
+    assert deleted == {"id": bobs["id"], "object": "factory.file_comment.deleted", "deleted": True}
+
+    # An agent replies signed as an agent, resolves, but never rewrites or deletes.
+    agent = _from_agent(db_uri, ALICE)
+    reply = _created(await client.post(comments, json={"body": "Done", **anchor}, headers=agent))
+    assert reply["created_by"].endswith(" (agent)")
+    reopened = await client.patch(alice_comment, json={"status": "draft"}, headers=agent)
+    assert _ok(reopened)["status"] == "draft"
+    agent_rewrite = await client.patch(alice_comment, json={"body": "x"}, headers=agent)
+    assert agent_rewrite.status_code == 403
+    assert (await client.delete(alice_comment, headers=agent)).status_code == 403
+
+    # A comment is reached only through its own file, and never through core routes.
+    misplaced = f"{url}/{other['id']}/comments/{alices['id']}"
+    assert (
+        await client.patch(misplaced, json={"status": "draft"}, headers=AS_ALICE)
+    ).status_code == 404
+    assert (await client.delete(misplaced, headers=AS_ALICE)).status_code == 404
+    core = f"/v1/sessions/{files.files_scope(project_id)}/comments"
+    assert (await client.get(core, headers=AS_ALICE)).status_code == 404
+    assert (await client.delete(f"{core}/{alices['id']}", headers=AS_ALICE)).status_code == 404
+    bad = await client.post(
+        comments, json={"body": "x", "start_index": 5, "end_index": 1}, headers=AS_ALICE
+    )
+    assert bad.status_code == 400
+    # Offsets stay within the comments table's 32-bit columns.
+    huge = {"body": "x", "start_index": 0, "end_index": file_comments.OFFSET_MAX + 1}
+    assert (await client.post(comments, json=huge, headers=AS_ALICE)).status_code == 422
+    blank = {"body": "  ", "start_index": 0, "end_index": 1}
+    assert (await client.post(comments, json=blank, headers=AS_ALICE)).status_code == 400
+    assert (
+        await client.get(comments, params={"after": "nope"}, headers=AS_ALICE)
+    ).status_code == 400
+
+    # Deleting the file makes its comments unreachable; they go with the project.
+    _ok(await client.delete(f"{url}/{doc['id']}", headers=AS_ALICE))
+    assert (await client.get(comments, headers=AS_ALICE)).status_code == 404
+    assert (
+        await client.patch(alice_comment, json={"status": "draft"}, headers=AS_ALICE)
+    ).status_code == 404
+    assert store.get(alices["id"], files.files_scope(project_id)) is not None
+
+
+async def test_project_delete_removes_folders_and_file_comments_in_batches(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, app, project_id = board
+    store = _with_comments(app, db_uri)
+    url = f"/v1/projects/{project_id}/files"
+    doc = _created(await _upload(client, url, folder="a/b"))
+    anchor = {"start_index": 0, "end_index": 1}
+    for body in ("one", "two"):
+        _created(
+            await client.post(
+                f"{url}/{doc['id']}/comments", json={"body": body, **anchor}, headers=AS_ALICE
+            )
+        )
+    kept_project = await _project(client, db_uri)
+    kept_doc = _created(await _upload(client, f"/v1/projects/{kept_project}/files", folder="k"))
+    kept = _created(
+        await client.post(
+            f"/v1/projects/{kept_project}/files/{kept_doc['id']}/comments",
+            json={"body": "kept", **anchor},
+            headers=AS_ALICE,
+        )
+    )
+    # With Factory turned off for the project, its deletion still cleans up.
+    app.state.factory.settings.update(project_id, actor_user_id=ALICE, changes={"enabled": False})
+    monkeypatch.setattr(file_folders, "FOLDER_DELETE_BATCH", 1)
+    monkeypatch.setattr(file_comments, "COMMENT_DELETE_BATCH", 1)
+    monkeypatch.setattr(runtime_module, "PROJECT_DELETE_MAX_BATCHES", 1)
+    file_store = SqlAlchemyFileStore(db_uri)
+    folders = file_folders.folders_scope(project_id)
+    scope = files.files_scope(project_id)
+    # Each try deletes one folder or comment per batch, then retries until all are gone.
+    statuses = [
+        (await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)).status_code
+        for _ in range(6)
+    ]
+    assert statuses[:4] == [409, 409, 409, 409] and 200 in statuses, statuses
+    assert file_store.list(folders).data == [] and file_store.get(doc["id"]) is None
+    assert store.list_page(scope)[0] == []
+    [kept_folder] = file_store.list(file_folders.folders_scope(kept_project)).data
+    assert kept_folder.filename == "k"
+    assert store.get(kept["id"], files.files_scope(kept_project)) is not None
+
+
+@pytest.mark.parametrize(
+    ("raw", "canonical"),
+    [
+        ("", ""),
+        (" / ", ""),
+        ("a\\b//c/", "a/b/c"),
+        ("Cafe\u0301", "Caf\u00e9"),
+        ("/".join("x" * 8), "/".join("x" * 8)),
+    ],
+)
+async def test_folder_paths_are_canonical(raw: str, canonical: str) -> None:
+    assert file_folders.folder_path(raw) == canonical
+
+
+@pytest.mark.parametrize("raw", ["..", "a/./b", "/".join("x" * 9), "x" * 81, "a\x00b", "a\u200bb"])
+async def test_folder_paths_refuse_unusable_names(raw: str) -> None:
+    with pytest.raises(OmnigentError) as refused:
+        file_folders.folder_path(raw)
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+
+
+async def test_a_folder_registered_concurrently_is_kept_once(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, app, project_id = board
+    _created(
+        await client.post(
+            f"/v1/projects/{project_id}/files/folders", json={"path": "a"}, headers=AS_ALICE
+        )
+    )
+    # Another request wrote the placeholder between this one's read and its insert.
+    file_store = app.state.factory.file_store
+    monkeypatch.setattr(file_store, "get", lambda *_args, **_kwargs: None)
+    again = await client.post(
+        f"/v1/projects/{project_id}/files/folders", json={"path": "a"}, headers=AS_ALICE
+    )
+    assert _created(again)["path"] == "a"
+    [placeholder] = SqlAlchemyFileStore(db_uri).list(file_folders.folders_scope(project_id)).data
+    assert placeholder.filename == "a"
+
+
+async def test_a_folder_is_registered_only_after_its_file_is_saved_or_moved(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    ticket = _ok(await client.post(tickets_url, json={"title": "Full"}, headers=AS_ALICE))
+    file_store = SqlAlchemyFileStore(db_uri)
+    folders = file_folders.folders_scope(project_id)
+
+    def full(*_args: Any, **_kwargs: Any) -> None:
+        raise TicketEventCapError("The ticket has no room left for activity")
+
+    # An attachment whose output can't be recorded is removed, and registers no folder.
+    with monkeypatch.context() as patched:
+        patched.setattr(app.state.factory.tickets, "append_event", full)
+        refused = await _upload(
+            client, f"{tickets_url}/{ticket['id']}/attachments", folder="archive", headers=AS_ALICE
+        )
+    assert refused.status_code == 409, refused.text
+    assert file_store.list(folders).data == []
+
+    # A file that saved or moved keeps its folder even if registering it fails.
+    def unavailable(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("placeholder storage unavailable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(files, "register_folder", unavailable)
+        saved = _created(await _upload(client, url, folder="drafts", headers=AS_ALICE))
+        moved = await client.patch(
+            f"{url}/{saved['id']}", json={"folder": "final"}, headers=AS_ALICE
+        )
+    assert saved["folder"] == "drafts" and _ok(moved)["folder"] == "final"
+    assert file_store.list(folders).data == []
