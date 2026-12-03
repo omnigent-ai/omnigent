@@ -238,41 +238,42 @@ export function FactoryShareDialog({
             Share
           </Button>
         </form>
-        {/* Below the form scrolls, so the user field's suggestions aren't clipped. */}
+        {/* Shown above the scrolling list, so they stay in view whichever row asked. */}
+        {selfChange && (
+          <Alert role="alertdialog" aria-label="Change your own access" className="bg-muted/50">
+            <InfoIcon />
+            <AlertTitle>
+              {selfChange.level === null ? "Remove your own access?" : "Give up Manager?"}
+            </AlertTitle>
+            <AlertDescription>
+              <p>
+                {selfChange.level === null
+                  ? "You won’t be able to open this project again unless someone shares it with you."
+                  : "You won’t be able to manage its team or who has access unless someone makes you a Manager again."}
+              </p>
+              <div className="mt-2 flex gap-2">
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  loading={busy}
+                  onClick={() => apply(selfChange, true)}
+                >
+                  {selfChange.level === null ? "Remove my access" : "Give up Manager"}
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => setSelfChange(null)}>
+                  Cancel
+                </Button>
+              </div>
+            </AlertDescription>
+          </Alert>
+        )}
+        {error && (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        )}
+        {/* Only the list scrolls, so the user field's suggestions aren't clipped. */}
         <div className="-mx-1 flex min-h-0 flex-col gap-4 overflow-y-auto px-1">
-          {selfChange && (
-            <Alert role="alertdialog" aria-label="Change your own access" className="bg-muted/50">
-              <InfoIcon />
-              <AlertTitle>
-                {selfChange.level === null ? "Remove your own access?" : "Give up Manager?"}
-              </AlertTitle>
-              <AlertDescription>
-                <p>
-                  {selfChange.level === null
-                    ? "You won’t be able to open this project again unless someone shares it with you."
-                    : "You won’t be able to manage its team or who has access unless someone makes you a Manager again."}
-                </p>
-                <div className="mt-2 flex gap-2">
-                  <Button
-                    size="sm"
-                    variant="destructive"
-                    loading={busy}
-                    onClick={() => apply(selfChange, true)}
-                  >
-                    {selfChange.level === null ? "Remove my access" : "Give up Manager"}
-                  </Button>
-                  <Button size="sm" variant="outline" onClick={() => setSelfChange(null)}>
-                    Cancel
-                  </Button>
-                </div>
-              </AlertDescription>
-            </Alert>
-          )}
-          {error && (
-            <p role="alert" className="text-sm text-destructive">
-              {error}
-            </p>
-          )}
           <ul aria-label="People with access" className="flex flex-col gap-2">
             <li className="flex items-center justify-between gap-2 text-sm">
               <span className="truncate">{owner ? "You" : "The project owner"}</span>
