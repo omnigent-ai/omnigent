@@ -1558,9 +1558,11 @@ describe("warm switch main column with the tabs sidebar", () => {
       tabsSidebar,
     );
     await screen.findByText("alpha transcript");
+    // The row itself, not <main>, which also carries data-chat-pane-strip.
+    const chatPaneRow = () => screen.queryByRole("group", { name: "Chat pane" });
     const switchPlaces = () =>
       [...document.querySelectorAll('[data-testid="view-mode-toggle"]')].map((toggle) =>
-        toggle.closest("[data-chat-pane-strip]")
+        chatPaneRow()?.contains(toggle)
           ? "chat pane row"
           : toggle.closest("header")
             ? "header"
@@ -1572,6 +1574,13 @@ describe("warm switch main column with the tabs sidebar", () => {
     // The switch shows the routed session's view, so it waits for the route; the row keeps its room.
     expect(switchPlaces()).toEqual([]);
     expect(column()).toMatchObject({ session: "conv_b", chatPaneStrip: true });
+    const pendingRow = chatPaneRow();
+    expect(pendingRow).not.toBeNull();
+    expect(pendingRow).not.toHaveAttribute("hidden");
+    expect(pendingRow!.closest("main[data-session-id]")).toHaveAttribute(
+      "data-session-id",
+      "conv_b",
+    );
 
     fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
     expect(switchPlaces()).toEqual(["chat pane row"]);

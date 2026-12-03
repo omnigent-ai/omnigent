@@ -644,25 +644,28 @@ def test_a_floating_pane_maximizes_on_a_double_click_away_from_its_move_handle(
     _capture_both_schemes(page, "pane-maximized")
 
 
-# Every frame, each visible pane's session against the column's: where they differ, a pane
-# painted in another session's card.
+# Every frame: the column's session and layout ("terminal" when its panes draw their own cards,
+# "chat" for a lone chat card), the visible panes' sessions, and whether the view switch shows.
 _RECORD_PANE_SESSIONS = """() => {
-  window.__mismatchedFrames = [];
+  window.__frames = [];
   window.__recording = true;
   const owner = (element) =>
     element.closest("[data-terminal-focus-surface]")?.getAttribute("data-terminal-focus-surface")
       .split(":").pop();
   const sample = () => {
     if (!window.__recording) return;
-    const column = document.querySelector("main[data-session-id]")?.dataset.sessionId;
-    for (const pane of document.querySelectorAll("[data-terminal-pane]")) {
-      if (!pane.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
-      const session = owner(pane);
-      if (session && session !== column) {
-        window.__mismatchedFrames.push({ column, pane: session });
-        break;
-      }
-    }
+    const main = document.querySelector("main[data-session-id]");
+    const panes = [...document.querySelectorAll("[data-terminal-pane]")].filter((pane) =>
+      pane.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
+    );
+    window.__frames.push({
+      column: main?.dataset.sessionId,
+      layout: main?.closest("[data-main-view]")?.dataset.mainView,
+      panes: panes.map(owner),
+      toggle: [...document.querySelectorAll('[data-testid="view-mode-toggle"]')].some((toggle) =>
+        toggle.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
+      ),
+    });
     requestAnimationFrame(sample);
   };
   requestAnimationFrame(sample);
@@ -692,6 +695,8 @@ def test_a_warm_switch_paints_each_split_in_its_own_sessions_column(
         # to be seen.
         cdp = page.context.new_cdp_session(page)
         cdp.send("Emulation.setCPUThrottlingRate", {"rate": 4})
+        # The switch waits for the route, so once it shows, the setup's own switch has committed.
+        expect(page.get_by_test_id("view-mode-toggle")).to_be_visible(timeout=30_000)
         page.evaluate(_RECORD_PANE_SESSIONS)
         for session_id in (lone_id, split_id):
             page.locator(f'a[href$="/c/{session_id}"]').first.click()
@@ -702,6 +707,24 @@ def test_a_warm_switch_paints_each_split_in_its_own_sessions_column(
             page.wait_for_timeout(1_500)
         page.evaluate("window.__recording = false")
         cdp.send("Emulation.setCPUThrottlingRate", {"rate": 1})
-        mismatched = page.evaluate("window.__mismatchedFrames")
+        frames = page.evaluate("window.__frames")
+        # A split draws its own cards and a lone chat one card, whichever session's panes show.
+        layouts = {split_id: "terminal", lone_id: "chat"}
+        mismatched = [
+            frame
+            for frame in frames
+            if frame["layout"] != layouts.get(frame["column"])
+            or any(layouts.get(pane) != frame["layout"] for pane in frame["panes"])
+            or any(pane != frame["column"] for pane in frame["panes"])
+        ]
         assert mismatched == [], mismatched[:3]
+        # Back to the split, its panes show while its switch waits for the route: those frames
+        # are the pending switch, so the checks above saw it.
+        back = next(i for i, frame in enumerate(frames) if frame["column"] == lone_id)
+        pending = [
+            frame
+            for frame in frames[back:]
+            if frame["column"] == split_id and split_id in frame["panes"] and not frame["toggle"]
+        ]
+        assert len(pending) >= 3, f"only {len(pending)} frames sampled the pending switch"
         expect(panes.locator("[data-chat-pane-body]")).to_be_visible()
