@@ -703,10 +703,11 @@ function AppShellImpl() {
 
   // Desktop settings need the sidebar's Back row. Mobile section links keep
   // the drawer state chosen by navigation; the header can reopen the menu.
-  // Restore the prior sidebar preference when leaving settings.
+  // Pin before paint so no Settings frame shows a collapsed sidebar, and
+  // restore the prior sidebar preference when leaving settings.
   const { inSettings } = useSettingsRoute();
   const sidebarOpenBeforeSettingsRef = useRef<boolean | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (inSettings) {
       // Stash inside the updater so it reads the CURRENT value rather than a
       // closure captured before the pin, and so a re-render while already on
