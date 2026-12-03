@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import { factoryKeys } from "@/lib/factoryApi";
+import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
@@ -16,6 +18,11 @@ import {
   useProjectComposerStore,
 } from "./ProjectHomeHeader";
 
+const viewport = vi.hoisted(() => ({ phone: false }));
+vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
+  ...(await importOriginal<typeof MobileViewportModule>()),
+  useIsMobileViewport: () => viewport.phone,
+}));
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: vi.fn() }));
 vi.mock("@/shell/NewChatDialog", () => ({
   NewChatLandingScreen: ({ onClose }: { onClose: () => void }) => (
@@ -1948,5 +1955,262 @@ describe("Factory end stages", () => {
     );
     // The refetched ticket has no finish, so the row goes.
     await waitFor(() => expect(within(panel).queryByTestId("factory-ticket-finished")).toBeNull());
+  });
+});
+
+describe("Factory board controls", () => {
+  afterEach(() => {
+    viewport.phone = false;
+    localStorage.clear();
+  });
+
+  /** Lays out the lanes side by side, so a drag can land on one. */
+  function layOutLanes() {
+    const boxes: Record<string, [number, number, number, number]> = {
+      "factory-lane-open": [0, 0, 200, 600],
+      "factory-lane-done": [300, 0, 200, 600],
+      "factory-ticket-card": [10, 60, 180, 60],
+    };
+    const labeled = Object.keys(boxes)
+      .map((id) => `[data-testid="${id}"]`)
+      .join(",");
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      // An element without a box of its own, such as the drag overlay, takes its content's.
+      const own = this.dataset.testid ?? this.querySelector<HTMLElement>(labeled)?.dataset.testid;
+      const [x, y, width, height] = boxes[own ?? ""] ?? [0, 0, 0, 0];
+      return {
+        x,
+        y,
+        left: x,
+        top: y,
+        width,
+        height,
+        right: x + width,
+        bottom: y + height,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+  }
+
+  // Each step renders before the next, as a real drag does, so the drop target is known.
+  async function dragCardToDone(card: HTMLElement) {
+    await act(async () => {
+      fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+    });
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
+    });
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 340, clientY: 80 });
+    });
+    await dragSettled();
+  }
+
+  // dnd-kit swallows clicks for 50 ms after a drag ends; let that pass between tests.
+  function dragSettled() {
+    return act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 60);
+      });
+    });
+  }
+
+  it("lets an Editor drag a card to another stage, through the ticket's stage write", async () => {
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    await dragCardToDone(card);
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "PATCH",
+        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+        body: { stage_id: "done" },
+      }),
+    );
+    // The drop doesn't also open the card it moved.
+    expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+  });
+
+  it("doesn't let a Viewer drag cards", async () => {
+    const recorded = serve({ owned: false, level: LEVEL_READ });
+    renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    await dragCardToDone(card);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+  });
+
+  it("collapses a lane to a strip, remembers it for the project, and expands it again", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    fireEvent.click(within(lane).getByRole("button", { name: "Collapse Open" }));
+    const strip = screen.getByRole("region", { name: "Open" });
+    expect(strip).toHaveAttribute("data-collapsed");
+    // The strip's control still says how many tickets it holds.
+    await waitFor(() =>
+      expect(within(strip).getByRole("button", { name: "Expand Open, 1" })).toHaveFocus(),
+    );
+    expect(
+      JSON.parse(localStorage.getItem(`omnigent.factoryBoard.collapsed.${PROJECT_ID}`) ?? "{}"),
+    ).toEqual({ open: true });
+    cleanup();
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const again = await screen.findByRole("region", { name: "Open" });
+    expect(again).toHaveAttribute("data-collapsed");
+    fireEvent.click(within(again).getByRole("button", { name: /Expand Open/ }));
+    expect(screen.getByRole("region", { name: "Open" })).not.toHaveAttribute("data-collapsed");
+  });
+
+  /** A board with two active and two end stages. */
+  function serveTwoEnds() {
+    const project = `/v1/projects/${PROJECT_ID}`;
+    return serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) => {
+        if (path === `${project}/factory`) {
+          const stages = [
+            { id: "open", name: "Open", is_complete: false, outcome: null },
+            { id: "working", name: "Working", is_complete: false, outcome: null },
+            { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
+            { id: "dropped", name: "Dropped", is_complete: true, outcome: "cancelled" },
+          ];
+          return [200, { stages: { stages }, permission_level: LEVEL_EDIT }];
+        }
+        return undefined;
+      },
+    });
+  }
+
+  /** A board *px* wide; 800 has room for three open lanes and a strip, not four lanes. */
+  function narrowBoard(px = 800) {
+    return vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.dataset.testid === "factory-ticket-board" ? px : 0;
+    });
+  }
+
+  it("keeps end lanes open when Finished opens on a narrow board, with its fold control", async () => {
+    serveTwoEnds();
+    const width = narrowBoard();
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
+    const merged = await screen.findByRole("region", { name: "Merged" });
+    expect(merged).not.toHaveAttribute("data-collapsed");
+    expect(screen.getByRole("region", { name: "Dropped" })).not.toHaveAttribute("data-collapsed");
+    // An active lane makes the room instead.
+    expect(screen.getByRole("region", { name: "Working" })).toHaveAttribute("data-collapsed");
+    await waitFor(() =>
+      expect(within(merged).getByRole("button", { name: "Fold finished stages" })).toHaveFocus(),
+    );
+    width.mockRestore();
+  });
+
+  it.each([800, 532])(
+    "doesn't collapse an active lane when a drag shows the end lanes (%ipx)",
+    async (boardPx) => {
+      serveTwoEnds();
+      const width = narrowBoard(boardPx);
+      renderHome(true);
+      const card = await within(await screen.findByRole("region", { name: "Open" })).findByRole(
+        "link",
+        { name: /Fix the login redirect/ },
+      );
+      layOutLanes();
+      await act(async () => {
+        fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+      });
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+      });
+      // The drag shows Merged and Dropped as strips, which take drops; Working stays open.
+      expect(await screen.findByRole("region", { name: "Merged" })).toHaveAttribute(
+        "data-collapsed",
+      );
+      expect(screen.getByRole("region", { name: "Dropped" })).toHaveAttribute("data-collapsed");
+      expect(screen.getByRole("region", { name: "Working" })).not.toHaveAttribute("data-collapsed");
+      await act(async () => {
+        fireEvent.mouseUp(document, { clientX: 30, clientY: 70 });
+      });
+      await dragSettled();
+      width.mockRestore();
+    },
+  );
+
+  it("keeps the fold control on a first end lane someone collapsed", async () => {
+    localStorage.setItem(
+      `omnigent.factoryBoard.collapsed.${PROJECT_ID}`,
+      JSON.stringify({ merged: true }),
+    );
+    serveTwoEnds();
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
+    const merged = await screen.findByRole("region", { name: "Merged" });
+    expect(merged).toHaveAttribute("data-collapsed");
+    fireEvent.click(within(merged).getByRole("button", { name: "Fold finished stages" }));
+    expect(await screen.findByRole("button", { name: /^Finished/ })).toHaveFocus();
+  });
+
+  it("offers no lane collapse or drag while searching", async () => {
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        path.endsWith("/tickets/search")
+          ? [200, { data: [ticket()], next_cursor: null }]
+          : undefined,
+    });
+    renderHome(true, "/projects/Payments");
+    await screen.findByRole("region", { name: "Open" });
+    act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Collapse Open" })).toBeNull());
+    // The same drag that moves a card on the board leaves a search result where it is.
+    const lane = screen.getByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    await dragCardToDone(card);
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+    act(() => useProjectBoardSearchStore.getState().setQuery(""));
+  });
+
+  it("shows one stage at a time on phones, from tabs that remember the last one", async () => {
+    viewport.phone = true;
+    // The phone header shows the project's menu, whose actions come from the sidebar.
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Open1", "Done"]);
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Done/ }));
+    expect(await screen.findByText("No tickets")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
+    cleanup();
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    expect(await screen.findByRole("tab", { selected: true })).toHaveTextContent("Done");
   });
 });

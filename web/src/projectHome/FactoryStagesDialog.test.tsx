@@ -49,15 +49,21 @@ function serve({
   counts = {},
   summaryFails = false,
   settingsFailures = 0,
+  reviewStage,
+  reviewStageFailures = 0,
 }: {
   stages: Stage[];
   level?: number;
   counts?: Record<string, number>;
   summaryFails?: boolean;
+  reviewStage?: string;
+  /** How many review-stage writes fail before one succeeds. */
+  reviewStageFailures?: number;
   /** How many reads of the settings fail before they succeed. */
   settingsFailures?: number;
 }): Recorded[] {
   let failures = settingsFailures;
+  let reviewFailuresLeft = reviewStageFailures;
   const recorded: Recorded[] = [];
   const project = `/v1/projects/${PROJECT_ID}`;
   vi.stubGlobal(
@@ -72,7 +78,7 @@ function serve({
         failures -= 1;
         reply = [500, { error: { message: "Unavailable" } }];
       } else if (url.pathname === `${project}/factory`) {
-        reply = [200, { stages: { stages }, permission_level: level }];
+        reply = [200, { stages: { stages }, review_stage: reviewStage, permission_level: level }];
       } else if (url.pathname === `${project}/tickets/summary`) {
         const summary = stages.map((stage) => ({
           id: stage.id,
@@ -82,6 +88,11 @@ function serve({
         reply = summaryFails
           ? [500, { error: { message: "Unavailable" } }]
           : [200, { stages: summary }];
+      } else if (url.pathname === `${project}/factory/settings` && method === "PATCH") {
+        reply =
+          reviewFailuresLeft-- > 0
+            ? [500, { error: { message: "Settings unavailable" } }]
+            : [200, { stages: { stages }, ...(body as object), permission_level: level }];
       } else if (url.pathname === `${project}/factory/stages` && method === "PUT") {
         reply = [200, { stages: (body as { stages: unknown[] }).stages }];
       }
@@ -148,6 +159,88 @@ afterEach(() => {
 });
 
 describe("Factory stage editor", () => {
+  it("sends no review-stage write when it didn't change", async () => {
+    const recorded = serve({ stages: END_STAGES, reviewStage: "review" });
+    renderHeader();
+    const dialog = await openEditor();
+    expect(await within(dialog).findByRole("combobox", { name: "Review stage" })).toHaveTextContent(
+      "Review",
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save stages" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit stages" })).toBeNull());
+    expect(recorded.filter((request) => request.method !== "GET").map((r) => r.method)).toEqual([
+      "PUT",
+    ]);
+  });
+
+  it("says when the stages saved but the review stage didn't, and edits on from the saved stages", async () => {
+    const recorded = serve({
+      stages: END_STAGES,
+      reviewStage: "review",
+      reviewStageFailures: 1,
+      counts: { dropped: 1 },
+    });
+    renderHeader();
+    let dialog = await openEditor();
+    const ends = await within(dialog).findByRole("region", { name: "End stages" });
+    fireEvent.click(within(ends).getByRole("button", { name: "Remove Dropped" }));
+    fireEvent.keyDown(
+      await within(dialog).findByRole("combobox", { name: "Move tickets from Dropped to" }),
+      { key: "ArrowDown" },
+    );
+    fireEvent.click(await screen.findByRole("option", { name: "Merged" }));
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Review stage" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Merged" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save stages" }));
+    dialog = screen.getByRole("dialog", { name: "Edit stages" });
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Stages saved; couldn’t set the review stage",
+    );
+    // The reloaded editor keeps the choice the failed save didn't set.
+    expect(await within(dialog).findByRole("combobox", { name: "Review stage" })).toHaveTextContent(
+      "Merged",
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save stages" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit stages" })).toBeNull());
+    const writes = recorded.filter((request) => request.method !== "GET");
+    expect(writes.map((request) => request.method)).toEqual(["PUT", "PATCH", "PUT", "PATCH"]);
+    expect((writes[0].body as { moves: unknown }).moves).toEqual({ dropped: "merged" });
+    // The retry sends the stages as saved, without repeating the move the first save made.
+    const retry = writes[2].body as { stages: Stage[]; moves: unknown };
+    expect(retry.stages.map((stage) => stage.id)).toEqual(["open", "review", "merged"]);
+    expect(retry.moves).toEqual({});
+    expect(writes[3].body).toEqual({ review_stage: "merged" });
+  });
+
+  it("lets the owner pick a stage's color and icon, and any stage as the review stage", async () => {
+    const recorded = serve({ stages: END_STAGES, reviewStage: "review" });
+    renderHeader();
+    const dialog = await openEditor();
+    fireEvent.click(await within(dialog).findByRole("button", { name: "Color and icon for Open" }));
+    const picker = await screen.findByRole("dialog", { name: "Color and icon for Open" });
+    fireEvent.click(within(picker).getByRole("radio", { name: "Green" }));
+    fireEvent.click(within(picker).getByRole("radio", { name: "Rocket" }));
+    expect(within(picker).getByRole("radio", { name: "Green" })).toBeChecked();
+    fireEvent.keyDown(picker, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "Edit stages" })).toBeInTheDocument();
+    const review = await within(dialog).findByRole("combobox", { name: "Review stage" });
+    expect(review).toHaveTextContent("Review");
+    // End stages are offered too: the server accepts any stage.
+    fireEvent.click(review);
+    fireEvent.click(await screen.findByRole("option", { name: "Merged" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save stages" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit stages" })).toBeNull());
+    expect(saved(recorded).stages[0]).toMatchObject({ id: "open", color: "green", icon: "rocket" });
+    const writes = recorded.filter((request) => request.method !== "GET");
+    expect(writes.map((request) => request.method)).toEqual(["PUT", "PATCH"]);
+    expect(writes[1]).toEqual({
+      method: "PATCH",
+      path: `/v1/projects/${PROJECT_ID}/factory/settings`,
+      body: { review_stage: "merged" },
+    });
+  });
+
   it("is offered only to Editors of a Factory project", async () => {
     const recorded = serve({ stages: END_STAGES, level: LEVEL_READ });
     renderHeader();
