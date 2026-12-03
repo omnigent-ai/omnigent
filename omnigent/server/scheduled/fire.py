@@ -144,7 +144,9 @@ from omnigent.server.scheduled.run_sharing import (
 from omnigent.server.scheduled.schedule import (
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
+    continued_task_sandbox_host_id,
     is_trigger_automation,
+    joins_session_sandbox,
     manual_session_id,
     strip_trigger_header,
     task_timezone,
@@ -424,7 +426,7 @@ class _NewRunRecorder:
         if self._task.execution_target != "managed_sandbox":
             return None
         if self._task.session_mode == "continue":
-            return continued_sandbox_host_id(self._task.id, self._task.workspace_id)
+            return continued_task_sandbox_host_id(self._task)
         return self._fresh_host_id
 
     @property
@@ -1624,7 +1626,8 @@ async def continued_session_problem(
             "the session runs on a different host or workspace than the automation pins",
             "continued_session_incompatible",
         )
-    if task.execution_target == "managed_sandbox":
+    # A reminder joining its session's sandbox is held to the host pin above instead.
+    if task.execution_target == "managed_sandbox" and not joins_session_sandbox(task):
         if read_managed_repo_workspaces(conv.labels) != _sandbox_workspaces(task):
             return "the session uses a different repository", "continued_session_incompatible"
         if conv.host_id is None:
@@ -2911,7 +2914,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                     or conv
                 )
             if task.execution_target == "managed_sandbox" and conv.host_id != (
-                continued_sandbox_host_id(task.id, task.workspace_id)
+                continued_task_sandbox_host_id(task)
             ):
                 # A sandbox automation's prompt never goes to a runner outside its
                 # sandbox, such as a local one a hostless session may have.
