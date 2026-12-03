@@ -99,6 +99,7 @@ function stageOf(payload: Record<string, unknown>): TicketStage | null {
     name: stage.name,
     instructions: "",
     is_complete: stage.is_complete === true,
+    outcome: stage.outcome === "done" || stage.outcome === "cancelled" ? stage.outcome : null,
     color: (stage.color as TicketStage["color"]) ?? null,
     icon: (stage.icon as TicketStage["icon"]) ?? null,
   };

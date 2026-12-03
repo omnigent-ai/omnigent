@@ -621,6 +621,7 @@ export function ticketEventStage(event: TicketEvent): TicketStage | null {
       name: snapshot.name,
       instructions: "",
       is_complete: snapshot.is_complete === true,
+      outcome: snapshot.outcome,
       color: snapshot.color,
       icon: snapshot.icon,
     };

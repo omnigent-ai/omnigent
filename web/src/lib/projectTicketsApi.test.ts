@@ -10,6 +10,7 @@ import {
   labelChanges,
   listTickets,
   setTicketSessionInvolvement,
+  isCancelledStage,
   ticketEventStage,
   ticketResponseSession,
   updateTicket,
@@ -188,6 +189,16 @@ it.each([
     name,
     is_complete: complete,
   });
+});
+
+it("keeps a cancelled end stage's outcome from history", () => {
+  const payload = {
+    stage: { id: "cancelled", name: "Cancelled", is_complete: true, outcome: "cancelled" },
+    changes: { stage_id: "cancelled" },
+  };
+  const stage = ticketEventStage({ ...event, payload });
+  expect(stage).toMatchObject({ is_complete: true, outcome: "cancelled" });
+  expect(isCancelledStage(stage ?? undefined)).toBe(true);
 });
 
 it("does not invent a stage for unrelated activity", () => {
