@@ -51,6 +51,10 @@ if TYPE_CHECKING:
 # BINARY(32) there — an exact fit for the digest and fully indexable.
 _CKSUM32 = LargeBinary(32).with_variant(MySQLBinary(32), "mysql")
 
+# MySQL stores these documents as BLOB (at most 65,535 bytes), so writes that
+# compress past that fail before reaching MySQL. Other dialects keep the uncapped codec.
+_MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
+
 
 class Uuid16(TypeDecorator[str]):
     """A uuid stored as 16 raw bytes, presented to Python as bare 32-char hex.
@@ -226,7 +230,7 @@ class SqlAgent(OmnigentBase):
     # AGENT_KIND: server=1, user=2). The store converts to/from the
     # string name at the row↔entity boundary.
     kind: Mapped[int] = mapped_column(SmallInteger)
-    description: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    description: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True)
     updated_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Owner of a user agent (the creating user). Gates agent-code mutation to
     # the owner; NULL for server agents and pre-migration rows (an unowned
@@ -658,10 +662,6 @@ class SqlSessionPermission(OmnigentBase):
 # limit in docs/DATABASE_BEST_PRACTICES.md, which forbids exactly 16,384 bytes.
 MAX_STORED_VALUE_BYTES = 16 * 1024 - 1
 WORKFLOW_DESCRIPTION_MAX_STORED_BYTES = 2000
-
-# MySQL stores these documents as BLOB (at most 65,535 bytes), so writes that
-# compress past that fail before reaching MySQL. Other dialects keep the uncapped codec.
-_MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
 
 
 def _on_sqlite_family(
@@ -1146,8 +1146,8 @@ class SqlProjectTicketEvent(OmnigentBase):
     """
     SQLAlchemy model for the ``project_ticket_events`` table.
 
-    One entry in a ticket's append-only activity. Only ``notification_state``
-    changes after insert, as the delivery worker hands the event to its readers.
+    One entry in a ticket's activity. Its content is immutable; the delivery worker
+    updates ``notification_state`` and the payload's reserved handoff metadata.
 
     :param position: The event's order within its ticket, from 0.
     :param kind: Event kind code, owned by the ticket store.

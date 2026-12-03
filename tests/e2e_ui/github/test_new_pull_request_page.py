@@ -5,8 +5,9 @@ The page reads only through the workspace API, so this runs its own server, with
 real host whose ``gh`` is the stand-in in ``_pull_request_page_gh.py``. A draft PR's list row
 marks it ready through the host, and the list's Link a PR button and ⌘K open the link picker,
 which links a pasted PR through the host. A PR link in the chat opens a menu that shows the PR
-in a sidebar tab. With ``pull_requests_v2`` off, the same host's session shows the classic page
-in the tabs sidebar.
+in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
+Outdated, until the new ones load. With ``pull_requests_v2`` off, the same host's session shows
+the classic page in the tabs sidebar.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -29,8 +31,10 @@ from tests._helpers.server_runner import server_runner
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
 from tests.e2e_ui.github._gh_shim import gh_calls
 from tests.e2e_ui.github._pull_request_page_gh import (
+    HEAD,
     fake_state,
     pull_request_config,
+    push,
     take_pull_request_off_branch,
     write_fake_gh,
 )
@@ -47,6 +51,30 @@ class PullRequestSession:
     session_id: str
     gh_binary: Path
     agent_name: str
+
+
+# The PR's files and patch at its first head and after a push, as GitHub lists them.
+_PUSHED_HEAD = "c" * 40
+
+
+def _revision(path: str, line: str) -> dict[str, object]:
+    patch = (
+        f"diff --git a/{path} b/{path}\n"
+        "index e69de29..4b825dc 100644\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        "@@ -1,1 +1,2 @@\n"
+        " def split(text):\n"
+        f"+    {line}\n"
+    )
+    files = [{"filename": path, "status": "modified", "additions": 1, "deletions": 0}]
+    return {"files": files, "patch": patch}
+
+
+_REVISIONS = {
+    HEAD: _revision("parser/split.py", "return text.split()"),
+    _PUSHED_HEAD: _revision("parser/strip.py", "return text.strip().split()"),
+}
 
 
 @contextmanager
@@ -78,16 +106,10 @@ def _pull_request_stack(
     ):
         subprocess.run(["git", *args], check=True, capture_output=True)
     binary = tmp_path / "gh-bin"
-    write_fake_gh(
-        binary,
-        pull_request_config(
-            repo=_REPO,
-            number=_NUMBER,
-            title=_TITLE,
-            login="contributor",
-            draft=draft,
-        ),
+    config = pull_request_config(
+        repo=_REPO, number=_NUMBER, title=_TITLE, login="contributor", draft=draft
     )
+    write_fake_gh(binary, {**config, "revisions": _REVISIONS})
     server_env = {
         "OMNIGENT_FEATURES": "workspace_api_server_access,workspace_sidebar_v2,pull_requests_v2",
         "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
@@ -296,6 +318,62 @@ def test_a_chat_pull_request_link_opens_its_menu(
     expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
         timeout=60_000
     )
+
+
+def test_changes_keeps_the_previous_push_until_the_new_one_loads(
+    page: Page, pull_request_session: PullRequestSession, tmp_path: Path
+) -> None:
+    """After a push, Changes shows the previous push's files marked Outdated, then the new ones."""
+    session = pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    # The title opens the PR; a click elsewhere on the row only selects it.
+    row.get_by_text(_TITLE, exact=True).click()
+    sidebar.get_by_role("tab", name=re.compile(r"^Changes")).click()
+    expect(sidebar.get_by_text("parser/split.py").first).to_be_visible(timeout=60_000)
+    # Only a push whose patch has loaded is kept, and the file list can land before the patch.
+    drawn_line = sidebar.locator("diffs-container").get_by_text("return text.split()")
+    expect(drawn_line.first).to_be_visible(timeout=60_000)
+
+    # The new push's files and patch wait in the browser until the test lets them through.
+    parked: list[Route] = []
+
+    def park_the_new_push(route: Route) -> None:
+        if _PUSHED_HEAD.encode() in (route.request.post_data_buffer or b""):
+            parked.append(route)
+        else:
+            route.continue_()
+
+    page.route(
+        re.compile(r"WorkspaceService/(ListPullRequestFiles|GetPullRequestDiff)$"),
+        park_the_new_push,
+    )
+    # The page's own polling finds the new head and reads its files and patch. Route handlers
+    # run only inside Playwright calls, so the wait steps through the page's own timer.
+    push(session.gh_binary, _PUSHED_HEAD)
+    deadline = time.monotonic() + 90
+    while len(parked) < 2:
+        assert time.monotonic() < deadline, "the new push's files and patch were never read"
+        page.wait_for_timeout(200)
+
+    expect(sidebar.get_by_text("Updating to the latest push…")).to_be_visible(timeout=30_000)
+    expect(sidebar.get_by_text("Outdated", exact=True)).to_be_visible()
+    expect(sidebar.get_by_text("parser/split.py").first).to_be_visible()
+    expect(drawn_line.first).to_be_visible()
+    expect(sidebar.get_by_text("Loading changes…")).to_have_count(0)
+    page.screenshot(
+        path=str(tmp_path / "changes-previous-push-outdated.png"), animations="disabled"
+    )
+
+    for route in parked:
+        route.continue_()
+    expect(sidebar.get_by_text("parser/strip.py").first).to_be_visible(timeout=60_000)
+    expect(sidebar.get_by_text("parser/split.py")).to_have_count(0)
+    expect(sidebar.get_by_text("Outdated", exact=True)).to_have_count(0)
+    expect(sidebar.get_by_text("Updating to the latest push…")).to_have_count(0)
+    page.screenshot(path=str(tmp_path / "changes-latest-push.png"), animations="disabled")
+    _assert_no_gh_call_failed(session.gh_binary)
 
 
 def test_the_classic_page_shows_with_pull_requests_v2_off(

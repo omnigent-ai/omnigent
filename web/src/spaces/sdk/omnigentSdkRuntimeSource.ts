@@ -138,6 +138,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       setAgentStarting(data.starting);
       return;
     }
+    if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {
+      deliverPendingInput(data.items);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'sessions.pendingInputClosed' && typeof data.token === 'string') {
+      settlePendingInputShown(data.token, data.answered === true);
+      return;
+    }
     if (data.kind !== 'response' || typeof data.id !== 'string') {
       return;
     }
@@ -776,11 +784,87 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return Object.freeze(handle);
   }
 
+  // Which of the viewer's sessions wait for their answer: the host pushes changes once a listener
+  // subscribed. Only IDs, kinds, counts and times arrive; the host shows and takes the answer.
+  var pendingInputListeners = [];
+  var pendingInputItems = null;
+  // Counts the host's reports, so a listener's first call never brings an older one after a newer.
+  var pendingInputReports = 0;
+  var pendingInputSubscribing = false;
+  function copyPendingInput(items) {
+    return Object.freeze(items.map(function (item) { return Object.freeze(Object.assign({}, item)); }));
+  }
+  function deliverPendingInput(items) {
+    pendingInputReports += 1;
+    pendingInputItems = copyPendingInput(items);
+    pendingInputListeners.slice().forEach(function (entry) {
+      try { entry.listener(pendingInputItems); } catch (error) { setTimeout(function () { throw error; }, 0); }
+    });
+  }
+  function onPendingInputChange(listener, onError) {
+    if (typeof listener !== 'function') {
+      throw new TypeError('onPendingInputChange needs a function');
+    }
+    var entry = { listener: listener, onError: typeof onError === 'function' ? onError : null };
+    pendingInputListeners.push(entry);
+    if (pendingInputItems !== null) {
+      var current = pendingInputItems;
+      var report = pendingInputReports;
+      setTimeout(function () {
+        // A newer report already reached this listener: the one it was added with is out of date.
+        if (report === pendingInputReports && pendingInputListeners.indexOf(entry) !== -1) listener(current);
+      }, 0);
+    } else if (!pendingInputSubscribing) {
+      pendingInputSubscribing = true;
+      call('sessions.v1.pendingInput', { subscribe: true }, {}).then(function (result) {
+        pendingInputSubscribing = false;
+        deliverPendingInput((result && result.items) || []);
+      }, function (error) {
+        pendingInputSubscribing = false;
+        // One listener's failing handler doesn't keep the failure from the others.
+        pendingInputListeners.slice().forEach(function (other) {
+          if (!other.onError) return;
+          try { other.onError(error); } catch (thrown) { setTimeout(function () { throw thrown; }, 0); }
+        });
+      });
+    }
+    return function unsubscribe() {
+      var index = pendingInputListeners.indexOf(entry);
+      if (index !== -1) pendingInputListeners.splice(index, 1);
+    };
+  }
+  // The answer UI Omnigent opened for showPendingInput, by token, until it closes.
+  var pendingInputShown = new Map();
+  function settlePendingInputShown(token, answered) {
+    var resolve = pendingInputShown.get(token);
+    if (!resolve) return;
+    pendingInputShown.delete(token);
+    resolve(Object.freeze({ answered: answered }));
+  }
+  function showPendingInput(sessionId, options) {
+    options = options || {};
+    var anchor = options.anchor;
+    if (!anchor || typeof anchor.getBoundingClientRect !== 'function') {
+      return rejected('INVALID_ARGUMENT', 'showPendingInput needs an anchor element');
+    }
+    return call('sessions.v1.showPendingInput', { sessionId: sessionId, rect: rectOf(anchor) }, options).then(function (result) {
+      var token = result && result.token;
+      if (typeof token !== 'string') {
+        throw new OmnigentError('INTERNAL', 'The host answered without a token', false);
+      }
+      return new Promise(function (resolve) { pendingInputShown.set(token, resolve); });
+    });
+  }
+
   function dispose() {
     if (disposed) {
       return;
     }
     disposed = true;
+    Array.from(pendingInputShown.keys()).forEach(function (token) {
+      settlePendingInputShown(token, false);
+    });
+    pendingInputListeners = [];
     Array.from(watches).forEach(function (watch) {
       watch.dispose();
     });
@@ -1018,6 +1102,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         list: function (params, options) {
           return call('sessions.v1.list', params || {}, options);
         },
+        pendingInput: function (options) {
+          return call('sessions.v1.pendingInput', {}, options);
+        },
+        onPendingInputChange: onPendingInputChange,
+        showPendingInput: showPendingInput,
       }),
       navigation: Object.freeze({
         newSession: function (params, options) {

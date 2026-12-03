@@ -496,7 +496,7 @@ ${SPACE_KIT_HELPERS}
     finished_unreported: 'Stopped before it reported',
     interrupted: 'Stopped before it finished',
   };
-  var LIVE_TEXT = { running: 'Running', needs_input: 'Needs your input', waiting: 'Waiting', failed: 'Failed', idle: 'Idle', done: 'Finished', unchecked: 'Not checked yet' };
+  var LIVE_TEXT = { running: 'Running', needs_input: 'Awaiting response', waiting: 'Waiting', failed: 'Failed', idle: 'Idle', done: 'Finished', unchecked: 'Not checked yet' };
   // Next up shows a step only when the session's estimate that the viewer clicks it reaches its
   // pattern's bar. A shown step nobody clicked or hid within IGNORED_MS counts as ignored.
   var DEFAULT_BAR = 0.7;
@@ -542,7 +542,18 @@ ${SPACE_KIT_HELPERS}
   // stopped, so a long list is covered over several polls. seen holds the walk in
   // progress, last the previous complete walk; a session in neither is not checked yet.
   var LIVE_PAGES_PER_POLL = 3;
-  var live = { on: false, timer: null, seen: dict(), last: dict(), cursor: null, polling: false, error: '' };
+  // How often live status reads the sessions: sooner while a card shows Awaiting response, so an
+  // answer shows quickly. At 3 s and up to LIVE_PAGES_PER_POLL pages a read, that stays well
+  // under the 240 calls a minute the SDK allows a space.
+  var LIVE_POLL_MS = 20000;
+  var LIVE_POLL_WAITING_MS = 3000;
+  // Coalesces the reads an answer asks for, so a burst of report changes reads once.
+  var LIVE_SOON_MS = 100;
+  // pending: the sessions Omnigent can show an answer UI for, kept current while live status is
+  // on (null until it first reports); stopPending ends that. It only decides where Answer shows:
+  // a session's status always comes from the polls.
+  // soon: a read asked for after an answer (again, when it waits for the read in flight).
+  var live = { on: false, timer: null, soon: null, again: false, seen: dict(), last: dict(), cursor: null, polling: false, error: '', pending: null, stopPending: null };
   var renderQueued = false;
   var viewDirty = true;
   var previewSeeded = false;
@@ -989,14 +1000,18 @@ ${SPACE_KIT_HELPERS}
 
   function setLive(on) {
     live.on = on;
-    if (live.timer) { clearInterval(live.timer); live.timer = null; }
+    if (live.timer) { clearTimeout(live.timer); live.timer = null; }
+    if (live.soon) { clearTimeout(live.soon); live.soon = null; }
+    live.again = false;
     live.seen = dict();
     live.last = dict();
     live.cursor = null;
     live.walk = (live.walk || 0) + 1;
+    if (live.stopPending) { live.stopPending(); live.stopPending = null; }
+    live.pending = null;
     if (on) {
       pollLive();
-      live.timer = setInterval(pollLive, 20000);
+      watchPendingInput();
     }
     schedule();
   }
@@ -1008,9 +1023,11 @@ ${SPACE_KIT_HELPERS}
     (function read(cursor) {
       var params = { limit: 100 };
       if (cursor) params.after = cursor;
+      var at = Date.now();
       client.sessions.list(params).then(function (page) {
-        if (walk !== live.walk) { live.polling = false; return; }
-        var at = Date.now();
+        // Live status was turned off (and maybe on again) meanwhile: start this activation's own
+        // reads, which waited for this one.
+        if (walk !== live.walk) { live.polling = false; pollLive(); return; }
         ((page && page.items) || []).forEach(function (session) {
           if (session && typeof session.id === 'string') live.seen[session.id] = { session: session, at: at };
         });
@@ -1028,9 +1045,11 @@ ${SPACE_KIT_HELPERS}
         if (next && pages < LIVE_PAGES_PER_POLL) { read(next); return; }
         live.polling = false;
         schedule();
+        if (live.again) { live.again = false; pollFromStart(); return; }
+        nextLivePoll();
       }, function (error) {
         live.polling = false;
-        if (walk !== live.walk) return;
+        if (walk !== live.walk) { pollLive(); return; }
         live.error = error && error.code === 'PERMISSION_DENIED'
           ? 'Live status is off: this space was not allowed to see your sessions.'
           : 'Could not read live status: ' + message(error);
@@ -1038,6 +1057,46 @@ ${SPACE_KIT_HELPERS}
         notice(live.error, 'error');
       });
     })(live.cursor);
+  }
+  // The next read: sooner while any card shows Awaiting response.
+  function nextLivePoll() {
+    if (!live.on) return;
+    if (live.timer) clearTimeout(live.timer);
+    var waiting = Object.keys(sessionsById()).some(function (sessionId) { return liveState(sessionId) === 'needs_input'; });
+    live.timer = setTimeout(function () { live.timer = null; pollLive(); }, waiting ? LIVE_POLL_WAITING_MS : LIVE_POLL_MS);
+  }
+  // A read from the first page, not where the last walk stopped, so it reaches the session just
+  // answered.
+  function pollFromStart() {
+    live.cursor = null;
+    live.seen = dict();
+    pollLive();
+  }
+  // After an answer: one read soon, however many changes ask for it; after the read in flight.
+  function pollSoon() {
+    if (!live.on || live.soon) return;
+    live.soon = setTimeout(function () {
+      live.soon = null;
+      if (live.polling) { live.again = true; return; }
+      if (live.timer) { clearTimeout(live.timer); live.timer = null; }
+      pollFromStart();
+    }, LIVE_SOON_MS);
+  }
+  // Which sessions Omnigent can show an answer UI for, as it reports them the moment that changes.
+  function watchPendingInput() {
+    if (!client.sessions.onPendingInputChange) return;
+    live.stopPending = client.sessions.onPendingInputChange(function (items) {
+      var pending = dict();
+      (items || []).forEach(function (item) { if (item && typeof item.sessionId === 'string') pending[item.sessionId] = item; });
+      // A session that left the report may have been answered: read the sessions soon.
+      var left = Object.keys(live.pending || {}).some(function (sessionId) { return !owns(pending, sessionId); });
+      live.pending = pending;
+      schedule();
+      if (left) pollSoon();
+    }, function () {
+      // Without it there is no Answer; the polls still give each session's status. The handle
+      // stays, so turning live status off still removes the listener.
+    });
   }
   // What the live poll last saw of a session, with when, or null when it hasn't seen it.
   function liveSeen(sessionId) {
@@ -1249,6 +1308,21 @@ ${SPACE_KIT_HELPERS}
     return el('div', { class: 'next-item', id: 'next-' + step.id, 'data-nudge': step.nudge || null, 'data-omnigent-ref': ref('steps/' + step.id), 'data-omnigent-label': step.label }, children);
   }
 
+  // Answer, for a session waiting for the viewer: Omnigent shows the session's own question or
+  // approval beside the button and takes the answer there. Empty when there's nothing to answer.
+  function answerButton(sessionId) {
+    // Only for a session Omnigent reports waiting: it shows the answer UI of those alone.
+    if (preview || !live.pending || !owns(live.pending, sessionId) || !client.sessions.showPendingInput) return document.createDocumentFragment();
+    return el('button', { type: 'button', class: 'link-button answer', text: 'Answer', on: { click: function (event) {
+      client.sessions.showPendingInput(sessionId, { anchor: event.currentTarget }).then(function (result) {
+        if (result && result.answered) pollSoon();
+        schedule();
+      }, function (error) {
+        notice('Could not show what it asks: ' + message(error), 'error');
+      });
+    } } });
+  }
+
   // A session worth watching: a link with its live status, its reason and its journal outcome.
   function sessionCard(session) {
     var state = liveState(session.id, session.status);
@@ -1266,6 +1340,7 @@ ${SPACE_KIT_HELPERS}
         el('span', { text: session.title || 'Untitled session' }),
       ]),
       meta.length ? el('div', { class: 'session-meta', text: meta.join(' · ') }) : null,
+      answerButton(session.id),
       session.outcome ? el('div', { class: 'session-meta', text: session.outcome }) : null,
       steps.length ? el('div', { class: 'steps-bar', 'aria-hidden': 'true' }, steps.map(function (step) { return el('i', { 'data-s': step.status, title: step.step + ': ' + step.status }); })) : null,
     ]);
@@ -1319,7 +1394,7 @@ ${SPACE_KIT_HELPERS}
     openSteps: openSteps, laterSteps: laterSteps, sure: sure, patternOf: patternOf, hitRatio: hitRatio,
     ordered: ordered, stepState: stepState, requestStep: requestStep,
     stepButton: stepButton, stepCard: stepCard, sessionCard: sessionCard, sessionTitle: sessionTitle,
-    openSession: openSession, liveState: liveState, ref: ref, rerender: function () { schedule(); },
+    openSession: openSession, liveState: liveState, answerButton: answerButton, ref: ref, rerender: function () { schedule(); },
     calm: calm, canAct: false, canWrite: false, preview: false,
   };
   function syncKit() { kit.canAct = canAct; kit.canWrite = canWrite; kit.preview = preview; }
@@ -1969,8 +2044,10 @@ waits on or blocks; taskSessions(task) is one element with its sessions, session
 same sessions as data, and sessionLink(session) a short link with live status;
 dependents(task) are the tasks waiting on it; stepButton(task, step) is a next step that runs
 and shows its progress; stepCard(task, step) adds its reason, evidence and a way to hide it;
-sessionCard(session) is a session with its live status and journal outcome; liveState(id,
-saved) is a session's state, unchecked until live status has read it; openSession(id);
+sessionCard(session) is a session with its live status and journal outcome, with Answer while
+it waits for the viewer; liveState(id, saved) is a session's state, unchecked until live status
+has read it; answerButton(id) is Answer for a session waiting for the viewer (Omnigent shows
+the session's own question or approval beside it), empty otherwise; openSession(id);
 openSteps(task) are the steps sure enough to show (confidence at or above their pattern's bar)
 that the viewer has not hidden; laterSteps(task) are those Next up does not show already: draw
 only these as buttons; sure(step); patternOf(step) is its pattern or null; ordered(tasks) puts

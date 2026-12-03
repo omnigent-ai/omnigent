@@ -32,10 +32,12 @@ from tests.harnesses.claude_native.forwarder._support import (
 @pytest.mark.parametrize(
     "project_available", [True, False], ids=["project-available", "project-not-found"]
 )
+@pytest.mark.parametrize("as_role", [False, True], ids=["ordinary", "role"])
 async def test_clear_hook_rotates_active_session_without_reprocessing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     project_available: bool,
+    as_role: bool,
 ) -> None:
     """
     Claude ``/clear`` creates a fresh Omnigent session and consumes the hook.
@@ -48,6 +50,15 @@ async def test_clear_hook_rotates_active_session_without_reprocessing(
     project the server reports as not found (deleted, or owned by another
     user) gets one unfiled retry and the same transaction.
     """
+    role_labels = (
+        {
+            "omnigent.project_identity_id": "identity_role",
+            "omnigent.role_approval_required": "1",
+            "omnigent.role_continuation_source": "conv_old",
+        }
+        if as_role
+        else {}
+    )
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     bridge_dir = prepare_bridge_dir(
         "conv_old",
@@ -83,9 +94,7 @@ async def test_clear_hook_rotates_active_session_without_reprocessing(
                     "labels": {
                         "omnigent.ui": "terminal",
                         BRIDGE_ID_LABEL_KEY: "bridge_shared",
-                        "omnigent.project_identity_id": "identity_role",
-                        "omnigent.role_approval_required": "1",
-                        "omnigent.role_continuation_source": "conv_old",
+                        **role_labels,
                     },
                     "title": "Fix login flow",
                     "project_id": "proj_alpha",
@@ -148,9 +157,7 @@ async def test_clear_hook_rotates_active_session_without_reprocessing(
         "labels": {
             "omnigent.ui": "terminal",
             BRIDGE_ID_LABEL_KEY: "bridge_shared",
-            "omnigent.project_identity_id": "identity_role",
-            "omnigent.role_approval_required": "1",
-            "omnigent.role_continuation_source": "conv_old",
+            **role_labels,
         },
         "title": "Fix login flow",
     }

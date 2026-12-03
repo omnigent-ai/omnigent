@@ -775,6 +775,155 @@ describe("startSpaceBridge", () => {
     });
   });
 
+  describe("pending input", () => {
+    const READ_CONTEXT = {
+      ...CONTEXT,
+      capabilities: ["data.read" as const, "sessions.read" as const],
+    };
+    const waiting = { sessionId: "s1", kind: "question" as const, count: 1, since: 1700000000 };
+    type PendingInputHost = NonNullable<StartSpaceBridgeOptions["pendingInput"]>;
+    const host = (overrides: Partial<PendingInputHost> = {}): PendingInputHost => ({
+      read: vi.fn<PendingInputHost["read"]>().mockResolvedValue([waiting]),
+      show: vi.fn<PendingInputHost["show"]>().mockResolvedValue({ token: "t1" }),
+      ...overrides,
+    });
+    const events = (port: FakeHostPort, event: string) =>
+      port.posted.filter(
+        (message) =>
+          typeof message === "object" &&
+          message !== null &&
+          (message as { event?: string }).event === event,
+      );
+
+    it("answers which sessions wait, and tells a subscribed frame only when that changes", async () => {
+      const pendingInput = host();
+      const { port, bridge } = start({ context: READ_CONTEXT, pendingInput });
+
+      // Before subscribing, changes aren't pushed.
+      bridge.setPendingInput([]);
+      expect(events(port, "sessions.pendingInput")).toEqual([]);
+
+      port.fromFrame(request("r1", "sessions.v1.pendingInput", { subscribe: true }));
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { items: [waiting] } }),
+      );
+      bridge.setPendingInput([waiting]);
+      expect(events(port, "sessions.pendingInput")).toEqual([]);
+      bridge.setPendingInput([]);
+      bridge.setPendingInput([]);
+      expect(events(port, "sessions.pendingInput")).toEqual([
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [] },
+      ]);
+    });
+
+    it("answers PERMISSION_DENIED when the viewer does not allow it", async () => {
+      const pendingInput = host({
+        read: vi.fn<PendingInputHost["read"]>().mockResolvedValue(null),
+      });
+      const { port, bridge } = start({ context: READ_CONTEXT, pendingInput });
+
+      port.fromFrame(request("r1", "sessions.v1.pendingInput", { subscribe: true }));
+
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+      bridge.setPendingInput([]);
+      expect(events(port, "sessions.pendingInput")).toEqual([]);
+    });
+
+    it("asks the host to show a session's answer UI beside the anchor, and says when it closes", async () => {
+      const pendingInput = host();
+      const { port, bridge } = start({ context: READ_CONTEXT, pendingInput });
+      const rect = { x: 10, y: 20, width: 80, height: 24 };
+
+      port.fromFrame(request("r1", "sessions.v1.showPendingInput", { sessionId: "s1", rect }));
+
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { token: "t1" } }),
+      );
+      expect(pendingInput.show).toHaveBeenCalledWith(
+        { sessionId: "s1", rect },
+        expect.any(AbortSignal),
+      );
+      bridge.pendingInputClosed("t1", true);
+      expect(events(port, "sessions.pendingInputClosed")).toEqual([
+        { v: 1, kind: "event", event: "sessions.pendingInputClosed", token: "t1", answered: true },
+      ]);
+    });
+
+    it.each([
+      [
+        "without the sessions.read capability",
+        CONTEXT,
+        "sessions.v1.pendingInput",
+        {},
+        "UNSUPPORTED",
+      ],
+      [
+        "with an unknown parameter, such as an answer",
+        READ_CONTEXT,
+        "sessions.v1.pendingInput",
+        { answer: "yes" },
+        "INVALID_ARGUMENT",
+      ],
+      [
+        "without an anchor box",
+        READ_CONTEXT,
+        "sessions.v1.showPendingInput",
+        { sessionId: "s1" },
+        "INVALID_ARGUMENT",
+      ],
+      [
+        "with an answer alongside the anchor",
+        READ_CONTEXT,
+        "sessions.v1.showPendingInput",
+        { sessionId: "s1", rect: { x: 0, y: 0, width: 1, height: 1 }, action: "accept" },
+        "INVALID_ARGUMENT",
+      ],
+      [
+        "with a malformed session ID",
+        READ_CONTEXT,
+        "sessions.v1.showPendingInput",
+        { sessionId: "../s1", rect: { x: 0, y: 0, width: 1, height: 1 } },
+        "INVALID_ARGUMENT",
+      ],
+    ])(
+      "refuses a call %s without asking the host",
+      async (_case, context, method, params, code) => {
+        const pendingInput = host();
+        const { port } = start({ context, pendingInput });
+
+        port.fromFrame(request("r1", method, params));
+
+        await waitFor(() =>
+          expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code } }),
+        );
+        expect(pendingInput.read).not.toHaveBeenCalled();
+        expect(pendingInput.show).not.toHaveBeenCalled();
+      },
+    );
+
+    it("refuses both calls where the host can't answer them", async () => {
+      const { port } = start({ context: READ_CONTEXT });
+
+      port.fromFrame(request("r1", "sessions.v1.pendingInput", {}));
+      port.fromFrame(
+        request("r2", "sessions.v1.showPendingInput", {
+          sessionId: "s1",
+          rect: { x: 0, y: 0, width: 1, height: 1 },
+        }),
+      );
+
+      await waitFor(() =>
+        expect(port.responseFor("r2")).toMatchObject({ ok: false, error: { code: "UNSUPPORTED" } }),
+      );
+      expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "UNSUPPORTED" } });
+    });
+  });
+
   it("closes the port after too many malformed messages", () => {
     const onClosed = vi.fn<NonNullable<StartSpaceBridgeOptions["onClosed"]>>();
     const { port } = start({ onClosed });
