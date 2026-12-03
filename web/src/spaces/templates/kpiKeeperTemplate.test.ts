@@ -1185,7 +1185,7 @@ describe("kpi keeper revision", () => {
     expect(text).toMatch(
       /After the loop creates a task\s+linked to the change, re-read the change[^.]*retire the task/,
     );
-    expect(text).toMatch(/fix pull request is allowed/);
+    expect(text).toMatch(/Opening a fix pull request needs the person.s explicit approval/);
     expect(text).toMatch(/changing shared, staging or production systems need a/);
     expect(text).toMatch(/`needs_approval` task/);
   });

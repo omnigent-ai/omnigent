@@ -1820,7 +1820,7 @@ export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         'read-only as the guide\'s "Investigating a change" section says, and ' +
         "records the worker on the change. The worker writes `findings` and `proposed_fix` back with " +
         "`if_version` and sets `explained` when the cause is established. The worker asks the person in " +
-        "its own session when it needs them. A fix pull request is allowed; merging, deploying, rolling back, feature-flag changes, " +
+        "its own session when it needs them. Opening a fix pull request needs the person's explicit approval first (a `needs_approval` task); merging, deploying, rolling back, feature-flag changes, " +
         "and changing shared, staging or production systems need a `needs_approval` task. " +
         "params.question is extra context from the person: pass it through the relay. If it cannot be " +
         "delivered (the loop ended or refuses), return the change to `new` with `if_version` " +

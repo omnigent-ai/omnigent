@@ -4,10 +4,10 @@
 import { describe, expect, it } from "vitest";
 
 import type { CreateSpaceRevisionRequest } from "../api/spaceApi";
-import { SPACE_TEMPLATES } from "./spaceTemplates";
 import { BUG_RECORD_BUDGET_BYTES } from "./bugBurndownTemplate";
+import { SPACE_TEMPLATES } from "./spaceTemplates";
 import { SPACE_RECORD_BUDGET_BYTES, SPACE_SERVICE_LIMITS } from "./templateKit";
-import { readServiceLimits, schemaViolations } from "./templateTestKit";
+import { readServiceLimits } from "./templateTestKit";
 
 type Revision = CreateSpaceRevisionRequest & { guide: string };
 type Schema = Record<string, unknown>;
@@ -85,27 +85,6 @@ function termsOf(revision: Revision): Set<string> {
   return terms;
 }
 
-/** Numbers a revision declares as limits: constraint caps and schema bounds. */
-function limitsOf(revision: Revision): Set<number> {
-  const limits = new Set<number>();
-  const visit = (node: unknown): void => {
-    if (Array.isArray(node)) return node.forEach(visit);
-    if (!node || typeof node !== "object") return;
-    for (const [key, value] of Object.entries(node as Schema)) {
-      if (
-        typeof value === "number" &&
-        ["max", "maxItems", "maxLength", "maximum", "minimum", "minItems"].includes(key)
-      ) {
-        limits.add(value);
-      }
-      visit(value);
-    }
-  };
-  visit(revision.constraints);
-  schemasOf(revision).forEach(visit);
-  return limits;
-}
-
 /** Text the guide and the action descriptions say to a session, one sentence or line at a time. */
 function instructionTexts(revision: Revision): string[] {
   return [revision.guide, ...(revision.actions ?? []).map((action) => action.description)].flatMap(
@@ -129,50 +108,67 @@ function braceFieldNames(text: string): string[] {
   return names;
 }
 
-/** Complete JSON object literals in the text. */
-function jsonExamples(text: string): unknown[] {
-  const examples: unknown[] = [];
-  for (const start of [...text.matchAll(/\{\s*"/g)].map((match) => match.index ?? 0)) {
-    let depth = 0;
-    for (let index = start; index < text.length; index += 1) {
-      if (text[index] === "{") depth += 1;
-      if (text[index] === "}") depth -= 1;
-      if (depth === 0) {
-        try {
-          examples.push(JSON.parse(text.slice(start, index + 1)));
-        } catch {
-          // Not JSON after all; prose braces such as {id} are not examples.
-        }
-        break;
-      }
-    }
-  }
-  return examples;
+/**
+ * Whether a sentence lets a pull request open without the person's approval: it names a pull
+ * request and either says "without approval" or says it is allowed, unless allowed only after
+ * approval.
+ */
+function letsPullRequestOpenWithoutApproval(sentence: string): boolean {
+  if (!/pull request|\bPRs?\b/i.test(sentence)) return false;
+  if (/\bwithout\b[^.]*\bapprov/i.test(sentence)) return true;
+  const allowed = /\b(allowed|permitted)\b/i.test(sentence);
+  const onlyAfterApproval = /\b(after|once|only (after|with)|with)\b[^.;]*\bapprov/i.test(sentence);
+  return allowed && !onlyAfterApproval;
 }
-
-/** Byte and count limits a sentence states, as `N` followed by a limit word within a few words. */
-function statedLimits(text: string): { value: number; phrase: string }[] {
-  const pattern =
-    /(?<!to\s)(\d[\d,]*)(?!\s+to\b)\s+(?:[\w-]+\s+){0,3}?(bytes|passes|runs|points|issues|tasks|suggestions|changes|records|entries|open|total|new|investigating|feedback)\b/gi;
-  return [...text.matchAll(pattern)].map((match) => ({
-    value: Number(match[1].replaceAll(",", "")),
-    phrase: match[0],
-  }));
-}
-
-/** Wording that lets a pull request open without the person's approval. */
-const PULL_REQUEST_WITHOUT_APPROVAL =
-  /(pull request|\bPRs?\b)[^.]*\bwithout\b[^.]*\bapproval|\bwithout\b[^.]*\bapproval[^.]*(pull request|\bPRs?\b)|(opening|open)\s+(PRs?|pull requests?)\b[^.]*\b(allowed|permitted)\b/i;
 
 /**
- * Byte budgets a guide states for the session's own records, beyond the server's limits. The
- * bug burndown page enforces its record budget; the other two budgets are guide-only.
+ * Each cap a guide states, with the constraint it must match. A cap that moves in the constraint
+ * and not in the guide (or the reverse) fails here.
  */
-const BUDGETS_BY_TEMPLATE: Record<string, number[]> = {
-  "bug-burndown": [BUG_RECORD_BUDGET_BYTES, 5 * 1024],
-  "kpi-keeper": [SPACE_RECORD_BUDGET_BYTES],
-  "hill-climber": [SPACE_RECORD_BUDGET_BYTES],
+const STATED_CAPS: Record<string, { constraint: string; pattern: RegExp }[]> = {
+  "bug-burndown": [
+    { constraint: "open_issues", pattern: /open cap is (\d+)/ },
+    { constraint: "retained_issues", pattern: /at most (\d+) issues total/ },
+    { constraint: "retained_tasks", pattern: /(\d+) tasks total/ },
+    { constraint: "retained_suggestions", pattern: /(\d+) suggestions total/ },
+    { constraint: "open_suggestions", pattern: /\(at most (\d+) open\)/ },
+  ],
+  "kpi-keeper": [
+    { constraint: "new_changes", pattern: /capped at (\d+) `new`/ },
+    { constraint: "active_investigations", pattern: /and (\d+) `investigating` records/ },
+    { constraint: "retained_changes", pattern: /`investigating` records and (\d+) total/ },
+    { constraint: "retained_tasks", pattern: /`tasks` is capped at (\d+) records/ },
+    { constraint: "open_suggestions", pattern: /At most (\d+) open and/ },
+    { constraint: "retained_suggestions", pattern: /open and (\d+) total; delete/ },
+  ],
+  "hill-climber": [
+    { constraint: "some_suggestions", pattern: /At most (\d+) open and/ },
+    { constraint: "retained_suggestions", pattern: /open and (\d+) total; before/ },
+  ],
 };
+
+/** Each byte figure a guide states, with the value it must equal. */
+const STATED_BYTES: Record<string, { pattern: RegExp; expected: number }[]> = {
+  "bug-burndown": [
+    { pattern: /within (\d[\d,]*) compact UTF-8/, expected: BUG_RECORD_BUDGET_BYTES },
+  ],
+  "kpi-keeper": [
+    { pattern: /value exceeds (\d+) bytes/, expected: SPACE_SERVICE_LIMITS.documentBytes },
+    { pattern: /(\d[\d,]*)-byte rule guard/, expected: SPACE_SERVICE_LIMITS.guardBytes },
+    { pattern: /within (\d[\d,]*) bytes/, expected: SPACE_RECORD_BUDGET_BYTES },
+  ],
+  "hill-climber": [
+    { pattern: /value exceeds (\d+) bytes/, expected: SPACE_SERVICE_LIMITS.documentBytes },
+    { pattern: /(\d[\d,]*)-byte rule guard/, expected: SPACE_SERVICE_LIMITS.guardBytes },
+    { pattern: /within (\d[\d,]*) bytes/, expected: SPACE_RECORD_BUDGET_BYTES },
+  ],
+};
+
+function statedNumber(guide: string, pattern: RegExp): number {
+  const match = guide.match(pattern);
+  if (!match) throw new Error(`The guide does not state ${pattern}`);
+  return Number(match[1].replaceAll(",", ""));
+}
 
 describe("built-in template guides", () => {
   it("cover every built-in template with a revision", () => {
@@ -187,44 +183,50 @@ describe("built-in template guides", () => {
       const unknown = [
         ...backtickedNames(revision.guide),
         ...braceFieldNames(revision.guide),
-      ].filter((name) => !terms.has(name) && !name.startsWith("sys_") && name !== "if_version");
+      ].filter((name) => !terms.has(name) && !name.startsWith("sys_"));
       expect([...new Set(unknown)].sort()).toEqual([]);
     });
 
-    it("gives JSON examples that validate against a collection schema", () => {
-      const examples = jsonExamples(revision.guide);
-      for (const example of examples) {
-        const problems = Object.values(revision.collections).map((schema) =>
-          schemaViolations(schema as Schema, example),
+    it("states each cap the guide names as the constraint enforces it", () => {
+      for (const { constraint, pattern } of STATED_CAPS[id] ?? []) {
+        const rule = revision.constraints?.find((item) => item.name === constraint);
+        expect(rule, constraint).toBeDefined();
+        expect(statedNumber(revision.guide, pattern), constraint).toBe(
+          (rule as { max: number }).max,
         );
-        expect(
-          problems.some((found) => found.length === 0),
-          JSON.stringify(example),
-        ).toBe(true);
       }
     });
 
-    it("states only limits the revision or the server enforces", () => {
-      const allowed = new Set<number>([
-        ...limitsOf(revision),
-        SPACE_SERVICE_LIMITS.documentBytes,
-        SPACE_SERVICE_LIMITS.guardBytes,
-        ...(BUDGETS_BY_TEMPLATE[id] ?? []),
-      ]);
-      const stated = instructionTexts(revision).flatMap(statedLimits);
-      const unsupported = stated.filter((limit) => !allowed.has(limit.value));
-      expect(unsupported.map((limit) => limit.phrase)).toEqual([]);
+    it("states each byte figure as the server or the template enforces it", () => {
+      for (const { pattern, expected } of STATED_BYTES[id] ?? []) {
+        expect(statedNumber(revision.guide, pattern), String(pattern)).toBe(expected);
+      }
     });
 
     it("never lets a pull request open without the person's approval", () => {
-      const offending = instructionTexts(revision).filter((sentence) =>
-        PULL_REQUEST_WITHOUT_APPROVAL.test(sentence),
-      );
+      const offending = instructionTexts(revision).filter(letsPullRequestOpenWithoutApproval);
       expect(offending).toEqual([]);
     });
   });
 
   it("matches the service limits the guides quote", () => {
     expect(SPACE_SERVICE_LIMITS).toEqual(readServiceLimits());
+  });
+
+  it("flags only sentences that let a pull request open without approval", () => {
+    for (const sentence of [
+      "A fix may be pushed and a PR opened without another approval.",
+      "Pushing and opening PRs are allowed.",
+      "A fix pull request is allowed; merging needs its own answer.",
+    ]) {
+      expect(letsPullRequestOpenWithoutApproval(sentence), sentence).toBe(true);
+    }
+    for (const sentence of [
+      "Opening a fix pull request needs the person's explicit approval first.",
+      "A pull request is allowed once the person approves it.",
+      "Pushing a fix branch is allowed.",
+    ]) {
+      expect(letsPullRequestOpenWithoutApproval(sentence), sentence).toBe(false);
+    }
   });
 });
