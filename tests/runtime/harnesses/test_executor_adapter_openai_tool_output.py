@@ -35,7 +35,7 @@ class _DispatchCtx:
 
 
 async def _tool_turn(
-    tool_executor: Callable[[str, dict[str, Any]], Awaitable[Any]],
+    tool_executor: Callable[[str, dict[str, Any]], Awaitable[Any]] | None,
     *,
     tool_name: str = "sys_space_read",
 ) -> tuple[Any, str]:
@@ -185,24 +185,19 @@ def test_image_result_reaches_model_as_json_and_keeps_its_classification(
 
 
 def test_missing_tool_executor_reaches_model_as_json() -> None:
-    executor = OpenAIAgentsSDKExecutor(client=object())
-    from omnigent.inner.openai_agents_sdk_executor import _ensure_agents_sdk
-
-    tools = executor._build_tools(
-        _ensure_agents_sdk(),
-        [{"name": "sys_space_read", "description": "", "parameters": {"type": "object"}}],
-    )
-
-    from agents.items import ItemHelpers
-    from openai.types.responses import ResponseFunctionToolCall
-
-    output = _run(tools[0].on_invoke_tool(None, "{}"))  # type: ignore[arg-type]
-    call = ResponseFunctionToolCall(
-        arguments="{}", call_id="call_missing", name="sys_space_read", type="function_call"
-    )
-    text = ItemHelpers.tool_call_output_item(call, output)["output"]
+    _, text = _run(_tool_turn(None))
 
     assert text == '{"error": "No tool executor for \'sys_space_read\'"}'
+
+
+def test_non_ascii_result_reaches_model_unescaped() -> None:
+    # Python's repr showed non-ASCII text as-is, so JSON must not turn it into \u escapes.
+    async def unicode_executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {"title": "café 東京"}
+
+    _, text = _run(_tool_turn(unicode_executor))
+
+    assert text == '{"title": "café 東京"}'
 
 
 def test_adapter_bridge_still_returns_dict_for_other_harnesses() -> None:

@@ -134,7 +134,7 @@ def _tool_output_text(value: object) -> str:
     """
     if isinstance(value, str):
         return value
-    return json.dumps(value, default=str)
+    return json.dumps(value, default=str, ensure_ascii=False)
 
 
 def _normalize_responses_items_for_chat(
