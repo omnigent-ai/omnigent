@@ -212,11 +212,8 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
         project_id,
         identity_id,
         actor_user_id=ALICE,
-        session_overrides={
-            "agent_id": IDENTITY_AGENT_ID,
-            "host_id": identity_host_id,
-            "workspace": "/work/identity-host",
-        },
+        agent_id=IDENTITY_AGENT_ID,
+        session_overrides={"host_id": identity_host_id, "workspace": "/work/identity-host"},
     )
     refused = await client.post(
         "/v1/sessions",
