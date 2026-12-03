@@ -406,7 +406,11 @@ def test_ticket_store_reads_before_and_writes_after_filter_columns(
             assert store.delete_ticket(project, ticket_id)
             actor = EventActor(user_id="owner@example.com")
             ticket = store.create_ticket(
-                project, title="Old schema", description="Details", stage_id="open", actor=actor
+                project,
+                title="Upgraded schema",
+                description="Details",
+                stage_id="open",
+                actor=actor,
             )
             assert store.get_ticket(project, ticket.id) == ticket
             assert store.list_tickets(project).items == [ticket]
@@ -440,7 +444,6 @@ def test_ticket_store_reads_before_and_writes_after_filter_columns(
     for verb in ("SELECT", "INSERT", "UPDATE", "DELETE"):
         assert any(statement.lstrip().upper().startswith(verb) for statement in statements)
 
-    _migrate(engine, "upgrade", _REVISION)
     with workspace_scope(0):
         ticket = store.create_ticket(
             uuid4().hex,
