@@ -683,8 +683,9 @@ export async function fetchConversationsPage({
   // Carries the server's `code`, so a dead cursor stays recognizable as
   // `stale_cursor` instead of an opaque "400 Bad Request".
   if (!res.ok) throw await apiErrorFromResponse(res);
-  // Every list read (the sidebar, scope windows and their pagination, search) goes through
-  // here, so this is where a stale response is kept from undoing a newer stream report.
+  // The main session-list reads (the sidebar, scope windows and their pagination, search)
+  // come through here, so a stale response is kept from undoing a newer stream report. The
+  // pinned and project-folder reads do not yet; see the pull request description.
   const page = keepNewerPendingState((await res.json()) as ConversationsPage, sinceOrder);
   // Seed the session→host map from every list row, not just sessions the user
   // has opened (which is all `sessionFromWire` covers). Two payoffs: (1) the
