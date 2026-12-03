@@ -1512,11 +1512,10 @@ export function shouldShowTerminalSurface(
  * Whether the terminal surface should be MOUNTED (kept alive), as opposed
  * to shown. Broader than {@link shouldShowTerminalSurface}: once a
  * terminal is reachable, the surface mounts hidden behind the chat view
- * so the WS attach pre-warms in the background and survives Chat/Terminal
- * flips — making both the first open and every return near-instant. With
- * no reachable terminal the surface still mounts while the view is open
- * (it owns the "No terminals available" / reconnect states), but a hidden
- * mount would just dial a dead runner, so it stays unmounted.
+ * so its selection and recovery state survive Chat/Terminal flips. The
+ * Terminal view attaches only while shown. With no reachable terminal the
+ * surface still mounts while the view is open (it owns the "No terminals
+ * available" / reconnect states), but otherwise stays unmounted.
  */
 export function shouldMountTerminalSurface(
   conversationId: string | null,
@@ -1535,8 +1534,8 @@ export function shouldMountTerminalSurface(
 
 /**
  * One recently-viewed terminal-first session whose terminal surface stays
- * mounted (hidden) after navigating away, so switching back re-reveals a
- * live attach instead of re-dialing. ``readOnly`` is snapshotted from the
+ * mounted (hidden) after navigating away, so switching back keeps its view
+ * state. ``readOnly`` is snapshotted from the
  * session's own permission level while it was active — the current
  * session's permissions must never leak onto a warm background surface.
  */
@@ -1547,9 +1546,10 @@ export interface WarmTerminalEntry {
 
 /**
  * How many sessions' terminal surfaces stay warm at once (the active one
- * included). Each warm surface holds a WebSocket + a runner-side
- * tmux control client, a WebGL context (browsers cap those per page; losing
- * one falls back to xterm's DOM renderer), and keeps parsing any output
+ * included). A hidden Terminal view attaches nothing, but a hidden panes
+ * view keeps a WebSocket + a runner-side tmux control client, a WebGL
+ * context (browsers cap those per page; losing one falls back to xterm's
+ * DOM renderer) per terminal, and keeps parsing any output
  * its TUI streams while hidden — so the cache is bounded rather than
  * unbounded, but sized to cover a working set of sessions, not just a
  * pair. Idle shells cost ~nothing in the background; the practical
@@ -1824,7 +1824,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     scrollEl.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight - 1);
   }, [scroller]);
 
-  // Pre-warm terminal attaches across Chat/Terminal flips and session switches.
+  // Keep terminal surfaces mounted across Chat/Terminal flips and session switches.
   // Hidden overlays retain layout so FitAddon geometry stays stable; the chat
   // surface unmounts while Terminal is shown.
   const mountTerminal = shouldMountTerminalSurface(conversationId, terminalFirst);

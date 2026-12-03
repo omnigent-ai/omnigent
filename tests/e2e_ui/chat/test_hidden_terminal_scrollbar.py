@@ -1,24 +1,20 @@
-"""Background xterm output must not paint a scrollbar over another surface.
+"""No terminal scrollbar may paint over the chat behind a hidden Terminal view.
 
 The sessions and transcript are real, but their terminal inventory and attach
 WebSockets are browser mocks. Binary output exercises the real xterm scrollbar
-without launching a CLI or calling an LLM. Pixel comparisons cover the column
-where a hidden terminal's thumb otherwise leaks across the chat and composer.
+without launching a CLI or calling an LLM. The hidden view attaches no terminal,
+so no xterm exists to paint over the chat and composer.
 """
 
 from __future__ import annotations
 
-import io
 import json
-import math
 import re
 from collections.abc import Iterator
-from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
 import pytest
-from PIL import Image, ImageChops
 from playwright.sync_api import Browser, Locator, Page, Route, WebSocketRoute, expect
 
 from tests.e2e_ui.conftest import _build_hello_world_bundle, fetch_with_retry
@@ -26,10 +22,6 @@ from tests.e2e_ui.conftest import _build_hello_world_bundle, fetch_with_retry
 _TERMINAL_ID = "terminal_codex_main"
 _BAR = ".xterm .scrollbar.vertical"
 _SLIDER = f"{_BAR} .slider"
-_RECT = """el => {
-  const r = el.getBoundingClientRect();
-  return {x: r.x, y: r.y, width: r.width, height: r.height};
-}"""
 _PAINT = """el => {
   let opacity = 1;
   let displayed = true;
@@ -185,53 +177,15 @@ def _emit_output(page: Page, surface: Locator, socket: WebSocketRoute) -> None:
     )
 
 
-def _assert_hidden_output(
-    page: Page, surface: Locator, socket: WebSocketRoute, artifacts: Path, phase: str
-) -> None:
-    """Compare actual pixels while xterm independently reveals its scrollbar."""
-    expect(surface).to_have_attribute("data-visible", "false")
-    expect(surface).to_have_attribute("inert", "")
-    # Wait for previous output/hover fading and transcript scroll settling.
-    page.wait_for_timeout(1500)
-    rect = surface.locator(_BAR).evaluate(_RECT)
-    clip = {
-        "x": math.ceil(rect["x"]),
-        "y": math.ceil(rect["y"]),
-        "width": math.floor(rect["width"]) - 1,
-        "height": math.floor(rect["height"]) - 1,
-    }
-    assert clip["width"] > 0 and clip["height"] > 0, rect
-    before = page.screenshot(path=str(artifacts / f"{phase}-before.png"), clip=clip)
-    _emit_output(page, surface, socket)
-    after = page.screenshot(path=str(artifacts / f"{phase}-after.png"), clip=clip)
-    diff = ImageChops.difference(
-        Image.open(io.BytesIO(before)).convert("RGB"),
-        Image.open(io.BytesIO(after)).convert("RGB"),
-    )
-    # Compositing can shift antialiased edges by one channel level out of 255.
-    visible_diff = diff.point(lambda channel: 0 if channel <= 1 else channel)
-    assert visible_diff.getbbox() is None, (
-        f"Hidden terminal output changed visible pixels during {phase}; "
-        f"compare {artifacts / f'{phase}-before.png'} and {artifacts / f'{phase}-after.png'}"
-    )
-    paint = surface.locator(_SLIDER).evaluate(_PAINT)
-    assert not paint["displayed"] or paint["visibility"] != "visible" or paint["opacity"] == 0, (
-        f"Hidden terminal slider can still paint: {paint}"
-    )
-
-
 @pytest.mark.parametrize("mobile", [True, False], ids=["mobile", "desktop"])
 def test_hidden_terminal_scrollbar_never_paints_over_foreground(
     browser: Browser,
     terminal_scrollbar_session: tuple[str, str],
-    output_path: str,
     mobile: bool,
 ) -> None:
-    """Chat stays clean while the preserved terminal remains usable on demand."""
+    """Chat holds no terminal attach, while the terminal remains usable on demand."""
     if mobile and browser.browser_type.name == "firefox":
         pytest.skip("Playwright Firefox does not support mobile contexts")
-    artifacts = Path(output_path)
-    artifacts.mkdir(parents=True, exist_ok=True)
     base_url, session_id = terminal_scrollbar_session
     context = browser.new_context(
         viewport={"width": 402, "height": 714} if mobile else {"width": 1400, "height": 900},
@@ -246,20 +200,21 @@ def test_hidden_terminal_scrollbar_never_paints_over_foreground(
         composer = page.get_by_label("Message the agent")
         expect(composer).to_be_visible(timeout=30_000)
         surface = page.get_by_test_id("main-terminal-view")
-        expect(surface.get_by_test_id("terminal-view")).to_have_attribute(
-            "data-state", "connected", timeout=20_000
-        )
+        expect(surface).to_have_attribute("data-visible", "false", timeout=20_000)
+        expect(surface).to_have_attribute("inert", "")
         expect(page.get_by_test_id("transcript-scrollbar-thumb")).to_be_visible()
-        page.evaluate("document.fonts.ready")
-        screen_size = surface.locator(".xterm-screen").evaluate(_RECT)
-        assert len(sockets) == 1
-        _assert_hidden_output(page, surface, sockets[0], artifacts, "initial-chat")
-        expect(page.get_by_test_id("transcript-scrollbar-thumb")).to_be_visible()
+        # An attach from the hidden view would have opened by now.
+        page.wait_for_timeout(1500)
+        expect(surface.locator(".xterm")).to_have_count(0)
+        assert sockets == []
 
         _select_view(page, "terminal")
         expect(surface).to_have_attribute("data-visible", "true")
         expect(surface).not_to_have_attribute("inert", "")
-        assert surface.locator(".xterm-screen").evaluate(_RECT) == screen_size
+        expect(surface.get_by_test_id("terminal-view")).to_have_attribute(
+            "data-state", "connected", timeout=20_000
+        )
+        assert len(sockets) == 1
         _emit_output(page, surface, sockets[0])
         slider = surface.locator(_SLIDER)
         assert slider.evaluate(_PAINT)["opacity"] > 0.99
@@ -282,11 +237,14 @@ def test_hidden_terminal_scrollbar_never_paints_over_foreground(
         _select_view(page, "chat")
         page.mouse.move(0, 0)
         expect(composer).to_be_visible()
-        _assert_hidden_output(page, surface, sockets[0], artifacts, "returned-chat")
+        expect(surface).to_have_attribute("data-visible", "false")
+        expect(surface.locator(".xterm")).to_have_count(0)
         expect(page.get_by_test_id("transcript-scrollbar-thumb")).to_be_visible()
-        assert len(sockets) == 1
+
+        _select_view(page, "terminal")
         expect(surface.get_by_test_id("terminal-view")).to_have_attribute(
-            "data-state", "connected"
+            "data-state", "connected", timeout=20_000
         )
+        assert len(sockets) == 2
     finally:
         context.close()

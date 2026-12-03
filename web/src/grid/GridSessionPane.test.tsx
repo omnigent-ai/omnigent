@@ -807,12 +807,13 @@ it("keeps cell views, input, permissions and shortcut targets independent", asyn
   expect(terminal).toBeVisible();
   fireEvent.click(within(first).getByRole("button", { name: "Chat view" }));
   expect(within(first).getByLabelText("Message")).toHaveValue("Keep draft");
+  expect(within(first).queryByLabelText("Terminal input")).toBeNull();
   fireEvent.click(within(first).getByRole("button", { name: "Terminal view" }));
-  expect(within(first).getByLabelText("Terminal input")).toBe(terminal);
+  const reopened = await within(first).findByLabelText("Terminal input");
   fixture.permissionLevel = 2;
   rendered.rerender(tree(splitGrid("second", "second", "first", "right")!));
-  expect(within(first).getByLabelText("Terminal input")).toBe(terminal);
-  expect(terminal).toHaveAttribute("readonly");
+  expect(within(first).getByLabelText("Terminal input")).toBe(reopened);
+  expect(reopened).toHaveAttribute("readonly");
   rendered.unmount();
   render(tree());
   expect(
@@ -856,8 +857,8 @@ it.each(["chat", "terminal"])(
     );
     fireEvent.change(workspaceDraft, { target: { value: "Unsaved file" } });
     fireEvent.click(within(first).getByRole("button", { name: "Terminal view" }));
-    const terminal = await within(first).findByLabelText("Terminal input");
-    fireEvent.change(terminal, { target: { value: "Terminal draft" } });
+    await within(first).findByLabelText("Terminal input");
+    const terminalSurface = within(first).getByTestId("main-terminal-view");
     if (surface === "chat") {
       fireEvent.click(within(first).getByRole("button", { name: "Chat view" }));
       fixture.failedChat = "first";
@@ -875,11 +876,13 @@ it.each(["chat", "terminal"])(
       "/c/first",
     );
     expect(within(first).getByRole("button", { name: "Remove first from grid" })).toBeEnabled();
-    const survivor = surface === "chat" ? terminal : chat;
-    expect(within(first).getByLabelText(surface === "chat" ? "Terminal input" : "Message")).toBe(
-      survivor,
-    );
-    expect(survivor).toHaveValue(surface === "chat" ? "Terminal draft" : "Chat draft");
+    // Chat view attaches no terminal, so a chat failure leaves its hidden surface in place.
+    if (surface === "chat") {
+      expect(within(first).getByTestId("main-terminal-view")).toBe(terminalSurface);
+    } else {
+      expect(within(first).getByLabelText("Message")).toBe(chat);
+      expect(chat).toHaveValue("Chat draft");
+    }
     expect(within(second).getByLabelText("Message")).toBe(neighborChat);
     expect(neighborChat).toHaveValue("Neighbor draft");
     expect(within(screen.getByTestId("workspace-first")).getByLabelText("File draft")).toBe(
@@ -894,7 +897,11 @@ it.each(["chat", "terminal"])(
     expect(
       await within(first).findByLabelText(surface === "chat" ? "Message" : "Terminal input"),
     ).toBeInTheDocument();
-    expect(survivor).toHaveValue(surface === "chat" ? "Terminal draft" : "Chat draft");
+    if (surface === "chat") {
+      expect(within(first).getByTestId("main-terminal-view")).toBe(terminalSurface);
+    } else {
+      expect(chat).toHaveValue("Chat draft");
+    }
   },
 );
 
