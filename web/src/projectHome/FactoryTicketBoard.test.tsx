@@ -1692,15 +1692,30 @@ describe("Factory board retained state", () => {
     renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`);
     expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("lead-1");
     expect(await screen.findByTestId("factory-ticket-panel")).not.toBeVisible();
+    // The hidden ticket has rendered, so its activity would have been read by now.
+    expect(
+      await within(screen.getByTestId("factory-ticket-panel")).findByText(
+        "It loops after sign-in.",
+      ),
+    ).toBeInTheDocument();
     const activity = () =>
       recorded.filter(
         (request) => request.path.includes("/events") || request.path.endsWith("/seen"),
       );
     expect(activity()).toEqual([]);
+    const ticketReads = () =>
+      recorded.filter(
+        (request) =>
+          request.method === "GET" &&
+          request.path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+      ).length;
+    const readsUnderChat = ticketReads();
     fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
     await waitFor(() =>
       expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
     );
+    // Closing the chat reads the ticket again, as a removal during it wasn't watched.
+    expect(ticketReads()).toBeGreaterThan(readsUnderChat);
   });
 
   it("keeps Escape inside a comment draft, and closes the panel when pressed outside text entry", async () => {

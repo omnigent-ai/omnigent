@@ -4,8 +4,6 @@
 import type { TicketAsk } from "@/lib/factoryApi";
 import { personName } from "./factoryTicketLabels";
 
-const OPTION_MAX_LENGTH = 60;
-
 /** Whom an open ask waits on: the viewer, other people, or nobody the server named. */
 export type AskAudience = { kind: "you" } | { kind: "others"; names: string[] } | { kind: "none" };
 
@@ -35,23 +33,29 @@ function plain(markdown: string): string {
     .trim();
 }
 
-/** A one-click answer: its short label, and the rest of its text as the button's detail. */
+/**
+ * A one-click answer: its label (the marker and first phrase), the rest of its text as
+ * detail, and its whole text, which the answer posts.
+ */
 export interface DecisionOption {
   label: string;
   detail: string;
+  text: string;
 }
 
 function splitOption(marker: string, text: string): DecisionOption {
   // "**Factory only** (recommended). The Lead files…" reads as "Factory only (recommended)".
   const full = plain(text);
   const [head = "", ...rest] = full.split(/(?<=[a-z0-9)])\. |: | — /i);
-  const short = head.replace(/\.$/, "");
-  const label = `${marker} ${short.length > OPTION_MAX_LENGTH ? `${short.slice(0, OPTION_MAX_LENGTH - 1)}…` : short}`;
   const detail = full
     .slice(head.length)
     .replace(/^(?:\.|:| —)\s*/, "")
     .trim();
-  return { label, detail: rest.length ? detail : "" };
+  return {
+    label: `${marker} ${head.replace(/\.$/, "")}`,
+    detail: rest.length ? detail : "",
+    text: `${marker} ${full}`,
+  };
 }
 
 // "A. …", "B) …", "**C.** …": a lettered choice.
@@ -60,8 +64,14 @@ const LETTERED = /^\s*(?:[-*]\s+)?(?:\*\*)?([A-H])(?:\*\*)?[.):](?:\*\*)?\s+(.+)
 const NAMED =
   /^\s*(?:[-*]\s+)?(?:\*\*)?Option\s+([A-H]|\d{1,2})(?:\*\*)?\s*[.):—-]?(?:\*\*)?\s+(.+)$/gim;
 const NUMBERED = /^\s*(\d+)[.)]\s+(.+)$/gm;
-// Numbered items are choices only when the ask says to answer with a number.
-const REPLY_WITH_NUMBER = /\b(?:reply|answer|respond|pick|choose)\b[^\n]*\b\d\b/i;
+// Numbered items are choices only when a line says to answer with one, e.g. "Reply with
+// 1 or 2"; "Should we choose 2 reviewers?" doesn't. The same line is hidden with the buttons.
+const REPLY_WITH_NUMBER =
+  /^\s*(?:please\s+)?(?:reply|answer|respond|pick|choose)(?:\s+(?:with|using)\s+(?:a|the|one)\s+number\b|(?:\s+(?:with|using))?\s+\d{1,2}(?:\s*(?:,|or|\/)\s*\d{1,2})+\b)/im;
+// "Reply with A or B" next to lettered choices, hidden with their buttons too; the
+// letters stay capitals so "Pick a or b" in prose isn't one.
+const REPLY_WITH_LETTER =
+  /^\s*(?:[Pp]lease\s+)?(?:[Rr]eply|[Aa]nswer|[Rr]espond|[Pp]ick|[Cc]hoose)(?:\s+(?:with|using))?\s+[A-H](?:\s*(?:,|or|\/)\s*[A-H])+\b/m;
 const YES_OR_NO = /\byes\s*(?:or|\/)\s*no\b/i;
 
 /** The buttons a question offers, and the lines of the ask they were read from. */
@@ -92,8 +102,8 @@ function decisionChoices(question: string): { options: DecisionOption[]; lines: 
   if (YES_OR_NO.test(question)) {
     return {
       options: [
-        { label: "Yes", detail: "" },
-        { label: "No", detail: "" },
+        { label: "Yes", detail: "", text: "Yes" },
+        { label: "No", detail: "", text: "No" },
       ],
       lines: [],
     };
@@ -110,8 +120,10 @@ export function decisionOptions(question: string): DecisionOption[] {
   return decisionChoices(question).options;
 }
 
+// "I recommend A, …" or "Recommended: A"; a bare "Recommended …" needs its colon, so a
+// question such as "Recommended reviewers for this PR?" isn't read as one.
 const RECOMMENDATION =
-  /^\s*(?:[-*]\s+)?(?:\*\*)?(?:I(?:'d| would)?\s+recommend|Recommend(?:ed|ation)?)\b(?:\*\*)?[:\s]+(.+)$/im;
+  /^\s*(?:[-*]\s+)?(?:\*\*)?(?:I(?:'d| would)?\s+recommend\b(?:\*\*)?:?|Recommend(?:ed|ation)?(?:\*\*)?:)(?:\*\*)?\s+(.+)$/im;
 
 /**
  * The ask's recommendation line ("I recommend A: it matches the web view."), its text,
@@ -136,6 +148,13 @@ export function askRecommendation(
   return { line: match[0], text, label };
 }
 
+/** A line that is only an instruction to answer with a choice, such as "Reply with 1 or 2." */
+function isReplyInstruction(line: string): boolean {
+  const whole = (pattern: RegExp, flags: string) =>
+    new RegExp(`${pattern.source}\\s*[.!:]?\\s*$`, flags).test(line);
+  return whole(REPLY_WITH_NUMBER, "i") || whole(REPLY_WITH_LETTER, "");
+}
+
 /**
  * The question to show: without the recommendation shown on its own and, when its
  * choices became buttons, without their lines or a "Reply with 1 or 2" line.
@@ -151,15 +170,13 @@ export function questionStem(
   if (recommendationLine) hidden.add(recommendationLine.trim());
   return question
     .split("\n")
-    .filter(
-      (line) => !hidden.has(line.trim()) && !(shownAsButtons && /^\s*reply with\b/i.test(line)),
-    )
+    .filter((line) => !hidden.has(line.trim()) && !(shownAsButtons && isReplyInstruction(line)))
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
-/** The comment a one-click answer posts; the server routes it as the ask's answer. */
+/** The comment a one-click answer posts, with the option's whole text; the server routes it. */
 export function decisionComment(option: DecisionOption): string {
-  return `Decision: ${option.label}`;
+  return `Decision: ${option.text}`;
 }

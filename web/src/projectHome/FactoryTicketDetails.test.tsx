@@ -225,6 +225,83 @@ describe("Factory ticket details", () => {
     );
   });
 
+  it("assigns a role other than the default one", async () => {
+    const recorded = serve({});
+    await renderPanel(true);
+    const picker = await screen.findByRole("combobox", { name: "Assignee" });
+    await waitFor(() => expect(picker).toHaveTextContent("Lead (default)"));
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: "Engineer" }));
+    await waitFor(() =>
+      expect(writes(recorded, "PATCH", TICKET)).toEqual([
+        { add_labels: [{ key: "assignee", value: ENGINEER_ID }] },
+      ]),
+    );
+  });
+
+  it("says when the project's roles couldn't load, and tries again", async () => {
+    let fail = true;
+    serve({}, (_method, path) =>
+      fail && path === `${PROJECT}/identities` ? [500, { error: { message: "Down" } }] : undefined,
+    );
+    await renderPanel(true);
+    const roles = await screen.findByRole("region", { name: "Roles and sessions" });
+    expect(await within(roles).findByRole("alert")).toHaveTextContent(
+      "Couldn’t load the project’s roles.",
+    );
+    fail = false;
+    fireEvent.click(within(roles).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("combobox", { name: "Assignee" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["a Lead session the viewer can read", 200, true],
+    ["a Lead session the viewer can't read", 403, false],
+    ["a Lead session that's gone", 404, false],
+  ])(
+    "binds description file paths to %s only once a read succeeds",
+    async (_name, status, bound) => {
+      const recorded = serve({}, (_method, path) => {
+        if (path === "/v1/sessions/lead-1") {
+          return status === 200
+            ? [200, { id: "lead-1", title: "Lead", status: "idle", labels: {} }]
+            : [status, { error: { message: "No" } }];
+        }
+        return undefined;
+      });
+      await renderPanel(false);
+      const roles = await screen.findByRole("region", { name: "Roles and sessions" });
+      // The Lead's card settles once its read has answered.
+      await waitFor(() =>
+        expect(within(roles).getAllByTestId("factory-role-status")[0]).toHaveTextContent(
+          bound ? "Idle" : "Unavailable",
+        ),
+      );
+      const workspace = () =>
+        recorded.some((request) => request.path.startsWith("/v1/sessions/lead-1/resources/"));
+      if (bound) await waitFor(() => expect(workspace()).toBe(true));
+      else expect(workspace()).toBe(false);
+    },
+  );
+
+  it("treats the router as the default assignee when the owner chose another role", async () => {
+    const recorded = serve({}, (_method, path) =>
+      path === `${PROJECT}/identities`
+        ? [200, { ...IDENTITIES, router_identity_id: ENGINEER_ID }]
+        : undefined,
+    );
+    await renderPanel(true);
+    const picker = await screen.findByRole("combobox", { name: "Assignee" });
+    await waitFor(() => expect(picker).toHaveTextContent("Engineer (default)"));
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: "Lead" }));
+    await waitFor(() =>
+      expect(writes(recorded, "PATCH", TICKET)).toEqual([
+        { add_labels: [{ key: "assignee", value: "orchestrator" }] },
+      ]),
+    );
+  });
+
   it("shows who has the ticket when no offered role matches", async () => {
     serve({
       labels: [{ key: "assignee", value: "Writer", identity_id: "c".repeat(32), retired: true }],
@@ -277,6 +354,9 @@ describe("Factory ticket details", () => {
         { text: "Decision: A. Factory only" },
       ]),
     );
+    // Until the ticket shows the next ask, a second click can't post the answer again.
+    expect(await within(box).findByRole("status")).toHaveTextContent("Answer posted.");
+    expect(within(box).getByRole("button", { name: /B\. Everywhere/ })).toBeDisabled();
     cleanup();
     mocks.viewer = "cy@example.com";
     serve({ labels: [{ key: "needs-human", value: "" }], ask });
@@ -294,6 +374,24 @@ describe("Factory ticket details", () => {
     expect(readOnly).toHaveTextContent("Answering needs Editor access to this project.");
     expect(readOnly).toHaveTextContent("A. Factory only");
     expect(within(readOnly).queryByRole("button")).toBeNull();
+  });
+
+  it("offers no one-click answers for a sign-off ask, which only its label settles", async () => {
+    serve({
+      labels: [{ key: "needs-human", value: "" }],
+      ask: {
+        reason: "product-ok",
+        question: "Ship the new flow? yes or no",
+        responders: ["ann.lee@example.com"],
+        raised_by_user_id: null,
+        raised_by_session_id: "eng-1",
+      },
+    });
+    await renderPanel(true);
+    const box = await screen.findByRole("region", { name: "Decision needed" });
+    expect(box).toHaveTextContent("It waits on the product-ok sign-off.");
+    expect(box).toHaveTextContent("Ship the new flow? yes or no");
+    expect(within(box).queryByRole("button")).toBeNull();
   });
 
   it("shows each role's actual session status and marks the one awaiting a response", async () => {

@@ -532,10 +532,14 @@ the header menu), and each place is a separate entry point.
   sessions from ticket detail. A role card's **Open chat** or **Respond** opens
   that session's chat over the ticket (`?chat=<session-id>`; full session on
   phones); Escape or **Close** returns to the ticket. The link button copies the
-  ticket's URL. Choose **Expand** for more room, then **Restore**
-  to return to the side panel; unsaved title, description and comment drafts
-  survive both actions. Expanded panels at least 900 px wide show properties in
-  a separately scrolling column; narrower panels and phones use one column.
+  ticket's URL. Editors use **Edit labels** to add, replace or remove labels and
+  pick the role from **Assignee**. The person an open question waits on answers it
+  with one of its choice buttons. Related tickets open in the panel, and file paths
+  in the description open in the Lead's session when the viewer can read it.
+  Choose **Expand** for more room, then **Restore** to return to the side panel;
+  unsaved title, description and comment drafts survive both actions. Expanded
+  panels at least 900 px wide show properties in a separately scrolling column;
+  narrower panels and phones use one column.
   The **Board** breadcrumb returns to the board. Editors can **Reopen** a ticket
   in any end stage to move it to the first active stage; the stage picker lists
   end stages under **Finish as**. A finished ticket's properties show when it

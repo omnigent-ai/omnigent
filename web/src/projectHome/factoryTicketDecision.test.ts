@@ -30,17 +30,71 @@ describe("decision options", () => {
     ],
     ["a yes-or-no question", "Ship it now, yes or no?", ["Yes", "No"]],
     ["a numbered plan, which isn't a choice", "Plan?\n1. Build\n2. Test", []],
+    [
+      "a plan beside an incidental number",
+      "Should we choose 2 reviewers for this plan?\n1. Build\n2. Test",
+      [],
+    ],
     ["a single option", "Which?\nA. Only this", []],
     ["a statement with no question", "A. One\nB. Two", []],
   ])("reads %s", (_name, question, labels) => {
     expect(decisionOptions(question).map((option) => option.label)).toEqual(labels);
   });
 
-  it("keeps an option's detail apart from its label", () => {
+  it("keeps an option's detail apart from its label, and its whole text", () => {
     expect(decisionOptions(LETTERED)[0]).toEqual({
       label: "A. Factory only (recommended)",
       detail: "The Lead files the tickets.",
+      text: "A. Factory only (recommended). The Lead files the tickets.",
     });
+  });
+
+  it("keeps the words that tell long options apart, and posts them", () => {
+    const options = decisionOptions(
+      [
+        "Which rollout?",
+        "A. Deploy the updated authentication flow to production after review by the owner",
+        "B. Deploy the updated authentication flow to production after review by the engineer",
+      ].join("\n"),
+    );
+    expect(options.map((option) => option.label)).toEqual([
+      "A. Deploy the updated authentication flow to production after review by the owner",
+      "B. Deploy the updated authentication flow to production after review by the engineer",
+    ]);
+    expect(decisionComment(options[1])).toBe(
+      "Decision: B. Deploy the updated authentication flow to production after review by the engineer",
+    );
+  });
+
+  it.each([
+    "Should we choose 2 reviewers for this plan?\n1. Build\n2. Test",
+    "Choose a number of reviewers?\n1. Build\n2. Test",
+  ])("keeps a plan beside a number whole, with no buttons: %s", (question) => {
+    expect(decisionOptions(question)).toEqual([]);
+    expect(questionStem(question, null, true)).toBe(question);
+  });
+
+  it("keeps a question that is worded as the instruction", () => {
+    const question = "Choose A or B for the rollout?\nA. Staged\nB. All at once";
+    expect(questionStem(question, null, true)).toBe("Choose A or B for the rollout?");
+  });
+
+  it("hides a reply-with line for lettered choices that became buttons", () => {
+    expect(questionStem("Which one?\nA. Keep\nB. Drop\nReply with A or B", null, true)).toBe(
+      "Which one?",
+    );
+  });
+
+  it("hides any reply-with-a-number line when its choices become buttons", () => {
+    const question = "Which one?\nAnswer with 1 or 2\n1. Keep\n2. Drop";
+    expect(decisionOptions(question).map((option) => option.label)).toEqual(["1. Keep", "2. Drop"]);
+    expect(questionStem(question, null, true)).toBe("Which one?");
+  });
+
+  it("doesn't read a question that starts with Recommended as a recommendation", () => {
+    const question = "Recommended reviewers for this PR?\nA. Ann\nB. Bo";
+    expect(askRecommendation(question, decisionOptions(question))).toBeNull();
+    expect(questionStem(question, null, true)).toBe("Recommended reviewers for this PR?");
   });
 
   it("names the recommended option and leaves its line out of the question", () => {
@@ -64,7 +118,7 @@ describe("decision options", () => {
     ["a count", "Recommend 2 reviewers for this."],
   ])("doesn't read %s as the recommended option", (_name, line) => {
     const question = `Which?\nA. One\nB. Two\n1. Three\n2. Four\n${line}`;
-    expect(askRecommendation(question, decisionOptions(question))?.label).toBeNull();
+    expect(askRecommendation(question, decisionOptions(question))?.label ?? null).toBeNull();
   });
 
   it("keeps the whole question when it offers no buttons", () => {
@@ -74,7 +128,9 @@ describe("decision options", () => {
   });
 
   it("posts a choice as a Decision comment", () => {
-    expect(decisionComment({ label: "B. Two", detail: "" })).toBe("Decision: B. Two");
+    expect(decisionComment({ label: "B. Two", detail: "", text: "B. Two" })).toBe(
+      "Decision: B. Two",
+    );
   });
 });
 

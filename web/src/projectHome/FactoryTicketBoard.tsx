@@ -175,6 +175,7 @@ function FactoryProjectHome({
     if (chatSessionId !== null) setChatReturn(null);
   }
   if (chatReturn !== null && chatReturn.ticketId !== ticketId) setChatReturn(null);
+  const clearChatReturn = useCallback(() => setChatReturn(null), []);
   const closeChat = useCallback(() => {
     if (ticketId !== null && chatSessionId !== null)
       setChatReturn({ ticketId, sessionId: chatSessionId });
@@ -280,6 +281,7 @@ function FactoryProjectHome({
               activityPaused={chatSessionId !== null}
               onClose={closePanel}
               returnFocusSessionId={chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null}
+              onFocusReturned={clearChatReturn}
               boardHref={boardHref}
               expanded={expanded}
               onExpandedChange={(next) => {

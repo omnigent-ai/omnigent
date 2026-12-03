@@ -40,7 +40,11 @@ import { FactoryTicketDecision } from "./FactoryTicketDecision";
 import { TicketAssigneePicker, TicketLabelChips, TicketLabelEditor } from "./FactoryTicketLabels";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
-import { FactoryTicketRoles, useFactoryIdentities } from "./FactoryTicketRoles";
+import {
+  FactoryTicketRoles,
+  useFactoryIdentities,
+  useTicketSessionRow,
+} from "./FactoryTicketRoles";
 
 export { eventSummary } from "./FactoryTicketActivity";
 
@@ -58,6 +62,7 @@ export function FactoryTicketPanel({
   canEdit,
   activityPaused = false,
   returnFocusSessionId = null,
+  onFocusReturned,
   ...layout
 }: {
   projectId: string;
@@ -68,8 +73,21 @@ export function FactoryTicketPanel({
   activityPaused?: boolean;
   /** The role chat just closed, whose card takes focus back. */
   returnFocusSessionId?: string | null;
+  onFocusReturned?: () => void;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
+  // Removals arrive through the activity's watch, which pauses under a chat, so the
+  // ticket is read again once the chat closes.
+  const wasPaused = useRef(activityPaused);
+  useEffect(() => {
+    if (wasPaused.current && !activityPaused) {
+      void client.invalidateQueries({
+        queryKey: factoryKeys.ticket(projectId, ticketId),
+        exact: true,
+      });
+    }
+    wasPaused.current = activityPaused;
+  }, [activityPaused, client, projectId, ticketId]);
   const editor = useTicketEditor(projectId, ticketId);
   const viewerId = useViewerId();
   const identities = useFactoryIdentities(projectId);
@@ -83,9 +101,14 @@ export function FactoryTicketPanel({
   const answer = useTicketWrite(projectId, ticketId, (text: string) =>
     commentOnTicket(projectId, ticketId, text),
   );
-  // File paths in the description open in the Lead's workspace, under its session's access.
+  // File paths in the description open in the Lead's workspace, once a read shows the
+  // viewer can open its session; otherwise they stay plain text.
+  const leadRow = useTicketSessionRow(
+    identities.data?.data.find((role) => role.is_lead)?.active_session_id ?? null,
+  );
+  // Only a read that just succeeded counts: not the cached list row, nor a row a later read refused.
   const leadSessionId =
-    identities.data?.data.find((role) => role.is_lead)?.active_session_id ?? null;
+    leadRow.data && leadRow.dataUpdatedAt > 0 && !leadRow.isError ? leadRow.data.id : null;
   const {
     formId,
     editing,
@@ -260,6 +283,7 @@ export function FactoryTicketPanel({
         labels={ticket.labels}
         ask={ticket.ask}
         returnFocusSessionId={returnFocusSessionId}
+        onFocusReturned={onFocusReturned}
       />
       <FactoryRelatedTickets
         projectId={projectId}

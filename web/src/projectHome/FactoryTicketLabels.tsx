@@ -168,7 +168,8 @@ export function TicketLabelEditor({
         setOpen(next);
         if (!next) {
           setProblem(null);
-          write.reset();
+          // A write still in flight keeps its state, so its result or refusal still shows.
+          if (!write.isPending) write.reset();
         }
       }}
     >

@@ -2,6 +2,7 @@
 // and the choices it lists as one-click answers. For anyone else: one quiet line.
 // An answer is an ordinary comment; the server decides whether it answers the ask.
 
+import { useState } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { writeErrorMessage, type IdentityPage, type TicketAsk } from "@/lib/factoryApi";
@@ -47,10 +48,16 @@ export function FactoryTicketDecision({
   canAnswer: boolean;
   answer: UseMutationResult<unknown, Error, string>;
 }) {
+  // The ask a one-click answer went to; its buttons stay off until the ticket shows the next one.
+  const [answeredAsk, setAnsweredAsk] = useState<number | null | undefined>(undefined);
+  const answered = answeredAsk !== undefined && answeredAsk === (ask.position ?? null);
   const audience = askAudience(ask, viewerId);
   const question = (ask.question ?? "").trim();
   const isQuestion = ask.reason === QUESTION_REASON;
   if (audience.kind !== "you") {
+    let suffix = "";
+    if (question) suffix = `: ${question}`;
+    else if (!isQuestion) suffix = ` for ${ask.reason}`;
     return (
       <p
         role="note"
@@ -59,7 +66,7 @@ export function FactoryTicketDecision({
         className="rounded-md bg-muted/60 px-3 py-2 text-sm whitespace-pre-wrap text-muted-foreground"
       >
         {waitingOnText(audience)}
-        {question ? `: ${question}` : isQuestion ? "" : ` for ${ask.reason}`}
+        {suffix}
       </p>
     );
   }
@@ -81,7 +88,7 @@ export function FactoryTicketDecision({
         <span className="font-medium text-brand-accent">{title}</span>
         <span className="text-muted-foreground">
           {asker && ` · from ${asker}`}
-          {forWhom && forWhom !== asker && `, for ${forWhom}`}
+          {forWhom && requestedBy !== ask.raised_by_user_id && `, for ${forWhom}`}
           {typeof ask.raised_at === "number" && (
             <>
               {" · "}
@@ -123,8 +130,12 @@ export function FactoryTicketDecision({
                   "h-auto min-h-8 w-full justify-start gap-2 py-1.5 text-left whitespace-normal",
                   recommended && "border-brand-accent/60",
                 )}
-                disabled={answer.isPending}
-                onClick={() => answer.mutate(decisionComment(option))}
+                disabled={answer.isPending || answered}
+                onClick={() =>
+                  answer.mutate(decisionComment(option), {
+                    onSuccess: () => setAnsweredAsk(ask.position ?? null),
+                  })
+                }
               >
                 <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
                   <span>{option.label}</span>
@@ -143,6 +154,11 @@ export function FactoryTicketDecision({
             );
           })}
         </div>
+      )}
+      {answered && (
+        <p role="status" className="text-sm text-muted-foreground">
+          Answer posted.
+        </p>
       )}
       {answer.isError && (
         <p role="alert" className="text-sm text-destructive">

@@ -1,5 +1,5 @@
-// Ticket text as Markdown. File paths in it open in a session's file viewer, under
-// that session's own access; without a readable session they stay plain text.
+// Ticket text as Markdown. File paths in it open in the given session's file viewer;
+// callers pass a session only once the viewer can read it, else paths stay plain text.
 
 import { useMemo, type ReactNode } from "react";
 import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";

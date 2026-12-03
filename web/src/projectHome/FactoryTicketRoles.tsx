@@ -1,7 +1,6 @@
-// The roles and sessions working a ticket, one card each: who it is, what it did
-// here, its session's actual status, and a way into its chat. Each status is a read
-// of the session under the viewer's own access; a session they can't read shows as
-// unavailable rather than guessed.
+// One card per role or session on a ticket, with what it did here, its status as a
+// read under the viewer's own access reports it (unavailable when it can't be read),
+// and a way into its chat.
 
 import { useEffect, useMemo, useRef } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -21,6 +20,7 @@ import {
   type TicketLabel,
 } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
+import { ApiError } from "@/lib/sessionsApi";
 import { findCachedListRow } from "@/lib/sessionListCache";
 import { getSessionSharePath } from "@/lib/shareLink";
 import { cn } from "@/lib/utils";
@@ -48,6 +48,25 @@ export function rolesBySession(page: IdentityPage | undefined): Map<string, Proj
       role.active_session_id ? [[role.active_session_id, role] as const] : [],
     ),
   );
+}
+
+/**
+ * A session's row as the viewer can read it: null once a read finds it gone, undefined
+ * until one succeeds. The cached list row only seeds it; a read under the viewer's
+ * access still follows.
+ */
+export function useTicketSessionRow(sessionId: string | null) {
+  const queryClient = useQueryClient();
+  return useQuery({
+    queryKey: ["conversation-backfill", sessionId],
+    queryFn: () => fetchConversationById(sessionId!, queryClient),
+    initialData: () => (sessionId ? findCachedListRow(queryClient, sessionId) : undefined),
+    initialDataUpdatedAt: 0,
+    staleTime: SESSION_STATUS_REFRESH_MS,
+    refetchInterval: SESSION_STATUS_REFRESH_MS,
+    retry: false,
+    enabled: sessionId !== null,
+  });
 }
 
 /** One card on a ticket: a session, the role it works as, and what it did here. */
@@ -154,32 +173,30 @@ function SessionCard({
   ticketId,
   raisedAsk,
   returnFocus,
+  onFocusReturned,
 }: {
   card: TicketRoleCard & { sessionId: string };
   ticketId: string;
   /** The card's session raised the ticket's open question. */
   raisedAsk: boolean;
-  /** Its chat just closed, so focus comes back here; the board clears it when a chat opens. */
+  /** Its chat just closed, so focus comes back here once. */
   returnFocus: boolean;
+  onFocusReturned?: () => void;
 }) {
   const linkRef = useRef<HTMLAnchorElement>(null);
   useEffect(() => {
-    if (returnFocus) linkRef.current?.focus();
-  }, [returnFocus]);
-  const queryClient = useQueryClient();
+    if (!returnFocus) return;
+    linkRef.current?.focus();
+    onFocusReturned?.();
+  }, [returnFocus, onFocusReturned]);
   const chatHref = useChatHref(ticketId);
-  const query = useQuery({
-    queryKey: ["conversation-backfill", card.sessionId],
-    queryFn: () => fetchConversationById(card.sessionId, queryClient),
-    initialData: () => findCachedListRow(queryClient, card.sessionId),
-    staleTime: SESSION_STATUS_REFRESH_MS,
-    refetchInterval: SESSION_STATUS_REFRESH_MS,
-    retry: false,
-  });
+  const query = useTicketSessionRow(card.sessionId);
   const session = query.data;
   const badgeRows = useMemo(() => (session ? [session] : []), [session]);
   const [state] = useSessionBadgeStates(badgeRows);
-  const unavailable = query.isError || session === null;
+  // A refusal, or no read yet that succeeded, is unavailable; a failed refresh keeps its row.
+  const denied = query.error instanceof Error && /^40[13]\b/.test(query.error.message);
+  const unavailable = session === null || denied || (query.isError && query.dataUpdatedAt === 0);
   const live = !unavailable && session !== undefined && !session.archived;
   const respond = live && (raisedAsk || state?.kind === "awaiting");
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
@@ -252,6 +269,7 @@ export function FactoryTicketRoles({
   labels,
   ask,
   returnFocusSessionId = null,
+  onFocusReturned,
 }: {
   projectId: string;
   ticketId: string;
@@ -259,6 +277,7 @@ export function FactoryTicketRoles({
   ask: TicketAsk | null | undefined;
   /** The role chat just closed, whose card takes focus back. */
   returnFocusSessionId?: string | null;
+  onFocusReturned?: () => void;
 }) {
   const identities = useFactoryIdentities(projectId);
   const sessions = useInfiniteQuery({
@@ -275,10 +294,23 @@ export function FactoryTicketRoles({
   // Only a question raised by a session marks that session's card.
   const askSessionId = ask?.reason === "question" ? (ask.raised_by_session_id ?? null) : null;
   const cards = ticketRoleCards({ identities: identities.data, links, labels, askSessionId });
-  if (cards.length === 0 && !sessions.isError) return null;
+  // A server without the roles route answers 404; there's nothing to try again then.
+  const rolesFailed =
+    identities.isError &&
+    !identities.data &&
+    !(identities.error instanceof ApiError && identities.error.status === 404);
+  if (cards.length === 0 && !sessions.isError && !rolesFailed) return null;
   return (
     <section aria-label="Roles and sessions" className="-mx-2 flex flex-col gap-0.5">
       <h3 className="px-2 text-sm font-medium text-muted-foreground">Roles and sessions</h3>
+      {rolesFailed && (
+        <div role="alert" className="px-2 text-sm text-muted-foreground">
+          Couldn’t load the project’s roles.
+          <Button variant="ghost" size="xs" onClick={() => void identities.refetch()}>
+            Try again
+          </Button>
+        </div>
+      )}
       <ul className="flex flex-col">
         {cards.map((card) => (
           <li key={card.sessionId ?? `role:${card.role?.id}`}>
@@ -288,6 +320,7 @@ export function FactoryTicketRoles({
                 ticketId={ticketId}
                 raisedAsk={card.sessionId === askSessionId}
                 returnFocus={card.sessionId === returnFocusSessionId}
+                onFocusReturned={onFocusReturned}
               />
             ) : (
               card.role && <UnboundRoleCard card={{ ...card, role: card.role }} />
