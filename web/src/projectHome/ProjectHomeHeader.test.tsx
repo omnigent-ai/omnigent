@@ -182,9 +182,10 @@ describe("ProjectHomeTitle", () => {
   });
 
   it.each([
-    { name: "Viewer", level: 1 },
-    { name: "Editor", level: 2 },
-  ])("keeps a shared $name's header from creating a personal project", async ({ level }) => {
+    { name: "Viewer", level: 1, menu: [] },
+    // A shared Editor still edits the stages, from a menu without the owner's actions.
+    { name: "Editor", level: 2, menu: ["Edit stages"] },
+  ])("keeps a shared $name's header from creating a personal project", async ({ level, menu }) => {
     mocks.factoryFeature = true;
     mocks.realFactoryProject = true;
     mocks.projects = [];
@@ -192,7 +193,6 @@ describe("ProjectHomeTitle", () => {
     mocks.actions.mute = { muted: false, disabled: false, toggle };
     const client = renderTitle({ sharedLevel: level, factoryAvailable: true });
     expect(screen.queryByRole("button", { name: "Project settings" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Project actions for Payments" })).toBeNull();
     expect(screen.getByRole("button", { name: "Change project icon" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Remove project icon" })).toBeDisabled();
     await act(async () => {
@@ -207,6 +207,10 @@ describe("ProjectHomeTitle", () => {
     expect(
       Object.values(usePaletteCommandsStore.getState().groups).flatMap((group) => group.commands),
     ).toEqual([]);
+    const actions = screen.queryAllByRole("button", { name: "Project actions for Payments" });
+    expect(actions).toHaveLength(menu.length > 0 ? 1 : 0);
+    for (const button of actions) fireEvent.pointerDown(button, { button: 0 });
+    expect(screen.queryAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
   });
 
   it.each(["pending", "error"])("keeps owner actions hidden while membership is %s", (state) => {

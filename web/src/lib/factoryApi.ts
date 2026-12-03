@@ -12,9 +12,25 @@ export function canEditBoard(level: number): boolean {
   return level >= LEVEL_EDIT;
 }
 
+/** An end stage's outcome: done counts as delivered, cancelled is finished without delivering. */
+export type StageOutcome = "done" | "cancelled";
+
 export interface FactoryStage {
   id: string;
   name: string;
+  instructions?: string;
+  color?: string | null;
+  icon?: string | null;
+  /** An end stage, which finishes a ticket. Older servers mark only the last stage. */
+  is_complete?: boolean;
+  /** An end stage's outcome, null on active stages; servers without end stages omit it. */
+  outcome?: StageOutcome | null;
+}
+
+/** `PUT /v1/projects/{id}/factory/stages`: the new stages, and where removed stages' tickets go. */
+export interface StageEdit {
+  stages: FactoryStage[];
+  moves: Record<string, string>;
 }
 
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
@@ -95,6 +111,8 @@ export const factoryKeys = {
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
+  /** Every ticket's query, as a prefix of each `ticket` key. */
+  tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
 };
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
@@ -144,6 +162,11 @@ export function getFactorySettings(projectId: string): Promise<FactorySettings> 
 
 export function getTicketSummary(projectId: string): Promise<{ stages: StageCount[] }> {
   return request(projectPath(projectId, "/tickets/summary"));
+}
+
+/** Replace the project's stages, moving removed stages' tickets (Editor). */
+export function editStages(projectId: string, edit: StageEdit): Promise<FactorySettings["stages"]> {
+  return send(projectPath(projectId, "/factory/stages"), "PUT", edit);
 }
 
 /** One page of a stage's tickets, newest first. */

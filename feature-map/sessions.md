@@ -524,7 +524,11 @@ the header menu), and each place is a separate entry point.
   survive both actions. Expanded panels at least 900 px wide show properties in
   a separately scrolling column; narrower panels and phones use one column.
   The **Board** breadcrumb returns to the board. Editors can **Reopen** a ticket
-  in the last stage to move it to the first stage.
+  in any end stage to move it to the first active stage; the stage picker lists
+  end stages under **Finish as**. Several end stages fold into one **Finished**
+  strip that opens them together, cards in a cancelled stage are muted, and
+  Editors change stages, end stages and their Done or Cancelled outcomes from the
+  project menu's **Edit stages**.
   On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the

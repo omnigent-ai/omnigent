@@ -264,6 +264,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  useProjectBoardSearchStore.setState({ query: "" });
 });
 
 describe("Expanded Factory ticket", () => {
@@ -1440,5 +1441,107 @@ describe("ticket update activity summaries", () => {
     { payload: {}, expected: "updated the ticket" },
   ])("describes $expected", ({ payload, expected }) => {
     expect(eventSummary({ ...events[0], kind: "updated", payload })).toBe(expected);
+  });
+});
+
+describe("Factory end stages", () => {
+  // Merged and Cancelled end stages, with the ticket in Cancelled.
+  function serveEndStages() {
+    const project = `/v1/projects/${PROJECT_ID}`;
+    const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+    return serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      override: (method, path, _body, url) => {
+        const stage = url.searchParams.get("stage_id");
+        if (path === `${project}/factory`) {
+          const stages = [
+            { id: "open", name: "Open", is_complete: false, outcome: null },
+            { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
+            { id: "cancelled", name: "Cancelled", is_complete: true, outcome: "cancelled" },
+          ];
+          return [200, { stages: { stages }, permission_level: LEVEL_MANAGE }];
+        }
+        if (path === `${project}/tickets/summary`) {
+          const counts = { open: 0, merged: 2, cancelled: 1 };
+          return [
+            200,
+            { stages: Object.entries(counts).map(([id, count]) => ({ id, count, more: false })) },
+          ];
+        }
+        if (path === `${project}/tickets` && method === "GET") {
+          return [200, list(stage === "cancelled" ? [ticket({ stage_id: "cancelled" })] : [])];
+        }
+        if (path === `${project}/read-state`) return [200, list([])];
+        if (path === `${project}/tickets/search`) return [200, list([])];
+        if (path === `${project}/tickets/${TICKET_ID}` && method === "GET") {
+          return [200, ticket({ stage_id: "cancelled" })];
+        }
+        return undefined;
+      },
+    });
+  }
+
+  it("folds several end stages into one Finished strip that opens and folds them together", async () => {
+    const recorded = serveEndStages();
+    renderHome(true);
+    const strip = await screen.findByRole("button", { name: "Finished: 2 Merged, 1 Cancelled" });
+    await waitFor(() => expect(strip).toHaveTextContent("3"));
+    expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+    // Folded lanes read no tickets.
+    const endLaneReads = () =>
+      recorded.filter((request) => /stage_id=(merged|cancelled)/.test(request.path));
+    expect(endLaneReads()).toEqual([]);
+
+    fireEvent.click(strip);
+    const cancelled = await screen.findByRole("region", { name: "Cancelled" });
+    const card = await within(cancelled).findByRole("link", { name: /Fix the login redirect/ });
+    expect(card).toHaveAttribute("data-cancelled");
+    expect(card).toHaveTextContent("Cancelled");
+    const merged = screen.getByRole("region", { name: "Merged" });
+    // One control folds the group, and focus moves to it from the strip it replaced.
+    const fold = within(merged).getByRole("button", { name: "Fold finished stages" });
+    expect(screen.getAllByRole("button", { name: "Fold finished stages" })).toEqual([fold]);
+    await waitFor(() => expect(fold).toHaveFocus());
+    fireEvent.click(fold);
+    expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Cancelled" })).toBeNull();
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Finished:/ })).toHaveFocus());
+  });
+
+  it("shows every end lane while searching", async () => {
+    serveEndStages();
+    renderHome(true);
+    await screen.findByRole("button", { name: /^Finished:/ });
+    act(() => useProjectBoardSearchStore.setState({ query: "login" }));
+    expect(await screen.findByRole("region", { name: "Merged" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Cancelled" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Finished:/ })).toBeNull();
+  });
+
+  it("lists end stages under Finish as and reopens a cancelled ticket", async () => {
+    const recorded = serveEndStages();
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    const stage = await within(panel).findByRole("combobox", { name: "Stage" });
+    fireEvent.keyDown(stage, { key: "ArrowDown" });
+    const finish = await screen.findByRole("group", { name: "Finish as" });
+    expect(
+      within(finish)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Merged", "Cancelled"]);
+    fireEvent.keyDown(await screen.findByRole("listbox"), { key: "Escape" });
+
+    const reopen = within(panel).getByRole("button", { name: /Reopen/ });
+    expect(reopen).toHaveAttribute("title", "Move back to Open");
+    fireEvent.click(reopen);
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "PATCH",
+        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+        body: { stage_id: "open" },
+      }),
+    );
   });
 });

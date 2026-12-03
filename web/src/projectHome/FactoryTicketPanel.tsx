@@ -12,7 +12,9 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -27,6 +29,7 @@ import {
   type Ticket,
   type TicketEdit,
 } from "@/lib/factoryApi";
+import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { Link } from "@/lib/routing";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
@@ -90,6 +93,8 @@ export function FactoryTicketPanel({
     );
   }
   const stage = stages.find((candidate) => candidate.id === ticket.stage_id);
+  // Reopen moves a finished ticket to the first active stage, where tickets start.
+  const reopenTo = activeStages(stages)[0];
   function save(event: FormEvent) {
     event.preventDefault();
     if (canEdit && title.trim() && !writePending) edit.mutate({ title: title.trim(), description });
@@ -109,24 +114,38 @@ export function FactoryTicketPanel({
                 <SelectValue>{stage?.name ?? ticket.stage_id}</SelectValue>
               </SelectTrigger>
               <SelectContent position="popper" side="bottom" align="start">
-                {stages.map((candidate) => (
-                  <SelectItem key={candidate.id} value={candidate.id}>
-                    {candidate.name}
-                  </SelectItem>
-                ))}
+                {activeStages(stages).length > 0 && (
+                  <SelectGroup>
+                    {activeStages(stages).map((candidate) => (
+                      <SelectItem key={candidate.id} value={candidate.id}>
+                        {candidate.name}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                )}
+                {endStages(stages).length > 0 && (
+                  <SelectGroup>
+                    <SelectLabel>Finish as</SelectLabel>
+                    {endStages(stages).map((candidate) => (
+                      <SelectItem key={candidate.id} value={candidate.id}>
+                        {candidate.name}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                )}
               </SelectContent>
             </Select>
           ) : (
             <Badge variant="outline">{stage?.name ?? ticket.stage_id}</Badge>
           )}
-          {canEdit && stages.length > 1 && stages.at(-1)?.id === ticket.stage_id && (
+          {canEdit && reopenTo !== undefined && isEndStage(stages, stage) && (
             <Button
               size="sm"
               variant="outline"
               className="shrink-0"
               disabled={writePending}
-              title={`Move back to ${stages[0].name}`}
-              onClick={() => changeStage.mutate(stages[0].id)}
+              title={`Move back to ${reopenTo.name}`}
+              onClick={() => changeStage.mutate(reopenTo.id)}
             >
               <RotateCcwIcon aria-hidden /> Reopen
             </Button>

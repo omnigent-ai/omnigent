@@ -1,8 +1,9 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { ChevronsLeftRightIcon, ChevronsRightLeftIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -19,8 +20,10 @@ import {
   listTickets,
   searchTickets,
   type FactoryStage,
+  type StageCount,
   type Ticket,
 } from "@/lib/factoryApi";
+import { endStages, stageOutcome } from "@/lib/factoryStages";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
@@ -282,6 +285,26 @@ function FactoryTicketBoard({
   if (search.isPending) searchStatus = "Searching…";
   else if (search.isError) searchStatus = "Couldn’t search tickets.";
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
+  // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
+  const ends = endStages(stages);
+  const [finishedOpen, setFinishedOpen] = useState(false);
+  const folded = searchTerm === "" && ends.length > 1 && !finishedOpen;
+  const shown = folded ? stages.filter((stage) => !ends.includes(stage)) : stages;
+  // The control a person used unmounts, so focus follows to the one that replaces it.
+  const laneRow = useRef<HTMLDivElement>(null);
+  const refocus = useRef(false);
+  useEffect(() => {
+    if (!refocus.current) return;
+    refocus.current = false;
+    const control = finishedOpen ? "[data-fold-finished]" : "[data-open-finished]";
+    laneRow.current?.querySelector<HTMLElement>(control)?.focus();
+  }, [finishedOpen]);
+  const toggleFinished = (open: boolean) => {
+    refocus.current = true;
+    setFinishedOpen(open);
+  };
+  const foldFinished =
+    searchTerm === "" && ends.length > 1 ? () => toggleFinished(false) : undefined;
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
@@ -306,18 +329,21 @@ function FactoryTicketBoard({
       <div
         role="region"
         aria-label={`${projectName} ticket board`}
+        ref={laneRow}
         data-testid="factory-ticket-board"
         className="flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-4 pb-4"
       >
-        {stages.map((stage) => {
+        {shown.map((stage) => {
           const count = counts.get(stage.id);
-          const label = count ? `${count.count}${count.more ? "+" : ""}` : undefined;
+          const cancelled = stageOutcome(stages, stage) === "cancelled";
           return searchTerm === "" ? (
             <TicketLane
               key={stage.id}
               projectId={projectId}
               stage={stage}
-              countLabel={label}
+              countLabel={count && formatCount(count)}
+              cancelled={cancelled}
+              onFold={stage === ends[0] ? foldFinished : undefined}
               selectedTicketId={selectedTicketId}
               overlayClearance={overlayClearance}
             />
@@ -332,6 +358,7 @@ function FactoryTicketBoard({
                 <TicketCards
                   tickets={results.filter((ticket) => ticket.stage_id === stage.id)}
                   unread={[]}
+                  cancelled={cancelled}
                   selectedTicketId={selectedTicketId}
                   emptyLabel={
                     search.hasNextPage ? "No matching tickets yet" : "No matching tickets"
@@ -347,6 +374,9 @@ function FactoryTicketBoard({
             </LaneShell>
           );
         })}
+        {folded && (
+          <FinishedStrip stages={ends} counts={counts} onOpen={() => toggleFinished(true)} />
+        )}
       </div>
       {searchTerm !== "" && search.hasNextPage && (
         <div
@@ -367,16 +397,70 @@ function FactoryTicketBoard({
   );
 }
 
+function formatCount(count: StageCount): string {
+  return `${count.count}${count.more ? "+" : ""}`;
+}
+
+/** Folded end lanes: their total, each stage's count in the label, and a way to open them. */
+function FinishedStrip({
+  stages,
+  counts,
+  onOpen,
+}: {
+  stages: FactoryStage[];
+  counts: ReadonlyMap<string, StageCount>;
+  onOpen: () => void;
+}) {
+  const known = stages.map((stage) => counts.get(stage.id));
+  const loaded = known.every((count) => count !== undefined);
+  const total = loaded
+    ? formatCount({
+        id: "finished",
+        count: known.reduce((sum, count) => sum + (count?.count ?? 0), 0),
+        more: known.some((count) => count?.more),
+      })
+    : undefined;
+  const parts = stages.map((stage, index) => {
+    const count = known[index];
+    return count ? `${formatCount(count)} ${stage.name}` : stage.name;
+  });
+  return (
+    <section
+      aria-label="Finished"
+      data-testid="factory-lane-finished"
+      className="flex w-12 shrink-0 flex-col items-center rounded-xl bg-muted/30 py-2"
+    >
+      <Button
+        variant="ghost"
+        data-open-finished=""
+        aria-label={`Finished: ${parts.join(", ")}`}
+        title={parts.join(", ")}
+        className="h-auto flex-col gap-2 px-1 py-2 text-sm font-medium text-muted-foreground"
+        onClick={onOpen}
+      >
+        <ChevronsLeftRightIcon aria-hidden />
+        <span className="[writing-mode:vertical-rl]">Finished</span>
+        {total !== undefined && <span className="tabular-nums">{total}</span>}
+      </Button>
+    </section>
+  );
+}
+
 function TicketLane({
   projectId,
   stage,
   countLabel,
+  cancelled,
+  onFold,
   selectedTicketId,
   overlayClearance,
 }: {
   projectId: string;
   stage: FactoryStage;
   countLabel: string | undefined;
+  cancelled: boolean;
+  /** Folds this and the other end lanes back into the Finished strip. */
+  onFold?: () => void;
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
@@ -402,6 +486,7 @@ function TicketLane({
     <TicketCards
       tickets={pages.flatMap((page) => page.tickets)}
       unread={pages.flatMap((page) => page.unread)}
+      cancelled={cancelled}
       selectedTicketId={selectedTicketId}
       emptyLabel="No tickets"
     />
@@ -421,7 +506,12 @@ function TicketLane({
     );
   }
   return (
-    <LaneShell stage={stage} countLabel={countLabel} overlayClearance={overlayClearance}>
+    <LaneShell
+      stage={stage}
+      countLabel={countLabel}
+      onFold={onFold}
+      overlayClearance={overlayClearance}
+    >
       {content}
       {lane.isError && lane.data !== undefined && (
         <div role="alert" className="px-1.5 text-sm text-muted-foreground">
@@ -455,11 +545,13 @@ function TicketLane({
 function LaneShell({
   stage,
   countLabel,
+  onFold,
   children,
   overlayClearance,
 }: {
   stage: FactoryStage;
   countLabel: string | undefined;
+  onFold?: () => void;
   children: ReactNode;
   overlayClearance?: string;
 }) {
@@ -469,10 +561,24 @@ function LaneShell({
       data-testid={`factory-lane-${stage.id}`}
       className="flex max-w-[calc(440px+1rem)] min-w-52 flex-1 basis-0 flex-col rounded-xl bg-muted/30 px-2 pt-2"
     >
-      <h2 className="flex shrink-0 items-center justify-between px-1.5 pt-1.5 pb-3 text-sm font-medium text-muted-foreground">
-        <Badge className="border-transparent bg-muted text-foreground">{stage.name}</Badge>
-        {countLabel !== undefined && <span className="tabular-nums">{countLabel}</span>}
-      </h2>
+      <div className="flex shrink-0 items-center gap-1 px-1.5 pt-1.5 pb-3">
+        <h2 className="flex min-w-0 flex-1 items-center justify-between text-sm font-medium text-muted-foreground">
+          <Badge className="border-transparent bg-muted text-foreground">{stage.name}</Badge>
+          {countLabel !== undefined && <span className="tabular-nums">{countLabel}</span>}
+        </h2>
+        {onFold && (
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            data-fold-finished=""
+            aria-label="Fold finished stages"
+            title="Fold finished stages"
+            onClick={onFold}
+          >
+            <ChevronsRightLeftIcon aria-hidden />
+          </Button>
+        )}
+      </div>
       <div
         className="-mx-2 flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2"
         style={{ paddingBottom: overlayClearance }}
@@ -486,11 +592,14 @@ function LaneShell({
 function TicketCards({
   tickets,
   unread,
+  cancelled = false,
   selectedTicketId,
   emptyLabel,
 }: {
   tickets: Ticket[];
   unread: string[];
+  /** The lane is a cancelled end stage. */
+  cancelled?: boolean;
   selectedTicketId: string | null;
   emptyLabel: string;
 }) {
@@ -504,6 +613,7 @@ function TicketCards({
           <TicketCard
             ticket={ticket}
             unread={unread.includes(ticket.id)}
+            cancelled={cancelled}
             selected={ticket.id === selectedTicketId}
           />
         </li>
@@ -515,10 +625,12 @@ function TicketCards({
 function TicketCard({
   ticket,
   unread,
+  cancelled,
   selected,
 }: {
   ticket: Ticket;
   unread: boolean;
+  cancelled: boolean;
   selected: boolean;
 }) {
   const needsPerson = ticket.labels.some((label) => label.key === NEEDS_HUMAN_LABEL);
@@ -527,15 +639,24 @@ function TicketCard({
       to={projectTicketPanelSearch(ticket.id)}
       aria-current={selected ? "true" : undefined}
       data-testid="factory-ticket-card"
+      data-cancelled={cancelled ? "" : undefined}
       className={cn(
         "flex flex-col gap-1.5 rounded-lg border bg-card p-3 text-left hover:border-muted-foreground/40",
+        cancelled && "bg-muted/40 text-muted-foreground",
         selected && "ring-2 ring-primary",
       )}
     >
       <span className="flex items-start gap-2">
-        <span className={cn("min-w-0 flex-1 break-words", unread && "font-semibold")}>
+        <span
+          className={cn(
+            "min-w-0 flex-1 break-words",
+            unread && "font-semibold",
+            cancelled && "line-through decoration-muted-foreground/60",
+          )}
+        >
           {ticket.title}
         </span>
+        {cancelled && <span className="sr-only">Cancelled</span>}
         {unread && (
           <span className="mt-1.5 size-2 shrink-0 rounded-full bg-primary">
             <span className="sr-only">Unread</span>
