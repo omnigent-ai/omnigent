@@ -958,8 +958,8 @@ def test_mysql_event_queries_use_indexes(
         expected_index = "ix_project_ticket_events_position"
         if query_kind == "outbox":
             expected_index = "ix_project_ticket_events_notification"
-            # The outbox hint must hold even when another plan looks cheaper.
-            assert plan["possible_keys"] == expected_index, plan
+        # The hint must hold even when another plan looks cheaper.
+        assert plan["possible_keys"] == expected_index, plan
         assert plan["key"] == expected_index, plan
         assert plan["type"] in ("ref", "range"), plan
         assert "filesort" not in (plan["Extra"] or "").lower(), plan

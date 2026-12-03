@@ -539,7 +539,11 @@ def test_listing_pages_by_creation_and_deletes_run_in_batches(
         if statement.lstrip().upper().startswith("SELECT"):
             assert context.compiled is not None
             limit = context.compiled.statement._limit_clause
-            batch_limits.append(limit.value if limit is not None else None)
+            batch_limits.append(
+                context.compiled_parameters[0][context.compiled.bind_names[limit]]
+                if limit is not None
+                else None
+            )
         elif statement.lstrip().upper().startswith("DELETE"):
             batch_sizes.append(cursor.rowcount)
 
