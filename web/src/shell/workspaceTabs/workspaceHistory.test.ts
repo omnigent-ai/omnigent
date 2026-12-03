@@ -142,6 +142,18 @@ describe("replaceNewTab", () => {
     expect(describeHistory(replaced)).toBe("[F:a, T*]");
   });
 
+  it("keeps a switched tab's earlier places with keepPlaces, dropping only its new-tab visits", () => {
+    let state = historyStartingAt(visit("T", file("a")));
+    state = recordStep(state, visit("P", pull()));
+    state = recordStep(state, visit("T", { kind: "new", app: "terminal" }));
+    state = recordStep(state, visit("T", { kind: "new" }));
+    const picked = visit("T", { kind: "changes" });
+    expect(describeHistory(replaceNewTab(state, "T", picked, { keepPlaces: true }))).toBe(
+      "[T:a, P:#12, T*]",
+    );
+    expect(describeHistory(replaceNewTab(state, "T", picked))).toBe("[P:#12, T*]");
+  });
+
   it("appends when the new-tab page has no visit", () => {
     const state = historyStartingAt(visit("F", file("a")));
     expect(

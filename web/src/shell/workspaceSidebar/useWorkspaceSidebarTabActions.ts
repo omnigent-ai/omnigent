@@ -210,7 +210,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       focusStripTab(tabId);
     });
   };
-  // Back to the New tab page's apps, as a step Back returns from; a tab's menu selects it first.
+  // Select first: navigate records a Back step only for the selected tab.
   const switchApp = (tabId: TabId) => {
     const tab = store.findTab(tabId);
     if (!tab || isHidden(tabId) || newTabPageRefusal(tab) !== undefined) return;
@@ -382,7 +382,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
         disabled: tabs.length < 2,
         onSelect: () => closeOtherTabs(tabId),
       },
-      // Only where it can run: a shell or web page's tab, or the New tab page itself, has no row.
+      // Hidden on tabs that can't show the New tab page: bound tabs, or ones already there.
       ...(isCommandAvailable(rowCommand("switch-app").availability)
         ? [
             {

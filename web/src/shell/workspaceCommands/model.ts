@@ -435,6 +435,13 @@ const GROUP_CLOSES: Record<
   },
 };
 
+/** An action on the selected tab: unavailable with no tab selected, or with why it can't run. */
+function selectedTabAvailability(selected: boolean, refusal?: string): CommandAvailability {
+  if (!selected) return unavailableBecause(NO_TAB_REASON);
+  if (refusal) return unavailableBecause(refusal);
+  return AVAILABLE;
+}
+
 /**
  * New tab, reopen, close others, move left or right, and search the open tabs, for "+"'s menu,
  * the tab menu, the strip's tab list and ⌘K.
@@ -482,13 +489,7 @@ export function workspaceTabActionCommands(
       "Close workspace tab",
       facts.selectedLabel ? closeTabLabel(facts.selectedLabel) : "Close tab",
       ["close", "current", ...(facts.selectedLabel ? [facts.selectedLabel] : [])],
-      onScreen(
-        !selected
-          ? unavailableBecause(NO_TAB_REASON)
-          : facts.selectedCloseRefusal
-            ? unavailableBecause(facts.selectedCloseRefusal)
-            : AVAILABLE,
-      ),
+      onScreen(selectedTabAvailability(selected, facts.selectedCloseRefusal)),
       "workspace.closeTab",
     ),
     command(
@@ -515,13 +516,7 @@ export function workspaceTabActionCommands(
       SWITCH_APP_COMMAND_LABEL,
       SWITCH_APP_LABEL,
       ["switch", "app", "apps", "home", "new tab", "start"],
-      onScreen(
-        !selected
-          ? unavailableBecause(NO_TAB_REASON)
-          : facts.selectedSwitchAppRefusal
-            ? unavailableBecause(facts.selectedSwitchAppRefusal)
-            : AVAILABLE,
-      ),
+      onScreen(selectedTabAvailability(selected, facts.selectedSwitchAppRefusal)),
     ),
     command(
       "move-left",
@@ -550,13 +545,7 @@ export function workspaceTabActionCommands(
       facts.selectedPinned ? "Unpin workspace tab" : "Pin workspace tab",
       facts.selectedPinned ? "Unpin tab" : "Pin tab",
       ["pin", "unpin", "keep", "icon"],
-      onScreen(
-        !selected
-          ? unavailableBecause(NO_TAB_REASON)
-          : facts.selectedPinRefusal
-            ? unavailableBecause(facts.selectedPinRefusal)
-            : AVAILABLE,
-      ),
+      onScreen(selectedTabAvailability(selected, facts.selectedPinRefusal)),
     ),
     // It opens from the strip's tab list, so it waits for the sidebar like the strip's actions.
     command(
@@ -583,11 +572,7 @@ export function workspaceTabActionCommands(
       "Open workspace tab as pane",
       OPEN_AS_PANE_LABEL,
       ["pane", "split", "beside", "side by side", "window"],
-      !selected
-        ? unavailableBecause(NO_TAB_REASON)
-        : facts.selectedPaneRefusal
-          ? unavailableBecause(facts.selectedPaneRefusal)
-          : AVAILABLE,
+      selectedTabAvailability(selected, facts.selectedPaneRefusal),
     ),
   ];
 }

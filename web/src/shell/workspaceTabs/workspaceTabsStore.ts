@@ -367,12 +367,20 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   }
 
   /**
+   * `list` is only the sidebar's placeholder: an empty New tab that never showed anything else.
+   * A tab switched back to the apps keeps what Back returns to, so nothing takes its place.
+   */
+  function isPlaceholderNewTab(list: readonly WorkspaceTabRecord[]): boolean {
+    return isOnlyEmptyNewTab(list) && !history.showedPlaces(list[0].id);
+  }
+
+  /**
    * Remove an only empty New tab, the empty sidebar, before another tab arrives in its place;
    * no history is left. With nothing selected, the commit shows the tab that arrived.
    */
   function takeEmptyNewTabsPlace() {
     const shown = sidebarTabs();
-    if (!isOnlyEmptyNewTab(shown)) return;
+    if (!isPlaceholderNewTab(shown)) return;
     const [placeholder] = shown;
     tabs = tabs.filter((tab) => tab.id !== placeholder.id);
     recentlySelected = recentlySelected.filter((id) => id !== placeholder.id);
@@ -1153,7 +1161,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   ): boolean {
     // Only pages the strip will add take room under the cap, in Settings order: not ones
     // already open, already taken (a closed pin stays closed), or the session can't show.
-    const empty = isOnlyEmptyNewTab(tabs);
+    const empty = isPlaceholderNewTab(tabs);
     // Only a strip opening on the settings gives its New tab's place to the pins. A pin that
     // arrives later, as the session can show it or a setting changes, joins the strip as is.
     const opening = tabSettings === undefined;
@@ -1393,7 +1401,10 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       if (shown !== null) onTabReplaced?.(tabId, shown);
       return shown;
     }
-    const filesTab = knownTabs().some((candidate) => candidate.role === "files");
+    // A Files tab switched back to the apps keeps its role when Files is picked again.
+    const filesTab = knownTabs().some(
+      (candidate) => candidate.id !== tabId && candidate.role === "files",
+    );
     const next: WorkspaceTab = {
       id: binding ? newTabId() : tabId,
       place,
@@ -1408,7 +1419,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     tabs = tabs.map((candidate) => (candidate.id === tabId ? next : candidate));
     if (selectedTabId === tabId) markSelected(next.id);
     recentlySelected = recentlySelected.filter((id) => id !== tabId || next.id === tabId);
-    history.replaceNewTab(tabId, { tabId: next.id, place });
+    // A tab that stays itself keeps what it showed before it switched back to the apps.
+    history.replaceNewTab(tabId, { tabId: next.id, place }, { keepPlaces: next.id === tabId });
     commit();
     noteFileOpened(next.id);
     if (next.id !== tabId) onTabReplaced?.(tabId, next.id);

@@ -1672,4 +1672,41 @@ describe("Switch app, back to the New tab page", () => {
     expect(store.selectedTabId()).toBe("P");
     expect(store.findTab("P")?.place).toEqual({ kind: "pulls" });
   });
+
+  it("keeps the Files role when Files is picked again, so tree files still open in that tab", async () => {
+    const { store } = makeStore({ initial: initial([files, pulls], "F") });
+    await store.navigate("F", NEW_TAB_PAGE);
+    expect(store.fillNewTab("F", { kind: "files" })).toBe("F");
+    expect(store.findTab("F")?.role).toBe("files");
+
+    await store.open({ place: file("src/tree.ts") }, { opener: "user", origin: "files-tree" });
+    expect(store.tabs().map((each) => each.id)).toEqual(["F", "P"]);
+    expect(store.findTab("F")?.place).toEqual(file("src/tree.ts"));
+    expectInvariant(store);
+  });
+
+  it("keeps a lone switched tab and its Back when an agent opens a file in the background", async () => {
+    const { store } = makeStore({ initial: initial([files], "F") });
+    await store.navigate("F", NEW_TAB_PAGE);
+
+    await store.open({ place: file("a.ts") }, { opener: "agent" });
+    expect(store.findTab("F")?.place).toEqual(NEW_TAB_PAGE);
+    expect(store.tabs()).toHaveLength(2);
+    expect(store.selectedTabId()).toBe("F");
+    await store.go("back");
+    expect(store.findTab("F")?.place).toEqual({ kind: "files" });
+    expectInvariant(store);
+  });
+
+  it("keeps what a switched tab showed when an app is picked, so Back still returns to it", async () => {
+    const { store } = makeStore({ initial: initial([files, pulls], "F") });
+    await store.navigate("F", NEW_TAB_PAGE);
+    expect(store.fillNewTab("F", { kind: "changes" })).toBe("F");
+    expect(store.findTab("F")?.place).toEqual({ kind: "changes" });
+    expect(store.findTab("F")?.role).toBeUndefined();
+
+    await store.go("back");
+    expect(store.findTab("F")?.place).toEqual({ kind: "files" });
+    expectInvariant(store);
+  });
 });

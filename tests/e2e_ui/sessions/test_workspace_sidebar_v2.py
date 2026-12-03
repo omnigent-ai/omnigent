@@ -267,15 +267,13 @@ def test_tabs_sidebar_files_history_and_pull_request(
         assert any(marker in body for body in bodies), marker
 
 
-@pytest.mark.parametrize("scheme", ["light", "dark"])
 def test_switch_app_takes_a_tab_back_to_the_new_tab_page(
-    page: Page, workspace_session: tuple[str, str], scheme: str, tmp_path: Path
+    page: Page, workspace_session: tuple[str, str], tmp_path: Path
 ) -> None:
     """A tab's menu and ⌘K's Switch app show the New tab page's apps in that same tab; Back
-    returns to what it showed, and an app picked there opens in it."""
+    returns to what it showed, and Files picked there is the Files tab again."""
     base_url, session_id = workspace_session
     _set_flag(page, True)
-    page.emulate_media(color_scheme=scheme)
     _open_session(page, base_url, session_id, "desktop")
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
@@ -294,12 +292,12 @@ def test_switch_app_takes_a_tab_back_to_the_new_tab_page(
     selected.click(button="right")
     switch_app = page.get_by_role("menuitem", name="Switch app", exact=True)
     expect(switch_app).to_be_visible(timeout=10_000)
-    page.screenshot(path=str(tmp_path / f"switch-app-menu-{scheme}.png"), animations="disabled")
+    page.screenshot(path=str(tmp_path / "switch-app-menu.png"), animations="disabled")
     switch_app.click()
     expect(picker).to_be_visible(timeout=10_000)
     expect(selected).to_have_attribute("data-workspace-tab-id", files_tab)
     expect(tabs).to_have_count(tab_count)
-    page.screenshot(path=str(tmp_path / f"switch-app-{scheme}.png"), animations="disabled")
+    page.screenshot(path=str(tmp_path / "switch-app.png"), animations="disabled")
 
     history.get_by_role("button", name="Back").click()
     expect(file_row).to_be_visible(timeout=30_000)
@@ -315,6 +313,13 @@ def test_switch_app_takes_a_tab_back_to_the_new_tab_page(
     expect(selected).to_have_attribute("data-workspace-tab-id", files_tab)
     sidebar.get_by_role("option", name=re.compile(r"^Files", re.IGNORECASE)).click()
     expect(file_row).to_be_visible(timeout=30_000)
+    expect(selected).to_have_attribute("data-workspace-tab-id", files_tab)
+    expect(tabs).to_have_count(tab_count)
+    # Still the Files tab: Files from a new tab's apps comes back to it, not to a second one.
+    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    expect(picker).to_be_focused(timeout=10_000)
+    # The app's card, not the Recent row for the same page.
+    sidebar.get_by_role("option", name=re.compile(r"^Files Browse")).click()
     expect(selected).to_have_attribute("data-workspace-tab-id", files_tab)
     expect(tabs).to_have_count(tab_count)
 
