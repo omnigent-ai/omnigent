@@ -279,6 +279,20 @@ def test_resolve_oldest_drains_fifo_and_returns_entry() -> None:
     assert pending_inputs.snapshot_for("conv_a") == []
 
 
+def test_resolve_oldest_only_if_alone_guesses_a_lone_entry_only() -> None:
+    """With several entries queued and ``only_if_alone``, no entry is guessed by position;
+    a lone entry still is, and the default keeps the oldest-first guess."""
+    first = pending_inputs.record("conv_a", [_text_block("first")])
+    second = pending_inputs.record("conv_a", [_text_block("second")])
+    assert pending_inputs.resolve_oldest("conv_a", only_if_alone=True) is None
+    assert {e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")} == {first, second}
+    pending_inputs.resolve("conv_a", second)
+    assert pending_inputs.resolve_oldest("conv_a", only_if_alone=True).pending_id == first  # type: ignore[union-attr]
+    third = pending_inputs.record("conv_a", [_text_block("third")])
+    pending_inputs.record("conv_a", [_text_block("fourth")])
+    assert pending_inputs.resolve_oldest("conv_a").pending_id == third  # type: ignore[union-attr]
+
+
 def test_resolve_oldest_returns_none_when_empty() -> None:
     """
     Draining with nothing pending returns ``None``.

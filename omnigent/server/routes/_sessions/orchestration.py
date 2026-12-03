@@ -3732,7 +3732,10 @@ async def _persist_external_conversation_item_unlocked(
             if item.created_by is None and late_receipt.created_by is not None:
                 item = item.model_copy(update={"created_by": late_receipt.created_by})
         elif drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
-            drained = pending_inputs.resolve_oldest(session_id, hold=True)
+            # Saved inputs can be several at once; only a lone one is a safe guess.
+            drained = pending_inputs.resolve_oldest(
+                session_id, hold=True, only_if_alone=STARTUP_LABEL in conv.labels
+            )
             if drained is not None:
                 match_method = "fifo_fallback"
                 # The mirror's true owner may be any entry still queued, so none

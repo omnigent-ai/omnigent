@@ -304,6 +304,8 @@ class ManagedStartupInputs:
         self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
         # When each submitted input still awaiting its echo was sent, for the hold.
         self._sent_at: dict[tuple[int, str, str], float] = {}
+        # Submitted inputs whose hold has ended: they no longer hold back the rest.
+        self._released: set[tuple[int, str, str]] = set()
 
     async def enqueue(
         self,
@@ -925,6 +927,7 @@ class ManagedStartupInputs:
             if self._receipt_watches.get(key) is done:
                 self._receipt_watches.pop(key, None)
                 self._sent_at.pop(key, None)
+                self._released.discard(key)
 
         watch.add_done_callback(forget)
 
@@ -950,7 +953,10 @@ class ManagedStartupInputs:
 
     def _holds_back(self, conv: Conversation, item: ConversationItem) -> bool:
         """Whether a submitted input awaiting its echo is still within its hold."""
-        sent_at = self._sent_at.get((current_workspace_id(), conv.id, item.id))
+        key = (current_workspace_id(), conv.id, item.id)
+        if key in self._released:
+            return False
+        sent_at = self._sent_at.get(key)
         if sent_at is None:
             # After a restart, only the last input sent has a recorded send time.
             recorded_id, _, raw_time = (conv.labels.get(SENT_AT_LABEL) or "").partition(":")
@@ -994,6 +1000,7 @@ class ManagedStartupInputs:
         current = await asyncio.to_thread(self.conversations.get_item, session_id, item_id)
         if current is None or current.status != "incomplete":
             return
+        self._released.add((current_workspace_id(), session_id, item_id))
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return

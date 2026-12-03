@@ -1571,8 +1571,9 @@ async def test_unconfirmed_native_submission_times_out_after_a_server_restart(
     try:
         await restarted._recover_session(env.app, session_id, connection)
         await asyncio.gather(*restarted._deliveries.values())
-        [watch] = [w for key, w in restarted._receipt_watches.items() if key[2] == first.id]
+        watches = [w for key, w in restarted._receipt_watches.items() if key[2] == first.id]
         if elapsed < _RECEIPT_TIMEOUT_S:
+            [watch] = watches
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(watch), timeout=0.05)
             assert not watch.done()
@@ -1583,7 +1584,12 @@ async def test_unconfirmed_native_submission_times_out_after_a_server_restart(
             ]
             assert sent == ([_TEXT] if held else [_TEXT, "Next"])
             return
-        await asyncio.wait_for(watch, timeout=5)
+        # Past the timeout the watch may already have failed the input and gone.
+        await asyncio.wait_for(asyncio.gather(*watches), timeout=5)
+        await poll_until_async(
+            lambda: env.conv_store.list_pending_inputs(session_id)[0].status == "failed",
+            timeout_s=5,
+        )
         await restarted._recover_session(env.app, session_id, connection)
         await asyncio.gather(*restarted._deliveries.values())
         assert sent == [_TEXT, "Next"]
@@ -1808,6 +1814,136 @@ async def test_a_missing_echo_holds_the_next_input_only_briefly_and_order_is_kep
         ]
         assert [item.data.content[-1]["text"] for item in users] == [_TEXT]
         assert not [r for r in caplog.records if "not stored again" in r.getMessage()]
+    finally:
+        for watch in startup._receipt_watches.values():
+            watch.cancel()
+
+
+@pytest.mark.parametrize(
+    ("echo", "settled"),
+    [
+        ("First (as the transcript wrote it)", None),
+        ("Second (as the transcript wrote it)", None),
+        ("Second", "Second"),
+    ],
+    ids=["late-first-reformatted", "second-reformatted", "second-exact"],
+)
+async def test_an_echo_settles_only_its_own_input_while_several_await_theirs(
+    startup_env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    echo: str,
+    settled: str | None,
+) -> None:
+    """Once the first input's hold ends and Second goes out, an echo that matches neither
+    by text is stored as typed and settles neither, whichever input it came from; an exact
+    echo settles its own input."""
+    env = startup_env
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    host_id = uuid4().hex
+    env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
+    connection = _connect_host(env, host_id)
+    startup = env.app.state.startup_inputs
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
+    for text in ("Second", "Third"):
+        await startup.enqueue(
+            session_id,
+            SessionEventInput.model_validate(
+                {
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                }
+            ),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+        )
+    received: list[str] = []
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        assert await context.claim(env.conv_store, session_id)
+        received.append(event.data["content"][-1]["text"])
+        pending_id = pending_inputs.record(
+            session_id, event.data["content"], stable_id=context.input_id
+        )
+        return {"queued": True, "pending_id": pending_id}
+
+    async def recover() -> None:
+        await startup._recover_session(env.app, session_id, connection)
+        await asyncio.gather(*startup._deliveries.values(), return_exceptions=True)
+
+    def pending_texts() -> dict[str, str]:
+        return {
+            item.data.content[-1]["text"]: item.status
+            for item in env.conv_store.list_pending_inputs(session_id)
+        }
+
+    startup.dispatch = dispatch
+    try:
+        # The first input's hold ends with no echo; Second then goes out with a full hold.
+        monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 0.05)
+        with caplog.at_level(logging.WARNING, logger="omnigent.server.startup_inputs"):
+            await recover()
+            await poll_until_async(
+                lambda: any(
+                    "has had no transcript echo" in record.getMessage()
+                    for record in caplog.records
+                ),
+                timeout_s=5,
+            )
+        monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 30.0)
+        await recover()
+        await recover()
+        assert received == [_TEXT, "Second"]
+
+        await _forwarder_echo(env, session_id, echo, uuid4().hex)
+        items = env.conv_store.list_items(session_id).data
+        users = [
+            item.data.content[-1]["text"]
+            for item in items
+            if item.type == "message" and getattr(item.data, "role", None) == "user"
+        ]
+        if settled is None:
+            # Stored as typed; no saved input is settled by a guess.
+            assert pending_texts() == {
+                _TEXT: "incomplete",
+                "Second": "incomplete",
+                "Third": "in_progress",
+            }
+            assert users == [echo]
+        else:
+            # An exact echo settles its own input; the earlier one it jumped over is shown
+            # as possibly undelivered, not settled with another message's text.
+            assert pending_texts() == {"Third": "in_progress"}
+            assert users == [_TEXT, settled]
+            assert [item.data.code for item in items if isinstance(item.data, ErrorData)]
+    finally:
+        for watch in startup._receipt_watches.values():
+            watch.cancel()
+
+
+async def test_a_lone_input_is_still_settled_by_its_reformatted_echo(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With one saved input awaiting its echo, a reformatted echo settles it by position."""
+    env = startup_env
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    entry = _bind(env, session_id)
+    startup = env.app.state.startup_inputs
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        assert await context.claim(env.conv_store, session_id)
+        pending_id = pending_inputs.record(
+            session_id, event.data["content"], stable_id=context.input_id
+        )
+        return {"queued": True, "pending_id": pending_id}
+
+    startup.dispatch = dispatch
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
+    try:
+        await startup._deliver(env.app, session_id, entry)
+        await _forwarder_echo(env, session_id, "Run it (as the transcript wrote it)", uuid4().hex)
+        assert env.conv_store.list_pending_inputs(session_id) == []
     finally:
         for watch in startup._receipt_watches.values():
             watch.cancel()
