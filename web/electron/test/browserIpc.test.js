@@ -376,7 +376,7 @@ describe("browser IPC Arca context", () => {
         },
       },
     );
-    assert.deepEqual(checks, [["source", "http://localhost", context]]);
+    assert.deepEqual(checks, [["source", "http://localhost", context, { requestedBy: "agent" }]]);
     assert.deepEqual(calls[0][3], { force: true, agent: true, agentContext: context });
   });
 
@@ -673,15 +673,22 @@ describe("browser IPC local files", () => {
   const PAGE = "omnigent-local://grant1/index.html";
   const FILE = "file:///work/site/index.html";
 
-  function localSetup({ openLocalFile, confirmLocalFile = async () => true } = {}) {
+  // The session's host is this computer unless a test says otherwise.
+  function localSetup({
+    openLocalFile,
+    confirmLocalFile = async () => true,
+    agentContext = { hostIsThisMachine: true },
+  } = {}) {
     const window = { id: "window-1" };
     const ctx = setup({
       conversationId: null,
       confirmLocalFile,
       getWindowForEvent: () => window,
+      getAgentContextForEvent: () => agentContext,
     });
     const navigated = [];
     const checked = [];
+    const checkedBy = [];
     let generation = 0;
     Object.assign(ctx.registry, {
       openLocalFile,
@@ -691,8 +698,9 @@ describe("browser IPC local files", () => {
         return () => generation === mine;
       },
       displayUrl: (_id, url) => (url.startsWith("omnigent-local://grant1/") ? FILE : url),
-      checkAgentNavigation: async (_id, url) => {
+      checkAgentNavigation: async (_id, url, _context, opts) => {
         checked.push(url);
+        checkedBy.push(opts?.requestedBy);
         return { ok: true };
       },
     });
@@ -707,7 +715,7 @@ describe("browser IPC local files", () => {
         url,
         ...(opts && { opts }),
       });
-    return { ...ctx, window, navigated, checked, navigate };
+    return { ...ctx, window, navigated, checked, checkedBy, navigate };
   }
 
   it("asks main's confirmation, then loads the local page and reports its file URL", async () => {
@@ -779,6 +787,41 @@ describe("browser IPC local files", () => {
     });
     assert.equal((await ctx.navigate(FILE, { agent: true })).ok, true);
     assert.deepEqual(prompts, ["agent"]);
+  });
+
+  it("refuses an agent's file from a session on another host, without asking", async () => {
+    const ctx = localSetup({
+      agentContext: { hostIsThisMachine: false },
+      openLocalFile: async () =>
+        assert.fail("a remote session's agent must not reach the file check"),
+      confirmLocalFile: async () => assert.fail("a remote session's agent must not prompt"),
+    });
+    assert.deepEqual(await ctx.navigate(FILE, { agent: true }), {
+      ok: false,
+      created: false,
+      error: "The local file couldn't be opened in the Browser pane.",
+    });
+    assert.deepEqual(ctx.navigated, []);
+  });
+
+  it("still lets the user open a file from a session on another host", async () => {
+    const ctx = localSetup({
+      agentContext: { hostIsThisMachine: false },
+      openLocalFile: async (_id, _url, confirm) =>
+        (await confirm({ filePath: "/work/site/index.html" }))
+          ? { ok: true, url: PAGE }
+          : { ok: false, cancelled: true, error: "cancelled" },
+      confirmLocalFile: async () => true,
+    });
+    assert.equal((await ctx.navigate(FILE)).ok, true);
+    assert.deepEqual(ctx.navigated, [PAGE]);
+  });
+
+  it("tells the registry which requester a local page is for, so grants are judged per requester", async () => {
+    const ctx = localSetup({ agentContext: { hostIsThisMachine: false } });
+    await ctx.navigate(PAGE, { agent: true });
+    await ctx.navigate(PAGE);
+    assert.deepEqual(ctx.checkedBy, ["agent", "user"]);
   });
 
   it("gives the agent one error for every file that doesn't open", async () => {

@@ -140,10 +140,11 @@ const AGENT_LOCAL_FILE_ERROR = "The local file couldn't be opened in the Browser
 async function askToOpenLocalFile({ parentWindow, ...grant }) {
   const { dialog } = require("electron");
   if (!dialog || typeof dialog.showMessageBox !== "function") return false;
+  // Enter declines, as on the other consent prompts: opening a file is the choice to make.
   const options = {
-    type: "question",
+    type: "warning",
     buttons: ["Cancel", "Open"],
-    defaultId: 1,
+    defaultId: 0,
     cancelId: 0,
     noLink: true,
     ...buildLocalFilePrompt(grant),
@@ -548,6 +549,10 @@ function registerBrowserIpc({
     const isCurrent = () => isUnsuperseded() && !pastAgentDeadline(opts);
     if (!isCurrent()) return cancelled;
     if (isFileUrl(url)) {
+      // Like localhost, this computer's files reach an agent only from a session on this computer.
+      if (purpose === "agent" && !hasHostLocalAccess(getAgentContextForEvent(event, opts))) {
+        return { ok: false, created: false, error: AGENT_LOCAL_FILE_ERROR };
+      }
       // Main asks the user; a renderer's request alone never opens a file. The
       // user's answer is kept even when it outlasts the agent's deadline.
       const local = await g.registry.openLocalFile(
@@ -587,7 +592,9 @@ function registerBrowserIpc({
         if (!cleared.ok) return cleared;
       }
       if (url) {
-        const verdict = await registry.checkAgentNavigation(conversationId, url, agentContext);
+        const verdict = await registry.checkAgentNavigation(conversationId, url, agentContext, {
+          requestedBy: purpose,
+        });
         if (!isCurrent()) return cancelled;
         if (!verdict.ok) return verdict;
       }

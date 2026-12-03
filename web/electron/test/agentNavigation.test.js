@@ -186,9 +186,30 @@ describe("browserViewRegistry — agent history navigation", () => {
         displayUrl: (_partition, url) => (url === local ? "file:///work/site/index.html" : null),
       },
     });
-    const result = await registry.agentNavigateHistory("conv_1", "reload");
+    const hereAgent = { agentRequested: true, hostIsThisMachine: true };
+    const result = await registry.agentNavigateHistory("conv_1", "reload", {
+      agentContext: hereAgent,
+    });
     assert.equal(result.ok, true);
     assert.equal(result.url, "file:///work/site/index.html");
+  });
+
+  it("refuses an agent's history step onto a local page from a session on another host", async () => {
+    const local = "omnigent-local://grant1/index.html";
+    const { registry, calls } = makeHistoryRegistry({
+      history: [local],
+      active: 0,
+      localFiles: {
+        ...createLocalFileGrants(),
+        allows: (_partition, url) => url === local,
+      },
+    });
+    const result = await registry.agentNavigateHistory("conv_1", "reload", {
+      agentContext: { agentRequested: true, hostIsThisMachine: false },
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /can't show files from this computer/);
+    assert.equal(calls.includes("reload"), false, "the page is not reloaded");
   });
 
   it("drops the last snapshot's refs after a history step", async () => {

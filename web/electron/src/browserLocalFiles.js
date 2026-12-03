@@ -23,6 +23,9 @@ const LOCAL_FILE_SCHEME_PRIVILEGES = {
 const HTML_EXTENSIONS = new Set([".html", ".htm", ".xhtml"]);
 const OPENABLE_EXTENSIONS = new Set([...HTML_EXTENSIONS, ".pdf"]);
 
+// Shared scratch space on POSIX systems, whichever spelling the OS or a tool uses.
+const SCRATCH_FOLDERS = ["/tmp", "/private/tmp", "/var/tmp"];
+
 /** True for a `file:` URL the user may ask the pane to open. */
 function isFileUrl(url) {
   return typeof url === "string" && /^file:/i.test(url.trim());
@@ -70,7 +73,9 @@ function buildLocalFilePrompt({ filePath, root, scope, requestedBy = "user" }) {
       : `Open "${name}" in the Browser pane?`;
   const reach =
     scope === "folder"
-      ? `Omnigent will show files from this folder and its subfolders, so the page's styles, scripts and images load:\n${root}`
+      ? `Omnigent will show files from this folder and its subfolders, so the page's styles, scripts and images load:\n${root}\n\n` +
+        "The page's scripts can read any file in this folder and its subfolders that isn't hidden, " +
+        "and send it over the network."
       : "Omnigent will show only this file.";
   return {
     message,
@@ -82,11 +87,26 @@ function buildLocalFilePrompt({ filePath, root, scope, requestedBy = "user" }) {
 }
 
 /**
+ * The user's folder from Electron (`app.getPath`), which keeps localized and
+ * relocated names like a OneDrive Documents folder. Null outside Electron.
+ *
+ * @param {"desktop" | "documents" | "downloads" | "temp"} name
+ * @returns {string | null}
+ */
+function electronUserFolder(name) {
+  try {
+    return require("electron").app.getPath(name);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Per-partition grants for local files the user approved.
  *
  * @param {{ randomId?: () => string, realpath?: (p: string) => Promise<string>,
  *           stat?: (p: string) => Promise<import('node:fs').Stats>, homeDir?: () => string,
- *           tempDir?: () => string }} [deps]
+ *           tempDir?: () => string, userFolder?: (name: string) => string | null }} [deps]
  */
 function createLocalFileGrants({
   randomId = () => randomBytes(16).toString("hex"),
@@ -94,6 +114,7 @@ function createLocalFileGrants({
   stat = (filePath) => fs.promises.stat(filePath),
   homeDir = () => os.homedir(),
   tempDir = () => os.tmpdir(),
+  userFolder = electronUserFolder,
 } = {}) {
   const byPartition = new Map(); // partition -> Map<grantId, { id, root, file, scope }>
 
@@ -118,19 +139,22 @@ function createLocalFileGrants({
     return `${LOCAL_FILE_SCHEME}://${grant.id}/${encoded}${search}${hash}`;
   }
 
-  const canonical = (dir) => realpath(dir).catch(() => path.resolve(dir));
-
-  // Folders whose pages get only their own file: home and the folders where
-  // downloads and scratch files pile up. Folders above them count too.
+  // Folders whose pages get only their own file: home, the user's document folders
+  // and the scratch folders where downloads and temp files pile up. Folders above
+  // them count too. Compared by realpath, so macOS's /tmp matches /private/tmp.
   async function sharedFolders() {
     const home = homeDir();
-    return Promise.all(
-      [
-        home,
-        tempDir(),
-        ...["Desktop", "Documents", "Downloads"].map((name) => path.join(home, name)),
-      ].map(canonical),
+    const candidates = [
+      home,
+      tempDir(),
+      ...["Desktop", "Documents", "Downloads"].map((name) => path.join(home, name)),
+      ...["desktop", "documents", "downloads", "temp"].map((name) => userFolder(name)),
+      ...SCRATCH_FOLDERS,
+    ];
+    const real = await Promise.all(
+      candidates.filter(Boolean).map((dir) => realpath(dir).catch(() => null)),
     );
+    return real.filter(Boolean);
   }
 
   /**
@@ -198,7 +222,6 @@ function createLocalFileGrants({
     return !!id && !!byPartition.get(partition)?.has(id);
   }
 
-  /** The `file:` URL a local page shows the user, or null for any other URL. */
   /** The path a local page URL names under its grant, or null if it can't be decoded safely. */
   function requestedPath(grant, url) {
     let relative;
@@ -212,6 +235,7 @@ function createLocalFileGrants({
     return path.join(grant.root, relative);
   }
 
+  /** The `file:` URL a local page shows the user, or null for any other URL. */
   function displayUrl(partition, url) {
     const id = grantIdOf(url);
     const grant = id ? byPartition.get(partition)?.get(id) : null;

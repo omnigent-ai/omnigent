@@ -1795,7 +1795,7 @@ describe("browserViewRegistry — local files", () => {
     assert.equal(failed.cancelled, true);
   });
 
-  it("records no grant when the request is superseded while the user answers", async () => {
+  it("keeps the approval of a request superseded while the user answers", async () => {
     const { registry } = localRegistry();
     let current = true;
     const late = await registry.openLocalFile(
@@ -1807,10 +1807,76 @@ describe("browserViewRegistry — local files", () => {
       },
       { isCurrent: () => current },
     );
-    assert.equal(late.cancelled, true);
+    assert.equal(late.cancelled, true, "the superseded request itself opens nothing");
     let asked = 0;
-    await registry.openLocalFile("conv", fileUrl("index.html"), async () => ++asked > 0);
-    assert.equal(asked, 1, "the late approval granted nothing");
+    assert.deepEqual(
+      await registry.openLocalFile("conv", fileUrl("index.html"), async () => ++asked > 0),
+      { ok: true, url: "omnigent-local://grant1/index.html" },
+    );
+    assert.equal(asked, 0, "the approval already covers the file");
+  });
+
+  it("lets a retry for the file being asked about join the open prompt", async () => {
+    const { registry } = localRegistry();
+    let answer;
+    let asking;
+    const asked = new Promise((resolve) => {
+      asking = resolve;
+    });
+    let prompts = 0;
+    let current = true;
+    const first = registry.openLocalFile(
+      "conv",
+      fileUrl("index.html"),
+      () => {
+        prompts += 1;
+        asking();
+        return new Promise((resolve) => {
+          answer = resolve;
+        });
+      },
+      { isCurrent: () => current },
+    );
+    await asked;
+    // The agent's retry arrives while the dialog is open and supersedes the first request.
+    current = false;
+    const retry = registry.openLocalFile("conv", fileUrl("index.html"), async () => {
+      assert.fail("the retry must wait for the open prompt, not ask again");
+    });
+    answer(true);
+    assert.equal((await first).cancelled, true);
+    assert.deepEqual(await retry, { ok: true, url: "omnigent-local://grant1/index.html" });
+    assert.equal(prompts, 1);
+    assert.equal(
+      (
+        await registry.openLocalFile("conv", fileUrl("index.html"), async () =>
+          assert.fail("asked"),
+        )
+      ).ok,
+      true,
+    );
+  });
+
+  it("still refuses a different file while one is waiting for an answer", async () => {
+    const { registry } = localRegistry();
+    let answer;
+    let asking;
+    const asked = new Promise((resolve) => {
+      asking = resolve;
+    });
+    const first = registry.openLocalFile("conv", fileUrl("index.html"), () => {
+      asking();
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    });
+    await asked;
+    const other = await registry.openLocalFile("conv", fileUrl("about.html"), async () =>
+      assert.fail("a second prompt must not open"),
+    );
+    assert.equal(other.error, "Another local file is waiting for your answer.");
+    answer(false);
+    assert.equal((await first).cancelled, true);
   });
 
   it("doesn't ask when the request is superseded before the prompt", async () => {
@@ -1840,7 +1906,19 @@ describe("browserViewRegistry — local files", () => {
     const { registry, fire, windowOpen, loaded, sent } = localRegistry();
     const { url } = await registry.openLocalFile("conv", fileUrl("index.html"), async () => true);
     assert.equal(registry.openOrNavigate("conv", url, undefined, { agent: true }).ok, true);
-    assert.deepEqual(await registry.checkAgentNavigation("conv", url), { ok: true });
+    const hereAgent = { agentRequested: true, hostIsThisMachine: true };
+    assert.deepEqual(await registry.checkAgentNavigation("conv", url, hereAgent), { ok: true });
+    // A session that moved to another host keeps the grant, but its agent can't use it.
+    const movedAgent = { agentRequested: true, hostIsThisMachine: false };
+    assert.match(
+      (await registry.checkAgentNavigation("conv", url, movedAgent)).error,
+      /can't show files from this computer/,
+    );
+    assert.deepEqual(
+      await registry.checkAgentNavigation("conv", url, movedAgent, { requestedBy: "user" }),
+      { ok: true },
+      "the user's own tab keeps its grant",
+    );
     assert.equal(fire("will-navigate", "omnigent-local://grant1/about.html").prevented, false);
     loaded.length = 0;
     assert.deepEqual(windowOpen("omnigent-local://grant1/about.html"), { action: "deny" });

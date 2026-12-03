@@ -100,6 +100,40 @@ describe("browserLocalFiles — address checks", () => {
     assert.equal((await grants().inspect(fileUrl("tmp/scratch.html"))).scope, "file");
   });
 
+  it("grants only the file for a page directly in /tmp, whatever the temp folder is", async (t) => {
+    if (process.platform === "win32") return t.skip("POSIX scratch folders");
+    // On macOS the temp folder is under /var/folders, but /tmp is a link into /private.
+    const filePath = path.join("/tmp", `local-files-scope-${process.pid}.html`);
+    fs.writeFileSync(filePath, "<p>scratch</p>");
+    try {
+      // Home and temp folders outside /tmp, since this suite's fixtures live under the OS temp folder.
+      const local = createLocalFileGrants({
+        homeDir: () => "/omnigent-no-such-home",
+        tempDir: () => "/omnigent-no-such-temp",
+      });
+      assert.equal((await local.inspect(pathToFileURL(filePath).href)).scope, "file");
+    } finally {
+      fs.rmSync(filePath, { force: true });
+    }
+  });
+
+  it("grants only the file in the user's document folder, however it's named", async () => {
+    const documents = path.join(base, "OneDrive", "Documents");
+    fs.mkdirSync(documents, { recursive: true });
+    fs.writeFileSync(path.join(documents, "memo.html"), "<p>memo</p>");
+    const local = createLocalFileGrants({
+      homeDir: () => path.join(base, "home"),
+      tempDir: () => path.join(base, "tmp"),
+      userFolder: (name) => (name === "documents" ? documents : null),
+    });
+    assert.equal((await local.inspect(fileUrl("OneDrive/Documents/memo.html"))).scope, "file");
+    assert.equal(
+      (await grants().inspect(fileUrl("OneDrive/Documents/memo.html"))).scope,
+      "folder",
+      "without the user's folder the file's folder is an ordinary one",
+    );
+  });
+
   it("refuses hidden files and pages in hidden folders, even through a symlink", async () => {
     const local = grants();
     const hidden = ["site/.draft.html", "work/.private/index.html", "work/visible/index.html"];
@@ -143,6 +177,10 @@ describe("browserLocalFiles — address checks", () => {
     assert.match(folder.detail, /this folder and its subfolders[^\n]*:\n\/work\/site/);
     assert.match(folder.detail, /the agent working in them, can read/);
     assert.match(folder.detail, /Hidden files and folders are never shown/);
+    assert.match(
+      folder.detail,
+      /scripts can read any file in this folder and its subfolders that isn't hidden, and send it over the network/,
+    );
     const file = buildLocalFilePrompt({
       filePath: "/work/guide.pdf",
       root: "/work",

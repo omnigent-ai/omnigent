@@ -46,6 +46,8 @@ const PDF_VIEWER_ORIGIN = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai";
 
 const LOCAL_FILE_NOT_OPEN_ERROR =
   "navigation blocked: this local file was not opened in this session's browser tabs";
+const LOCAL_FILE_HOST_ERROR =
+  "navigation blocked: this session's host can't show files from this computer";
 
 // Map WebSocket handshakes onto the HTTP URL rules.
 function httpUrlForWebSocket(url) {
@@ -159,8 +161,31 @@ function createBrowserViewRegistry({
     return isAgentNavigationAllowed(url, { allowLocalhost });
   }
 
+  const LOCAL_FILE_CANCELLED = Object.freeze({
+    ok: false,
+    cancelled: true,
+    error: "Opening the local file was cancelled.",
+  });
+
   // One confirmation per window (this registry), so a page or agent can't stack prompts.
-  let localFilePromptOpen = false;
+  // { partition, filePath, answer: Promise<boolean> } while the user is being asked.
+  let pendingLocalFile = null;
+
+  // Holds the window's one prompt until it answers; a failed prompt counts as a refusal.
+  function askLocalFile(partition, inspected, confirm) {
+    const prompt = { partition, filePath: inspected.filePath, answer: null };
+    pendingLocalFile = prompt;
+    prompt.answer = (async () => {
+      try {
+        return (await confirm(inspected)) === true;
+      } catch {
+        return false;
+      } finally {
+        if (pendingLocalFile === prompt) pendingLocalFile = null;
+      }
+    })();
+    return prompt;
+  }
 
   /**
    * Turn a typed `file:` URL into the view's local page URL. A file no grant covers
@@ -170,38 +195,29 @@ function createBrowserViewRegistry({
    * @param {string} fileUrl
    * @param {(grant: { filePath: string, root: string, scope: string }) => Promise<boolean>} confirm
    * @param {{ isCurrent?: () => boolean }} [opts] whether the request still wants the file
-   *   once the user answers; a superseded request records no grant
+   *   once the user answers. An approval is recorded either way, so a retry that superseded
+   *   this request opens without asking again.
    * @returns {Promise<{ ok: true, url: string } | { ok: false, error: string, cancelled?: true }>}
    */
-  const LOCAL_FILE_CANCELLED = Object.freeze({
-    ok: false,
-    cancelled: true,
-    error: "Opening the local file was cancelled.",
-  });
-
   async function openLocalFile(conversationId, fileUrl, confirm, { isCurrent = () => true } = {}) {
     const inspected = await localFiles.inspect(fileUrl);
     if (!inspected.ok) return inspected;
     const partition = partitionOf(conversationId);
     let grant = localFiles.find(partition, inspected.filePath);
     if (!grant) {
-      if (!isCurrent()) return LOCAL_FILE_CANCELLED;
-      if (localFilePromptOpen) {
+      const pending = pendingLocalFile;
+      const sameFile = pending?.partition === partition && pending.filePath === inspected.filePath;
+      if (pending && !sameFile) {
         return { ok: false, error: "Another local file is waiting for your answer." };
       }
-      localFilePromptOpen = true;
-      let approved = false;
-      try {
-        approved = (await confirm(inspected)) === true;
-      } catch {
-        approved = false;
-      } finally {
-        localFilePromptOpen = false;
-      }
-      if (!approved || !isCurrent()) return LOCAL_FILE_CANCELLED;
+      // A retry for the file being asked about joins that prompt rather than asking again.
+      if (!pending && !isCurrent()) return LOCAL_FILE_CANCELLED;
+      const prompt = pending ?? askLocalFile(partition, inspected, confirm);
+      if (!(await prompt.answer)) return LOCAL_FILE_CANCELLED;
       grant =
         localFiles.find(partition, inspected.filePath) ?? localFiles.add(partition, inspected);
     }
+    if (!isCurrent()) return LOCAL_FILE_CANCELLED;
     const { search, hash } = new URL(fileUrl.trim());
     return { ok: true, url: localFiles.pageUrl(grant, inspected.filePath, { search, hash }) };
   }
@@ -585,9 +601,19 @@ function createBrowserViewRegistry({
     });
   }
 
-  // The IPC first hop uses the same partition resolver as network preflight.
-  async function checkAgentNavigationFor(conversationId, url, agentContext) {
+  // The IPC first hop uses the same partition resolver as network preflight. A grant
+  // outlives the session's host, so an agent's local page needs host-local access, as
+  // localhost does; the user's own tabs keep their grants.
+  async function checkAgentNavigationFor(
+    conversationId,
+    url,
+    agentContext,
+    { requestedBy = "agent" } = {},
+  ) {
     if (isLocalPageUrl(url)) {
+      if (requestedBy === "agent" && (agentContext?.revoked || !hasHostLocalAccess(agentContext))) {
+        return { ok: false, error: LOCAL_FILE_HOST_ERROR };
+      }
       return navigationVerdict(conversationId, url, { allowLocalhost: false });
     }
     return checkAgentNavigationWithPolicy(url, {
