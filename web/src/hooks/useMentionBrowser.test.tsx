@@ -17,7 +17,7 @@ import {
   setSessionMentions,
 } from "@/lib/sessionDrafts";
 import type { MentionState, SessionMention, TaggedMentions } from "@/lib/composerMentions";
-import { matchMentionCopy, rememberMentionCopy } from "@/lib/mentionCopy";
+import { matchMentionCopy, rememberMentionCopy, type MentionCopyRecord } from "@/lib/mentionCopy";
 import { useMentionBrowser, type MentionBrowserParams } from "./useMentionBrowser";
 
 const childId = "conv_hook_child";
@@ -708,57 +708,47 @@ describe("mention copy", () => {
     expect(result.current.mentionTokens).toEqual(tokens);
   });
 
+  // The copy records the readme and session chips of `draft`, or the readme chip of `large`.
+  const draftRecord: MentionCopyRecord = {
+    copiedText: draft,
+    text: draft,
+    chips: [
+      { start: 5, end: 15, marker: marker("readme.md") },
+      { start: 20, end: 27, marker: '[Session: "Fix CI" id=sess_fix subagent=no]' },
+    ],
+  };
+  const large = `@readme.md ${"a".repeat(4000)}`;
+  const largeRecord: MentionCopyRecord = {
+    copiedText: large,
+    text: large,
+    chips: [{ start: 0, end: 10, marker: marker("readme.md") }],
+  };
+  const withFile = {
+    ...clipboardOf(draft),
+    items: [{ kind: "file", getAsFile: () => png("shot.png") }],
+  } as unknown as DataTransfer;
+
   it.each([
     [
       "the destination takes no tags",
       { fileMentionsEnabled: false, sessionMentionsEnabled: false },
+      draftRecord,
+      clipboardOf(draft),
     ],
-    ["the draft holds reply quotes", { hasReplyQuotes: true }],
-  ])("leaves the paste plain when %s", (_why, options) => {
-    copyDraft({ files: [readme], sessions: [fixSession] });
+    ["the draft holds reply quotes", { hasReplyQuotes: true }, draftRecord, clipboardOf(draft)],
+    ["the paste is large text", {}, largeRecord, clipboardOf(large)],
+    ["the paste carries a file", {}, draftRecord, withFile],
+    ["the paste is not the copied text", {}, draftRecord, clipboardOf("Read @readme.md!")],
+  ])("leaves the paste plain when %s", (_why, options, record, clipboard) => {
+    rememberMentionCopy(record);
     const { input, result } = destination("", options);
 
     let restored = true;
-    act(() => void (restored = result.current.mentionCopy.restorePaste(clipboardOf(draft), input)));
+    act(() => void (restored = result.current.mentionCopy.restorePaste(clipboard, input)));
 
     expect(restored).toBe(false);
     expect(input.value).toBe("");
     expect(result.current.mentionTokens).toEqual([]);
-  });
-
-  it("leaves a large text paste plain, even when it matches a copy", () => {
-    const large = `@readme.md ${"a".repeat(4000)}`;
-    rememberMentionCopy({
-      copiedText: large,
-      text: large,
-      chips: [{ start: 0, end: 10, marker: marker("readme.md") }],
-    });
-    const { input, result } = destination();
-
-    expect(result.current.mentionCopy.restorePaste(clipboardOf(large), input)).toBe(false);
-    expect(input.value).toBe("");
-  });
-
-  it("yields a paste carrying files to the attachment path", () => {
-    copyDraft({ files: [readme], sessions: [] });
-    const { input, result } = destination();
-    const withFile = {
-      ...clipboardOf(draft),
-      items: [{ kind: "file", getAsFile: () => png("shot.png") }],
-    } as unknown as DataTransfer;
-
-    expect(result.current.mentionCopy.restorePaste(withFile, input)).toBe(false);
-    expect(input.value).toBe("");
-  });
-
-  it("leaves a paste whose text is not the copied text plain", () => {
-    copyDraft({ files: [readme], sessions: [] });
-    const { input, result } = destination();
-
-    expect(result.current.mentionCopy.restorePaste(clipboardOf("Read @readme.md!"), input)).toBe(
-      false,
-    );
-    expect(input.value).toBe("");
   });
 
   it("leaves the paste plain when a chip would read back as a longer tag", () => {
@@ -903,7 +893,9 @@ describe("mention copy", () => {
     expect(matchMentionCopy("@Plan.png")).toBeNull();
   });
 
-  it("records nothing from a reply draft", () => {
+  it("clears an earlier copy when a reply draft is copied", () => {
+    copyDraft({ files: [readme], sessions: [] });
+    expect(matchMentionCopy(draft)).not.toBeNull();
     const { result } = destination(
       draft,
       { hasReplyQuotes: true },

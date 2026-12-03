@@ -10,6 +10,7 @@
 //   └──────────────────────────────────┴──────────────────┘
 
 import { DEFAULT_FILES_PANEL_PREFERENCES } from "@/lib/filesPanelPreferences";
+import { clearMentionCopy } from "@/lib/mentionCopy";
 import { FileViewerContext, useWorkspacePaths, type FilePosition } from "./FileViewerContext";
 import {
   revealInFileManager,
@@ -778,6 +779,7 @@ function FileViewerBody({
     if (!activeSelection) url.searchParams.delete("comment");
     navigator.clipboard.writeText(url.toString()).then(
       () => {
+        clearMentionCopy();
         setLinkCopied(true);
         window.clearTimeout(linkCopiedTimerRef.current);
         linkCopiedTimerRef.current = window.setTimeout(() => setLinkCopied(false), 2000);
@@ -796,9 +798,10 @@ function FileViewerBody({
         url.searchParams.set("file", path);
       }
       url.searchParams.set("comment", commentId);
-      navigator.clipboard
-        .writeText(url.toString())
-        .then(undefined, (err) => console.warn("Failed to copy comment link", err));
+      navigator.clipboard.writeText(url.toString()).then(
+        () => clearMentionCopy(),
+        (err) => console.warn("Failed to copy comment link", err),
+      );
     },
     [syncUrl, rebasePath, conversationId, path],
   );

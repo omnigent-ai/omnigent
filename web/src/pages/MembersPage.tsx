@@ -53,6 +53,7 @@ import {
   subscribeIdentity,
 } from "@/lib/identity";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { clearMentionCopy } from "@/lib/mentionCopy";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { withBasePath } from "@/lib/basePath";
 import { isSingleUserMode } from "@/lib/capabilities";
@@ -495,6 +496,7 @@ function useCopyValue(value: string) {
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(value);
+      clearMentionCopy();
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {

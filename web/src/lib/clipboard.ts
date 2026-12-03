@@ -1,3 +1,5 @@
+import { clearMentionCopy } from "@/lib/mentionCopy";
+
 /** A clipboard payload offered in more than one flavor. */
 export interface RichTextPayload {
   /** Rendered HTML, taken by rich-text targets such as Slack or Google Docs. */
@@ -44,6 +46,7 @@ async function writeTextWithClipboardApi(text: string): Promise<boolean> {
   if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return false;
   try {
     await navigator.clipboard.writeText(text);
+    clearMentionCopy();
     return true;
   } catch {
     // Async clipboard can be unavailable at runtime, e.g. permission denied or
@@ -72,6 +75,7 @@ async function writeFlavorsWithClipboardApi({ html, text }: RichTextPayload): Pr
         "text/plain": new Blob([text], { type: "text/plain" }),
       }),
     ]);
+    clearMentionCopy();
     return true;
   } catch {
     // Multi-flavor `write` can be unavailable or permission gated where the

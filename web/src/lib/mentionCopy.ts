@@ -22,7 +22,7 @@ const MENTION_MARKER_ATTRIBUTE = "data-omnigent-mention";
 
 // shortcut: the record lives in this tab's memory, so a copy pasted in another tab is plain text.
 let latestCopy: MentionCopyRecord | null = null;
-// Set by a recorder during a copy or cut, and read and reset by the document listener.
+// Set by a recorder during a copy or cut; the document listeners below read it.
 let recordedThisCopy = false;
 let copyListening = false;
 
@@ -33,19 +33,31 @@ export function rememberMentionCopy(record: MentionCopyRecord | null): void {
   latestCopy = record;
 }
 
+/** Drop the record for a programmatic clipboard write, which fires no copy event. */
+export function clearMentionCopy(): void {
+  latestCopy = null;
+}
+
 /**
- * Clears the record on a copy or cut that no recorder handled. The recorders run first, since React's
- * root and CodeMirror's content handlers fire before the document does. Installed once, on first use.
+ * Clears the record on a copy or cut that no recorder handled. The capture listener resets the flag
+ * before any recorder runs, so a call made outside a copy can't leave it set. The bubble listener runs
+ * after the recorders, which are React's root and CodeMirror's content handlers. Installed once.
  */
 function listenForCopies(): void {
   if (copyListening || typeof document === "undefined") return;
   copyListening = true;
-  const clearUnlessRecorded = () => {
-    if (!recordedThisCopy) latestCopy = null;
-    recordedThisCopy = false;
-  };
-  document.addEventListener("copy", clearUnlessRecorded);
-  document.addEventListener("cut", clearUnlessRecorded);
+  for (const type of ["copy", "cut"]) {
+    document.addEventListener(
+      type,
+      () => {
+        recordedThisCopy = false;
+      },
+      true,
+    );
+    document.addEventListener(type, () => {
+      if (!recordedThisCopy) latestCopy = null;
+    });
+  }
 }
 
 // \s covers CRLF and NBSP, so both are ignored when a paste is compared with its copy.
@@ -82,17 +94,22 @@ function rendersInline(node: Node | null | undefined): boolean {
 }
 
 /**
- * `node`, or the first node past it in `step`'s direction once whitespace-only text is skipped. The
- * renderer puts "\n" text after a `<br>`, and that text would hide the `<br>` beside a pill.
+ * The node beside `node` in `step`'s direction, past any whitespace-only text the renderer put there.
+ * When there is none, it is the sibling of the inline wrapper around `node`, up to `container`.
  */
-function skipBlankText(
-  node: Node | null | undefined,
+function neighbourOf(
+  node: Node,
   step: "previousSibling" | "nextSibling",
+  container: Element,
 ): Node | null {
-  if (node?.nodeType === Node.TEXT_NODE && !node.textContent?.trim()) {
-    return skipBlankText(node[step], step);
+  const sibling = node[step];
+  if (sibling?.nodeType === Node.TEXT_NODE && !sibling.textContent?.trim()) {
+    return neighbourOf(sibling, step, container);
   }
-  return node ?? null;
+  if (sibling) return sibling;
+  const parent = node.parentNode;
+  if (!parent || parent === container || !rendersInline(parent)) return null;
+  return neighbourOf(parent, step, container);
 }
 
 /** `gap` without the line breaks at an edge that touches an inline neighbour. */
@@ -156,8 +173,8 @@ export function transcriptMentionCopy(
   for (const { pill, start, end } of spans) {
     text += joinGap(
       browserText.slice(cursor, start),
-      rendersInline(skipBlankText(previous?.nextSibling, "nextSibling")),
-      rendersInline(skipBlankText(pill.previousSibling, "previousSibling")),
+      previous !== null && rendersInline(neighbourOf(previous, "nextSibling", container)),
+      rendersInline(neighbourOf(pill, "previousSibling", container)),
     );
     const label = pill.textContent ?? "";
     const marker = pill.getAttribute(MENTION_MARKER_ATTRIBUTE) ?? "";
@@ -168,7 +185,7 @@ export function transcriptMentionCopy(
   }
   text += joinGap(
     browserText.slice(cursor),
-    rendersInline(skipBlankText(previous?.nextSibling, "nextSibling")),
+    previous !== null && rendersInline(neighbourOf(previous, "nextSibling", container)),
     false,
   );
   return { copiedText: browserText, text, chips };

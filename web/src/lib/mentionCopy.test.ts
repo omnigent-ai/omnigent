@@ -1,5 +1,6 @@
 import { fireEvent } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { copyText } from "@/lib/clipboard";
 import {
   matchMentionCopy,
   recordTranscriptMentionCopy,
@@ -63,6 +64,13 @@ describe("transcriptMentionCopy", () => {
       "Intro\n@README.md",
       "Intro\n@README.md",
       [{ start: 6, end: 16, marker: README }],
+    ],
+    [
+      "an inline wrapper around the pill",
+      `Ask <strong>${pill(README, "@README.md")}</strong>`,
+      "Ask \n@README.md",
+      "Ask @README.md",
+      [{ start: 4, end: 14, marker: README }],
     ],
     [
       "a <br> and the newline the renderer puts after it, before the pill",
@@ -223,6 +231,31 @@ describe("copy events", () => {
 
     expect(matchMentionCopy("Ask @README.md")).toBeNull();
   });
+
+  it("clears the record when a programmatic copy writes the same text", async () => {
+    fireEvent.copy(sentMessageCopied());
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      await copyText("Ask @README.md");
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+
+    expect(writeText).toHaveBeenCalledWith("Ask @README.md");
+    expect(matchMentionCopy("Ask @README.md")).toBeNull();
+  });
+
+  it("clears an unrecorded copy that follows a record made outside any copy", () => {
+    rememberMentionCopy({ copiedText: "Ask @README.md", text: "Ask @README.md", chips: [] });
+    const elsewhere = document.createElement("p");
+    elsewhere.textContent = "Ask @README.md";
+    document.body.append(elsewhere);
+
+    fireEvent.copy(elsewhere);
+
+    expect(matchMentionCopy("Ask @README.md")).toBeNull();
+  });
 });
 
 describe("matchMentionCopy", () => {
@@ -246,10 +279,6 @@ describe("matchMentionCopy", () => {
     expect(matchMentionCopy("Ask @Planning session to review!")).toBeNull();
   });
 
-  it("matches nothing before a copy is remembered", () => {
-    expect(matchMentionCopy("Ask @Planning session to review")).toBeNull();
-  });
-
   it("keeps only the latest copy", () => {
     const later: MentionCopyRecord = { copiedText: "@README.md", text: "@README.md", chips: [] };
     rememberMentionCopy(record);
@@ -259,7 +288,9 @@ describe("matchMentionCopy", () => {
     expect(matchMentionCopy("@README.md")).toBe(later);
   });
 
-  it("matches nothing once a copy clears the record", () => {
+  it("matches nothing before a copy is remembered, or once a copy clears the record", () => {
+    expect(matchMentionCopy("Ask @Planning session to review")).toBeNull();
+
     rememberMentionCopy(record);
     rememberMentionCopy(null);
 
