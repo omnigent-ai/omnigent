@@ -2316,7 +2316,9 @@ describe("hill climber revision", () => {
     expect(action("start_climb")).toMatch(/owner_space_id[^.]*this space/i);
     expect(action("control_climb")).toMatch(/owner_space_id[^.]*differs[^.]*adopt/i);
     expect(guide).toMatch(/owner_space_id[^.]*differs[^.]*copied/i);
-    expect(guide).toMatch(/clear `stall_timer_id` without calling sys_timer_cancel/i);
+    expect(guide).toMatch(
+      /omit `stall_timer_id` from the record without calling sys_timer_cancel/i,
+    );
     expect(guide).toMatch(/never message the source's loop/i);
     expect(guide).toMatch(
       /repair copied tasks with `if_version`[^.]*clear their source `session_id`/i,
