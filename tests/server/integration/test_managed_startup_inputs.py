@@ -807,8 +807,13 @@ async def test_stop_before_host_ready_cancels_all_saved_inputs(
     assert forwarded == []
 
 
+@pytest.mark.parametrize("recover_during_settlement", [False, True])
 async def test_stop_cancels_local_dispatch_and_clears_saved_input(
-    startup_env: _Env, scheduled_run_context, caplog
+    startup_env: _Env,
+    scheduled_run_context,
+    caplog,
+    monkeypatch: pytest.MonkeyPatch,
+    recover_during_settlement: bool,
 ) -> None:
     caplog.set_level(logging.INFO)
     env = startup_env
@@ -830,9 +835,32 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
     startup.dispatch = dispatch
     delivery = asyncio.create_task(startup._deliver(env.app, session_id, entry))
     await asyncio.wait_for(entered.wait(), timeout=5)
-    response = await env.client.post(
-        f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+    settlement_entered, release_settlement = threading.Event(), threading.Event()
+    settle = env.conv_store.settle_pending_inputs
+
+    def held_settlement(session: str, *, cancel: bool = False) -> list[str]:
+        if cancel:
+            settlement_entered.set()
+            assert release_settlement.wait(10)
+        return settle(session, cancel=cancel)
+
+    if recover_during_settlement:
+        monkeypatch.setattr(env.conv_store, "settle_pending_inputs", held_settlement)
+    request = asyncio.create_task(
+        env.client.post(f"/v1/sessions/{session_id}/events", json={"type": "interrupt"})
     )
+    try:
+        if recover_during_settlement:
+            await poll_until_async(settlement_entered.is_set, timeout_s=5)
+            conversation = env.conv_store.get_conversation(session_id)
+            assert conversation is not None and conversation.host_id is not None
+            connection = _connect_host(env, conversation.host_id)
+            await startup._recover_session(env.app, session_id, connection)
+            assert list(startup._deliveries.values()) == [delivery]
+            assert not stopped.is_set()
+    finally:
+        release_settlement.set()
+        response = await asyncio.wait_for(request, timeout=5)
     assert response.status_code == 202, response.text
     assert stopped.is_set() and delivery.cancelled()
     assert env.conv_store.list_pending_inputs(session_id) == []

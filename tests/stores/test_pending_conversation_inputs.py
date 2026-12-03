@@ -54,6 +54,7 @@ def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     competing = threading.Barrier(3)
     first_lock = first._lock_conversation
+    lock_updates = []
 
     def held_lock(transaction, conversation_id):
         first_lock(transaction, conversation_id)
@@ -62,6 +63,8 @@ def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):
 
     def observe_lock_attempt(connection, cursor, statement, parameters, context, executemany):
         statement = statement.upper()
+        if statement.startswith("UPDATE CONVERSATIONS"):
+            lock_updates.append(statement)
         if not release.is_set() and (
             statement.startswith("BEGIN IMMEDIATE")
             or ("FOR UPDATE" in statement and "CONVERSATIONS" in statement)
@@ -90,6 +93,9 @@ def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):
         assert cleanup.result(timeout=5) == [item.id]
         assert finish.result(timeout=5) == [item.id]
         assert other_stop.result(timeout=5) == [item.id]
+    if db_uri.startswith("sqlite"):
+        assert len(lock_updates) == 2
+        assert all("WHERE WORKSPACE_ID = " in sql and "AND ID = " in sql for sql in lock_updates)
     assert first.get_item(session.id, queued.id) is None
     assert first.get_labels(session.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "cancelled"}
     assert not first.transition_pending_input(

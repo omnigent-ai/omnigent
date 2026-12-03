@@ -1047,13 +1047,12 @@ class ManagedStartupInputs:
         if not items and labels.get(STARTUP_LABEL) != "pending":
             return
         key = (current_workspace_id(), session_id)
-        task = self._deliveries.get(key)
-        if task is not None:
-            task.cancel()
         interrupted = await to_thread_joined(
             self.conversations.settle_pending_inputs, session_id, cancel=True
         )
+        task = self._deliveries.get(key)
         if task is not None:
+            task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         for item_id in interrupted:
             pending_inputs.mark_interrupted(
