@@ -672,30 +672,33 @@ def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
     remaining = store.pending_notifications(wanted).items
     assert first.id not in {event.id for event in remaining} and len(remaining) == 3
 
-    assert store.set_notification_state(
-        first, NOTIFICATION_AWAITING_WORKER, expected=NOTIFICATION_SKIPPED
-    )
-    assert first.id in {
-        event.id for event in store.pending_notifications((NOTIFICATION_AWAITING_WORKER,)).items
-    }
-    assert store.set_notification_state(
-        first,
-        NOTIFICATION_HANDOFF_PENDING,
-        expected=NOTIFICATION_AWAITING_WORKER,
-        worker_session_ids=[],
-    )
-    assert not store.set_notification_state(
-        first, NOTIFICATION_AWAITING_WORKER, expected=NOTIFICATION_SKIPPED
-    )
-    assert first.id in {
-        event.id for event in store.pending_notifications((NOTIFICATION_HANDOFF_PENDING,)).items
-    }
-    assert store.set_notification_state(
-        first, NOTIFICATION_AWAITING_WORKER, expected=NOTIFICATION_HANDOFF_PENDING
-    )
-    assert first.id in {
-        event.id for event in store.pending_notifications((NOTIFICATION_QUEUED,)).items
-    }
+    with workspace_scope(first.workspace_id):
+        assert store.set_notification_state(
+            first, NOTIFICATION_AWAITING_WORKER, expected=NOTIFICATION_SKIPPED
+        )
+        assert first.id in {
+            event.id
+            for event in store.pending_notifications((NOTIFICATION_AWAITING_WORKER,)).items
+        }
+        assert store.set_notification_state(
+            first,
+            NOTIFICATION_HANDOFF_PENDING,
+            expected=NOTIFICATION_AWAITING_WORKER,
+            worker_session_ids=[],
+        )
+        assert not store.set_notification_state(
+            first, NOTIFICATION_AWAITING_WORKER, expected=NOTIFICATION_SKIPPED
+        )
+        assert first.id in {
+            event.id
+            for event in store.pending_notifications((NOTIFICATION_HANDOFF_PENDING,)).items
+        }
+        assert store.set_notification_state(
+            first, NOTIFICATION_AWAITING_WORKER, expected=NOTIFICATION_HANDOFF_PENDING
+        )
+        assert first.id in {
+            event.id for event in store.pending_notifications((NOTIFICATION_QUEUED,)).items
+        }
 
     # States outside the fixed set are refused before any query, on reads and writes.
     with _statements(store) as statements:
