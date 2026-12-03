@@ -52,6 +52,8 @@ from omnigent.entities.project_ticket import (
     TicketActor,
     TicketLabel,
     UpdateTicket,
+    active_stage_ids,
+    end_stage_ids,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.github_pr_intake import OWNER_OK_LABEL, is_outside_requester
@@ -417,11 +419,12 @@ def landed_stage_id(config: dict[str, Any], stages: list[dict[str, Any]]) -> str
     """The stage a landed ticket moves to, chosen by name rather than position.
 
     In order: the config's ``landed_stage``, the ``implemented`` stage id, a stage named
-    Implemented or Landed, then the stage before the completed one. Never the completed one.
+    Implemented or Landed, then the stage just before the end stages. Never an end stage.
     """
-    if len(stages) < 2:
+    active = set(active_stage_ids(stages))
+    candidates = [stage for stage in stages if stage["id"] in active]
+    if len(stages) < 2 or not candidates:
         return None
-    candidates = stages[:-1]
     raw = config.get(CONFIG_KEY)
     configured = (raw if isinstance(raw, dict) else {}).get("landed_stage")
     ids = [stage["id"] for stage in candidates]
@@ -432,7 +435,7 @@ def landed_stage_id(config: dict[str, Any], stages: list[dict[str, Any]]) -> str
     for stage in candidates:
         if str(stage.get("name") or "").strip().casefold() in _LANDED_STAGE_NAMES:
             return stage["id"]
-    return stages[-2]["id"]
+    return candidates[-1]["id"]
 
 
 def verification_required(config: dict[str, Any]) -> bool:
@@ -837,7 +840,7 @@ class LandingQueue:
         stages = (await asyncio.to_thread(tickets.stages, project.id, user_id=project.user_id))[
             "stages"
         ]
-        if ticket.get("stage_id") == stages[-1]["id"]:
+        if ticket.get("stage_id") in end_stage_ids(stages):
             raise refuse("The ticket is already complete")
         target = await asyncio.to_thread(resolve_target, project.config)
         try:

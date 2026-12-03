@@ -24,6 +24,7 @@ from starlette.datastructures import Headers
 from starlette.requests import Request
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.entities.project_ticket import end_stage_ids
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.stores.conversation_store import LEAD_PREDECESSOR_LABEL_KEY, LEAD_SUCCESSOR_LABEL_KEY
@@ -327,9 +328,7 @@ async def _unfinished_tickets(
     """Every unfinished ticket, closest to done first, with each stage's count in order."""
     first = await asyncio.to_thread(tickets.list, project.id, user_id=project.user_id, limit=1)
     stages = first.get("stages", [])
-    complete = {stage["id"] for stage in stages if stage.get("is_complete")}
-    if not complete and stages:
-        complete = {stages[-1]["id"]}
+    complete = set(end_stage_ids(stages))
     names = {stage["id"]: stage["name"] for stage in stages}
     totals: dict[str, int] = {}
     rows: list[dict[str, Any]] = []

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from omnigent.entities.project_ticket import last_active_stage_id
 from omnigent.server.project_landing import (
     _SHA,
     APPROVED_LABEL,
@@ -267,10 +268,20 @@ def upstream_ref(config: dict[str, Any], branch: str) -> str:
 
 
 def verified_stage_ids(stages: list[dict[str, Any]]) -> set[str]:
-    """The Verified stage and every stage after it; the last two when none is named so."""
+    """The Verified stage and every stage after it, except cancelled end stages.
+
+    Without a stage named Verified, it starts at the stage just before the end stages.
+    """
     names = [str(stage.get("name") or "").strip().casefold() for stage in stages]
-    start = names.index("verified") if "verified" in names else max(len(stages) - 2, 0)
-    return {stage["id"] for stage in stages[start:]}
+    ids = [stage["id"] for stage in stages]
+    last_active = last_active_stage_id(stages)
+    if "verified" in names:
+        start = names.index("verified")
+    else:
+        start = ids.index(last_active) if last_active is not None else 0
+    return {
+        stage["id"] for stage in stages[start:] if stage.get("outcome") != "cancelled"
+    }
 
 
 def _label_shas(labels: Any) -> set[str]:

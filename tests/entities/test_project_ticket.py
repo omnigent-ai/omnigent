@@ -3,15 +3,26 @@ from pydantic import ValidationError
 
 from omnigent.entities.project_ticket import (
     LEGACY_STATUS_CODES,
+    TICKET_OUTCOMES_CONFIG_KEY,
     CommentOnTicket,
     CreateTicket,
     LinkTicketSession,
     TicketOutput,
     TicketStage,
+    TicketStageDefinition,
     TicketStages,
     UpdateTicket,
     UpdateTicketStages,
+    active_stage_ids,
+    configured_outcomes,
     default_ticket_stages,
+    done_stage_ids,
+    end_stage_ids,
+    last_active_stage_id,
+    review_stage_id,
+    stage_outcome,
+    with_configured_outcomes,
+    working_stage_ids,
 )
 
 
@@ -121,26 +132,109 @@ def test_stage_definitions_have_stable_defaults_and_trimmed_content():
 
 
 @pytest.mark.parametrize("count", [1, 3])
-def test_start_and_completion_are_derived_from_order(count):
+def test_start_is_derived_from_order_and_the_last_stage_ends_without_flags(count):
     stages = [
-        TicketStage(
-            id=f"stage-{index}",
-            name=str(index),
-            is_complete=index == 0,
-            color="red",
-            icon="circle-check",
-        )
+        TicketStage(id=f"stage-{index}", name=str(index), color="red", icon="circle-check")
         for index in range(count)
     ]
     configuration = TicketStages(stages=stages, initial_stage_id="missing")
     assert configuration.initial_stage_id == stages[0].id
     assert [stage.id for stage in configuration.stages if stage.is_complete] == [stages[-1].id]
-    reordered = TicketStages(stages=list(reversed(configuration.stages)))
+    assert configuration.stages[-1].outcome == "done"
+    reordered = TicketStages(stages=list(reversed(stages)))
     assert reordered.initial_stage_id == stages[-1].id
     assert [stage.id for stage in reordered.stages if stage.is_complete] == [stages[0].id]
-    assert configuration.stages[-1].is_complete
     assert all(stage.color == "red" and stage.icon == "circle-check" for stage in reordered.stages)
     assert TicketStages.model_validate_json(reordered.model_dump_json()) == reordered
+
+
+def test_several_end_stages_keep_their_flags_and_outcomes():
+    configuration = TicketStages(
+        stages=[
+            TicketStage(id="open", name="Open"),
+            TicketStage(id="review", name="Review", outcome="cancelled"),
+            TicketStage(id="merged", name="Merged", is_complete=True),
+            TicketStage(id="cancelled", name="Cancelled", is_complete=True, outcome="cancelled"),
+        ]
+    )
+    assert [(stage.id, stage.is_complete, stage.outcome) for stage in configuration.stages] == [
+        ("open", False, None),
+        ("review", False, None),
+        ("merged", True, "done"),
+        ("cancelled", True, "cancelled"),
+    ]
+    stored = configuration.stored()
+    assert all("outcome" not in stage for stage in stored["stages"])
+    # An older server's model reads the stored document: no keys it doesn't know.
+    assert set(stored["stages"][0]) == set(TicketStageDefinition.model_fields) | {"is_complete"}
+    assert active_stage_ids(configuration.stages) == ["open", "review"]
+    assert working_stage_ids(configuration.stages) == ["review"]
+    assert end_stage_ids(configuration.stages) == ["merged", "cancelled"]
+    assert last_active_stage_id(configuration.stages) == "review"
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        ([False, True, False, True], "end stages must come after every other stage"),
+        ([True, False, True], "end stages must come after every other stage"),
+        ([True, True, True], "the first stage can't be an end stage"),
+    ],
+)
+def test_end_stages_come_after_the_active_ones(flags, message):
+    stages = [
+        TicketStage(id=f"stage-{index}", name=str(index), is_complete=flag)
+        for index, flag in enumerate(flags)
+    ]
+    with pytest.raises(ValidationError, match=message):
+        TicketStages(stages=stages)
+
+
+@pytest.mark.parametrize("flagged", [0, 1])
+def test_one_misplaced_end_flag_falls_back_to_the_last_stage(flagged):
+    # Older clients send the stages back reordered with the old flag still on them.
+    stages = [
+        TicketStage(id=f"stage-{index}", name=str(index), is_complete=index == flagged)
+        for index in range(3)
+    ]
+    configuration = TicketStages(stages=stages)
+    assert end_stage_ids(configuration.stages) == ["stage-2"]
+
+
+def test_outcomes_come_from_the_stage_then_from_config():
+    stored = [
+        {"id": "open", "name": "Open", "is_complete": False},
+        {"id": "merged", "name": "Merged", "is_complete": True},
+        {"id": "cancelled", "name": "Cancelled", "is_complete": True},
+    ]
+    config = {TICKET_OUTCOMES_CONFIG_KEY: {"cancelled": "cancelled", "open": "cancelled"}}
+    assert configured_outcomes(config) == {"cancelled": "cancelled", "open": "cancelled"}
+    assert configured_outcomes({TICKET_OUTCOMES_CONFIG_KEY: {"x": "other"}}) == {}
+    assert stage_outcome(stored, "cancelled", config) == "cancelled"
+    assert stage_outcome(stored, "merged", config) == "done"
+    assert stage_outcome(stored, "open", config) is None
+    assert done_stage_ids(stored, config) == ["merged"]
+    assert done_stage_ids(stored) == ["merged", "cancelled"]
+    filled = TicketStages.model_validate(with_configured_outcomes({"stages": stored}, config))
+    assert [stage.outcome for stage in filled.stages] == [None, "done", "cancelled"]
+    returned = [stage.model_dump() for stage in filled.stages]
+    assert done_stage_ids(returned) == ["merged"]
+    assert stage_outcome(returned, "cancelled") == "cancelled"
+
+
+def test_the_review_stage_is_never_an_end_stage():
+    stages = [
+        TicketStage(id="open", name="Open"),
+        TicketStage(id="review", name="Review"),
+        TicketStage(id="merged", name="Merged review", is_complete=True),
+        TicketStage(id="cancelled", name="Cancelled", is_complete=True),
+    ]
+    assert review_stage_id([stage.model_dump() for stage in stages]) == "review"
+    with pytest.raises(ValidationError, match="not an end stage"):
+        UpdateTicketStages(stages=stages, pinned_review_stage_id="merged")
+    assert UpdateTicketStages(stages=stages, pinned_review_stage_id="review").sent_end_flags
+    unflagged = [stage.model_dump(exclude={"is_complete"}) for stage in stages[:2]]
+    assert not UpdateTicketStages.model_validate({"stages": unflagged}).sent_end_flags
 
 
 @pytest.mark.parametrize(

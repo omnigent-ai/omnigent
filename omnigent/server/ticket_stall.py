@@ -23,6 +23,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from omnigent.entities.project_ticket import working_stage_ids
 from omnigent.server.project_reliability import (
     WAITING_LABEL,
     Settings,
@@ -71,8 +72,8 @@ class WorkerState:
 
 
 def in_working_stage(stages: Sequence[Mapping[str, Any]], stage_id: str) -> bool:
-    """Whether *stage_id* is started and unfinished: neither the first stage nor the last."""
-    return stage_id in [stage["id"] for stage in stages[1:-1]]
+    """Whether *stage_id* is started and unfinished: neither the first stage nor an end stage."""
+    return stage_id in working_stage_ids(stages)
 
 
 def card_stall_after(

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from omnigent.telemetry.surface import SignOffClient
 
@@ -79,9 +79,26 @@ class TicketStageDefinition(BaseModel):
         return self
 
 
+TicketOutcome = Literal["done", "cancelled"]
+# Project config key mapping an end stage's ID to its outcome; absent means "done".
+# Outcomes live in config, not in the stage document, so older servers still read it.
+TICKET_OUTCOMES_CONFIG_KEY = "ticket_outcomes"
+
+
 class TicketStage(TicketStageDefinition):
     is_complete: bool = Field(
-        default=False, description="Derived from the final stage's position."
+        default=False,
+        description=(
+            "True for an end stage: moving a ticket there finishes it. End stages come after "
+            "every other stage. When no stage sets it, the last stage is the end stage."
+        ),
+    )
+    outcome: TicketOutcome | None = Field(
+        default=None,
+        description=(
+            "An end stage's outcome: done counts as delivered, cancelled is finished but not "
+            "delivered. Omitted on an end stage means done; always null on other stages."
+        ),
     )
 
 
@@ -94,7 +111,6 @@ class TicketStages(BaseModel):
     initial_stage_id: TicketStageId | None = Field(
         default=None, description="Derived from the first stage; supplied values are ignored."
     )
-
     @model_validator(mode="after")
     def validate_stages(self) -> TicketStages:
         if len({stage.id for stage in self.stages}) != len(self.stages):
@@ -102,11 +118,37 @@ class TicketStages(BaseModel):
         if len({stage.name.casefold() for stage in self.stages}) != len(self.stages):
             raise ValueError("stage names must be unique")
         self.initial_stage_id = self.stages[0].id
+        ends = [stage.is_complete for stage in self.stages]
+        first_end = ends.index(True) if any(ends) else len(ends) - 1
+        if any(ends) and not all(ends[first_end:]):
+            if sum(ends) > 1:
+                raise ValueError("end stages must come after every other stage")
+            # One misplaced flag is a client that still treats completion as positional.
+            first_end = len(ends) - 1
+        ends = [index >= first_end for index in range(len(ends))]
+        if first_end == 0 and len(self.stages) > 1:
+            raise ValueError("the first stage can't be an end stage, since tickets start there")
         self.stages = [
-            stage.model_copy(update={"is_complete": index == len(self.stages) - 1})
-            for index, stage in enumerate(self.stages)
+            stage.model_copy(
+                update={
+                    "is_complete": end,
+                    "outcome": (stage.outcome or "done") if end else None,
+                }
+            )
+            for stage, end in zip(self.stages, ends, strict=True)
         ]
         return self
+
+    def stored(self) -> dict[str, Any]:
+        """The document saved on the project. Outcomes are kept in project config instead."""
+        return self.model_dump(exclude={"stages": {"__all__": {"outcome"}}})
+
+
+def _any_stage_sets(stages: Sequence[Any], field: str) -> bool:
+    return any(
+        field in stage if isinstance(stage, Mapping) else field in stage.model_fields_set
+        for stage in stages
+    )
 
 
 class UpdateTicketStages(TicketStages):
@@ -118,12 +160,36 @@ class UpdateTicketStages(TicketStages):
     pinned_review_stage_id: TicketStageId | None = Field(
         default=None,
         description=(
-            "Pin the stage that hands tickets to the project's Reviewer, one between the "
-            "first and the last. null unpins it, and omitting it keeps the current pin. "
+            "Pin the stage that hands tickets to the project's Reviewer: an active stage other "
+            "than the first, never an end stage. null unpins it, and omitting it keeps the "
+            "current pin. "
             'Unpinned, it is a `code_review` stage, else one with ID `review` or "review" in '
             "its name."
         ),
     )
+
+    _sent_end_flags: bool = PrivateAttr(default=False)
+    _sent_outcomes: bool = PrivateAttr(default=False)
+
+    @property
+    def sent_end_flags(self) -> bool:
+        """Whether the request set ``is_complete`` on any stage, before defaults filled it."""
+        return self._sent_end_flags
+
+    @property
+    def sent_outcomes(self) -> bool:
+        """Whether the request set ``outcome`` on any stage, before defaults filled it."""
+        return self._sent_outcomes
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def note_sent_fields(cls, data: Any, handler: Any) -> UpdateTicketStages:
+        update = handler(data)
+        raw = data.get("stages") if isinstance(data, Mapping) else None
+        if isinstance(raw, Sequence):
+            update._sent_end_flags = _any_stage_sets(raw, "is_complete")
+            update._sent_outcomes = _any_stage_sets(raw, "outcome")
+        return update
 
     @model_validator(mode="after")
     def validate_moves(self) -> UpdateTicketStages:
@@ -132,9 +198,11 @@ class UpdateTicketStages(TicketStages):
             source in surviving or target not in surviving for source, target in self.moves.items()
         ):
             raise ValueError("move targets must survive and move sources must be removed stages")
-        between = [stage.id for stage in self.stages[1:-1]]
+        between = working_stage_ids(self.stages)
         if self.pinned_review_stage_id is not None and self.pinned_review_stage_id not in between:
-            raise ValueError("the review stage must be one between the first and the last")
+            raise ValueError(
+                "the review stage must be an active stage other than the first, not an end stage"
+            )
         return self
 
 
@@ -142,6 +210,104 @@ class UpdateTicketStages(TicketStages):
 REVIEW_CONFIG_KEY = "review"
 DEFAULT_REVIEW_STAGE_ID = "code_review"
 _REVIEW_NAME = re.compile(r"\breview", re.IGNORECASE)
+
+
+StageLike = TicketStage | Mapping[str, Any]
+
+
+def _stage_field(stage: StageLike, name: str) -> Any:
+    return stage.get(name) if isinstance(stage, Mapping) else getattr(stage, name)
+
+
+def stage_is_end(stages: Sequence[StageLike], index: int) -> bool:
+    """Whether the stage at *index* is an end stage. Without flags, only the last one is."""
+    if any(_stage_field(stage, "is_complete") for stage in stages):
+        return bool(_stage_field(stages[index], "is_complete"))
+    return index == len(stages) - 1
+
+
+def end_stage_ids(stages: Sequence[StageLike]) -> list[str]:
+    """IDs of the stages that finish a ticket, in board order."""
+    return [
+        str(_stage_field(stage, "id"))
+        for index, stage in enumerate(stages)
+        if stage_is_end(stages, index)
+    ]
+
+
+def active_stage_ids(stages: Sequence[StageLike]) -> list[str]:
+    """IDs of the stages before the end stages, in board order, the first included."""
+    return [
+        str(_stage_field(stage, "id"))
+        for index, stage in enumerate(stages)
+        if not stage_is_end(stages, index)
+    ]
+
+
+def working_stage_ids(stages: Sequence[StageLike]) -> list[str]:
+    """Active stages after the first: where tickets are worked on and can stall."""
+    return active_stage_ids(stages)[1:]
+
+
+def last_active_stage_id(stages: Sequence[StageLike]) -> str | None:
+    """The stage just before the end stages, or ``None`` when every stage ends tickets."""
+    active = active_stage_ids(stages)
+    return active[-1] if active else None
+
+
+def configured_outcomes(config: Mapping[str, Any] | None) -> dict[str, TicketOutcome]:
+    """End stage ID to outcome, from project config. Only cancelled ones are recorded."""
+    raw = (config or {}).get(TICKET_OUTCOMES_CONFIG_KEY)
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        str(stage_id): outcome
+        for stage_id, outcome in raw.items()
+        if outcome in ("done", "cancelled")
+    }
+
+
+def stage_outcome(
+    stages: Sequence[StageLike], stage_id: str, config: Mapping[str, Any] | None = None
+) -> TicketOutcome | None:
+    """The outcome of *stage_id* if it's an end stage, else ``None``.
+
+    A stage's own ``outcome`` wins, as on documents the server returns; a stored document
+    has none, so *config* supplies it. Done is the default.
+    """
+    if stage_id not in end_stage_ids(stages):
+        return None
+    for stage in stages:
+        if _stage_field(stage, "id") == stage_id:
+            own = _stage_field(stage, "outcome")
+            if own in ("done", "cancelled"):
+                return own
+    return configured_outcomes(config).get(stage_id, "done")
+
+
+def done_stage_ids(
+    stages: Sequence[StageLike], config: Mapping[str, Any] | None = None
+) -> list[str]:
+    """End stages whose tickets count as delivered, judged as :func:`stage_outcome` does."""
+    return [
+        stage_id
+        for stage_id in end_stage_ids(stages)
+        if stage_outcome(stages, stage_id, config) == "done"
+    ]
+
+
+def with_configured_outcomes(
+    document: Mapping[str, Any], config: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """A stored stage document with each stage's outcome filled in from project config."""
+    outcomes = configured_outcomes(config)
+    return {
+        **document,
+        "stages": [
+            {**stage, "outcome": outcomes.get(str(stage.get("id")))}
+            for stage in document.get("stages") or []
+        ],
+    }
 
 
 def configured_review_stage(config: Mapping[str, Any] | None) -> str | None:
@@ -156,11 +322,12 @@ def review_stage_id(
 ) -> str | None:
     """The stage that hands tickets to the project's Reviewer, or ``None`` without one.
 
-    Only a stage between the first and the last counts. In order: the project's pick
+    Only an active stage other than the first counts. In order: the project's pick
     (config ``review.stage``), a ``code_review`` stage, then the first stage with ID
     ``review`` or the word "review" in its name, like "Agent review".
     """
-    between = list(stages)[1:-1]
+    working = set(working_stage_ids(stages))
+    between = [stage for stage in stages if str(stage.get("id")) in working]
     ids = [str(stage.get("id")) for stage in between]
     configured = configured_review_stage(config)
     if configured in ids:

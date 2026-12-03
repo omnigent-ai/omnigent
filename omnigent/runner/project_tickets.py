@@ -361,7 +361,7 @@ _COMPACT_TICKET_FIELDS = (
     "needs_final_update",
     "match",
 )
-_COMPACT_STAGE_FIELDS = ("id", "name", "is_complete")
+_COMPACT_STAGE_FIELDS = ("id", "name", "is_complete", "outcome")
 _LATEST_UPDATE_MAX_CHARS = 160
 
 
@@ -375,7 +375,12 @@ def _compact_page(page: dict[str, Any]) -> dict[str, Any]:
         rows.append(row)
     compact = {key: value for key, value in page.items() if key not in ("data", "stages")}
     compact["stages"] = [
-        {key: stage[key] for key in _COMPACT_STAGE_FIELDS if key in stage}
+        {
+            key: stage[key]
+            for key in _COMPACT_STAGE_FIELDS
+            # Only end stages have an outcome; leave the empty one off the others.
+            if key in stage and not (key == "outcome" and stage[key] is None)
+        }
         for stage in page.get("stages", [])
     ]
     compact["data"] = rows

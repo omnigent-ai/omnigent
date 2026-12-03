@@ -49,6 +49,12 @@ def _candidates(project: Any, store: Any, user_id: str | None) -> list[dict[str,
     stages = store.stages(project.id, user_id=user_id)["stages"]
     landed = landed_stage_id(project.config, stages)
     finished = {stage["id"] for stage in stages if stage.get("is_complete")}
+    # A cancelled ticket is finished, but its commit didn't ship.
+    delivered = {
+        stage["id"]
+        for stage in stages
+        if stage.get("is_complete") and stage.get("outcome") != "cancelled"
+    }
     rows = []
     for ticket in _all_tickets(store, project.id, user_id):
         sha = running_commit.ticket_sha(ticket)
@@ -61,7 +67,7 @@ def _candidates(project: Any, store: Any, user_id: str | None) -> list[dict[str,
                 "title": ticket.get("title") or "",
                 "stage_id": stage,
                 "sha": sha,
-                "shipped": stage in finished or stage == landed,
+                "shipped": stage in delivered or stage == landed,
                 "finished": stage in finished,
             }
         )

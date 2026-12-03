@@ -3,10 +3,16 @@ from copy import deepcopy
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import event, select, update
 from sqlalchemy.exc import StatementError
 
-from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, workspace_scope
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlProjectTicket,
+    SqlProjectTicketEvent,
+    workspace_scope,
+)
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities.project_ticket import (
     CommentOnTicket,
@@ -871,6 +877,67 @@ def test_stage_edit_reorder_start_and_removal_preserve_ticket_content_and_histor
     assert tickets.get(project.id, ticket["id"], user_id="alice")["stage_id"] == "resolved"
 
 
+def test_several_end_stages_finish_tickets_and_keep_outcomes_out_of_the_document(board):
+    tickets, projects, project = board
+    actor = TicketActor("alice")
+    stages = [
+        {"id": "open", "name": "Open"},
+        {"id": "review", "name": "Review"},
+        {"id": "merged", "name": "Merged", "is_complete": True},
+        {"id": "cancelled", "name": "Cancelled", "is_complete": True, "outcome": "cancelled"},
+    ]
+    saved = tickets.update_stages(project.id, UpdateTicketStages(stages=stages), actor)
+    assert [(stage["id"], stage["is_complete"], stage["outcome"]) for stage in saved["stages"]] == [
+        ("open", False, None),
+        ("review", False, None),
+        ("merged", True, "done"),
+        ("cancelled", True, "cancelled"),
+    ]
+    assert saved["review_stage_id"] == "review"
+    # The document keeps only fields an older server knows; outcomes live in config.
+    with tickets._session("read_stored_stages") as session:
+        document = session.scalars(
+            select(SqlProject.ticket_stages).where(SqlProject.id == project.id)
+        ).one()
+    assert all("outcome" not in stage for stage in document["stages"])
+    stored = projects.get(project.id, user_id="alice")
+    assert stored.config["ticket_outcomes"] == {"cancelled": "cancelled"}
+    assert tickets.stages(project.id, user_id="alice") == saved
+
+    dropped = tickets.create(project.id, CreateTicket(title="Dropped"), actor)
+    moved = tickets.update(project.id, dropped["id"], UpdateTicket(stage_id="cancelled"), actor)
+    assert moved["stage_id"] == "cancelled"
+    assert tickets.get(project.id, dropped["id"], user_id="alice")["needs_final_update"] is True
+    move = tickets.events(project.id, dropped["id"], user_id="alice")["data"][-1]["payload"]
+    assert move["stage"]["is_complete"] is True and move["stage"]["outcome"] == "cancelled"
+
+    # An edit that leaves the flags and outcomes out keeps both, as agents send it.
+    renamed = [{"id": stage["id"], "name": stage["name"]} for stage in stages]
+    renamed[2]["name"] = "Shipped"
+    kept = tickets.update_stages(project.id, UpdateTicketStages(stages=renamed), actor)
+    assert [stage["outcome"] for stage in kept["stages"]] == [None, None, "done", "cancelled"]
+    assert kept["stages"][2]["name"] == "Shipped"
+    # When the kept end stages would land before an active one, only the last one ends tickets.
+    mixed = [renamed[0], renamed[2], renamed[1], renamed[3]]
+    reset = tickets.update_stages(project.id, UpdateTicketStages(stages=mixed), actor)
+    assert [stage["id"] for stage in reset["stages"] if stage["is_complete"]] == ["cancelled"]
+    assert reset["stages"][-1]["outcome"] == "cancelled"
+    # Explicit flags in the wrong order are refused, not reset.
+    with pytest.raises(ValidationError, match="end stages must come after"):
+        UpdateTicketStages(stages=[stages[0], stages[2], stages[1], stages[3]])
+    # Back to one end stage: the outcome map empties.
+    single = tickets.update_stages(
+        project.id,
+        UpdateTicketStages(
+            stages=[stages[0], stages[1], {"id": "cancelled", "name": "Done", "is_complete": True, "outcome": "done"}],
+            moves={"merged": "cancelled"},
+        ),
+        actor,
+    )
+    assert [stage["outcome"] for stage in single["stages"]] == [None, None, "done"]
+    assert "ticket_outcomes" not in projects.get(project.id, user_id="alice").config
+
+
 def test_stage_moves_preserve_ordinary_content_and_human_labels(board):
     tickets, _, project = board
     actor = TicketActor("alice")
@@ -1292,8 +1359,6 @@ def test_concurrent_single_label_changes_both_survive(board):
 
 def test_label_changes_are_validated():
     import pytest
-    from pydantic import ValidationError
-
     with pytest.raises(ValidationError, match="not both"):
         UpdateTicket(labels=[], add_labels=[{"key": "a"}])
     with pytest.raises(ValidationError, match="both added and removed"):

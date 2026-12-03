@@ -55,6 +55,7 @@ from omnigent.entities.project_ticket import (
     TicketLabel,
     UpdateTicket,
     review_stage_id,
+    working_stage_ids,
 )
 from omnigent.server import project_memory_review as memory_review
 from omnigent.server import ticket_triage
@@ -97,16 +98,16 @@ def ship_stage_id(
 ) -> str | None:
     """The stage holding finished work waiting to ship, or ``None``.
 
-    That is the last stage before completion when the project's review stage (see
+    That is the last stage before the end stages when the project's review stage (see
     :func:`review_stage_id`, read with project *config*) comes before it, like
     Verified after Review; it's a worker's job nowhere else, including on the
     default board, where the stage before Done is Review itself.
     """
-    if len(stages) < 3:
+    working = working_stage_ids(stages)
+    if len(working) < 2:
         return None
     review = review_stage_id(stages, config)
-    earlier = [stage["id"] for stage in stages[1:-2]]
-    return stages[-2]["id"] if review in earlier else None
+    return working[-1] if review in working[:-1] else None
 
 
 def _loop_actor(project: Any) -> TicketActor:
@@ -696,7 +697,8 @@ class ReliabilityLoop:
         if len(stages) < 2:
             return
         await self._check_untriaged(project, state, stages[0]["name"], now)
-        working = {stage["id"]: stage["name"] for stage in stages[1:-1]}
+        working_ids = set(working_stage_ids(stages))
+        working = {stage["id"]: stage["name"] for stage in stages if stage["id"] in working_ids}
         ship_stage = ship_stage_id(stages, project.config)
         excluded = await router_session_ids(self.app, project)
         seen: set[str] = set()

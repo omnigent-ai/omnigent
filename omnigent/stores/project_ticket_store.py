@@ -12,6 +12,7 @@ from itertools import batched
 from types import SimpleNamespace
 from typing import Any, cast
 
+from pydantic import ValidationError
 from sqlalchemy import CursorResult, and_, case, delete, func, or_, select, union_all, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
@@ -49,6 +50,7 @@ from omnigent.entities.project_ticket import (
     NOTIFICATION_SKIPPED,
     REVIEW_CONFIG_KEY,
     STAGE_EDIT_TICKET_MAX,
+    TICKET_OUTCOMES_CONFIG_KEY,
     TICKET_PAGE_MAX,
     CommentOnTicket,
     CreateTicket,
@@ -60,7 +62,9 @@ from omnigent.entities.project_ticket import (
     UpdateTicketStages,
     configured_review_stage,
     default_ticket_stages,
+    end_stage_ids,
     review_stage_id,
+    with_configured_outcomes,
 )
 from omnigent.entities.project_ticket_legacy import legacy_ticket_notes
 from omnigent.errors import ErrorCode, OmnigentError
@@ -217,11 +221,39 @@ def _new_owner(session: Session, project: SqlProject, owner_id: str) -> str:
 
 
 def _stages(project: SqlProject) -> TicketStages:
-    return (
-        TicketStages.model_validate(project.ticket_stages)
-        if project.ticket_stages is not None
-        else default_ticket_stages()
+    if project.ticket_stages is None:
+        return default_ticket_stages()
+    return TicketStages.model_validate(
+        with_configured_outcomes(project.ticket_stages, _decode_config(project.config))
     )
+
+
+def _inherit_end_stages(body: UpdateTicketStages, current: TicketStages) -> TicketStages:
+    """The edited stages, keeping today's end stages and outcomes when the edit omits them.
+
+    Agents and older clients send stages without ``is_complete`` or ``outcome``. Then the
+    surviving end stages stay end stages, with the same outcomes, when that still puts them
+    after every other stage. Otherwise only the last stage ends tickets.
+    """
+    sent_flags = body.sent_end_flags
+    sent_outcomes = body.sent_outcomes
+    was_end = {stage.id: stage.outcome for stage in current.stages if stage.is_complete}
+    stages = [
+        stage.model_copy(
+            update={
+                **({} if sent_flags else {"is_complete": stage.id in was_end}),
+                **({} if sent_outcomes else {"outcome": was_end.get(stage.id)}),
+            }
+        )
+        for stage in body.stages
+    ]
+    try:
+        return TicketStages(stages=stages)
+    except ValueError:
+        if sent_flags:
+            raise
+        reset = [stage.model_copy(update={"is_complete": False}) for stage in stages]
+        return TicketStages(stages=reset)
 
 
 def _stage(configuration: TicketStages, stage_id: str) -> TicketStage:
@@ -2649,8 +2681,8 @@ class ProjectTicketStore:
         ticket_ids: Collection[str] | None = None,
         updated_since: int | None = None,
     ) -> builtins.list[SqlProjectTicket]:
-        # The completed stage only grows, so it lists the most recently created first.
-        descending = stage_id is not None and _stages(project).stages[-1].id == stage_id
+        # End stages only grow, so they list the most recently created first.
+        descending = stage_id is not None and stage_id in end_stage_ids(_stages(project).stages)
         stmt = select(SqlProjectTicket).where(
             SqlProjectTicket.workspace_id == project.workspace_id,
             SqlProjectTicket.project_id == project.id,
@@ -2855,14 +2887,18 @@ class ProjectTicketStore:
     def update_stages(
         self, project_id: str, body: UpdateTicketStages, actor: TicketActor
     ) -> dict[str, Any]:
-        configuration = TicketStages(stages=body.stages)
-
         def write(session: Session) -> dict[str, Any]:
             project = self._project(session, project_id, actor.user_id, write=True)
             role = project_role(session, project, actor.user_id)
             if not may_edit_project_rules(project, role, actor.user_id):
                 raise OmnigentError(STAGES_EDIT_REFUSAL, code=ErrorCode.FORBIDDEN)
-            before = {stage.id: stage for stage in _stages(project).stages}
+            current = _stages(project)
+            try:
+                configuration = _inherit_end_stages(body, current)
+            except ValidationError as error:
+                message = error.errors()[0]["msg"].removeprefix("Value error, ")
+                raise OmnigentError(message, code=ErrorCode.INVALID_INPUT) from error
+            before = {stage.id: stage for stage in current.stages}
             after = {stage.id: stage for stage in configuration.stages}
             removed = before.keys() - after.keys()
             if body.moves.keys() - removed:
@@ -2891,18 +2927,29 @@ class ProjectTicketStore:
                         "Choose a surviving stage for them.",
                         code=ErrorCode.INVALID_INPUT,
                     )
-            project.ticket_stages = configuration.model_dump()
-            # The pick lives in config, so older servers still read the stages.
+            project.ticket_stages = configuration.stored()
+            # The pick and the outcomes live in config, so older servers still read the stages.
             config = _decode_config(project.config)
             review = config.get(REVIEW_CONFIG_KEY)
             review = dict(review) if isinstance(review, dict) else {}
             if "pinned_review_stage_id" in body.model_fields_set:
                 review["stage"] = body.pinned_review_stage_id
-            if review.get("stage") not in after:
+            if review.get("stage") not in after or after[review["stage"]].is_complete:
                 review.pop("stage", None)
-            updated = {key: value for key, value in config.items() if key != REVIEW_CONFIG_KEY}
+            outcomes = {
+                stage.id: stage.outcome
+                for stage in configuration.stages
+                if stage.is_complete and stage.outcome == "cancelled"
+            }
+            updated = {
+                key: value
+                for key, value in config.items()
+                if key not in (REVIEW_CONFIG_KEY, TICKET_OUTCOMES_CONFIG_KEY)
+            }
             if review:
                 updated[REVIEW_CONFIG_KEY] = review
+            if outcomes:
+                updated[TICKET_OUTCOMES_CONFIG_KEY] = outcomes
             if updated != config:
                 project.config = _encode_config(updated)
                 config = updated
@@ -3655,7 +3702,7 @@ class ProjectTicketStore:
                 )
             )
             stages = _stages(project).model_dump()["stages"] if project is not None else []
-            completed = bool(stages) and stages[-1]["id"] == ticket.stage_id
+            completed = ticket.stage_id in end_stage_ids(stages)
             config = _decode_config(project.config) if project is not None else {}
             review_stage = review_stage_id(stages, config)
             asks = self._human_asks(session, ticket)

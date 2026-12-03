@@ -52,8 +52,10 @@ Read the project's current ordered `stages` and `initial_stage_id` from
 `sys_ticket_list` or `sys_ticket_get`, including on an empty board. Select
 `stage_id` from those definitions; IDs stay stable when names change. Follow
 the selected stage's optional instructions within the user's authorized scope.
-The first stage starts new tickets and the last means complete; `initial_stage_id`
-and `is_complete` are derived from that order, never from names such as "Done".
+The first stage starts new tickets. End stages, the ones with `is_complete`, finish
+a ticket and always come last; each has an `outcome`, `done` (delivered) or
+`cancelled` (dropped). `initial_stage_id` is derived from the order, and none of it
+from names such as "Done".
 Refresh the definitions after a rejected move: stages can change while you work.
 
 To edit the board's columns, use `sys_ticket_stages_update` with the complete
@@ -93,8 +95,9 @@ Record unavailable metadata in comments while using supported fields.
   offer or ask a worker to publish to an external service (Google Docs, Slack,
   Jira, gists) unless the user explicitly asked for it; then the project
   artifact stays the source and sharing goes only to the people they named.
-- Enter the last stage only when the agreed outcome is delivered and
-  verified, including any requested human acceptance. Record results in a comment;
+- Enter a done end stage only when the agreed outcome is delivered and
+  verified, including any requested human acceptance. Use a cancelled end stage
+  only when the work is dropped, and say why. Record results in a comment;
   a PR or ended session alone is insufficient. Merge/deployment is required only
   if part of the outcome. Reopening never erases earlier results.
 
@@ -663,11 +666,12 @@ with a handoff from a previous orchestrator, re-read the board before acting.
 ## Follow through
 
 - Verify the result against the ticket's outcome. A worker ending is not
-  completion. Select the last stage only when the work is finished;
+  completion. Select an end stage only when the work is finished or dropped;
   otherwise keep it in an unfinished stage and arrange the
   next action. Append PRs through `sys_ticket_comment` outputs using
   `{type: "pull_request", url: "..."}`.
-- Every ticket that enters its completed stage needs a final update. The worker
+- Every ticket that enters an end stage needs a final update; for a cancelled one
+  it says why the work was dropped. The worker
   that completes it writes its own plain-language `final: true` comment for the
   user; tell workers so in their assignment. The server rejects a final update that
   is too short or mostly IDs and hashes. Write one yourself only when the worker
