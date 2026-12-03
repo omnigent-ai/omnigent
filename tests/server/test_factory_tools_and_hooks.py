@@ -353,6 +353,19 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
             app.state.factory.on_cost_delta(events.append, enabled=lambda: True)
             assert await download_cost_and_turn_end() == baseline
             assert events == []
+
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+            app.state.factory.on_turn_end(events.append, enabled=deployment)
+            session_hooks.notify_turn_end(session_id, "completed")
+            assert session_hooks.flush_session_hooks()
+            assert len(events) == 1
+            events.clear()
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            with recorded_statements(db_uri) as statements:
+                session_hooks.notify_turn_end(session_id, "completed")
+                assert session_hooks.flush_session_hooks()
+            assert statements == []
+            assert events == []
         finally:
             app.state.factory.close()
 

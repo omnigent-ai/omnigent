@@ -305,9 +305,9 @@ class FactoryRuntime:
         """Call *callback*, off the request path, when a turn in a Factory session ends.
 
         Registers nothing unless *enabled*, Factory's deployment-wide flag, is on; it's
-        read without a user scope, as beta retention's is, since each turn end reads the
-        session and its owner before the gate. Turn ends can repeat, so callbacks must
-        be idempotent.
+        read without a user scope, as beta retention's is. Each turn end rechecks the
+        global gate before loading the session and its owner. Turn ends can repeat,
+        so callbacks must be idempotent.
         """
         return self._add_hook(self._turn_callbacks, callback, enabled)
 
@@ -343,7 +343,12 @@ class FactoryRuntime:
 
     def turn_end(self, session_id: str, status: str) -> None:
         """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
-        if not self._turn_callbacks or self._sessions is None or self._session_owner is None:
+        if (
+            not self._turn_callbacks
+            or self._sessions is None
+            or self._session_owner is None
+            or not self.may_be_enabled()
+        ):
             return
         conversation = self._sessions.get_conversation(session_id)
         if conversation is None:
