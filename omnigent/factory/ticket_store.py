@@ -17,13 +17,14 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar, cast
 
-from sqlalchemy import LargeBinary, delete, func, select, type_coerce, update
+from sqlalchemy import LargeBinary, delete, func, select, tuple_, type_coerce, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session, defer
 from sqlalchemy.orm.attributes import set_committed_value
 
 from omnigent.db.db_models import (
+    PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
     SqlProject,
     SqlProjectIdentity,
     SqlProjectTicket,
@@ -32,10 +33,13 @@ from omnigent.db.db_models import (
     current_workspace_id,
 )
 from omnigent.db.envelope import (
+    FACTORY_ENVELOPE_DOMAIN,
     EnvelopeDecodeError,
     EnvelopedJSON,
     EnvelopedText,
     EnvelopeSizeError,
+    EnvelopeWorkspaceError,
+    open_json_envelope_page,
 )
 from omnigent.db.envelope_rows import (
     envelope_row_query,
@@ -1094,6 +1098,45 @@ class SqlAlchemyProjectTicketStore:
                 (event.workspace_id, event.project_id, event.ticket_id, event.id),
             )
             return _event(row, self._session_ids) if row is not None else None
+
+    def notification_events(
+        self, events: Sequence[PendingNotification]
+    ) -> dict[str, TicketEvent | EnvelopeDecodeError]:
+        """Open one gated outbox page, retaining damage in its event's slot."""
+        if len(events) > OUTBOX_PAGE_MAX:
+            raise TicketStoreError("notification page exceeds its bound")
+        workspace = current_workspace_id()
+        if any(event.workspace_id != workspace for event in events):
+            raise EnvelopeWorkspaceError("notification page requires its workspace scope")
+        if not events:
+            return {}
+        table = SqlProjectTicketEvent
+        query = (
+            select(table)
+            .where(
+                table.workspace_id == workspace,
+                tuple_(table.project_id, table.ticket_id, table.id).in_(
+                    [(event.project_id, event.ticket_id, event.id) for event in events]
+                ),
+            )
+            .limit(OUTBOX_PAGE_MAX)
+        )
+        with self._session("select_ticket_notification_page") as session:
+            rows = list(session.execute(envelope_row_query(query, table)))
+            payloads = open_json_envelope_page(
+                workspace,
+                [row[1] for row in rows],
+                max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+                domain=FACTORY_ENVELOPE_DOMAIN,
+            )
+            result: dict[str, TicketEvent | EnvelopeDecodeError] = {}
+            for (row, _stored), payload in zip(rows, payloads, strict=True):
+                if isinstance(payload, EnvelopeDecodeError):
+                    result[row.id] = payload
+                else:
+                    set_committed_value(row, "payload", payload)
+                    result[row.id] = _event(row, self._session_ids)
+            return result
 
     def set_notification_state(
         self,

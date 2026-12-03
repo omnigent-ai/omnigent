@@ -20,7 +20,12 @@ from omnigent.db.beta_factory_models import (
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
 )
-from omnigent.db.db_models import SqlProject, SqlProjectTicketEvent, workspace_scope
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlProjectTicketEvent,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopedJSON, EnvelopedText
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
@@ -1668,3 +1673,46 @@ def test_claims_drop_aged_unavailable_items_only(
     assert young in remaining
     after = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
     assert after[young] == before[young]
+
+
+@pytest.mark.parametrize("phase", ["create", "enter"])
+def test_sweep_background_provider_outage_isolated_and_retried(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    phase: str,
+) -> None:
+    from contextlib import contextmanager
+
+    from omnigent.factory import background
+
+    for workspace in (0, 7, 9):
+        with workspace_scope(workspace):
+            store.put_doc(project, "note", "x", {"v": 1})
+    visited = []
+
+    @contextmanager
+    def scope(workspace):
+        assert current_workspace_id() == workspace
+        if workspace == 7 and phase == "enter":
+            raise EnvelopeCipherUnavailableError("private principal details")
+        yield
+
+    def provider(workspace):
+        visited.append(workspace)
+        if workspace == 7 and phase == "create":
+            raise EnvelopeCipherUnavailableError("private principal details")
+        return scope(workspace)
+
+    monkeypatch.setattr(background, "_provider", provider)
+    run_sweep(store, holder="scope-test", sleep=lambda _seconds: None)
+    assert set(visited) == {0, 7, 9}
+    for workspace in (0, 7, 9):
+        with workspace_scope(workspace):
+            assert bool(store.get_doc(project, "note", "x")) == (workspace == 7)
+    assert "workspace 7" in caplog.text and "private principal details" not in caplog.text
+    monkeypatch.setattr(background, "_provider", None)
+    run_sweep(store, holder="scope-test", sleep=lambda _seconds: None)
+    with workspace_scope(7):
+        assert store.get_doc(project, "note", "x") is None

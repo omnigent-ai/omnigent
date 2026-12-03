@@ -39,8 +39,14 @@ from typing import TYPE_CHECKING, Protocol
 
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import workspace_scope
+from omnigent.db.envelope import (
+    EnvelopeCipherUnavailableError,
+    EnvelopeDecodeError,
+    EnvelopeWorkspaceError,
+)
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
+from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -257,38 +263,72 @@ class FactoryNotifications:
     async def _project_events(
         self, workspace_id: int, project_id: str, events: Sequence[PendingNotification]
     ) -> bool:
-        with workspace_scope(workspace_id):
-            project = await asyncio.to_thread(self._runtime.project, project_id)
-            if project is None:
+        try:
+            with background_scope(workspace_id):
+                try:
+                    return await self._scoped_project_events(project_id, events)
+                except EnvelopeCipherUnavailableError:
+                    _logger.warning("Notification storage unavailable for project %s", project_id)
+                    return await self._expire_unopened(events)
+        except BackgroundScopeUnavailableError:
+            _logger.warning("Background principal unavailable in workspace %d", workspace_id)
+            with workspace_scope(workspace_id):
+                return await self._expire_unopened(events)
+
+    async def _expire_unopened(self, events: Sequence[PendingNotification]) -> bool:
+        again = False
+        for event in events:
+            if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
+                await self._settle_all([event], NOTIFICATION_DIGEST)
+            else:
+                again = True
+        return again
+
+    async def _scoped_project_events(
+        self, project_id: str, events: Sequence[PendingNotification]
+    ) -> bool:
+        project = await asyncio.to_thread(self._runtime.project, project_id)
+        if project is None:
+            await self._settle_all(events, NOTIFICATION_SKIPPED)
+            return False
+        # The scope may read the owner's account, so build it off the event loop.
+        owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
+        with owner_scope:
+            if not await asyncio.to_thread(self._runtime.project_active, project):
                 await self._settle_all(events, NOTIFICATION_SKIPPED)
                 return False
-            # The scope may read the owner's account, so it's built off the event loop.
-            owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
-            with owner_scope:
-                if not await asyncio.to_thread(self._runtime.project_active, project):
-                    await self._settle_all(events, NOTIFICATION_SKIPPED)
-                    return False
-                again = False
-                for event in events:
-                    try:
-                        decoded = await asyncio.to_thread(
-                            self._runtime.tickets.notification_event, event
-                        )
-                        if decoded is None:
-                            continue
-                        state = await self._event(project, decoded)
-                    except Exception:
-                        _logger.exception("Could not deliver ticket event %s", event.id)
-                        state = None
-                    if state is None and (
-                        self._clock() - event.created_at > PENDING_MAX_AGE_SECONDS
-                    ):
-                        state = NOTIFICATION_DIGEST
-                    if state is None:
-                        again = True
-                    else:
-                        await self._settle_all([event], state)
-                return again
+            decoded = await asyncio.to_thread(self._runtime.tickets.notification_events, events)
+            again = False
+            for event in events:
+                opened = decoded.get(event.id)
+                if opened is None:
+                    continue
+                if isinstance(opened, EnvelopeDecodeError):
+                    _logger.warning(
+                        "Unreadable ticket event %s in project %s", event.id, project_id
+                    )
+                    await self._settle_all([event], NOTIFICATION_SKIPPED)
+                    continue
+                try:
+                    state = await self._event(project, opened)
+                except EnvelopeWorkspaceError:
+                    raise
+                except EnvelopeCipherUnavailableError:
+                    _logger.warning("Notification storage unavailable for event %s", event.id)
+                    state = None
+                except EnvelopeDecodeError:
+                    _logger.warning("Unreadable notification context for event %s", event.id)
+                    state = NOTIFICATION_SKIPPED
+                except Exception:
+                    _logger.exception("Could not deliver ticket event %s", event.id)
+                    state = None
+                if state is None and self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
+                    state = NOTIFICATION_DIGEST
+                if state is None:
+                    again = True
+                else:
+                    await self._settle_all([event], state)
+            return again
 
     async def _settle_all(self, events: Sequence[PendingNotification], state: int) -> None:
         for event in events:

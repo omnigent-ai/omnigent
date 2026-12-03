@@ -18,6 +18,7 @@ from functools import partial
 from typing import Any
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
+from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.cleanup import delete_project_batch
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -183,6 +184,7 @@ def run_sweep(
     if state is None:
         return 0
     completed = False
+    unavailable_workspaces: set[int] = set()
     try:
         cursor = state.get("cursor")
         if cursor is not None:
@@ -212,9 +214,15 @@ def run_sweep(
             if run.slow(started):
                 break
             for workspace, project in missing:
-                with workspace_scope(workspace):
-                    while run.batch(partial(delete_project_batch, store, project)):
-                        pass
+                if workspace in unavailable_workspaces:
+                    continue
+                try:
+                    with background_scope(workspace):
+                        while run.batch(partial(delete_project_batch, store, project)):
+                            pass
+                except BackgroundScopeUnavailableError:
+                    unavailable_workspaces.add(workspace)
+                    _logger.warning("Background principal unavailable in workspace %d", workspace)
             if run.stopped:
                 break
             state["cursor"] = cursor
