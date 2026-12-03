@@ -448,7 +448,17 @@ def test_a_verified_revision_is_read_again_only_when_its_publication_changes(
     first_read = len(reads)
     service.content(app["id"])
     rpc(service, app, "list")
+    # A new service instance, as each request gets one, reuses the same verified revision.
+    spaces.service().content(app["id"])
     assert len(reads) == first_read
+
+    # The same revision under a publication with another digest is verified again, and fails.
+    space, _ = service._resolve(app["id"])
+    publication = service._publication(space)
+    other_digest = {"value": {**publication["value"], "digest": "0" * 64}}
+    with pytest.raises(CorruptData):
+        service._published(space, other_digest)
+    assert len(reads) == first_read + 1
 
     revision = service.create_revision(
         app["id"],
