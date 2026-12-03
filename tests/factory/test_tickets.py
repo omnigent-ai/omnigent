@@ -147,15 +147,16 @@ def test_an_empty_update_answers_only_those_allowed(
     )
 
 
+@pytest.mark.parametrize("requester", [OWNER, "BuildBot", "none"])
 def test_tickets_start_in_the_initial_stage_and_move_only_to_the_projects_stages(
-    factory: FactoryRuntime, project: Project
+    factory: FactoryRuntime, project: Project, requester: str
 ) -> None:
-    owner = _as(project)
+    owner = FactoryCaller(requester, project, LEVEL_EDIT)
     created = tickets.create_ticket(factory, owner, title="  Fix the login  ")
     assert (created["title"], created["stage_id"], created["requested_by"]) == (
         "Fix the login",
         "open",
-        OWNER,
+        requester,
     )
     [event] = tickets.list_events(factory, owner, created["id"])["data"]
     assert event["kind"] == "created" and event["payload"]["stage"]["id"] == "open"
@@ -163,8 +164,18 @@ def test_tickets_start_in_the_initial_stage_and_move_only_to_the_projects_stages
         lambda: tickets.create_ticket(factory, owner, title="x", stage_id="nope"),
         ErrorCode.INVALID_INPUT,
     )
-    moved = tickets.update_ticket(factory, owner, created["id"], stage_id="review")
+    moved = tickets.update_ticket(
+        factory, _as(project, LEVEL_EDIT), created["id"], stage_id="review"
+    )
     assert (moved["stage_id"], moved["latest_update"]) == ("review", "Moved to Review")
+    assert moved["requested_by"] == requester
+    with factory.tickets._session("inspect_owner_projection") as session:
+        assert (
+            session.scalar(
+                select(SqlProjectTicket.owner_id).where(SqlProjectTicket.id == created["id"])
+            )
+            == requester
+        )
     move = tickets.list_events(factory, owner, created["id"])["data"][-1]["payload"]
     assert move["changes"] == {"stage_id": "review"}
     assert (move["stage"]["id"], move["previous_stage"]["id"]) == ("review", "open")

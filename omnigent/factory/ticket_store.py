@@ -1661,9 +1661,8 @@ def _delete_child_batch(
 
 
 def owner_filter_id(requested_by: str | None) -> str | None:
-    """Normalize an owner lane, reserving ``none`` for SQL NULL."""
-    normalized = (requested_by or "").lower()
-    return normalized if normalized and normalized != "none" else None
+    """Preserve the authenticated requester's canonical ID for its owner lane."""
+    return requested_by or None
 
 
 def _keep_filter_columns(

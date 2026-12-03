@@ -55,7 +55,7 @@ def _create(
     project: str,
     labels: list[dict[str, str]],
     *,
-    requested_by: str = OWNER.upper(),
+    requested_by: str = OWNER,
 ) -> str:
     return tickets.create_ticket(
         project,
@@ -118,15 +118,18 @@ def test_every_writer_only_projects_allowlisted_kinds(
                 }
             )
     labels = [{"key": "kind", "value": kind}, {"key": "assignee", "value": f"identity:{ROLE}"}]
+    requested_by = {"bug": "BuildBot", "customer_note": "buildbot", "none": "none"}.get(
+        kind, OWNER.upper()
+    )
     ticket = _create(
         tickets,
         project,
         labels if writer == "create" else [],
-        requested_by="NoNe" if kind == "none" else OWNER.upper(),
+        requested_by=requested_by,
     )
     if kind == "none" and writer != "create":
         with tickets._session_immediate("seed_old_null_lane") as session:
-            session.execute(update(SqlProjectTicket).values(owner_id="none", kind="none"))
+            session.execute(update(SqlProjectTicket).values(owner_id=None, kind="none"))
     if writer == "update":
         tickets.update_ticket(project, ticket, actor=ACTOR, labels=labels)
     elif writer == "edit":
@@ -148,7 +151,7 @@ def test_every_writer_only_projects_allowlisted_kinds(
                 session_ids=UUID_SESSION_IDS,
             )
     assert _columns(tickets, project, ticket) == (
-        None if kind == "none" else OWNER,
+        requested_by,
         ROLE,
         expected,
     )
@@ -166,13 +169,19 @@ def test_every_writer_only_projects_allowlisted_kinds(
     [
         (None, None),
         ("", None),
-        ("none", None),
-        ("NONE", None),
-        (OWNER.upper(), OWNER),
+        ("none", "none"),
+        ("NONE", "NONE"),
+        ("BuildBot", "BuildBot"),
+        ("buildbot", "buildbot"),
+        ("Équipe", "Équipe"),
+        ("équipe", "équipe"),
+        (OWNER.upper(), OWNER.upper()),
         ("none@example.test", "none@example.test"),
     ],
 )
-def test_owner_filter_id_reserves_the_null_lane(value: str | None, expected: str | None) -> None:
+def test_owner_filter_id_preserves_canonical_identity(
+    value: str | None, expected: str | None
+) -> None:
     assert owner_filter_id(value) == expected
 
 
@@ -259,14 +268,15 @@ def test_fill_repairs_populated_stale_values_and_keeps_labels(
             row = session.get(SqlProject, (0, project))
             row.config = encode_config({"factory": {"enabled": True, "kinds": ["none"]}})
     labels = [{"key": "kind", "value": kind}, {"key": "assignee", "value": f"identity:{ROLE}"}]
-    ticket = _create(
-        tickets, project, labels, requested_by="NONE" if kind == "none" else OWNER.upper()
+    requested_by = {"feature": "BuildBot", "off_list_id": "buildbot", "none": "none"}.get(
+        kind, "Équipe"
     )
+    ticket = _create(tickets, project, labels, requested_by=requested_by)
     before = tickets.get_ticket(project, ticket)
     with tickets._session_immediate("seed_stale_projection") as session:
         session.execute(
             update(SqlProjectTicket).values(
-                owner_id="none" if kind == "none" else "old",
+                owner_id=None if kind == "none" else "old",
                 assignee_id="b" * 32,
                 kind="none" if kind == "none" else "old",
             )
@@ -274,7 +284,7 @@ def test_fill_repairs_populated_stale_values_and_keeps_labels(
     result = _fill(tickets, project)
     assert result.ready and result.updated == 1
     assert _columns(tickets, project, ticket) == (
-        None if kind == "none" else OWNER,
+        requested_by,
         ROLE,
         expected,
     )
