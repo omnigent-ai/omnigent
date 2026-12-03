@@ -1387,3 +1387,94 @@ def test_cleanup_count_is_capped_before_aggregation(
     for invalid in (0, 5_001):
         with pytest.raises(ValueError, match="limit"):
             store.count_project_tickets(project, limit=invalid)
+
+
+@pytest.mark.parametrize("boundary", ["empty", "oversized", "mixed-workspace"])
+def test_notification_page_boundaries_do_not_query_or_decrypt(
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    from dataclasses import replace
+
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    event = ticket_store.PendingNotification(
+        workspace_id=0,
+        project_id=project,
+        ticket_id=uuid.uuid4().hex,
+        id=uuid.uuid4().hex,
+        position=0,
+        kind="comment",
+        actor=PERSON,
+        created_at=0,
+        notification_state=0,
+    )
+    with _statements(store) as statements:
+        if boundary == "empty":
+            assert store.notification_events([]) == {}
+        elif boundary == "oversized":
+            with pytest.raises(TicketStoreError):
+                store.notification_events([event] * (ticket_store.OUTBOX_PAGE_MAX + 1))
+        else:
+            with pytest.raises(envelope.EnvelopeWorkspaceError):
+                store.notification_events([event, replace(event, workspace_id=1)])
+    assert statements == [] and cipher.calls == []
+
+
+@pytest.mark.parametrize("payload", [None, b"invalid-envelope"])
+def test_notification_page_isolates_damaged_payloads(
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+    payload: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.db import envelope, envelope_rows
+    from omnigent.db.db_models import PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
+    from omnigent.db.envelope import EnvelopeDecodeError, seal_envelopes
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+
+    ticket = _create(store, project, "Notification page")
+    bad = store.append_event(
+        project, ticket.id, kind="comment", payload={"text": "bad"}, actor=PERSON
+    )
+    good = store.append_event(
+        project, ticket.id, kind="comment", payload={"text": "good"}, actor=PERSON
+    )
+    assert bad is not None and good is not None
+    stored = (
+        payload
+        if isinstance(payload, bytes)
+        else seal_envelopes(
+            0,
+            [payload],
+            max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+            domain="factory",
+        )[0]
+    )
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project,
+                SqlProjectTicketEvent.ticket_id == ticket.id,
+                SqlProjectTicketEvent.id == bad.id,
+            )
+            .values(payload=sa.type_coerce(stored, sa.LargeBinary))
+        )
+    pending = store.pending_notifications([NOTIFICATION_PENDING]).items
+    cipher.calls.clear()
+    before = envelope_rows.UNREADABLE_ROWS[SqlProjectTicketEvent.__tablename__]
+    opened = store.notification_events(pending)
+    assert envelope_rows.UNREADABLE_ROWS[SqlProjectTicketEvent.__tablename__] == before + 1
+    assert cipher.calls == [("decrypt", 0, len(pending) - int(isinstance(payload, bytes)))]
+    assert isinstance(opened[bad.id], EnvelopeDecodeError)
+    assert opened[good.id] == good

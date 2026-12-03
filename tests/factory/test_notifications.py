@@ -983,3 +983,211 @@ async def test_background_recovery_reads_nothing_while_disabled(
             await board.worker.stop()
             board.factory.close()
     assert statements == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["create", "enter", "storage", "query"])
+async def test_background_provider_outage_isolated_and_aged_events_expire(
+    board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    phase: str,
+) -> None:
+    from contextlib import contextmanager
+    from contextvars import ContextVar
+
+    from omnigent.factory import background
+
+    projects = {}
+    for workspace in (0, 7, 9):
+        with workspace_scope(workspace):
+            project = board.project()
+            lead = board.lead(project)
+            ticket = board.ticket(project)
+            board.comment(project, ticket, "Deliver this")
+            projects[workspace] = (project, ticket, lead)
+    visited = []
+    principal: ContextVar[int | None] = ContextVar("notification_principal", default=None)
+    unavailable = True
+
+    @contextmanager
+    def scope(workspace):
+        assert current_workspace_id() == workspace
+        if unavailable and workspace == 7 and phase == "enter":
+            raise envelope.EnvelopeCipherUnavailableError("private principal details")
+        token = principal.set(workspace)
+        try:
+            yield
+        finally:
+            principal.reset(token)
+
+    def provider(workspace):
+        visited.append(workspace)
+        if unavailable and workspace == 7 and phase == "create":
+            raise envelope.EnvelopeCipherUnavailableError("private principal details")
+        return scope(workspace)
+
+    monkeypatch.setattr(background, "_provider", provider)
+    read_events = board.factory.tickets.notification_events
+
+    def storage(events):
+        assert principal.get() == current_workspace_id()
+        if unavailable and current_workspace_id() == 7:
+            if phase == "storage":
+                raise envelope.EnvelopeCipherUnavailableError("private storage details")
+            if phase == "query":
+                raise OperationalError("SELECT", {}, Exception("private storage details"))
+        return read_events(events)
+
+    monkeypatch.setattr(board.factory.tickets, "notification_events", storage)
+    if phase == "query":
+        pending_page = board.factory.tickets.pending_notifications
+        page_size = sum(
+            event.workspace_id in {0, 7} for event in pending_page([NOTIFICATION_PENDING]).items
+        )
+        expected_cursor = pending_page([NOTIFICATION_PENDING], limit=page_size).next_cursor
+        assert expected_cursor is not None
+        monkeypatch.setattr(notifications, "PAGES_PER_PASS", 1)
+        monkeypatch.setattr(
+            board.factory.tickets,
+            "pending_notifications",
+            lambda states, *, after=None: pending_page(states, after=after, limit=page_size),
+        )
+    assert await board.worker.run_pass()
+    if phase == "query":
+        assert board.worker._cursor == expected_cursor
+        assert {turn.workspace_id for turn in board.sent.turns} == {0}
+        assert not await board.worker.run_pass()
+    assert principal.get() is None
+    assert {turn.workspace_id for turn in board.sent.turns} == {0, 9}
+    assert set(visited) == {0, 7, 9}
+    project, ticket, _lead = projects[7]
+    with workspace_scope(7):
+        assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+    pending = next(
+        event
+        for event in board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+        if event.workspace_id == 7 and event.ticket_id == ticket and event.kind == "comment"
+    )
+    clock = board.worker._clock
+    boundary = pending.created_at + notifications.PENDING_MAX_AGE_SECONDS
+    monkeypatch.setattr(board.worker, "_clock", lambda: boundary - 1)
+    assert await board.worker.run_pass()
+    with workspace_scope(7):
+        assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+    monkeypatch.setattr(board.worker, "_clock", lambda: boundary)
+    assert not await board.worker.run_pass()
+    with workspace_scope(7):
+        assert board.states(project, ticket) == [NOTIFICATION_DIGEST]
+    assert "private principal details" not in caplog.text
+    assert "private storage details" not in caplog.text
+    assert (
+        "storage unavailable" if phase in {"storage", "query"} else "workspace 7"
+    ) in caplog.text
+    monkeypatch.setattr(board.worker, "_clock", clock)
+    with workspace_scope(7):
+        board.comment(project, ticket, "Deliver after principal recovery")
+        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_PENDING]
+    assert await board.worker.run_pass()
+    with workspace_scope(7):
+        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_PENDING]
+    unavailable = False
+    assert not await board.worker.run_pass()
+    assert principal.get() is None
+    assert {turn.workspace_id for turn in board.sent.turns} == {0, 7, 9}
+    with workspace_scope(7):
+        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delivery_error",
+    [
+        None,
+        envelope.EnvelopeCipherUnavailableError,
+        envelope.EnvelopeDecodeError,
+        envelope.EnvelopeWorkspaceError,
+    ],
+)
+async def test_notification_page_batches_and_retains_outages_but_skips_damage(
+    board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
+    delivery_error: type[Exception] | None,
+) -> None:
+    from sqlalchemy import LargeBinary, type_coerce, update
+
+    from omnigent.db.db_models import SqlProjectTicketEvent
+    from omnigent.db.utils import get_or_create_engine
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    project = board.project()
+    if delivery_error is None:
+        board.lead(project)
+    ticket = board.ticket(project)
+    bad = board.comment(project, ticket, "bad")
+    good = board.comment(project, ticket, "good")
+    with get_or_create_engine(board.db_uri).begin() as connection:
+        connection.execute(
+            update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project.id,
+                SqlProjectTicketEvent.ticket_id == ticket,
+                SqlProjectTicketEvent.id == bad["id"],
+            )
+            .values(payload=type_coerce(b"broken", LargeBinary))
+        )
+    pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+    delivered = []
+
+    async def deliver(_project, event):
+        if delivery_error is not None:
+            raise delivery_error("private failure details")
+        delivered.append(event.id)
+        return NOTIFICATION_QUEUED
+
+    if delivery_error is not None:
+        monkeypatch.setattr(board.worker, "_event", deliver)
+    if delivery_error is None:
+        cipher.failure = "decrypt"
+        assert await board.worker.run_pass()
+        assert delivered == []
+        assert board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items == pending
+        cipher.failure = None
+        assert await board.worker.run_pass()
+        assert board.sent.turns == []
+        assert good["id"] in {
+            event.id
+            for event in board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+        }
+        assert {
+            event.id
+            for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
+        } == {bad["id"]}
+        created_at = next(event.created_at for event in pending if event.id == good["id"])
+        monkeypatch.setattr(
+            board.worker, "_clock", lambda: created_at + notifications.PENDING_MAX_AGE_SECONDS
+        )
+        assert not await board.worker.run_pass()
+        assert good["id"] in {
+            event.id
+            for event in board.factory.tickets.pending_notifications([NOTIFICATION_DIGEST]).items
+        }
+        assert board.sent.turns == []
+        return
+    if delivery_error is envelope.EnvelopeWorkspaceError:
+        with pytest.raises(envelope.EnvelopeWorkspaceError):
+            await board.worker.run_pass()
+        delivery_error = None
+    elif delivery_error in {envelope.EnvelopeCipherUnavailableError, envelope.EnvelopeDecodeError}:
+        assert await board.worker.run_pass()
+        assert delivered == []
+        delivery_error = None
+    assert not await board.worker.run_pass()
+    assert set(delivered) == {event.id for event in pending} - {bad["id"]}
+    assert [
+        event.id
+        for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
+    ] == [bad["id"]]
