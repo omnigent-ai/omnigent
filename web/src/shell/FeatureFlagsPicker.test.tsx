@@ -13,6 +13,9 @@ import {
 } from "@/store/featureFlagsPicker";
 import { FeatureFlagsPicker } from "./FeatureFlagsPicker";
 
+const touch = vi.hoisted(() => ({ client: false }));
+vi.mock("@/hooks/useTouchClient", () => ({ useTouchClient: () => touch.client }));
+
 const origin = window.location.origin;
 const key = `omnigent:ui-feature-overrides:v1:${JSON.stringify(origin)}`;
 
@@ -46,6 +49,7 @@ function openCanvas() {
 const reload = vi.fn();
 
 beforeEach(() => {
+  touch.client = false;
   reload.mockReset();
   vi.stubGlobal("location", { origin, reload });
   localStorage.clear();
@@ -119,16 +123,32 @@ describe("FeatureFlagsPicker", () => {
     expect(screen.getByText(`Pull Requests v2 · ${note}`)).toBeVisible();
   });
 
-  it("says nothing more about Pull Requests v2 where its page can show", () => {
-    renderPicker(true, {
-      pull_requests_v2: false,
-      workspace_sidebar_v2: true,
-      workspace_api_server_access: true,
-    });
-    const row = screen.getByRole("option", { name: /Pull Requests v2/ });
-    expect(row).toHaveTextContent("Automatic (Off)");
-    expect(row).not.toHaveTextContent("won't show");
-  });
+  it.each([false, true])(
+    "says nothing more where the pages can show, and names touch devices where they can't (touch: %s)",
+    (touchClient) => {
+      touch.client = touchClient;
+      const input = renderPicker(true, {
+        pull_requests_v2: false,
+        workspace_sidebar_v2: true,
+        workspace_api_server_access: true,
+      });
+      const sidebarNote = "The tabbed sidebar won't show on touch devices.";
+      const pageNote = "The new page won't show on touch devices.";
+      const sidebar = screen.getByRole("option", { name: /^Workspace sidebar v2/ });
+      const pullRequests = screen.getByRole("option", { name: /^Pull Requests v2/ });
+      if (touchClient) {
+        expect(sidebar).toHaveTextContent(`Automatic (On) · ${sidebarNote}`);
+        expect(pullRequests).toHaveTextContent(`Automatic (Off) · ${pageNote}`);
+      } else {
+        expect(sidebar).not.toHaveTextContent("won't show");
+        expect(pullRequests).not.toHaveTextContent("won't show");
+      }
+      fireEvent.change(input, { target: { value: "Pull Requests v2" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      const heading = touchClient ? `Pull Requests v2 · ${pageNote}` : "Pull Requests v2";
+      expect(screen.getByText(heading, { exact: true })).toBeVisible();
+    },
+  );
 
   it("hides clear all when stored choices are not in effect", () => {
     localStorage.setItem(key, '{"project_kanban":true,"unknown":true}');

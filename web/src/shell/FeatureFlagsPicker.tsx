@@ -2,6 +2,7 @@ import { FlagIcon, RotateCcwIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { type QuickPickItem, QuickPickDialog, useQuickPickPages } from "@/components/ui/quick-pick";
+import { useTouchClient } from "@/hooks/useTouchClient";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { type FeatureKey, isFeatureEnabled } from "@/lib/capabilities";
 import {
@@ -40,6 +41,7 @@ export function FeatureFlagsPicker() {
   const open = useFeatureFlagsPickerStore((state) => state.open);
   const replaced = useFeatureFlagsPickerStore((state) => state.replaced);
   const info = useServerInfo();
+  const touchClient = useTouchClient();
   const pages = useQuickPickPages<"flags" | "choices">("flags");
   const { reset, pop } = pages;
   const [opened, setOpened] = useState<string | null>(null);
@@ -69,7 +71,7 @@ export function FeatureFlagsPicker() {
         icon: FlagIcon,
         keywords: ["feature flag", entry.feature],
         current: featureChoice(override),
-        note: uiFeatureNote(info, entry.feature),
+        note: uiFeatureNote(info, entry.feature, touchClient),
         choices: [
           { value: "automatic", label: `Automatic (${automatic})`, description: entry.description },
           { value: "on", label: "On" },
@@ -78,7 +80,7 @@ export function FeatureFlagsPicker() {
         choose: () => undefined,
       };
     });
-  }, [available, info]);
+  }, [available, info, touchClient]);
 
   const setting = settings.find((entry) => entry.id === opened);
   const onChoices = pages.page.id === "choices";

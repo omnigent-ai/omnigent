@@ -29,6 +29,7 @@ from playwright.sync_api import Locator, Page, Route, expect
 
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
+from tests.e2e_ui._quick_pick_palette import run_palette_command
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
 from tests.e2e_ui.github._gh_shim import gh_calls
 from tests.e2e_ui.github._pull_request_page_gh import (
@@ -167,10 +168,8 @@ def unlinked_pull_request_session(built_spa: None, tmp_path: Path) -> Iterator[P
         yield session
 
 
-def _open_pull_request_list(page: Page, session: PullRequestSession) -> Locator:
-    """Open the session, then its Pull Requests app; return the sidebar."""
-    page.set_viewport_size({"width": 1440, "height": 900})
-    page.goto(f"{session.base_url}/c/{session.session_id}")
+def _open_pull_requests_app(page: Page) -> Locator:
+    """Open the Pull Requests app in a new tab of the session's sidebar; return the sidebar."""
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
@@ -180,6 +179,13 @@ def _open_pull_request_list(page: Page, session: PullRequestSession) -> Locator:
     # The app's card, not the recent-pages row for the same page.
     sidebar.get_by_role("option", name=re.compile(r"^Pull Requests Review")).click()
     return sidebar
+
+
+def _open_pull_request_list(page: Page, session: PullRequestSession) -> Locator:
+    """Open the session, then its Pull Requests app; return the sidebar."""
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(f"{session.base_url}/c/{session.session_id}")
+    return _open_pull_requests_app(page)
 
 
 def _row_in_group(sidebar: Locator, group: str) -> Locator:
@@ -413,13 +419,7 @@ def test_the_classic_page_shows_with_pull_requests_v2_off(
 
 def _override_ui_flag(page: Page, label: str, choice: str) -> None:
     """Choose ``choice`` for ``label`` in ⌘K's UI flag picker, and wait for the page to reload."""
-    # After a reload, ⌘K answers once the session has rendered.
-    expect(page.get_by_test_id("composer-pr-link")).to_be_visible(timeout=60_000)
-    page.keyboard.press("ControlOrMeta+k")
-    palette = page.get_by_test_id("command-palette-input")
-    expect(palette).to_be_focused(timeout=10_000)
-    palette.fill("Override UI feature flag")
-    page.get_by_role("option", name=re.compile(r"^Override UI feature flag")).click()
+    run_palette_command(page, "Override UI feature flag", "Override UI feature flag")
     flags = page.get_by_role("combobox", name="UI feature flags")
     expect(flags).to_be_visible(timeout=10_000)
     flags.fill(label)
@@ -427,18 +427,6 @@ def _override_ui_flag(page: Page, label: str, choice: str) -> None:
     expect(page.get_by_role("combobox", name="Choose a value")).to_be_visible()
     with page.expect_navigation(timeout=30_000):
         page.get_by_role("option", name=re.compile(rf"^{re.escape(choice)}\b")).click()
-
-
-def _open_pull_requests_app(page: Page) -> Locator:
-    """In a session on screen, open the Pull Requests app in a new sidebar tab."""
-    open_right_rail(page)
-    sidebar = page.get_by_role("complementary", name="Workspace")
-    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
-    sidebar.get_by_role("button", name="New tab", exact=True).click()
-    picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
-    expect(picker).to_be_focused(timeout=10_000)
-    sidebar.get_by_role("option", name=re.compile(r"^Pull Requests Review")).click()
-    return sidebar
 
 
 def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_page(

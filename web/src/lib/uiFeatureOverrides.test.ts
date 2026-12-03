@@ -194,6 +194,17 @@ describe("UI feature overrides", () => {
     },
   );
 
+  it("can't tell an explicit floating panes equal to the sidebar, so the override drives it", () => {
+    // `-workspace_sidebar_v2,-floating_panes` reaches the page just as following does.
+    const reported = info({
+      quick_pick_palette: true,
+      workspace_sidebar_v2: false,
+      floating_panes: false,
+    });
+    expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(true);
+    expect(isFeatureEnabled(reported, "floating_panes")).toBe(true);
+  });
+
   it("follows the sidebar's override only with the palette on and both flags reported", () => {
     expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(true);
     const both = { workspace_sidebar_v2: false, floating_panes: false };

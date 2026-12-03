@@ -196,7 +196,8 @@ export function activeUiFeatureOverrides(info: ServerInfo | "loading") {
 
 /**
  * The override `feature` takes from the one it follows, if any. The server's resolved values
- * differing shows it set `feature` explicitly, so the server's value stands then.
+ * differing shows it set `feature` explicitly, so the server's value stands then. An explicit
+ * value equal to the leader's looks the same as following it, so the override drives it too.
  */
 export function followedUiFeatureOverride(
   info: ServerInfo,

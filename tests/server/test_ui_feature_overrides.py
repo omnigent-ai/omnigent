@@ -8,12 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from omnigent.server.feature_flags import (
-    FEATURE_DEFINITIONS,
-    FEATURES_ENV_VAR,
-    Feature,
-    resolve_feature_flags,
-)
+from omnigent.server.feature_flags import FEATURE_DEFINITIONS, Feature
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _OVERRIDES_SOURCE = _REPO_ROOT / "web" / "src" / "lib" / "uiFeatureOverrides.ts"
@@ -122,29 +117,6 @@ def test_server_followers_of_a_listed_feature_follow_its_override(name: str) -> 
 def test_client_follows_match_the_server(follower: str, leader: str) -> None:
     assert _definition(follower).follows == Feature(leader)
     assert leader in _overridable_features(), f"{leader} has no override for {follower} to take"
-
-
-def _page_features(features: str) -> dict[str, bool]:
-    return resolve_feature_flags({FEATURES_ENV_VAR: features}).frontend_dict()
-
-
-@pytest.mark.parametrize("sidebar", ["workspace_sidebar_v2", "-workspace_sidebar_v2"])
-def test_a_following_floating_panes_reaches_the_page_equal_to_the_sidebar(sidebar: str) -> None:
-    """Equal values are what lets the page follow: an override of the sidebar then drives it."""
-    page = _page_features(sidebar)
-    assert page["floating_panes"] == page["workspace_sidebar_v2"]
-
-
-@pytest.mark.parametrize(
-    "features",
-    ["workspace_sidebar_v2,-floating_panes", "-workspace_sidebar_v2,floating_panes"],
-)
-def test_an_explicit_floating_panes_that_differs_reaches_the_page_as_a_difference(
-    features: str,
-) -> None:
-    """A difference proves the server set it, so the page keeps the server's value."""
-    page = _page_features(features)
-    assert page["floating_panes"] != page["workspace_sidebar_v2"]
 
 
 @pytest.mark.parametrize("name", _overridable_features())
