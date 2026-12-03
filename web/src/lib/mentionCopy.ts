@@ -1,0 +1,152 @@
+/**
+ * Remembers the latest copy's mention chips in memory, so a paste of the same text restores them.
+ * Only our own copy handlers write it, so no external clipboard content can create a chip.
+ */
+
+/** A chip in a copy record: its span in the record's `text`, and the sent marker it stands for. */
+export interface MentionCopyChip {
+  start: number;
+  end: number;
+  marker: string;
+}
+
+/** What the clipboard holds (`copiedText`), and the clean text to insert in its place (`text`). */
+export interface MentionCopyRecord {
+  copiedText: string;
+  text: string;
+  chips: MentionCopyChip[];
+}
+
+// The attribute a sent mention pill carries, holding the marker it was sent as.
+const MENTION_MARKER_ATTRIBUTE = "data-omnigent-mention";
+
+// shortcut: the record lives in this tab's memory, so a copy pasted in another tab is plain text.
+let latestCopy: MentionCopyRecord | null = null;
+
+/** Keep `record` as the latest copy, or clear the copy with null. Every copy overwrites the last. */
+export function rememberMentionCopy(record: MentionCopyRecord | null): void {
+  latestCopy = record;
+}
+
+// \s covers CRLF and NBSP, so both are ignored when a paste is compared with its copy.
+const nonSpace = (text: string) => text.replace(/\s/g, "");
+
+/** The latest copy when `pastedPlain` has the same non-whitespace characters, else null. */
+export function matchMentionCopy(pastedPlain: string): MentionCopyRecord | null {
+  if (latestCopy === null) return null;
+  return nonSpace(pastedPlain) === nonSpace(latestCopy.copiedText) ? latestCopy : null;
+}
+
+/** Index just past the first `count` non-whitespace characters of `text`, from `from`. */
+function skipNonSpace(text: string, from: number, count: number): number {
+  let index = from;
+  for (let seen = 0; seen < count && index < text.length; index += 1) {
+    if (!/\s/.test(text[index]!)) seen += 1;
+  }
+  return index;
+}
+
+/** The first non-whitespace index after the first `count` non-whitespace characters of `text`. */
+function afterNonSpace(text: string, count: number): number {
+  let index = skipNonSpace(text, 0, count);
+  while (index < text.length && /\s/.test(text[index]!)) index += 1;
+  return index;
+}
+
+/** Whether `node` renders inline: a text node, or an inline-level element other than a `<br>`. */
+function rendersInline(node: Node | null | undefined): boolean {
+  if (!node) return false;
+  if (node.nodeType === Node.TEXT_NODE) return true;
+  if (!(node instanceof HTMLElement) || node.tagName === "BR") return false;
+  return getComputedStyle(node).display.startsWith("inline");
+}
+
+/** `gap` without the line breaks at an edge that touches an inline neighbour. */
+function joinGap(gap: string, leadingInline: boolean, trailingInline: boolean): string {
+  let joined = gap;
+  if (leadingInline) joined = joined.replace(/^\s*/, (run) => run.replace(/\n/g, ""));
+  if (trailingInline) joined = joined.replace(/\s*$/, (run) => run.replace(/\n/g, ""));
+  return joined;
+}
+
+/**
+ * Where a pill's label sits in `browserText`, when the selection covers the whole label. The pill's
+ * selected part must read as the full label, so a selection ending or starting inside it counts.
+ * Counting non-whitespace characters skips the line breaks Chrome puts around inline pills.
+ */
+function copiedLabelSpan(
+  browserText: string,
+  range: Range,
+  pill: Element,
+): { start: number; end: number } | null {
+  const label = nonSpace(pill.textContent ?? "");
+  if (label === "") return null;
+  // The pill's contents, clipped to the selection's ends.
+  const selected = document.createRange();
+  selected.selectNodeContents(pill);
+  if (selected.compareBoundaryPoints(Range.START_TO_START, range) < 0) {
+    selected.setStart(range.startContainer, range.startOffset);
+  }
+  if (selected.compareBoundaryPoints(Range.END_TO_END, range) > 0) {
+    selected.setEnd(range.endContainer, range.endOffset);
+  }
+  if (nonSpace(selected.toString()) !== label) return null;
+  const before = document.createRange();
+  before.setStart(range.startContainer, range.startOffset);
+  before.setEnd(selected.startContainer, selected.startOffset);
+  const start = afterNonSpace(browserText, nonSpace(before.toString()).length);
+  const end = skipNonSpace(browserText, start, label.length);
+  return nonSpace(browserText.slice(start, end)) === label ? { start, end } : null;
+}
+
+/**
+ * The copy record for `range` inside a sent user message's `container`: its pills that the
+ * selection covers whole. `browserText` is what the copy puts on the clipboard. Null when no
+ * pill's label is copied, so a plain copy records nothing.
+ */
+export function transcriptMentionCopy(
+  browserText: string,
+  range: Range,
+  container: Element,
+): MentionCopyRecord | null {
+  const spans: { pill: Element; start: number; end: number }[] = [];
+  for (const pill of Array.from(container.querySelectorAll(`[${MENTION_MARKER_ATTRIBUTE}]`))) {
+    const span = copiedLabelSpan(browserText, range, pill);
+    if (span && span.start >= (spans.at(-1)?.end ?? 0)) spans.push({ pill, ...span });
+  }
+  if (spans.length === 0) return null;
+  let text = "";
+  let cursor = 0;
+  let previous: Element | null = null;
+  const chips: MentionCopyChip[] = [];
+  for (const { pill, start, end } of spans) {
+    text += joinGap(
+      browserText.slice(cursor, start),
+      rendersInline(previous?.nextSibling),
+      rendersInline(pill.previousSibling),
+    );
+    const label = pill.textContent ?? "";
+    const marker = pill.getAttribute(MENTION_MARKER_ATTRIBUTE) ?? "";
+    chips.push({ start: text.length, end: text.length + label.length, marker });
+    text += label;
+    cursor = end;
+    previous = pill;
+  }
+  text += joinGap(browserText.slice(cursor), rendersInline(previous?.nextSibling), false);
+  return { copiedText: browserText, text, chips };
+}
+
+/**
+ * Remember what a copy in a sent user message selected, or clear the record when it selects nothing.
+ * shortcut: a selection that starts before the user bubble isn't recorded, so it pastes as plain text.
+ */
+export function recordTranscriptMentionCopy(container: Element): void {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+    rememberMentionCopy(null);
+    return;
+  }
+  rememberMentionCopy(
+    transcriptMentionCopy(selection.toString(), selection.getRangeAt(0), container),
+  );
+}

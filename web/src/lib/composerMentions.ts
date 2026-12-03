@@ -630,16 +630,18 @@ export function tagTokensOf(tags: LiveMentions | undefined): string[] {
  *
  * :param first: The draft whose tokens win, e.g. the launcher draft.
  * :param second: The draft merged in, e.g. a failed temporary session's draft.
+ * :param reserved: Tokens no new tag may take, e.g. pasted-file chips.
  * :returns: ``second.text`` with renamed tokens, and the combined tags.
  */
 export function mergeTaggedDrafts(
   first: TaggedMentions | undefined,
   second: { text: string; mentions?: TaggedMentions },
+  reserved: readonly string[] = [],
 ): { text: string; mentions: TaggedMentions | undefined } {
   if (!second.mentions) return { text: second.text, mentions: first };
   const files = [...(first?.files ?? [])];
   const sessions = [...(first?.sessions ?? [])];
-  const taken = [...files.map(fileMentionToken), ...sessions.map(sessionTokenOf)];
+  const taken = [...files.map(fileMentionToken), ...sessions.map(sessionTokenOf), ...reserved];
   const secondTokens = [
     ...second.mentions.files.map(fileMentionToken),
     ...second.mentions.sessions.map(sessionTokenOf),

@@ -530,7 +530,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   native coding-agent session) a file or folder; the pick becomes a pill in the
   sentence. Send it, then click the session pill in the sent message to open
   that session. From the file viewer, **Attach to agent** adds a file token to
-  the end of the draft.
+  the end of the draft. Copy a sent message's pills, or a selection in the CodeMirror
+  composer, and paste it back to make them pills again, within one tab. That works in the
+  main composer, New Chat, and grid cells: a quote draft's copy pastes plain, a large
+  paste becomes the `.txt` chip, file pills restore only where the agent takes file
+  mentions, and a selection that starts before the user bubble pastes plain.
 - Send while the agent is working to queue a message, then steer it.
 - Hover one of your sent messages and click Edit and resend (pencil) to copy
   its text into the message box, revise, and send it as a new message.

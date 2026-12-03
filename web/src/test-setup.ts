@@ -6,6 +6,7 @@ import { afterEach, vi } from "vitest";
 import type * as GitHubPollFocusModule from "@/lib/githubPollFocus";
 import type * as GitHubPollIdleModule from "@/lib/githubPollIdle";
 import { abortInFlightXhrs, FetchBackedXhr, sentXhrs } from "@/test/fetchBackedXhr";
+import { rememberMentionCopy } from "@/lib/mentionCopy";
 
 // The actual modules, so a file that mocks one keeps its mock and the real one still resets.
 // Loaded once here, so the reset below never waits between tests.
@@ -19,6 +20,8 @@ afterEach(() => {
   cleanup();
   pollFocus.resetGitHubPollFocusForTests();
   pollIdle.resetGitHubPollIdleForTests();
+  // The copy record is module state too, so a copy never reaches the next test.
+  rememberMentionCopy(null);
 });
 
 // Tooltip surfaces intentionally wait 1s; leave enough margin for async queries

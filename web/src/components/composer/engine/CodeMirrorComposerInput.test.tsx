@@ -193,6 +193,84 @@ describe("CodeMirrorComposerInput", () => {
     expect(sized).not.toContain("text-ui");
     expect(sized).toContain("text-foreground");
   });
+
+  /** A copy capability whose restore takes the paste when `restores`, and records every copy. */
+  function capability(restores: boolean) {
+    return { recordCopy: vi.fn(), restorePaste: vi.fn(() => restores) };
+  }
+  const clipboard = () => ({ getData: () => "@readme.md", files: [], items: [], types: [] });
+
+  it("records a copied slice, and leaves the editor's own copy to write the clipboard", () => {
+    const mentionCopy = capability(false);
+    const { content, target } = mount({ value: "Read @readme.md now", mentionCopy });
+    act(() => target().focus());
+    act(() => target().setSelectionRange(5, 15));
+    const setData = vi.fn();
+
+    fireEvent.copy(content, { clipboardData: { setData, clearData: vi.fn() } });
+
+    expect(mentionCopy.recordCopy).toHaveBeenCalledWith("Read @readme.md now", {
+      from: 5,
+      to: 15,
+    });
+    expect(setData).toHaveBeenLastCalledWith("text/plain", "@readme.md");
+    expect(target().value).toBe("Read @readme.md now");
+  });
+
+  it("records a cut from the text before it leaves, and the cut still removes it", () => {
+    const mentionCopy = capability(false);
+    const { content, target } = mount({ value: "Read @readme.md now", mentionCopy });
+    act(() => target().focus());
+    act(() => target().setSelectionRange(5, 15));
+
+    fireEvent.cut(content, { clipboardData: { setData: vi.fn(), clearData: vi.fn() } });
+
+    expect(mentionCopy.recordCopy).toHaveBeenCalledWith("Read @readme.md now", {
+      from: 5,
+      to: 15,
+    });
+    expect(target().value).toBe("Read  now");
+  });
+
+  it("clears the record for an empty selection, which copies the whole line", () => {
+    const mentionCopy = capability(false);
+    const { content, target } = mount({ value: "Read @readme.md now", mentionCopy });
+    act(() => target().focus());
+    act(() => target().setSelectionRange(3, 3));
+
+    fireEvent.copy(content, { clipboardData: { setData: vi.fn(), clearData: vi.fn() } });
+
+    expect(mentionCopy.recordCopy).toHaveBeenCalledWith("Read @readme.md now", null);
+  });
+
+  it("offers a paste to the copy restore, and keeps it when the restore takes it", () => {
+    const mentionCopy = capability(true);
+    const onPaste = vi.fn();
+    const { content, target } = mount({ value: "draft", onPaste, mentionCopy });
+    const clipboardData = clipboard();
+
+    const notPrevented = fireEvent.paste(content, { clipboardData });
+
+    expect(mentionCopy.restorePaste).toHaveBeenCalledWith(clipboardData, target());
+    expect(onPaste).not.toHaveBeenCalled();
+    expect(notPrevented).toBe(false);
+    // The restore inserts the chips itself; the editor's default paste must not insert the text too.
+    expect(target().value).toBe("draft");
+  });
+
+  it("gives a paste to the composer's own paste when the copy restore declines it", () => {
+    const mentionCopy = capability(false);
+    const onPaste = vi.fn();
+    const { content } = mount({ value: "draft", onPaste, mentionCopy });
+
+    fireEvent.paste(content, { clipboardData: clipboard() });
+
+    expect(mentionCopy.restorePaste).toHaveBeenCalledTimes(1);
+    expect(onPaste).toHaveBeenCalledTimes(1);
+    expect(mentionCopy.restorePaste.mock.invocationCallOrder[0]).toBeLessThan(
+      onPaste.mock.invocationCallOrder[0]!,
+    );
+  });
 });
 
 describe("CodeMirrorComposerInput change events", () => {

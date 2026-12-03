@@ -6,6 +6,7 @@ import {
 } from "@/components/composer/engine/codeMirrorComposerLoader";
 import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
+import { rememberMentionCopy } from "@/lib/mentionCopy";
 import { testAgent } from "@/test/agentFixtures";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { fetchSandboxProfiles, SANDBOX_PROFILES_QUERY_KEY } from "@/lib/sandboxProfilesApi";
@@ -14221,6 +14222,52 @@ describe("New Chat composer engine", () => {
         "conv_new",
         expect.objectContaining({ text: "ship it" }),
       ),
+    );
+  });
+
+  it("pastes a copied prompt's session tag back as a chip that sends its marker", async () => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    setPendingInitialPromptMock.mockReset();
+    // A prompt copied from a composer: its session tag, then the words after it.
+    const copied = "@Alpha planning continue it";
+    rememberMentionCopy({
+      copiedText: copied,
+      text: copied,
+      chips: [{ start: 0, end: 15, marker: '[Session: "Alpha planning" id=s_alpha subagent=no]' }],
+    });
+    mockAgents([
+      testAgent("sdk1", "my-sdk-agent", { display_name: "SDK Agent", harness: "claude-sdk" }),
+    ]);
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    renderLanding({
+      features: {
+        harness_install: false,
+        codex_plan_at_launch: true,
+        chat_composer_codemirror: true,
+      },
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-composer-engine="codemirror"]')).not.toBeNull(),
+    );
+    const editor = screen.getByTestId("new-chat-landing-input");
+
+    fireEvent.paste(editor, {
+      clipboardData: {
+        items: [{ kind: "string", type: "text/plain", getAsFile: () => null }],
+        getData: (format: string) => (format === "text/plain" ? copied : ""),
+      },
+    });
+
+    expect(composerTargetOf(editor)?.value).toBe(copied);
+    expect(screen.getByTestId("composer-mention-token").textContent).toBe("@Alpha planning");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(setPendingInitialPromptMock).toHaveBeenCalled());
+    const [, payload] = setPendingInitialPromptMock.mock.calls[0]!;
+    expect((payload as { text: string }).text).toMatch(
+      /^\[Session: "Alpha planning" id=s_alpha subagent=no\] continue it\n\n\[Tagged sessions:[^\]]*\]$/,
     );
   });
 
