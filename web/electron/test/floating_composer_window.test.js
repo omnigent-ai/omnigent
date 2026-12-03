@@ -188,6 +188,22 @@ test("the panel fades while another app has the focus and is solid again on rega
   assert.deepEqual(panel.calls, ["setOpacity:1"]);
 });
 
+test("another app taking the focus fades a visible panel even when no blur comes", () => {
+  const { controller, created } = setup();
+  controller.show("https://a.example");
+  const [panel] = created;
+  // The panel kept the key window through the app switch, so its window never blurs.
+  panel.focused = true;
+  panel.calls.length = 0;
+  controller.appResigned();
+  assert.deepEqual(panel.calls, [`setOpacity:${FLOATING_COMPOSER_UNFOCUSED_OPACITY}`]);
+  // A panel that is hidden is left alone.
+  controller.hide(panel);
+  panel.calls.length = 0;
+  controller.appResigned();
+  assert.deepEqual(panel.calls, []);
+});
+
 test("a click inside the unfocused panel restores opacity and keys it, so a later app switch fades", () => {
   const { controller, created } = setup();
   controller.show("https://a.example");

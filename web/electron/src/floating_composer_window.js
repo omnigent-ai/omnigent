@@ -494,6 +494,17 @@ function createFloatingComposerController(deps) {
       }
     },
 
+    /**
+     * Another app took the focus. A panel can stay the key window through that switch, so no
+     * blur comes for it: fade every visible panel here instead.
+     */
+    appResigned() {
+      for (const panel of panels.values()) {
+        if (panel.isDestroyed() || !panel.isVisible() || fades.has(panel)) continue;
+        panel.setOpacity(FLOATING_COMPOSER_UNFOCUSED_OPACITY);
+      }
+    },
+
     /** One of Omnigent's own windows took focus: visible panels hide, like a click-away. */
     mainWindowFocused() {
       // An open still waiting on its page is dropped too: the user moved on.

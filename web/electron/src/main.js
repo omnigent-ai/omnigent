@@ -7312,6 +7312,8 @@ if (!gotLock) {
       }
       buildMenu();
     });
+    // macOS: another app took the focus, so the floating panel fades even if it kept the key window.
+    app.on("did-resign-active", () => floatingComposerController?.appResigned());
 
     app.on("activate", () => {
       // macOS: re-create the window when the dock icon is clicked and none
