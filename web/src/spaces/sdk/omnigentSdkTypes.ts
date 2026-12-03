@@ -7,6 +7,7 @@ import type {
   SpaceCapability,
   SpaceNavigationDisplay,
   SpacePendingInputItem,
+  SpaceViewerSession,
   SpaceWireErrorCode,
 } from "./spaceProtocol";
 
@@ -152,10 +153,23 @@ export interface OmnigentClientContext {
  */
 export type OmnigentPendingInput = Readonly<SpacePendingInputItem>;
 
+/** One of the viewer's own sessions, newest first in `list`. */
+export type OmnigentSessionItem = Readonly<SpaceViewerSession>;
+
+export interface OmnigentSessionListPage {
+  items: OmnigentSessionItem[];
+  /** Pass as `after` to read the next page, or null at the end. */
+  nextCursor: string | null;
+}
+
 export interface OmnigentSessions {
   /** False until the host grants `sessions.read` for this revision; calls then fail with `UNSUPPORTED`. */
   readonly canList: boolean;
-  list: (params?: Record<string, JsonValue>, options?: OmnigentCallOptions) => Promise<JsonValue>;
+  /** Newest first. `limit` is 1–100 (default 50); pass `nextCursor` as `after` for the next page. */
+  list: (
+    params?: { limit?: number; after?: string },
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentSessionListPage>;
   /** The viewer's sessions waiting for their answer, the same ones the Inbox lists. */
   pendingInput: (options?: OmnigentCallOptions) => Promise<{ items: OmnigentPendingInput[] }>;
   /**

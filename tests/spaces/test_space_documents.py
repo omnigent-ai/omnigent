@@ -204,6 +204,31 @@ def test_a_recreated_record_keeps_its_history_and_refuses_stale_versions(env: En
     assert env.docs.verify_record("cards", "c1").generation == 2  # type: ignore[union-attr]
 
 
+def test_a_write_to_a_missing_record_is_not_found_whatever_token_it_sent(env: Env) -> None:
+    other = env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR)
+    # The token is a real version, of another record, then one that is not a version at all.
+    with pytest.raises(NotFound):
+        env.docs.delete("cards", "ghost", other.version, "op-ghost", ACTOR)
+    with pytest.raises(NotFound):
+        env.docs.replace("cards", "ghost", {"n": 2}, "not-a-token", "op-ghost-2", ACTOR)
+    with pytest.raises(NotFound):
+        env.docs.delete("cards", "ghost", "not-a-token", "op-ghost-3", ACTOR)
+
+
+def test_a_malformed_version_token_says_where_to_read_one(env: Env) -> None:
+    env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR)
+    with pytest.raises(InvalidInput, match="pass the version field the record was read with"):
+        env.docs.replace("cards", "c1", {"n": 2}, "not-a-token", "op-2", ACTOR)
+
+
+def test_a_version_of_another_record_says_to_use_this_records_version(env: Env) -> None:
+    env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR)
+    other = env.docs.create("cards", "c2", {"n": 1}, "op-2", ACTOR)
+    with pytest.raises(InvalidInput, match="version of another record") as refused:
+        env.docs.delete("cards", "c1", other.version, "op-3", ACTOR)
+    assert "this record's own version" in str(refused.value)
+
+
 def test_an_operation_id_used_a_few_revisions_ago_is_reuse_even_at_the_current_version(
     tmp_path: Path,
 ) -> None:

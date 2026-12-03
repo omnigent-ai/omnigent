@@ -745,7 +745,7 @@ class ImmutableDocumentStore:
         clean = self._validate_value(value)
         _validate_operation_id(operation_id)
         _validate_actor(actor)
-        self._validate_version(if_version, ref)
+        self._validate_existing_version(if_version, ref)
         digest = _request_digest(
             method=_REPLACE,
             collection=collection,
@@ -765,7 +765,7 @@ class ImmutableDocumentStore:
         ref = self._ref(collection, id)
         _validate_operation_id(operation_id)
         _validate_actor(actor)
-        self._validate_version(if_version, ref)
+        self._validate_existing_version(if_version, ref)
         digest = _request_digest(
             method=_DELETE,
             collection=collection,
@@ -806,7 +806,7 @@ class ImmutableDocumentStore:
         _validate_operation_id(operation_id)
         _validate_actor(actor)
         if kind != _CREATE:
-            self._validate_version(if_version, ref)
+            self._validate_existing_version(if_version, ref)
         digest = _request_digest(
             method=kind,
             collection=collection,
@@ -1851,23 +1851,39 @@ class ImmutableDocumentStore:
         body = f"{scope}.{revision.generation}.{revision.revision}.{revision.digest[:32]}"
         return _VERSION_PREFIX + _b64encode(body)
 
+    def _validate_existing_version(self, token: Any, ref: _Ref) -> None:
+        """Check *token* for a write to a record: a record that does not exist is NOT_FOUND first.
+
+        A write to a missing record gets NOT_FOUND whatever token it sent, so the caller
+        learns the record is gone rather than that its token is wrong.
+        """
+        if self._load_head(ref) is None:
+            raise NotFound("document does not exist")
+        self._validate_version(token, ref)
+
     def _validate_version(self, token: Any, ref: _Ref) -> int:
         """Reject malformed tokens and tokens issued for another record or store."""
+        malformed = (
+            "if_version is not a valid version token: pass the version field the record was "
+            "read with"
+        )
         if (
             not isinstance(token, str)
             or len(token) > _MAX_TOKEN_LENGTH
             or not token.startswith(_VERSION_PREFIX)
         ):
-            raise InvalidInput("if_version is not a valid version token")
+            raise InvalidInput(malformed)
         try:
             body = _b64decode(token[len(_VERSION_PREFIX) :])
         except ValueError:
-            raise InvalidInput("if_version is not a valid version token") from None
+            raise InvalidInput(malformed) from None
         match = _VERSION_BODY_RE.fullmatch(body)
         if match is None or _VERSION_PREFIX + _b64encode(body) != token:
-            raise InvalidInput("if_version is not a valid version token")
+            raise InvalidInput(malformed)
         if match.group(1) != self._scope(ref.collection, ref.doc_id):
-            raise InvalidInput("if_version belongs to a different document")
+            raise InvalidInput(
+                "if_version is the version of another record: pass this record's own version field"
+            )
         return int(match.group(3))
 
     def _encode_cursor(self, collection: str, last: int) -> str:
