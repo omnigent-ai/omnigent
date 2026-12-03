@@ -58,7 +58,6 @@ async def server(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterat
     yield make
     for app, client in opened:
         await client.aclose()
-        await app.state.factory.stop_ticket_filter_backfill()
         app.state.factory.close()
 
 
@@ -231,14 +230,11 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
 async def test_no_write_reaches_a_factory_setting_it_does_not_name(
     server: Any, db_uri: str
 ) -> None:
-    client, _provider, app = await server("factory")
+    client, _provider, _ = await server("factory")
     project_id = await _project(client, db_uri)
     url = f"/v1/projects/{project_id}/factory/settings"
     unknown = await client.patch(url, json={"whs_node_id": "123"}, headers=AS_ALICE)
     assert unknown.status_code == 422
-    await app.state.factory.stop_ticket_filter_backfill()
-    before = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
-    assert before is not None and before.config["factory"]["enabled"] is True
     # The core project write keeps the whole namespace, whatever the client sends or omits.
     for config in ({"model": "m1", "factory": {"enabled": False, "whs_node_id": "123"}}, {}):
         replaced = await client.patch(
@@ -246,7 +242,7 @@ async def test_no_write_reaches_a_factory_setting_it_does_not_name(
         )
         assert replaced.status_code == 200, replaced.text
         stored = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
-        assert stored is not None and stored.config["factory"] == before.config["factory"]
+        assert stored is not None and stored.config["factory"] == {"enabled": True}
 
 
 @pytest.mark.asyncio

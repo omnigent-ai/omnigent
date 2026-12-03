@@ -25,14 +25,14 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.stores.project_store import (
-    FACTORY_CONFIG_KEY,
-    ProjectOrderPreference,
-    ProjectStore,
-)
+from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
-# Cap the total config size because every read echoes the stored blob.
+# Max serialized length of a project's config blob. The value is persisted
+# verbatim and reflected back on every read, so an unbounded blob is a mild
+# storage/response-size amplifier on an otherwise cheap CRUD row. 64 KiB is far
+# above any realistic set of default-session hints (a few short keys) while
+# still capping abuse.
 _CONFIG_MAX_SERIALIZED_LEN = 64 * 1024
 _PROJECT_ORDER_KEY = "project_order"
 _PREFERENCE_MAX_STORED_BYTES = 65535

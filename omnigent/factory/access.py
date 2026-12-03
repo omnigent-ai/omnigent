@@ -154,10 +154,7 @@ async def require_project(
         )
         return FactoryCaller(user_id, caller.project, caller.level, source)
 
-    caller = await asyncio.to_thread(resolve)
-    if active:
-        factory.queue_ticket_filter_backfill(caller.project)
-    return caller
+    return await asyncio.to_thread(resolve)
 
 
 def project_access(

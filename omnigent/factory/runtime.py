@@ -1117,19 +1117,6 @@ class FactoryRuntime:
             ),
         )
 
-    def queue_ticket_filter_backfill(self, project: Project) -> None:
-        """Queue a project after its route gate passes; runs no query."""
-        from omnigent.factory.ticket_filter_backfill import TicketFilterBackfill
-
-        worker = self._store("ticket_filter_backfill", lambda: TicketFilterBackfill(self))
-        worker.enqueue(project)
-
-    async def stop_ticket_filter_backfill(self) -> None:
-        """Join any in-flight fill before closing the runtime."""
-        worker = self._stores.get("ticket_filter_backfill")
-        if worker is not None:
-            await worker.stop()
-
     @property
     def seen(self) -> SqlAlchemyFactorySeenStore:
         """People's read markers and Inbox entries, one ``preferences`` row per board."""
@@ -1260,9 +1247,6 @@ class FactoryRuntime:
 
     def close(self) -> None:
         """Leave the server's session hooks and release the beta store's pool, if opened."""
-        worker = self._stores.get("ticket_filter_backfill")
-        if worker is not None:
-            worker.close()
         stop_beta, self._stop_beta_hooks = self._stop_beta_hooks, None
         if stop_beta is not None:
             stop_beta()
