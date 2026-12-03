@@ -7554,6 +7554,7 @@ async def _wait_for_managed_runner_tunnel(
     settle_failure: bool = True,
     conversation_store: ConversationStore | None = None,
     host_id: str | None = None,
+    acknowledged: bool = False,
 ) -> bool:
     """
     Wait for a launched managed runner to connect, failing the launch on timeout.
@@ -7574,12 +7575,17 @@ async def _wait_for_managed_runner_tunnel(
         from after a timeout, or ``None`` to wait only for *runner_id*.
     :param host_id: Host the runner was launched on. A binding to any other
         host is not followed.
+    :param acknowledged: Whether the host confirmed it spawned *runner_id*. A
+        spawned runner may still be booting or retrying a slow tunnel
+        handshake, so it gets the same longer wait a message relaunch gives it.
     :returns: ``True`` when the runner connected; ``False`` on timeout.
     """
     from omnigent.server.managed_hosts import is_move_claim
     from omnigent.server.routes import sessions as _facade
 
     connect_timeout_s = _facade._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
+    if acknowledged:
+        connect_timeout_s *= _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR
     follow_deadline = time.monotonic() + _facade._MANAGED_RUNNER_REPLACEMENT_WAIT_S
     awaited_runner_ids: set[str] = set()
     while True:

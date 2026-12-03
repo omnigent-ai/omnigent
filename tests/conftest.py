@@ -757,6 +757,19 @@ def cleanup_snapshot_failures(pytestconfig: pytest.Config) -> Generator[None, No
     yield
 
 
+def _clear_cached_database_stores(database_uri: str) -> None:
+    """Release store references before the test database's engine is disposed."""
+    for name in (
+        "omnigent.server.session_pull_requests",
+        "omnigent.server.session_journal",
+        "omnigent.server.workflows",
+        "omnigent.stores.user_settings_store",
+    ):
+        module = sys.modules.get(name)
+        if module is not None:
+            module.clear_store_cache(database_uri)
+
+
 @pytest.fixture(scope="session")
 def _worker_db_uri() -> Generator[str, None, None]:
     """
@@ -804,6 +817,7 @@ def _worker_db_uri() -> Generator[str, None, None]:
     engine = get_or_create_engine(uri)
     yield uri
 
+    _clear_cached_database_stores(uri)
     with _engine_lock:
         _engine_cache.pop(uri, None)
     engine.dispose()
@@ -848,6 +862,7 @@ def db_uri(
         uri = f"sqlite:///{db_path}"
         engine = get_or_create_engine(uri)
         yield uri
+        _clear_cached_database_stores(uri)
         with _engine_lock:
             _engine_cache.pop(uri, None)
         engine.dispose()
