@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import http.client
 import json
@@ -14,7 +13,6 @@ import ssl
 import subprocess
 import sys
 import threading
-import zlib
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -419,14 +417,13 @@ def test_daemon_cli_preserves_relative_grants_and_cleans_up_after_headless_run(
         "Install a stock Docker CLI in /usr/bin for this compatibility test"
     )
     source = Path(__file__).resolve().parents[1] / "resources/docker/security_probe.c"
-    encoded = base64.b64encode(zlib.compress(source.read_bytes())).decode()
+    shutil.copyfile(source, tmp_path / "security.c")
     dockerfile = (
         "FROM omnigent-sandbox-probe\nCOPY security-probe /security-probe\nWORKDIR /tmp\n"
         'RUN ["/security-probe"]\nCMD ["/security-probe"]\n'
     )
     build = f"""
-import base64, json, os, pathlib, subprocess, zlib
-pathlib.Path('security.c').write_bytes(zlib.decompress(base64.b64decode({encoded!r})))
+import json, os, pathlib, subprocess
 subprocess.run(['cc', '-static', '-O2', 'security.c', '-o', 'security-probe'], check=True)
 pathlib.Path('Dockerfile').write_text({dockerfile!r})
 built = subprocess.run([{str(system_docker)!r}, 'build', '--no-cache', '-t', 'daemon-demo', '.'],
