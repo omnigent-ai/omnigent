@@ -234,11 +234,10 @@ def _refresh(
     runtime: "FactoryRuntime", project: "Project", check: Callable[[], None]
 ) -> dict[str, Any]:
     store, project_id = runtime.beta, project.id
-    marker = store.get_doc(project_id, "merged_prs_refresh", "refresh")
-    pending = {"v": 1, "complete": False}
-    if marker is None or marker.payload != pending:
-        if not store.put_doc(project_id, "merged_prs_refresh", "refresh", pending):
-            raise BetaStoreError("Factory is off for this project")
+    generation = uuid.uuid4().hex
+    pending = {"v": 1, "complete": False, "generation": generation}
+    if not store.put_doc(project_id, "merged_prs_refresh", "refresh", pending):
+        raise BetaStoreError("Factory is off for this project")
     wanted, stored = derive(runtime, project), _stored(runtime, project_id)
     for key in sorted(stored.keys() - wanted.keys()):
         check()
@@ -249,7 +248,12 @@ def _refresh(
             if not store.put_doc(project_id, "merged_prs", key, payload):
                 raise BetaStoreError("Factory is off for this project")
     check()
-    completed = {"v": 1, "complete": True, "refreshed_at": int(time.time()), "count": len(wanted)}
+    completed = {
+        **pending,
+        "complete": True,
+        "refreshed_at": int(time.time()),
+        "count": len(wanted),
+    }
     if not store.put_doc(project_id, "merged_prs_refresh", "refresh", completed):
         raise BetaStoreError("Factory is off for this project")
     return completed
@@ -321,10 +325,22 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             store = request.app.state.factory.beta
             marker = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")
             page = store.list_docs(caller.project.id, "merged_prs", after=after, limit=limit)
+            latest = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")
+            status = dict(marker.payload) if marker else None
+            if status is not None and status.get("complete") is True:
+                generation = status.get("generation")
+                # Legacy markers cannot prove that no refresh changed the page.
+                if (
+                    not generation
+                    or latest is None
+                    or latest.payload.get("generation") != generation
+                    or latest.payload.get("complete") is not True
+                ):
+                    status["complete"] = False
             return {
                 "items": [doc.payload for doc in page.items],
                 "next_cursor": page.next_cursor,
-                "refresh": marker.payload if marker else None,
+                "refresh": status,
                 "unreadable": page.unreadable,
             }
 

@@ -114,6 +114,9 @@ def test_urls_are_canonicalized_without_changing_repository_case(suffix: str) ->
     assert canonical_pr_url("HTTPS://EXAMPLE.COM/team/repo/pull/7" + suffix) == URL
     assert pr_key(URL + suffix) == pr_key(URL)
     assert len(pr_key(URL)) == 32
+    mixed_case = "https://example.com/Team/Repo/pull/7"
+    assert canonical_pr_url("HTTPS://EXAMPLE.COM/Team/Repo/pull/7" + suffix) == mixed_case
+    assert pr_key(mixed_case + suffix) == pr_key(mixed_case) != pr_key(URL)
 
 
 def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
@@ -160,9 +163,10 @@ def test_only_a_done_ticket_with_a_recorded_move_and_pr_output_counts(
         actor=EventActor(),
         payload={"type": "pull_request", "url": URL + "8"},
     )
+    qualifying = _ticket(runtime, project, None)
     runtime.tickets.append_event(
         project,
-        raw.id,
+        qualifying,
         kind="output",
         actor=EventActor(),
         payload={"type": "link", "url": URL + "9"},
@@ -227,6 +231,20 @@ def test_source_bounds_refuse_instead_of_publishing_partial_counts(
     _session(runtime, project, URL + "8")
     monkeypatch.setattr(pr_metrics, "SOURCE_MAX", 1)
     with pytest.raises(BetaCapError, match="sessions"):
+        refresh(runtime, _project(runtime, project))
+    assert (
+        runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload["complete"] is False
+    )
+
+    monkeypatch.setattr(pr_metrics, "SOURCE_MAX", 2)
+    monkeypatch.setattr(pr_metrics, "PAGE_MAX", 1)
+    first = _ticket(runtime, project)
+    second = _ticket(runtime, project)
+    assert derive(runtime, _project(runtime, project))[pr_key(URL)]["ticket_ids"] == sorted(
+        [first, second]
+    )
+    _ticket(runtime, project)
+    with pytest.raises(BetaCapError, match="tickets"):
         refresh(runtime, _project(runtime, project))
     assert (
         runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload["complete"] is False

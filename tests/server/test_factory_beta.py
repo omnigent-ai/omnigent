@@ -11,6 +11,7 @@ import logging
 import math
 import random
 import re
+import threading
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -1089,6 +1090,15 @@ async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
     assert (await client.post(base + "/merged-prs/refresh", headers=bob)).json()[
         "complete"
     ] is True
+    assert (await client.get(base + "/merged-prs", headers=bob)).json()["refresh"][
+        "complete"
+    ] is True
+    marker = app.state.factory.beta.get_doc(project, "merged_prs_refresh", "refresh")
+    legacy = {key: value for key, value in marker.payload.items() if key != "generation"}
+    app.state.factory.beta.put_doc(project, "merged_prs_refresh", "refresh", legacy)
+    assert (await client.get(base + "/merged-prs", headers=bob)).json()["refresh"][
+        "complete"
+    ] is False
     for method, path in (
         ("GET", "/merged-prs"),
         ("POST", "/merged-prs/refresh"),
@@ -1102,6 +1112,77 @@ async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
             json=arguments if method == "POST" else None,
         )
         assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_after_page", [False, True])
+async def test_merged_pr_get_does_not_mark_a_partial_rebuild_complete(
+    make: Any, monkeypatch: pytest.MonkeyPatch, finish_after_page: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.factory.beta import pr_metrics
+    from tests.factory.test_beta_pr_metrics import URL, _project, _session
+
+    app, client, project, _ = await make("factory", opted_in=True)
+    runtime, marker_read, resume = app.state.factory, threading.Event(), threading.Event()
+    store = runtime.beta
+    monkeypatch.setattr(store, "_clock", lambda: 1_700_000_000)
+    monkeypatch.setattr(
+        pr_metrics, "time", SimpleNamespace(time=lambda: 1_700_000_000, monotonic=time.monotonic)
+    )
+    entity = _project(runtime, project)
+    initial = pr_metrics.refresh(runtime, entity)
+    _session(runtime, project, URL)
+    _session(runtime, project, URL + "8")
+    original_get, original_list, original_put = store.get_doc, store.list_docs, store.put_doc
+    paused, writes, finished = False, 0, False
+
+    def get_doc(*args: Any, **kwargs: Any) -> Any:
+        nonlocal paused
+        doc = original_get(*args, **kwargs)
+        if args[1] == "merged_prs_refresh" and not paused:
+            paused = True
+            marker_read.set()
+            assert resume.wait(10), "GET was not resumed"
+        return doc
+
+    def put_doc(*args: Any, **kwargs: Any) -> Any:
+        nonlocal writes
+        if args[1] == "merged_prs":
+            writes += 1
+            if writes == 2:
+                raise BetaRateLimitError("Interrupted refresh", retry_after_seconds=1)
+        return original_put(*args, **kwargs)
+
+    def list_docs(*args: Any, **kwargs: Any) -> Any:
+        nonlocal finished
+        page = original_list(*args, **kwargs)
+        if args[1] == "merged_prs" and resume.is_set() and finish_after_page and not finished:
+            finished = True
+            # Complete another attempt after GET captured the partial page.
+            completed = pr_metrics.refresh(runtime, entity)
+            assert completed["complete"] is True
+            assert completed["refreshed_at"] == initial["refreshed_at"]
+        return page
+
+    monkeypatch.setattr(store, "get_doc", get_doc)
+    monkeypatch.setattr(store, "put_doc", put_doc)
+    monkeypatch.setattr(store, "list_docs", list_docs)
+    response_task = asyncio.create_task(
+        client.get(f"/v1/projects/{project}/factory/beta/merged-prs")
+    )
+    try:
+        assert await asyncio.to_thread(marker_read.wait, 10), "GET did not read its marker"
+        with pytest.raises(BetaRateLimitError, match="Interrupted refresh"):
+            await asyncio.to_thread(pr_metrics.refresh, runtime, entity)
+    finally:
+        resume.set()
+        response = await asyncio.wait_for(response_task, 10)
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["items"]) == 1
+    assert body["refresh"]["complete"] is False
 
 
 @pytest.mark.asyncio
