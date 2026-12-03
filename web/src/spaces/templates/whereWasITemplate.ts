@@ -542,11 +542,10 @@ ${SPACE_KIT_HELPERS}
   // stopped, so a long list is covered over several polls. seen holds the walk in
   // progress, last the previous complete walk; a session in neither is not checked yet.
   var LIVE_PAGES_PER_POLL = 3;
-  // pending: the sessions waiting for the viewer's answer, kept current by Omnigent while live
-  // status is on (null until it first reports); stopPending ends that. Omnigent knows only the
-  // sessions it has loaded, so its report adds to the polls: a session leaving it may have been
-  // answered or only unloaded, so that reads the sessions again (repoll) rather than deciding.
-  var live = { on: false, timer: null, seen: dict(), last: dict(), cursor: null, polling: false, repoll: false, error: '', pending: null, stopPending: null };
+  // pending: the sessions Omnigent can show an answer UI for, kept current while live status is
+  // on (null until it first reports); stopPending ends that. It only decides where Answer shows:
+  // a session's status always comes from the polls.
+  var live = { on: false, timer: null, seen: dict(), last: dict(), cursor: null, polling: false, error: '', pending: null, stopPending: null };
   var renderQueued = false;
   var viewDirty = true;
   var previewSeeded = false;
@@ -1000,7 +999,6 @@ ${SPACE_KIT_HELPERS}
     live.walk = (live.walk || 0) + 1;
     if (live.stopPending) { live.stopPending(); live.stopPending = null; }
     live.pending = null;
-    live.repoll = false;
     if (on) {
       pollLive();
       live.timer = setInterval(pollLive, 20000);
@@ -1036,8 +1034,6 @@ ${SPACE_KIT_HELPERS}
         if (next && pages < LIVE_PAGES_PER_POLL) { read(next); return; }
         live.polling = false;
         schedule();
-        // A read asked for while this one ran starts now, so it reads after what asked for it.
-        if (live.repoll) { live.repoll = false; pollLive(); }
       }, function (error) {
         live.polling = false;
         if (walk !== live.walk) return;
@@ -1049,27 +1045,18 @@ ${SPACE_KIT_HELPERS}
       });
     })(live.cursor);
   }
-  // Which sessions wait for the viewer's answer, as Omnigent reports them the moment that changes
-  // (an answer given here, in the session or in the Inbox), between the slower polls.
+  // Which sessions Omnigent can show an answer UI for, as it reports them the moment that changes.
   function watchPendingInput() {
     if (!client.sessions.onPendingInputChange) return;
     live.stopPending = client.sessions.onPendingInputChange(function (items) {
       var pending = dict();
       (items || []).forEach(function (item) { if (item && typeof item.sessionId === 'string') pending[item.sessionId] = item; });
-      var left = Object.keys(live.pending || {}).some(function (sessionId) { return !owns(pending, sessionId); });
       live.pending = pending;
       schedule();
-      if (left) repollLive();
     }, function () {
-      // Without it, the polls still say which sessions need input. The handle stays, so turning
-      // live status off still removes the listener.
+      // Without it there is no Answer; the polls still give each session's status. The handle
+      // stays, so turning live status off still removes the listener.
     });
-  }
-  // Reads the sessions again now, or as soon as the read in flight ends.
-  function repollLive() {
-    if (!live.on) return;
-    if (live.polling) { live.repoll = true; return; }
-    pollLive();
   }
   // What the live poll last saw of a session, with when, or null when it hasn't seen it.
   function liveSeen(sessionId) {
@@ -1082,7 +1069,6 @@ ${SPACE_KIT_HELPERS}
   // and the poll hasn't reached it, and the scan's saved status with live status off.
   function liveState(sessionId, captured) {
     if (!live.on) return captured || '';
-    if (live.pending && owns(live.pending, sessionId)) return 'needs_input';
     var seen = liveSeen(sessionId);
     if (!seen) return 'unchecked';
     var session = seen.session;
@@ -1288,9 +1274,7 @@ ${SPACE_KIT_HELPERS}
     // Only for a session Omnigent reports waiting: it shows the answer UI of those alone.
     if (preview || !live.pending || !owns(live.pending, sessionId) || !client.sessions.showPendingInput) return document.createDocumentFragment();
     return el('button', { type: 'button', class: 'link-button answer', text: 'Answer', on: { click: function (event) {
-      client.sessions.showPendingInput(sessionId, { anchor: event.currentTarget }).then(function (result) {
-        // Confirmed answered: a read that ran before the server recorded it may still say waiting.
-        if (result && result.answered) repollLive();
+      client.sessions.showPendingInput(sessionId, { anchor: event.currentTarget }).then(function () {
         schedule();
       }, function (error) {
         notice('Could not show what it asks: ' + message(error), 'error');
@@ -1315,7 +1299,7 @@ ${SPACE_KIT_HELPERS}
         el('span', { text: session.title || 'Untitled session' }),
       ]),
       meta.length ? el('div', { class: 'session-meta', text: meta.join(' · ') }) : null,
-      state === 'needs_input' ? answerButton(session.id) : null,
+      answerButton(session.id),
       session.outcome ? el('div', { class: 'session-meta', text: session.outcome }) : null,
       steps.length ? el('div', { class: 'steps-bar', 'aria-hidden': 'true' }, steps.map(function (step) { return el('i', { 'data-s': step.status, title: step.step + ': ' + step.status }); })) : null,
     ]);

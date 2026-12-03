@@ -4,9 +4,9 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type RefObject,
-  type SyntheticEvent,
 } from "react";
 import { XIcon } from "lucide-react";
 
@@ -19,20 +19,24 @@ import { spaceComposerPosition, type SpaceSelectionRect } from "@/lib/spaceCompo
 import { cn } from "@/lib/utils";
 
 const WIDTH = 480;
-// The cards take no input for this long after they appear or move: the space chooses where the
-// popover opens, so it could place an answer under a click the viewer meant for the space.
+// The space chooses where the popover opens, so it could place an answer under a click the viewer
+// meant for the space. A pointer press reaches a control only when the popover hasn't changed for
+// this long: no DOM change, resize or move since it was armed.
 export const SPACE_PENDING_INPUT_ARM_DELAY_MS = 600;
+
+// What a press can activate inside the cards.
+const CONTROLS =
+  'button, a, label, input, select, textarea, [role="button"], [role="radio"], [role="checkbox"], [role="option"]';
+
+function controlOf(target: EventTarget | null): Element | null {
+  return target instanceof Element ? target.closest(CONTROLS) : null;
+}
 
 // Menus and dialogs a card opens render outside the popover; a click there stays in it.
 const CARD_LAYERS =
   '[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"], [role="dialog"]';
 
-/**
- * A session's own answer UI, the Inbox's cards for its waiting prompts, over a space beside the
- * element the space named (a sheet along the bottom on a phone). Omnigent takes the answer here,
- * the same way the Inbox does, so the session, the Inbox and the space update together.
- * Escape, a click elsewhere, going back into the space or the close button closes it.
- */
+/** Host-owned approval UI for a space's pending session, beside the element the space named. */
 export function SpacePendingInputPopover({
   title,
   items,
@@ -59,6 +63,7 @@ export function SpacePendingInputPopover({
   const isMobile = useIsMobileViewport();
   const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
   const frameRef = useRef<HTMLDivElement>(null);
+  const cardsRef = useRef<HTMLDivElement>(null);
   const [area, setArea] = useState({ width: 0, height: 0 });
   const [size, setSize] = useState({ width: WIDTH, height: 0 });
   const onCloseRef = useRef(onClose);
@@ -107,48 +112,81 @@ export function SpacePendingInputPopover({
   }, []);
 
   const position = spaceComposerPosition(area, anchor, size);
-  // Anything that can put a different control under the pointer starts the delay again: the
-  // popover moving or resizing (a sheet grows upward), or its cards appearing or changing.
-  const arming = [
-    isMobile ? "sheet" : `${position.left},${position.top}`,
-    `${size.width}x${size.height}`,
-    ...items.map(
-      (item) =>
-        `${item.elicitation.elicitationId}@${item.elicitation.nativeDelivery?.attempt ?? ""}`,
-    ),
-  ].join("|");
-  // The delay needs a quiet interval: a press it holds starts it over, so clicking on and on
-  // (as a lure in the space might ask) never reaches a control.
+  // Arming: any change inside the popover (DOM, size or position) starts the quiet interval over.
+  const changedAtRef = useRef(Date.now());
   const armTimerRef = useRef<number | undefined>(undefined);
-  const holdOff = useCallback(() => {
+  const rearm = useCallback(() => {
+    changedAtRef.current = Date.now();
     setArmed(false);
     window.clearTimeout(armTimerRef.current);
     armTimerRef.current = window.setTimeout(() => setArmed(true), SPACE_PENDING_INPUT_ARM_DELAY_MS);
   }, []);
-  useEffect(() => {
-    holdOff();
-    return () => window.clearTimeout(armTimerRef.current);
-  }, [arming, holdOff]);
-  const holdUntilArmed = (event: SyntheticEvent) => {
-    if (armed) return;
+  const quiet = () => Date.now() - changedAtRef.current >= SPACE_PENDING_INPUT_ARM_DELAY_MS;
+  useLayoutEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return undefined;
+    // The cards' own armed marker is the one change that doesn't count.
+    const mutations =
+      typeof MutationObserver === "undefined"
+        ? null
+        : new MutationObserver((records) => {
+            if (
+              records.some(
+                (record) => record.type !== "attributes" || record.target !== cardsRef.current,
+              )
+            )
+              rearm();
+          });
+    mutations?.observe(frame, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+    });
+    const resizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(rearm);
+    resizes?.observe(frame);
+    return () => {
+      mutations?.disconnect();
+      resizes?.disconnect();
+      window.clearTimeout(armTimerRef.current);
+    };
+  }, [rearm]);
+  const placement = isMobile ? "sheet" : `${position.left},${position.top}`;
+  useLayoutEffect(rearm, [placement, rearm]);
+
+  // Activation: a pointer press counts only when both its pointerdown and pointerup land on the
+  // same control while the popover is quiet. Keyboard presses (a click with no pointer detail)
+  // count, since focus reaches the cards only by the viewer's own action.
+  const pressRef = useRef<{ control: Element; at: number; quiet: boolean } | null>(null);
+  const onPointerDown = (event: ReactPointerEvent) => {
+    const control = controlOf(event.target);
+    pressRef.current = control ? { control, at: Date.now(), quiet: quiet() } : null;
+    if (control && !pressRef.current?.quiet) event.preventDefault();
+  };
+  const onPointerUp = (event: ReactPointerEvent) => {
+    const press = pressRef.current;
+    if (!press) return;
+    press.quiet =
+      press.quiet &&
+      controlOf(event.target) === press.control &&
+      quiet() &&
+      changedAtRef.current <= press.at;
+    if (!press.quiet) event.preventDefault();
+  };
+  const onClick = (event: MouseEvent) => {
+    const press = pressRef.current;
+    pressRef.current = null;
+    if (event.detail === 0) return;
+    if (press?.quiet && controlOf(event.target) === press.control) return;
     event.preventDefault();
     event.stopPropagation();
-    holdOff();
-  };
-  // Keys that press a control; typing into a text field (which can resize the popover) goes on.
-  const holdKeysUntilArmed = (event: KeyboardEvent) => {
-    const target = event.target;
-    const typing =
-      target instanceof HTMLElement &&
-      (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "INPUT");
-    if (!typing && (event.key === "Enter" || event.key === " ")) holdUntilArmed(event);
   };
   return (
     <div
       ref={frameRef}
       role="dialog"
       tabIndex={-1}
-      // The shell's Cmd/Ctrl+Enter would answer the open chat's prompt, past the cards' delay.
+      // The shell's Cmd/Ctrl+Enter would answer the open chat's prompt while this is open.
       {...{ [OWNS_COMMAND_ENTER_ATTRIBUTE]: "" }}
       aria-label={`Answer ${title}`}
       data-testid="space-pending-input-popover"
@@ -189,15 +227,13 @@ export function SpacePendingInputPopover({
         </Button>
       </div>
       <div
+        ref={cardsRef}
         data-testid="space-pending-input-cards"
         data-armed={armed ? "" : undefined}
-        aria-busy={!armed}
-        onPointerDownCapture={holdUntilArmed}
-        onPointerUpCapture={holdUntilArmed}
-        onMouseDownCapture={holdUntilArmed}
-        onClickCapture={holdUntilArmed}
-        onKeyDownCapture={holdKeysUntilArmed}
-        className={cn("flex flex-col gap-3 p-3 transition-opacity", !armed && "opacity-60")}
+        onPointerDownCapture={onPointerDown}
+        onPointerUpCapture={onPointerUp}
+        onClickCapture={onClick}
+        className="flex flex-col gap-3 p-3"
       >
         {items.length === 0 ? (
           failed ? (

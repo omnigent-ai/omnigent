@@ -92,6 +92,12 @@ function renderPopover(list: InboxItem[], onClose = vi.fn(), failed = false) {
 }
 
 const armed = () => screen.getByTestId("space-pending-input-cards").hasAttribute("data-armed");
+/** A mouse press: down and up on `element`, then its click. */
+const press = (element: Element) => {
+  fireEvent.pointerDown(element);
+  fireEvent.pointerUp(element);
+  fireEvent.click(element, { detail: 1 });
+};
 const waitUntilArmed = () => waitFor(() => expect(armed()).toBe(true));
 
 beforeEach(() => {
@@ -117,17 +123,16 @@ describe("SpacePendingInputPopover", () => {
     expect(text.indexOf("Then prod?")).toBeGreaterThan(text.indexOf("Deploy to staging?"));
   });
 
-  it("takes no answer from a click right after it opens, then answers through the Inbox's path", async () => {
+  it("takes no answer from a press right after it opens, then answers through the Inbox's path", async () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
     const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
 
-    // The space placed it: a follow-up click the viewer meant for the space answers nothing.
-    fireEvent.pointerDown(approveButton);
-    fireEvent.click(approveButton);
+    // The space placed it: a follow-up press the viewer meant for the space answers nothing.
+    press(approveButton);
     expect(sessionsApi.approve).not.toHaveBeenCalled();
 
     await waitUntilArmed();
-    fireEvent.click(approveButton);
+    press(approveButton);
 
     await waitFor(() =>
       expect(sessionsApi.approve).toHaveBeenCalledWith(
@@ -165,58 +170,97 @@ describe("SpacePendingInputPopover", () => {
     }
   });
 
-  it("takes answers only after a quiet interval, so clicking on and on never reaches a control", async () => {
+  it("doesn't count a press that went down before it armed and came up after", async () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
     const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
-    const pause = (ms: number) =>
-      act(async () => {
-        await new Promise((resolve) => {
-          setTimeout(resolve, ms);
-        });
-      });
 
-    // Presses 200 ms apart, past the delay since it opened: each one starts the hold over.
-    for (const _press of [1, 2, 3, 4]) {
-      fireEvent.click(approveButton);
-      // eslint-disable-next-line no-await-in-loop -- presses are a fixed time apart
-      await pause(200);
+    fireEvent.pointerDown(approveButton);
+    await waitUntilArmed();
+    fireEvent.pointerUp(approveButton);
+    fireEvent.click(approveButton, { detail: 1 });
+
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+  });
+
+  it("re-arms on any change inside it: Next turning into Submit, a late card, a resize", async () => {
+    const question = (id: string) =>
+      collectInboxItems([
+        {
+          row: conversation(),
+          pendingElicitations: [
+            {
+              elicitation_id: id,
+              params: {
+                message: "Pick two",
+                mode: "form",
+                requested_schema: {},
+                ask_user_question: {
+                  questions: [
+                    {
+                      question: "Which framework?",
+                      options: [{ label: "React" }, { label: "Vue" }],
+                    },
+                    {
+                      question: "Which bundler?",
+                      options: [{ label: "Vite" }, { label: "esbuild" }],
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+      ]);
+    const resized: (() => void)[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          resized.push(callback);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    try {
+      // A late card: opened while the prompts load, armed, then the card arrives.
+      const { setItems } = renderPopover([]);
+      await waitUntilArmed();
+      setItems(question("eli_q"));
+      // The DOM change is seen as it settles.
+      await waitFor(() => expect(armed()).toBe(false));
+      await waitUntilArmed();
+
+      // Next turns into Submit in the same place: the change re-arms, so the second press
+      // (inside the quiet interval) submits nothing.
+      press(screen.getByTestId("ask-user-question-next"));
+      await waitFor(() =>
+        expect(screen.getByTestId("ask-user-question-submit")).toBeInTheDocument(),
+      );
+      press(screen.getByTestId("ask-user-question-submit"));
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
+
+      // A resize re-arms too.
+      await waitUntilArmed();
+      act(() => resized.forEach((callback) => callback()));
+      expect(armed()).toBe(false);
+      press(screen.getByTestId("ask-user-question-submit"));
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
     }
-    expect(armed()).toBe(false);
-    expect(sessionsApi.approve).not.toHaveBeenCalled();
-
-    await waitUntilArmed();
-    fireEvent.click(approveButton);
-    await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(1));
   });
 
-  it("holds Enter and Space on its controls until armed", async () => {
+  it("lets a keyboard press through: focus reaches its controls only by the viewer's own action", async () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
-    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
-
-    expect(fireEvent.keyDown(approveButton, { key: "Enter" })).toBe(false);
-    expect(fireEvent.keyDown(approveButton, { key: " " })).toBe(false);
-    await waitUntilArmed();
-    expect(fireEvent.keyDown(approveButton, { key: "Enter" })).toBe(true);
-  });
-
-  it("holds cards that arrive after it armed, on a phone too, before they take answers", async () => {
-    vi.mocked(viewport.useIsMobileViewport).mockReturnValue(true);
-    // Opened while the session's prompts are still loading.
-    const { setItems } = renderPopover([]);
-    await waitUntilArmed();
-
-    setItems(items(conversation(), ["eli_1", "Deploy to staging?"]));
-    expect(armed()).toBe(false);
-    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
-    fireEvent.click(approveButton);
+    // It takes focus itself, outside the cards: Enter there answers nothing.
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
     expect(sessionsApi.approve).not.toHaveBeenCalled();
 
-    await waitUntilArmed();
-    // A different prompt in its place starts the delay again.
-    setItems(items(conversation(), ["eli_2", "Deploy to prod?"]));
-    expect(armed()).toBe(false);
-    fireEvent.click(await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ }));
-    expect(sessionsApi.approve).not.toHaveBeenCalled();
+    // A keyboard click on a control the viewer moved focus to (no pointer detail) counts.
+    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
+    fireEvent.click(approveButton, { detail: 0 });
+    await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(1));
   });
 
   it("closes when focus goes back into the space's frame", async () => {
