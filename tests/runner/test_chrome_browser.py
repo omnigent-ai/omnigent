@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -17,6 +18,7 @@ from omnigent.runner.chrome_browser import (
     CdpConnection,
     ChromeBrowserError,
     ChromeBrowserSession,
+    TabOwnership,
     bridge_chrome_browser_to_websocket,
     browser_websocket_url,
     clamp_viewport,
@@ -28,6 +30,8 @@ from omnigent.runner.chrome_browser import (
     resolve_browser_websocket_url,
     validate_cdp_url,
 )
+from omnigent.runner.chrome_browser_state import read_state, update_state
+from tests._helpers.polling import poll_until_async
 
 _PAGE = {"targetId": "page-1", "type": "page", "title": "Home", "url": "https://example.com/"}
 _HISTORY = {
@@ -42,8 +46,11 @@ _HISTORY = {
 class _FakeChrome:
     """A DevTools transport that answers commands and lets a test emit events."""
 
-    def __init__(self, targets: list[dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self, targets: list[dict[str, Any]] | None = None, *, created_id: str = "created-1"
+    ) -> None:
         self.targets = [_PAGE] if targets is None else targets
+        self.created_id = created_id
         self.commands: list[dict[str, Any]] = []
         self.refused: set[str] = set()
         # Tabs that answer Target.attachToTarget the way a policy-blocked page does.
@@ -54,7 +61,7 @@ class _FakeChrome:
         if method == "Target.getTargets":
             return {"targetInfos": self.targets}
         if method == "Target.createTarget":
-            return {"targetId": "created-1"}
+            return {"targetId": self.created_id}
         if method == "Target.attachToTarget":
             return {"sessionId": "session-1"}
         if method == "Page.getFrameTree":
@@ -131,10 +138,12 @@ async def _settle() -> None:
 
 
 async def _start(
-    chrome: _FakeChrome, *, read_only: bool = False
+    chrome: _FakeChrome, *, read_only: bool = False, ownership: TabOwnership | None = None
 ) -> tuple[_FakeViewer, asyncio.Task[None]]:
     viewer = _FakeViewer()
-    session = ChromeBrowserSession(viewer, CdpConnection(chrome), read_only=read_only)
+    session = ChromeBrowserSession(
+        viewer, CdpConnection(chrome), read_only=read_only, ownership=ownership
+    )
     task = asyncio.create_task(session.run())
     await _settle()
     return viewer, task
@@ -604,3 +613,120 @@ async def test_bridge_closes_the_viewer_when_nothing_is_configured(
         WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
         "no Chrome browser is configured on this host",
     )
+
+
+_OTHER_PAGE = {
+    "targetId": "page-2",
+    "type": "page",
+    "title": "Docs",
+    "url": "https://example.org/",
+}
+
+
+async def _start_owned(
+    chrome: _FakeChrome, state_file: Path, session_id: str
+) -> tuple[_FakeViewer, asyncio.Task[None]]:
+    viewer, task = await _start(chrome, ownership=TabOwnership(session_id, state_file))
+    await poll_until_async(lambda: viewer.of_type("state"), timeout_s=5)
+    return viewer, task
+
+
+def _picker(viewer: _FakeViewer) -> list[str]:
+    return [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]]
+
+
+async def test_sessions_on_one_chrome_each_get_their_own_tab_and_picker(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    first_chrome = _FakeChrome(targets=[_PAGE])
+    first, first_task = await _start_owned(first_chrome, state_file, "session-a")
+    # The tab no session owned goes to the first session that attaches.
+    assert _attached_targets(first_chrome) == ["page-1"]
+
+    second_chrome = _FakeChrome(targets=[_PAGE], created_id="page-b")
+    second, second_task = await _start_owned(second_chrome, state_file, "session-b")
+    second_chrome.emit(
+        "Target.targetCreated",
+        {"targetInfo": {"targetId": "page-b", "type": "page", "url": "about:blank"}},
+        in_page=False,
+    )
+    await poll_until_async(lambda: _picker(second) == ["page-b"], timeout_s=5)
+
+    assert second_chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
+    assert _attached_targets(second_chrome) == ["page-b"]
+    assert _picker(first) == ["page-1"]
+    assert read_state(state_file).tabs == {"session-a": ["page-1"], "session-b": ["page-b"]}
+    # Another session's tab can't be picked.
+    second.say(type="select_tab", id="page-1")
+    await _settle()
+    assert _attached_targets(second_chrome) == ["page-b"]
+    await _finish(first, first_task)
+    await _finish(second, second_task)
+
+
+async def test_a_pop_up_belongs_to_the_session_whose_tab_opened_it(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-b": ["page-2"]}))
+    owner_chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+    owner, owner_task = await _start_owned(owner_chrome, state_file, "session-a")
+    other_chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+    other, other_task = await _start_owned(other_chrome, state_file, "session-b")
+    pop_up = {
+        "targetId": "pop-up",
+        "type": "page",
+        "title": "Sign in",
+        "url": "https://example.com/sign-in",
+        "openerId": "page-1",
+    }
+
+    # Both sessions' bridges see Chrome announce it; only the opener's takes it.
+    other_chrome.emit("Target.targetCreated", {"targetInfo": pop_up}, in_page=False)
+    owner_chrome.emit("Target.targetCreated", {"targetInfo": pop_up}, in_page=False)
+    await poll_until_async(lambda: _picker(owner) == ["page-1", "pop-up"], timeout_s=5)
+
+    await _settle()
+    assert _picker(other) == ["page-2"]
+    assert read_state(state_file).tabs == {
+        "session-a": ["page-1", "pop-up"],
+        "session-b": ["page-2"],
+    }
+
+    owner_chrome.emit("Target.targetDestroyed", {"targetId": "pop-up"}, in_page=False)
+    await poll_until_async(
+        lambda: read_state(state_file).tabs["session-a"] == ["page-1"], timeout_s=5
+    )
+    await _finish(owner, owner_task)
+    await _finish(other, other_task)
+
+
+async def test_a_pop_up_opened_while_no_viewer_watched_still_follows_its_opener(
+    tmp_path: Path,
+) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
+    pop_up = {**_OTHER_PAGE, "openerId": "page-1"}
+
+    viewer, task = await _start_owned(_FakeChrome(targets=[_PAGE, pop_up]), state_file, "b")
+
+    assert read_state(state_file).tabs == {"session-a": ["page-1", "page-2"], "b": ["created-1"]}
+    await _finish(viewer, task)
+
+
+async def test_a_session_s_tabs_from_an_earlier_chrome_are_dropped(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["gone"]}))
+    chrome = _FakeChrome(targets=[])
+
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+
+    assert read_state(state_file).tabs == {"session-a": ["created-1"]}
+    assert _attached_targets(chrome) == ["created-1"]
+    await _finish(viewer, task)
+
+
+async def test_without_a_state_file_every_tab_is_shown(tmp_path: Path) -> None:
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+    viewer, task = await _start(chrome)
+
+    assert _picker(viewer) == ["page-1", "page-2"]
+    assert not list(tmp_path.iterdir())
+    await _finish(viewer, task)

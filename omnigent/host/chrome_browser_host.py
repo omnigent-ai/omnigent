@@ -1,0 +1,572 @@
+"""A Chrome the host launches and owns for the Chrome browser tab.
+
+Opt in with ``host.chrome_browser: host`` in ``config.yaml`` or
+``omnigent host --chrome-browser``. The host then runs one headless Chrome
+with its own profile under ``<data_dir>/chrome-browser/profile``, on a
+loopback port chosen once and kept in ``state.json``, so the address runners
+are given stays valid across every restart. Each session works in its own
+tabs (see :mod:`omnigent.runner.chrome_browser`).
+
+:class:`ChromeBrowserHost` is the only code that starts or stops that Chrome.
+In ``running`` mode it restarts Chrome with back-off when it exits; profile
+setup calls :meth:`ChromeBrowserHost.hold_for_setup` to stop it and take the
+profile, and :meth:`ChromeBrowserHost.release_from_setup` to hand it back.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import enum
+import logging
+import os
+import shutil
+import socket
+import sys
+import time
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from pathlib import Path
+from typing import Final
+
+import httpx
+import psutil
+import yaml
+
+from omnigent.runner.chrome_browser import CHROME_BROWSER_CDP_URL_ENV
+from omnigent.runner.chrome_browser_state import (
+    CHROME_BROWSER_STATE_FILE_ENV,
+    ChromeBrowserState,
+    chrome_browser_dir,
+    state_file_path,
+    update_state,
+)
+
+_logger = logging.getLogger(__name__)
+
+# Value of the ``host.chrome_browser`` setting that turns host-owned Chrome on.
+CHROME_BROWSER_SETTING_HOST: Final[str] = "host"
+CHROME_BROWSER_BINARY_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_BINARY"
+
+_LOOPBACK: Final[str] = "127.0.0.1"
+_STARTUP_TIMEOUT_S: Final[float] = 45.0
+_STARTUP_POLL_S: Final[float] = 0.15
+_STOP_GRACE_S: Final[float] = 3.0
+_PROBE_TIMEOUT_S: Final[float] = 2.0
+_RESTART_BACKOFF_S: Final[tuple[float, ...]] = (1.0, 2.0, 5.0, 15.0, 30.0, 60.0)
+# A Chrome that ran this long before exiting restarts from the shortest delay.
+_STABLE_RUN_S: Final[float] = 60.0
+_LOG_TAIL_CHARS: Final[int] = 600
+_WINDOW_SIZE: Final[str] = "1280,800"
+# Files Chrome keeps in the user-data folder while a process holds the profile.
+_SINGLETON_FILES: Final[tuple[str, ...]] = ("SingletonLock", "SingletonSocket", "SingletonCookie")
+
+_MAC_CHROME_PATHS: Final[tuple[str, ...]] = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+)
+_CHROME_COMMANDS: Final[tuple[str, ...]] = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+)
+
+
+class ChromeBrowserMode(enum.Enum):
+    """Who may run the host's Chrome right now."""
+
+    # The host keeps headless Chrome running and restarts it when it exits.
+    RUNNING = "running"
+    # Profile setup has the profile; the host leaves Chrome stopped.
+    HELD_FOR_SETUP = "held_for_setup"
+    STOPPED = "stopped"
+
+
+class ChromeLaunchError(Exception):
+    """Chrome could not be started; the message is shown in the tab."""
+
+
+def chrome_browser_enabled(config_path: Path) -> bool:
+    """Whether ``host.chrome_browser`` in *config_path* is ``host``."""
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            config = yaml.safe_load(handle) or {}
+    except (OSError, yaml.YAMLError):
+        return False
+    host_section = config.get("host") if isinstance(config, dict) else None
+    if not isinstance(host_section, dict):
+        return False
+    return host_section.get("chrome_browser") == CHROME_BROWSER_SETTING_HOST
+
+
+def find_chrome_binary(environ: Mapping[str, str] | None = None) -> str | None:
+    """Return the Chrome to launch: the configured binary, else an installed one."""
+    env = os.environ if environ is None else environ
+    override = env.get(CHROME_BROWSER_BINARY_ENV, "").strip()
+    if override:
+        return override if Path(override).is_file() else shutil.which(override)
+    for command in _CHROME_COMMANDS:
+        found = shutil.which(command)
+        if found:
+            return found
+    return next((path for path in _MAC_CHROME_PATHS if Path(path).is_file()), None)
+
+
+def chrome_command(
+    binary: str,
+    *,
+    port: int,
+    profile_dir: Path,
+    profile_directory: str | None,
+) -> list[str]:
+    """Return the command line for the host's headless Chrome."""
+    command = [
+        binary,
+        "--headless=new",
+        f"--remote-debugging-port={port}",
+        f"--remote-debugging-address={_LOOPBACK}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--mute-audio",
+        f"--window-size={_WINDOW_SIZE}",
+    ]
+    if profile_directory:
+        command.append(f"--profile-directory={profile_directory}")
+    # about:blank, not the New Tab page, which a managed extension may own.
+    command.append("about:blank")
+    return command
+
+
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind((_LOOPBACK, 0))
+        return int(probe.getsockname()[1])
+
+
+def _port_is_free(port: int) -> bool:
+    """Whether Chrome could listen on *port*, which nothing else listens on."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        # As Chrome does, so connections a crashed Chrome left closing don't count.
+        if sys.platform != "win32":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((_LOOPBACK, port))
+            probe.listen()
+        except OSError:
+            return False
+    return True
+
+
+def _owns_profile(process: psutil.Process, profile_dir: Path) -> bool:
+    """Whether *process* is a Chrome started on exactly *profile_dir*."""
+    try:
+        return f"--user-data-dir={profile_dir}" in process.cmdline()
+    except (psutil.Error, OSError):
+        return False
+
+
+def _terminate_tree(process: psutil.Process) -> None:
+    """Stop *process* and its children, waiting for them to exit."""
+    try:
+        processes = [process, *process.children(recursive=True)]
+    except psutil.Error:
+        processes = [process]
+    for each in processes:
+        with contextlib.suppress(psutil.Error):
+            each.terminate()
+    _gone, alive = psutil.wait_procs(processes, timeout=_STOP_GRACE_S)
+    for each in alive:
+        with contextlib.suppress(psutil.Error):
+            each.kill()
+    psutil.wait_procs(alive, timeout=_STOP_GRACE_S)
+
+
+def _lock_pid(profile_dir: Path) -> int | None:
+    """Return the pid in Chrome's ``SingletonLock`` link (``<host>-<pid>``)."""
+    try:
+        target = os.readlink(profile_dir / "SingletonLock")
+    except OSError:
+        return None
+    _, _, pid = target.rpartition("-")
+    return int(pid) if pid.isdigit() else None
+
+
+def _read_pid(pid_file: Path) -> int | None:
+    try:
+        text = pid_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def _log_tail(log_file: Path) -> str:
+    try:
+        tail = log_file.read_text(encoding="utf-8", errors="replace").strip()[-_LOG_TAIL_CHARS:]
+    except OSError:
+        return ""
+    return f"\n{tail}" if tail else ""
+
+
+def configure_chrome_browser_host(
+    data_dir: Path,
+    *,
+    config_path: Path,
+    requested: bool,
+    environ: MutableMapping[str, str] | None = None,
+) -> ChromeBrowserHost | None:
+    """
+    Return the host's Chrome when it is turned on, with runner variables set.
+
+    Host-owned Chrome is on when *requested* (``--chrome-browser``) or the host
+    setting says so. A DevTools address the user set themselves means they
+    bring their own Chrome, which turns host-owned Chrome off.
+
+    :param data_dir: The host's data folder, e.g. ``~/.omnigent``.
+    :param config_path: The host's ``config.yaml``.
+    :param requested: Whether ``--chrome-browser`` was passed.
+    :param environ: The environment runners inherit; ``os.environ`` by default.
+    """
+    env = os.environ if environ is None else environ
+    if not (requested or chrome_browser_enabled(config_path)):
+        return None
+    if env.get(CHROME_BROWSER_CDP_URL_ENV, "").strip():
+        _logger.info(
+            "%s is set, so the host uses that Chrome instead of starting its own",
+            CHROME_BROWSER_CDP_URL_ENV,
+        )
+        return None
+    host = ChromeBrowserHost(data_dir)
+    host.prepare()
+    env.update(host.runner_env())
+    return host
+
+
+class ChromeBrowserHost:
+    """Owns the host's Chrome: launch, supervise, hold for setup, stop."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        binary: str | None = None,
+        command_builder: Callable[..., Sequence[str]] = chrome_command,
+        backoff_s: Sequence[float] = _RESTART_BACKOFF_S,
+        startup_timeout_s: float = _STARTUP_TIMEOUT_S,
+    ) -> None:
+        """
+        :param data_dir: The host's data folder, e.g. ``~/.omnigent``.
+        :param binary: Chrome to run; found with :func:`find_chrome_binary` when None.
+        :param command_builder: Builds the command line; tests swap in a fake Chrome.
+        :param backoff_s: Delays between restarts after Chrome exits.
+        :param startup_timeout_s: How long Chrome may take to open its port.
+        """
+        self._root = chrome_browser_dir(data_dir)
+        self._profile_dir = self._root / "profile"
+        self._pid_file = self._root / "chrome.pid"
+        self._log_file = self._root / "chrome.log"
+        self._state_file = state_file_path(data_dir)
+        self._binary = binary
+        self._command_builder = command_builder
+        self._backoff_s = tuple(backoff_s) or _RESTART_BACKOFF_S
+        self._startup_timeout_s = startup_timeout_s
+        self._port: int | None = None
+        self._mode = ChromeBrowserMode.STOPPED
+        self._mode_changed = asyncio.Event()
+        self._process: asyncio.subprocess.Process | None = None
+        self._supervisor: asyncio.Task[None] | None = None
+        # Serializes launching and stopping the process.
+        self._process_lock = asyncio.Lock()
+        self._launched = asyncio.Event()
+        self._ready_pid: int | None = None
+
+    @property
+    def mode(self) -> ChromeBrowserMode:
+        return self._mode
+
+    @property
+    def state_file(self) -> Path:
+        return self._state_file
+
+    @property
+    def profile_dir(self) -> Path:
+        return self._profile_dir
+
+    @property
+    def port(self) -> int:
+        if self._port is None:
+            raise RuntimeError("ChromeBrowserHost.start() has not run")
+        return self._port
+
+    @property
+    def cdp_url(self) -> str:
+        """The DevTools address runners attach to; the same for every launch."""
+        return f"http://{_LOOPBACK}:{self.port}"
+
+    @property
+    def pid(self) -> int | None:
+        """The pid of a Chrome that has started and is still running."""
+        process = self._process
+        if process is None or process.returncode is not None or process.pid != self._ready_pid:
+            return None
+        return process.pid
+
+    def runner_env(self) -> dict[str, str]:
+        """Variables that point a runner at this Chrome and its state file."""
+        return {
+            CHROME_BROWSER_CDP_URL_ENV: self.cdp_url,
+            CHROME_BROWSER_STATE_FILE_ENV: str(self._state_file),
+        }
+
+    def prepare(self) -> None:
+        """Create the ``0700`` profile folder and choose the port, once per host."""
+        if self._port is not None:
+            return
+        self._profile_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self._root, 0o700)
+        os.chmod(self._profile_dir, 0o700)
+        chosen: list[int] = []
+
+        def ensure_port(state: ChromeBrowserState) -> None:
+            if state.port is None:
+                state.port = _free_loopback_port()
+            chosen.append(state.port)
+
+        update_state(self._state_file, ensure_port)
+        self._port = chosen[0]
+
+    async def start(self) -> None:
+        """Keep Chrome running in the background, preparing first if needed."""
+        if self._supervisor is not None:
+            return
+        await asyncio.to_thread(self.prepare)
+        self._set_mode(ChromeBrowserMode.RUNNING)
+        self._supervisor = asyncio.create_task(self._supervise(), name="chrome-browser-host")
+
+    async def wait_until_launched(self, timeout: float) -> bool:
+        """Wait for the first successful launch; for callers that need Chrome up."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._launched.wait(), timeout=timeout)
+        return self._launched.is_set()
+
+    async def stop(self) -> None:
+        """Stop Chrome and its supervisor; used when the host stops."""
+        self._set_mode(ChromeBrowserMode.STOPPED)
+        supervisor, self._supervisor = self._supervisor, None
+        if supervisor is not None:
+            supervisor.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await supervisor
+        await self._stop_process()
+
+    async def hold_for_setup(self) -> None:
+        """Stop Chrome and keep it stopped, so setup can use the profile.
+
+        Returns once Chrome has exited and released its profile lock.
+
+        :raises RuntimeError: If Chrome is already held or the host is stopping.
+        """
+        if self._mode is not ChromeBrowserMode.RUNNING:
+            raise RuntimeError(f"Chrome browser is {self._mode.value}, not running")
+        self._set_mode(ChromeBrowserMode.HELD_FOR_SETUP)
+        await self._stop_process()
+
+    async def release_from_setup(self) -> None:
+        """Hand the profile back; the host relaunches headless Chrome on the same port."""
+        if self._mode is ChromeBrowserMode.HELD_FOR_SETUP:
+            self._set_mode(ChromeBrowserMode.RUNNING)
+
+    async def close_session_tabs(self, session_id: str) -> None:
+        """Close the tabs *session_id* owns and drop its record."""
+        removed: list[str] = []
+
+        def drop(state: ChromeBrowserState) -> None:
+            removed.extend(state.tabs.pop(session_id, []))
+
+        await asyncio.to_thread(update_state, self._state_file, drop)
+        if not removed or self._port is None:
+            return
+        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT_S, trust_env=False) as client:
+            for target_id in removed:
+                with contextlib.suppress(httpx.HTTPError):
+                    await client.get(f"{self.cdp_url}/json/close/{target_id}")
+
+    def _set_mode(self, mode: ChromeBrowserMode) -> None:
+        self._mode = mode
+        self._mode_changed.set()
+
+    async def _supervise(self) -> None:
+        failures = 0
+        while self._mode is not ChromeBrowserMode.STOPPED:
+            if self._mode is not ChromeBrowserMode.RUNNING:
+                await self._wait_for_mode_change()
+                continue
+            started = time.monotonic()
+            try:
+                process = await self._launch()
+            except ChromeLaunchError as exc:
+                _logger.error("Chrome browser could not start: %s", exc)
+                await asyncio.to_thread(self._record_launch_error, str(exc))
+                process = None
+            except Exception as exc:
+                _logger.exception("Chrome browser could not start")
+                await asyncio.to_thread(
+                    self._record_launch_error, f"Chrome could not start: {exc}"
+                )
+                process = None
+            if process is not None:
+                self._launched.set()
+                returncode = await self._wait_for_exit_or_mode_change(process)
+                if returncode is None or self._mode is not ChromeBrowserMode.RUNNING:
+                    continue
+                _logger.warning("Chrome browser exited with code %s", returncode)
+                if time.monotonic() - started >= _STABLE_RUN_S:
+                    failures = 0
+            delay = self._backoff_s[min(failures, len(self._backoff_s) - 1)]
+            failures += 1
+            _logger.info("Restarting Chrome browser in %.0fs", delay)
+            await self._wait_for_mode_change(timeout=delay)
+
+    async def _wait_for_mode_change(self, timeout: float | None = None) -> None:
+        self._mode_changed.clear()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._mode_changed.wait(), timeout=timeout)
+
+    async def _wait_for_exit_or_mode_change(
+        self, process: asyncio.subprocess.Process
+    ) -> int | None:
+        """Return Chrome's exit code, or None when the mode changed first."""
+        while True:
+            self._mode_changed.clear()
+            exited = asyncio.ensure_future(process.wait())
+            mode_changed = asyncio.ensure_future(self._mode_changed.wait())
+            try:
+                await asyncio.wait({exited, mode_changed}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                mode_changed.cancel()
+                if not exited.done():
+                    exited.cancel()
+            if exited.done():
+                return exited.result()
+            if self._mode is not ChromeBrowserMode.RUNNING:
+                return None
+
+    async def _launch(self) -> asyncio.subprocess.Process:
+        async with self._process_lock:
+            await asyncio.to_thread(self._stop_leftover)
+            port = self.port
+            if not await asyncio.to_thread(_port_is_free, port):
+                raise ChromeLaunchError(
+                    f"Port {port} on {_LOOPBACK} is in use by another program, so the host "
+                    'can\'t start its Chrome there. Stop that program, or remove "port" '
+                    f"from {self._state_file} and restart the host to pick a new port."
+                )
+            binary = self._binary or find_chrome_binary()
+            if binary is None:
+                raise ChromeLaunchError(
+                    "Google Chrome is not installed on this host. Install it, or set "
+                    f"{CHROME_BROWSER_BINARY_ENV} to a Chrome or Chromium binary."
+                )
+            state = await asyncio.to_thread(self._forget_tabs)
+            command = list(
+                self._command_builder(
+                    binary,
+                    port=port,
+                    profile_dir=self._profile_dir,
+                    profile_directory=state.profile_directory,
+                )
+            )
+            with open(self._log_file, "ab") as log:
+                process = await asyncio.create_subprocess_exec(
+                    *command,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=log,
+                    # Its own group, so a Ctrl-C to the host doesn't kill it mid-stop.
+                    start_new_session=sys.platform != "win32",
+                )
+            self._process = process
+            await asyncio.to_thread(self._pid_file.write_text, str(process.pid), "utf-8")
+            try:
+                await self._wait_until_answering(process, port)
+            except BaseException:
+                await self._terminate(process)
+                raise
+            await asyncio.to_thread(self._record_launched)
+            self._ready_pid = process.pid
+            _logger.info("Chrome browser started (pid %s) on %s", process.pid, self.cdp_url)
+            return process
+
+    async def _wait_until_answering(self, process: asyncio.subprocess.Process, port: int) -> None:
+        deadline = time.monotonic() + self._startup_timeout_s
+        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT_S, trust_env=False) as client:
+            while time.monotonic() < deadline:
+                if process.returncode is not None:
+                    raise ChromeLaunchError(
+                        f"Chrome exited during startup (code {process.returncode})."
+                        f"{_log_tail(self._log_file)}"
+                    )
+                with contextlib.suppress(httpx.HTTPError):
+                    response = await client.get(f"http://{_LOOPBACK}:{port}/json/version")
+                    if response.is_success:
+                        return
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(process.wait(), timeout=_STARTUP_POLL_S)
+        raise ChromeLaunchError(
+            f"Chrome did not open its debugging port within {self._startup_timeout_s:.0f}s."
+            f"{_log_tail(self._log_file)}"
+        )
+
+    def _forget_tabs(self) -> ChromeBrowserState:
+        # Tab ids belong to one Chrome process; the next one starts with none.
+        return update_state(self._state_file, lambda state: setattr(state, "tabs", {}))
+
+    def _record_launched(self) -> None:
+        def launched(state: ChromeBrowserState) -> None:
+            state.port = self.port
+            state.launch_error = None
+
+        update_state(self._state_file, launched)
+
+    def _record_launch_error(self, message: str) -> None:
+        update_state(self._state_file, lambda state: setattr(state, "launch_error", message))
+
+    async def _stop_process(self) -> None:
+        async with self._process_lock:
+            process, self._process = self._process, None
+            if process is not None:
+                await self._terminate(process)
+            await asyncio.to_thread(self._pid_file.unlink, missing_ok=True)
+
+    async def _terminate(self, process: asyncio.subprocess.Process) -> None:
+        if process.returncode is None:
+            with contextlib.suppress(psutil.Error):
+                await asyncio.to_thread(_terminate_tree, psutil.Process(process.pid))
+        # Reap it, so the profile lock is released before anything relaunches.
+        with contextlib.suppress(ProcessLookupError):
+            await process.wait()
+
+    def _stop_leftover(self) -> None:
+        """Stop a Chrome a previous host left on our profile, and clear a stale lock."""
+        for pid in {_read_pid(self._pid_file), _lock_pid(self._profile_dir)}:
+            if pid is None or (self._process is not None and pid == self._process.pid):
+                continue
+            try:
+                process = psutil.Process(pid)
+            except psutil.Error:
+                continue
+            if _owns_profile(process, self._profile_dir):
+                _logger.info("Stopping a leftover Chrome browser (pid %s)", pid)
+                _terminate_tree(process)
+        self._pid_file.unlink(missing_ok=True)
+        lock_pid = _lock_pid(self._profile_dir)
+        if lock_pid is not None and not self._lock_holder_alive(lock_pid):
+            for name in _SINGLETON_FILES:
+                with contextlib.suppress(OSError):
+                    (self._profile_dir / name).unlink()
+
+    def _lock_holder_alive(self, pid: int) -> bool:
+        try:
+            return _owns_profile(psutil.Process(pid), self._profile_dir)
+        except psutil.Error:
+            return False
