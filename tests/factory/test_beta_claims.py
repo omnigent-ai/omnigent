@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import pytest
@@ -14,6 +16,7 @@ from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import SqlProject, workspace_scope
 from omnigent.db.utils import get_or_create_engine
+from omnigent.factory import background
 from omnigent.factory.beta import cleanup, kinds
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DocKind, HeldBy, Scope
@@ -420,24 +423,59 @@ def test_damaged_workspace_counters_do_not_stop_claim_renewals(
         assert _expiry(db_uri, "C0HELD", workspace) == day_of(clock.now) + CLAIM_TTL_DAYS
 
 
-@pytest.mark.parametrize("down", ["decrypt", "encrypt"])
+@pytest.mark.parametrize("down", [None, "decrypt", "encrypt", "create", "enter"])
 def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
-    db_uri: str, store: SqlAlchemyBetaFactoryStore, monkeypatch: pytest.MonkeyPatch, down: str
+    db_uri: str,
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    down: str | None,
 ) -> None:
-    """The walk moves past claims it can't open, so the next workspace's are still checked."""
+    """Claims use the background principal and workspace failures do not stop the walk."""
     cipher = _encrypted(monkeypatch)
-    gone = uuid.uuid4().hex
+    gone, live = uuid.uuid4().hex, uuid.uuid4().hex
+    principal: ContextVar[int | None] = ContextVar("claim_principal", default=None)
+    visited = []
+
+    @contextmanager
+    def scope(workspace: int) -> Any:
+        if workspace == 4 and down == "enter":
+            raise envelope.EnvelopeCipherUnavailableError("private principal details")
+        token = principal.set(workspace)
+        try:
+            yield
+        finally:
+            principal.reset(token)
+
+    def provider(workspace: int) -> Any:
+        visited.append(workspace)
+        if workspace == 4 and down == "create":
+            raise envelope.EnvelopeCipherUnavailableError("private principal details")
+        return scope(workspace)
+
+    monkeypatch.setattr(background, "_provider", provider)
     for workspace in (4, 9):
+        _live(db_uri, live, workspace=workspace)
         with workspace_scope(workspace):
             _link(store, gone, uuid.uuid4().hex, "C0GONE")
-    operation = getattr(cipher, down)
+            _link(store, live, uuid.uuid4().hex, "C0HELD")
+    original_expiry = day_of(clock.now) + CLAIM_TTL_DAYS
+    clock.now += 86_400
+    encrypt, decrypt = cipher.encrypt, cipher.decrypt
 
-    def closed_in_workspace_4(*args: Any) -> Any:
-        if beta_store.current_workspace_id() == 4:
+    def require_principal(operation: Any, name: str, *args: Any) -> Any:
+        workspace = beta_store.current_workspace_id()
+        if principal.get() != workspace or (workspace == 4 and down == name):
             raise RuntimeError("the key service is down")
         return operation(*args)
 
-    monkeypatch.setattr(cipher, down, closed_in_workspace_4)
+    monkeypatch.setattr(
+        cipher, "encrypt", lambda *args: require_principal(encrypt, "encrypt", *args)
+    )
+    monkeypatch.setattr(
+        cipher, "decrypt", lambda *args: require_principal(decrypt, "decrypt", *args)
+    )
     queue_states = []
     sweep_queue = store.sweep_queue
 
@@ -448,8 +486,16 @@ def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
 
     monkeypatch.setattr(store, "sweep_queue", queue_swept)
     _sweep(store)
-    assert _expiry(db_uri, "C0GONE", 4) is not None and _expiry(db_uri, "C0GONE", 9) is None
+    assert _expiry(db_uri, "C0GONE", 9) is None
+    assert (_expiry(db_uri, "C0GONE", 4) is not None) == (down is not None)
+    for workspace in (4, 9):
+        expected = original_expiry + (workspace == 9 or down is None)
+        assert _expiry(db_uri, "C0HELD", workspace) == expected
+    assert set(visited) == {4, 9} and principal.get() is None
     assert queue_states[-1]["queue_complete"] is True
+    if down in ("create", "enter"):
+        assert "Background principal unavailable in workspace 4" in caplog.text
+        assert "private principal details" not in caplog.text
 
 
 def test_the_sweep_opens_a_page_s_claims_and_their_holders_with_one_cipher_call_each(

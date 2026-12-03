@@ -13,7 +13,8 @@ from fastapi import FastAPI
 from omnigent.db import envelope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
-from omnigent.factory.beta import slack_link
+from omnigent.factory import background
+from omnigent.factory.beta import kinds, slack_link
 from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -21,7 +22,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.db.test_envelope import _XorCipher
-from tests.factory._beta_helpers import _cipher_down, _statements
+from tests.factory._beta_helpers import _cipher_down, _docs, _statements
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta import make as beta_make
 
@@ -64,6 +65,46 @@ def test_a_link_s_slack_ids_are_tidied_and_checked() -> None:
     ):
         with pytest.raises(OmnigentError):
             slack_link._cleaned(SlackLinkBody(**bad))
+
+
+@pytest.mark.asyncio
+async def test_a_same_project_link_conflict_returns_the_existing_link(
+    make: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _client, project, _ = await make("factory", opted_in=True, people=True)
+    store = app.state.factory.beta
+    existing = slack_link.link(
+        store, project, CHANNEL, team_id=None, channel_name="ops", actor=ALICE
+    )
+    before = {
+        scope: _docs(db_uri, scope, code)
+        for scope, code in (
+            (project, kinds.DOC_KINDS[slack_link.BINDING_KIND].code),
+            (WORKSPACE_SCOPE, kinds.DOC_KINDS[slack_link.CLAIM_KIND].code),
+        )
+    }
+    lookup = slack_link._link_for
+    calls = []
+
+    def missed_once(*args: Any) -> Any:
+        calls.append(args)
+        return None if len(calls) == 1 else lookup(*args)
+
+    monkeypatch.setattr(slack_link, "_link_for", missed_once)
+    assert (
+        slack_link.link(store, project, CHANNEL, team_id=None, channel_name="changed", actor=ALICE)
+        == existing
+    )
+    assert len(calls) == 2
+    assert {
+        scope: _docs(db_uri, scope, code)
+        for scope, code in (
+            (project, kinds.DOC_KINDS[slack_link.BINDING_KIND].code),
+            (WORKSPACE_SCOPE, kinds.DOC_KINDS[slack_link.CLAIM_KIND].code),
+        )
+    } == before
 
 
 @pytest.mark.asyncio
@@ -288,9 +329,16 @@ async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
     ("features", "opted_in"), [("", True), ("factory", False)], ids=["flag-off", "not-opted-in"]
 )
 async def test_gated_off_link_routes_run_no_beta_statement(
-    make: Any, db_uri: str, features: str, opted_in: bool
+    make: Any, db_uri: str, features: str, opted_in: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    entered = []
+    monkeypatch.setattr(background, "_provider", lambda workspace: entered.append(workspace))
     app, client, project, _ = await make(features, opted_in=opted_in, people=True)
+    if not features:
+        assert (
+            app.state.factory.start_beta_retention(enabled=app.state.factory_background_gate)
+            is None
+        )
     with _statements([get_or_create_engine(db_uri)]) as statements:
         responses = [
             await _link(client, project),
@@ -301,3 +349,4 @@ async def test_gated_off_link_routes_run_no_beta_statement(
     assert [response.status_code for response in responses] == [404] * 4
     assert not any("beta_factory_" in statement for statement in statements)
     assert "beta" not in app.state.factory._stores
+    assert entered == []

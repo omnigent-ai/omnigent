@@ -34,9 +34,8 @@ LEASE_SECONDS = 120
 #: A document key in hex, as the claim walk saves it.
 _HEX = re.compile("(?:[0-9a-f]{2})+")
 
-#: Enters a workspace for the claim walk, which opens that workspace's payloads. A
-#: deployment whose cipher needs more than the workspace id in scope replaces it.
-claim_scope: Callable[[int], AbstractContextManager[Any]] = workspace_scope
+#: Enters the workspace and its configured background principal for claim payload reads.
+claim_scope: Callable[[int], AbstractContextManager[Any]] = background_scope
 
 
 @dataclass(frozen=True)
@@ -317,8 +316,17 @@ def _sweep_claims(
                     continue
             if workspace is None:
                 break
-            with claim_scope(workspace):
-                run.batch(partial(_claims_page, store, state, name, workspace, key), state=state)
+            try:
+                with claim_scope(workspace):
+                    run.batch(
+                        partial(_claims_page, store, state, name, workspace, key), state=state
+                    )
+            except BackgroundScopeUnavailableError:
+                _logger.warning("Background principal unavailable in workspace %d", workspace)
+                state["claims_after"] = [name, workspace, None]
+                if run.renew(state) is None:
+                    return
+                run.pause()
             if run.stopped:
                 return
             key = state["claims_after"][2]
