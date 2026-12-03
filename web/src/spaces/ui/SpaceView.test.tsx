@@ -2,6 +2,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  type Space,
   createSpaceComment,
   getSpace,
   getSpaceContent,
@@ -26,7 +27,12 @@ let frameProps: SpaceFrameProps | null = null;
 vi.mock("@/spaces/host/SpaceFrame", () => ({
   SpaceFrame: (props: SpaceFrameProps) => {
     frameProps = props;
-    return <div data-testid="space-frame">{props.content.html}</div>;
+    return (
+      <div data-testid="space-frame">
+        {props.content.html}
+        <input aria-label="Frame input" />
+      </div>
+    );
   },
 }));
 
@@ -76,6 +82,41 @@ describe("a space beside a session", () => {
     // The button stays for a reload that did not bring the new version.
     fireEvent.click(screen.getByRole("button", { name: "Load new version" }));
     expect(onReload).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a page the viewer has used on screen when a newer version is published", async () => {
+    const onReload = vi.fn();
+    const view = (space: Space) => (
+      <SpaceView
+        space={space}
+        sessionId="conv_1"
+        onReloadSpace={onReload}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />
+    );
+    const { rerender } = renderWithSpaces(view(BOARD));
+    await screen.findByTestId("space-frame");
+    // Focus moving into the frame blurs the window; the page is then in use.
+    screen.getByLabelText("Frame input").focus();
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    act(() => frameProps?.onRevisionChanged());
+    expect(onReload).not.toHaveBeenCalled();
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+
+    // The space now names the newer version; the page keeps running the one on screen.
+    vi.mocked(getSpaceContent).mockClear();
+    rerender(view({ ...BOARD, published_revision: "rev-2" }));
+    expect(getSpaceContent).not.toHaveBeenCalled();
+    expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(onReload).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the previous version running while a newly published one loads", async () => {
