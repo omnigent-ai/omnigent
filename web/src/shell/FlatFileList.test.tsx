@@ -1,10 +1,10 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { copyTextMock } = vi.hoisted(() => ({ copyTextMock: vi.fn(() => Promise.resolve()) }));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { RunnerOfflineError } from "@/hooks/useWorkspaceChangedFiles";
+import { RunnerOfflineError, type WorkspaceChangedFile } from "@/hooks/useWorkspaceChangedFiles";
 import { ROW_STATUS_SLOT_CLASS } from "./fileStatusUtils";
 import { FlatFileList } from "./FlatFileList";
 
@@ -115,15 +115,16 @@ describe("FlatFileList status / download alignment", () => {
 });
 
 describe("FlatFileList line-change counter", () => {
-  it("renders +added and −removed when both counts are present", () => {
+  it("shows edit time in the recent sort and keeps size and change counts in the tooltip", async () => {
     renderList({
+      sort: "recent",
       files: [
         {
           path: "src/app.ts",
           name: "app.ts",
           status: "modified",
           bytes: 2048,
-          modified_at: null,
+          modified_at: Math.floor(Date.now() / 1000) - 240,
           lines_added: 12,
           lines_removed: 3,
         },
@@ -132,6 +133,15 @@ describe("FlatFileList line-change counter", () => {
 
     expect(screen.getByText("+12")).toBeInTheDocument();
     expect(screen.getByText("−3")).toBeInTheDocument();
+    expect(screen.getByText("4m")).toBeInTheDocument();
+    expect(screen.queryByText("2.0 KB")).not.toBeInTheDocument();
+
+    fireEvent.focus(screen.getByRole("button", { name: "src/app.ts" }));
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("src/app.ts");
+    expect(tooltip).toHaveTextContent("Modified");
+    expect(tooltip).toHaveTextContent("+12 −3");
+    expect(tooltip).toHaveTextContent("2.0 KB");
   });
 
   it("shows only −removed for a deleted file (added is 0)", () => {
@@ -220,5 +230,68 @@ describe("FlatFileList copy path", () => {
     fireEvent.click(button);
 
     expect(copyTextMock).toHaveBeenCalledWith("src/deep/app.ts");
+  });
+});
+
+describe("FlatFileList repository groups", () => {
+  const file = (path: string, repository_root?: string): WorkspaceChangedFile => ({
+    path,
+    name: path.split("/").at(-1)!,
+    repository_root,
+    status: "modified",
+    bytes: 10,
+    modified_at: null,
+    lines_added: 1,
+    lines_removed: 0,
+  });
+  const files = [file("web/src/app.ts", "web"), file("api/src/app.ts", "api"), file("notes.md")];
+
+  it("groups repositories in order and selects/copies duplicate names by full path", () => {
+    const onFileSelect = vi.fn();
+    renderList({ files, onFileSelect });
+    expect(screen.getAllByRole("group").map((group) => group.getAttribute("aria-label"))).toEqual([
+      "api",
+      "web",
+      "Other files",
+    ]);
+    for (const root of ["api", "web"]) {
+      const group = within(screen.getByRole("group", { name: root }));
+      expect(group.getByText("src")).toBeInTheDocument();
+      fireEvent.click(group.getByRole("button", { name: `${root}/src/app.ts` }));
+      expect(onFileSelect).toHaveBeenLastCalledWith(`${root}/src/app.ts`);
+      fireEvent.click(group.getByRole("button", { name: "Copy path: app.ts" }));
+      expect(copyTextMock).toHaveBeenLastCalledWith(`${root}/src/app.ts`);
+    }
+    const header = screen.getByRole("button", { name: "api, 1 changed files" });
+    fireEvent.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: "api/src/app.ts" })).toBeNull();
+    expect(screen.getByRole("button", { name: "web/src/app.ts" })).toBeInTheDocument();
+    fireEvent.click(header);
+    expect(screen.getByRole("button", { name: "api/src/app.ts" })).toBeInTheDocument();
+  });
+
+  it("keeps search and hidden-file filtering inside groups", () => {
+    const onShowHidden = vi.fn();
+    renderList({ files: [...files, file("api/.env", "api")], searchQuery: "api/", onShowHidden });
+    expect(screen.getAllByRole("group")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "api, 1 changed files" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "api/.env" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Click to show" }));
+    expect(onShowHidden).toHaveBeenCalledOnce();
+  });
+
+  it("shows hidden files when requested and leaves legacy rows flat", () => {
+    renderList({ files: [file(".env"), file("z.py")], showHidden: true });
+    expect(screen.queryByRole("group")).toBeNull();
+    expect(screen.getByRole("button", { name: ".env" })).toBeInTheDocument();
+  });
+
+  it("allows opening deleted files without offering a download", () => {
+    const onFileSelect = vi.fn();
+    renderList({ files: [{ ...file("api/gone.py", "api"), status: "deleted" }], onFileSelect });
+    fireEvent.click(screen.getByRole("button", { name: "api/gone.py" }));
+    expect(onFileSelect).toHaveBeenCalledWith("api/gone.py");
+    expect(screen.queryByRole("button", { name: /download/i })).toBeNull();
   });
 });

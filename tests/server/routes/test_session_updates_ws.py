@@ -25,7 +25,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import omnigent.server.routes.sessions as sessions_routes
-from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -328,6 +328,26 @@ def test_title_change_pushes_changed_frame(app: FastAPI, stores, fast_rescan: No
         assert items[s1]["title"] == "after"
 
 
+def test_share_change_pushes_owner_shared_flag(app: FastAPI, stores, fast_rescan: None) -> None:
+    """Granting and revoking another user reaches the owner's watched row on rescan,
+    with no other change to the session."""
+    permission_store = stores[2]
+    s1 = _seed_session(stores, owner=ALICE, title="mine")
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+        snapshot = _recv_until(ws, {"snapshot"})
+        assert snapshot["items"][0]["shared_with_others"] is False  # type: ignore[index]
+        permission_store.ensure_user(BOB)
+        permission_store.grant(BOB, s1, LEVEL_READ)
+        changed = _recv_until(ws, {"changed"})
+        assert changed["items"][0]["shared_with_others"] is True  # type: ignore[index]
+        permission_store.revoke(BOB, s1)
+        changed = _recv_until(ws, {"changed"})
+        assert changed["items"][0]["shared_with_others"] is False  # type: ignore[index]
+
+
 def test_cleared_field_pushes_explicit_null(app: FastAPI, stores, fast_rescan: None) -> None:
     """Clearing a previously-set nullable field (a runner unbind nulling
     ``runner_id``) pushes a ``changed`` frame that carries the key as an
@@ -612,6 +632,32 @@ def test_session_added_for_inaccessible_session_is_not_pushed(
             )
 
 
+def test_session_added_for_watched_session_pushes_access_changed(
+    app: FastAPI, stores, fast_rescan: None
+) -> None:
+    """A share of a session the client already watches pushes ``access_changed``.
+
+    Bob has Alice's session open (so it is watched) through read access, and
+    Alice then shares it with him directly at the same level. His row is
+    unchanged, so the interval diff emits nothing; without ``access_changed``
+    his Shared list would not learn the session now belongs there.
+    """
+    shared = _seed_session(stores, owner=ALICE, title="alice")
+    permission_store = stores[2]
+    permission_store.ensure_user(BOB)
+    permission_store.grant(BOB, shared, LEVEL_READ)
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": BOB}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [shared]}))
+        _recv_until(ws, {"snapshot"})
+        sessions_routes.user_session_stream.publish(
+            BOB, {"type": "session_added", "session_id": shared}
+        )
+        frame = _recv_until(ws, {"access_changed", "changed"})
+        assert frame == {"type": "access_changed", "ids": [shared]}
+
+
 def test_pin_label_collapses_to_canonical_key_on_the_wire(
     app: FastAPI, stores, fast_rescan: None
 ) -> None:
@@ -835,6 +881,68 @@ def test_runner_reported_pull_requests_are_stored_without_a_read(
     assert unlinked.status_code == 200, unlinked.text
     client.post(f"/v1/sessions/{sid}/events", json=event, headers=headers)
     assert client.get(f"/v1/sessions/{sid}/pull-requests", headers=headers).json()["data"] == []
+
+
+def test_pull_requests_a_side_chat_reports_are_linked_to_its_editable_sources(
+    app: FastAPI, stores, db_uri: str
+) -> None:
+    """A nested side chat's PR reaches each source it forked from, not one it only views."""
+    from omnigent.stores.conversation_store import (
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    conversation_store, _, permission_store = stores
+    root = _seed_session(stores, owner=ALICE, title="main chat")
+    permission_store.grant(BOB, root, LEVEL_READ)
+
+    def side_chat(source_id: str, owner: str) -> str:
+        child = conversation_store.create_conversation(
+            title="side chat",
+            agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+            labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: source_id},
+        )
+        permission_store.ensure_user(owner)
+        permission_store.grant(owner, child.id, LEVEL_OWNER)
+        return child.id
+
+    side = side_chat(root, ALICE)
+    nested = side_chat(side, ALICE)
+    viewer_side = side_chat(root, BOB)
+
+    def report(session_id: str, user: str, number: int) -> str:
+        url = f"https://github.com/example/one/pull/{number}"
+        entry = {
+            "url": url,
+            "provider": "github",
+            "host": "github.com",
+            "repository": "example/one",
+            "number": number,
+            "relationship": "created",
+            "first_seen_at": 1.0,
+            "last_seen_at": 1.0,
+        }
+        response = TestClient(app).post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "external_pull_requests", "data": {"prs": [entry]}},
+            headers={"X-Forwarded-Email": user},
+        )
+        assert response.status_code == 202, response.text
+        return url
+
+    def linked(session_id: str, user: str) -> list[str]:
+        response = TestClient(app).get(
+            f"/v1/sessions/{session_id}/pull-requests", headers={"X-Forwarded-Email": user}
+        )
+        return [pr["url"] for pr in response.json()["data"]]
+
+    opened = report(nested, ALICE, 7)
+    viewer_opened = report(viewer_side, BOB, 8)
+
+    assert linked(nested, ALICE) == [opened]
+    assert linked(side, ALICE) == [opened]
+    assert linked(root, ALICE) == [opened]
+    assert linked(viewer_side, BOB) == [viewer_opened]
 
 
 def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
