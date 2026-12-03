@@ -48,6 +48,21 @@ export interface LanePage {
   next_cursor: string | null;
 }
 
+function FactoryBoardPlaceholder({
+  children,
+  composer,
+}: {
+  children: ReactNode;
+  composer?: ReactNode;
+}) {
+  return (
+    <div className="relative flex min-h-0 min-w-0 flex-1">
+      {children}
+      {composer}
+    </div>
+  );
+}
+
 /** The ticket board for a Factory project; any other project keeps its sessions board. */
 export function FactoryProjectGate({
   projectName,
@@ -65,19 +80,23 @@ export function FactoryProjectGate({
   const { projectId, pending, error, retry } = useFactoryProject(projectName);
   if (pending) {
     return (
-      <div className="flex flex-1 justify-center py-10">
-        <Spinner className="size-5 text-muted-foreground" aria-label="Loading project" />
-      </div>
+      <FactoryBoardPlaceholder composer={composer}>
+        <div className="flex flex-1 justify-center py-10">
+          <Spinner className="size-5 text-muted-foreground" aria-label="Loading project" />
+        </div>
+      </FactoryBoardPlaceholder>
     );
   }
   if (error) {
     return (
-      <div role="alert" className="flex flex-1 flex-col items-center gap-3 p-6">
-        <p>Couldn’t load this project’s board.</p>
-        <Button variant="outline" size="sm" onClick={retry}>
-          Try again
-        </Button>
-      </div>
+      <FactoryBoardPlaceholder composer={composer}>
+        <div role="alert" className="flex flex-1 flex-col items-center gap-3 p-6">
+          <p>Couldn’t load this project’s board.</p>
+          <Button variant="outline" size="sm" onClick={retry}>
+            Try again
+          </Button>
+        </div>
+      </FactoryBoardPlaceholder>
     );
   }
   if (projectId === null) return sessionsBoard;
@@ -138,19 +157,23 @@ function FactoryProjectHome({
 
   if (settings.isPending) {
     return (
-      <div className="flex flex-1 justify-center py-10">
-        <Spinner className="size-5 text-muted-foreground" aria-label="Loading tickets" />
-      </div>
+      <FactoryBoardPlaceholder composer={composer}>
+        <div className="flex flex-1 justify-center py-10">
+          <Spinner className="size-5 text-muted-foreground" aria-label="Loading tickets" />
+        </div>
+      </FactoryBoardPlaceholder>
     );
   }
   if (settings.isError && settings.data === undefined) {
     return (
-      <div role="alert" className="flex flex-1 flex-col items-center gap-3 p-6">
-        <p className="text-muted-foreground">Couldn’t load this project’s board.</p>
-        <Button variant="outline" size="sm" onClick={() => void settings.refetch()}>
-          Try again
-        </Button>
-      </div>
+      <FactoryBoardPlaceholder composer={composer}>
+        <div role="alert" className="flex flex-1 flex-col items-center gap-3 p-6">
+          <p className="text-muted-foreground">Couldn’t load this project’s board.</p>
+          <Button variant="outline" size="sm" onClick={() => void settings.refetch()}>
+            Try again
+          </Button>
+        </div>
+      </FactoryBoardPlaceholder>
     );
   }
   const { stages } = settings.data.stages;
@@ -233,7 +256,13 @@ function FactoryTicketBoard({
             </p>
           )}
           {searchTerm !== "" && search.isError && (
-            <Button variant="outline" size="xs" onClick={() => void search.refetch()}>
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() =>
+                void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
+              }
+            >
               Try again
             </Button>
           )}
@@ -263,7 +292,7 @@ function FactoryTicketBoard({
               key={stage.id}
               stage={stage}
               countLabel={undefined}
-              overlayClearance={overlayClearance}
+              overlayClearance={search.hasNextPage ? undefined : overlayClearance}
             >
               {search.data !== undefined && (
                 <TicketCards
@@ -495,24 +524,28 @@ function NewTicketButton({ projectId }: { projectId: string }) {
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   const file = useMutation({
-    mutationFn: () => createTicket(projectId, { title: title.trim(), description }),
-    onSuccess: () => {
+    mutationFn: (draft: { title: string; description: string }) =>
+      createTicket(projectId, { title: draft.title.trim(), description: draft.description }),
+    onSuccess: (_ticket, draft) => {
       void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
+      setTitle((current) => (current === draft.title ? "" : current));
+      setDescription((current) => (current === draft.description ? "" : current));
     },
   });
   function submit(event: FormEvent) {
     event.preventDefault();
     if (!title.trim()) return;
-    file.mutate(undefined, {
-      onSuccess: (ticket) => {
-        setOpen(false);
-        setTitle("");
-        setDescription("");
-        const next = new URLSearchParams(searchParams);
-        next.set(PROJECT_PANEL_TICKET_PARAM, ticket.id);
-        replaceSearchParams(next);
+    file.mutate(
+      { title, description },
+      {
+        onSuccess: (ticket) => {
+          setOpen(false);
+          const next = new URLSearchParams(searchParams);
+          next.set(PROJECT_PANEL_TICKET_PARAM, ticket.id);
+          replaceSearchParams(next);
+        },
       },
-    });
+    );
   }
 
   return (

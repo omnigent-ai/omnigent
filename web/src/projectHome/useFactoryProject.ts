@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useProjects } from "@/hooks/useConversations";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { factoryKeys, getFactorySettings, listSharedFactoryProjects } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
@@ -33,16 +34,18 @@ export function useFactoryProject(projectName: string): {
   retry: () => void;
 } {
   const featureOn = useFactoryFeature();
+  const ownerFeatureOn = isFeatureEnabled(useServerInfo(), "factory");
   const projects = useProjects({ enabled: featureOn });
   const ownProject = featureOn
     ? projects.data?.find((project) => project.name === projectName)
     : undefined;
-  const ownId = ownProject?.id ?? null;
+  const ownId = ownerFeatureOn ? (ownProject?.id ?? null) : null;
   const lookShared = featureOn && projects.data !== undefined && ownProject === undefined;
   const shared = useQuery({
     queryKey: ["factory-shared-project", projectName],
     queryFn: () => findSharedProject(projectName),
     enabled: lookShared,
+    retry: false,
     staleTime: 30_000,
   });
   const candidateId = ownId ?? (lookShared ? shared.data : null) ?? null;
