@@ -208,6 +208,60 @@ def _log_tail(log_file: Path) -> str:
     return f"\n{tail}" if tail else ""
 
 
+def wipe_profile(profile_dir: Path, state_file: Path) -> None:
+    """Delete the profile and every recorded state except the port.
+
+    Call only while no Chrome runs on *profile_dir*.
+    """
+    if profile_dir.exists():
+        shutil.rmtree(profile_dir)
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(profile_dir, 0o700)
+
+    def keep_port(state: ChromeBrowserState) -> None:
+        port = state.port
+        for field_name, value in ChromeBrowserState(port=port):
+            setattr(state, field_name, value)
+
+    update_state(state_file, keep_port)
+
+
+class ChromeBrowserInUseError(RuntimeError):
+    """A Chrome is running on the host's profile, so it can't be reset offline."""
+
+
+def reset_chrome_browser_profile(data_dir: Path) -> bool:
+    """
+    Sign host-owned Chrome out by deleting its profile, while the host is stopped.
+
+    A running host resets from the Chrome browser tab instead, because it must
+    stop and relaunch its Chrome around the reset.
+
+    :param data_dir: The host's data folder, e.g. ``~/.omnigent``.
+    :returns: ``False`` when there is no profile to reset.
+    :raises ChromeBrowserInUseError: A Chrome is running on the profile.
+    """
+    root = chrome_browser_dir(data_dir)
+    profile_dir = root / "profile"
+    if not profile_dir.exists():
+        return False
+    for pid in {_read_pid(root / "chrome.pid"), _lock_pid(profile_dir)}:
+        if pid is None:
+            continue
+        try:
+            running = _owns_profile(psutil.Process(pid), profile_dir)
+        except psutil.Error:
+            running = False
+        if running:
+            raise ChromeBrowserInUseError(
+                f"The host's Chrome is running (pid {pid}). Stop the host first, or use "
+                "Reset browser in the Chrome browser tab."
+            )
+    wipe_profile(profile_dir, state_file_path(data_dir))
+    (root / "chrome.pid").unlink(missing_ok=True)
+    return True
+
+
 def configure_chrome_browser_host(
     data_dir: Path,
     *,

@@ -6,8 +6,23 @@
  * needs no desktop shell, so it works in a plain browser tab too.
  */
 
-import { ChevronLeftIcon, ChevronRightIcon, RotateCwIcon } from "lucide-react";
+import { ChevronLeftIcon, ChevronRightIcon, EllipsisIcon, RotateCwIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Select,
   SelectContent,
@@ -15,14 +30,17 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useSessionLabel } from "@/hooks/useSessionLabel";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
 import { normalizeTypedUrl } from "@/lib/normalizeTypedUrl";
 import { nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { getSessionHost, isHostKeyless } from "@/lib/sessionHost";
 import { cn } from "@/lib/utils";
+import { ChromeBrowserSetupCard, SETUP_NOT_SUPPORTED_TEXT } from "./ChromeBrowserSetupCard";
 import {
   decodeFrame,
   fitPage,
+  isSettingUpClose,
   keyMessage,
   modifierMask,
   mouseButtonName,
@@ -35,25 +53,34 @@ import {
   type ChromeBrowserState,
   type ChromeBrowserStopReason,
 } from "./chromeBrowserProtocol";
+import {
+  cancelChromeBrowserSetup,
+  getChromeBrowserSetup,
+  resetChromeBrowser,
+  startChromeBrowserSetup,
+} from "./chromeBrowserSetupApi";
 
-type Status = "connecting" | "live" | "reconnecting" | ChromeBrowserStopReason;
+type Status = "connecting" | "live" | "reconnecting" | "setting-up" | ChromeBrowserStopReason;
 
 /** Wait this long after the pane stops resizing before asking Chrome to lay out again. */
 const RESIZE_SETTLE_MS = 150;
 const NOTICE_MS = 6_000;
 /** Pixels per wheel "line", for mice that report lines instead of pixels. */
 const WHEEL_LINE_PX = 16;
+/** How often to try attaching again while the host's browser setup runs. */
+const SETUP_RETRY_MS = 2_000;
 
 const STATUS_TEXT: Record<Exclude<Status, "live">, string> = {
   connecting: "Connecting to the Chrome browser…",
   reconnecting: "Reconnecting to the Chrome browser…",
+  "setting-up": "Browser setup is running on this session's host.",
   "not-configured": "No Chrome browser is set up on this session's host.",
   "owner-only": "Only the session owner can see this browser.",
   offline: "This session isn't running right now.",
   refused: "You don't have access to this session's Chrome browser.",
 };
 
-/** What the pane shows instead of the page while the Chrome profile can't open it. */
+/** What a view-only pane shows instead of the page while the Chrome profile can't open it. */
 function profileText(profile: ChromeBrowserProfile): string | null {
   switch (profile.status) {
     case "needs_setup":
@@ -105,6 +132,13 @@ export function ChromeBrowserPane({
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   // Bumped by Retry to dial again after the connection stopped.
   const [attempt, setAttempt] = useState(0);
+  const [setupBusy, setSetupBusy] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [setupNotSupported, setSetupNotSupported] = useState(false);
+  // The page whose sign-in card the user put away with "Not now".
+  const [dismissedUrl, setDismissedUrl] = useState<string | null>(null);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
 
   const socketRef = useRef<WebSocket | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -115,6 +149,13 @@ export function ChromeBrowserPane({
   const drawnSequenceRef = useRef(0);
   const pendingMoveRef = useRef<ChromeBrowserClientMessage | null>(null);
   const moveFrameRef = useRef<number | null>(null);
+  const browserRef = useRef<ChromeBrowserState | null>(null);
+  // A sign-in redirect leaves no trace of the page asked for, so remember what was typed.
+  const typedUrlRef = useRef<string | null>(null);
+  // The page to reopen once a setup started here succeeds.
+  const returnUrlRef = useRef<string | null>(null);
+  // Set while the host's setup runs, so the next ready profile can finish it.
+  const setupSeenRef = useRef(false);
 
   const send = useCallback((message: ChromeBrowserClientMessage) => {
     const socket = socketRef.current;
@@ -155,6 +196,30 @@ export function ChromeBrowserPane({
   );
 
   useEffect(() => {
+    setSetupError(null);
+    setSetupNotSupported(false);
+    setDismissedUrl(null);
+    typedUrlRef.current = null;
+    returnUrlRef.current = null;
+    setupSeenRef.current = false;
+  }, [conversationId]);
+
+  // After the host's setup ends: reopen the page asked for, if it signed the browser in.
+  const finishSetup = useCallback(async () => {
+    const returnUrl = returnUrlRef.current;
+    returnUrlRef.current = null;
+    setSetupError(null);
+    const setup = await getChromeBrowserSetup(conversationId);
+    if (setup.status !== "succeeded") return;
+    setNotice(
+      returnUrl
+        ? "The browser is signed in. Opening your page again."
+        : "The browser is signed in.",
+    );
+    if (returnUrl) send({ type: "navigate", url: returnUrl });
+  }, [conversationId, send]);
+
+  useEffect(() => {
     if (!active) return;
     let disposed = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -165,7 +230,6 @@ export function ChromeBrowserPane({
       socket.binaryType = "arraybuffer";
       socketRef.current = socket;
       drawnSequenceRef.current = 0;
-      setProfile({ status: "ready" });
 
       socket.addEventListener("message", (event) => {
         if (typeof event.data !== "string") {
@@ -178,12 +242,29 @@ export function ChromeBrowserPane({
           failedAttempts = 0;
           setStatus("live");
           setViewOnly(message.readOnly);
+          setProfile({ status: "ready" });
           sendViewport();
         } else if (message.type === "state") {
+          browserRef.current = message.state;
           setBrowser(message.state);
           if (!addressEditingRef.current) setAddress(message.state.url);
         } else if (message.type === "profile") {
           setProfile(message.profile);
+          const shown = browserRef.current;
+          if (message.profile.status === "setting_up") {
+            setupSeenRef.current = true;
+          } else if (setupSeenRef.current) {
+            setupSeenRef.current = false;
+            void finishSetup();
+          } else if (
+            message.profile.status === "ready" &&
+            shown &&
+            !shown.loading &&
+            shown.url !== typedUrlRef.current
+          ) {
+            // The user moved on to a page that opens; the typed one is no longer the goal.
+            typedUrlRef.current = null;
+          }
         } else {
           setNotice(message.message);
         }
@@ -191,6 +272,13 @@ export function ChromeBrowserPane({
       socket.addEventListener("close", (event) => {
         if (disposed || socketRef.current !== socket) return;
         socketRef.current = null;
+        if (isSettingUpClose(event.code)) {
+          // Not a failure: the host holds Chrome until setup ends, so keep asking at a steady pace.
+          setupSeenRef.current = true;
+          setStatus("setting-up");
+          retryTimer = setTimeout(connect, SETUP_RETRY_MS);
+          return;
+        }
         const stopReason = stopReasonForClose(event.code);
         if (stopReason !== null) {
           setStatus(stopReason);
@@ -210,7 +298,7 @@ export function ChromeBrowserPane({
       socketRef.current?.close(1000);
       socketRef.current = null;
     };
-  }, [active, attempt, conversationId, readOnly, drawFrame, sendViewport]);
+  }, [active, attempt, conversationId, readOnly, drawFrame, sendViewport, finishSetup]);
 
   // Lay the remote page out at the size of the space it is shown in.
   useEffect(() => {
@@ -323,12 +411,71 @@ export function ChromeBrowserPane({
 
   const submitAddress = () => {
     const typed = address.trim();
-    if (typed) send({ type: "navigate", url: normalizeTypedUrl(typed) });
+    if (!typed) return;
+    const url = normalizeTypedUrl(typed);
+    typedUrlRef.current = url;
+    send({ type: "navigate", url });
+  };
+
+  const startSetup = async () => {
+    returnUrlRef.current = typedUrlRef.current;
+    setSetupBusy(true);
+    setSetupError(null);
+    const result = await startChromeBrowserSetup(conversationId);
+    setSetupBusy(false);
+    if (result.status === "started") {
+      setupSeenRef.current = true;
+      setProfile({ status: "setting_up", startedBySession: conversationId });
+    } else if (result.status === "already_running") {
+      setupSeenRef.current = true;
+    } else if (result.status === "not_supported") {
+      setSetupNotSupported(true);
+    } else {
+      setSetupError(result.error ?? "Browser setup couldn't start.");
+    }
+  };
+
+  const cancelSetup = async () => {
+    setSetupBusy(true);
+    setSetupError(null);
+    const result = await cancelChromeBrowserSetup(conversationId);
+    setSetupBusy(false);
+    if (result.status === "ok") returnUrlRef.current = null;
+    else setSetupError(result.error ?? "Browser setup couldn't be cancelled.");
+  };
+
+  const resetBrowser = async () => {
+    setResetBusy(true);
+    const result = await resetChromeBrowser(conversationId);
+    setResetBusy(false);
+    setResetConfirmOpen(false);
+    if (result.status === "ok") {
+      setDismissedUrl(null);
+      setNotice("The browser was signed out and its profile deleted.");
+    } else if (result.status === "not_supported") {
+      setNotice(SETUP_NOT_SUPPORTED_TEXT);
+    } else {
+      setNotice(result.error ?? "The browser couldn't be reset.");
+    }
   };
 
   const drawn = fitPage(pageSize, stageSize);
-  const profileMessage = status === "live" ? profileText(profile) : null;
+  const profileMessage = status === "live" && viewOnly ? profileText(profile) : null;
   const tabs = browser?.tabs ?? [];
+  const cardProfile: ChromeBrowserProfile | null =
+    status === "setting-up"
+      ? profile.status === "setting_up"
+        ? profile
+        : { status: "setting_up" }
+      : status === "live" &&
+          !viewOnly &&
+          profile.status !== "ready" &&
+          (profile.status === "setting_up" || dismissedUrl !== (browser?.url ?? ""))
+        ? profile
+        : null;
+  const startedBy = cardProfile?.startedBySession ?? null;
+  const startedHere = startedBy === null || startedBy === conversationId;
+  const startedByLabel = useSessionLabel(startedHere ? null : startedBy, conversationId);
 
   return (
     <div
@@ -411,7 +558,47 @@ export function ChromeBrowserPane({
             View only
           </span>
         )}
+        {!readOnly && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button type="button" aria-label="Browser menu" className={TOOLBAR_BUTTON}>
+                <EllipsisIcon className="size-4" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem variant="destructive" onSelect={() => setResetConfirmOpen(true)}>
+                Reset browser…
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
       </div>
+      <Dialog
+        open={resetConfirmOpen}
+        onOpenChange={(open) => !resetBusy && setResetConfirmOpen(open)}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Sign this browser out and delete its profile?</DialogTitle>
+            <DialogDescription>
+              Every session on this host loses the signed-in browser, and its open pages close. You
+              can set it up again later.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setResetConfirmOpen(false)}
+              disabled={resetBusy}
+            >
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={() => void resetBrowser()} disabled={resetBusy}>
+              Reset browser
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {notice !== null && (
         <p role="status" className="shrink-0 border-border border-b px-2 py-1 text-xs">
           {notice}
@@ -456,7 +643,20 @@ export function ChromeBrowserPane({
             <p role="status">{profileMessage}</p>
           </div>
         )}
-        {status !== "live" && (
+        {cardProfile !== null && (
+          <ChromeBrowserSetupCard
+            profile={cardProfile}
+            startedHere={startedHere}
+            startedByTitle={startedByLabel?.title ?? null}
+            busy={setupBusy}
+            notSupported={setupNotSupported}
+            error={setupError}
+            onStart={() => void startSetup()}
+            onDismiss={() => setDismissedUrl(browser?.url ?? "")}
+            onCancel={() => void cancelSetup()}
+          />
+        )}
+        {status !== "live" && status !== "setting-up" && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center text-muted-foreground text-sm">
             <p role="status">{STATUS_TEXT[status]}</p>
             {status === "offline" && (
