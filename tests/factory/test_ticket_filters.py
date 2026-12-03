@@ -14,6 +14,7 @@ from omnigent.db.db_models import SqlProject, SqlProjectTicket, workspace_scope
 from omnigent.entities import Project
 from omnigent.factory import ticket_store
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.session_ids import UUID_SESSION_IDS
 from omnigent.factory.ticket_kinds import project_kinds
 from omnigent.factory.ticket_store import (
     FILTER_BACKFILL_BATCH,
@@ -112,7 +113,15 @@ def test_every_writer_only_projects_allowlisted_kinds(
             row = session.get(SqlProjectTicket, (0, project, ticket), with_for_update=True)
             assert row is not None
             row.labels = labels
-            move_locked_ticket(session, row, "done", latest_update="Done", payload={}, actor=ACTOR)
+            move_locked_ticket(
+                session,
+                row,
+                "done",
+                latest_update="Done",
+                payload={},
+                actor=ACTOR,
+                session_ids=UUID_SESSION_IDS,
+            )
     assert _columns(tickets, project, ticket) == (OWNER, ROLE, expected)
     assert tickets.get_ticket(project, ticket).labels == labels
 
