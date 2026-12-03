@@ -17,6 +17,7 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.permissions import project_session_levels
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
+    STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
     deliver_turn,
@@ -99,6 +100,9 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
 
         async def delay_receipt(context, session_id, event):
             await dispatch(context, session_id, event)
+            if event.data["content"][0]["text"] == "Submitted":
+                # Stop commits while the runner's acknowledgement is still in flight.
+                conversations.set_labels(session_id, {STARTUP_LABEL: "cancelled"})
             submitted.set()
             return {"pending_id": "delayed"}
 
@@ -108,6 +112,10 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             here, inputs, session, "Submitted", user_id=None, stable_id=delayed_id
         )
         await asyncio.wait_for(submitted.wait(), timeout=5)
+        await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
+        assert conversations.get_labels(session.id, (STARTUP_LABEL,)) == {
+            STARTUP_LABEL: "cancelled"
+        }
         await inputs.cancel(session.id)
         inputs.dispatch = dispatch
         assert await deliver_turn(

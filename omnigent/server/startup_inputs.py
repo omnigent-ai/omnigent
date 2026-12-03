@@ -892,8 +892,13 @@ class ManagedStartupInputs:
                     )
                 elif pending_id := response.get("pending_id"):
                     self._watch_receipt(session_id, item.id, str(pending_id))
+                # A Stop committed during delivery must remain cancelled.
                 await asyncio.to_thread(
-                    self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
+                    self.conversations.replace_label_if,
+                    session_id,
+                    STARTUP_LABEL,
+                    expected=conv.labels.get(STARTUP_LABEL),
+                    value="ready",
                 )
         except asyncio.CancelledError:
             log_delivery(
