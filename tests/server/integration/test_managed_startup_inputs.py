@@ -1962,7 +1962,7 @@ async def test_saved_delivery_identifies_failed_boundary(
     elif reported_stage == "post_delivery":
         monkeypatch.setattr(
             env.conv_store,
-            "set_labels",
+            "replace_label_if",
             Mock(
                 side_effect=(
                     asyncio.CancelledError("bookkeeping cancelled")
