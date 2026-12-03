@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { unloadBlocked } from "@/test/unloadBlocked";
 import {
   pendingFileName,
@@ -55,6 +55,25 @@ describe("pending work", () => {
     expect(pendingWorkItems()).toEqual([{ kind: "file", name: "a.md" }]);
   });
 
+  it("holds one beforeunload listener from the first registration to the last release", () => {
+    const add = vi.spyOn(window, "addEventListener");
+    const remove = vi.spyOn(window, "removeEventListener");
+    const unloadCalls = (spy: typeof add) =>
+      spy.mock.calls.filter(([type]) => type === "beforeunload");
+    const first = registerPendingWork({ kind: "file", name: "a.md" });
+    const second = registerPendingWork({ kind: "agent", name: "research" });
+    const third = registerPendingWork({ kind: "file", name: "a.md" });
+    first();
+    third();
+    expect(unloadCalls(add)).toHaveLength(1);
+    expect(unloadCalls(remove)).toHaveLength(0);
+    second();
+    expect(unloadCalls(remove)).toHaveLength(1);
+    expect(unloadCalls(remove)[0]![1]).toBe(unloadCalls(add)[0]![1]);
+    add.mockRestore();
+    remove.mockRestore();
+  });
+
   it("doesn't let a release from before a reset drop work registered after it", () => {
     const stale = registerPendingWork({ kind: "file", name: "a.md" });
     resetPendingWork();
@@ -75,14 +94,31 @@ describe("a pending file's name", () => {
     ["docs/", "docs"],
     ["docs\\\\", "docs"],
     ["C:notes.md", "notes.md"],
+    ["\\\\server\\share\\docs\\", "docs"],
+    ["//server/share/a.txt", "a.txt"],
+    ["dir/a:b.md", "a:b.md"],
+    ["/dir/C:", "C:"],
   ])("is the last segment of %j", (path, name) => {
     expect(pendingFileName(path)).toBe(name);
   });
 
-  it.each(["", "/", "\\", "C:", "C:\\", "C:/", ".", "..", "docs/..", "a/./"])(
-    "is nothing, rather than a path, for %j",
-    (path) => {
-      expect(pendingFileName(path)).toBeUndefined();
-    },
-  );
+  it.each([
+    "",
+    "/",
+    "\\",
+    "C:",
+    "C:\\",
+    "C:/",
+    ".",
+    "..",
+    "docs/..",
+    "a/./",
+    "\\\\server",
+    "\\\\server\\share",
+    "\\\\server\\share\\",
+    "//server/share",
+    "//server/share/",
+  ])("is nothing, rather than a path, for %j", (path) => {
+    expect(pendingFileName(path)).toBeUndefined();
+  });
 });

@@ -51,15 +51,21 @@ export function resetPendingWork(): void {
 
 const SEPARATORS = /[\\/]/;
 const TRAILING_SEPARATORS = /[\\/]+$/;
-const DRIVE_PREFIX = /^[A-Za-z]:/;
+const LEADING_DRIVE = /^[A-Za-z]:/;
+// `\\server`, `\\server\share` or `//server/share`, with or without a trailing separator.
+const NETWORK_SHARE_ROOT = /^[\\/]{2}[^\\/]+(?:[\\/]+[^\\/]+)?[\\/]*$/;
 
 /**
  * The last segment of a file path, on either separator, or undefined when there is none
- * to show (a root, a drive, `.` or `..`). It never returns a path.
+ * to show (a root, a drive, a network share, `.` or `..`). It never returns a path.
  */
 export function pendingFileName(path: string): string | undefined {
-  const segments = path.replace(TRAILING_SEPARATORS, "").split(SEPARATORS);
-  const name = (segments.at(-1) ?? "").replace(DRIVE_PREFIX, "");
+  if (NETWORK_SHARE_ROOT.test(path)) return undefined;
+  const segments = path
+    .replace(LEADING_DRIVE, "")
+    .replace(TRAILING_SEPARATORS, "")
+    .split(SEPARATORS);
+  const name = segments.at(-1) ?? "";
   if (name === "" || name === "." || name === "..") return undefined;
   return name;
 }
