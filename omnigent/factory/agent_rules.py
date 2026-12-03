@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.ticket_store import parse_id
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.workflow import _find_spec_by_name
@@ -65,13 +66,20 @@ def usable_by_identities(agent: Agent, project: Project) -> bool:
     )
 
 
-def spec_skips_approval(spec: AgentSpec) -> bool:
+def spec_skips_approval(spec: AgentSpec, *, harness_override: str | None = None) -> bool:
     """Whether *spec* opts into skipping approval: the launch args session create
     derives from it for an interactive session, or an SDK ``permission_mode``."""
     # Imported here: the session routes import the Factory runtime, which imports this.
-    from omnigent.server.routes._sessions.helpers import _derive_terminal_launch_args_from_spec
+    from omnigent.server.routes._sessions.helpers import (
+        _derive_terminal_launch_args_from_spec,
+        _spec_harness,
+    )
     from omnigent.server.scheduled.fire import launch_args_skip_approval
 
+    harness = canonicalize_harness(harness_override) or _spec_harness(spec)
+    # Cursor SDK defaults to auto; only its explicit prompting mode is role-safe.
+    if harness == "cursor" and spec.executor.config.get("permission_mode") != "ask":
+        return True
     try:
         launch_args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
     except ValueError:
@@ -97,7 +105,12 @@ def require_agent_keeps_approval(
 
 
 def require_cached_agent_keeps_approval(
-    cache: AgentCache | None, agent: Agent, whose: str, *, sub_agent_name: str | None = None
+    cache: AgentCache | None,
+    agent: Agent,
+    whose: str,
+    *,
+    sub_agent_name: str | None = None,
+    harness_override: str | None = None,
 ) -> AgentSpec:
     """Return the validated effective spec without requiring an enabled Factory runtime."""
     if cache is None:
@@ -106,17 +119,27 @@ def require_cached_agent_keeps_approval(
         spec = cache.load_spec(agent.id, agent.bundle_location, expand_env=agent.operator_authored)
     except Exception as exc:
         raise _invalid(f"Couldn't read the agent {agent.name!r} to check how it runs") from exc
-    return require_spec_keeps_approval(spec, whose, sub_agent_name=sub_agent_name)
+    return require_spec_keeps_approval(
+        spec, whose, sub_agent_name=sub_agent_name, harness_override=harness_override
+    )
 
 
 def require_spec_keeps_approval(
-    spec: AgentSpec, whose: str, *, sub_agent_name: str | None = None
+    spec: AgentSpec,
+    whose: str,
+    *,
+    sub_agent_name: str | None = None,
+    harness_override: str | None = None,
 ) -> AgentSpec:
     """Validate and return the effective role spec, including its selected sub-agent."""
     from omnigent.factory.role_launch import require_role_launch_flags
 
     require_role_launch_flags(spec.executor.config.get("terminal_launch_args"))
-    if spec_skips_approval(spec):
+    if spec_skips_approval(spec) or (
+        sub_agent_name is None
+        and harness_override is not None
+        and spec_skips_approval(spec, harness_override=harness_override)
+    ):
         raise _invalid(
             f"The agent {spec.name!r} opts into skipping approval, so {whose} can't run it"
         )
@@ -127,7 +150,10 @@ def require_spec_keeps_approval(
     if sub_spec is None:
         raise _invalid(f"Couldn't find the {sub_agent} of {spec.name!r} to check how it runs")
     require_role_launch_flags(sub_spec.executor.config.get("terminal_launch_args"))
-    if spec_skips_approval(sub_spec):
+    if spec_skips_approval(sub_spec) or (
+        harness_override is not None
+        and spec_skips_approval(sub_spec, harness_override=harness_override)
+    ):
         raise _invalid(f"The {sub_agent} opts into skipping approval, so {whose} can't run it")
     return sub_spec
 

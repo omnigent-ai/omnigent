@@ -13567,10 +13567,11 @@ async def _create_session_from_existing_agent(
         )
     # An identity's session runs with the owner's credentials, so whatever runs in it,
     # the named sub-agent or the agent, must keep approval, whoever named it.
+    approval_spec: AgentSpec | None = None
     if approval_required:
         from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
 
-        await asyncio.to_thread(
+        approval_spec = await asyncio.to_thread(
             require_cached_agent_keeps_approval,
             agent_cache,
             agent,
@@ -13873,6 +13874,12 @@ async def _create_session_from_existing_agent(
             _create_resolved_harness, agent, harness_override, agent_cache
         )
     )
+    if approval_spec is not None:
+        from omnigent.factory.agent_rules import require_spec_keeps_approval
+
+        require_spec_keeps_approval(
+            approval_spec, "an identity's session", harness_override=selected_harness
+        )
     await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,
