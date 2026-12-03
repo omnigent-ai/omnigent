@@ -272,12 +272,17 @@ describe("scopeCss highlight selectors", () => {
     return (parse(scopeCss(`${selector} { color: red; }`)).nodes[0] as Rule).selectors;
   }
 
-  it("leaves the app's own highlight names unscoped", () => {
-    expect(scopedSelectors("::highlight(md-preview-search)")).toEqual([
-      "::highlight(md-preview-search)",
-    ]);
-    expect(scopedSelectors("::highlight(diff-review-find-current)")).toEqual([
+  it("leaves every highlight rule in index.css unscoped", () => {
+    // A highlight added to index.css without updating the allowlist would be scoped again.
+    const highlights = new Set<string>();
+    css.walkRules((rule) => {
+      for (const selector of rule.selectors)
+        if (selector.includes("::highlight(")) highlights.add(selector);
+    });
+    expect([...highlights].sort()).toEqual([
       "::highlight(diff-review-find-current)",
+      "::highlight(md-preview-search)",
+      "::highlight(md-preview-search-current)",
     ]);
   });
 
