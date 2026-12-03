@@ -922,7 +922,7 @@ class ChromeBrowserSession:
             await self._page("Page.navigateToHistoryEntry", {"entryId": entries[index]["id"]})
 
 
-async def _connect_cdp(websocket_url: str) -> CdpConnection:
+async def connect_cdp(websocket_url: str) -> CdpConnection:
     import websockets.asyncio.client
 
     try:
@@ -987,7 +987,7 @@ async def bridge_chrome_browser_to_websocket(
                     close_code=WS_CLOSE_CHROME_BROWSER_SETTING_UP,
                 )
         websocket_url = await resolve_browser_websocket_url(validate_cdp_url(endpoint))
-        cdp = await _connect_cdp(websocket_url)
+        cdp = await connect_cdp(websocket_url)
         await ChromeBrowserSession(
             websocket,
             cdp,

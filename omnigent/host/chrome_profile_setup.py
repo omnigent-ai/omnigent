@@ -45,12 +45,12 @@ import psutil
 from omnigent.host.chrome_browser_host import (
     ChromeBrowserHost,
     ChromeBrowserMode,
-    _terminate_tree,
     find_chrome_binary,
+    terminate_process_tree,
 )
 from omnigent.runner.chrome_browser import (
     CdpConnection,
-    _connect_cdp,
+    connect_cdp,
     resolve_browser_websocket_url,
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
@@ -623,7 +623,7 @@ class ChromeProfileSetup:
         await cdp.close()
         if process.returncode is None:
             with contextlib.suppress(psutil.Error):
-                await asyncio.to_thread(_terminate_tree, psutil.Process(process.pid))
+                await asyncio.to_thread(terminate_process_tree, psutil.Process(process.pid))
         with contextlib.suppress(ProcessLookupError):
             await process.wait()
 
@@ -667,7 +667,7 @@ class ChromeProfileSetup:
 
     @contextlib.asynccontextmanager
     async def _browser(self) -> AsyncIterator[CdpConnection]:
-        cdp = await _connect_cdp(await resolve_browser_websocket_url(self._chrome.cdp_url))
+        cdp = await connect_cdp(await resolve_browser_websocket_url(self._chrome.cdp_url))
         try:
             yield cdp
         finally:

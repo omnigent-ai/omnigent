@@ -554,7 +554,7 @@ async def _proxy_refresh_harnesses(
 ) -> dict[str, Any]:
     """Forward a forced harness-readiness probe and await its result."""
     request_id = secrets.token_hex(8)
-    return await _proxy_rpc(
+    return await proxy_host_rpc(
         host_registry=host_registry,
         host_conn=host_conn,
         request_id=request_id,
@@ -565,7 +565,7 @@ async def _proxy_refresh_harnesses(
     )
 
 
-async def _proxy_rpc(
+async def proxy_host_rpc(
     *,
     host_registry: HostRegistry,
     host_conn: HostConnection,
@@ -604,7 +604,7 @@ async def _proxy_harness_login_start(
     """Start a host-owned device login and await its public device fields."""
     request_id = secrets.token_hex(8)
     try:
-        return await _proxy_rpc(
+        return await proxy_host_rpc(
             host_registry=host_registry,
             host_conn=host_conn,
             request_id=request_id,
@@ -633,7 +633,7 @@ async def _proxy_harness_login_cancel(
 ) -> dict[str, Any]:
     """Cancel a host-owned device login."""
     request_id = secrets.token_hex(8)
-    return await _proxy_rpc(
+    return await proxy_host_rpc(
         host_registry=host_registry,
         host_conn=host_conn,
         request_id=request_id,
@@ -649,7 +649,7 @@ async def _proxy_harness_logout(
 ) -> dict[str, Any]:
     """Log a harness out on the host and await refreshed account state."""
     request_id = secrets.token_hex(8)
-    return await _proxy_rpc(
+    return await proxy_host_rpc(
         host_registry=host_registry,
         host_conn=host_conn,
         request_id=request_id,
