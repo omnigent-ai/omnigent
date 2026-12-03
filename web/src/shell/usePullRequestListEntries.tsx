@@ -633,7 +633,9 @@ export function usePullRequestListEntries(
         openInNewTab: () => onSelect(association.url, "background"),
         openInWorkspace: () => onSelect(association.url, "foreground"),
         remove: () => removeLinks([association.url]),
-        link: () => linker.link(association.url),
+        link: () => {
+          void linker.link(association.url);
+        },
       };
       const actions: RowAction[] = [];
       const source = row.sessionSource?.session ?? null;

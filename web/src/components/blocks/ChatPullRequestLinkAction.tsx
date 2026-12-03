@@ -67,7 +67,7 @@ function ChatPullRequestLinkButton({ sessionId, url }: { sessionId: string; url:
   const state = linker.stateOf(url);
   if (
     !chatShowsLinkButton({
-      membershipKnown: linker.membershipKnown,
+      membershipKnown: linker.storedListLoaded,
       linked: linker.linkedOf(url),
       state,
     })
@@ -80,14 +80,14 @@ function ChatPullRequestLinkButton({ sessionId, url }: { sessionId: string; url:
   const pending = state.status === "pending";
   const failed = state.status === "failed";
   const runnable = !pending && availability.available;
-  const tooltip =
-    state.status === "failed"
-      ? `Couldn’t link: ${state.message}`
-      : pending
-        ? `Linking ${label} to this session…`
-        : availability.available
-          ? action
-          : availability.reason;
+  // Why it can't link now outranks how an earlier link failed.
+  const tooltip = pending
+    ? `Linking ${label} to this session…`
+    : !availability.available
+      ? availability.reason
+      : state.status === "failed"
+        ? `Couldn’t link: ${state.message}`
+        : action;
   const described = tooltip !== action;
   const Icon = pending ? Loader2Icon : failed ? AlertCircleIcon : LinkIcon;
   const linkAndReport = async () => {

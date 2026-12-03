@@ -71,7 +71,9 @@ together in Comments.
   touch, that links it and confirms with a toast; it is greyed with the reason while the
   session's host is away, and absent for editors, viewers, archived sessions, side chats and
   sub-agents. A bare `#1234` never gets one, nor does anything on a server without the session's
-  stored PR list. GitHub Enterprise PR URLs get none, since chat doesn't know those hosts.
+  stored PR list. A full PR URL gets one only on github.com (or a registered named host), so
+  Enterprise-host URLs get none; a guessed `PR 1234` takes the host of the linked PR it was
+  guessed from, so it can get one on an Enterprise host.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -102,8 +104,10 @@ icon beside each title opens that PR in a new browser tab without opening the
 panel. `tests/e2e_ui/github/test_composer_pr_status.py` covers the preview,
 its links and the touch and keyboard paths.
 
-- `chat-transcript`: In a session whose checkout is on github.com, an agent reply,
-  your own message, a side chat or a /btw answer that mentions a PR reference.
+- `chat-transcript`: An agent reply, your own message, a side chat or a /btw answer
+  that mentions a PR reference. `owner/repo#12` needs a session whose checkout is on
+  github.com; a full github.com PR URL, and its **Link … to this session** button,
+  need no checkout.
 
 On each surface, **Try again** retries failed panel content. Switching sessions
 also clears a failed panel. Healthy chat drafts stay mounted; content inside a
@@ -193,7 +197,7 @@ stays text. With #4242 linked, have the agent write "PR 4243": it links to pull
 4243 in #4242's repo by number range. Repeat in a side chat and through /btw.
 As the owner, hover `acme/lib#7`: the link icon after it reads "Link acme/lib#7 to this
 session"; click it, see the toast, and the PR appears in the Pull Requests list. A viewer of
-the shared session sees no icon. Component coverage is in
+the shared session sees no icon, and a bare `#N` never shows one. Component coverage is in
 `web/src/components/blocks/ChatMarkdown.prLinkAction.test.tsx`.
 
 ## Gotchas

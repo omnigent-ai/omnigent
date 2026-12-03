@@ -88,6 +88,8 @@ function githubInfo(): PullRequestInfo {
 }
 
 let storedListFails = false;
+/** Holds the stored list's answer where a test wants it late. */
+let storedListGate: Promise<void> | null = null;
 
 let respondToAttach: () => Response | Promise<Response> = () => Response.json(githubInfo());
 const requestPath = (input: RequestInfo | URL) =>
@@ -99,6 +101,7 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   if (path === ATTACH_PATH && requestMethod(input, init) === "POST") return respondToAttach();
   if (path === GITHUB_INFO_PATH) return Response.json(githubInfo());
   if (path === STORED_LIST_PATH) {
+    if (storedListGate) await storedListGate;
     if (storedListFails) return Response.json({ detail: "boom" }, { status: 500 });
     return Response.json({
       object: "list",
@@ -198,6 +201,7 @@ beforeEach(() => {
   );
   chatOnly = [];
   storedListFails = false;
+  storedListGate = null;
   linkerMounts.count = 0;
   respondToAttach = () => Response.json(githubInfo());
   toasts = [];
@@ -425,6 +429,61 @@ describe("linking a PR mentioned in chat to the session", () => {
     await waitFor(() => expect(toasts).toEqual(["Linked acme/other#12 to this session"]));
     expect(consoleError).not.toHaveBeenCalled();
     consoleError.mockRestore();
+  });
+
+  it("waits for the session's own list even when the PR page's info is cached", async () => {
+    seed({ storedList: null });
+    // The PR page's cached info can lag the list: it doesn't have #4242 yet.
+    client.setQueryData(["pr-page-github-info", SESSION_ID], { ...githubInfo(), prs: [] });
+    let answerList: () => void = () => {};
+    storedListGate = new Promise((resolve) => {
+      answerList = resolve;
+    });
+    renderMarkdown("Linked acme/app#4242, unlinked acme/other#12.");
+    await act(async () => {});
+    expect(linkButtons()).toEqual([]);
+
+    answerList();
+    await waitFor(() => expect(linkButtons()).toEqual(["Link acme/other#12 to this session"]));
+  });
+
+  it("links a guessed `PR N` on the host of the linked PR it was guessed from", async () => {
+    linked = [
+      {
+        ...linkedPullRequest("other/lib", 10001797),
+        url: "https://ghe.example.com/other/lib/pull/10001797",
+        host: "ghe.example.com",
+      },
+    ];
+    seed();
+    renderMarkdown("PR 10010284 merged.");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Link other/lib#10010284 to this session" }),
+    );
+    await waitFor(() => expect(attachRequests()).toHaveLength(1));
+    const [[input, init]] = attachRequests();
+    const body = input instanceof Request ? await input.clone().text() : String(init?.body);
+    expect(JSON.parse(body)).toMatchObject({
+      url: "https://ghe.example.com/other/lib/pull/10010284",
+    });
+  });
+
+  it("says the host is away rather than an older failure", async () => {
+    seed();
+    respondToAttach = () =>
+      Response.json({ detail: "Cannot access this pull request" }, { status: 400 });
+    renderMarkdown("See acme/other#12.");
+    const name = "Link acme/other#12 to this session";
+    fireEvent.click(screen.getByRole("button", { name }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name })).toHaveAttribute("data-link-phase", "failed"),
+    );
+    cleanup();
+    host.offline = true;
+    renderMarkdown("See acme/other#12.");
+    expect(screen.getByRole("button", { name })).toHaveAccessibleDescription(
+      /reconnect the session’s host/,
+    );
   });
 
   it("tries again from a failed link", async () => {

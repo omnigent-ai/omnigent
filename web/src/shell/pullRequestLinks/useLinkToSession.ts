@@ -61,8 +61,8 @@ function useCachedSessionInfo(sessionId: string): PullRequestInfo | undefined {
 
 /** Linking any of a session's PRs: one PR's answer at a time, for a list that offers it per row. */
 export interface SessionPullRequestLinker {
-  /** Whether either list has answered, so `linkedOf` saying no means not linked. */
-  membershipKnown: boolean;
+  /** Whether the server's stored list has answered; cached live info alone can lag it. */
+  storedListLoaded: boolean;
   linkedOf: (url: string) => boolean;
   availabilityOf: (url: string) => CommandAvailability;
   stateOf: (url: string) => PullRequestLinkState;
@@ -71,9 +71,8 @@ export interface SessionPullRequestLinker {
 }
 
 /**
- * @param readsStoredList - False where another view already reads the session's stored list, so
- *   this one only follows it: mounting a second reader would read a failed list again.
- * @param retryOnMount - False where many readers mount, so a failed list isn't read per mount.
+ * `readsStoredList: false` follows a list another view reads, so a failed one isn't read twice;
+ * `retryOnMount: false` stops many readers each rereading a failed list.
  */
 export function useSessionPullRequestLinker(
   sessionId: string,
@@ -137,10 +136,10 @@ export function useSessionPullRequestLinker(
     },
     [sessionId],
   );
-  const membershipKnown = storedRead.data !== undefined || live !== undefined;
+  const storedListLoaded = storedRead.data !== undefined;
   return useMemo(
-    () => ({ membershipKnown, linkedOf, availabilityOf, stateOf, link }),
-    [membershipKnown, linkedOf, availabilityOf, stateOf, link],
+    () => ({ storedListLoaded, linkedOf, availabilityOf, stateOf, link }),
+    [storedListLoaded, linkedOf, availabilityOf, stateOf, link],
   );
 }
 

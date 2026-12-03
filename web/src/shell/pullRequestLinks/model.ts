@@ -63,10 +63,7 @@ export function linkToSessionAvailability(facts: LinkToSessionFacts): CommandAva
   return AVAILABLE;
 }
 
-/**
- * Whether chat offers to link the PRs it mentions to this session. Not to an archived one, and
- * not from a sub-agent's or side chat's transcript, where the session to link to is unclear.
- */
+/** Whether chat offers links to this session: not archived, and not a sub-agent or side chat. */
 export function chatOffersPullRequestLinks(
   session: Pick<Session, "archived" | "parentSessionId" | "kind" | "sideChatParentId">,
 ): boolean {
@@ -78,10 +75,7 @@ export function chatOffersPullRequestLinks(
   );
 }
 
-/**
- * Whether a PR mentioned in chat shows its link button: once the session's list says it isn't
- * linked, and while its own link runs, since the link shows the PR as linked at once.
- */
+/** Whether a chat PR shows its link button: unlinked by the known list, or its link running. */
 export function chatShowsLinkButton(facts: {
   membershipKnown: boolean;
   linked: boolean;
