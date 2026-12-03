@@ -15,6 +15,7 @@ import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import {
   ProjectBoardReadersSection,
   ProjectProductApproversSection,
+  ProjectReviewersSection,
   ProjectSharingSection,
 } from "@/shell/ProjectSharing";
 import { ProjectTransferSection } from "@/shell/ProjectTransfer";
@@ -375,6 +376,7 @@ function ApprovalRules({ projectId }: { projectId: string }) {
         </dl>
       </details>
       <ProjectProductApproversSection projectId={projectId} />
+      <ProjectReviewersSection projectId={projectId} />
     </RulesSection>
   );
 }

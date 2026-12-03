@@ -15,6 +15,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useProjects } from "@/hooks/useConversations";
+import { useProjectIdentities } from "@/projectHome/useProjectIdentities";
 import { useCopyLink } from "@/hooks/useCopyLink";
 import {
   getBoardReadAudit,
@@ -309,6 +310,127 @@ export function ProjectProductApproversSection({ projectId }: { projectId: strin
         ))}
         {project.isSuccess && approvers.length === 0 && (
           <li className="text-muted-foreground text-sm">Only the owner so far.</li>
+        )}
+      </ul>
+    </section>
+  );
+}
+
+/** The persona IDs a stored `reviewer_identities` lists; one stored ID reads as a list. */
+function listedReviewerIds(stored: string[] | string | undefined): string[] {
+  if (typeof stored === "string") return [stored];
+  return (stored ?? []).filter((entry) => typeof entry === "string");
+}
+
+/**
+ * The owner's reviewers: personas whose sessions may set or clear a ticket's `approved`
+ * label. With none listed, the persona named Reviewer does. Members see it read-only.
+ */
+export function ProjectReviewersSection({ projectId }: { projectId: string }) {
+  const queryClient = useQueryClient();
+  const project = useQuery({
+    queryKey: ["project", projectId],
+    queryFn: () => getProject(projectId),
+    staleTime: 30_000,
+  });
+  const identities = useProjectIdentities(projectId);
+  const [draft, setDraft] = useState("");
+  const personas = (identities.data ?? []).filter((identity) => !identity.builtin);
+  const names = new Map(personas.map((persona) => [persona.id, persona.name]));
+  const listed = listedReviewerIds(project.data?.config?.reviewer_identities);
+  const defaultReviewer = personas.find((persona) => persona.name.toLowerCase() === "reviewer");
+  // Unset, the persona named Reviewer approves, so adding a second persona keeps it.
+  const current = listed.length > 0 ? listed : defaultReviewer ? [defaultReviewer.id] : [];
+  const addable = personas.filter((persona) => !current.includes(persona.id));
+  const save = useMutation({
+    // Re-read so the whole-config write keeps every other stored setting.
+    mutationFn: async (next: string[]) => {
+      const config = { ...(await getProject(projectId)).config };
+      delete config.reviewer_identities;
+      return updateProjectConfig(
+        projectId,
+        next.length > 0 ? { ...config, reviewer_identities: next } : config,
+      );
+    },
+    onSuccess: () => {
+      setDraft("");
+      void queryClient.invalidateQueries({ queryKey: ["project", projectId] });
+      void queryClient.invalidateQueries({ queryKey: ["project-config", projectId] });
+    },
+  });
+  const isOwner = project.data !== undefined && project.data.shared !== true;
+  const onSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    if (draft && !current.includes(draft)) save.mutate([...current, draft]);
+  };
+  return (
+    <section className="flex flex-col gap-2 border-t pt-4" data-testid="project-reviewers">
+      <h3 className="font-medium text-ui">Reviewers</h3>
+      <p className="text-muted-foreground text-sm">
+        Sessions of these personas can approve a change by setting{" "}
+        <code className="text-xs">approved</code> on its ticket. With none picked, the persona named
+        Reviewer can. The owner always can.
+      </p>
+      {isOwner && addable.length > 0 && (
+        <form onSubmit={onSubmit} className="flex gap-2">
+          <Select value={draft} onValueChange={setDraft}>
+            <SelectTrigger
+              size="sm"
+              className="flex-1"
+              aria-label="Persona to add as a reviewer"
+              data-testid="reviewer-persona-picker"
+            >
+              <SelectValue placeholder="Pick a persona" />
+            </SelectTrigger>
+            <SelectContent>
+              {addable.map((persona) => (
+                <SelectItem key={persona.id} value={persona.id}>
+                  {persona.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Button
+            type="submit"
+            size="sm"
+            data-testid="reviewer-add"
+            loading={save.isPending}
+            disabled={draft === ""}
+          >
+            Add
+          </Button>
+        </form>
+      )}
+      {save.isError && (
+        <p className="text-destructive text-sm" role="alert">
+          {(save.error as Error).message}
+        </p>
+      )}
+      <ul className="flex flex-col gap-1" data-testid="reviewer-list">
+        {current.map((identityId) => (
+          <li key={identityId} className="flex items-center justify-between gap-2 text-sm">
+            <span className="truncate">
+              {names.get(identityId) ?? "A removed persona"}
+              {listed.length === 0 && <span className="text-muted-foreground"> (default)</span>}
+            </span>
+            {isOwner && listed.length > 0 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`Remove ${names.get(identityId) ?? "this persona"} as a reviewer`}
+                onClick={() => save.mutate(listed.filter((entry) => entry !== identityId))}
+                disabled={save.isPending}
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+            )}
+          </li>
+        ))}
+        {project.isSuccess && identities.isSuccess && current.length === 0 && (
+          <li className="text-muted-foreground text-sm">
+            No persona named Reviewer, so only the owner can approve.
+          </li>
         )}
       </ul>
     </section>

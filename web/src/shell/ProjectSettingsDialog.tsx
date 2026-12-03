@@ -46,7 +46,11 @@ import {
 } from "@/lib/projectLaunchPreferences";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import { AgentHarnessPicker } from "./NewChatDialog";
-import { ProjectProductApproversSection, ProjectSharingSection } from "./ProjectSharing";
+import {
+  ProjectProductApproversSection,
+  ProjectReviewersSection,
+  ProjectSharingSection,
+} from "./ProjectSharing";
 import { ProjectTransferSection } from "./ProjectTransfer";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
@@ -762,6 +766,7 @@ export function ProjectSettingsDialog({
         {projectId !== null && !defaultsOnly && (
           <ProjectProductApproversSection projectId={projectId} />
         )}
+        {projectId !== null && !defaultsOnly && <ProjectReviewersSection projectId={projectId} />}
       </DialogContent>
     </Dialog>
   );

@@ -3,10 +3,12 @@
 The review stage is the project's own (see
 :func:`omnigent.entities.project_ticket.review_stage_id`), whatever its ID or name.
 Traffic goes through server-delivered ticket turns, never agent-to-agent messages.
-Approval is bound to one commit: only the Reviewer's session may set ``approved``,
-and a new head from anyone else clears it until the approved commit has landed. A ticket
-with commits in other repositories approves each of those under its own key, such as
-``approved-docs``, so reporting one of them doesn't replace ``approved``.
+Approval is bound to one commit: only a reviewer persona's session may set ``approved``
+(the persona named Reviewer, or those the owner lists; see
+:mod:`omnigent.server.reviewer_identities`), and a new head from anyone else clears it
+until the approved commit has landed. A ticket with commits in other repositories
+approves each of those under its own key, such as ``approved-docs``, so reporting one
+of them doesn't replace ``approved``.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.github_pr_intake import OWNER_OK_LABEL, is_outside_requester
 from omnigent.server.persona_mentions import Mention
 from omnigent.server.product_approval import KIND_LABEL, KINDS, PRODUCT_OK_LABEL, ticket_kind
+from omnigent.server.reviewer_identities import approving_persona_ids
 
 REVIEWER_NAME = "Reviewer"
 APPROVED_LABEL = "approved"
@@ -43,6 +46,13 @@ def find_reviewer(personas: Iterable[Mention]) -> Mention | None:
         (persona for persona in personas if persona.name.casefold() == REVIEWER_NAME.casefold()),
         None,
     )
+
+
+def approving_reviewer_ids(config: dict[str, Any] | None, personas: Iterable[Mention]) -> set[str]:
+    """The personas whose sessions may approve: the owner's list, else the Reviewer."""
+    personas = list(personas)
+    reviewer = find_reviewer(personas)
+    return approving_persona_ids(config, personas, {reviewer.id} if reviewer else set())
 
 
 def label_value(labels: Iterable[dict[str, Any]] | None, key: str) -> str | None:
@@ -88,11 +98,18 @@ def other_repository_approvals(labels: Iterable[dict[str, Any]] | None) -> set[s
 
 def is_reviewer_session(conversation: Any, reviewer: Mention | None) -> bool:
     """Whether a session works for the Reviewer persona (by its server-owned label)."""
-    if reviewer is None or conversation is None:
+    if reviewer is None:
+        return False
+    return is_approver_session(conversation, {reviewer.id})
+
+
+def is_approver_session(conversation: Any, approver_ids: set[str]) -> bool:
+    """Whether a session works for one of *approver_ids* (by its server-owned label)."""
+    if conversation is None:
         return False
     return (getattr(conversation, "labels", None) or {}).get(
         PROJECT_IDENTITY_LABEL_KEY
-    ) == reviewer.id
+    ) in approver_ids
 
 
 def check_approval_change(
@@ -102,8 +119,10 @@ def check_approval_change(
     author_session_id: str | None,
     author_is_reviewer: bool,
 ) -> None:
-    """Refuse setting or changing ``approved`` from anyone but the Reviewer or the owner.
+    """Refuse setting or changing ``approved`` from anyone but a reviewer persona or the owner.
 
+    :param author_is_reviewer: Whether the session works for a persona that may approve,
+        see :func:`approving_reviewer_ids`.
     :raises OmnigentError: ``FORBIDDEN`` for another session, ``INVALID_INPUT``
         unless the value is a full 40-character lowercase commit SHA.
     """
@@ -111,7 +130,8 @@ def check_approval_change(
         return
     if author_session_id is not None and not author_is_reviewer:
         raise OmnigentError(
-            "Only the Reviewer persona's session can approve a change",
+            "Only a Reviewer persona's session can approve a change: the persona named "
+            "Reviewer, or those the project owner lists under Reviewers in project settings",
             code=ErrorCode.FORBIDDEN,
         )
     if not _SHA.fullmatch(after):

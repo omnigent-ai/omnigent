@@ -1,12 +1,20 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { copyText } from "@/lib/clipboard";
-import { getProject, listProjectShares, revokeProjectShare } from "@/lib/projectsApi";
-import { ProjectSharingSection } from "./ProjectSharing";
+import {
+  getProject,
+  listProjectIdentities,
+  listProjectShares,
+  revokeProjectShare,
+  updateProjectConfig,
+} from "@/lib/projectsApi";
+import { ProjectReviewersSection, ProjectSharingSection } from "./ProjectSharing";
 
 vi.mock("@/lib/projectsApi", () => ({
   getProject: vi.fn(),
+  listProjectIdentities: vi.fn(),
   listProjectShares: vi.fn(),
   revokeProjectShare: vi.fn(),
   setProjectShareRole: vi.fn(),
@@ -123,5 +131,77 @@ describe("ProjectSharingSection roles", () => {
     const picker = await screen.findByTestId("project-share-role");
     expect(picker.textContent).toContain("Manager");
     expect(screen.getByTestId("project-share-revoke")).toBeTruthy();
+  });
+});
+
+describe("ProjectReviewersSection", () => {
+  const reviewer = "a".repeat(32);
+  const managed = "b".repeat(32);
+
+  function withPersonas(config: Record<string, unknown>, shared = false) {
+    vi.mocked(getProject).mockResolvedValue({
+      id: "proj_1",
+      name: "Demo board",
+      owner_user_id: "owner@example.com",
+      shared,
+      config: { product_approvers: ["pat@example.com"], ...config },
+    } as Awaited<ReturnType<typeof getProject>>);
+    vi.mocked(listProjectIdentities).mockResolvedValue([
+      { id: "orchestrator", name: "Lead", builtin: true },
+      { id: reviewer, name: "Reviewer", builtin: false },
+      { id: managed, name: "Managed Reviewer", builtin: false },
+    ] as Awaited<ReturnType<typeof listProjectIdentities>>);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProjectReviewersSection projectId="proj_1" />
+      </QueryClientProvider>,
+    );
+  }
+
+  it("starts from the Reviewer and adds a second persona, keeping other settings", async () => {
+    const user = userEvent.setup();
+    vi.mocked(updateProjectConfig).mockResolvedValue(
+      {} as Awaited<ReturnType<typeof updateProjectConfig>>,
+    );
+    withPersonas({});
+
+    await waitFor(() =>
+      expect(screen.getByTestId("reviewer-list").textContent).toBe("Reviewer (default)"),
+    );
+    await user.click(await screen.findByRole("combobox", { name: "Persona to add as a reviewer" }));
+    expect(screen.queryByRole("option", { name: "Lead" })).toBeNull();
+    await user.click(screen.getByRole("option", { name: "Managed Reviewer" }));
+    await user.click(screen.getByTestId("reviewer-add"));
+
+    await waitFor(() =>
+      expect(updateProjectConfig).toHaveBeenCalledWith("proj_1", {
+        product_approvers: ["pat@example.com"],
+        reviewer_identities: [reviewer, managed],
+      }),
+    );
+  });
+
+  it("reads one stored ID as a list and removes back to the default", async () => {
+    vi.mocked(updateProjectConfig).mockResolvedValue(
+      {} as Awaited<ReturnType<typeof updateProjectConfig>>,
+    );
+    withPersonas({ reviewer_identities: managed });
+
+    expect(await screen.findByText("Managed Reviewer")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Remove Managed Reviewer as a reviewer" }));
+    await waitFor(() =>
+      expect(updateProjectConfig).toHaveBeenCalledWith("proj_1", {
+        product_approvers: ["pat@example.com"],
+      }),
+    );
+  });
+
+  it("shows a member the reviewers read-only", async () => {
+    withPersonas({ reviewer_identities: [reviewer, managed] }, true);
+
+    expect(await screen.findByText("Managed Reviewer")).toBeTruthy();
+    expect(screen.queryByRole("combobox", { name: "Persona to add as a reviewer" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /as a reviewer/ })).toBeNull();
   });
 });

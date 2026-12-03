@@ -2196,6 +2196,83 @@ async def test_only_the_owner_lists_other_projects_that_may_read_the_board(
     assert "board_readers" not in revoked.json()["config"]
 
 
+async def test_only_the_owner_lists_the_reviewer_personas(
+    multi_user_client: httpx.AsyncClient,
+) -> None:
+    """The reviewer list is owner-only: a Manager who is a product approver can't change it."""
+    client = multi_user_client
+    owner, bob = _as_user(ALICE), _as_user(BOB)
+    created = (await client.post("/v1/projects", json={"name": "Reviewers"}, headers=owner)).json()
+    path = f"/v1/projects/{created['id']}"
+    await client.post(f"{path}/shares", json={"user_id": BOB, "role": "manager"}, headers=owner)
+    approvers = {"product_approvers": [BOB]}
+    assert (await client.patch(path, json={"config": approvers}, headers=owner)).status_code == 200
+
+    listed = {**approvers, "reviewer_identities": ["b" * 32]}
+    for headers in (bob, _as_user("zz-stranger@example.com")):
+        refused = await client.patch(path, json={"config": listed}, headers=headers)
+        assert refused.status_code in (403, 404), refused.text
+    saved = await client.patch(path, json={"config": listed}, headers=owner)
+    assert saved.status_code == 200, saved.text
+    assert (await client.get(path, headers=bob)).json()["config"]["reviewer_identities"] == [
+        "b" * 32
+    ]
+
+
+async def test_a_listed_second_reviewer_persona_sets_and_clears_approved(
+    project_client: httpx.AsyncClient,
+) -> None:
+    """The owner's reviewer list lets a second persona approve; everyone else stays refused."""
+    created = (await project_client.post("/v1/projects", json={"name": "Two reviewers"})).json()
+    path = f"/v1/projects/{created['id']}"
+
+    async def persona(name: str) -> dict[str, Any]:
+        made = await project_client.post(
+            f"{path}/identities", json={"name": name, "instructions": "x"}
+        )
+        assert made.status_code in (200, 201), made.text
+        return made.json()
+
+    reviewer = await persona("Reviewer")
+    managed = await persona("Managed Reviewer")
+    builder = await persona("Builder")
+
+    def as_session(identity: dict[str, Any]) -> dict[str, str]:
+        return {ORCHESTRATION_SOURCE_HEADER: identity["active_session_id"]}
+
+    ticket = (await project_client.post(f"{path}/tickets", json={"title": "Change"})).json()
+    ticket_path = f"{path}/tickets/{ticket['id']}"
+    approve = {"labels": [{"key": "approved", "value": "a" * 40}]}
+
+    async def label(body: dict[str, Any], identity: dict[str, Any]) -> int:
+        response = await project_client.patch(ticket_path, json=body, headers=as_session(identity))
+        return response.status_code
+
+    # With no setting, only the persona named Reviewer approves.
+    assert await label(approve, managed) == 403
+    assert await label(approve, reviewer) == 200
+    assert await label({"labels": []}, reviewer) == 200
+
+    listed = {"config": {"reviewer_identities": [reviewer["id"], managed["id"]]}}
+    for headers in (
+        as_session(managed),
+        {RUNNER_TUNNEL_TOKEN_HEADER: "x"},
+    ):
+        denied = await project_client.patch(path, json=listed, headers=headers)
+        assert denied.status_code == 403, denied.text
+    for malformed in (["orchestrator"], [managed["id"], managed["id"]], 5):
+        bad = await project_client.patch(path, json={"config": {"reviewer_identities": malformed}})
+        assert bad.status_code == 400, (malformed, bad.text)
+    saved = await project_client.patch(path, json=listed)
+    assert saved.status_code == 200, saved.text
+
+    for identity in (managed, reviewer):
+        assert await label(approve, identity) == 200
+        assert await label({"labels": []}, identity) == 200
+    assert await label(approve, builder) == 403
+    assert await label({"labels": [{"key": "approved-docs", "value": "b" * 40}]}, managed) == 200
+
+
 async def test_a_role_keeps_a_stored_scope_its_session_never_sees(
     project_client: httpx.AsyncClient,
 ) -> None:

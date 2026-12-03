@@ -23,6 +23,11 @@ export interface ProjectConfig {
   product_approvers?: string[];
   /** Projects whose Lead may read this board's tickets, comments and stages. Owner-only. */
   board_readers?: string[];
+  /**
+   * Personas whose sessions may set or clear `approved`; unset means the one named
+   * Reviewer. A single stored ID reads as a list of one. Owner-only.
+   */
+  reviewer_identities?: string[] | string;
   /** Default host id, or the sandbox sentinel. */
   host_id?: string;
   /** Default working directory / repo path on that host. */

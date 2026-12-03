@@ -64,6 +64,7 @@ from omnigent.server.product_approval import (
     product_gate_problem,
     risk_ok_givers,
 )
+from omnigent.server.reviewer_identities import approving_persona_ids
 
 _logger = logging.getLogger(__name__)
 
@@ -664,7 +665,11 @@ class LandingQueue:
         )
 
     async def _trust(self, project: Any, event: dict[str, Any]) -> tuple[bool, bool]:
-        """Whether *event* is the owner's or the Reviewer's, and whether it is the Reviewer's."""
+        """Whether *event* is the owner's or a reviewer's, and whether it is a reviewer's.
+
+        A reviewer is the persona named Reviewer, or a persona the owner lists in the
+        project's ``reviewer_identities`` setting.
+        """
         if self._is_owner(project, event):
             return True, False
         session_id = event.get("session_id")
@@ -673,7 +678,11 @@ class LandingQueue:
         identities = await asyncio.to_thread(
             self._notifications.projects.list_identities, project.id, user_id=project.user_id
         )
-        reviewer = {i.id for i in identities if i.name.strip().casefold() == REVIEWER_IDENTITY}
+        reviewer = approving_persona_ids(
+            project.config,
+            identities,
+            {i.id for i in identities if i.name.strip().casefold() == REVIEWER_IDENTITY},
+        )
         conv = await asyncio.to_thread(
             self._notifications.inputs.conversations.get_conversation, session_id
         )

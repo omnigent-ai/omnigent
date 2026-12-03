@@ -47,6 +47,7 @@ vi.mock("./ProjectTicketStagesDialog", () => ({
 vi.mock("@/shell/ProjectSharing", () => ({
   ProjectSharingSection: () => <div data-testid="sharing-section" />,
   ProjectProductApproversSection: () => <div data-testid="approvers-section" />,
+  ProjectReviewersSection: () => <div data-testid="reviewers-section" />,
   ProjectBoardReadersSection: () => <div data-testid="board-readers-section" />,
 }));
 vi.mock("@/shell/ProjectTransfer", () => ({

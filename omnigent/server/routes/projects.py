@@ -71,6 +71,7 @@ from omnigent.server.project_router import (
     choose_router,
     lead_present,
 )
+from omnigent.server.reviewer_identities import validate_reviewer_identities
 from omnigent.server.role_session_modes import (
     ROLE_SESSION_CREATE_STATE,
     refuse_stored_skip_modes,
@@ -224,7 +225,7 @@ def _refuse_owner_config_write(
     *,
     is_owner: bool,
 ) -> None:
-    """The landing queue, product approvers and board readers are the owner's own settings.
+    """The landing queue, product approvers, board readers and reviewers are the owner's own.
 
     Agents and other members of a shared project are refused when they change them.
     """
@@ -628,6 +629,7 @@ def create_projects_router(
             request, None, body.config, None, user_id=user_id, conversation_store=None
         )
         validate_board_readers(body.config, None)
+        validate_reviewer_identities(body.config)
         key = creation_key(request) if "Idempotency-Key" in request.headers else None
         project_id = creation_id("project", user_id, key) if key else uuid.uuid4().hex
         project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
@@ -816,6 +818,7 @@ def create_projects_router(
             )
             _refuse_answering_role_write(body.config, stored.config if stored else None)
             validate_board_readers(body.config, project_id)
+            validate_reviewer_identities(body.config)
         session_id = None
         if body.main_session_id is not None:
             current = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)

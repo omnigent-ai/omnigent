@@ -8,11 +8,14 @@ import pytest
 
 from omnigent.errors import OmnigentError
 from omnigent.server.persona_mentions import Mention
+from omnigent.server.reviewer_identities import validate_reviewer_identities
 from omnigent.server.ticket_review import (
     approval_keys,
+    approving_reviewer_ids,
     check_approval_change,
     find_reviewer,
     is_approval_label,
+    is_approver_session,
     is_reviewer_session,
     other_repository_approvals,
     superseding_sha,
@@ -27,7 +30,7 @@ def test_only_the_reviewer_or_owner_sets_a_full_sha_approval() -> None:
     check_approval_change(None, SHA_A, author_session_id="s", author_is_reviewer=True)
     check_approval_change(None, SHA_A, author_session_id=None, author_is_reviewer=False)
     check_approval_change(SHA_A, None, author_session_id="worker", author_is_reviewer=False)
-    with pytest.raises(OmnigentError, match="Only the Reviewer"):
+    with pytest.raises(OmnigentError, match="Only a Reviewer persona's session"):
         check_approval_change(None, SHA_A, author_session_id="worker", author_is_reviewer=False)
     with pytest.raises(OmnigentError, match="40-character"):
         check_approval_change(None, "A" * 40, author_session_id=None, author_is_reviewer=False)
@@ -39,6 +42,39 @@ def test_reviewer_is_found_by_name_and_session_label() -> None:
     labelled = SimpleNamespace(labels={"omnigent.project_identity_id": "rev"})
     assert is_reviewer_session(labelled, REVIEWER)
     assert not is_reviewer_session(SimpleNamespace(labels={}), REVIEWER)
+
+
+def test_the_owner_can_list_the_personas_that_approve() -> None:
+    managed, builder = "b" * 32, "c" * 32
+    personas = [REVIEWER, Mention(managed, "Managed Reviewer"), Mention(builder, "Builder")]
+    # Unset, or nothing usable listed: the persona named Reviewer, as before.
+    for config in (None, {}, {"reviewer_identities": []}, {"reviewer_identities": ["x"]}):
+        assert approving_reviewer_ids(config, personas) == {"rev"}
+    assert approving_reviewer_ids(None, [Mention(builder, "Builder")]) == set()
+    # Listed: exactly those that are still the project's personas. One ID reads as a list.
+    listed = {"reviewer_identities": [managed, "d" * 32]}
+    assert approving_reviewer_ids(listed, personas) == {managed}
+    assert approving_reviewer_ids({"reviewer_identities": managed}, personas) == {managed}
+
+    def session(identity: str) -> SimpleNamespace:
+        return SimpleNamespace(labels={"omnigent.project_identity_id": identity})
+
+    assert is_approver_session(session(managed), {"rev", managed})
+    assert not is_approver_session(session(builder), {"rev", managed})
+    assert not is_approver_session(None, {"rev", managed})
+
+
+@pytest.mark.parametrize("listed", ["b" * 32, ["b" * 32, "c" * 32], []])
+def test_a_reviewer_list_is_one_or_more_distinct_persona_ids(listed: object) -> None:
+    validate_reviewer_identities({"reviewer_identities": listed})
+
+
+@pytest.mark.parametrize(
+    "listed", [["orchestrator"], ["b" * 32, "b" * 32], [f"{index:032x}" for index in range(11)], 5]
+)
+def test_a_malformed_reviewer_list_is_refused(listed: object) -> None:
+    with pytest.raises(OmnigentError):
+        validate_reviewer_identities({"reviewer_identities": listed})
 
 
 def test_a_different_sha_supersedes_the_approval_and_round_three_escalates() -> None:

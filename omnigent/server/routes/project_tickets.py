@@ -114,9 +114,11 @@ from omnigent.server.ticket_review import (
     RouteLimiter,
     approval_can_be_superseded,
     approval_keys,
+    approving_reviewer_ids,
     check_approval_change,
     find_reviewer,
     is_approval_label,
+    is_approver_session,
     is_reviewer_session,
     label_value,
     other_repository_approvals,
@@ -775,7 +777,7 @@ def create_project_tickets_router(
         before_labels: list[dict[str, Any]] | None,
         after_labels: list[dict[str, Any]],
     ) -> tuple[PersonaMentionTargets, Any, Mention, bool] | None:
-        """Refuse an approval that only the Reviewer or the owner may give.
+        """Refuse an approval that only a reviewer persona or the owner may give.
 
         Every approval counts: ``approved`` and another repository's ``approved-<repo>``.
         Creating a ticket goes through this too, with no labels before, so a ticket
@@ -784,6 +786,7 @@ def create_project_tickets_router(
         :returns: The review context when an approval changes, else ``None``.
         """
         context = None
+        may_approve: bool | None = None
         for key in approval_keys(before_labels, after_labels):
             approved_after = label_value(after_labels, key)
             approved_before = label_value(before_labels, key)
@@ -791,13 +794,29 @@ def create_project_tickets_router(
                 continue
             if context is None:
                 context = await review_context(request, project_id, who)
+            if may_approve is None:
+                may_approve = await is_approving_session(request, project_id, who)
             check_approval_change(
                 approved_before,
                 approved_after,
                 author_session_id=who.session_id,
-                author_is_reviewer=context is not None and context[3],
+                author_is_reviewer=may_approve,
             )
         return context
+
+    async def is_approving_session(request: Request, project_id: str, who: TicketActor) -> bool:
+        """Whether *who* is a session of a persona the project lets approve changes."""
+        targets: PersonaMentionTargets | None = getattr(
+            request.app.state, "persona_mention_targets", None
+        )
+        if targets is None or who.session_id is None:
+            return False
+        project = await targets.project(project_id, who.user_id)
+        approvers = approving_reviewer_ids(project.config, await targets.personas(project))
+        if not approvers:
+            return False
+        conversation = await asyncio.to_thread(conversations.get_conversation, who.session_id)
+        return is_approver_session(conversation, approvers)
 
     async def review_context(
         request: Request, project_id: str, who: TicketActor

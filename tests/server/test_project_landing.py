@@ -17,6 +17,7 @@ from omnigent.server import project_landing as landing
 
 BRANCH = "zz/target"
 STAGES = [{"id": "open"}, {"id": "in_progress"}, {"id": "review"}, {"id": "done"}]
+SECOND_REVIEWER = "b" * 32
 
 
 def git(repo: Path, *args: str) -> str:
@@ -118,20 +119,26 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         return True
 
     reviewer_session = SimpleNamespace(labels={"omnigent.project_identity_id": "rev"})
+    # A second reviewer persona, which approves only once the owner lists it.
+    second_reviewer_session = SimpleNamespace(
+        labels={"omnigent.project_identity_id": SECOND_REVIEWER}
+    )
+    sessions = {"rs": reviewer_session, "ms": second_reviewer_session}
     app = SimpleNamespace(
         state=SimpleNamespace(
             project_ticket_notifications=SimpleNamespace(
                 tickets=tickets,
                 projects=SimpleNamespace(
                     get=lambda *a, **k: project,
-                    list_identities=lambda *a, **k: [SimpleNamespace(id="rev", name="Reviewer")],
+                    list_identities=lambda *a, **k: [
+                        SimpleNamespace(id="rev", name="Reviewer"),
+                        SimpleNamespace(id=SECOND_REVIEWER, name="Managed Reviewer"),
+                    ],
                 ),
                 inputs=SimpleNamespace(
                     enqueue=enqueue,
                     deliver_pending=deliver,
-                    conversations=SimpleNamespace(
-                        get_conversation=lambda sid: reviewer_session if sid == "rs" else None
-                    ),
+                    conversations=SimpleNamespace(get_conversation=sessions.get),
                 ),
             )
         )
@@ -172,6 +179,24 @@ async def test_unapproved_or_wrongly_approved_or_risky_shas_are_refused(world) -
         await submit(world, sha)
     world.tickets.label("risk-ok", "yes")  # set by a person
     assert (await submit(world, sha))["queued"]
+
+
+async def test_an_approval_from_a_listed_reviewer_persona_lands(world) -> None:
+    sha = feature(world, "f-second-reviewer")
+    world.tickets.label("approved", sha, session_id="ms")
+    with pytest.raises(OmnigentError, match="Reviewer"):
+        await submit(world, sha)
+    world.project.config["reviewer_identities"] = ["a" * 32, SECOND_REVIEWER]
+    assert (await submit(world, sha))["queued"]
+
+
+async def test_once_reviewers_are_listed_only_they_approve(world) -> None:
+    sha = feature(world, "f-listed-only")
+    # A single stored ID reads as a list of one.
+    world.project.config["reviewer_identities"] = SECOND_REVIEWER
+    world.tickets.label("approved", sha, session_id="rs")
+    with pytest.raises(OmnigentError, match="Reviewer"):
+        await submit(world, sha)
 
 
 async def test_members_cannot_stand_in_for_the_owner_and_outside_prs_need_owner_ok(
