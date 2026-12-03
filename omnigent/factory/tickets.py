@@ -1105,9 +1105,9 @@ def list_tickets(
     :func:`completed_at`), each with its ``completed_at``, still newest filed first. A
     call reads at most :data:`SCAN_MAX` tickets and about
     :data:`COMPLETED_SINCE_EVENT_BUDGET` activity reads, so a page can hold few or none
-    while ``next_cursor`` continues. A ticket whose only recent activity is comments
-    costs one indexed read with nothing to decrypt, so a call may make one per ticket
-    it reads.
+    while ``next_cursor`` continues. A ticket with only comments since then still costs
+    one indexed read of up to :data:`COMPLETION_FIRST_PAGE` entries, so a call may make
+    one per ticket it reads.
     """
     require_level(caller, LEVEL_READ)
     if completed_since is not None:

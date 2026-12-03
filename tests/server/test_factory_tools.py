@@ -187,7 +187,17 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert (events["data"][0]["user_id"], events["data"][0]["session_id"]) == (ALICE, session_id)
     failed, problem = await _call(client, agent, "ticket_get", ticket_id=ticket["id"], extra=1)
     assert failed and problem.startswith("Invalid arguments"), problem
-    assert sent == [f"/v1/mcp/{FACTORY_MCP_SERVICE}"] * 5
+    # A finished ticket lists by when it finished.
+    failed, moved = await _call(
+        client, agent, "ticket_update", ticket_id=ticket["id"], stage_id="done"
+    )
+    assert not failed and isinstance(moved["completed_at"], int), moved
+    finished_at = moved["completed_at"]
+    failed, page = await _call(client, agent, "ticket_list", completed_since=finished_at)
+    assert not failed and [(row["id"], row["completed_at"]) for row in page["data"]] == [
+        (ticket["id"], finished_at)
+    ], page
+    assert sent == [f"/v1/mcp/{FACTORY_MCP_SERVICE}"] * 7
 
 
 async def test_each_tool_takes_the_level_its_service_requires(

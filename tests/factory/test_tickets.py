@@ -380,21 +380,7 @@ def test_a_ticket_finished_when_it_entered_the_end_stages_it_is_in(
     # Two moves a page, so the latest run of moves into end stages spans pages.
     monkeypatch.setattr(tickets, "COMPLETION_FIRST_PAGE", 2)
     monkeypatch.setattr(tickets, "COMPLETION_PAGE", 2)
-    factory.settings.update_stages(
-        project.id,
-        actor=EventActor(user_id=OWNER),
-        document={
-            "stages": [
-                {"id": "open", "name": "Open"},
-                {"id": "review", "name": "Review"},
-                {"id": "merged", "name": "Merged", "is_complete": True, "outcome": "done"},
-                {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
-            ]
-        },
-        moves={},
-    )
-    edited = factory.project(project.id)
-    assert edited is not None
+    edited = _end_stage_project(factory, project)
     owner = _as(edited)
 
     def moved(ticket: str, *stages: str) -> int:
@@ -471,8 +457,7 @@ def test_finished_since_pages_through_a_bounded_read_of_the_board(
         if index % 2 == 0:
             tickets.update_ticket(factory, owner, ticket, stage_id="merged")
             finished.append(ticket)
-    # Small windows and an event budget of one entry: each call still gets past a ticket.
-    monkeypatch.setattr(tickets, "SCAN_MAX", 2)
+    # An activity budget of one read: each call still gets past one ticket, then stops.
     monkeypatch.setattr(tickets, "COMPLETED_SINCE_EVENT_BUDGET", 1)
     listed, sizes, cursor = [], [], None
     while True:
