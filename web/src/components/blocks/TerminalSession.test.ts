@@ -350,6 +350,24 @@ describe("terminalKeyEventPayload", () => {
     expect(terminalKeyEventPayload(keyEvent({ key: "Backspace" }))).toBeNull();
   });
 
+  it("encodes Ctrl+/ as the unit separator a native terminal sends", () => {
+    expect(terminalKeyEventPayload(keyEvent({ key: "/", ctrlKey: true }))).toBe("\x1f");
+    // Layouts such as German type "/" with Shift+7.
+    expect(terminalKeyEventPayload(keyEvent({ key: "/", ctrlKey: true, shiftKey: true }))).toBe(
+      "\x1f",
+    );
+    // Plain "/", ⌘/, Alt variants and US Ctrl+Shift+/ ("?") keep their default handling.
+    expect(terminalKeyEventPayload(keyEvent({ key: "/" }))).toBeNull();
+    expect(terminalKeyEventPayload(keyEvent({ key: "/", metaKey: true }))).toBeNull();
+    expect(terminalKeyEventPayload(keyEvent({ key: "/", ctrlKey: true, altKey: true }))).toBeNull();
+    expect(
+      terminalKeyEventPayload(keyEvent({ key: "?", ctrlKey: true, shiftKey: true })),
+    ).toBeNull();
+    expect(
+      terminalKeyEventPayload(keyEvent({ key: "/", ctrlKey: true, isComposing: true })),
+    ).toBeNull();
+  });
+
   it("leaves plain Enter on xterm's default path", () => {
     expect(terminalKeyEventPayload(keyEvent({ key: "Enter" }))).toBeNull();
   });
@@ -1065,6 +1083,26 @@ describe("TerminalSession", () => {
     expect(term.buffer.active.getLine(0)?.getCell(0)?.isBgRGB()).toBe(true);
     expect(term.buffer.active.getLine(0)?.getCell(0)?.getBgColor()).toBe(0xf4f4f4);
     expect(term.options.theme?.extendedAnsi).toBeUndefined();
+    session.dispose();
+  });
+
+  it.each([
+    ["Ctrl+/", { key: "/", code: "Slash", keyCode: 191 }],
+    ["Ctrl+7", { key: "7", code: "Digit7", keyCode: 55 }],
+  ])("sends the unit separator a native terminal sends for %s", (_chord, key) => {
+    const { session, container, socket } = makeSession();
+    socket.open();
+
+    container
+      .querySelector("textarea")!
+      .dispatchEvent(
+        new KeyboardEvent("keydown", { ...key, ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+
+    const input = socket.sent.flatMap((frame) =>
+      typeof frame === "string" ? [] : [new TextDecoder().decode(frame)],
+    );
+    expect(input).toEqual(["\x1f"]);
     session.dispose();
   });
 

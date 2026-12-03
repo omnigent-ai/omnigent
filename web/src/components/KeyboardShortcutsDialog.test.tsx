@@ -8,6 +8,7 @@ import {
   openKeyboardShortcuts,
 } from "./KeyboardShortcutsDialog";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
+import { mountKeystrokeSurface } from "@/test/keystrokeSurfaces";
 
 // The pinned-session row shows in both shells; only its chord differs (Alt in
 // the browser). Default the mock to browser (false); flip per-test for native.
@@ -219,6 +220,27 @@ describe("KeyboardShortcutsDialog", () => {
     supportsDesktopCommands.mockReturnValue(true);
     rerender(<KeyboardShortcutsList />);
     expect(keysFor("Open a new browser tab")).toEqual(["Ctrl", "T"]);
+  });
+
+  it("leaves Ctrl+/ to a focused terminal", () => {
+    render(<KeyboardShortcutsDialog />);
+    const { surface, input } = mountKeystrokeSurface("xterm");
+
+    fireEvent.keyDown(input, { key: "/", ctrlKey: true });
+
+    expect(screen.queryByText("Keyboard shortcuts")).toBeNull();
+    surface.remove();
+  });
+
+  it("still opens on ⌘/ from a focused terminal on macOS, where xterm drops ⌘ chords", () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    render(<KeyboardShortcutsDialog />);
+    const { surface, input } = mountKeystrokeSurface("xterm");
+
+    fireEvent.keyDown(input, { key: "/", metaKey: true });
+
+    expect(screen.getByText("Keyboard shortcuts")).toBeTruthy();
+    surface.remove();
   });
 
   it("toggles closed on a second hotkey press", async () => {
