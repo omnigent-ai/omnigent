@@ -11,6 +11,7 @@ legacy writers, history preservation, and guarded rollback.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
@@ -25,6 +26,7 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from alembic.util.exc import CommandError
 from packaging.version import Version
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -808,6 +810,11 @@ class _RollbackDatabase:
                                 conn.execute(sa.text(f"DELETE FROM {preparer.quote(table)}"))
                     self._migrate_to(revision)
                 except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Could not reuse the rollback database at revision %s; rebuilding it",
+                        revision,
+                        exc_info=True,
+                    )
                     self.drop()
                     self._engine = self._build(revision)
         except BaseException:
@@ -933,10 +940,13 @@ def test_rollback_database_does_not_retry_failed_fresh_build(
 
 
 def test_rollback_database_rebuilds_after_unreachable_transition(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
     database = _RollbackDatabase(tmp_path)
+    logger = logging.getLogger(__name__)
+    # Alembic replaces the root handlers, so capture this logger directly.
+    logger.addHandler(caplog.handler)
     try:
         engine = database.lend(_COMPLETED_STATE_REVISION)
         with engine.begin() as conn:
@@ -945,6 +955,13 @@ def test_rollback_database_rebuilds_after_unreachable_transition(
 
         rebuilt = database.lend(_DISPATCH_REVISION)
 
+        warning = next(record for record in caplog.records if record.name == __name__)
+        assert warning.levelno == logging.WARNING
+        assert _DISPATCH_REVISION in warning.getMessage()
+        assert warning.exc_info is not None
+        assert isinstance(warning.exc_info[1], CommandError)
+        assert "not a valid downgrade target" in str(warning.exc_info[1])
+        assert warning.exc_info[2] is not None
         assert rebuilt is not engine
         tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=rebuilt)
         with rebuilt.begin() as conn:
@@ -963,6 +980,7 @@ def test_rollback_database_rebuilds_after_unreachable_transition(
             )
             assert conn.execute(sa.select(sa.func.count()).select_from(tasks)).scalar_one() == 1
     finally:
+        logger.removeHandler(caplog.handler)
         database.close()
 
 
