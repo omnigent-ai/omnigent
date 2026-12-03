@@ -1069,6 +1069,58 @@ def test_ucode_config_refreshes_live_models_and_builds_picker_options(
         },
     ]
 
+    # The fable filter works on a copy, so the remembered discovery keeps every family.
+    (remembered,) = [catalog for _, catalog in claude_native._live_claude_discovery.values()]
+    assert "fable" in remembered.families
+
+
+def test_live_claude_catalog_reuses_a_recent_discovery_only_where_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolutions discover live; the picker's scope reuses a recent success, never a failure."""
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host="https://example.com", token="token"),
+    )
+    answers: list[DatabricksClaudeCatalog | Exception] = [
+        DatabricksClaudeCatalog(
+            families={"opus": "catalog-opus-a"}, model_ids=("catalog-opus-a",)
+        ),
+        DatabricksClaudeCatalog(
+            families={"opus": "catalog-opus-b"}, model_ids=("catalog-opus-b",)
+        ),
+        OSError("model listing unavailable"),
+    ]
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+    key = ("test-profile", "https://example.com")
+
+    first = claude_native._live_claude_catalog(*key)
+    with claude_native.reusing_live_claude_discovery(300.0):
+        assert claude_native._live_claude_catalog(*key) is first
+    assert len(answers) == 2
+
+    # Outside the picker's scope every resolution discovers, refreshing what it reuses.
+    newer = claude_native._live_claude_catalog(*key)
+    assert newer.families == {"opus": "catalog-opus-b"}
+    with claude_native.reusing_live_claude_discovery(300.0):
+        assert claude_native._live_claude_catalog(*key) is newer
+
+    remembered_at, _ = claude_native._live_claude_discovery[key]
+    claude_native._live_claude_discovery[key] = (remembered_at - 301.0, newer)
+    with claude_native.reusing_live_claude_discovery(300.0), pytest.raises(OSError):
+        claude_native._live_claude_catalog(*key)
+    assert claude_native._live_claude_discovery[key] == (remembered_at - 301.0, newer)
+
 
 def test_claude_native_static_model_options_list_nothing(
     monkeypatch: pytest.MonkeyPatch,
