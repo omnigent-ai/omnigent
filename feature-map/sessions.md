@@ -168,6 +168,9 @@ the header menu), and each place is a separate entry point.
   linked sessions. Viewers can read; Editors and Managers can create, edit and
   move tickets. Older servers without ticket-service availability retain the
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
+  The board’s **Team** button opens the mandate, roles and role-session controls.
+  The owner’s **Factory** switch in Project settings enables or disables the board
+  (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;

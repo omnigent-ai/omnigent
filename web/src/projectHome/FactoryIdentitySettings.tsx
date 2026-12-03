@@ -388,7 +388,9 @@ function OwnerSettings({
       )}
       {(unsupportedMode || (resolved && needsExplicitMode && !mode)) && (
         <p role="alert" className="text-destructive">
-          Choose a supported permission mode before starting this role's sessions.
+          {unsupportedMode
+            ? "This permission mode is not offered for the selected harness. New sessions may be refused until it is changed."
+            : "No role permission mode is set. New sessions use the project’s settings and may be refused if those settings are unsupported."}
         </p>
       )}
       {others.length > 0 && (

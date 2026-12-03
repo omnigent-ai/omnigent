@@ -361,6 +361,7 @@ function NewRoleForm({
   onCreated: (identityId: string) => void;
 }) {
   const refresh = useRefreshTeam(projectId);
+  const queryClient = useQueryClient();
   const [name, setName] = useState("");
   const [instructions, setInstructions] = useState("");
   const [overrides, setOverrides] = useState<SessionOverrides>({});
@@ -377,6 +378,14 @@ function NewRoleForm({
         }),
       }),
     onSuccess: async (identity) => {
+      queryClient.setQueryData<IdentityPage>(
+        factoryKeys.identities(projectId),
+        (page) =>
+          page && {
+            ...page,
+            data: [...page.data.filter((item) => item.id !== identity.id), identity],
+          },
+      );
       await refresh();
       onCreated(identity.id);
     },
