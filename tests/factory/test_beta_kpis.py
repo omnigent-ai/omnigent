@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -9,9 +10,12 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 from pydantic import ValidationError
 
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import workspace_scope
+from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import cleanup, kinds, kpis
 from omnigent.factory.beta.kpi_models import SetProjectKpis
 from omnigent.factory.beta.store import (
@@ -65,12 +69,56 @@ def test_revisions_are_numeric_and_heads_and_roles_are_independent(
         monkeypatch.setitem(kinds.DOC_KINDS, name, replace(kinds.DOC_KINDS[name], burst=100))
     assert kpis.current(runtime, project) == {"revision": 0, "kpis": []}
     for revision in range(1, 13):
-        saved = kpis.save(runtime, project, _body(revision - 1), user_id=OWNER)
+        body = SetProjectKpis.model_validate(
+            {
+                "base_revision": revision - 1,
+                "kpis": [
+                    {
+                        **DEFINITION,
+                        "name": f"  Weekly   deliveries {revision}  ",
+                        "target": revision,
+                    },
+                    {
+                        "name": "  Team   confidence ",
+                        "metric": "none",
+                        "why": " Build   trust. ",
+                        "not_measured_reason": " Survey   pending. ",
+                    },
+                ],
+            }
+        )
+        saved = kpis.save(runtime, project, body, user_id=OWNER)
         assert saved["revision"] == revision
         assert saved["created_by_user_id"] == OWNER
+    expected = [
+        {
+            **DEFINITION,
+            "name": "Weekly deliveries 12",
+            "target": 12.0,
+            "not_measured_reason": None,
+        },
+        {
+            "name": "Team confidence",
+            "metric": "none",
+            "why": "Build trust.",
+            "target": None,
+            "direction": None,
+            "not_measured_reason": "Survey pending.",
+        },
+    ]
     assert kpis.current(runtime, project)["revision"] == 12
+    assert kpis.current(runtime, project)["kpis"] == expected
     page = kpis.revisions(runtime, project, limit=5)
     assert [row["revision"] for row in page["items"]] == [12, 11, 10, 9, 8]
+    for row in page["items"]:
+        assert row["kpis"] == [
+            {
+                **expected[0],
+                "name": f"Weekly deliveries {row['revision']}",
+                "target": row["revision"],
+            },
+            expected[1],
+        ]
     page = kpis.revisions(runtime, project, before=page["next_before"], limit=100)
     assert [row["revision"] for row in page["items"]] == list(range(7, 0, -1))
     assert page["next_before"] is None
@@ -87,6 +135,9 @@ def test_revisions_are_numeric_and_heads_and_roles_are_independent(
             row["revision"]
             for row in kpis.revisions(runtime, project, identity_id=role.id)["items"]
         ] == [2, 1]
+        assert kpis.current(runtime, project, identity_id=role.id)["kpis"] == [
+            {**DEFINITION, "not_measured_reason": None}
+        ]
     assert runtime.beta.get_doc(project, "kpi_head", "project").payload["revision"] == 12
     with pytest.raises(BetaRevisionConflictError):
         kpis.save(runtime, project, _body(1))
@@ -96,8 +147,11 @@ def test_revisions_are_numeric_and_heads_and_roles_are_independent(
 def test_concurrent_saves_preserve_every_revision_and_reject_stale_bases(
     runtime: FactoryRuntime, project: str
 ) -> None:
+    barrier = threading.Barrier(2, timeout=30)
+
     def save(base: int | None) -> int | str:
         with workspace_scope(0):
+            barrier.wait()
             try:
                 return kpis.save(runtime, project, _body(base))["revision"]
             except BetaRevisionConflictError:
@@ -161,6 +215,52 @@ def test_bad_head_and_existing_next_revision_are_never_overwritten(
     assert kpis.current(runtime, project)["revision"] == 0
 
 
+@pytest.mark.parametrize("role", [False, True])
+@pytest.mark.parametrize("damage", ["head_version", "revision_version", "unreadable_revision"])
+def test_readers_skip_unsupported_or_unreadable_current_payloads(
+    runtime: FactoryRuntime, project: str, db_uri: str, role: bool, damage: str
+) -> None:
+    identity_id = (
+        runtime.identities.create_identity(project, actor_user_id=OWNER, name="Builder").id
+        if role
+        else None
+    )
+    older = kpis.save(runtime, project, _body(0), identity_id=identity_id)
+    kpis.save(runtime, project, _body(1), identity_id=identity_id)
+    head = identity_id or "project"
+    kind = "role_kpi_rev" if role else "kpi_rev"
+    key = f"{head}:2" if role else "2"
+    if damage == "head_version":
+        runtime.beta.put_doc(project, "kpi_head", head, {"v": 2, "revision": 2})
+    elif damage == "revision_version":
+        runtime.beta.put_doc(project, kind, key, {"v": 2, "revision": 2, "kpis": []})
+    else:
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlBetaFactoryDoc)
+                .where(
+                    SqlBetaFactoryDoc.workspace_id == 0,
+                    SqlBetaFactoryDoc.project_id == project,
+                    SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[kind].code,
+                    SqlBetaFactoryDoc.doc_key == key.encode(),
+                )
+                .values(payload={"kpis": []})
+            )
+        assert runtime.beta.get_doc(project, kind, key) is None
+    assert kpis.current(runtime, project, identity_id=identity_id) == {"revision": 0, "kpis": []}
+    page = kpis.revisions(runtime, project, identity_id=identity_id, limit=1)
+    assert page["items"] == []
+    if damage == "head_version":
+        assert page["next_before"] is None
+        with pytest.raises(BetaStoreError, match="The KPI head cannot be read safely"):
+            kpis.save(runtime, project, _body(), identity_id=identity_id)
+    else:
+        assert page["next_before"] == 2
+        assert kpis.revisions(
+            runtime, project, identity_id=identity_id, before=page["next_before"], limit=1
+        ) == {"items": [older], "next_before": None}
+
+
 def test_rebuild_pages_stage_events_and_replays_without_writes(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -210,7 +310,7 @@ def test_rebuild_pages_stage_events_and_replays_without_writes(
 
 
 def test_closed_gate_runs_no_beta_statements_or_rebuild_event_reads(
-    runtime: FactoryRuntime, project: str, closed: set[str]
+    runtime: FactoryRuntime, project: str, closed: set[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     closed.add(project)
     with recorded_statements(engines=[runtime.beta._engine]) as statements:
@@ -218,6 +318,9 @@ def test_closed_gate_runs_no_beta_statements_or_rebuild_event_reads(
         assert runtime.beta.get_doc(project, "kpi_head", "project") is None
     assert statements == []
     runtime._enabled_for = lambda _: False
+    monkeypatch.setattr(
+        runtime.tickets, "list_events", lambda *args, **kwargs: pytest.fail("read gated events")
+    )
     assert kpis.rebuild_stage_moves(runtime, project, uuid.uuid4().hex)["written"] == 0
 
 

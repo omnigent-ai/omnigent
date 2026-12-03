@@ -1106,7 +1106,7 @@ async def test_kpi_writes_require_the_owner_in_person(make: Any, db_uri: str) ->
 async def test_kpi_tools_require_read_or_manager_and_only_the_current_lead_can_save(
     make: Any, db_uri: str
 ) -> None:
-    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.factory.identity_store import LEAD_IDENTITY_ID, LEAD_IDENTITY_UUID
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
     app, _, project, _ = await make("factory", opted_in=True, people=True)
@@ -1127,6 +1127,17 @@ async def test_kpi_tools_require_read_or_manager_and_only_the_current_lead_can_s
             session, "kpis_set", {"kpis": [], "identity_id": role.id}, {"run_as": ALICE}
         )
     )["isError"] is False
+    for identity_id in (
+        LEAD_IDENTITY_ID,
+        LEAD_IDENTITY_UUID,
+        "00000000-0000-0000-0000-000000000001",
+    ):
+        result = await provider.call(
+            session, "kpis_set", {"kpis": [], "identity_id": identity_id}, {"run_as": ALICE}
+        )
+        assert result["isError"]
+        assert "own KPIs" in result["result"]["output"]
+    assert runtime.beta.get_doc(project, "kpi_head", LEAD_IDENTITY_UUID) is None
     assert (
         await provider.call(
             session, "kpis_set", {"kpis": [], "base_revision": 0}, {"run_as": ALICE}

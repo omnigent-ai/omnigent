@@ -30,24 +30,31 @@ def _head_key(runtime: "FactoryRuntime", project: str, identity_id: str | None) 
     return identity.id
 
 
+def _head_revision(runtime: "FactoryRuntime", project: str, head: str) -> int:
+    """Return zero when the head is missing or cannot be read by this server."""
+    doc = runtime.beta.get_doc(project, "kpi_head", head)
+    if doc is None:
+        return 0
+    revision = doc.payload.get("revision")
+    if doc.payload.get("v") != 1 or type(revision) is not int or not 1 <= revision < 10**18:
+        return 0
+    return revision
+
+
 def current(
     runtime: "FactoryRuntime", project: str, *, identity_id: str | None = None
 ) -> dict[str, Any]:
-    """Read the current definitions; revision zero means no definitions were saved."""
+    """Read the current definitions; revision zero means none are readable."""
     head = _head_key(runtime, project, identity_id)
-    store = runtime.beta
-    doc = store.get_doc(project, "kpi_head", head)
-    if doc is None:
+    revision = _head_revision(runtime, project, head)
+    if revision == 0:
         return {"revision": 0, "kpis": []}
-    revision = doc.payload.get("revision")
-    if doc.payload.get("v") != 1 or type(revision) is not int or revision < 1:
-        raise BetaStoreError("The KPI head cannot be read safely")
     kind, key = (
         ("kpi_rev", str(revision)) if head == "project" else ("role_kpi_rev", f"{head}:{revision}")
     )
-    saved = store.get_doc(project, kind, key)
+    saved = runtime.beta.get_doc(project, kind, key)
     if saved is None or saved.payload.get("v") != 1:
-        raise BetaStoreError("The current KPI revision is unavailable")
+        return {"revision": 0, "kpis": []}
     return saved.payload
 
 
@@ -94,7 +101,7 @@ def revisions(
     if not 1 <= limit <= PAGE_MAX or (before is not None and before < 1):
         raise BetaStoreError("Invalid revision page")
     head = _head_key(runtime, project, identity_id)
-    latest = current(runtime, project, identity_id=identity_id)["revision"]
+    latest = _head_revision(runtime, project, head)
     start = min(latest, before - 1) if before is not None else latest
     end = max(0, start - limit)
     kind = "kpi_rev" if head == "project" else "role_kpi_rev"
@@ -166,6 +173,11 @@ def set_tool(call: "BetaToolCall") -> str:
     runtime.require_coordination(call.conversation.id, "Changing KPIs")
     arguments = dict(call.arguments)
     identity_id = arguments.pop("identity_id", None)
+    if (
+        identity_id is not None
+        and _head_key(runtime, project.id, identity_id) == LEAD_IDENTITY_UUID
+    ):
+        raise BetaStoreError("A role cannot set its own KPIs")
     try:
         body = SetProjectKpis.model_validate(arguments)
     except ValidationError as exc:
