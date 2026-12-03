@@ -383,6 +383,43 @@ def test_a_damaged_counter_is_not_mistaken_for_an_outage(
     assert list(_claims(store)) == ["C0FIRST"]
 
 
+def test_damaged_workspace_counters_do_not_stop_claim_renewals(
+    db_uri: str,
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for workspace in (4, 9):
+        project = uuid.uuid4().hex
+        _live(db_uri, project, workspace=workspace)
+        with workspace_scope(workspace):
+            _link(store, project, uuid.uuid4().hex, "C0HELD")
+    docs = SqlBetaFactoryDoc
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(docs)
+            .where(
+                docs.workspace_id == 4,
+                docs.project_id == WORKSPACE_SCOPE,
+                docs.kind == COUNTER_KIND_CODE,
+            )
+            .values(payload=sa.literal(b"\x01\x00not a compression frame", sa.LargeBinary))
+        )
+    queue_states = []
+    sweep_queue = store.sweep_queue
+
+    def queue_swept(state: dict[str, Any]) -> Any:
+        queue_states.append(dict(state))
+        return sweep_queue(state)
+
+    monkeypatch.setattr(store, "sweep_queue", queue_swept)
+    clock.now += 86_400
+    assert _sweep(store) == 0
+    assert queue_states and all(state["claims_complete"] for state in queue_states)
+    for workspace in (4, 9):
+        assert _expiry(db_uri, "C0HELD", workspace) == day_of(clock.now) + CLAIM_TTL_DAYS
+
+
 @pytest.mark.parametrize("down", ["decrypt", "encrypt"])
 def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
     db_uri: str, store: SqlAlchemyBetaFactoryStore, monkeypatch: pytest.MonkeyPatch, down: str
@@ -509,6 +546,8 @@ def test_plain_writes_refuse_a_claim_and_the_kind_that_holds_it(
             store.put_doc(scope, name, key, {"v": 1, "channel_id": "C0X", "target": "k"})
         with pytest.raises(BetaStoreError, match=f"^{name} documents are written and deleted"):
             store.delete_doc(scope, name, key)
+        with pytest.raises(BetaStoreError):
+            store.add_to_totals(scope, name, {key: 1}, field="n")
 
     # The paired writes still change them.
     payload = {"v": 1, "target": "k"}
@@ -584,7 +623,7 @@ def test_the_sweep_renews_held_claims_and_releases_those_whose_holder_is_gone(
     assert _expiry(db_uri, "C0LIVE") == written + 1 and _expiry(db_uri, "C0VAGUE") == written
     counters = _docs(db_uri, WORKSPACE_SCOPE, COUNTER_KIND_CODE)
     assert len(counters) == 2
-    assert all(row == ({"v": 1, "n": 2}, written + 1) for row in counters.values())
+    assert all(row == ({"v": 1, "n": 2}, written) for row in counters.values())
     clock.now += (CLAIM_TTL_DAYS + 5) * 86_400
     assert _sweep(store) == 0 and run_purge(store, holder="worker") == 1
     assert list(_claims(store)) == ["C0LIVE"]

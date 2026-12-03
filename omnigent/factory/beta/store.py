@@ -1092,7 +1092,7 @@ class SqlAlchemyBetaFactoryStore:
         :param field: The payload field that holds each document's total.
         :returns: What happened to each key, or ``None`` when gated off.
         :raises BetaStoreError: For more than :data:`ADD_MAX` keys, an amount that isn't
-            an integer, or a kind that doesn't live in a project.
+            an integer, a kind that doesn't live in a project, or a paired kind.
         :raises EnvelopeCipherUnavailableError: When a temporary cipher outage prevents
             reading a document. Nothing is written then.
         """
@@ -1100,6 +1100,7 @@ class SqlAlchemyBetaFactoryStore:
         spec = _doc_kind(kind, project)
         if spec.scope is not Scope.PROJECT:
             raise BetaStoreError("only a project's documents keep totals")
+        _refuse_paired(kind)
         if len(amounts) > ADD_MAX:
             raise BetaStoreError(f"add to at most {ADD_MAX} totals at once")
         raw_keys = {key: _key(spec, key) for key in amounts}
@@ -2058,7 +2059,6 @@ class SqlAlchemyBetaFactoryStore:
                     continue
                 released += 1
             if renew:
-                self._count(session, workspace, WORKSPACE_SCOPE, claim, 0, now)
                 session.execute(
                     update(docs).where(*scope, docs.doc_key.in_(renew)).values(expires_day=renewed)
                 )
