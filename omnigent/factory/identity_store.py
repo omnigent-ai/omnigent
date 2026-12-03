@@ -21,12 +21,22 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from sqlalchemy import delete, select
+from sqlalchemy import LargeBinary, delete, select, type_coerce
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
-from omnigent.db.db_models import SqlProject, SqlProjectIdentity, current_workspace_id
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlProjectIdentity,
+    current_workspace_id,
+)
+from omnigent.db.envelope import EnvelopedText, EnvelopeSizeError, open_text_envelopes
+from omnigent.db.envelope_rows import (
+    flush_envelope_rows,
+    get_envelope_row,
+    select_envelope_rows,
+)
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     get_or_create_engine,
@@ -358,6 +368,8 @@ def _forget_identity(project: SqlProject, identity_id: str) -> None:
 def _sized(write: Callable[[], _T]) -> _T:
     try:
         return write()
+    except EnvelopeSizeError as exc:
+        raise _invalid(str(exc)) from exc
     except StatementError as exc:
         if isinstance(exc.orig, ValueError):
             raise _invalid(str(exc.orig)) from exc
@@ -384,7 +396,7 @@ def insert_lead_if_missing(session: Session, project_id: str) -> SqlProjectIdent
     The caller holds the project row lock.
     """
     key = (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
-    row = session.get(SqlProjectIdentity, key)
+    row = get_envelope_row(session, SqlProjectIdentity, key)
     if row is None:
         row = SqlProjectIdentity(
             project_id=project_id,
@@ -395,7 +407,7 @@ def insert_lead_if_missing(session: Session, project_id: str) -> SqlProjectIdent
             created_at=now_epoch(),
         )
         session.add(row)
-        session.flush()
+        flush_envelope_rows(session)
     return row
 
 
@@ -463,8 +475,10 @@ class SqlAlchemyProjectIdentityStore:
             _require_owner(
                 _locked_project(session, project_id), actor_user_id, "get the Lead this way"
             )
-            lead = session.get(
-                SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
+            lead = get_envelope_row(
+                session,
+                SqlProjectIdentity,
+                (current_workspace_id(), project_id, LEAD_IDENTITY_UUID),
             )
             if lead is None:
                 raise OmnigentError(
@@ -546,7 +560,7 @@ class SqlAlchemyProjectIdentityStore:
                 created_at=now_epoch(),
             )
             session.add(row)
-            session.flush()
+            flush_envelope_rows(session)
             return _identity(row, self._session_ids)
 
         identity = _sized(
@@ -561,7 +575,7 @@ class SqlAlchemyProjectIdentityStore:
     def _other_names(session: Session, project_id: str, *, exclude_id: str | None) -> set[str]:
         """Casefolded names of the project's identities besides the Lead (at most the cap)."""
         stmt = (
-            select(SqlProjectIdentity.id, SqlProjectIdentity.name)
+            select(SqlProjectIdentity.id, type_coerce(SqlProjectIdentity.name, LargeBinary))
             .where(
                 SqlProjectIdentity.workspace_id == current_workspace_id(),
                 SqlProjectIdentity.project_id == project_id,
@@ -569,14 +583,25 @@ class SqlAlchemyProjectIdentityStore:
             )
             .limit(IDENTITY_MAX_COUNT + 1)
         )
-        return {name.casefold() for row_id, name in session.execute(stmt) if row_id != exclude_id}
+        rows = list(session.execute(stmt.order_by(SqlProjectIdentity.id)))
+        column_type = SqlProjectIdentity.__table__.c.name.type
+        assert isinstance(column_type, EnvelopedText)
+        names = open_text_envelopes(
+            current_workspace_id(),
+            [row[1] for row in rows],
+            max_stored_bytes=column_type.max_stored_bytes,
+            domain=column_type.domain,
+        )
+        return {
+            name.casefold() for row, name in zip(rows, names, strict=True) if row[0] != exclude_id
+        }
 
     def get_identity(self, project_id: str, identity_id: str) -> ProjectIdentity | None:
         key = self._key(project_id, identity_id)
         if key is None:
             return None
         with self._session("select_project_identity") as session:
-            row = session.get(SqlProjectIdentity, key)
+            row = get_envelope_row(session, SqlProjectIdentity, key)
             return _identity(row, self._session_ids) if row is not None else None
 
     def list_identities(
@@ -611,7 +636,7 @@ class SqlAlchemyProjectIdentityStore:
             )
         stmt = stmt.order_by(SqlProjectIdentity.created_at, SqlProjectIdentity.id).limit(limit + 1)
         with self._session("list_project_identities") as session:
-            rows = list(session.execute(stmt).scalars())
+            rows = select_envelope_rows(session, stmt, SqlProjectIdentity)
         page = rows[:limit]
         cursor = f"{page[-1].created_at}:{page[-1].id}" if len(rows) > limit else None
         return Page([_identity(row, self._session_ids) for row in page], cursor)
@@ -657,7 +682,7 @@ class SqlAlchemyProjectIdentityStore:
             require_active_account(session, actor_user_id)
             project = _locked_project(session, key[1])
             _require_attributable(project, actor_user_id)
-            row = session.get(SqlProjectIdentity, key)
+            row = get_envelope_row(session, SqlProjectIdentity, key)
             if row is None:
                 return None
             settings = _settings(project)
@@ -714,7 +739,7 @@ class SqlAlchemyProjectIdentityStore:
                 )
                 row.session_overrides = next_overrides
             row.updated_at = now_epoch()
-            session.flush()
+            flush_envelope_rows(session)
             return _identity(row, self._session_ids)
 
         identity = _sized(
@@ -755,7 +780,7 @@ class SqlAlchemyProjectIdentityStore:
                 return False
 
         def write(session: Session) -> bool:
-            row = session.get(SqlProjectIdentity, key, with_for_update=True)
+            row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=True)
             if row is None:
                 return False
             if expected is not _ANY_SESSION and row.active_session_id != stored_expected:
@@ -794,7 +819,7 @@ class SqlAlchemyProjectIdentityStore:
                     "Only a Manager in person can delete an identity",
                     code=ErrorCode.FORBIDDEN,
                 )
-            row = session.get(SqlProjectIdentity, key)
+            row = get_envelope_row(session, SqlProjectIdentity, key)
             if row is None:
                 return False
             if row.id == LEAD_IDENTITY_UUID:

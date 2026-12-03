@@ -7813,6 +7813,8 @@ export function useProjectFolderMenu(
   const [deleteOpen, setDeleteOpen] = useState(false);
   // Set once the first Delete click finds members whose agents are working.
   const [deleteRunningCount, setDeleteRunningCount] = useState<number | null>(null);
+  const [deleteTicketCount, setDeleteTicketCount] = useState<number | "unknown" | null>(null);
+  const [deleteTicketsRemaining, setDeleteTicketsRemaining] = useState<number | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -7888,6 +7890,8 @@ export function useProjectFolderMenu(
       openDelete: () => {
         menuOpenedDialogRef.current = true;
         setDeleteRunningCount(null);
+        setDeleteTicketCount(null);
+        setDeleteTicketsRemaining(null);
         setDeleteOpen(true);
       },
       onMenuOpen: () => {
@@ -7907,6 +7911,51 @@ export function useProjectFolderMenu(
     () => (mute ? { ...baseActions, mute } : baseActions),
     [baseActions, mute],
   );
+
+  function deleteDescription() {
+    if (deleteTicketCount !== null)
+      return (
+        <DialogDescription>
+          This permanently deletes{" "}
+          {deleteTicketCount === "unknown"
+            ? "all"
+            : deleteTicketCount >= 5000
+              ? "5,000+"
+              : deleteTicketCount}{" "}
+          tickets and their comments and activity, deletes the project, and archives its sessions.
+          Ticket deletion cannot be undone.
+          {deleteRunningCount !== null && " Working agents will also be stopped."}
+        </DialogDescription>
+      );
+    if (deleteRunningCount === null)
+      return (
+        <DialogDescription>
+          This deletes the project{" "}
+          <span className="rounded bg-muted px-1 py-0.5 font-mono text-[0.95em] break-all">
+            {projectName}
+          </span>{" "}
+          and archives <span className="font-medium">all of its sessions</span>. Their history is
+          kept. You can find and restore them anytime from Settings.
+        </DialogDescription>
+      );
+    return (
+      <DialogDescription data-testid="delete-project-running-warning">
+        {deleteRunningCount === 1 ? "1 session in " : `${deleteRunningCount} sessions in `}
+        <span className="rounded bg-muted px-1 py-0.5 font-mono text-[0.95em] break-all">
+          {projectName}
+        </span>{" "}
+        {deleteRunningCount === 1
+          ? "has an agent still working. Deleting the project archives it, which stops its agent."
+          : "have agents still working. Deleting the project archives them, which stops their agents."}
+      </DialogDescription>
+    );
+  }
+
+  function deleteConfirmLabel() {
+    if (deleteTicketCount !== null) return "Delete tickets and project";
+    if (deleteRunningCount !== null) return "Delete anyway";
+    return "Delete project";
+  }
 
   const dialogs = (
     <>
@@ -8113,34 +8162,27 @@ export function useProjectFolderMenu(
           projectName={projectName}
         />
       )}
-      <Dialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+      <Dialog
+        open={deleteOpen}
+        onOpenChange={(open) => {
+          if (!deleteProject.isPending) setDeleteOpen(open);
+        }}
+      >
         <DialogContent onClick={(e) => e.stopPropagation()}>
           <DialogHeader>
             <DialogTitle>Delete project?</DialogTitle>
-            {deleteRunningCount === null ? (
-              <DialogDescription>
-                This deletes the project{" "}
-                <span className="rounded bg-muted px-1 py-0.5 font-mono text-[0.95em] break-all">
-                  {projectName}
-                </span>{" "}
-                and archives <span className="font-medium">all of its sessions</span>. Their history
-                is kept. You can find and restore them anytime from Settings.
-              </DialogDescription>
-            ) : (
-              <DialogDescription data-testid="delete-project-running-warning">
-                {deleteRunningCount === 1 ? "1 session in " : `${deleteRunningCount} sessions in `}
-                <span className="rounded bg-muted px-1 py-0.5 font-mono text-[0.95em] break-all">
-                  {projectName}
-                </span>{" "}
-                {deleteRunningCount === 1
-                  ? "has an agent still working. Deleting the project archives it, which stops its agent."
-                  : "have agents still working. Deleting the project archives them, which stops their agents."}
-              </DialogDescription>
-            )}
+            {deleteDescription()}
           </DialogHeader>
           {deleteProject.isError && (
             <p className="text-ui text-destructive" role="alert">
-              Some sessions couldn't be archived (you may not own them); the rest were archived.
+              {deleteProject.error instanceof Error
+                ? deleteProject.error.message
+                : "Project deletion failed. Try again to continue."}
+            </p>
+          )}
+          {deleteTicketsRemaining !== null && (
+            <p role="status">
+              {deleteTicketsRemaining >= 5000 ? "5,000+" : deleteTicketsRemaining} tickets remaining
             </p>
           )}
           <DialogFooter className="border-t-0 bg-transparent">
@@ -8157,14 +8199,24 @@ export function useProjectFolderMenu(
               variant="destructive"
               loading={deleteProject.isPending}
               onClick={() => {
+                setDeleteTicketsRemaining(null);
                 deleteProject.mutate(
-                  deleteRunningCount === null
-                    ? { id: projectId, name: projectName }
-                    : { id: projectId, name: projectName, stopRunning: true },
+                  {
+                    id: projectId,
+                    name: projectName,
+                    ...(deleteRunningCount !== null ? { stopRunning: true } : {}),
+                    ...(deleteTicketCount !== null
+                      ? { deleteTickets: true, onTicketProgress: setDeleteTicketsRemaining }
+                      : {}),
+                  },
                   {
                     onSuccess: (result) => {
                       if (result.status === "needs_running_confirmation") {
                         setDeleteRunningCount(result.runningCount);
+                        return;
+                      }
+                      if (result.status === "needs_ticket_confirmation") {
+                        setDeleteTicketCount(result.ticketCount);
                         return;
                       }
                       setDeleteOpen(false);
@@ -8175,7 +8227,7 @@ export function useProjectFolderMenu(
                 );
               }}
             >
-              {deleteRunningCount === null ? "Delete project" : "Delete anyway"}
+              {deleteConfirmLabel()}
             </Button>
           </DialogFooter>
         </DialogContent>

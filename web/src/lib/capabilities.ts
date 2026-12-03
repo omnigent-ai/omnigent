@@ -16,7 +16,11 @@
  */
 
 import { hostFetch } from "./host";
-import { effectiveQuickPickEnabled, readUiFeatureOverrides } from "./uiFeatureOverrides";
+import {
+  effectiveQuickPickEnabled,
+  followedUiFeatureOverride,
+  readUiFeatureOverrides,
+} from "./uiFeatureOverrides";
 
 /**
  * Server session-sharing policy (mirrors the backend ``SharingMode``):
@@ -103,6 +107,7 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 export interface ServerInfo {
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
+  ticket_activity_push?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -683,7 +688,7 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
   if (info.features && Object.hasOwn(info.features, feature)) {
     const overrides = readUiFeatureOverrides();
     if (feature === "quick_pick_palette" || effectiveQuickPickEnabled(info, overrides)) {
-      const override = overrides[feature];
+      const override = overrides[feature] ?? followedUiFeatureOverride(info, feature, overrides);
       if (override !== undefined) return override;
     }
   }
@@ -797,6 +802,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
           durable_initial_input: data.durable_initial_input === true,
           factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
+          ticket_activity_push: data.ticket_activity_push === true,
           sandbox_provider:
             typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
           sandbox_providers: Array.isArray(data.sandbox_providers)

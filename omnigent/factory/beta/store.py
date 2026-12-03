@@ -14,6 +14,8 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
 - **Bounded queries:** every query names a primary-key prefix and has a limit.
 - **Document caps:** exact, per (project, kind) and per project, kept in counter
   rows updated in the write's transaction.
+- **Totals:** ``add_to_totals`` adds integers to documents in place, under row
+  locks, and never writes over a total it can't read.
 - **Event limits:** lossy. Each pod keeps a token bucket and a day count per
   (project, stream), and drops the excess. Counts are per pod and reset on restart,
   so with N pods a day can reach N times its cap.
@@ -40,13 +42,24 @@ import threading
 import time
 import uuid
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, cast
 
 import zstandard
-from sqlalchemy import LargeBinary, case, delete, or_, select, tuple_, type_coerce, update
+from sqlalchemy import (
+    LargeBinary,
+    Table,
+    bindparam,
+    case,
+    delete,
+    or_,
+    select,
+    tuple_,
+    type_coerce,
+    update,
+)
 from sqlalchemy.exc import IntegrityError, OperationalError, StatementError, TimeoutError
 from sqlalchemy.orm import Session
 
@@ -54,6 +67,8 @@ from omnigent.db.account_authority import require_active_account
 from omnigent.db.beta_factory_models import (
     BETA_FACTORY_DOC_KEY_MAX_BYTES,
     BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
+    BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES,
+    BETA_FACTORY_QUEUE_PAYLOAD_MAX_STORED_BYTES,
     SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
@@ -66,9 +81,13 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.envelope import (
     DEFAULT_ENVELOPE_DOMAIN,
+    FACTORY_ENVELOPE_DOMAIN,
     EnvelopeCipherUnavailableError,
+    EnvelopeDecodeError,
+    EnvelopeSizeError,
     open_envelope,
     open_json_envelope_page,
+    seal_envelopes,
 )
 from omnigent.db.keyset import keyset_after
 from omnigent.db.preference_rows import (
@@ -111,6 +130,8 @@ RESERVED_SCOPE_PREFIXES = ("0" * 16, USER_SCOPE_PREFIX)
 PAGE_MAX = 100
 #: Most events one append writes.
 APPEND_MAX = 50
+#: Most totals one :meth:`SqlAlchemyBetaFactoryStore.add_to_totals` call changes.
+ADD_MAX = 100
 #: Most days one event read covers.
 DAY_RANGE_MAX = 31
 #: Most documents one project keeps across its kinds.
@@ -143,11 +164,11 @@ _TOTAL_KEY = b"total"
 _USER_SCOPE_KEY = "factory_user_scope"
 _USER_SCOPE_TTL_DAYS = 30
 _DAY_SECONDS = 86_400
-# Workers leave rows untouched on EnvelopeCipherUnavailableError so a later run can retry.
-#: What reading an unreadable row raises: ValueError for a bad envelope, JSON or UTF-8,
-#: ZstdError for a corrupt compression frame, EnvelopeCipherUnavailableError for encrypted
-#: data, and RecursionError for JSON nested too deeply to parse.
-_UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError, EnvelopeCipherUnavailableError)
+# Damage is permanent; outages propagate or retry within the queue retention bound.
+_UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError)
+_NOT_DECODED = object()
+QUEUE_UNAVAILABLE_MAX_AGE_SECONDS = 86_400
+
 
 # Keyed by the item's queue code, then its id.
 _DEAD_LETTERS = DocKind(
@@ -257,10 +278,33 @@ class BetaClaimTakenError(BetaStoreError):
 
 @dataclass(frozen=True)
 class Page(Generic[_ItemT]):
-    """One keyset page; pass ``next_cursor`` back as ``after``, ``None`` on the last."""
+    """One keyset page; pass ``next_cursor`` back as ``after``, ``None`` on the last.
+
+    ``unreadable`` counts the rows in the page that couldn't be read and were left out.
+    """
 
     items: list[_ItemT]
     next_cursor: str | None = None
+    unreadable: int = 0
+
+
+@dataclass(frozen=True)
+class Additions:
+    """What one :meth:`SqlAlchemyBetaFactoryStore.add_to_totals` call did with each key.
+
+    :param added: Keys whose totals now include their amounts, new documents included.
+    :param unreadable: Keys whose documents couldn't be read. They were left as they
+        were, and their amounts were dropped.
+    :param refused: New keys past their kind's or the project's cap. Nothing was
+        written for them.
+    :param deferred: Keys past this pod's write rate. Nothing was written for them, so
+        the caller may try them again later.
+    """
+
+    added: tuple[str, ...] = ()
+    unreadable: tuple[str, ...] = ()
+    refused: tuple[str, ...] = ()
+    deferred: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -475,6 +519,13 @@ def _key(spec: DocKind, key: str) -> bytes:
     return raw
 
 
+def _past_prefix(prefix: str) -> bytes:
+    """An upper bound for the keys that start with *prefix*: they all sort before it."""
+    start = prefix.encode()
+    # UTF-8 never holds 0xff, so bumping the last byte bounds the prefix.
+    return start[:-1] + bytes([start[-1] + 1])
+
+
 def _limit(limit: int) -> int:
     if limit < 1:
         raise BetaStoreError("limit must be positive")
@@ -486,17 +537,17 @@ def _require_version(payload: dict[str, Any]) -> None:
         raise BetaStoreError('a payload is a dict with an integer "v"')
 
 
-def _payload(stored: bytes) -> dict[str, Any]:
+def _payload(stored: bytes, *, domain: str = FACTORY_ENVELOPE_DOMAIN) -> dict[str, Any]:
     """The versioned payload in *stored*; raises one of :data:`_UNREADABLE` if it has none."""
-    payload = open_envelope(stored)
+    payload = open_envelope(stored, domain=domain)
     _require_version(payload)
     return payload
 
 
-def _opened(stored: bytes) -> dict[str, Any] | None:
+def _opened(stored: bytes, *, domain: str = FACTORY_ENVELOPE_DOMAIN) -> dict[str, Any] | None:
     """The stored payload, or ``None`` when it isn't a readable versioned payload."""
     try:
-        return _payload(stored)
+        return _payload(stored, domain=domain)
     except _UNREADABLE:
         return None
 
@@ -599,7 +650,7 @@ def _counter_value(stored: bytes | None, workspace: int, project: str, key: byte
     try:
         payload = _payload(stored) if stored is not None else {"v": 1, "n": 0}
         return max(0, int(payload.get("n", 0)))
-    except (*_UNREADABLE, TypeError, OverflowError) as error:
+    except (*_UNREADABLE, EnvelopeCipherUnavailableError, TypeError, OverflowError) as error:
         _logger.warning(
             "Skipped an unreadable beta counter in workspace %d, project %s: %s (%s)",
             workspace,
@@ -611,7 +662,7 @@ def _counter_value(stored: bytes | None, workspace: int, project: str, key: byte
 
 
 def _opened_lease(stored: bytes) -> dict[str, Any] | None:
-    lease = _opened(stored)
+    lease = _opened(stored, domain=DEFAULT_ENVELOPE_DOMAIN)
     if (
         lease is None
         or lease["v"] != 1
@@ -787,7 +838,10 @@ class SqlAlchemyBetaFactoryStore:
         return True
 
     def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
-        """The document, or ``None`` when missing, unreadable or gated off."""
+        """The document, or ``None`` when missing, permanently damaged or gated off.
+
+        :raises EnvelopeCipherUnavailableError: A temporary cipher outage prevents the read.
+        """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         raw_key = _key(spec, key)
@@ -806,13 +860,21 @@ class SqlAlchemyBetaFactoryStore:
         kind: str,
         *,
         prefix: str = "",
+        first_prefix: str = "",
+        last_prefix: str = "",
         after: str | None = None,
         limit: int = 50,
     ) -> Page[Doc]:
-        """A kind's documents in key order, optionally only keys starting with *prefix*."""
+        """A kind's documents in key order, optionally only keys starting with *prefix*.
+
+        *first_prefix* and *last_prefix* list a range of keys: every key from the first
+        one that starts with *first_prefix* through the last one that starts with
+        *last_prefix*. Leave either out to leave that end of the range open. However
+        many prefixes the range spans, each page is one read of a primary-key range.
+        """
         project, limit = _project(project_id), _limit(limit)
         spec = _doc_kind(kind, project)
-        if not _KEY_PREFIX.fullmatch(prefix):
+        if not all(_KEY_PREFIX.fullmatch(text) for text in (prefix, first_prefix, last_prefix)):
             raise BetaStoreError("a key prefix holds only characters keys may hold")
         if not self._gate(project):
             return Page([])
@@ -820,6 +882,9 @@ class SqlAlchemyBetaFactoryStore:
         stmt = (
             select(*_DOC_COLUMNS)
             .prefix_with(_HINT, dialect="mysql")
+            # MySQL could otherwise read the kind's documents through the index by age
+            # and sort them, instead of reading only the key range in key order.
+            .with_hint(SqlBetaFactoryDoc, "FORCE INDEX (PRIMARY)", "mysql")
             .where(
                 SqlBetaFactoryDoc.workspace_id == current_workspace_id(),
                 SqlBetaFactoryDoc.project_id == project,
@@ -827,9 +892,11 @@ class SqlAlchemyBetaFactoryStore:
             )
         )
         if prefix:
-            start = prefix.encode()
-            # UTF-8 never holds 0xff, so bumping the last byte bounds the prefix.
-            stmt = stmt.where(key >= start, key < start[:-1] + bytes([start[-1] + 1]))
+            stmt = stmt.where(key >= prefix.encode(), key < _past_prefix(prefix))
+        if first_prefix:
+            stmt = stmt.where(key >= first_prefix.encode())
+        if last_prefix:
+            stmt = stmt.where(key < _past_prefix(last_prefix))
         if after is not None:
             try:
                 stmt = stmt.where(key > bytes.fromhex(after))
@@ -838,8 +905,19 @@ class SqlAlchemyBetaFactoryStore:
         with self._session("list_docs") as session:
             rows = list(session.execute(stmt.order_by(key).limit(limit + 1)))
         page = rows[:limit]
-        docs = [doc for row in page if (doc := self._doc(project, kind, row)) is not None]
-        return Page(docs, page[-1].doc_key.hex() if len(rows) > limit else None)
+        payloads = open_json_envelope_page(
+            current_workspace_id(),
+            [row[1] for row in page],
+            max_stored_bytes=BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
+            domain=FACTORY_ENVELOPE_DOMAIN,
+        )
+        docs = [
+            doc
+            for row, payload in zip(page, payloads, strict=True)
+            if (doc := self._doc(project, kind, row, payload)) is not None
+        ]
+        next_cursor = page[-1].doc_key.hex() if len(rows) > limit else None
+        return Page(docs, next_cursor, unreadable=len(page) - len(docs))
 
     def delete_doc(self, project_id: str, kind: str, key: str) -> bool:
         """Delete a document, freeing its place under the caps. A claim, or a kind that
@@ -989,6 +1067,150 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("delete_doc_with_claim", write)
 
+    def add_to_totals(
+        self, project_id: str, kind: str, amounts: Mapping[str, int], *, field: str
+    ) -> Additions | None:
+        """Add integer amounts to a project's document totals in place, in one transaction.
+
+        Each document holds ``{"v": 1, field: total}``. The call locks the documents
+        of all the keys at once, by primary key and in key order, then adds each amount
+        to its document's total, or creates the document with the amount as its total.
+        Two servers adding to the same document therefore wait for each other, and
+        neither loses the other's addition. When both create the same document at once,
+        the one that loses the race to insert it runs its transaction again and adds to
+        the other's total. Every document written expires its kind's TTL after this
+        write, and each new one counts toward the caps.
+
+        A damaged document that can't be read, or one whose total isn't an integer, is
+        left as it is and its amount is dropped, since writing the amount alone would
+        lose the total. New keys past a cap are refused. Keys past this pod's write rate for
+        (project, kind) are left untouched, so the caller can try them again.
+
+        :param amounts: Integer amounts by key, at most :data:`ADD_MAX` of them. When
+            the write rate allows only some keys, the first ones in this order go
+            ahead, so pass the oldest first.
+        :param field: The payload field that holds each document's total.
+        :returns: What happened to each key, or ``None`` when gated off.
+        :raises BetaStoreError: For more than :data:`ADD_MAX` keys, an amount that isn't
+            an integer, or a kind that doesn't live in a project.
+        :raises EnvelopeCipherUnavailableError: When a temporary cipher outage prevents
+            reading a document. Nothing is written then.
+        """
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        if spec.scope is not Scope.PROJECT:
+            raise BetaStoreError("only a project's documents keep totals")
+        if len(amounts) > ADD_MAX:
+            raise BetaStoreError(f"add to at most {ADD_MAX} totals at once")
+        raw_keys = {key: _key(spec, key) for key in amounts}
+        if any(type(amount) is not int for amount in amounts.values()):
+            raise BetaStoreError("an amount must be an integer")
+        if not amounts:
+            return Additions()
+        if not self._gate(project):
+            return None
+        workspace, now = current_workspace_id(), int(self._clock())
+        granted = self._limits.take(
+            ("doc", workspace, project, spec.code),
+            spec.writes_per_second,
+            spec.burst,
+            len(amounts),
+        )
+        keys = list(amounts)
+        taken, deferred = keys[:granted], tuple(keys[granted:])
+        if not taken:
+            return Additions(deferred=deferred)
+        docs = SqlBetaFactoryDoc
+        locked = (
+            select(docs.doc_key, type_coerce(docs.payload, LargeBinary))
+            .where(
+                docs.workspace_id == workspace,
+                docs.project_id == project,
+                docs.kind == spec.code,
+                docs.doc_key.in_(sorted(raw_keys[key] for key in taken)),
+            )
+            .order_by(docs.doc_key)
+            .limit(len(taken))
+            .with_for_update()
+        )
+        expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
+
+        def write(session: Session) -> tuple[list[str], dict[str, str], list[str]]:
+            # Everything this callback decides is rebuilt on each attempt, since a lost
+            # race to insert the same new key replays the whole transaction.
+            stored = {row.doc_key: row[1] for row in session.execute(locked)}
+            changed: list[dict[str, Any]] = []
+            unreadable: dict[str, str] = {}
+            new: list[str] = []
+            for key in taken:
+                found = stored.get(raw_keys[key])
+                if found is None:
+                    new.append(key)
+                    continue
+                try:
+                    payload = _payload(found)
+                except _UNREADABLE as error:
+                    unreadable[key] = type(error).__name__
+                    continue
+                total = payload.get(field)
+                if payload["v"] != 1 or type(total) is not int:
+                    unreadable[key] = "unknown payload"
+                    continue
+                changed.append(
+                    {
+                        "workspace_id": workspace,
+                        "project_id": project,
+                        "kind": spec.code,
+                        "doc_key": raw_keys[key],
+                        "payload": {**payload, field: total + amounts[key]},
+                        "updated_at": now,
+                        "expires_day": expires,
+                    }
+                )
+            if changed:
+                # One UPDATE statement, run for each changed document by its primary key.
+                session.execute(update(docs), changed)
+            room = self._room(session, workspace, project, spec) if new else 0
+            created, refused = new[:room], new[room:]
+            if created:
+                self._count(session, workspace, project, spec, len(created), now)
+                session.add_all(
+                    docs(
+                        workspace_id=workspace,
+                        project_id=project,
+                        kind=spec.code,
+                        doc_key=raw_keys[key],
+                        payload={"v": 1, field: amounts[key]},
+                        updated_at=now,
+                        expires_day=expires,
+                    )
+                    for key in created
+                )
+            kept = set(unreadable) | set(refused)
+            return [key for key in taken if key not in kept], unreadable, refused
+
+        added, unreadable, refused = self._write("add_to_totals", write)
+        if unreadable:
+            # Log only the error types, since an error's message can quote the payload.
+            _logger.warning(
+                "Kept %d unreadable beta %s totals in workspace %d, project %s, and dropped "
+                "their additions (%s)",
+                len(unreadable),
+                kind,
+                workspace,
+                project,
+                ", ".join(sorted(set(unreadable.values()))),
+            )
+        if refused:
+            _logger.warning(
+                "Refused %d new beta %s totals in workspace %d, project %s, over a cap",
+                len(refused),
+                kind,
+                workspace,
+                project,
+            )
+        return Additions(tuple(added), tuple(unreadable), tuple(refused), deferred)
+
     # ── Events ──────────────────────────────────────────────────────────────
 
     def append_events(
@@ -1027,18 +1249,29 @@ class SqlAlchemyBetaFactoryStore:
         kept = payloads[:granted]
 
         def write(session: Session) -> None:
-            session.add_all(
-                SqlBetaFactoryEvent(
-                    workspace_id=workspace,
-                    project_id=project,
-                    stream=spec.code,
-                    day=day,
-                    # Time-ordered: milliseconds, then 80 random bits.
-                    id=f"{int(now * 1000):012x}{os.urandom(10).hex()}",
-                    payload=payload,
-                    created_at=int(now),
-                )
-                for payload in kept
+            sealed = seal_envelopes(
+                workspace,
+                kept,
+                max_stored_bytes=BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES,
+                domain=FACTORY_ENVELOPE_DOMAIN,
+            )
+            session.execute(
+                cast(Table, SqlBetaFactoryEvent.__table__)
+                .insert()
+                .values(payload=bindparam("payload", type_=LargeBinary)),
+                [
+                    {
+                        "workspace_id": workspace,
+                        "project_id": project,
+                        "stream": spec.code,
+                        "day": day,
+                        # Time-ordered: milliseconds, then 80 random bits.
+                        "id": f"{int(now * 1000):012x}{os.urandom(10).hex()}",
+                        "payload": payload,
+                        "created_at": int(now),
+                    }
+                    for payload in sealed
+                ],
             )
 
         if kept:
@@ -1085,11 +1318,19 @@ class SqlAlchemyBetaFactoryStore:
         with self._session("read_events") as session:
             rows = list(session.execute(stmt.order_by(*columns).limit(limit + 1)))
         page = rows[:limit]
+        payloads = open_json_envelope_page(
+            current_workspace_id(),
+            [row[2] for row in page],
+            max_stored_bytes=BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES,
+            domain=FACTORY_ENVELOPE_DOMAIN,
+        )
         events = [
-            event for row in page if (event := self._event(project, stream, row)) is not None
+            event
+            for row, payload in zip(page, payloads, strict=True)
+            if (event := self._event(project, stream, row, payload)) is not None
         ]
         next_cursor = f"{page[-1].day}:{page[-1].id}" if len(rows) > limit else None
-        return Page(events, next_cursor)
+        return Page(events, next_cursor, unreadable=len(page) - len(events))
 
     # ── Project delete ──────────────────────────────────────────────────────
 
@@ -1204,7 +1445,8 @@ class SqlAlchemyBetaFactoryStore:
         if it isn't acked or retried in time. Claims run per workspace, through the due
         index. Items for projects whose gate is closed, or whose payload is corrupt,
         are dropped; items past their attempts become dead letters. If the cipher is
-        unavailable, the item stays unchanged and the claim stops there.
+        unavailable, items younger than 24 hours stay unchanged and stop the claim.
+        Older unavailable items are dropped under the queue retention policy.
         """
         spec, workspace, now = _queue(queue), current_workspace_id(), int(self._clock())
         table, until = SqlBetaFactoryQueue, now + spec.lease_seconds
@@ -1229,8 +1471,18 @@ class SqlAlchemyBetaFactoryStore:
                 try:
                     payload = _payload(row[3])
                 except EnvelopeCipherUnavailableError as error:
-                    _log_cipher_unavailable(error, row.project_id, f"{queue} queue item {row.id}")
-                    break
+                    if now - row.created_at < QUEUE_UNAVAILABLE_MAX_AGE_SECONDS:
+                        _log_cipher_unavailable(
+                            error, row.project_id, f"{queue} queue item {row.id}"
+                        )
+                        break
+                    _logger.warning(
+                        "Expiring unavailable beta queue item %s in workspace %d, project %s",
+                        row.id,
+                        workspace,
+                        row.project_id,
+                    )
+                    payload = None
                 except _UNREADABLE as error:
                     _log_skipped(error, row.project_id, f"{queue} queue item {row.id}")
                     payload = None
@@ -1347,7 +1599,9 @@ class SqlAlchemyBetaFactoryStore:
                 .where(*pk)
                 .with_for_update()
             ).first()
-            lease = _opened(found[1]) if found is not None else None
+            lease = (
+                _opened(found[1], domain=DEFAULT_ENVELOPE_DOMAIN) if found is not None else None
+            )
             reason = None
             if not isinstance(lease, dict):
                 reason = "payload is not a readable object"
@@ -1366,7 +1620,13 @@ class SqlAlchemyBetaFactoryStore:
             saved = lease["state"] if reason is None and lease is not None else {}
             if state is not None:
                 saved = state
-            payload = {"v": 1, "holder": holder, "state": saved}
+            [sealed] = seal_envelopes(
+                current_workspace_id(),
+                [{"v": 1, "holder": holder, "state": saved}],
+                max_stored_bytes=BETA_FACTORY_QUEUE_PAYLOAD_MAX_STORED_BYTES,
+                domain=DEFAULT_ENVELOPE_DOMAIN,
+            )
+            payload = type_coerce(sealed, LargeBinary)
             if found is not None:
                 session.execute(
                     update(SqlBetaFactoryQueue).where(*pk).values(payload=payload, **values)
@@ -1908,17 +2168,28 @@ class SqlAlchemyBetaFactoryStore:
             session.execute(delete(SqlBetaFactoryDoc).where(*pk))
             self._count(session, workspace, WORKSPACE_SCOPE, pair.claim, -1, now)
 
-    def _doc(self, project: str, kind: str, row: Any) -> Doc | None:
+    def _doc(self, project: str, kind: str, row: Any, payload: Any = _NOT_DECODED) -> Doc | None:
         try:
-            key, payload = row.doc_key.decode(), _payload(row[1])
+            key = row.doc_key.decode()
+            if payload is _NOT_DECODED:
+                payload = _payload(row[1])
+            if isinstance(payload, EnvelopeDecodeError):
+                raise payload
+            _require_version(payload)
         except _UNREADABLE as error:
             _log_skipped(error, project, f"{kind} document with hex key {row.doc_key.hex()}")
             return None
         return Doc(project, kind, key, payload, row.updated_at, row.expires_day)
 
-    def _event(self, project: str, stream: str, row: Any) -> Event | None:
+    def _event(
+        self, project: str, stream: str, row: Any, payload: Any = _NOT_DECODED
+    ) -> Event | None:
         try:
-            payload = _payload(row[2])
+            if payload is _NOT_DECODED:
+                payload = _payload(row[2])
+            if isinstance(payload, EnvelopeDecodeError):
+                raise payload
+            _require_version(payload)
         except _UNREADABLE as error:
             _log_skipped(error, project, f"{stream} event {row.day}:{row.id}")
             return None
@@ -1983,6 +2254,21 @@ class SqlAlchemyBetaFactoryStore:
         kind_key = spec.code.to_bytes(2, "big")
         self._move_counter(session, workspace, project, kind_key, delta, spec.cap, now)
         self._move_counter(session, workspace, project, _TOTAL_KEY, delta, PROJECT_DOC_CAP, now)
+
+    def _room(self, session: Session, workspace: int, project: str, spec: DocKind) -> int:
+        """How many more documents of *spec* both caps allow, read under the counters' locks.
+
+        It locks the kind's counter before the total, the order :meth:`_count` uses.
+        """
+        left = []
+        for key, cap in ((spec.code.to_bytes(2, "big"), spec.cap), (_TOTAL_KEY, PROJECT_DOC_CAP)):
+            stored = session.execute(
+                select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
+                .where(*_doc_pk(workspace, project, COUNTER_KIND_CODE, key))
+                .with_for_update()
+            ).scalar_one_or_none()
+            left.append(cap - _counter_value(stored, workspace, project, key))
+        return max(0, min(left))
 
     def _move_counter(
         self,
@@ -2112,6 +2398,8 @@ class SqlAlchemyBetaFactoryStore:
             except IntegrityError:
                 if attempt:
                     raise
+            except EnvelopeSizeError as exc:
+                raise BetaValueTooLargeError(str(exc)) from exc
             except StatementError as exc:
                 if isinstance(exc.orig, ValueError):
                     raise BetaValueTooLargeError(str(exc.orig)) from exc

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -162,15 +161,24 @@ async def test_a_gated_off_project_delete_runs_no_factory_query(
     project_id = await _create_project(client)
     _seed(db_uri, project_id, namespace=namespace)
     before = _factory_rows(db_uri, project_id)
+    config = (await client.get(f"/v1/projects/{project_id}")).json()["config"]
+    info = await client.get("/v1/info")
+    assert info.status_code == 200 and info.json()["factory_ticket_cleanup"] is True
     with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+        preview = await client.post(f"/v1/projects/{project_id}/tickets:delete-all?dry_run=true")
+        assert preview.status_code == 200 and preview.json()["remaining"] == 0
+        cleanup = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+        assert cleanup.status_code == 200
+        assert cleanup.json() == {"deleted": 0, "removed_rows": 0, "remaining": 0}
+        assert (await client.get(f"/v1/projects/{project_id}")).json()["config"] == config
         response = await client.delete(f"/v1/projects/{project_id}")
 
     assert response.status_code == 200
     assert statements, "the project delete itself should have run"
     touched = [s for s in statements if any(table in s for table in FACTORY_TABLES)]
     assert touched == [] and not any("beta_factory" in s for s in statements)
-    # No Factory store was even opened, and its rows are left as they were.
-    assert app.state.factory._stores == {}
+    # Never-used cleanup only opens the project reader, with no Factory data stores.
+    assert set(app.state.factory._stores) == {"projects"}
     assert _factory_rows(db_uri, project_id) == before
 
 
@@ -178,12 +186,11 @@ async def test_a_gated_off_project_delete_runs_no_factory_query(
 @pytest.mark.parametrize(
     "namespace", ["on", "off", "release-off"], ids=["turned-on", "turned-off", "release-off"]
 )
-async def test_deleting_a_factory_project_removes_its_data_first(
+async def test_factory_project_deletion_requires_explicit_ticket_cleanup(
     client_for: Any,
     db_uri: str,
     beta_doc_kind: str,
     namespace: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app, client = client_for("factory")
     project_id, other_id = await _create_project(client), await _create_project(client)
@@ -212,44 +219,25 @@ async def test_deleting_a_factory_project_removes_its_data_first(
     if namespace == "release-off":
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
 
-    release = threading.Event()
-    called = False
-
-    def unavailable(*args, **kwargs):
-        nonlocal called
-        called = True
-        if namespace == "on":
-            release.wait(5)
-        raise RuntimeError("beta unavailable")
-
-    cleanup = app.state.factory.delete_project_data
-
-    def create_after_cleanup(project: Project) -> bool:
-        complete = cleanup(project)
-        assert complete
-        app.state.factory.identities.create_identity(
-            project.id, actor_user_id=project.user_id, name="Concurrent identity"
-        )
-        SqlProjectShareProvider(db_uri).grant(
-            project, "concurrent@example.test", LEVEL_EDIT, actor=cast(str, project.user_id)
-        )
-        return complete
-
-    with monkeypatch.context() as patch:
-        patch.setattr(app.state.factory, "delete_project_data", create_after_cleanup)
-        patch.setattr(app.state.factory.beta, "delete_project", unavailable)
-        try:
-            tickets = app.state.factory.tickets
-            with mock_patch.object(
-                tickets, "delete_project_tickets", wraps=tickets.delete_project_tickets
-            ) as delete:
-                response = await asyncio.wait_for(
-                    client.delete(f"/v1/projects/{project_id}"), timeout=1
-                )
-                assert delete.call_count == 1
-        finally:
-            release.set()
-    assert not called
+    before = _factory_rows(db_uri, project_id)
+    response = await client.delete(f"/v1/projects/{project_id}")
+    assert response.status_code == 409
+    assert "tickets first" in response.text
+    assert _factory_rows(db_uri, project_id) == before
+    before_config = app.state.factory.project(project_id).config
+    preview = await client.post(f"/v1/projects/{project_id}/tickets:delete-all?dry_run=true")
+    assert preview.status_code == 200 and preview.json()["remaining"] == 1
+    assert _factory_rows(db_uri, project_id) == before
+    assert app.state.factory.project(project_id).config == before_config
+    cleanup = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+    assert cleanup.status_code == 200, cleanup.text
+    assert cleanup.json() == {"deleted": 1, "removed_rows": 3, "remaining": 0}
+    kept = _factory_rows(db_uri, project_id)
+    assert kept["project_identities"] == before["project_identities"]
+    assert app.state.factory.project(project_id).config["factory"]["enabled"] is False
+    with recorded_statements(engines=[get_or_create_engine(db_uri)]) as deletion_statements:
+        response = await client.delete(f"/v1/projects/{project_id}")
+    assert not any("beta_factory" in statement for statement in deletion_statements)
     with pytest.raises(OmnigentError) as missing:
         app.state.factory.identities.create_identity(
             project_id, actor_user_id=None, name="After deletion"
@@ -338,15 +326,26 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
             project_id, title=f"t{index}", description="", stage_id="open", actor=EventActor()
         )
 
-    # One batch can't clear 151 tickets, so the project stays and the client retries.
+    # DELETE cannot clear tickets; explicit cleanup precedes share-cleanup retries.
     first = await client.delete(f"/v1/projects/{project_id}")
     assert first.status_code == 409
     assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
+    for _ in range(3):
+        cleared = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+        assert cleared.status_code == 200, cleared.text
+        if cleared.json()["remaining"] == 0:
+            break
+    else:
+        pytest.fail("ticket cleanup did not finish within its expected batches")
     second = await client.delete(f"/v1/projects/{project_id}")
-    if residual_shares:
+    if residual_shares >= 200:
         assert second.status_code == 409, second.text
         assert _factory_rows(db_uri, project_id)["project_shares"] == residual_shares - 200
         assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
+        assert _factory_rows(db_uri, project_id)["project_identities"] == 0
+        retried = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+        assert retried.status_code == 200 and retried.json()["remaining"] == 0
+        assert _factory_rows(db_uri, project_id)["project_identities"] == 0
         final = await client.delete(f"/v1/projects/{project_id}")
         assert final.status_code == 200, final.text
     else:
@@ -446,8 +445,14 @@ async def test_retention_asks_the_gate_before_each_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disabled", [False, True])
 async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
-    runtime_init: None, db_uri: str, tmp_path: Path, beta_doc_kind: str
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    beta_doc_kind: str,
+    disabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Deleting a project is owner-only: it checks ``projects.user_id``, never MANAGE."""
     app = _app(
@@ -471,6 +476,55 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
             refused = await client.delete(f"/v1/projects/{project_id}", headers=manager)
             assert refused.status_code == 404
             assert all(_factory_rows(db_uri, project_id).values())
+            cleanup_path = f"/v1/projects/{project_id}/tickets:delete-all"
+            from omnigent.runner.identity import (
+                ORCHESTRATION_SOURCE_HEADER,
+                RUNNER_TUNNEL_TOKEN_HEADER,
+            )
+
+            for source_header in (ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER):
+                refused = await client.post(
+                    cleanup_path, headers={**owner, source_header: "agent"}
+                )
+                assert refused.status_code == 403
+            refused = await client.post(
+                cleanup_path, headers={"X-Forwarded-Email": "member@example.com"}
+            )
+            assert refused.status_code == 403
+            if disabled:
+                app.state.factory.settings.update(
+                    project_id, actor_user_id=OWNER, changes={"enabled": False}
+                )
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            from omnigent.server.auth import SharingMode
+
+            for mode in (SharingMode.OFF, SharingMode.READ_ONLY):
+                app.state.factory_sharing_mode = lambda mode=mode: mode
+                before = _factory_rows(db_uri, project_id)
+                refused = await client.post(cleanup_path, headers=manager)
+                assert refused.status_code in (403, 404)
+                assert _factory_rows(db_uri, project_id) == before
+            app.state.factory_sharing_mode = lambda: SharingMode.ON
+            cleared = await client.post(cleanup_path, headers=manager)
+            assert cleared.status_code == 200 and cleared.json()["remaining"] == 0
+            assert app.state.factory.project(project_id).config["factory"]["enabled"] is (
+                not disabled
+            )
+            from omnigent.factory import share_provider
+
+            monkeypatch.setattr(share_provider, "DELETE_BATCH", 2)
+            partial = await client.delete(f"/v1/projects/{project_id}", headers=owner)
+            assert partial.status_code == 409
+            assert _factory_rows(db_uri, project_id)["project_identities"] == 0
+            with pytest.raises(OmnigentError) as ordinary_settings:
+                app.state.factory.settings.update(
+                    project_id, actor_user_id=OWNER, changes={"enabled": False}
+                )
+            assert ordinary_settings.value.code == ErrorCode.CONFLICT
+            retry = await client.post(cleanup_path, headers=owner)
+            assert retry.status_code == 200 and retry.json()["remaining"] == 0
+            assert app.state.factory.project(project_id).config["factory"]["enabled"] is False
+            assert _factory_rows(db_uri, project_id)["project_identities"] == 0
             deleted = await client.delete(f"/v1/projects/{project_id}", headers=owner)
             assert deleted.status_code == 200
             assert all(
@@ -592,3 +646,114 @@ async def test_role_continuations_detach_only_deleted_identities(
         f"/v1/sessions/{successor.id}", json={"permission_mode": "bypassPermissions"}
     )
     assert refused.status_code == 400, refused.text
+
+
+@pytest.mark.asyncio
+async def test_ticket_cleanup_and_delete_work_without_decrypting(
+    client_for: Any, db_uri: str, beta_doc_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _XorCipher
+
+    _app, client = client_for("factory")
+    project_id = await _create_project(client)
+    cipher = _XorCipher()
+    monkeypatch.setitem(envelope._ciphers, envelope.DEFAULT_ENVELOPE_DOMAIN, cipher)
+    monkeypatch.setitem(envelope._ciphers, envelope.FACTORY_ENVELOPE_DOMAIN, cipher)
+    _seed(db_uri, project_id, namespace="on")
+
+    def unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise envelope.EnvelopeCipherUnavailableError("key service offline")
+
+    monkeypatch.setattr(cipher, "decrypt", unavailable)
+    monkeypatch.setattr(cipher, "encrypt", unavailable)
+    assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 409
+    cleared = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["remaining"] == 0
+    assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_project_delete_rechecks_tickets_before_removing_other_data(
+    client_for: Any, db_uri: str, beta_doc_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client = client_for("factory")
+    project_id = await _create_project(client)
+    _seed(db_uri, project_id, namespace="on")
+    assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
+    before = _factory_rows(db_uri, project_id)
+    count = app.state.factory.tickets.count_project_tickets
+
+    def insert_after_count(target: str, *, limit: int = 5_000) -> int:
+        remaining = count(target, limit=limit)
+        app.state.factory.tickets.create_ticket(
+            target, title="Concurrent ticket", description="", stage_id="open", actor=EventActor()
+        )
+        return remaining
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.state.factory.tickets, "count_project_tickets", insert_after_count)
+        refused = await client.delete(f"/v1/projects/{project_id}")
+    assert refused.status_code == 409
+    after = _factory_rows(db_uri, project_id)
+    assert after["project_tickets"] == 1
+    assert after["project_identities"] == before["project_identities"]
+    assert after["project_shares"] == before["project_shares"]
+    assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
+    assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
+    assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["seen", "provider"])
+async def test_post_delete_failure_keeps_success_and_removes_sql_read_markers(
+    client_for: Any,
+    db_uri: str,
+    beta_doc_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+) -> None:
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes import projects as routes
+
+    app, client = client_for("factory")
+    project_id = await _create_project(client)
+    _seed(db_uri, project_id, namespace="on")
+    for user in (RESERVED_USER_LOCAL, "member@example.com"):
+        app.state.factory.seen.update(
+            user, project_id, lambda state, now: state.mark("ticket", 1, now)
+        )
+    assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
+    called: list[str] = []
+    announced: list[str | None] = []
+
+    def unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("private failure details")
+
+    def provider_deleted(project: Project) -> None:
+        assert SqlAlchemyProjectStore(db_uri).get(project.id, user_id=None) is None
+        called.append(project.id)
+        if failure == "provider":
+            unavailable()
+
+    monkeypatch.setattr(app.state.factory._access_provider, "on_project_deleted", provider_deleted)
+    monkeypatch.setattr(routes, "announce_projects_changed", announced.append)
+    if failure == "seen":
+        monkeypatch.setattr(app.state.factory.seen, "delete_project", unavailable)
+    response = await client.delete(f"/v1/projects/{project_id}")
+    assert response.status_code == 200
+    assert called == [project_id] and announced == [None]
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(SqlPreference.key).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.key == seen_key(project_id),
+                )
+            ).first()
+            is None
+        )
+    assert "Post-delete Factory cleanup failed" in caplog.text
+    assert "private failure details" not in caplog.text

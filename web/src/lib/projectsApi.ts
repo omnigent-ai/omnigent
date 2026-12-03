@@ -167,6 +167,69 @@ export async function deleteProject(id: string): Promise<void> {
   if (!res.ok) throw new Error(await readError(res));
 }
 
+export interface TicketDeletionProgress {
+  deleted: number;
+  removed_rows: number;
+  remaining: number | "unknown";
+}
+
+/** Preview or remove one bounded batch; preview never changes the project. */
+export async function deleteProjectTickets(
+  id: string,
+  dryRun = false,
+): Promise<TicketDeletionProgress> {
+  const res = await authenticatedFetch(
+    `/v1/projects/${encodeURIComponent(id)}/tickets:delete-all${dryRun ? "?dry_run=true" : ""}`,
+    { method: "POST" },
+  );
+  if (dryRun && res.status === 404) {
+    // API-only and bundled-UI servers have different missing-route response bodies.
+    const infoResponse = await authenticatedFetch("/v1/info");
+    if (infoResponse.ok) {
+      const info = await infoResponse.json();
+      if (
+        typeof info?.accounts_enabled === "boolean" &&
+        (info.factory_ticket_cleanup === undefined || info.factory_ticket_cleanup === false)
+      ) {
+        return { deleted: 0, removed_rows: 0, remaining: "unknown" };
+      }
+    }
+  }
+  if (!res.ok) throw new Error(await readError(res));
+  const progress = (await res.json()) as TicketDeletionProgress;
+  if (
+    ![progress.deleted, progress.removed_rows, progress.remaining].every(
+      (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
+    )
+  ) {
+    throw new Error("Invalid ticket cleanup response; the project was not deleted.");
+  }
+  return progress;
+}
+
+/** Clear tickets with bounded retries, including tickets spanning several batches. */
+export async function clearProjectTickets(
+  id: string,
+  onProgress?: (remaining: number) => void,
+): Promise<void> {
+  async function nextBatch(batch: number, stalled: number): Promise<void> {
+    const progress = await deleteProjectTickets(id);
+    if (progress.remaining === "unknown") {
+      throw new Error("Ticket cleanup is unavailable on this server.");
+    }
+    onProgress?.(progress.remaining);
+    if (progress.remaining === 0) return;
+    const noProgress = progress.removed_rows > 0 ? 0 : stalled + 1;
+    if (batch >= 499 || noProgress >= 10) {
+      throw new Error(
+        "Ticket cleanup is incomplete. Try again to continue; the project was not deleted.",
+      );
+    }
+    return nextBatch(batch + 1, noProgress);
+  }
+  return nextBatch(0, 0);
+}
+
 export interface ProjectOrder {
   ordered_project_ids: string[] | null;
   sort_mode: "alphabetical" | "manual";

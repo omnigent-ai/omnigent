@@ -1108,6 +1108,12 @@ describe("kpi keeper revision", () => {
     );
     expect(action).toMatch(/`resume`[^.]*setting the pass timer and stall check again/);
     expect(action).toMatch(/`stop`[^.]*cancel both timers/);
+    // A copied watch's timers belong to its source: adoption clears them without cancelling.
+    expect(guide).toMatch(/owner_session_id[^.]*owner_space_id[^.]*using `if_version`/);
+    expect(guide).toMatch(/never message the source loop/i);
+    expect(guide).toMatch(
+      /clear `series_timer_id` and `stall_timer_id` without calling sys_timer_cancel/,
+    );
     const measure = KPI_KEEPER_REVISION.actions?.find(
       (item) => item.name === "measure_now",
     )?.description;
@@ -1124,6 +1130,7 @@ describe("kpi keeper revision", () => {
     expect(guide).toMatch(/asks them in that same session, never through the page/);
     expect(guide).toMatch(/Before Go, the space session asks pre-start questions itself/);
     expect(guide).toMatch(/stops waiting for those answers/);
+    expect(guide).toMatch(/marks that change's unanswered, `todo` and `running` tasks `skipped`/);
     expect(guide).toMatch(/triage worker[^.]*so the loop keeps running its passes/);
     expect(guide).not.toMatch(/answer_id|asked_at|respond_to_task/);
   });

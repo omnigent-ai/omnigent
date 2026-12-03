@@ -372,9 +372,15 @@ def test_a_ticket_finishes_in_a_done_or_cancelled_end_stage_and_can_be_reopened(
     assert "only for a ticket in an end stage" in refused.message
 
 
+@pytest.mark.parametrize("encrypted", [False, True])
 def test_a_ticket_finished_when_it_entered_the_end_stages_it_is_in(
-    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch, encrypted: bool
 ) -> None:
+    if encrypted:
+        from omnigent.db import envelope
+        from tests.db.test_envelope import _BatchCipher
+
+        monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
     clock = iter(range(1_800_000_000, 1_800_100_000, 7))
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
     # Two moves a page, so the latest run of moves into end stages spans pages.
@@ -1256,3 +1262,207 @@ def test_redaction_preserves_the_recipient_at_the_question_length_limit(
     assert updated["ask"]["responders"] == [PEER]
     assert "token=x" not in _stored(factory, project, updated["id"])
     assert "token=[REDACTED]" in updated["ask"]["question"]
+
+
+def test_involvement_keeps_existing_limit_with_cipher_overhead(
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _OverheadCipher
+
+    ticket = _file(factory, project)
+    session_id = uuid.uuid4().hex
+    caller = _as(project)
+    monkeypatch.setitem(envelope._ciphers, "factory", _OverheadCipher())
+    tickets.link_session(factory, caller, ticket, session_id, involvement="x" * 500)
+    with pytest.raises(OmnigentError) as caught:
+        tickets.link_session(factory, caller, ticket, session_id, involvement="x" * 501)
+    assert caught.value.code == ErrorCode.INVALID_INPUT
+    assert tickets.list_sessions(factory, caller, ticket)["data"][0]["involvement"] == "x" * 500
+
+
+def test_ticket_views_batch_fields_role_names_and_latest_ask(
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    role = factory.identities.create_identity(
+        project.id, name="Builder", actor_user_id=OWNER, instructions="private-role-instructions"
+    )
+    decrypted: list[bytes | envelope.EnvelopeDecodeError] = []
+    decrypt = cipher.decrypt_many
+
+    def record_decrypt(workspace, items):
+        result = decrypt(workspace, items)
+        decrypted.extend(result)
+        return result
+
+    def refuse_scalar(*_args):
+        pytest.fail("ticket views must not decrypt scalar fields")
+
+    monkeypatch.setattr(cipher, "decrypt_many", record_decrypt)
+    caller = _as(project)
+    filed = tickets.create_ticket(
+        factory,
+        caller,
+        title="Assigned",
+        labels=[
+            {"key": "assignee", "value": role.name},
+            {"key": "needs-human", "value": "Proceed?"},
+        ],
+    )
+    for detail, read in enumerate(
+        (
+            lambda: tickets.get_ticket(factory, caller, filed["id"]),
+            lambda: tickets.list_tickets(factory, caller),
+        )
+    ):
+        cipher.calls.clear()
+        decrypted.clear()
+        with monkeypatch.context() as measured:
+            measured.setattr(cipher, "decrypt", refuse_scalar)
+            result = read()
+        view = result["data"][0] if "data" in result else result
+        assert any(label["value"] == "Builder" for label in view["labels"])
+        assert [(operation, workspace) for operation, workspace, _count in cipher.calls] == [
+            ("decrypt", 0)
+        ]
+        assert not any(
+            isinstance(value, bytes) and b"private-role-instructions" in value
+            for value in decrypted
+        )
+        if detail == 0:
+            assert view["ask"]["question"] == "Proceed?"
+            assert view["ask"]["position"] == filed["ask"]["position"]
+            assert view["ask"]["responders"] == filed["ask"]["responders"]
+
+    unassigned = tickets.create_ticket(factory, caller, title="Unassigned")
+    seen = []
+    cursor = None
+    for _ in range(2):
+        cipher.calls.clear()
+        with monkeypatch.context() as measured:
+            measured.setattr(cipher, "decrypt", refuse_scalar)
+            page = tickets.list_tickets(factory, caller, limit=1, after=cursor)
+        [view] = page["data"]
+        seen.append(view["id"])
+        expected_labels = filed["labels"] if view["id"] == filed["id"] else unassigned["labels"]
+        assert view["labels"] == expected_labels
+        assert [(operation, workspace) for operation, workspace, _ in cipher.calls] == [
+            ("decrypt", 0)
+        ]
+        cursor = page["next_cursor"]
+        assert (cursor is None) == (len(seen) == 2)
+    assert set(seen) == {filed["id"], unassigned["id"]}
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("malformed_json", [False, True])
+def test_damaged_ask_only_blocks_a_ticket_with_an_open_ask(
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+    resolved: bool,
+    malformed_json: bool,
+) -> None:
+    from sqlalchemy import LargeBinary, literal, update
+
+    from omnigent.db import envelope
+    from omnigent.db.db_models import (
+        PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+        SqlProjectTicketEvent,
+    )
+    from tests.db.test_envelope import _BatchCipher
+
+    monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    caller = _as(project)
+    filed = tickets.create_ticket(
+        factory, caller, title="Question", labels=[{"key": "needs-human", "value": "Proceed?"}]
+    )
+    if resolved:
+        tickets.update_ticket(factory, caller, filed["id"], remove_labels=["needs-human"])
+    stored = (
+        envelope.seal_envelopes(
+            0,
+            ["not an object"],
+            max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+            domain="factory",
+        )[0]
+        if malformed_json
+        else b"invalid-envelope"
+    )
+    with factory.tickets._session("damage_ask_payload") as session:
+        result = session.execute(
+            update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.ticket_id == filed["id"],
+                SqlProjectTicketEvent.kind == ticket_store.EVENT_KINDS["ask"],
+            )
+            .values(payload=literal(stored, type_=LargeBinary))
+        )
+        assert result.rowcount == 1
+    if resolved:
+        view = tickets.get_ticket(factory, caller, filed["id"])
+        assert view["title"] == "Question" and view["ask"] is None
+    else:
+        with pytest.raises(envelope.EnvelopeDecodeError):
+            tickets.get_ticket(factory, caller, filed["id"])
+
+
+@pytest.mark.parametrize("assigned", [False, True])
+def test_damaged_role_name_only_blocks_views_that_need_roles(
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+    assigned: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from sqlalchemy import LargeBinary, literal, update
+
+    from omnigent.db import envelope
+    from omnigent.db.db_models import SqlProjectIdentity
+    from omnigent.db.envelope_rows import UNREADABLE_ROWS
+    from tests.db.test_envelope import _BatchCipher
+
+    monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    role = factory.identities.create_identity(project.id, name="Builder", actor_user_id=OWNER)
+    caller = _as(project)
+    filed = tickets.create_ticket(
+        factory,
+        caller,
+        title="Readable ticket",
+        labels=[{"key": "assignee", "value": role.name}] if assigned else [],
+    )
+    with factory.tickets._session("damage_role_name") as session:
+        session.execute(
+            update(SqlProjectIdentity)
+            .where(
+                SqlProjectIdentity.project_id == project.id,
+                SqlProjectIdentity.id == role.id,
+            )
+            .values(name=literal(b"invalid-envelope", type_=LargeBinary))
+        )
+    before = UNREADABLE_ROWS[SqlProjectIdentity.__tablename__]
+    caplog.clear()
+    for read in (
+        lambda: tickets.get_ticket(factory, caller, filed["id"]),
+        lambda: tickets.list_tickets(factory, caller),
+    ):
+        if assigned:
+            with pytest.raises(envelope.EnvelopeDecodeError):
+                read()
+        else:
+            result = read()
+            view = result["data"][0] if "data" in result else result
+            assert view["title"] == "Readable ticket"
+
+    assert UNREADABLE_ROWS[SqlProjectIdentity.__tablename__] == before + (2 if assigned else 0)
+    assert ("Unreadable stored content in project_identities" in caplog.text) is assigned
+    assert role.name not in caplog.text

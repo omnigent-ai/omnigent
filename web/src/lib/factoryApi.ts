@@ -65,6 +65,8 @@ export interface Ticket {
   updated_at: number;
   /** Present on single-ticket reads and writes. */
   ask?: TicketAsk | null;
+  /** Single-ticket reads and writes: when it entered its end stages, or null if unrecorded. */
+  completed_at?: number | null;
 }
 
 export interface TicketEvent {
@@ -210,12 +212,13 @@ export function listTicketEvents(
   ticketId: string,
   after: string | null,
   newestFirst = false,
+  sincePosition?: number,
 ): Promise<Page<TicketEvent>> {
   return request(
     ticketPath(
       projectId,
       ticketId,
-      `/events${query({ after, limit: PAGE, newest_first: newestFirst ? "true" : undefined })}`,
+      `/events${query({ after, limit: PAGE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition })}`,
     ),
   );
 }

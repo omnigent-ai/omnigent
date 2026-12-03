@@ -57,6 +57,32 @@ def _ok(response: Any) -> Any:
     return response.json()
 
 
+async def test_cursor_catch_up_reads_only_new_events(board: Any) -> None:
+    client, _project, board_url = board
+    created = _ok(await client.post(board_url, json={"title": "Slow page"}, headers=AS_ALICE))
+    url = f"{board_url}/{created['id']}"
+    initial = _ok(await client.get(f"{url}/events", headers=AS_ALICE))["data"]
+    for text in ("One", "Two", "Three"):
+        _ok(await client.post(f"{url}/comments", json={"text": text}, headers=AS_ALICE))
+    params = {"since_position": initial[-1]["position"], "limit": 2}
+    page = _ok(await client.get(f"{url}/events", params=params, headers=AS_ALICE))
+    assert [event["payload"]["text"] for event in page["data"]] == ["One", "Two"]
+    params["after"] = page["next_cursor"]
+    final = _ok(await client.get(f"{url}/events", params=params, headers=AS_ALICE))
+    assert [event["payload"]["text"] for event in final["data"]] == ["Three"]
+    assert final["next_cursor"] is None
+    reverse_params = {"since_position": 0, "newest_first": True, "limit": 2}
+    reverse = _ok(await client.get(f"{url}/events", params=reverse_params, headers=AS_ALICE))
+    assert [event["payload"]["text"] for event in reverse["data"]] == ["Three", "Two"]
+    reverse_params["after"] = reverse["next_cursor"]
+    earlier = _ok(await client.get(f"{url}/events", params=reverse_params, headers=AS_ALICE))
+    assert [event["payload"]["text"] for event in earlier["data"]] == ["One"]
+    assert earlier["next_cursor"] is None
+    assert (
+        await client.get(f"{url}/events?since_position=-1", headers=AS_ALICE)
+    ).status_code == 422
+
+
 async def test_the_board_works_through_its_routes(board: Any, db_uri: str) -> None:
     client, project_id, board = board
     builder = _ok(
@@ -274,3 +300,35 @@ async def test_the_summary_counts_each_stage_up_to_a_bound(
     )
     counted = [statement for statement in statements if "project_tickets" in statement]
     assert len(counted) == 4 and all("LIMIT" in statement.upper() for statement in counted)
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_storage_failures_distinguish_damage_from_retryable_outages(
+    board: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    unavailable: bool,
+    wrapped: bool,
+) -> None:
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+
+    client, _, route = board
+    failure = EnvelopeCipherUnavailableError if unavailable else EnvelopeDecodeError
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        error = failure("private stored content and key-service details")
+        if wrapped:
+            raise StatementError("private parameters", "query", {"secret": "private"}, error)
+        raise error
+
+    monkeypatch.setattr(tickets, "list_tickets", fail)
+    response = await client.get(route, headers=AS_ALICE)
+    assert response.status_code == (503 if unavailable else 500)
+    assert response.json()["error"]["code"] == (
+        "storage_unavailable" if unavailable else "stored_content_unreadable"
+    )
+    assert response.headers.get("retry-after") == ("1" if unavailable else None)
+    assert "private" not in response.text and "private" not in caplog.text

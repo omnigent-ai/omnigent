@@ -7,6 +7,7 @@ import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages
 import { landingDrafts } from "./landingDrafts";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import { useComposerContext } from "@/hooks/useComposerContext";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import { useMcpRegistrySelection } from "@/hooks/useMcpRegistry";
@@ -2784,6 +2785,11 @@ function NewChatLandingContent({
   const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   // Composer text captured when voice dictation starts, so Esc can revert to it.
   const voiceSnapshotRef = useRef("");
+  // Stable, so typing doesn't re-render the memoized mic button.
+  const handleVoiceStart = useStableCallback(() => {
+    voiceSnapshotRef.current = message;
+  });
+  const handleVoiceDiscard = useStableCallback(() => setMessage(voiceSnapshotRef.current));
   const textareaRef = useRef<ComposerTextTarget | null>(null);
   // Held as state too, so an engine switch that replaces the input re-binds the mention mirror.
   const [textareaNode, setTextareaNode] = useState<ComposerTextTarget | null>(null);
@@ -8443,10 +8449,8 @@ function NewChatLandingContent({
                       className="size-8 md:size-7"
                       enableHotkey
                       disabled={creating}
-                      onVoiceStart={() => {
-                        voiceSnapshotRef.current = message;
-                      }}
-                      onVoiceDiscard={() => setMessage(voiceSnapshotRef.current)}
+                      onVoiceStart={handleVoiceStart}
+                      onVoiceDiscard={handleVoiceDiscard}
                       inputRef={textareaRef}
                       onTranscript={dictation.appendFinal}
                       onInterim={dictation.replaceInterim}

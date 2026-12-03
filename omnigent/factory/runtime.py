@@ -55,7 +55,7 @@ from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
-from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
@@ -126,6 +126,16 @@ class IdentitySessionLive(OmnigentError):
             code=ErrorCode.CONFLICT,
         )
         self.session_id = session_id
+
+
+@dataclass(frozen=True)
+class TicketActivityChange:
+    """A committed ticket write; only a hint to recheck authorized state."""
+
+    workspace_id: int
+    project_id: str
+    ticket_id: str
+    position: int
 
 
 @dataclass(frozen=True)
@@ -262,7 +272,7 @@ class FactoryRuntime:
         self._tool_providers: list[FactoryToolProvider] = []
         self._cost_callbacks: list[Callable[[SessionCostDelta], None]] = []
         self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
-        self._ticket_listeners: list[Callable[[], None]] = []
+        self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
@@ -271,6 +281,8 @@ class FactoryRuntime:
             OrderedDict()
         )
         self._stop_beta_hooks: Callable[[], None] | None = None
+        # Set while the server shuts down, so a late cost callback can't start a new buffer.
+        self._cost_buffer_closed = False
 
     @property
     def conversation_store(self) -> ConversationStore | None:
@@ -503,22 +515,31 @@ class FactoryRuntime:
                     self._turn_callbacks, SessionTurnEnd(conversation, owner_id, status)
                 )
 
-    def on_ticket_events(self, listener: Callable[[], None]) -> Callable[[], None]:
+    def on_ticket_events(
+        self, listener: Callable[[TicketActivityChange], None]
+    ) -> Callable[[], None]:
         """Call *listener* after each ticket write that records activity; returns a
         function that stops it. It runs on the writer's thread, so it must be quick."""
-        self._ticket_listeners.append(listener)
+        with self._lock:
+            self._ticket_listeners.append(listener)
 
         def remove() -> None:
-            if listener in self._ticket_listeners:
-                self._ticket_listeners.remove(listener)
+            with self._lock:
+                if listener in self._ticket_listeners:
+                    self._ticket_listeners.remove(listener)
 
         return remove
 
-    def ticket_events_written(self) -> None:
+    def ticket_events_written(self, ticket: Ticket) -> None:
         """Tell the listeners a ticket write recorded activity. Runs no query."""
-        for listener in tuple(self._ticket_listeners):
+        change = TicketActivityChange(
+            current_workspace_id(), ticket.project_id, ticket.id, ticket.next_event_position - 1
+        )
+        with self._lock:
+            listeners = tuple(self._ticket_listeners)
+        for listener in listeners:
             try:
-                listener()
+                listener(change)
             except Exception:
                 _logger.exception("A Factory ticket listener failed")
 
@@ -902,6 +923,16 @@ class FactoryRuntime:
         level = self._access_provider.level(project, user_id)
         return level if level in GRANTABLE_LEVELS else None
 
+    def project_cleanup_level(self, project: Project, user_id: str | None) -> int | None:
+        """Stored access for cleanup, independent of Factory flags and encrypted roles."""
+        if project.user_id == user_id:
+            return LEVEL_MANAGE
+        if user_id is None or FACTORY_CONFIG_KEY not in project.config:
+            return None
+        reader = getattr(self._access_provider, "cleanup_level", self._access_provider.level)
+        level = reader(project, user_id)
+        return level if level in GRANTABLE_LEVELS else None
+
     def project_members(self, project: Project, *, limit: int) -> dict[str, int]:
         """The people who can see *project*: its owner, at MANAGE, and up to *limit* grantees.
 
@@ -1057,15 +1088,17 @@ class FactoryRuntime:
                     store = self._stores[name] = build()
         return store
 
-    def project(self, project_id: str) -> Project | None:
+    def project(self, project_id: str, *, refresh_gate: bool = True) -> Project | None:
         """The project with *project_id* in the current workspace, whoever owns it.
 
         For server-side hooks that start from a session rather than an owner. Runs one
-        primary-key query.
+        primary-key query. Cleanup passes ``refresh_gate=False`` to avoid decoding
+        the Lead while its key service may be unavailable.
         """
         reader = self._store("projects", lambda: _ProjectReader(self._storage_location))
         project = reader.get(project_id)
-        self._remember(project_id, project)
+        if refresh_gate:
+            self._remember(project_id, project)
         return project
 
     @property
@@ -1131,34 +1164,38 @@ class FactoryRuntime:
         from omnigent.factory.beta import hooks
 
         if self._stop_beta_hooks is None:
+            with self._lock:
+                self._cost_buffer_closed = False
             self._stop_beta_hooks = hooks.register(self)
 
-    def delete_project_data(self, project: Project) -> bool:
-        """Remove *project*'s Factory data before the project row is deleted.
+    def delete_project_data(
+        self, project: Project, *, user_ids: Sequence[str] | None = None
+    ) -> bool:
+        """Remove *project*'s non-ticket Factory data only after all tickets are gone.
 
         It runs for any project with a Factory namespace, even after the feature
         or project opt-in is turned off, so deletion leaves no core rows behind.
         Beta documents and events are removed by retention outside this request.
         Queue storage needs deleted-project cleanup before a production consumer is enabled.
 
-        :returns: ``False`` when tickets remain after this call's batches, so the
+        :returns: ``False`` without mutations when tickets remain, so the
             caller must keep the project row and try again; otherwise ``True``.
         """
         if FACTORY_CONFIG_KEY not in project.config:
             return True
-        for _ in range(PROJECT_DELETE_MAX_BATCHES):
-            if not self.tickets.delete_project_tickets(project.id).has_more:
-                break
-        else:
-            if self.tickets.list_tickets(project.id, limit=1).items:
-                return False
-        self.identities.delete_project_identities(project.id)
-        self.seen.delete_project(project.id, self._grantees(project))
-        self._access_provider.on_project_deleted(project)
-        self._remember(project.id, None)
+        if self.tickets.count_project_tickets(project.id, limit=1):
+            return False
+        try:
+            self.identities.delete_project_identities(project.id)
+            self.seen.delete_project(
+                project.id, self.project_cleanup_users(project) if user_ids is None else user_ids
+            )
+        finally:
+            self._remember(project.id, None)
+            self._access_provider.on_project_deleted(project)
         return True
 
-    def _grantees(self, project: Project) -> list[str]:
+    def project_cleanup_users(self, project: Project) -> list[str]:
         """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``
         pages of grants, whose read state goes with it."""
         users = [project.user_id or RESERVED_USER_LOCAL]
@@ -1213,14 +1250,20 @@ class FactoryRuntime:
             _logger.exception("Factory beta retention run failed")
 
     def close(self) -> None:
-        """Leave the server's session hooks and release the beta store's pool, if opened."""
+        """Leave the server's session hooks, write the buffered cost totals and release
+        the beta store's pool, if opened."""
         stop_beta, self._stop_beta_hooks = self._stop_beta_hooks, None
         if stop_beta is not None:
             stop_beta()
         with self._lock:
+            self._cost_buffer_closed = True
             unregister, self._unregister_hooks = self._unregister_hooks, None
+            cost_buffer = self._stores.pop("cost_buffer", None)
         if unregister is not None:
             unregister()
+        # After the hook worker has stopped, and before the beta pool closes.
+        if cost_buffer is not None:
+            cost_buffer.close()
         beta = self._stores.get("beta")
         if beta is not None:
             beta.close()

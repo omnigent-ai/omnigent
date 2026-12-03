@@ -3836,9 +3836,10 @@ function AppShellImpl() {
                   data-shell-header={extensionOwnsHeader ? "hidden" : "visible"}
                   data-session-id={conversationId}
                   data-chat-pane-strip={chatPaneStrip ? "" : undefined}
+                  data-chat-pane-strip-over-chat={chatPaneStrip && !panelOpen ? "" : undefined}
                 >
                   {chatPaneStrip && conversationId && (
-                    <ChatPaneStrip conversationId={conversationId} />
+                    <ChatPaneStrip conversationId={conversationId} overChat={!panelOpen} />
                   )}
                   <SubagentPanelOpenerContext.Provider value={openSubagentInPanel}>
                     <RenderErrorBoundary name="this page" resetKey={location.pathname}>

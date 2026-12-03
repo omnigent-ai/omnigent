@@ -37,6 +37,8 @@ from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 AS_ALICE = {"X-Forwarded-Email": ALICE}
 AS_BOB = {"X-Forwarded-Email": BOB}
 OPT_IN = ("PUT", "/v1/projects/{project_id}/factory")
+# Cleanup stays available with flags off; lifecycle tests cover its separate gate.
+CLEANUP = ("POST", "/v1/projects/{project_id}/tickets:delete-all")
 # Every other table a Factory route could touch while gated off.
 GATED_TABLES = (*FACTORY_TABLES, "beta_factory_", "factory_seen")
 
@@ -121,6 +123,8 @@ async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db
     routes = _factory_routes(app)
     assert OPT_IN in routes and len(routes) >= 5
     for method, path in routes:
+        if (method, path) == CLEANUP:
+            continue
         with recorded_statements(db_uri) as statements:
             response = await client.request(
                 method, _url(path, project_id), json={}, headers=AS_ALICE
@@ -139,7 +143,7 @@ async def test_a_project_that_has_not_turned_factory_on_reads_only_its_own_row(
     _share(db_uri, project_id, LEVEL_EDIT)
     provider.calls.clear()
     for method, path in _factory_routes(app):
-        if "{project_id}" not in path or (method, path) == OPT_IN:
+        if "{project_id}" not in path or (method, path) in (OPT_IN, CLEANUP):
             continue
         for headers in (AS_ALICE, AS_BOB):
             with recorded_statements(db_uri) as statements:

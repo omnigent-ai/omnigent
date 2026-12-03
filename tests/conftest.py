@@ -757,17 +757,91 @@ def cleanup_snapshot_failures(pytestconfig: pytest.Config) -> Generator[None, No
     yield
 
 
+# Modules that cache one store per database URL; each has ``clear_store_cache``.
+_DATABASE_STORE_CACHE_MODULES = (
+    "omnigent.server.session_pull_requests",
+    "omnigent.server.session_journal",
+    "omnigent.server.workflows",
+    "omnigent.stores.user_settings_store",
+)
+
+
 def _clear_cached_database_stores(database_uri: str) -> None:
     """Release store references before the test database's engine is disposed."""
-    for name in (
-        "omnigent.server.session_pull_requests",
-        "omnigent.server.session_journal",
-        "omnigent.server.workflows",
-        "omnigent.stores.user_settings_store",
-    ):
+    for name in _DATABASE_STORE_CACHE_MODULES:
         module = sys.modules.get(name)
         if module is not None:
             module.clear_store_cache(database_uri)
+
+
+def _cached_database_uris() -> set[str]:
+    """Return every database URL that the engine cache or a store cache still holds.
+
+    A test that calls ``clear_engine_cache()`` empties only the engine cache, so the
+    store caches can still hold an engine that the engine cache no longer lists.
+    """
+    with _engine_lock:
+        database_uris = set(_engine_cache)
+    for name in _DATABASE_STORE_CACHE_MODULES:
+        module = sys.modules.get(name)
+        if module is None:
+            continue
+        with module._stores_lock:
+            keys = list(module._stores)
+        for key in keys:
+            # Some caches key a store by a tuple that starts with the database URL.
+            parts = key if isinstance(key, tuple) else (key,)
+            database_uris.update(part for part in parts if isinstance(part, str))
+    return database_uris
+
+
+def _release_test_databases(test_dir: Path) -> None:
+    """Close the cached engines and stores for SQLite files inside ``test_dir``.
+
+    The engine cache and the store caches are module-level and keyed by database
+    URL, so without this they keep every database a test opened until the worker
+    exits. Each engine's compiled-statement cache also holds a copy of the schema
+    from its migration run, so a long run builds up millions of live objects, and
+    every full garbage collection then pauses the worker for seconds.
+
+    :param test_dir: The test's own ``tmp_path``; no other test uses files in it.
+    """
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    root = test_dir.resolve()
+
+    def in_test_dir(database_uri: str) -> bool:
+        try:
+            url = make_url(database_uri)
+        except ArgumentError:
+            return False
+        database = url.database
+        if url.get_backend_name() != "sqlite" or not database or database == ":memory:":
+            return False
+        return Path(database).resolve().is_relative_to(root)
+
+    for database_uri in sorted(filter(in_test_dir, _cached_database_uris())):
+        _clear_cached_database_stores(database_uri)
+        with _engine_lock:
+            engine = _engine_cache.pop(database_uri, None)
+        if engine is not None:
+            engine.dispose()
+
+
+@pytest.hookimpl(wrapper=True, specname="pytest_runtest_teardown")
+def pytest_runtest_teardown_release_databases(item: pytest.Item) -> Generator[None, None, None]:
+    """After a test's fixtures are torn down, release the databases in its ``tmp_path``.
+
+    The ``db_uri`` fixture releases its own database. This also covers tests that
+    open a database file in ``tmp_path`` directly, for example by building an app.
+    """
+    try:
+        return (yield)
+    finally:
+        test_dir = (getattr(item, "funcargs", None) or {}).get("tmp_path")
+        if isinstance(test_dir, Path):
+            _release_test_databases(test_dir)
 
 
 @pytest.fixture(scope="session")

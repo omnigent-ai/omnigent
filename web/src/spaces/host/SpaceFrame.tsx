@@ -675,10 +675,11 @@ export function SpaceFrame({
     if (shownPendingInput !== null && !shownSessionWaits) closePendingInput();
   }, [closePendingInput, shownPendingInput, shownSessionWaits]);
 
+  // The open card follows the server's counts, so an answer in flight keeps its card until confirmed.
   const shownTarget =
     shownPendingInput === null
       ? undefined
-      : pendingInputTargets(pendingRows, retainedItems).get(shownPendingInput.sessionId);
+      : pendingInputTargets(serverPendingRows, retainedItems).get(shownPendingInput.sessionId);
 
   const settleSessionsAccess = useCallback((allowed: boolean) => {
     setSessionsAccess((pending) => {

@@ -1,10 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
+import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
+import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { eventSummary } from "./FactoryTicketPanel";
@@ -25,6 +27,8 @@ vi.mock("@/shell/NewChatDialog", () => ({
 vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
   ProjectKanbanBoard: () => <p data-testid="sessions-board">Sessions</p>,
 }));
+
+vi.mock("@/lib/ticketActivityUpdates", () => ({ watchTicketActivity: vi.fn() }));
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
@@ -215,6 +219,7 @@ function renderHome(
   options: {
     client?: QueryClient;
     factoryAvailable?: boolean;
+    push?: boolean;
   } = {},
 ) {
   const client =
@@ -225,6 +230,7 @@ function renderHome(
         info={{
           ...FALLBACK_SERVER_INFO,
           features: { factory },
+          ticket_activity_push: options.push === true,
           factory_available: "factoryAvailable" in options ? options.factoryAvailable : factory,
         }}
       >
@@ -259,6 +265,25 @@ async function openTicketCard() {
   fireEvent.click(card);
   return screen.findByTestId("factory-ticket-panel");
 }
+
+function captureSessionFrames() {
+  const listeners = new Set<(frame: SessionUpdatesFrame) => void>();
+  vi.spyOn(sessionUpdatesSocket, "subscribe").mockImplementation((listener) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  });
+  return (frame: SessionUpdatesFrame) => {
+    for (const listener of listeners) listener(frame);
+  };
+}
+
+beforeEach(() => {
+  vi.mocked(watchTicketActivity)
+    .mockReset()
+    .mockReturnValue(() => {});
+});
 
 afterEach(() => {
   cleanup();
@@ -537,6 +562,167 @@ describe("Factory project home gate", () => {
 });
 
 describe("Factory ticket board levels", () => {
+  it("hides cached details after a denied refetch without a live socket", async () => {
+    let denied = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        denied && method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`
+          ? [403, { error: { code: "forbidden", message: "Access denied" } }]
+          : undefined,
+    });
+    const client = renderHome(true);
+    const panel = await openTicketCard();
+    await within(panel).findByText("Seen on staging too.");
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
+      target: { value: "Pending title draft" },
+    });
+    denied = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) });
+    });
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Couldn’t load this ticket.");
+    expect(within(panel).getByRole("heading", { name: "Ticket" })).toBeInTheDocument();
+    expect(within(panel).queryByText("It loops after sign-in.")).toBeNull();
+    expect(within(panel).queryByText("Seen on staging too.")).toBeNull();
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
+    denied = false;
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await within(panel).findByText("Seen on staging too.");
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
+      "Pending title draft",
+    );
+  });
+
+  it("hides revoked details and re-subscribes activity only after Try again succeeds", async () => {
+    const emitFrame = captureSessionFrames();
+    let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
+    vi.mocked(watchTicketActivity).mockImplementation((_ticket, listener) => {
+      activity = listener;
+      return () => {
+        activity = undefined;
+      };
+    });
+    let detailReads = 0;
+    let finishRetry!: (reply: Reply) => void;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`) {
+          detailReads += 1;
+          if (detailReads === 2)
+            return [403, { error: { code: "forbidden", message: "Access denied" } }];
+          if (detailReads === 3)
+            return new Promise<Reply>((resolve) => {
+              finishRetry = resolve;
+            });
+        }
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { push: true });
+    const panel = await openTicketCard();
+    await within(panel).findByText("Seen on staging too.");
+    const registrations = vi.mocked(watchTicketActivity).mock.calls.length;
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
+      target: { value: "Pending title draft" },
+    });
+    const removeTicket = () => {
+      const frame = {
+        type: "ticket_removed" as const,
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+      };
+      activity?.(frame);
+      emitFrame(frame);
+    };
+    act(removeTicket);
+    expect(within(panel).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
+    expect(client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toBeUndefined();
+    expect(activity).toBeUndefined();
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.status).toBe("error"),
+    );
+    expect(activity).toBeUndefined();
+    expect(within(panel).queryByText("Seen on staging too.")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(detailReads).toBe(3));
+    act(removeTicket);
+    await act(async () => {
+      finishRetry([200, ticket()]);
+    });
+    expect(within(panel).getByRole("alert")).toBeInTheDocument();
+    expect(client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toBeUndefined();
+    expect(activity).toBeUndefined();
+    expect(within(panel).queryByText("Seen on staging too.")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await within(panel).findByText("Seen on staging too.");
+    expect(activity).toBeDefined();
+    expect(vi.mocked(watchTicketActivity).mock.calls.length).toBe(registrations + 1);
+    expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
+      "Fix the login redirect",
+    );
+    expect(within(panel).getByRole("textbox", { name: "Description" })).toHaveValue(
+      "It loops after sign-in.",
+    );
+  });
+
+  it("purges a revoked ticket whose first detail read is still pending", async () => {
+    const emitFrame = captureSessionFrames();
+    let finishDetail!: (reply: Reply) => void;
+    let reads = 0;
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`) {
+          reads += 1;
+          return new Promise<Reply>((resolve) => {
+            finishDetail = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { push: true });
+    const panel = await openTicketCard();
+    await waitFor(() => expect(reads).toBe(1));
+    expect(within(panel).getByLabelText("Loading ticket")).toBeInTheDocument();
+    act(() => {
+      emitFrame({
+        type: "ticket_removed",
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+      });
+    });
+    await within(panel).findByRole("alert");
+    await act(async () => {
+      finishDetail([200, ticket()]);
+    });
+    expect(client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toBeUndefined();
+    expect(within(panel).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+    const reopened = await openTicketCard();
+    await waitFor(() => expect(reads).toBe(2));
+    expect(within(reopened).getByLabelText("Loading ticket")).toBeInTheDocument();
+    expect(within(reopened).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
+    await act(async () => {
+      finishDetail([200, ticket()]);
+    });
+    expect(await within(reopened).findByText("It loops after sign-in.")).toBeInTheDocument();
+  });
+
   it("shows a Viewer the board and the ticket read-only, and marks what they read", async () => {
     const recorded = serve({ owned: false, level: LEVEL_READ });
     renderHome(true);
@@ -1445,14 +1631,15 @@ describe("ticket update activity summaries", () => {
 });
 
 describe("Factory end stages", () => {
-  // Merged and Cancelled end stages, with the ticket in Cancelled.
-  function serveEndStages() {
+  // Merged and Cancelled end stages; the opened ticket is in Cancelled unless *opened* says otherwise,
+  // and stage moves update it, with a move back to Open clearing its finish as the server does.
+  function serveEndStages(opened: Record<string, unknown> = { stage_id: "cancelled" }) {
     const project = `/v1/projects/${PROJECT_ID}`;
     const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
     return serve({
       owned: true,
       level: LEVEL_MANAGE,
-      override: (method, path, _body, url) => {
+      override: (method, path, body, url) => {
         const stage = url.searchParams.get("stage_id");
         if (path === `${project}/factory`) {
           const stages = [
@@ -1474,8 +1661,13 @@ describe("Factory end stages", () => {
         }
         if (path === `${project}/read-state`) return [200, list([])];
         if (path === `${project}/tickets/search`) return [200, list([])];
+        if (path === `${project}/tickets/${TICKET_ID}` && method === "PATCH") {
+          const move = body as { stage_id?: string };
+          Object.assign(opened, move, move.stage_id === "open" && { completed_at: null });
+          return [200, ticket(opened)];
+        }
         if (path === `${project}/tickets/${TICKET_ID}` && method === "GET") {
-          return [200, ticket({ stage_id: "cancelled" })];
+          return [200, ticket(opened)];
         }
         return undefined;
       },
@@ -1519,8 +1711,39 @@ describe("Factory end stages", () => {
     expect(screen.queryByRole("button", { name: /^Finished:/ })).toBeNull();
   });
 
+  // The row follows completed_at, not the stage: an end-stage ticket can have no finish.
+  it.each([
+    { finish: "a recorded finish", hoursAgo: 3, shown: "3h" },
+    {
+      finish: "a null finish, as when filed straight into an end stage",
+      hoursAgo: null,
+      shown: null,
+    },
+    { finish: "no field, as from an older server", hoursAgo: undefined, shown: null },
+  ])(
+    "shows a cancelled ticket's Finished row only for a recorded finish: $finish",
+    async ({ hoursAgo, shown }) => {
+      const completed_at =
+        typeof hoursAgo === "number" ? Math.floor(Date.now() / 1000) - hoursAgo * 3600 : hoursAgo;
+      serveEndStages({ stage_id: "cancelled", completed_at });
+      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByRole("combobox", { name: "Stage" });
+      const finished = within(panel).queryByTestId("factory-ticket-finished");
+      if (shown === null) {
+        expect(finished).toBeNull();
+      } else {
+        expect(finished).toHaveTextContent(shown);
+        expect(finished?.previousElementSibling).toHaveTextContent("Finished");
+      }
+    },
+  );
+
   it("lists end stages under Finish as and reopens a cancelled ticket", async () => {
-    const recorded = serveEndStages();
+    const recorded = serveEndStages({
+      stage_id: "cancelled",
+      completed_at: Math.floor(Date.now() / 1000) - 3600,
+    });
     renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
     const panel = await screen.findByTestId("factory-ticket-panel");
     const stage = await within(panel).findByRole("combobox", { name: "Stage" });
@@ -1535,6 +1758,7 @@ describe("Factory end stages", () => {
 
     const reopen = within(panel).getByRole("button", { name: /Reopen/ });
     expect(reopen).toHaveAttribute("title", "Move back to Open");
+    expect(within(panel).getByTestId("factory-ticket-finished")).toHaveTextContent("1h");
     fireEvent.click(reopen);
     await waitFor(() =>
       expect(recorded).toContainEqual({
@@ -1543,5 +1767,7 @@ describe("Factory end stages", () => {
         body: { stage_id: "open" },
       }),
     );
+    // The refetched ticket has no finish, so the row goes.
+    await waitFor(() => expect(within(panel).queryByTestId("factory-ticket-finished")).toBeNull());
   });
 });
