@@ -776,6 +776,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   async function run(message: SpaceRequestMessage, controller: AbortController): Promise<void> {
     const timer = setTimeout(() => controller.abort(), message.deadlineMs);
     let mutated = false;
+    // Whether the server returned a result for this call, before the bridge converted it.
+    let answered = false;
     let keptRead: Pick<SpaceCachedRead, "method" | "params"> | null = null;
     let keptToken = "";
     // A kept watch read that ends without storing leaves no page behind, whatever the cause: a
@@ -924,6 +926,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       keptToken = token;
       keptRead = keeping ? { method: "data.v1.list", params: keptParams(rpcParams) } : null;
       const result = await callRpc(message.method, rpcParams, controller.signal);
+      answered = true;
       if (!stillCurrent()) {
         forgetKeptRead();
         return;
@@ -958,7 +961,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         return;
       }
       const mutating = SPACE_MUTATING_METHODS.has(message.method);
-      const wireError =
+      const failure =
         controller.signal.aborted && !(error instanceof BridgeError)
           ? {
               code: "DEADLINE_EXCEEDED" as const,
@@ -966,6 +969,9 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
               ...(mutating ? { mayHaveApplied: true } : {}),
             }
           : toWireError(error, { mutating });
+      // The server answered the change, so it was applied even when its result cannot be read.
+      const wireError: SpaceWireError =
+        mutating && answered ? { ...failure, mayHaveApplied: true } : failure;
       fail(message.id, wireError);
       if (wireError.code === "REVISION_CHANGED" && !revisionChanged) {
         revisionChanged = true;

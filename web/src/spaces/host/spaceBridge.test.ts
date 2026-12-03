@@ -412,6 +412,26 @@ describe("startSpaceBridge", () => {
     expect(port.responseFor("r1")).not.toHaveProperty("error.mayHaveApplied");
   });
 
+  it("says a change the server answered may have been applied, though its result was unreadable", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ unexpected: true });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(
+      request("r1", "data.v1.create", {
+        collection: "cards",
+        value: { title: "x" },
+        operationId: "add-1",
+      }),
+    );
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "INTERNAL", mayHaveApplied: true },
+      }),
+    );
+  });
+
   it("says a change that ran past its deadline may have been applied, and a read need not", async () => {
     vi.useFakeTimers();
     try {
