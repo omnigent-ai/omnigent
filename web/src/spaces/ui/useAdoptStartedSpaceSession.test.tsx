@@ -20,7 +20,6 @@ import {
 } from "@/spaces/host/spaceSession";
 import {
   noteSpaceStartFullScreen,
-  rememberUnbuiltSpace,
   resetSpaceStarts,
   useAdoptStartedSpaceSession,
 } from "./useAdoptStartedSpaceSession";
@@ -328,14 +327,10 @@ describe("a session started beside a space", () => {
   it("doesn't take an existing session the viewer opens instead for the space's", async () => {
     vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
     vi.mocked(getSpaceSession).mockResolvedValue(null);
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
-    rememberUnbuiltSpace("board");
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Existing session" }));
-    // Not linked, its requests not acknowledged, and Build's unbuilt space goes as if New
-    // session were left.
+    // Not linked, and its requests not acknowledged.
     expect(adoptStartedSpaceSession).not.toHaveBeenCalled();
-    await waitFor(() => expect(discardUnbuiltSpace).toHaveBeenCalledWith("board"));
     // A session created later from a plain New session isn't the space's either.
     fireEvent.click(screen.getByRole("button", { name: "Created" }));
     expect(adoptStartedSpaceSession).not.toHaveBeenCalled();
@@ -344,17 +339,13 @@ describe("a session started beside a space", () => {
   it("doesn't take a session this tab created before the space's New session opened", async () => {
     vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
     vi.mocked(getSpaceSession).mockResolvedValue(null);
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
     noteSessionCreatedHere("conv_old", "Earlier work");
-    rememberUnbuiltSpace("board");
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Existing session" }));
     expect(adoptStartedSpaceSession).not.toHaveBeenCalled();
-    await waitFor(() => expect(discardUnbuiltSpace).toHaveBeenCalledWith("board"));
   });
 
   it("keeps and links the space when Build was sent and the viewer left before the session existed", async () => {
-    rememberUnbuiltSpace("board");
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Creating" }));
     fireEvent.click(screen.getByRole("button", { name: "Elsewhere" }));
@@ -376,18 +367,17 @@ describe("a session started beside a space", () => {
   it("doesn't take a session another create makes after the space's create failed", async () => {
     vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
     vi.mocked(getSpaceSession).mockResolvedValue(null);
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
-    rememberUnbuiltSpace("board");
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Creating" }));
     // The create fails (a runner that didn't launch, say): the draft goes back to the viewer.
     noteSessionCreationFailed(pendingAttempt!);
     pendingAttempt = null;
     fireEvent.click(screen.getByRole("button", { name: "Elsewhere" }));
-    // A plain session the viewer creates later is not the space's, and Build's space goes.
+    // A plain session the viewer creates later is not the space's, and the space is kept.
     noteSessionCreatedHere("conv_plain", "Other work", beginSessionCreation());
     expect(adoptStartedSpaceSession).not.toHaveBeenCalled();
-    await waitFor(() => expect(discardUnbuiltSpace).toHaveBeenCalledWith("board"));
+    await Promise.resolve();
+    expect(discardUnbuiltSpace).not.toHaveBeenCalled();
   });
 
   it("never deletes an existing space whose Create session failed", async () => {
@@ -395,7 +385,7 @@ describe("a session started beside a space", () => {
     // built here, so a failed create mustn't mark it for deletion.
     vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
     vi.mocked(getSpaceSession).mockResolvedValue(null);
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
+    vi.mocked(discardUnbuiltSpace).mockResolvedValue({ restorableUntil: null });
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Creating" }));
     noteSessionCreationFailed(pendingAttempt!);
@@ -433,66 +423,19 @@ describe("a session started beside a space", () => {
     expect(adoptStartedSpaceSession).toHaveBeenLastCalledWith("board", "conv_9");
   });
 
-  it("deletes a space Build made when New session is left without sending it", async () => {
+  it("never discards the space New session started from, whatever its state", async () => {
+    // Leaving New session keeps the space: an unbuilt one stays as the viewer's draft.
     vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
     vi.mocked(getSpaceSession).mockResolvedValue(null);
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
-    rememberUnbuiltSpace("board");
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Elsewhere" }));
-    await waitFor(() => expect(discardUnbuiltSpace).toHaveBeenCalledWith("board"));
-  });
-
-  it("keeps the space when the viewer returns and sends Build while the discard is waiting", async () => {
-    vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
-    let answerSessionLookup: (session: string | null) => void = () => {};
-    vi.mocked(getSpaceSession).mockReturnValue(
-      new Promise<string | null>((resolve) => {
-        answerSessionLookup = resolve;
-      }),
-    );
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
-    rememberUnbuiltSpace("board");
-    renderShell();
-    fireEvent.click(screen.getByRole("button", { name: "Elsewhere" }));
-    await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
+    await waitFor(() => expect(getSpaceSession).not.toHaveBeenCalled());
     fireEvent.click(screen.getByRole("button", { name: "Back to New session" }));
-    fireEvent.click(screen.getByRole("button", { name: "Creating" }));
-    // The lookup made before the viewer came back answers "no session" late.
-    answerSessionLookup(null);
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0);
-    });
-    expect(discardUnbuiltSpace).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Created" }));
-    await waitFor(() => expect(adoptStartedSpaceSession).toHaveBeenCalled());
-    expect(discardUnbuiltSpace).not.toHaveBeenCalled();
-  });
-
-  it("keeps a space that has a version or a session, or that a session started from", async () => {
-    vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board" }));
-    rememberUnbuiltSpace("board");
-    renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Elsewhere" }));
-    await waitFor(() => expect(getSpace).toHaveBeenCalledWith("board"));
+    await Promise.resolve();
+    await Promise.resolve();
     expect(discardUnbuiltSpace).not.toHaveBeenCalled();
-
-    // Unpublished, but it already has a space session.
-    resetSpaceStarts();
-    vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
-    vi.mocked(getSpaceSession).mockResolvedValue("conv_7");
-    rememberUnbuiltSpace("board");
-    renderShell();
-    fireEvent.click(screen.getAllByRole("button", { name: "Elsewhere" }).at(-1)!);
-    await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
-    expect(discardUnbuiltSpace).not.toHaveBeenCalled();
-
-    resetSpaceStarts();
-    rememberUnbuiltSpace("board");
-    renderShell();
-    fireEvent.click(screen.getAllByRole("button", { name: "Created" }).at(-1)!);
-    await waitFor(() => expect(adoptStartedSpaceSession).toHaveBeenCalled());
-    expect(discardUnbuiltSpace).not.toHaveBeenCalled();
+    expect(getSpace).not.toHaveBeenCalled();
   });
 });
 

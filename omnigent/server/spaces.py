@@ -388,11 +388,22 @@ def create_spaces_router(
         limit, cursor = _page(request, 100)
         return _json(await run(request, lambda service: service.list_owned(limit, cursor)))
 
-    @router.post("/spaces", status_code=201, openapi_extra=_json_body({"name": _STRING}, ["name"]))
+    @router.post(
+        "/spaces",
+        status_code=201,
+        openapi_extra=_json_body({"name": _STRING, "description": _STRING}, ["name"]),
+    )
     async def create_space(request: Request) -> Response:
-        """Create a private space from ``{"name"}``; answers the space with 201."""
+        """Create a private space from ``{"name", "description"?}``; answers the space with 201.
+
+        A ``description`` is the build the viewer means to start: the space is an unbuilt
+        draft, listed as one until a session builds it (see ``draft`` on the space).
+        """
         body = await _body(request)
-        result = await run(request, lambda service: service.create(body.get("name")))
+        result = await run(
+            request,
+            lambda service: service.create(body.get("name"), body.get("description")),
+        )
         return _json(result, 201)
 
     # Before ``/spaces/{app_id}``, which would otherwise match these.
@@ -498,13 +509,21 @@ def create_spaces_router(
         },
     )
     async def delete_space(app_id: str, request: Request) -> Response:
-        """Delete a space for everyone; needs manage permission. With ``?if_unbuilt=true``
-        only while it was never published nor taken by the caller's space session:
-        ``{"deleted": false}`` when it was kept."""
+        """Delete a space for everyone; needs manage permission. Answers
+        ``{"id", "deleted", "restorable_until"}``: where the server can restore, the space is
+        restorable until that epoch second (``POST /v1/spaces/{id}/restore``), else null.
+        With ``?if_unbuilt=true`` only while it was never published nor taken by the caller's
+        space session: ``{"deleted": false}`` when it was kept."""
         require_trusted_origin(request)
         if request.query_params.get("if_unbuilt") == "true":
             return _json(await run(request, lambda service: service.discard_unbuilt(app_id)))
         return _json(await run(request, lambda service: service.delete(app_id)))
+
+    @router.post("/spaces/{app_id}/restore")
+    async def restore_space(app_id: str, request: Request) -> Response:
+        """Bring back a space its owner deleted, while it is restorable; answers the space."""
+        require_trusted_origin(request)
+        return _json(await run(request, lambda service: service.restore(app_id)))
 
     @router.post(
         "/spaces/{app_id}/copy",

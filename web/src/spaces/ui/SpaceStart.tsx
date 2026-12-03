@@ -2,6 +2,7 @@
 // create page show it. Build makes the space and opens New session with the space beside the
 // composer and the build instructions in it; the viewer picks where the session runs and sends it.
 import { type RefObject, useCallback, useEffect, useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon } from "lucide-react";
 
 import { PageScroll } from "@/components/PageScroll";
@@ -15,7 +16,7 @@ import type { SpaceTemplate } from "@/spaces/templates/spaceTemplates";
 import { SpaceDescribeForm } from "./SpaceDescribeForm";
 import { SpaceTemplatesSection } from "./SpaceTemplateGallery";
 import { IN_APP_SPACE_OPEN, appPathFromUrl } from "./spaceNavigation";
-import { rememberUnbuiltSpace } from "./useAdoptStartedSpaceSession";
+import { invalidateSpaces } from "./spaceQueries";
 
 export const SPACE_INTRO =
   "A space is a small app you build with an agent: it keeps its own data, hands work to agents, and you can share it.";
@@ -42,6 +43,7 @@ function SpaceStartContent({
   compact?: boolean;
 }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   // Closing New space, or Cancel, while a create is under way: the space it then makes is
   // deleted instead of opened.
   const dismissed = useRef(false);
@@ -54,15 +56,16 @@ function SpaceStartContent({
   const openNewSession = useCallback(
     (space: Space, prompt: string) => {
       markSpaceSessionPending(space.id);
-      // Leaving New session without sending the message deletes it again.
-      rememberUnbuiltSpace(space.id);
+      // Leaving New session without sending the message keeps the space as a draft.
       navigate(appPathFromUrl(spaceBoardNewSessionUrl(space.id, prompt)));
       onLeave?.();
     },
     [navigate, onLeave],
   );
   const build = async (description: string) => {
-    const space = await createSpace(spaceNameFrom(description));
+    const space = await createSpace(spaceNameFrom(description), description);
+    // The new space is a draft in the list, which must not keep showing the old one.
+    invalidateSpaces(queryClient);
     if (dismissed.current) {
       void deleteSpace(space.id).catch(() => undefined);
       return;

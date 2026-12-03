@@ -126,9 +126,13 @@ def test_the_viewer_secret_stays_in_the_spaces_shared_bookkeeping(spaces: Fixtur
     assert list(salt.rglob("*.json"))
 
 
-def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(
-    spaces: Fixture,
+def test_a_deleted_spaces_folders_wait_for_its_purge_then_go_as_their_users_ask(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import omnigent.spaces.service as service_module
+
+    # The restore window has passed by the time the space is purged.
+    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", 0)
     app = published(spaces)
     spaces.access.share(app, 2, READ)
     owner, viewer = spaces.service(1), spaces.service(2)
@@ -142,7 +146,12 @@ def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(
     assert user_folder(spaces, 2, app)
 
     owner.delete(app["id"])
-    # The deleter's own folder goes with the space; the viewer's stays until they ask.
+    # Kept while the space is trashed, so a restore brings it back with them.
+    assert user_folder(spaces, 1, app)
+    assert user_folder(spaces, 2, app)
+    # The purge the deleter's next request runs drops the deleter's own folder; the viewer's
+    # goes the next time they ask for the space.
+    owner.list_owned()
     assert not user_folder(spaces, 1, app)
     assert user_folder(spaces, 2, app)
     with pytest.raises(NotFound):

@@ -12,6 +12,7 @@ import {
   type SpaceShelf,
   copySpace,
   deleteSpace,
+  discardUnbuiltSpace,
   getSessionSpaces,
   getSpace,
   getSpaceShelf,
@@ -225,17 +226,35 @@ export function useCopySpace() {
   });
 }
 
+// Drops a space from every cache it is listed in.
+function dropFromCaches(queryClient: QueryClient, spaceId: string): void {
+  const without = (items: Space[] | undefined) => items?.filter((item) => item.id !== spaceId);
+  queryClient.setQueryData<Space[]>(SPACE_LIST_KEY, without);
+  queryClient.setQueriesData<Space[]>({ queryKey: [...SPACES_KEY, "session"] }, without);
+  queryClient.removeQueries({ queryKey: spaceKey(spaceId) });
+  invalidateSpaces(queryClient);
+}
+
 /** Deletes a space for everyone, and drops it from every cache. */
 export function useDeleteSpace() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (spaceId: string) => deleteSpace(spaceId),
-    onSuccess: (_result, spaceId) => {
-      const without = (items: Space[] | undefined) => items?.filter((item) => item.id !== spaceId);
-      queryClient.setQueryData<Space[]>(SPACE_LIST_KEY, without);
-      queryClient.setQueriesData<Space[]>({ queryKey: [...SPACES_KEY, "session"] }, without);
-      queryClient.removeQueries({ queryKey: spaceKey(spaceId) });
-      invalidateSpaces(queryClient);
+    onSuccess: (_result, spaceId) => dropFromCaches(queryClient, spaceId),
+  });
+}
+
+/**
+ * Discards an unbuilt draft, and drops it from every cache when it was deleted. Resolves
+ * `null` when the server kept it (a session took it meanwhile); the list is refreshed then.
+ */
+export function useDiscardDraftSpace() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (spaceId: string) => discardUnbuiltSpace(spaceId),
+    onSuccess: (deletion, spaceId) => {
+      if (deletion === null) invalidateSpaces(queryClient);
+      else dropFromCaches(queryClient, spaceId);
     },
   });
 }

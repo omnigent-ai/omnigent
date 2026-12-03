@@ -430,6 +430,11 @@ export interface ServerInfo {
    * ones they opened. Absent on older servers, which list them.
    */
   space_shared_listing?: boolean;
+  /**
+   * A deleted space can be restored for a while (`POST /v1/spaces/<id>/restore`), so deleting
+   * offers Undo. Absent on older servers and where the store deletes outright.
+   */
+  space_restore?: boolean;
   /** Spaces can be shared with the caller at all (Shared with you); absent on older servers. */
   space_shared_list?: boolean;
   /**
@@ -888,6 +893,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           space_templates: data.space_templates === true,
           space_template_links: data.space_template_links === true,
           space_shared_listing: data.space_shared_listing !== false,
+          space_restore: data.space_restore === true,
           space_shared_list: data.space_shared_list === true,
           session_title_instructions: data.session_title_instructions === true,
           admin_view: data.admin_view === true,

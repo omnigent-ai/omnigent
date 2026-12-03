@@ -911,7 +911,6 @@ export function SpaceNewSessionPanel({
   const [toolbar, setToolbar] = useState<HTMLElement | null>(null);
   const mobile = useIsMobileViewport();
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
   const location = useLocation();
   const rebasePath = useRebasePath();
   const replaceSearchParams = useReplaceSearchParams();
@@ -1073,11 +1072,11 @@ export function SpaceNewSessionPanel({
     const nextParams = new URLSearchParams(location.search);
     nextParams.delete(SPACE_START_PARAM);
     nextParams.delete(SPACE_FULL_SCREEN_PARAM);
-    leaveSpaceStart(coverSpaceId, queryClient);
+    leaveSpaceStart(coverSpaceId);
     replaceSearchParams(nextParams);
   };
   const onDeleted = () => {
-    leaveSpaceStart(coverSpaceId, queryClient);
+    leaveSpaceStart(coverSpaceId);
     // Back must not reopen New session for the deleted space.
     navigate("/space", { replace: true });
   };

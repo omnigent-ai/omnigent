@@ -4,10 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   deleteSpace,
+  discardUnbuiltSpace,
   getSpaceShelf,
   listSharedSpaces,
   listSpaces,
   pinSpace,
+  restoreSpace,
 } from "@/spaces/api/spaceApi";
 import { SpaceListPage } from "./SpaceListPage";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
@@ -18,12 +20,16 @@ vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   listSpaces: vi.fn(),
   listSharedSpaces: vi.fn(),
   deleteSpace: vi.fn(),
+  discardUnbuiltSpace: vi.fn(),
+  restoreSpace: vi.fn(),
   getSpaceShelf: vi.fn(),
   pinSpace: vi.fn(),
 }));
 // The template thumbnails run real spaces; their frame has its own tests.
 vi.mock("@/spaces/host/SpaceFrame", () => ({ SpaceFrame: () => null }));
-vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }),
+}));
 
 const BOARD = spaceFixture({ id: "board", name: "Launch board" });
 const DRAFT = spaceFixture({
@@ -47,6 +53,12 @@ beforeEach(() => {
 });
 
 afterEach(() => vi.clearAllMocks());
+
+/** The Undo action of the last notice a delete showed. */
+function lastUndo(): () => void {
+  const [, notice] = vi.mocked(toast).mock.calls.at(-1)!;
+  return (notice as unknown as { action: { onClick: () => void } }).action.onClick;
+}
 
 describe("Space page", () => {
   it("lists the viewer's spaces and those shared with them, and opens one", async () => {
@@ -87,8 +99,8 @@ describe("Space page", () => {
     );
   });
 
-  it("deletes a space after confirming", async () => {
-    vi.mocked(deleteSpace).mockResolvedValue(undefined);
+  it("deletes a space after confirming, with an Undo notice", async () => {
+    vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: Date.now() / 1000 + 3600 });
     renderWithSpaces(<SpaceListPage />, { path: "/space" });
 
     const menu = await screen.findByRole("button", { name: "Actions for Launch board" });
@@ -102,6 +114,84 @@ describe("Space page", () => {
     await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("board"));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.queryByRole("button", { name: "Open Launch board" })).toBeNull();
+    expect(vi.mocked(toast).mock.calls.at(-1)).toEqual([
+      "“Launch board” deleted",
+      expect.objectContaining({ action: expect.objectContaining({ label: "Undo" }) }),
+    ]);
+
+    // Undo brings the space back to the list.
+    vi.mocked(listSpaces).mockResolvedValue([BOARD, DRAFT]);
+    vi.mocked(restoreSpace).mockResolvedValue(BOARD);
+    lastUndo()();
+    await waitFor(() => expect(restoreSpace).toHaveBeenCalledWith("board"));
+    expect(await screen.findByRole("button", { name: "Open Launch board" })).toBeInTheDocument();
+  });
+
+  it("says a delete can't be undone where the server can't restore the space", async () => {
+    vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
+    renderWithSpaces(<SpaceListPage />, {
+      path: "/space",
+      info: { ...SPACES_INFO, space_restore: false },
+    });
+    fireEvent.pointerDown(await screen.findByRole("button", { name: "Actions for Launch board" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete space" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete space?" });
+    expect(dialog).toHaveTextContent("This can’t be undone.");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete space" }));
+    await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("board"));
+    // Nothing to undo: the notice only says what was deleted.
+    expect(vi.mocked(toast).mock.calls.at(-1)).toEqual(["“Launch board” deleted"]);
+  });
+
+  it("lists an unbuilt draft as one, and resumes its build with the description it was made for", async () => {
+    const draft = spaceFixture({
+      id: "watch",
+      name: "Checkout watch",
+      published_revision: null,
+      draft: { description: "Watch our checkout error rate" },
+    });
+    vi.mocked(listSpaces).mockResolvedValue([draft]);
+    const { unmount } = renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    const row = within(await screen.findByTestId("spaces-list")).getByTestId("space-row");
+    expect(within(row).getByText("Draft · not built yet")).toBeInTheDocument();
+    // A reload lists it the same way: the draft is the server's, not this tab's.
+    unmount();
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+    fireEvent.click(await screen.findByRole("button", { name: "Resume building Checkout watch" }));
+
+    const opened = new URL(screen.getByLabelText("location").textContent ?? "", "https://e.test");
+    expect(opened.searchParams.get("space_start")).toBe("watch");
+    expect(opened.searchParams.get("prompt")).toMatch(/Watch our checkout error rate$/);
+  });
+
+  it("discards a draft after confirming, and the notice undoes it", async () => {
+    const draft = spaceFixture({
+      id: "watch",
+      name: "Checkout watch",
+      published_revision: null,
+      draft: { description: "Watch our checkout error rate" },
+    });
+    vi.mocked(listSpaces).mockResolvedValue([draft]);
+    vi.mocked(discardUnbuiltSpace).mockResolvedValue({ restorableUntil: Date.now() / 1000 + 3600 });
+    vi.mocked(restoreSpace).mockResolvedValue(draft);
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Actions for Checkout watch" }),
+      { button: 0, ctrlKey: false },
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Discard draft" }));
+    const dialog = await screen.findByRole("dialog", { name: "Discard draft?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Discard draft" }));
+
+    await waitFor(() => expect(discardUnbuiltSpace).toHaveBeenCalledWith("watch"));
+    expect(deleteSpace).not.toHaveBeenCalled();
+    lastUndo()();
+    await waitFor(() => expect(restoreSpace).toHaveBeenCalledWith("watch"));
   });
 
   it("says shared spaces appear once opened where the server can't list shares", async () => {

@@ -315,7 +315,8 @@ async def test_an_owner_builds_publishes_and_uses_a_space(
     ] == ["Launch"]
 
     deleted = await client.delete(base, headers=_as(ALICE))
-    assert deleted.json() == {"id": space["id"], "deleted": True}
+    assert deleted.json()["id"] == space["id"] and deleted.json()["deleted"] is True
+    assert deleted.json()["restorable_until"] > 0
     missing = await client.get(base, headers=_as(ALICE))
     assert missing.status_code == 404 and missing.json()["error"]["code"] == "NOT_FOUND"
 
@@ -476,9 +477,13 @@ async def test_an_agent_writes_only_from_a_private_session(
     assert (await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))).status_code == 200
 
 
-async def test_deleting_a_space_deletes_who_it_was_shared_with(
-    client: httpx.AsyncClient, stores: SimpleNamespace
+async def test_deleting_a_space_ends_who_it_was_shared_with_once_its_restore_window_passes(
+    client: httpx.AsyncClient, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import omnigent.spaces.service as service_module
+
+    # The window has passed by the time of the next spaces request.
+    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", 0)
     space = await _published(client)
     await client.put(
         f"/v1/spaces/{space['id']}/permissions",
@@ -486,7 +491,60 @@ async def test_deleting_a_space_deletes_who_it_was_shared_with(
         headers=_as(ALICE),
     )
     await client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+    # Trashed: Bob can't read it, and the grant waits with the space until it is purged.
+    assert (await client.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))).status_code == 404
+    assert stores.permissions.list_for_space(space["id"])[0] != []
+
+    await client.get("/v1/spaces", headers=_as(ALICE))  # Purges trash past its window.
     assert stores.permissions.list_for_space(space["id"]) == ([], None)
+
+
+async def test_an_owner_restores_a_deleted_space_over_the_api_within_its_window(
+    client: httpx.AsyncClient,
+) -> None:
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    deleted = await client.delete(base, headers=_as(ALICE))
+    assert deleted.status_code == 200 and deleted.json()["restorable_until"] is not None
+    assert (await client.get(base, headers=_as(ALICE))).status_code == 404
+
+    refused = await client.post(f"{base}/restore", headers=_as(BOB))
+    assert refused.status_code == 404 and refused.json()["error"]["code"] == "NOT_FOUND"
+    restored = await client.post(f"{base}/restore", headers=_as(ALICE))
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["id"] == space["id"]
+    assert restored.json()["published_revision"] == space["published_revision"]
+    assert (await client.get(base, headers=_as(ALICE))).status_code == 200
+    info = (await client.get("/v1/info")).json()
+    assert info["space_restore"] is True
+
+
+async def test_a_description_makes_an_unbuilt_draft_that_the_list_shows_until_it_is_built(
+    client: httpx.AsyncClient,
+) -> None:
+    created = await client.post(
+        "/v1/spaces",
+        json={"name": "Reading list", "description": "A reading list for my team"},
+        headers=_as(ALICE),
+    )
+    assert created.status_code == 201, created.text
+    space = created.json()
+    assert space["draft"] == {"description": "A reading list for my team"}
+    listed = (await client.get("/v1/spaces", headers=_as(ALICE))).json()["items"]
+    assert [item["draft"] for item in listed] == [space["draft"]]
+    # Not a draft for anyone it is shared with.
+    await client.put(
+        f"/v1/spaces/{space['id']}/permissions",
+        json={"user_id": BOB, "level": 1},
+        headers=_as(ALICE),
+    )
+    shared = await client.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))
+    assert shared.status_code == 200 and shared.json()["draft"] is None
+
+    too_long = await client.post(
+        "/v1/spaces", json={"name": "Long", "description": "x" * 8001}, headers=_as(ALICE)
+    )
+    assert too_long.status_code == 400
 
 
 async def test_a_revoked_viewers_shelf_drops_the_space_and_its_new_name(

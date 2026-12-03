@@ -38,6 +38,21 @@ export interface Space {
   share_mode?: SpaceShareMode;
   /** The ID its template link carries (`/space/template/<id>`). Older servers omit it. */
   template_id?: string;
+  /**
+   * Set while the space is the viewer's unbuilt draft: never published, and no space session of
+   * theirs took it. `description` is the build it was made for ("" for a blank space). Older
+   * servers omit it, and then no space is a draft.
+   */
+  draft?: SpaceDraft | null;
+}
+
+export interface SpaceDraft {
+  description: string;
+}
+
+/** What a delete left: `restorableUntil` (epoch seconds) while Undo can bring the space back. */
+export interface SpaceDeletion {
+  restorableUntil: number | null;
 }
 
 export type SpaceShareMode = "space" | "template";
@@ -255,6 +270,11 @@ function parseSpace(value: unknown): Space {
       ? { share_mode: value.share_mode }
       : {}),
     ...(typeof value.template_id === "string" ? { template_id: value.template_id } : {}),
+    ...(value.draft === null
+      ? { draft: null }
+      : isRecord(value.draft) && typeof value.draft.description === "string"
+        ? { draft: { description: value.draft.description } }
+        : {}),
   };
 }
 
@@ -480,11 +500,15 @@ export async function getSpace(appId: string, signal?: AbortSignal): Promise<Spa
   return parseSpace(await spaceRequest(appPath(appId), { signal }));
 }
 
-export async function createSpace(name: string): Promise<Space> {
+/**
+ * Makes a private space. With a `description`, it is the build the viewer means to start: it
+ * stays an unbuilt draft, listed as one, until a session takes it.
+ */
+export async function createSpace(name: string, description?: string): Promise<Space> {
   return parseSpace(
     await spaceRequest(SPACES_PATH, {
       method: "POST",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(description === undefined ? { name } : { name, description }),
     }),
   );
 }
@@ -508,19 +532,33 @@ export async function copySpace(
   );
 }
 
-/** Deletes the space, with its data and versions, for everyone. Needs manage access. */
-export async function deleteSpace(appId: string): Promise<void> {
-  await spaceRequest(appPath(appId), { method: "DELETE" });
+function parseDeletion(body: unknown): SpaceDeletion {
+  const until = isRecord(body) ? body.restorable_until : undefined;
+  return { restorableUntil: typeof until === "number" ? until : null };
+}
+
+/**
+ * Deletes the space for everyone. Needs manage access. Where the server can restore it, the
+ * result says until when (`restorableUntil`); {@link restoreSpace} brings it back until then.
+ */
+export async function deleteSpace(appId: string): Promise<SpaceDeletion> {
+  return parseDeletion(await spaceRequest(appPath(appId), { method: "DELETE" }));
+}
+
+/** Brings back a space the viewer deleted, while it is restorable. */
+export async function restoreSpace(appId: string): Promise<Space> {
+  return parseSpace(await spaceRequest(`${appPath(appId)}/restore`, { method: "POST" }));
 }
 
 /**
  * Deletes a space only while nothing was built from it (never published, not taken by the
- * viewer's space session), checked on the server together with the delete. Resolves whether
- * it was deleted.
+ * viewer's space session), checked on the server together with the delete. Resolves what the
+ * delete left, or `null` when the space was kept.
  */
-export async function discardUnbuiltSpace(appId: string): Promise<boolean> {
+export async function discardUnbuiltSpace(appId: string): Promise<SpaceDeletion | null> {
   const body = await spaceRequest(`${appPath(appId)}?if_unbuilt=true`, { method: "DELETE" });
-  return isRecord(body) && body.deleted === true;
+  if (!isRecord(body) || body.deleted !== true) return null;
+  return parseDeletion(body);
 }
 
 export async function createSpaceRevision(

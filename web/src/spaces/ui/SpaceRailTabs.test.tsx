@@ -459,7 +459,7 @@ describe("New space tab", () => {
         published_revision: null,
       });
       vi.mocked(createSpace).mockResolvedValue(created);
-      vi.mocked(deleteSpace).mockResolvedValue(undefined);
+      vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
       vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD, REPORT, created]);
       vi.mocked(openSpaceSession).mockResolvedValue("sent");
       if (failing === "link") {
@@ -495,7 +495,7 @@ describe("New space tab", () => {
   it("deletes the space a failed build made when the draft is cancelled", async () => {
     const created = spaceFixture({ id: "3", name: "Incident tracker", published_revision: null });
     vi.mocked(createSpace).mockResolvedValue(created);
-    vi.mocked(deleteSpace).mockResolvedValue(undefined);
+    vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
     vi.mocked(linkSpaceToSession).mockRejectedValueOnce(new Error("Link failed"));
     renderWithSpaces(<Rail conversationId="conv_1" />);
     fireEvent.click(await screen.findByRole("button", { name: "Space" }));
@@ -522,7 +522,7 @@ describe("New space tab", () => {
       });
       const next = spaceFixture({ id: "4", name: "Release tracker", published_revision: null });
       vi.mocked(createSpace).mockResolvedValueOnce(created);
-      vi.mocked(deleteSpace).mockResolvedValue(undefined);
+      vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
       vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD, REPORT, created]);
       // Sent, but the answer was lost: the session may be building it.
       const { DeliveryFailed } = await vi.importActual<typeof SpaceSessionModule>(
@@ -555,7 +555,7 @@ describe("New space tab", () => {
   it("still deletes a space whose build message the session refused", async () => {
     const created = spaceFixture({ id: "3", name: "Incident tracker", published_revision: null });
     vi.mocked(createSpace).mockResolvedValue(created);
-    vi.mocked(deleteSpace).mockResolvedValue(undefined);
+    vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
     vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD, REPORT, created]);
     const { DeliveryFailed } = await vi.importActual<typeof SpaceSessionModule>(
       "@/spaces/host/spaceSession",
@@ -579,7 +579,7 @@ describe("New space tab", () => {
     const madeInA = spaceFixture({ id: "3", name: "Tracker A", published_revision: null });
     const madeInB = spaceFixture({ id: "4", name: "Tracker B", published_revision: null });
     vi.mocked(createSpace).mockResolvedValueOnce(madeInA).mockResolvedValueOnce(madeInB);
-    vi.mocked(deleteSpace).mockResolvedValue(undefined);
+    vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
     vi.mocked(linkSpaceToSession).mockRejectedValue(new Error("Link failed"));
     // Both sessions have New space open, so switching keeps the same tab selected.
     const { rerender } = renderWithSpaces(<Rail conversationId="conv_b" />);
@@ -636,7 +636,7 @@ describe("New space tab", () => {
           finishCreate = resolve;
         }),
       );
-      vi.mocked(deleteSpace).mockResolvedValue(undefined);
+      vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
       renderWithSpaces(<Rail conversationId="conv_1" />);
       fireEvent.click(await screen.findByRole("button", { name: "Space" }));
       const content = await screen.findByRole("region", { name: "content" });
@@ -664,7 +664,7 @@ describe("New space tab", () => {
         finishCreate = resolve;
       }),
     );
-    vi.mocked(deleteSpace).mockResolvedValue(undefined);
+    vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
     const { rerender } = renderWithSpaces(<Rail conversationId="conv_b" />);
     fireEvent.click(await screen.findByRole("button", { name: "Space" }));
     await screen.findByRole("textbox", { name: "Describe the space" });
@@ -693,7 +693,7 @@ describe("New space tab", () => {
   it("deletes the space when its build message, on its way at Cancel, is refused", async () => {
     const created = spaceFixture({ id: "3", name: "Incident tracker", published_revision: null });
     vi.mocked(createSpace).mockResolvedValue(created);
-    vi.mocked(deleteSpace).mockResolvedValue(undefined);
+    vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
     vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD, REPORT, created]);
     const { DeliveryFailed } = await vi.importActual<typeof SpaceSessionModule>(
       "@/spaces/host/spaceSession",
@@ -724,7 +724,7 @@ describe("New space tab", () => {
   it("keeps a space whose build is still on its way after Cancel and a reopened form", async () => {
     const created = spaceFixture({ id: "3", name: "Incident tracker", published_revision: null });
     vi.mocked(createSpace).mockResolvedValue(created);
-    vi.mocked(deleteSpace).mockResolvedValue(undefined);
+    vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
     vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD, REPORT, created]);
     let deliver: (value: "sent") => void = () => {};
     vi.mocked(openSpaceSession).mockReturnValueOnce(

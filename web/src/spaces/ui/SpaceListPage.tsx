@@ -11,6 +11,7 @@ import {
   PencilIcon,
   PinIcon,
   PinOffIcon,
+  PlayIcon,
   PlusIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -36,12 +37,14 @@ import { spaceSharingAvailable } from "@/lib/permissionsApi";
 import { useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { SharedSpace, Space } from "@/spaces/api/spaceApi";
-import { spaceBoardPath } from "@/spaces/host/spacePages";
+import { composeSpaceBuildPrompt } from "@/spaces/host/spaceBuild";
+import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
+import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SpaceStartDialog } from "./SpaceStart";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
-import { IN_APP_SPACE_OPEN, spaceErrorMessage } from "./spaceNavigation";
+import { IN_APP_SPACE_OPEN, appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
 import {
   usePinSpace,
   useRenameSpace,
@@ -59,11 +62,24 @@ function sharedSubtitle(space: SharedSpace): string {
 
 /** The viewer's own space's second line, so every card has one. */
 function ownSubtitle(space: Space, pinned: boolean): string {
-  const state = space.published_revision ? "Published" : "Not published yet";
+  const state = space.draft
+    ? "Draft · not built yet"
+    : space.published_revision
+      ? "Published"
+      : "Not published yet";
   return pinned ? `${state} · Pinned to sidebar` : state;
 }
 
-/** One space as a card like an automation's row; it opens the space full screen. */
+/** Opens a draft's build again in New session, with the description it was made for. */
+function resumeDraft(space: Space, navigate: ReturnType<typeof useNavigate>): void {
+  if (!space.draft) return;
+  markSpaceSessionPending(space.id);
+  const prompt = composeSpaceBuildPrompt(space, space.draft.description);
+  navigate(appPathFromUrl(spaceBoardNewSessionUrl(space.id, prompt)));
+}
+
+/** One space as a card like an automation's row; it opens the space full screen. A draft
+ * resumes its build instead, and its ⋯ menu discards it rather than deleting it. */
 function SpaceRow({
   space,
   subtitle,
@@ -83,6 +99,7 @@ function SpaceRow({
   const navigate = useNavigate();
   const pin = usePinSpace();
   const hasMenu = onDelete !== undefined || onRename !== undefined || pinned !== undefined;
+  const draft = space.draft !== undefined && space.draft !== null;
   return (
     <div
       data-testid="space-row"
@@ -98,8 +115,12 @@ function SpaceRow({
       <button
         type="button"
         data-row-open
-        aria-label={`Open ${space.name}`}
-        onClick={() => navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN })}
+        aria-label={draft ? `Resume building ${space.name}` : `Open ${space.name}`}
+        onClick={() =>
+          draft
+            ? resumeDraft(space, navigate)
+            : navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN })
+        }
         className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:content-['']"
       >
         <span className="truncate text-[15px] font-semibold">{space.name}</span>
@@ -124,6 +145,12 @@ function SpaceRow({
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="min-w-40">
+            {draft && (
+              <DropdownMenuItem onSelect={() => resumeDraft(space, navigate)}>
+                <PlayIcon className="size-4" />
+                Resume build
+              </DropdownMenuItem>
+            )}
             {onRename && (
               <DropdownMenuItem onSelect={onRename}>
                 <PencilIcon className="size-4" />
@@ -149,7 +176,7 @@ function SpaceRow({
             {onDelete && (
               <DropdownMenuItem variant="destructive" onSelect={onDelete}>
                 <Trash2Icon className="size-4" />
-                Delete space
+                {draft ? "Discard draft" : "Delete space"}
               </DropdownMenuItem>
             )}
           </DropdownMenuContent>
@@ -394,6 +421,7 @@ export function SpaceListPage() {
       {deleteTarget && (
         <DeleteSpaceDialog
           space={deleteTarget}
+          draft={deleteTarget.draft != null}
           onClose={() => setDeleteTarget(null)}
           onCloseAutoFocus={(event) => focusRow(event, deleteTarget.id)}
         />

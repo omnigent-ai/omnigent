@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -694,7 +695,7 @@ def test_publishing_waits_out_a_discard_that_is_checking(
     service = spaces.service()
     app, revision = _blank(service)
     other_tab = spaces.service()
-    real_delete = spaces.store.delete
+    real_trash = spaces.store.trash
     raced: list[BaseException] = []
 
     def publish_from_the_other_tab() -> None:
@@ -703,13 +704,13 @@ def test_publishing_waits_out_a_discard_that_is_checking(
         except Conflict as error:
             raced.append(error)
 
-    def delete(space_id: str) -> bool:
+    def trash(space_id: str, *, keep_until: float) -> bool:
         # Another request, so another thread, while the discard holds the space.
         with ThreadPoolExecutor(1) as pool:
             pool.submit(publish_from_the_other_tab).result()
-        return real_delete(space_id)
+        return real_trash(space_id, keep_until=keep_until)
 
-    monkeypatch.setattr(spaces.store, "delete", delete)
+    monkeypatch.setattr(spaces.store, "trash", trash)
     assert service.discard_unbuilt(app["id"])["deleted"] is True
     assert len(raced) == 1 and raced[0].reason == "busy"
 
@@ -3832,18 +3833,20 @@ def test_only_a_manager_deletes_a_space_and_it_is_gone_for_everyone(spaces: Fixt
     with pytest.raises(SpaceError) as error:
         editor.delete(app["id"])
     assert error.value.code == "PERMISSION_DENIED"
-    assert owner.delete(app["id"]) == {"id": app["id"], "deleted": True}
-    assert not [path for path in spaces.snapshot() if app["id"] in path]
-    assert not spaces.access.grants
+    deleted = owner.delete(app["id"])
+    assert deleted["id"] == app["id"] and deleted["deleted"] is True
+    assert deleted["restorable_until"] is not None
     for viewer in (owner, editor):
         with pytest.raises(NotFound):
             viewer.get(app["id"])
     assert owner.list_owned() == {"items": [], "next_cursor": None}
 
 
-def test_a_delete_whose_grant_cleanup_fails_can_be_tried_again(
+def test_a_purge_whose_grant_cleanup_fails_is_tried_again(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The restore window has passed by the time the trash is purged.
+    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", 0)
     owner = spaces.service()
     app = publish_board(owner)
     spaces.access.share(app, 2, EDIT)
@@ -3857,11 +3860,13 @@ def test_a_delete_whose_grant_cleanup_fails_can_be_tried_again(
         forget(space_id)
 
     monkeypatch.setattr(spaces.access, "forget", failing_once)
-    with pytest.raises(OSError):
-        owner.delete(app["id"])
-    assert owner.get(app["id"])["id"] == app["id"]  # Still there to delete again.
-    assert owner.delete(app["id"]) == {"id": app["id"], "deleted": True}
+    owner.delete(app["id"])
+    owner.list_owned()  # The first purge's grant cleanup fails: the space waits.
+    assert spaces.access.grants
+    assert (spaces.root / ".retained" / app["id"]).is_dir()
+    owner.list_owned()
     assert not spaces.access.grants
+    assert not (spaces.root / ".retained" / app["id"]).exists()
 
 
 def test_a_space_is_renamed_for_everyone_by_someone_who_can_edit_it(spaces: Fixture) -> None:
@@ -4360,3 +4365,131 @@ def test_space_code_never_learns_who_its_viewers_are(spaces: Fixture) -> None:
         assert record["created_by"] == theirs["id"]
         assert record["updated_by"] == theirs["id"]
     assert person(2) not in json.dumps([created, listed, fetched])
+
+
+def test_a_deleted_space_comes_back_with_its_data_sharing_and_session_until_its_window_passes(
+    spaces: Fixture,
+) -> None:
+    owner = spaces.service()
+    app = publish_board(owner)
+    rpc(owner, app, "create", value={"title": "Task"}, operation_id="create:one")
+    spaces.access.share(app, 2, READ)
+    owner.set_space_session(app["id"], {"session_id": "s_space"})
+
+    deleted = owner.delete(app["id"])
+    assert deleted["restorable_until"] > time.time()
+    assert spaces.service(2).list_owned() == {"items": [], "next_cursor": None}
+    with pytest.raises(NotFound):
+        spaces.service(2).get(app["id"])
+
+    restored = owner.restore(app["id"])
+    assert restored["id"] == app["id"]
+    assert restored["published_revision"] == app["published_revision"]
+    assert [item["id"] for item in owner.list_owned()["items"]] == [app["id"]]
+    assert spaces.service(2).get(app["id"])["id"] == app["id"]
+    assert owner.get_space_session(app["id"])["session_id"] == "s_space"
+    listed = rpc(owner, app, "list")["items"]
+    assert [item["value"] for item in listed] == [{"title": "Task"}]
+
+
+def test_only_the_owner_restores_a_space_and_only_while_its_window_is_open(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = spaces.service()
+    app = publish_board(owner)
+    spaces.access.share(app, 2, EDIT)
+    owner.delete(app["id"])
+    with pytest.raises(NotFound):
+        spaces.service(2).restore(app["id"])
+    with pytest.raises(NotFound):
+        spaces.service(1).restore("f" * 32)
+    assert owner.restore(app["id"])["id"] == app["id"]
+    with pytest.raises(NotFound):
+        owner.restore(app["id"])  # Already back.
+
+    # A window that has already passed when the space is deleted leaves nothing to restore.
+    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", -1)
+    owner.delete(app["id"])
+    with pytest.raises(NotFound):
+        owner.restore(app["id"])
+
+
+def test_a_passed_window_drops_a_deleted_spaces_files_and_sharing_on_the_next_request(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", 0)
+    owner = spaces.service()
+    app = publish_board(owner)
+    spaces.access.share(app, 2, EDIT)
+    owner.delete(app["id"])
+    assert (spaces.root / ".retained" / app["id"]).is_dir()
+
+    assert owner.list_owned() == {"items": [], "next_cursor": None}
+    assert not spaces.access.grants
+    assert not (spaces.root / ".retained" / app["id"]).exists()
+    assert not [path for path in spaces.snapshot() if app["id"] in path]
+
+
+def test_a_store_that_cannot_restore_deletes_at_once_and_offers_no_undo(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(spaces.store, "supports_restore", False)
+    owner = spaces.service()
+    app = publish_board(owner)
+    spaces.access.share(app, 2, EDIT)
+
+    deleted = owner.delete(app["id"])
+    assert deleted == {"id": app["id"], "deleted": True, "restorable_until": None}
+    assert not spaces.access.grants
+    assert not [path for path in spaces.snapshot() if app["id"] in path]
+    with pytest.raises(NotFound):
+        owner.restore(app["id"])
+
+
+def test_a_space_made_with_a_description_is_a_draft_until_a_session_takes_it(
+    spaces: Fixture,
+) -> None:
+    service = spaces.service()
+    app = service.create("Reading list", "A reading list for my team")
+    assert app["draft"] == {"description": "A reading list for my team"}
+    assert service.list_owned()["items"][0]["draft"] == app["draft"]
+    # A fresh service, as after a reload of the page, sees the same draft.
+    assert spaces.service().get(app["id"])["draft"] == app["draft"]
+
+    service.set_space_session(app["id"], {"session_id": "s_build"})
+    assert service.get(app["id"])["draft"] is None
+
+
+def test_a_blank_space_is_a_draft_with_no_description_until_it_is_published(
+    spaces: Fixture,
+) -> None:
+    service = spaces.service()
+    app = service.create("Scratch")
+    assert app["draft"] == {"description": ""}
+    revision = ruled_revision(service, app["id"], [])
+    service.publish(app["id"], {"revision_id": revision, "if_version": None})
+    assert service.get(app["id"])["draft"] is None
+
+
+def test_a_shared_space_is_never_a_draft_for_the_viewer_it_is_shared_with(spaces: Fixture) -> None:
+    owner = spaces.service()
+    app = owner.create("Reading list", "Shared later")
+    spaces.access.share(app, 2, READ)
+    assert owner.get(app["id"])["draft"] is not None
+    assert spaces.service(2).get(app["id"])["draft"] is None
+
+
+def test_a_discarded_draft_can_be_restored_as_a_draft(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = service.create("Reading list", "Kept by undo")
+    assert service.discard_unbuilt(app["id"])["deleted"] is True
+    assert service.list_owned()["items"] == []
+    service.restore(app["id"])
+    assert service.get(app["id"])["draft"] == {"description": "Kept by undo"}
+
+
+def test_a_description_too_long_is_refused_before_a_space_is_made(spaces: Fixture) -> None:
+    service = spaces.service()
+    with pytest.raises(InvalidInput):
+        service.create("Too long", "x" * (service_module.MAX_DRAFT_DESCRIPTION_CHARS + 1))
+    assert service.list_owned() == {"items": [], "next_cursor": None}

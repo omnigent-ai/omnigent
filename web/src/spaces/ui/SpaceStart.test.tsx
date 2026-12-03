@@ -1,22 +1,30 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { useNavigate } from "@/lib/routing";
 import {
   type Space,
   createSpace,
   createSpaceRevision,
   deleteSpace,
+  discardUnbuiltSpace,
+  getSpace,
+  getSpaceSession,
   publishSpaceRevision,
 } from "@/spaces/api/spaceApi";
 import { SPACE_START_PARAM } from "@/spaces/host/spacePages";
 import { SPACE_INTRO, SpaceStartDialog, SpaceStartPage } from "./SpaceStart";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
+import { useAdoptStartedSpaceSession } from "./useAdoptStartedSpaceSession";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   createSpace: vi.fn(),
   deleteSpace: vi.fn(),
+  getSpace: vi.fn(),
+  getSpaceSession: vi.fn(),
+  discardUnbuiltSpace: vi.fn(),
   createSpaceRevision: vi.fn(),
   publishSpaceRevision: vi.fn(),
 }));
@@ -53,12 +61,56 @@ describe("New space", () => {
     // The dialog reports its close before the router renders the new location, so wait on that.
     await waitFor(() => expect(location().pathname).toBe("/"));
     expect(onOpenChange).toHaveBeenCalledWith(false);
-    expect(createSpace).toHaveBeenCalledWith("An incident tracker for my team");
+    expect(createSpace).toHaveBeenCalledWith(
+      "An incident tracker for my team",
+      "An incident tracker for my team",
+    );
     const opened = location();
     expect(opened.searchParams.get(SPACE_START_PARAM)).toBe("new-1");
     // The session is not started here: the build instructions wait in the composer.
     expect(opened.searchParams.get("prompt")).toMatch(/space_id new-1/);
     expect(opened.searchParams.get("prompt")).toMatch(/An incident tracker for my team$/);
+  });
+
+  it("keeps the space a Build made when New session is left before the message is sent", async () => {
+    // The page-level hook reads the New session URL the Build opened, as the app does.
+    vi.mocked(createSpace).mockResolvedValue(CREATED);
+    vi.mocked(getSpace).mockResolvedValue(CREATED);
+    vi.mocked(getSpaceSession).mockResolvedValue(null);
+    function LeaveNewSession() {
+      useAdoptStartedSpaceSession();
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate("/tasks")}>
+          Elsewhere
+        </button>
+      );
+    }
+    renderWithSpaces(
+      <>
+        <SpaceStartDialog open onOpenChange={vi.fn()} />
+        <LeaveNewSession />
+      </>,
+      { path: "/space" },
+    );
+    const dialog = screen.getByRole("dialog", { name: "New space" });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Describe the space" }), {
+      target: { value: "An incident tracker for my team" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Build" }));
+    await waitFor(() => expect(location().searchParams.get(SPACE_START_PARAM)).toBe("new-1"));
+
+    // The open dialog hides the rest of the page from the accessibility tree.
+    fireEvent.click(screen.getByText("Elsewhere"));
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 10);
+      });
+    });
+    expect(location().pathname).toBe("/tasks");
+    // Left unsent, the space stays as the viewer's draft: nothing discards or deletes it.
+    expect(discardUnbuiltSpace).not.toHaveBeenCalled();
+    expect(deleteSpace).not.toHaveBeenCalled();
   });
 
   it("deletes instead of opening a space whose create finishes after Cancel", async () => {
@@ -68,7 +120,7 @@ describe("New space", () => {
         finishCreate = resolve;
       }),
     );
-    vi.mocked(deleteSpace).mockResolvedValue(undefined);
+    vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
     const onOpenChange = vi.fn();
     renderWithSpaces(<SpaceStartDialog open onOpenChange={onOpenChange} />, {
       path: "/space",

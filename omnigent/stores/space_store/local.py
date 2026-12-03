@@ -9,6 +9,8 @@ Layout under ``storage_location`` (by default ``<data_dir>/spaces``)::
     users/<user key>/...             # one user's SpaceFiles scope (shelf, per-space folders)
     .tmp/                            # staging for atomic writes; never listed
     .trash/                          # deleted scopes, removed a bounded amount at a time
+    .retained/<id>/                  # trashed spaces, kept until their restore window passes
+                                     #   (trash.json names it); see trash() and purge_trash()
     .creating/<id>                   # a create in progress; cleaned up if it stopped
     .locks/<owner key>.lock          # held while one process changes an owner's head
 
@@ -34,13 +36,14 @@ import contextlib
 import hashlib
 import heapq
 import json
+import logging
 import os
 import re
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from filelock import FileLock, Timeout
@@ -77,6 +80,10 @@ _OWNER_HEAD = "head.json"
 _METADATA_KIND = "omnigent.space.v1"
 # A space directory without metadata this old is left over from an interrupted creation.
 _TRASH_ENTRIES_PER_CALL = 2000
+# Trashed spaces a purge step reads the names of, and the marker a trashed space keeps.
+_PURGE_ENTRIES_PER_CALL = 64
+_RETAINED = ".retained"
+_TRASH_MARK = "trash.json"
 _ORPHAN_AGE_S = 60 * 60
 # Creation notes looked at per cleanup step (each create and each start runs one).
 _SWEEP_NOTES_PER_STEP = 32
@@ -129,6 +136,21 @@ def _replace_file(tmp_dir: Path, target: Path, value: dict) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+_log = logging.getLogger(__name__)
+
+
+def _trash_until(directory: Path) -> float | None:
+    """When a trashed space's restore window ends, or ``None`` if it has no readable marker."""
+    try:
+        raw = json.loads((directory / _TRASH_MARK).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    until = raw.get("until") if isinstance(raw, dict) else None
+    if isinstance(until, bool) or not isinstance(until, int | float):
+        return None
+    return float(until)
 
 
 def _drain_trash(trash: Path, budget: int | None = None) -> int:
@@ -449,7 +471,11 @@ class LocalSpaceStore(SpaceStore):
         """The space and the owner segment holding its marker."""
         if not isinstance(space_id, str) or _SPACE_ID.fullmatch(space_id) is None:
             return None
-        files = LocalSpaceFiles(self._space_dir(space_id), self._tmp_dir)
+        return self._parse_record(space_id, self._space_dir(space_id))
+
+    def _parse_record(self, space_id: str, directory: Path) -> tuple[Space, str] | None:
+        """The metadata in *directory* (a space's own, or a trashed one's) and its segment."""
+        files = LocalSpaceFiles(directory, self._tmp_dir)
         try:
             raw = files.read_json(_METADATA_FILE)
         except NotFound:
@@ -708,6 +734,131 @@ class LocalSpaceStore(SpaceStore):
                 self._drop_empty_segment(owner_dir, segment)
         self._empty_trash()
         return True
+
+    supports_restore = True
+
+    @property
+    def _retained_root(self) -> Path:
+        return self._root / _RETAINED
+
+    def trash(self, space_id: str, *, keep_until: float) -> bool:
+        # Like delete(), but the space's directory moves to .retained/ with its window's end
+        # written in it, so restore() can put it back until purge_trash() removes it.
+        with self._metadata_lock:
+            found = self._read_record(space_id)
+            if found is None:
+                return False
+            space, segment = found
+            directory = self._space_dir(space_id)
+            # Written before the move: a retained space always has its window.
+            _replace_file(self._tmp_dir, directory / _TRASH_MARK, {"until": keep_until})
+            self._retained_root.mkdir(parents=True, exist_ok=True)
+            try:
+                os.replace(directory, self._retained_root / space_id)
+            except FileNotFoundError:
+                return False
+        owner_dir = self._owner_dir(space.owner_id, space.owner_registration)
+        with contextlib.suppress(FileNotFoundError):
+            (owner_dir / segment / space_id).unlink()
+        # As in delete(): a busy owner index only puts off retiring the emptied segment.
+        with contextlib.suppress(OSError, Conflict):
+            if not os.listdir(owner_dir / segment):
+                self._drop_empty_segment(owner_dir, segment)
+        return True
+
+    def _trashed_record(self, space_id: str, now: float) -> tuple[Space, str] | None:
+        if not isinstance(space_id, str) or _SPACE_ID.fullmatch(space_id) is None:
+            return None
+        retained = self._retained_root / space_id
+        until = _trash_until(retained)
+        if until is None or until <= now:
+            return None
+        return self._parse_record(space_id, retained)
+
+    def trashed(self, space_id: str) -> Space | None:
+        found = self._trashed_record(space_id, time.time())
+        return found[0] if found is not None else None
+
+    def restore(self, space_id: str) -> Space | None:
+        with self._metadata_lock:
+            found = self._trashed_record(space_id, time.time())
+            if found is None:
+                return None
+            space, segment = found
+            live = self._space_dir(space_id)
+            if live.exists():
+                return None
+            owner_dir = self._owner_dir(space.owner_id, space.owner_registration)
+            with self._owner_index(owner_dir):
+                # The marker goes back first: a crash after it leaves a marker whose space is
+                # gone, which a page of the owner's spaces removes, rather than a space no page
+                # lists.
+                self._index_space(owner_dir, segment, space_id)
+                try:
+                    os.replace(self._retained_root / space_id, live)
+                except OSError:
+                    # Purged meanwhile.
+                    with contextlib.suppress(FileNotFoundError):
+                        (owner_dir / segment / space_id).unlink()
+                    return None
+        with contextlib.suppress(OSError):
+            os.unlink(live / _TRASH_MARK)
+        return space
+
+    def _index_space(self, owner_dir: Path, segment: str, space_id: str) -> None:
+        """Lists *space_id* under the owner's *segment*, widening the owner's head if needed."""
+        number = int(segment[1:])
+        first, last = self._read_head(owner_dir)
+        if number < first:
+            self._write_head(owner_dir, number, last)
+        elif number > last:
+            self._write_head(owner_dir, first, number)
+        (owner_dir / segment).mkdir(parents=True, exist_ok=True)
+        (owner_dir / segment / space_id).touch()
+
+    def purge_trash(
+        self,
+        *,
+        now: float,
+        before_purge: Callable[[str], None] | None = None,
+        limit: int = 8,
+    ) -> list[str]:
+        purged: list[str] = []
+        with self._metadata_lock:
+            try:
+                with os.scandir(self._retained_root) as entries:
+                    names = []
+                    for examined, entry in enumerate(entries):
+                        if examined >= _PURGE_ENTRIES_PER_CALL:
+                            break
+                        if _SPACE_ID.fullmatch(entry.name) is not None:
+                            names.append(entry.name)
+            except FileNotFoundError:
+                return purged
+            for space_id in names:
+                if len(purged) >= limit:
+                    break
+                retained = self._retained_root / space_id
+                until = _trash_until(retained)
+                if until is not None and until > now:
+                    continue
+                if before_purge is not None:
+                    try:
+                        before_purge(space_id)
+                    except Exception:  # noqa: BLE001 - kept, and tried again on a later call
+                        _log.warning(
+                            "could not drop a trashed space's sharing; keeping it", exc_info=True
+                        )
+                        continue
+                trash = self._root / ".trash" / f"{space_id}-{uuid.uuid4().hex}"
+                trash.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.replace(retained, trash)
+                except FileNotFoundError:
+                    continue
+                purged.append(space_id)
+        self._empty_trash()
+        return purged
 
     def _empty_trash(self) -> None:
         _drain_trash(self._root / ".trash")

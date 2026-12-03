@@ -488,6 +488,9 @@ class ServerInfoResponse(BaseModel):
     # holds the spaces the viewer has opened. Absent on older servers (clients treat it as
     # listing).
     space_shared_listing: bool = True
+    # A deleted space can be restored for a while (POST /v1/spaces/{id}/restore), so the
+    # delete dialog can offer undo. Absent on older servers and stores that delete outright.
+    space_restore: bool = False
     # The server can have spaces shared with the caller at all (Shared with you); absent on
     # older servers, where space_sharing says it.
     space_shared_list: bool = False
@@ -4549,6 +4552,10 @@ def create_app(
                 ),
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
+                "space_restore": bool(
+                    app.state.spaces_available()
+                    and getattr(space_store, "supports_restore", False)
+                ),
                 # Something can reach the viewer as shared: grants in the permission store, or
                 # a deployment's own access rules.
                 "space_shared_list": app.state.spaces_available()

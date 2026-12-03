@@ -745,3 +745,109 @@ def test_a_store_opened_without_maintenance_touches_nothing_until_written(tmp_pa
     files.mkdirs("pending")
     files.create_json("pending/note.json", {"user_id": "alice"})
     assert files.read_json("pending/note.json") == {"user_id": "alice"}
+
+
+def test_a_trashed_space_comes_back_with_its_files_until_its_window_passes(
+    store: LocalSpaceStore,
+) -> None:
+    import time
+
+    space = store.create(ALICE, "Board")
+    store.space_files(space.id).mkdirs("data/cards")
+    store.space_files(space.id).create_json("data/cards/one.json", {"title": "Ship"})
+
+    assert store.supports_restore is True
+    assert store.trash(space.id, keep_until=time.time() + 3600) is True
+    # Gone for everyone at once, though its files are kept for a restore.
+    assert store.get(space.id) is None
+    assert store.trashed(space.id) == space
+    assert list(store.iter_owned(ALICE)) == []
+    assert store.trash(space.id, keep_until=time.time() + 3600) is False
+
+    assert store.restore(space.id) == space
+    assert store.trashed(space.id) is None
+    assert store.get(space.id) == space
+    assert [item.id for item in store.iter_owned(ALICE)] == [space.id]
+    assert store.space_files(space.id).read_json("data/cards/one.json") == {"title": "Ship"}
+
+
+def test_a_trashed_space_past_its_window_is_not_restored_and_is_purged(
+    store: LocalSpaceStore,
+) -> None:
+    import time
+
+    space = store.create(ALICE, "Board")
+    store.space_files(space.id).mkdirs("data")
+    assert store.trash(space.id, keep_until=time.time() - 1) is True
+
+    assert store.trashed(space.id) is None
+    assert store.restore(space.id) is None
+    # Not purged until a purge step runs; then its files and its trash marker go.
+    assert store.purge_trash(now=time.time()) == [space.id]
+    assert store.purge_trash(now=time.time()) == []
+    assert not (Path(store.storage_location) / ".retained" / space.id).exists()
+    assert store.restore(space.id) is None
+    with pytest.raises(NotFound):
+        store.space_files(space.id).read_json("data/none.json")
+
+
+def test_purge_keeps_trash_whose_window_is_open_and_retries_refused_ones(
+    store: LocalSpaceStore,
+) -> None:
+    import time
+
+    now = time.time()
+    open_window = store.create(ALICE, "Open")
+    expired = store.create(ALICE, "Expired")
+    store.trash(open_window.id, keep_until=now + 3600)
+    store.trash(expired.id, keep_until=now - 1)
+    retained = Path(store.storage_location) / ".retained"
+
+    asked: list[str] = []
+
+    def refuse(space_id: str) -> None:
+        asked.append(space_id)
+        raise OSError("grant store unavailable")
+
+    # A refused purge keeps the space's files, and the open window is never asked about.
+    assert store.purge_trash(now=now, before_purge=refuse) == []
+    assert asked == [expired.id]
+    assert (retained / expired.id).is_dir()
+
+    assert store.purge_trash(now=now) == [expired.id]
+    assert not (retained / expired.id).exists()
+    assert (retained / open_window.id).is_dir()
+    assert store.restore(open_window.id) == open_window
+
+
+def test_a_restored_space_is_listed_again_past_a_segment_its_owner_retired(
+    store: LocalSpaceStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    # Two spaces to a segment: the first segment empties while the second one is trashed.
+    monkeypatch.setattr(local_module, "_OWNER_SEGMENT_SIZE", 2)
+    first, second, third = (store.create(ALICE, name) for name in ("A", "B", "C"))
+    store.trash(first.id, keep_until=time.time() + 3600)
+    store.trash(second.id, keep_until=time.time() + 3600)
+    assert [item.id for item in store.iter_owned(ALICE)] == [third.id]
+
+    assert store.restore(first.id) == first
+    assert [item.id for item in store.iter_owned(ALICE)] == [first.id, third.id]
+    assert store.restore(second.id) == second
+    assert [item.id for item in store.iter_owned(ALICE)] == [first.id, second.id, third.id]
+
+
+def test_the_base_store_deletes_outright_and_restores_nothing(tmp_path: Path) -> None:
+    import time
+
+    from omnigent.stores.space_store import SpaceStore
+
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    space = store.create(ALICE, "Board")
+    # A store that doesn't keep trash inherits the defaults: trash is a delete.
+    assert SpaceStore.trash(store, space.id, keep_until=time.time() + 3600) is True
+    assert store.get(space.id) is None
+    assert SpaceStore.trashed(store, space.id) is None
+    assert SpaceStore.restore(store, space.id) is None
+    assert SpaceStore.purge_trash(store, now=time.time()) == []

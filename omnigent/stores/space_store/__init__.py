@@ -24,7 +24,7 @@ import bisect
 import contextlib
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -416,6 +416,50 @@ class SpaceStore(ABC):
 
         :returns: ``True`` when it existed.
         """
+
+    #: Whether :meth:`trash` keeps a space restorable (see :meth:`restore`). A store that
+    #: leaves this ``False`` deletes outright, and the service then offers no undo.
+    supports_restore: bool = False
+
+    def trash(self, space_id: str, *, keep_until: float) -> bool:
+        """Take a space out of the live set, as :meth:`delete` does, but keep it restorable
+        until the epoch second *keep_until*. Its files, and the sharing the access rules keep
+        for it, stay until :meth:`purge_trash` removes it.
+
+        The default deletes it outright: a store without restore has nothing to keep.
+
+        :returns: ``True`` when it existed.
+        """
+        del keep_until
+        return self.delete(space_id)
+
+    def trashed(self, space_id: str) -> Space | None:
+        """The space while it is trashed and its window has not passed, else ``None``."""
+        del space_id
+        return None
+
+    def restore(self, space_id: str) -> Space | None:
+        """Bring a trashed space back to the live set, with its files, as it was when
+        trashed; ``None`` when it is not restorable (never trashed, or its window passed)."""
+        del space_id
+        return None
+
+    def purge_trash(
+        self,
+        *,
+        now: float,
+        before_purge: Callable[[str], None] | None = None,
+        limit: int = 8,
+    ) -> list[str]:
+        """Permanently remove up to *limit* trashed spaces whose window passed by *now*.
+
+        *before_purge* runs for each space first, to drop the sharing kept for it; if it
+        raises, that space is kept and tried again on a later call.
+
+        :returns: The IDs removed.
+        """
+        del now, before_purge, limit
+        return []
 
     @abstractmethod
     def space_files(self, space_id: str) -> SpaceFiles:
