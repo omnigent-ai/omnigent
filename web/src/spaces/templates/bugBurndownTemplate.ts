@@ -432,11 +432,22 @@ const PAGE_SCRIPT = `
   const revision = (key, doc) => key === "eval" ? null : doc && doc.value.plan ? doc.value.plan.revision ?? null : null;
   const binding = (key, doc) => recordBinding(doc, revision(key, doc));
   const sameBinding = (key, original, doc) => sameRecordBinding(original, doc, revision(key, doc));
-  // Stopped only when this page's newest check of the queue has finished. Missing or open progress
-  // is unknown: another viewer may be checking, or the progress has not loaded yet.
+  // Stopped only when this page's newest check has finished AND a read of the queue started after
+  // that finish still shows it evaluating. A verdict saved meanwhile is loaded and shown instead.
+  const stopChecks = new Map();
   function checkStopped(queue) {
     const last = tools.latestAction(["evaluate_queue"], (action) => !action.params || !action.params.queue_id || action.params.queue_id === queue.id);
-    return !!last && !OPEN.includes(last.status);
+    if (!last || OPEN.includes(last.status)) return false;
+    const key = queue.id + ":" + last.id;
+    if (!stopChecks.has(key)) {
+      stopChecks.set(key, "pending");
+      cols.queues.get(queue.id).then((fresh) => {
+        if (fresh && fresh.value.stage === "evaluating") stopChecks.set(key, "stopped");
+        else { stopChecks.set(key, "moved"); if (fresh) setLocal("queues", fresh); }
+        scheduleRender();
+      }, () => stopChecks.delete(key));
+    }
+    return stopChecks.get(key) === "stopped";
   }
   function preStartRetryBlock(key, original) {
     const doc = current();

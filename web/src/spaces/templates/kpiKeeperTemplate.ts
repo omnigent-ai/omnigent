@@ -1112,11 +1112,22 @@ const PAGE_SCRIPT = `
   }
   // An action's target: the one watch record, or none recorded in its request.
   const forWatch = (w) => (a) => !a.params || !a.params.watch_id || a.params.watch_id === w.id;
-  // Stopped only when this page's newest check of the KPI has finished. Missing or open progress is
-  // unknown: another viewer may be checking, or the progress has not loaded yet.
+  // Stopped only when this page's newest check has finished AND a read of the watch started after
+  // that finish still shows it evaluating. A verdict saved meanwhile is loaded and shown instead.
+  const stopChecks = new Map();
   function checkStopped(w) {
     const last = latestAction(["evaluate_watch"], forWatch(w));
-    return !!last && !OPEN.includes(last.status);
+    if (!last || OPEN.includes(last.status)) return false;
+    const key = w.id + ":" + last.id;
+    if (!stopChecks.has(key)) {
+      stopChecks.set(key, "pending");
+      cols.watches.get(w.id).then((fresh) => {
+        if (fresh && fresh.value.stage === "evaluating") stopChecks.set(key, "stopped");
+        else { stopChecks.set(key, "moved"); if (fresh) setLocal("watches", fresh); }
+        scheduleRender();
+      }, () => stopChecks.delete(key));
+    }
+    return stopChecks.get(key) === "stopped";
   }
   // A check that stopped before a verdict: no action is open, so the person can check again or drop
   // this KPI.

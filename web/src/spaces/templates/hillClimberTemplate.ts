@@ -1126,11 +1126,22 @@ const PAGE_SCRIPT = `
   }
   // An action's target: the one climb record, or none recorded in its request.
   const forClimb = (c) => (a) => !a.params || !a.params.climb_id || a.params.climb_id === c.id;
-  // Stopped only when this page's newest evaluation of the target has finished. Missing or open
-  // progress is unknown: another viewer may be evaluating, or the progress has not loaded yet.
+  // Stopped only when this page's newest evaluation has finished AND a read of the target started after
+  // that finish still shows it evaluating. A verdict saved meanwhile is loaded and shown instead.
+  const stopChecks = new Map();
   function evaluationStopped(c) {
     const last = latestAction(["evaluate_climb"], forClimb(c));
-    return !!last && !OPEN.includes(last.status);
+    if (!last || OPEN.includes(last.status)) return false;
+    const key = c.id + ":" + last.id;
+    if (!stopChecks.has(key)) {
+      stopChecks.set(key, "pending");
+      cols.climbs.get(c.id).then((fresh) => {
+        if (fresh && fresh.value.stage === "evaluating") stopChecks.set(key, "stopped");
+        else { stopChecks.set(key, "moved"); if (fresh) setLocal("climbs", fresh); }
+        scheduleRender();
+      }, () => stopChecks.delete(key));
+    }
+    return stopChecks.get(key) === "stopped";
   }
   // An evaluation that stopped before a verdict: no action is open, so the person can run it again
   // or drop this target.

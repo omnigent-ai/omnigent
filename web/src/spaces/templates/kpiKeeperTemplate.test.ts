@@ -979,8 +979,8 @@ describe("kpi keeper failed checks", () => {
       expect(document.body.textContent).toContain("The dashboard panel was unreadable."),
     );
     expect(document.body.textContent).toContain("Ended: failed");
+    await waitFor(() => expect(button("Check again")).toBeDefined());
     expect(document.body.textContent).not.toContain("The agent is checking");
-    expect(button("Check again")).toBeDefined();
     expect(button("Pick a different KPI")).toBeUndefined();
     expect(page.requests).toHaveLength(0);
   });
@@ -994,6 +994,19 @@ describe("kpi keeper failed checks", () => {
     );
     expect(button("Check again")).toBeUndefined();
     expect(button("Pick a different KPI")).toBeUndefined();
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("shows a saved verdict instead of offering Check again when the check finishes before the watch updates", async () => {
+    const page = startKeeper();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: CHECKING } });
+    // The verdict is saved, but this page has not received the record yet.
+    await page.collection("watches").replace("w1", PLANNED);
+    page.deliverActions([{ ...FAILED_CHECK, status: "done", summary: "Plan drafted." }]);
+    await waitFor(() => expect(button("Go: start watching")).toBeDefined());
+    expect(button("Check again")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("did not finish");
     expect(page.requests).toHaveLength(0);
   });
 

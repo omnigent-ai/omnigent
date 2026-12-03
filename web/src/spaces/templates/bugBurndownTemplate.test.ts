@@ -988,7 +988,7 @@ describe("bug burndown failed checks", () => {
       expect(document.body.textContent).toContain("The tracker returned HTTP 503."),
     );
     expect(document.body.textContent).toContain("Check queue ended: failed");
-    expect(button("Check again")).toBeDefined();
+    await waitFor(() => expect(button("Check again")).toBeDefined());
     expect(button("Pick a different queue")).toBeUndefined();
     expect(button("Go: start the burndown")).toBeUndefined();
   });
@@ -1000,6 +1000,25 @@ describe("bug burndown failed checks", () => {
     await waitFor(() => expect(document.body.textContent).toContain("The check is still running"));
     expect(button("Check again")).toBeUndefined();
     expect(button("Pick a different queue")).toBeUndefined();
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("shows a saved verdict instead of offering Check again when the check finishes before the queue updates", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: CHECKING } });
+    // The verdict is saved, but this page has not received the record yet.
+    await page.collection("queues").replace("q1", planned);
+    page.progress({
+      id: "a-eval",
+      action: "evaluate_queue",
+      status: "done",
+      params: { queue_id: "q1" },
+      summary: "Plan drafted.",
+    });
+    await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
+    expect(button("Check again")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("did not finish");
     expect(page.requests).toHaveLength(0);
   });
 
