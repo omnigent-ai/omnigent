@@ -61,15 +61,15 @@ class BetaGate:
     ) -> Callable[[Request, str], Awaitable[BetaCaller]]:
         """A dependency that lets a person through to the path's ``project_id``.
 
-        It checks, each only after the last passed: the ``factory`` flag for the
-        caller and beta storage's readiness, with no query of its own; that a person,
+        It checks, each only after the last passed: the global ``factory`` gate
+        and beta storage's readiness, with no query of its own; that a person,
         not a runner for an agent, sent the request; the project, by primary key; its
         opt-in; and the caller's access.
 
         :param min_level: The least level the route needs: ``LEVEL_READ``,
             ``LEVEL_EDIT`` or ``LEVEL_MANAGE``.
         :param owner_only: Only the project's owner may call.
-        :raises OmnigentError: ``NOT_FOUND`` while Factory is off for the caller or the
+        :raises OmnigentError: ``NOT_FOUND`` while Factory is off for the project owner or the
             project, or without access (or, with *owner_only*, for anyone else);
             ``FORBIDDEN`` for an agent, or a caller below *min_level*.
         """
@@ -77,7 +77,7 @@ class BetaGate:
         async def caller(request: Request, project_id: str) -> BetaCaller:
             user_id = require_user(request, self.auth_provider)
             factory = getattr(request.app.state, "factory", None)
-            if factory is None or not factory.enabled_for(user_id) or not factory.beta_ready():
+            if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
                 raise _not_found()
             if request_from_agent(request):
                 raise OmnigentError(

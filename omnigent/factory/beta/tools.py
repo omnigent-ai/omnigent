@@ -119,7 +119,7 @@ class BetaToolProvider:
         project_id = conversation.project_id
         project = None
         user_id = actor.get("run_as") if actor is not None else current_account_user()
-        if project_id is not None and runtime.enabled_for(user_id) and runtime.beta_ready():
+        if project_id is not None and runtime.may_be_enabled() and runtime.beta_ready():
             project = runtime.project(project_id)
         if project is None or not runtime.project_active(project):
             return _result("Factory is off for this session's project", error=True)

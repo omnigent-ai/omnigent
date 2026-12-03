@@ -197,9 +197,11 @@ async def test_a_closed_gate_answers_404_before_the_route_runs(
 
 @pytest.mark.asyncio
 async def test_people_reach_beta_routes_by_their_access_and_agents_never(
-    make: Any, db_uri: str, attempts: list[str]
+    make: Any, db_uri: str, attempts: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _, client, project, _ = await make("factory", opted_in=True, people=True)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    monkeypatch.setattr(app.state.factory, "_enabled_for", lambda owner: owner == ALICE)
+    assert not app.state.factory.enabled_for(BOB)
     url = f"/v1/projects/{project}/beta-sample"
     owner = await client.get(url)
     assert owner.json() == {"level": LEVEL_MANAGE, "owner": True}
@@ -210,6 +212,20 @@ async def test_people_reach_beta_routes_by_their_access_and_agents_never(
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
     assert (await client.get(url, headers=bob)).json() == {"level": LEVEL_READ, "owner": False}
     assert (await client.put(f"{url}/k1", headers=bob)).status_code == 403
+    session = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project)
+    monkeypatch.setitem(tools.TOOLS, "sample_ping", BetaTool("Ping", {}, lambda _call: "pong"))
+    provider = BetaToolProvider(app.state.factory)
+    assert (await provider.call(session, "sample_ping", {}, {"run_as": BOB}))["result"][
+        "output"
+    ] == "pong"
+    SqlProjectShareProvider(db_uri).revoke(entity, BOB, actor=ALICE)
+    assert (await client.get(url, headers=bob)).status_code == 404
+    assert (await provider.call(session, "sample_ping", {}, {"run_as": BOB}))["isError"]
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    with monkeypatch.context() as flags:
+        flags.setattr(app.state.factory, "_enabled_for", lambda owner: owner == BOB)
+        assert (await client.get(url, headers=bob)).status_code == 404
+        assert (await provider.call(session, "sample_ping", {}, {"run_as": BOB}))["isError"]
     # A runner's request for an agent is refused even for the owner; agents use tools.
     agent = {RUNNER_TUNNEL_TOKEN_HEADER: TOKEN}
     assert (await client.get(url, headers=agent)).status_code == 403
