@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlignLeftIcon,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   PROJECT_STATUS_WINDOWS,
@@ -409,6 +410,7 @@ function AgentsTable({
 }) {
   const members = agentRows(summary.members);
   const { totals } = summary;
+  const isMobile = useIsMobileViewport();
   const [sort, setSort] = useState<{ key: ProjectStatusSortKey; direction: "asc" | "desc" }>({
     key: "tickets_done",
     direction: "desc",
@@ -418,6 +420,16 @@ function AgentsTable({
   const rows = sortStatusMembers(members, sort.key, sort.direction);
   // Lines show once a host has counted any landed commit.
   const showLines = (totals.changes_landed_lines_counted ?? 0) > 0;
+  if (isMobile)
+    return (
+      <AgentCards
+        rows={rows}
+        totals={totals}
+        showLines={showLines}
+        statusWindow={statusWindow}
+        onDrill={onDrill}
+      />
+    );
   const columns = COLUMNS.filter((column) => column.key !== "lines_added" || showLines);
   return (
     <div className="overflow-x-auto rounded-lg border border-border/60">
@@ -554,6 +566,171 @@ function AgentsTable({
         </tfoot>
       </table>
     </div>
+  );
+}
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** One figure in an agent card's line; a figure with items behind it opens them. */
+function CardFigure({
+  children,
+  label,
+  onOpen,
+}: {
+  children: ReactNode;
+  label?: string;
+  onOpen?: () => void;
+}) {
+  if (!onOpen) return <span>{children}</span>;
+  return (
+    <button
+      type="button"
+      className="rounded-sm underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      aria-label={label ? `${label}: show the items behind it` : undefined}
+      onClick={onOpen}
+    >
+      {children}
+    </button>
+  );
+}
+
+/** A card's figures, separated by dots, wrapping between figures rather than inside one. */
+function CardFigures({ children }: { children: (ReactElement | false)[] }) {
+  // Drops the figures a card doesn't have; each keeps its own key.
+  const shown = children.filter((figure): figure is ReactElement => figure !== false);
+  return (
+    <span className="mt-0.5 flex flex-wrap gap-x-1.5 text-xs text-muted-foreground tabular-nums">
+      {shown.map((figure, index) => (
+        <span key={figure.key} className="whitespace-nowrap">
+          {index > 0 && <span aria-hidden="true">· </span>}
+          {figure}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+/**
+ * On a phone, each agent as a short card: its name on its own line, then its figures,
+ * so names aren't broken mid-word and nothing scrolls sideways. The totals come last.
+ */
+function AgentCards({
+  rows,
+  totals,
+  showLines,
+  statusWindow,
+  onDrill,
+}: {
+  rows: ProjectStatusMember[];
+  totals: ProjectStatusSummary["totals"];
+  showLines: boolean;
+  statusWindow: ProjectStatusWindow;
+  onDrill: (drilldown: StatusDrilldown) => void;
+}) {
+  return (
+    <ul
+      className="divide-y divide-border/60 rounded-lg border border-border/60 text-sm"
+      data-testid="agents-cards"
+    >
+      {rows.map((member) => {
+        const name = memberDisplayName(member);
+        return (
+          <li key={member.key} className="px-3 py-2.5" data-testid="agent-card">
+            <span className="flex min-w-0 items-center">
+              <MemberName member={member} />
+              {member.kind === "human" && (
+                <span className="shrink-0 text-muted-foreground">&rsquo;s own chats</span>
+              )}
+            </span>
+            <CardFigures>
+              {[
+                <CardFigure
+                  key="tickets"
+                  label={`Tickets serviced by ${name}`}
+                  onOpen={() =>
+                    onDrill({
+                      label: "Tickets serviced",
+                      metric: "tickets_shipped",
+                      range: statusWindow,
+                      member: member.key,
+                    })
+                  }
+                >
+                  {plural(member.tickets_done, "ticket", "tickets")}
+                </CardFigure>,
+                member.prs_merged !== null && (
+                  <CardFigure
+                    key="prs"
+                    label={`PRs merged by ${name}`}
+                    onOpen={() =>
+                      onDrill({
+                        label: "PRs merged",
+                        metric: "merged_prs",
+                        range: statusWindow,
+                        member: member.key,
+                      })
+                    }
+                  >
+                    {plural(member.prs_merged, "PR merged", "PRs merged")}
+                  </CardFigure>
+                ),
+                showLines && (
+                  <CardFigure key="lines">
+                    {formatLines(member.lines_added, member.lines_removed)} lines
+                  </CardFigure>
+                ),
+                member.spend_cents !== null && (
+                  <CardFigure
+                    key="spend"
+                    label={`Spend by ${name}`}
+                    onOpen={() =>
+                      onDrill({
+                        label: "Spent",
+                        metric: "spend_usd",
+                        range: statusWindow,
+                        member: member.key,
+                      })
+                    }
+                  >
+                    {formatCents(member.spend_cents)} spent
+                  </CardFigure>
+                ),
+                member.cost_per_merged_pr_cents !== null && (
+                  <CardFigure key="per-pr">
+                    {formatCents(member.cost_per_merged_pr_cents)} per merged PR
+                  </CardFigure>
+                ),
+              ]}
+            </CardFigures>
+          </li>
+        );
+      })}
+      <li className="px-3 py-2.5 font-medium" data-testid="agents-total">
+        Total
+        <CardFigures>
+          {[
+            <span key="tickets">{plural(totals.tickets_done, "ticket", "tickets")}</span>,
+            totals.prs_merged !== null && (
+              <span key="prs">{plural(totals.prs_merged, "PR merged", "PRs merged")}</span>
+            ),
+            showLines && (
+              <span key="lines">
+                {formatLines(
+                  totals.changes_landed_lines_added,
+                  totals.changes_landed_lines_removed,
+                )}{" "}
+                lines
+              </span>
+            ),
+            totals.spend_cents !== null && (
+              <span key="spend">{formatCents(totals.spend_cents)} spent</span>
+            ),
+          ]}
+        </CardFigures>
+      </li>
+    </ul>
   );
 }
 

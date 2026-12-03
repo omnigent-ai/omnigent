@@ -18,6 +18,8 @@ const projects = vi.hoisted(() => ({
   refetch: vi.fn(),
 }));
 vi.mock("@/hooks/useConversations", () => ({ useProjects: () => projects }));
+const device = vi.hoisted(() => ({ mobile: false }));
+vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => device.mobile }));
 vi.mock("@/lib/projectsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof projectsApi>()),
   getProject: vi.fn(),
@@ -178,6 +180,7 @@ function renderSummary() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  device.mobile = false;
   projects.data = [{ id: "project", name: "Shipping" }];
   projects.isLoading = false;
   projects.error = null;
@@ -446,6 +449,54 @@ describe("drill-down", () => {
     expect(
       within(left).getByText("Created in a completed stage, never moved into it"),
     ).toBeTruthy();
+  });
+
+  it("shows agents and the items behind them as cards on a phone", async () => {
+    device.mobile = true;
+    vi.mocked(statusApi.getProjectStatusSummary).mockResolvedValue(
+      summary({
+        members: [
+          {
+            key: "identity:runtime",
+            kind: "identity",
+            name: "Runtime Reliability Engineer",
+            user_id: null,
+            identity_id: "runtime",
+            tickets_done: 1,
+            prs_merged: 2,
+            spend_cents: 150,
+            cost_per_merged_pr_cents: 75,
+          },
+        ],
+      }),
+    );
+    vi.mocked(itemsApi.getProjectStatusItems).mockResolvedValue({
+      ...items,
+      member: "identity:runtime",
+      items: [{ ...items.items[0], title: "Add a regression test for the resume timeout path" }],
+    });
+    renderSummary();
+    const card = await screen.findByTestId("agent-card");
+    // The name has its own line; its figures sit below, and nothing is a table.
+    expect(within(card).getByText("Runtime Reliability Engineer")).toBeTruthy();
+    expect(card).toHaveTextContent("1 ticket· 2 PRs merged· $1.50 spent· $0.75 per merged PR");
+    expect(screen.getByTestId("agents-total")).toHaveTextContent("Total3 tickets· $12.34 spent");
+    expect(screen.queryByRole("table")).toBeNull();
+
+    await userEvent.click(
+      within(card).getByRole("button", {
+        name: "Tickets serviced by Runtime Reliability Engineer: show the items behind it",
+      }),
+    );
+    const dialog = await screen.findByTestId("project-status-items");
+    const [row] = within(dialog).getAllByTestId("project-status-item-row");
+    expect(row.tagName).toBe("LI");
+    expect(
+      within(row).getByRole("link", { name: "Add a regression test for the resume timeout path" }),
+    ).toBeTruthy();
+    const [left] = within(dialog).getAllByTestId("project-status-excluded-row");
+    expect(left).toHaveTextContent("Created in a completed stage, never moved into it");
+    expect(within(dialog).queryByRole("table")).toBeNull();
   });
 
   it("splits agents from people and drills into a person's submitted tickets", async () => {

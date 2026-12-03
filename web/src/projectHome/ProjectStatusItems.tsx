@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { formatKpiValue } from "@/lib/projectKpisApi";
 import {
   averagedWeekdaysText,
@@ -211,6 +212,18 @@ function ItemTable({
   memberNames: ReadonlyMap<string, string>;
   excluded?: boolean;
 }) {
+  const isMobile = useIsMobileViewport();
+  if (isMobile)
+    return (
+      <ItemCards
+        rows={rows}
+        unit={unit}
+        showValue={showValue}
+        projectName={projectName}
+        memberNames={memberNames}
+        excluded={excluded}
+      />
+    );
   return (
     <div className="overflow-x-auto rounded-lg border border-border/60">
       <table className="w-full text-sm">
@@ -252,25 +265,7 @@ function ItemTable({
                   </Badge>
                   <ItemLink row={row} projectName={projectName} />
                 </span>
-                {row.detail?.from_stage_id && (
-                  <span className="block text-xs text-muted-foreground">
-                    {row.detail.from_stage_id} → {row.detail.to_stage_id}
-                  </span>
-                )}
-                {row.detail?.added != null && (
-                  <span className="block text-xs text-muted-foreground tabular-nums">
-                    {formatLines(row.detail.added, row.detail.removed)} lines
-                    {row.detail.raw_added != null &&
-                      (row.detail.raw_added !== row.detail.added ||
-                        row.detail.raw_removed !== row.detail.removed) &&
-                      ` (${formatLines(row.detail.raw_added, row.detail.raw_removed)} with generated files)`}
-                  </span>
-                )}
-                {!row.counted_in_total && !excluded && (
-                  <span className="block text-xs">
-                    Also counted on a later day; the total counts it once.
-                  </span>
-                )}
+                <ItemDetails row={row} excluded={excluded} />
               </td>
               <td className="px-3 py-2 wrap-anywhere">
                 {row.member ? (memberNames.get(row.member) ?? row.member) : "—"}
@@ -287,6 +282,87 @@ function ItemTable({
         </tbody>
       </table>
     </div>
+  );
+}
+
+/** The small lines under an item: its stage move, landed lines, and whether it counts once. */
+function ItemDetails({ row, excluded }: { row: ProjectStatusItem; excluded: boolean }) {
+  return (
+    <>
+      {row.detail?.from_stage_id && (
+        <span className="block text-xs text-muted-foreground">
+          {row.detail.from_stage_id} → {row.detail.to_stage_id}
+        </span>
+      )}
+      {row.detail?.added != null && (
+        <span className="block text-xs text-muted-foreground tabular-nums">
+          {formatLines(row.detail.added, row.detail.removed)} lines
+          {row.detail.raw_added != null &&
+            (row.detail.raw_added !== row.detail.added ||
+              row.detail.raw_removed !== row.detail.removed) &&
+            ` (${formatLines(row.detail.raw_added, row.detail.raw_removed)} with generated files)`}
+        </span>
+      )}
+      {!row.counted_in_total && !excluded && (
+        <span className="block text-xs">
+          Also counted on a later day; the total counts it once.
+        </span>
+      )}
+    </>
+  );
+}
+
+/**
+ * On a phone, each item as a short card: its title on its own line, then a line with
+ * its day, member and value, so nothing is squeezed into a narrow column.
+ */
+function ItemCards({
+  rows,
+  unit,
+  showValue,
+  projectName,
+  memberNames,
+  excluded,
+}: {
+  rows: ProjectStatusItem[];
+  unit: ProjectStatusItems["unit"];
+  showValue: boolean;
+  projectName: string;
+  memberNames: ReadonlyMap<string, string>;
+  excluded: boolean;
+}) {
+  return (
+    <ul className="divide-y divide-border/60 rounded-lg border border-border/60 text-sm">
+      {rows.map((row) => {
+        const facts = [
+          row.at !== null ? formatMessageTimestamp(row.at) : (row.day_utc ?? "Undated"),
+          row.member ? (memberNames.get(row.member) ?? row.member) : null,
+          !excluded && showValue ? formatKpiValue(row.value, unit) : null,
+        ].filter(Boolean);
+        return (
+          <li
+            key={`${row.day_utc}-${row.kind}-${row.id}`}
+            className={cn(
+              "px-3 py-2.5",
+              !row.counted_in_total && !excluded && "text-muted-foreground",
+            )}
+            data-testid={excluded ? "project-status-excluded-row" : "project-status-item-row"}
+          >
+            <span className="flex min-w-0 items-start gap-2">
+              <Badge variant="outline" className="mt-px shrink-0 text-xs font-normal">
+                {KIND_LABEL[row.kind]}
+              </Badge>
+              <ItemLink row={row} projectName={projectName} />
+            </span>
+            <ItemDetails row={row} excluded={excluded} />
+            <span className="mt-1 block text-xs text-muted-foreground tabular-nums">
+              {facts.join(" · ")}
+            </span>
+            {excluded && <span className="mt-0.5 block text-xs">{row.reason}</span>}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
