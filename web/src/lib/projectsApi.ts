@@ -183,13 +183,16 @@ export async function deleteProjectTickets(
     { method: "POST" },
   );
   if (dryRun && res.status === 404) {
-    const body = await res
-      .clone()
-      .json()
-      .catch(() => null);
-    // Only the framework's missing-route response identifies an older server.
-    if (body?.detail === "Not Found" && !body.error) {
-      return { deleted: 0, removed_rows: 0, remaining: 0 };
+    // API-only and bundled-UI servers have different missing-route response bodies.
+    const infoResponse = await authenticatedFetch("/v1/info");
+    if (infoResponse.ok) {
+      const info = await infoResponse.json();
+      if (
+        typeof info?.accounts_enabled === "boolean" &&
+        (info.factory_ticket_cleanup === undefined || info.factory_ticket_cleanup === false)
+      ) {
+        return { deleted: 0, removed_rows: 0, remaining: 0 };
+      }
     }
   }
   if (!res.ok) throw new Error(await readError(res));

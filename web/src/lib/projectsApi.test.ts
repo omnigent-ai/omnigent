@@ -191,15 +191,35 @@ describe("ticket cleanup", () => {
     expect(fetchMock).toHaveBeenCalledTimes(20);
   });
 
-  it("preserves project deletion when an older server lacks the preview route", async () => {
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({ detail: "Not Found" }, { ok: false, status: 404 }),
-    );
-    expect(await deleteProjectTickets("p_1", true)).toEqual({
-      deleted: 0,
-      removed_rows: 0,
-      remaining: 0,
-    });
+  it.each([{ detail: "Not Found" }, { error: { code: "not_found", message: "Not found" } }])(
+    "preserves project deletion when an older server lacks the preview route %#",
+    async (body) => {
+      fetchMock
+        .mockResolvedValueOnce(mockResponse(body, { ok: false, status: 404 }))
+        .mockResolvedValueOnce(mockResponse({ accounts_enabled: false }));
+      expect(await deleteProjectTickets("p_1", true)).toEqual({
+        deleted: 0,
+        removed_rows: 0,
+        remaining: 0,
+      });
+      expect(fetchMock.mock.calls[1][0]).toBe("/v1/info");
+    },
+  );
+
+  it.each([
+    { body: { accounts_enabled: false, factory_ticket_cleanup: true } },
+    { body: {} },
+    { body: { accounts_enabled: false }, init: { ok: false, status: 503 } },
+  ])("does not fall back without confirmed older-server capability %#", async ({ body, init }) => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse(
+          { error: { code: "not_found", message: "Not found" } },
+          { ok: false, status: 404 },
+        ),
+      )
+      .mockResolvedValueOnce(mockResponse(body, init));
+    await expect(deleteProjectTickets("p_1", true)).rejects.toThrow();
   });
 
   it.each([
@@ -208,6 +228,11 @@ describe("ticket cleanup", () => {
     { status: 404, body: { detail: "Not Found" }, dryRun: false },
   ])("does not ignore cleanup refusal %#", async ({ status, body, dryRun }) => {
     fetchMock.mockResolvedValueOnce(mockResponse(body, { ok: false, status }));
+    if (status === 404 && dryRun) {
+      fetchMock.mockResolvedValueOnce(
+        mockResponse({ accounts_enabled: false, factory_ticket_cleanup: true }),
+      );
+    }
     await expect(deleteProjectTickets("p_1", dryRun)).rejects.toThrow();
   });
 });

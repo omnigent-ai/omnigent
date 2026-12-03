@@ -4408,6 +4408,7 @@ describe("useDeleteProject", () => {
     expect(fetchMock.mock.calls[1][1].method).toBe("PATCH");
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["factory", "p_1"] });
     const order: string[] = [];
+    let deletionFails = true;
     fetchMock.mockImplementation(async (_url, init) => {
       if (init?.method === "PATCH") {
         order.push("archive");
@@ -4415,13 +4416,31 @@ describe("useDeleteProject", () => {
       }
       if (init?.method === "DELETE") {
         order.push("delete");
-        return mockResponse({ deleted: true });
+        return deletionFails
+          ? mockResponse(
+              { error: { message: "Share cleanup incomplete" } },
+              { ok: false, status: 409 },
+            )
+          : mockResponse({ deleted: true });
       }
       return mockResponse({ data: [{ id: "busy", status: "running" }], has_more: false });
     });
     clear.mockImplementation(async () => {
       order.push("tickets");
     });
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({
+          id: "p_1",
+          name: "Board",
+          stopRunning: true,
+          deleteTickets: true,
+        }),
+      ).rejects.toThrow("Share cleanup incomplete");
+    });
+    expect(order).toEqual(["archive", "tickets", "delete"]);
+    deletionFails = false;
+    order.length = 0;
     await act(async () => {
       await result.current.mutateAsync({
         id: "p_1",

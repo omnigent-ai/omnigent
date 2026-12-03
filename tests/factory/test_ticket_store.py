@@ -1377,9 +1377,13 @@ def test_cleanup_count_is_capped_before_aggregation(
 ) -> None:
     for index in range(3):
         _create(store, project, f"Ticket {index}")
-    assert store.count_project_tickets(project, limit=1) == 1
-    assert store.count_project_tickets(project, limit=2) == 2
-    assert store.count_project_tickets(project) == 3
+    with _statements(store) as statements:
+        assert store.count_project_tickets(project, limit=1) == 1
+        assert store.count_project_tickets(project, limit=2) == 2
+        assert store.count_project_tickets(project) == 3
+    counts = [statement for statement in statements if statement.startswith("SELECT")]
+    assert len(counts) == 3
+    assert all("LIMIT" in statement.upper() for statement in counts)
     for invalid in (0, 5_001):
         with pytest.raises(ValueError, match="limit"):
             store.count_project_tickets(project, limit=invalid)

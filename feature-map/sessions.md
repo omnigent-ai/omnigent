@@ -716,7 +716,8 @@ that deleting stops them, then asks again with Delete anyway.
 For a Factory project with tickets, it also asks before permanently removing tickets
 and their activity. Both confirmations precede any session changes. After sessions
 are archived, ticket cleanup reports progress in bounded batches; an error keeps
-the dialog open for retry. Cancel leaves the project and sessions unchanged.
+the dialog open for retry. Cancelling before cleanup starts leaves data unchanged;
+closing after a partial failure keeps the changes already completed.
 With `quick_pick_palette` on, open a session filed in a project, press
 Cmd/Ctrl+K and type "rename project" to open the same dialog for its project.
 Type "move project" there for the folder menu's Move choices (greyed at the

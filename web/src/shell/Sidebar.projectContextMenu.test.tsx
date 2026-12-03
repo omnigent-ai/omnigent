@@ -345,6 +345,10 @@ describe("project folder header context menu", () => {
     });
     expect(screen.getByRole("alert")).toHaveTextContent("Cleanup offline");
     fireEvent.click(screen.getByRole("button", { name: "Delete tickets and project" }));
+    expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: PROJECT_ID, deleteTickets: true }),
+      expect.anything(),
+    );
     expect(screen.queryByText(/tickets remaining/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.contextMenu(folderHeader());

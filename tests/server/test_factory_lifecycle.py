@@ -161,15 +161,19 @@ async def test_a_gated_off_project_delete_runs_no_factory_query(
     project_id = await _create_project(client)
     _seed(db_uri, project_id, namespace=namespace)
     before = _factory_rows(db_uri, project_id)
+    info = await client.get("/v1/info")
+    assert info.status_code == 200 and info.json()["factory_ticket_cleanup"] is True
     with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+        preview = await client.post(f"/v1/projects/{project_id}/tickets:delete-all?dry_run=true")
+        assert preview.status_code == 200 and preview.json()["remaining"] == 0
         response = await client.delete(f"/v1/projects/{project_id}")
 
     assert response.status_code == 200
     assert statements, "the project delete itself should have run"
     touched = [s for s in statements if any(table in s for table in FACTORY_TABLES)]
     assert touched == [] and not any("beta_factory" in s for s in statements)
-    # No Factory store was even opened, and its rows are left as they were.
-    assert app.state.factory._stores == {}
+    # Preview only opens the project reader; no Factory data store is opened.
+    assert set(app.state.factory._stores) == {"projects"}
     assert _factory_rows(db_uri, project_id) == before
 
 
@@ -215,16 +219,20 @@ async def test_factory_project_deletion_requires_explicit_ticket_cleanup(
     assert response.status_code == 409
     assert "tickets first" in response.text
     assert _factory_rows(db_uri, project_id) == before
+    before_config = app.state.factory.project(project_id).config
     preview = await client.post(f"/v1/projects/{project_id}/tickets:delete-all?dry_run=true")
     assert preview.status_code == 200 and preview.json()["remaining"] == 1
     assert _factory_rows(db_uri, project_id) == before
+    assert app.state.factory.project(project_id).config == before_config
     cleanup = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
     assert cleanup.status_code == 200, cleanup.text
     assert cleanup.json() == {"deleted": 1, "removed_rows": 3, "remaining": 0}
     kept = _factory_rows(db_uri, project_id)
     assert kept["project_identities"] == before["project_identities"]
     assert app.state.factory.project(project_id).config["factory"]["enabled"] is False
-    response = await client.delete(f"/v1/projects/{project_id}")
+    with recorded_statements(engines=[get_or_create_engine(db_uri)]) as deletion_statements:
+        response = await client.delete(f"/v1/projects/{project_id}")
+    assert not any("beta_factory" in statement for statement in deletion_statements)
     with pytest.raises(OmnigentError) as missing:
         app.state.factory.identities.create_identity(
             project_id, actor_user_id=None, name="After deletion"
@@ -317,16 +325,22 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
     first = await client.delete(f"/v1/projects/{project_id}")
     assert first.status_code == 409
     assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
-    progress = {"remaining": 151}
-    while progress["remaining"]:
+    for _ in range(3):
         cleared = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
         assert cleared.status_code == 200, cleared.text
-        progress = cleared.json()
+        if cleared.json()["remaining"] == 0:
+            break
+    else:
+        pytest.fail("ticket cleanup did not finish within its expected batches")
     second = await client.delete(f"/v1/projects/{project_id}")
     if residual_shares >= 200:
         assert second.status_code == 409, second.text
         assert _factory_rows(db_uri, project_id)["project_shares"] == residual_shares - 200
         assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
+        assert _factory_rows(db_uri, project_id)["project_identities"] == 0
+        retried = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+        assert retried.status_code == 200 and retried.json()["remaining"] == 0
+        assert _factory_rows(db_uri, project_id)["project_identities"] == 0
         final = await client.delete(f"/v1/projects/{project_id}")
         assert final.status_code == 200, final.text
     else:
@@ -618,14 +632,16 @@ async def test_ticket_cleanup_and_delete_work_without_decrypting(
 
     _app, client = client_for("factory")
     project_id = await _create_project(client)
-    monkeypatch.setattr(envelope, "_cipher", _XorCipher())
+    cipher = _XorCipher()
+    monkeypatch.setitem(envelope._ciphers, envelope.DEFAULT_ENVELOPE_DOMAIN, cipher)
+    monkeypatch.setitem(envelope._ciphers, envelope.FACTORY_ENVELOPE_DOMAIN, cipher)
     _seed(db_uri, project_id, namespace="on")
 
     def unavailable(*args: Any, **kwargs: Any) -> Any:
         raise envelope.EnvelopeCipherUnavailableError("key service offline")
 
-    monkeypatch.setattr(envelope._cipher, "decrypt", unavailable)
-    monkeypatch.setattr(envelope._cipher, "encrypt", unavailable)
+    monkeypatch.setattr(cipher, "decrypt", unavailable)
+    monkeypatch.setattr(cipher, "encrypt", unavailable)
     assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 409
     cleared = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
     assert cleared.status_code == 200, cleared.text

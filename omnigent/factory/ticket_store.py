@@ -1282,19 +1282,7 @@ class SqlAlchemyProjectTicketStore:
             for ticket_id in ids:
                 key = (current_workspace_id(), project_id, ticket_id)
                 for child, order in _CHILDREN:
-                    batch = list(
-                        session.scalars(
-                            select(order)
-                            .where(*_child_filter(child, key))
-                            .order_by(order)
-                            .limit(budget)
-                        )
-                    )
-                    if batch:
-                        session.execute(
-                            delete(child).where(*_child_filter(child, key), order.in_(batch))
-                        )
-                        budget -= len(batch)
+                    budget -= _delete_child_batch(session, child, order, key, limit=budget)
                     if budget == 0:
                         break
                 if budget == 0:
@@ -1363,10 +1351,15 @@ def _child_filter(model: Any, key: tuple[int, str, str]) -> tuple[Any, ...]:
 
 
 def _delete_child_batch(
-    session: Session, model: Any, order: Any, key: tuple[int, str, str]
+    session: Session,
+    model: Any,
+    order: Any,
+    key: tuple[int, str, str],
+    *,
+    limit: int = DELETE_BATCH,
 ) -> int:
-    """Delete up to :data:`DELETE_BATCH` of a ticket's rows of *model*; returns how many."""
-    batch = select(order).where(*_child_filter(model, key)).order_by(order).limit(DELETE_BATCH)
+    """Delete up to *limit* of a ticket's child rows; return how many."""
+    batch = select(order).where(*_child_filter(model, key)).order_by(order).limit(limit)
     ids = list(session.execute(batch).scalars())
     if ids:
         session.execute(delete(model).where(*_child_filter(model, key), order.in_(ids)))

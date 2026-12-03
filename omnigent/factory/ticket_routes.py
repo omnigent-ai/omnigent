@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from omnigent.factory import inbox, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
+from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, RELATED_IDS_MAX, TICKET_PAGE_MAX
 from omnigent.server.auth import LEVEL_EDIT
 
@@ -155,7 +156,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
                     "removed_rows": 0,
                     "remaining": factory.tickets.count_project_tickets(project_id),
                 }
-            if caller.is_owner:
+            if caller.is_owner and factory_settings(caller.project.config).get("enabled") is True:
                 factory.settings.update(
                     project_id, actor_user_id=caller.user_id, changes={"enabled": False}
                 )
