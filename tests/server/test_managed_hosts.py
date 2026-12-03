@@ -7564,33 +7564,38 @@ async def test_recovery_bookkeeping_errors_preserve_launch_outcome(db_uri, monke
 async def test_wait_for_host_online_wakes_on_local_registration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A sandbox host registering on this replica ends the wait before the next DB poll."""
+    """A host registering on this replica, even mid DB check, ends the wait early."""
     from omnigent.host.frames import HostHelloFrame
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.managed_hosts import _wait_for_host_online
     from omnigent.server.routes._sessions.common import set_server_host_registry
 
     monkeypatch.setattr("omnigent.server.managed_hosts._ONLINE_POLL_INTERVAL_S", 30.0)
-    online = threading.Event()
-    host_store = SimpleNamespace(is_online=lambda _host_id: online.is_set())
+    loop = asyncio.get_running_loop()
     registry = HostRegistry()
-    set_server_host_registry(registry)
-    try:
-        wait = asyncio.create_task(_wait_for_host_online(host_store, "host_sandbox"))  # type: ignore[arg-type]
+    online = threading.Event()
 
-        async def _waiter_registered() -> None:
-            while not registry._registration_waiters:
-                assert not wait.done(), wait
-                await asyncio.sleep(0)
-
-        await asyncio.wait_for(_waiter_registered(), timeout=1.0)
-        online.set()
+    def _register() -> None:
         registry.register(
             "host_sandbox",
             SimpleNamespace(),  # type: ignore[arg-type]
             HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="sandbox"),
             owner=_OWNER,
         )
-        await asyncio.wait_for(wait, timeout=1.0)
+
+    def _is_online(_host_id: str) -> bool:
+        # The host registers between this check and the wait that follows it.
+        if online.is_set():
+            return True
+        online.set()
+        loop.call_soon_threadsafe(_register)
+        return False
+
+    set_server_host_registry(registry)
+    try:
+        await asyncio.wait_for(
+            _wait_for_host_online(SimpleNamespace(is_online=_is_online), "host_sandbox"),  # type: ignore[arg-type]
+            timeout=1.0,
+        )
     finally:
         set_server_host_registry(None)

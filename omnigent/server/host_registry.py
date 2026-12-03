@@ -824,18 +824,19 @@ class HostRegistry:
                 loop.call_soon_threadsafe(registered.set)
         return conn
 
-    async def wait_for_registration(
-        self, host_id: str, timeout_s: float, workspace_id: int | None = None
-    ) -> bool:
-        """Wait until *host_id* registers on this replica, up to *timeout_s*.
+    @contextmanager
+    def registration_signal(
+        self, host_id: str, workspace_id: int | None = None
+    ) -> Iterator[asyncio.Event]:
+        """Yield an event set when *host_id* next registers on this replica.
 
-        A host whose tunnel lands on another replica never wakes this wait, so
-        callers keep their persisted-state check and use this as a bounded sleep.
+        Subscribe before checking persisted state so a registration in between
+        is not missed. A tunnel on another replica never sets the event, so
+        callers keep their persisted-state check and wait with a timeout.
 
-        :param host_id: Host identifier to wait for.
-        :param timeout_s: Longest wait in seconds, e.g. ``1.0``.
+        :param host_id: Host identifier to watch.
         :param workspace_id: Tenant partition; defaults to the request-bound one.
-        :returns: ``True`` when the host registered during the wait.
+        :returns: Context manager yielding the event.
         """
         ws_id = current_workspace_id() if workspace_id is None else workspace_id
         key = (ws_id, _canonical_host_id(host_id))
@@ -843,11 +844,7 @@ class HostRegistry:
         with self._lock:
             self._registration_waiters.setdefault(key, []).append(waiter)
         try:
-            async with asyncio.timeout(timeout_s):
-                await waiter[1].wait()
-            return True
-        except TimeoutError:
-            return False
+            yield waiter[1]
         finally:
             with self._lock:
                 remaining = self._registration_waiters.get(key)
