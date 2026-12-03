@@ -289,7 +289,6 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  vi.restoreAllMocks();
 });
 
 describe("Expanded Factory ticket", () => {
@@ -562,6 +561,41 @@ describe("Factory project home gate", () => {
 });
 
 describe("Factory ticket board levels", () => {
+  it("hides cached details after a denied refetch without a live socket", async () => {
+    let denied = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        denied && method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`
+          ? [403, { error: { code: "forbidden", message: "Access denied" } }]
+          : undefined,
+    });
+    const client = renderHome(true);
+    const panel = await openTicketCard();
+    await within(panel).findByText("Seen on staging too.");
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
+      target: { value: "Pending title draft" },
+    });
+    denied = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) });
+    });
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Couldn’t load this ticket.");
+    expect(within(panel).getByRole("heading", { name: "Ticket" })).toBeInTheDocument();
+    expect(within(panel).queryByText("It loops after sign-in.")).toBeNull();
+    expect(within(panel).queryByText("Seen on staging too.")).toBeNull();
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
+    denied = false;
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await within(panel).findByText("Seen on staging too.");
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
+      "Pending title draft",
+    );
+  });
+
   it("hides revoked details and re-subscribes activity only after Try again succeeds", async () => {
     const emitFrame = captureSessionFrames();
     let activity: ((frame: SessionUpdatesFrame) => void) | undefined;

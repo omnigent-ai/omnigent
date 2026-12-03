@@ -28,6 +28,7 @@ import {
   type TicketEdit,
 } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
+import { ApiError } from "@/lib/sessionsApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
@@ -94,7 +95,9 @@ export function FactoryTicketPanel({
     queryFn: () => getTicket(projectId, ticketId),
     enabled: !unavailable,
   });
-  const ticket = unavailable ? undefined : ticketQuery.data;
+  const accessLost =
+    ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
+  const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
   if (!ticket) {
     return (
       <FactoryTicketLayout title="Ticket" {...layout}>
