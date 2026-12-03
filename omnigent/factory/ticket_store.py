@@ -734,8 +734,9 @@ class SqlAlchemyProjectTicketStore:
         *,
         after: str | None = None,
         limit: int = 50,
+        newest_first: bool = False,
     ) -> Page[TicketEvent]:
-        """A ticket's events in position order, served by ``ix_project_ticket_events_position``."""
+        """Page events by position, reading the same index backwards for *newest_first*."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return Page([])
@@ -753,11 +754,13 @@ class SqlAlchemyProjectTicketStore:
                     self._dialect,
                     (SqlProjectTicketEvent.position, SqlProjectTicketEvent.id),
                     (_cursor_int(position, bits=32), _require_id(last_id, "cursor")),
+                    descending=newest_first,
                 )
             )
-        stmt = stmt.order_by(SqlProjectTicketEvent.position, SqlProjectTicketEvent.id).limit(
-            limit + 1
-        )
+        order = (SqlProjectTicketEvent.position, SqlProjectTicketEvent.id)
+        stmt = stmt.order_by(
+            *(column.desc() if newest_first else column for column in order)
+        ).limit(limit + 1)
         with self._session("list_ticket_events") as session:
             rows = list(session.execute(stmt).scalars())
         page = rows[:limit]

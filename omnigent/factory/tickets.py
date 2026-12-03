@@ -1032,13 +1032,18 @@ def list_events(
     *,
     after: str | None = None,
     limit: int = 50,
+    newest_first: bool = False,
 ) -> dict[str, Any]:
-    """One page of a ticket's activity, oldest first."""
+    """One page of activity; the cursor continues in the requested direction."""
     require_level(caller, LEVEL_READ)
     ticket = _found(factory, caller, ticket_id)
     with _store_errors():
         page = factory.tickets.list_events(
-            caller.project.id, ticket.id, after=after, limit=_page(limit)
+            caller.project.id,
+            ticket.id,
+            after=after,
+            limit=_page(limit),
+            newest_first=newest_first,
         )
     roles = _roles_for(factory, caller.project, [_event_labels(event) for event in page.items])
     return {

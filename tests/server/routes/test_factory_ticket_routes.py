@@ -103,6 +103,26 @@ async def test_the_board_works_through_its_routes(board: Any, db_uri: str) -> No
     events = _ok(await client.get(f"{ticket}/events", headers=AS_ALICE))["data"]
     assert [event["kind"] for event in events] == ["created", "updated", "comment", "comment"]
 
+    # The cursor retains its shape and follows the requested direction.
+    newest = _ok(
+        await client.get(
+            f"{ticket}/events", params={"newest_first": True, "limit": 2}, headers=AS_ALICE
+        )
+    )
+    assert [event["position"] for event in newest["data"]] == [3, 2]
+    earlier = _ok(
+        await client.get(
+            f"{ticket}/events",
+            params={"newest_first": True, "limit": 2, "after": newest["next_cursor"]},
+            headers=AS_ALICE,
+        )
+    )
+    assert [event["position"] for event in earlier["data"]] == [1, 0]
+    assert earlier["next_cursor"] is None
+    assert (
+        await client.get(f"{ticket}/events", params={"newest_first": True}, headers=AS_BOB)
+    ).status_code == 404
+
     session_id = uuid.uuid4().hex
     linked = _ok(
         await client.put(

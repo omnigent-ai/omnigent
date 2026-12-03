@@ -8353,6 +8353,11 @@
             "title": "Factory Available",
             "type": "boolean"
           },
+          "factory_ticket_events_newest_first": {
+            "default": false,
+            "title": "Factory Ticket Events Newest First",
+            "type": "boolean"
+          },
           "features": {
             "additionalProperties": {
               "type": "boolean"
