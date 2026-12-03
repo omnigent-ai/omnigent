@@ -47,6 +47,12 @@ function isTicketWatchArray(value: unknown): value is TicketWatch[] {
 
 type FrameListener = (frame: SessionUpdatesFrame) => void;
 
+export interface WatchOptions {
+  force?: boolean;
+  tickets?: TicketWatch[];
+  forceTickets?: boolean;
+}
+
 /** The per-tab socket: what a tab uses alone, and what the leader shares. */
 export interface UpdatesTransport {
   start: () => void;
@@ -54,7 +60,7 @@ export interface UpdatesTransport {
   isConnected: () => boolean;
   subscribeStatus: (listener: () => void) => () => void;
   /** `force` re-sends an unchanged set, so the server restates it in a snapshot. */
-  setWatched: (ids: string[], options?: { force?: boolean }) => void;
+  setWatched: (ids: string[], options?: WatchOptions) => void;
   /**
    * Whether the server was watching `id` when it sent the frame now being
    * delivered. The set last asked for isn't it: the server may not have
@@ -85,7 +91,14 @@ export interface SharedUpdatesEnvironment {
 type TabMessage =
   // Follower to leader.
   // `join` is set by a tab the leader isn't relaying to yet, which needs its rows restated.
-  | { type: "watch"; from: string; ids: string[]; tickets?: TicketWatch[]; join?: boolean }
+  | {
+      type: "watch";
+      from: string;
+      ids: string[];
+      tickets?: TicketWatch[];
+      join?: boolean;
+      forceTickets?: boolean;
+    }
   | { type: "bye"; from: string }
   // Leader to followers.
   | { type: "leader"; leader: string }
@@ -125,6 +138,8 @@ function parseTabMessage(data: unknown): TabMessage | null {
   const fromLeader = typeof message.leader === "string";
   switch (message.type) {
     case "watch":
+      if (message.forceTickets !== undefined && typeof message.forceTickets !== "boolean")
+        return null;
       if (message.tickets !== undefined && !isTicketWatchArray(message.tickets)) return null;
       if (message.join !== undefined && typeof message.join !== "boolean") return null;
       return fromFollower && isStringArray(message.ids) ? (message as TabMessage) : null;
@@ -409,10 +424,10 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     switch (this.mode) {
       case "pending":
       case "attached":
-        this.postWatch();
+        this.postWatch(options?.force === true);
         return;
       case "leader":
-        this.watchUnion(true);
+        this.watchUnion(false, options?.force === true);
         return;
       default:
         this.transport.setWatchedTickets?.(tickets, options);
@@ -433,7 +448,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     this.channel?.postMessage(message);
   }
 
-  private postWatch(): void {
+  private postWatch(forceTickets = false): void {
     if (this.environment === null || !this.presenceHeld) return;
     this.post({
       type: "watch",
@@ -441,6 +456,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       ids: this.watched,
       ...(this.tickets.length > 0 ? { tickets: this.tickets } : {}),
       join: this.mode !== "attached",
+      ...(forceTickets ? { forceTickets: true } : {}),
     });
   }
 
@@ -523,11 +539,11 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
 
   /** Use this tab's own socket, staying in line for the lock. */
   private detach(): void {
+    this.deliver({ type: "ticket_subscriptions_reset" });
     this.clearFollowerTimers();
     this.handingOff = false;
     this.mode = "detached";
-    this.transport.setWatched(this.watched);
-    this.transport.setWatchedTickets?.(this.tickets);
+    this.transport.setWatched(this.watched, { tickets: this.tickets, forceTickets: true });
     this.transport.start();
     this.syncConnected();
   }
@@ -549,6 +565,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
   /** Close this tab's own socket, now that the leader's covers its rows. */
   private endHandoff(): void {
     if (!this.handingOff) return;
+    this.deliver({ type: "ticket_subscriptions_reset" });
     this.handingOff = false;
     this.transport.stop();
   }
@@ -610,10 +627,10 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       this.syncConnected();
       return;
     }
-    const own = frameForTab(message.frame, this.watchedSet, new Set(message.discovered));
-    if (own !== null) this.deliver(own);
     // Only a snapshot taken with all of this tab's ids replaces its own socket.
     if (tabId !== undefined && message.covers?.includes(tabId)) this.endHandoff();
+    const own = frameForTab(message.frame, this.watchedSet, new Set(message.discovered));
+    if (own !== null) this.deliver(own);
   }
 
   // ── Leader ─────────────────────────────────────────────────────────────
@@ -641,7 +658,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
    * Point the socket at every tab's ids, this tab's first. Tabs whose ids
    * don't fit under the server's cap are turned away, the latest to join first.
    */
-  private watchUnion(force: boolean): void {
+  private watchUnion(force: boolean, forceTickets = false): void {
     if (this.environment === null) return;
     const union = new Set(this.watched);
     for (const [member, ids] of [...this.members]) {
@@ -675,8 +692,11 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     for (const [key, ticket] of desired) if (!ordered.has(key)) ordered.set(key, ticket);
     this.ticketUnion = [...ordered.values()];
     // Overflow tabs keep their HTTP fallback until a ticket receives an acknowledgement.
-    this.transport.setWatchedTickets?.(this.ticketUnion.slice(0, SERVER_MAX_WATCHED_TICKETS));
-    this.transport.setWatched([...union], { force });
+    this.transport.setWatched([...union], {
+      force,
+      tickets: this.ticketUnion.slice(0, SERVER_MAX_WATCHED_TICKETS),
+      forceTickets,
+    });
   }
 
   private onFollowerMessage(message: Extract<TabMessage, { from: string }>): void {
@@ -686,16 +706,19 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       return;
     }
     const previous = new Set(this.members.get(message.from) ?? []);
+    const previousTickets = this.memberTickets.get(message.from) ?? [];
+    const nextTickets = message.tickets ?? [];
+    const ticketChange =
+      watchKey(previousTickets.map(ticketWatchKey)) !== watchKey(nextTickets.map(ticketWatchKey));
     // Re-inserted last, so a set that no longer fits turns away its own tab.
     this.members.delete(message.from);
     this.members.set(message.from, message.ids);
-    this.memberTickets.set(message.from, message.tickets ?? []);
+    this.memberTickets.set(message.from, nextTickets);
     // A snapshot restates the ids this tab just started showing, as its own
     // socket's would, and every id of a tab that is only now joining.
     this.watchUnion(
-      message.join === true ||
-        message.tickets !== undefined ||
-        message.ids.some((id) => !previous.has(id)),
+      message.join === true || message.ids.some((id) => !previous.has(id)),
+      ticketChange || message.forceTickets === true,
     );
     if (!this.members.has(message.from)) return;
     this.post({

@@ -84,6 +84,23 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
     vi.useRealTimers();
   });
 
+  it("sends atomic session and ticket changes once and re-acknowledges ticket-only force", () => {
+    const socket = new SessionUpdatesSocket();
+    socket.start();
+    const ws = latestWs();
+    ws.open();
+    const before = ws.sent.length;
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    socket.setWatched(["session"], { tickets: [ticket] });
+    expect(ws.sent).toHaveLength(before + 1);
+    expect(ws.sent.at(-1)).toEqual({ type: "watch", session_ids: ["session"], tickets: [ticket] });
+    socket.setWatched(["session"], { tickets: [ticket] });
+    expect(ws.sent).toHaveLength(before + 1);
+    socket.setWatched(["session"], { tickets: [ticket], forceTickets: true });
+    expect(ws.sent).toHaveLength(before + 2);
+    socket.stop();
+  });
+
   it("retains ticket watches on sidebar changes and reconnect, and explicitly clears the last one", () => {
     const socket = new SessionUpdatesSocket();
     socket.start();

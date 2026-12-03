@@ -15,7 +15,6 @@ interface PushState {
 export function useTicketActivityPush(projectId: string, ticketId: string, enabled: boolean) {
   const client = useQueryClient();
   const key = `${projectId}:${ticketId}`;
-  const [generation, retry] = useState(0);
   const [state, setState] = useState<PushState>({
     key,
     position: null,
@@ -23,7 +22,7 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
     removed: false,
   });
   useEffect(() => {
-    setState({ key, position: null, live: false, removed: false });
+    setState({ key: `${projectId}:${ticketId}`, position: null, live: false, removed: false });
     if (!enabled) return;
     const stopStatus = sessionUpdatesSocket.subscribeStatus(() => {
       if (!sessionUpdatesSocket.isConnected()) setState((current) => ({ ...current, live: false }));
@@ -31,7 +30,7 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
     const stopWatch = watchTicketActivity(
       { project_id: projectId, ticket_id: ticketId },
       (frame) => {
-        if (frame.type === "snapshot") {
+        if (frame.type === "snapshot" || frame.type === "ticket_subscriptions_reset") {
           setState((current) => ({ ...current, live: false }));
         } else if (
           (frame.type === "ticket_activity" || frame.type === "ticket_removed") &&
@@ -56,9 +55,8 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
       stopWatch();
       stopStatus();
     };
-  }, [projectId, ticketId, key, enabled, generation, client]);
+  }, [projectId, ticketId, enabled, client]);
   return {
     ...(state.key === key ? state : { key, position: null, live: false, removed: false }),
-    retry: () => retry((current) => current + 1),
   };
 }

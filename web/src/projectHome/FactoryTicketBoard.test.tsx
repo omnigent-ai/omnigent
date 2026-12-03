@@ -558,10 +558,14 @@ describe("Factory ticket board levels", () => {
         activity = undefined;
       };
     });
-    serve({ owned: true, level: LEVEL_READ });
+    serve({ owned: true, level: LEVEL_EDIT });
     const client = renderHome(true, "/projects/Payments", { push: true });
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
+      target: { value: "Pending title draft" },
+    });
     act(() => {
       const frame = {
         type: "ticket_removed" as const,
@@ -574,9 +578,63 @@ describe("Factory ticket board levels", () => {
     expect(within(panel).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
     expect(client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toBeUndefined();
     expect(activity).toBeUndefined();
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
     fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
     await within(panel).findByText("Seen on staging too.");
     expect(activity).toBeDefined();
+  });
+
+  it("purges a revoked ticket whose first detail read is still pending", async () => {
+    const listeners = new Set<(frame: SessionUpdatesFrame) => void>();
+    vi.spyOn(sessionUpdatesSocket, "subscribe").mockImplementation((listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    });
+    let finishDetail!: (reply: Reply) => void;
+    let reads = 0;
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`) {
+          reads += 1;
+          return new Promise<Reply>((resolve) => {
+            finishDetail = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { push: true });
+    const panel = await openTicketCard();
+    await waitFor(() => expect(reads).toBe(1));
+    expect(within(panel).getByLabelText("Loading ticket")).toBeInTheDocument();
+    act(() => {
+      for (const listener of listeners)
+        listener({
+          type: "ticket_removed",
+          project_id: PROJECT_ID,
+          ticket_id: TICKET_ID,
+        });
+    });
+    await within(panel).findByRole("alert");
+    await act(async () => {
+      finishDetail([200, ticket()]);
+    });
+    expect(client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toBeUndefined();
+    expect(within(panel).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+    const reopened = await openTicketCard();
+    await waitFor(() => expect(reads).toBe(2));
+    expect(within(reopened).getByLabelText("Loading ticket")).toBeInTheDocument();
+    expect(within(reopened).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
+    await act(async () => {
+      finishDetail([200, ticket()]);
+    });
+    expect(await within(reopened).findByText("It loops after sign-in.")).toBeInTheDocument();
   });
 
   it("shows a Viewer the board and the ticket read-only, and marks what they read", async () => {

@@ -155,4 +155,23 @@ describe("incremental ticket activity", () => {
     expect(nextRead).toHaveBeenCalledWith("4");
     expect(complete.data.map((item) => item.position)).toEqual([0, 1, 2, 3, 4]);
   });
+  it("restarts a repeating reverse cursor without exposing an unbridged gap", async () => {
+    const cached = cache();
+    const readPage = vi
+      .fn()
+      .mockResolvedValueOnce({ data: [event(10)], next_cursor: "stuck" })
+      .mockResolvedValueOnce({ data: [event(9)], next_cursor: "stuck" })
+      .mockResolvedValue({ data: [10, 9, 8, 7, 6, 5].map(event), next_cursor: "older" });
+    const stalled = await readActivityPage({ cached, pageParam: null, loadsOlder: true, readPage });
+    expect(stalled.data).toBe(cached.pages[0].data);
+    expect(stalled.pendingNewer).toBeUndefined();
+    const complete = await readActivityPage({
+      cached: { ...cached, pages: [stalled, ...cached.pages.slice(1)] },
+      pageParam: null,
+      loadsOlder: true,
+      readPage,
+    });
+    expect(readPage).toHaveBeenLastCalledWith(null);
+    expect(complete.data.map((item) => item.position)).toEqual([10, 9, 8, 7, 6, 5, 4]);
+  });
 });

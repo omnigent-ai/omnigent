@@ -54,19 +54,24 @@ export function FactoryTicketPanel({
   stages: FactoryStage[];
   canEdit: boolean;
 } & TicketPanelLayoutProps) {
-  const [unavailable, setUnavailable] = useState(false);
+  const client = useQueryClient();
+  const removalRevision = useRef(0);
+  const ticketKey = `${projectId}:${ticketId}`;
+  const [removedKey, setRemovedKey] = useState<string | null>(null);
+  const unavailable = removedKey === ticketKey;
   useEffect(() => {
-    setUnavailable(false);
     return sessionUpdatesSocket.subscribe((frame) => {
       if (
         frame.type === "ticket_removed" &&
         frame.project_id === projectId &&
         frame.ticket_id === ticketId
       ) {
-        setUnavailable(true);
+        removalRevision.current += 1;
+        setRemovedKey(`${projectId}:${ticketId}`);
+        client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
       }
     });
-  }, [projectId, ticketId]);
+  }, [projectId, ticketId, client]);
   const ticketQuery = useQuery({
     queryKey: factoryKeys.ticket(projectId, ticketId),
     queryFn: () => getTicket(projectId, ticketId),
@@ -96,11 +101,13 @@ export function FactoryTicketPanel({
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() =>
+                onClick={() => {
+                  const revision = removalRevision.current;
                   void ticketQuery.refetch().then((result) => {
-                    if (result.isSuccess) setUnavailable(false);
-                  })
-                }
+                    if (result.isSuccess && removalRevision.current === revision)
+                      setRemovedKey((current) => (current === ticketKey ? null : current));
+                  });
+                }}
               >
                 Try again
               </Button>

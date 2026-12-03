@@ -38,18 +38,40 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
     enabled: info !== "loading" && !push.removed,
     refetchInterval: caughtUp ? false : 5000,
     refetchOnWindowFocus: false,
-    refetchOnMount: false,
+    refetchOnMount: !incremental,
   });
-  const newest = useRef(latest);
-  newest.current = latest;
-  const { refetch } = query;
+  const catchUpAttempt = useRef<string | null>(null);
+  const { refetch, isFetching } = query;
   useEffect(() => {
-    if (push.position === null || push.removed || push.position <= newest.current) return;
+    if (
+      !incremental ||
+      !push.live ||
+      push.position === null ||
+      push.removed ||
+      push.position <= latest
+    ) {
+      catchUpAttempt.current = null;
+      return;
+    }
+    if (isFetching) return;
+    const attempt = JSON.stringify([projectId, ticketId, push.position, latest]);
+    if (catchUpAttempt.current === attempt) return;
     const timer = setTimeout(() => {
+      catchUpAttempt.current = attempt;
       void refetch({ cancelRefetch: false });
     }, 75);
     return () => clearTimeout(timer);
-  }, [push.position, push.removed, refetch]);
+  }, [
+    incremental,
+    projectId,
+    ticketId,
+    push.live,
+    push.position,
+    push.removed,
+    latest,
+    isFetching,
+    refetch,
+  ]);
   useEffect(() => {
     if (latest < 0 || push.removed) return;
     const ticket = client.getQueryData<Ticket>(factoryKeys.ticket(projectId, ticketId));
@@ -66,5 +88,5 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
     const entries = pages?.flatMap((page) => page.data) ?? [];
     return loadsOlder ? entries.reverse() : entries;
   }, [pages, loadsOlder, push.removed]);
-  return { ...query, events, loadsOlder, removed: push.removed };
+  return { ...query, events, loadsOlder };
 }

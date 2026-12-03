@@ -1,5 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+  InfiniteQueryObserver,
+} from "@tanstack/react-query";
 import { Link, MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -7,7 +12,7 @@ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, listTicketEvents, markTicketSeen, type TicketEvent } from "@/lib/factoryApi";
 import type * as FactoryApi from "@/lib/factoryApi";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
-import type { SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
+import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 
 vi.mock("@/lib/factoryApi", async (original) => ({
@@ -139,6 +144,213 @@ afterEach(() => {
 });
 
 describe("Factory activity paging", () => {
+  it("refreshes a legacy cached ticket immediately on reopen while reusing older pages", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const key = [...factoryKeys.ticket("project", "ticket"), "events", true];
+    const older = { data: [entry(1), entry(0)], next_cursor: null };
+    client.setQueryData(key, {
+      pages: [{ data: [entry(3), entry(2)], next_cursor: "older" }, older],
+      pageParams: [null, "older"],
+    });
+    fetchEvents.mockResolvedValue({ data: [entry(4), entry(3)], next_cursor: "overlap" });
+    open({ queryClient: client });
+    await screen.findByText("Comment 4");
+    expect(fetchEvents).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Comment 0")).toBeInTheDocument();
+    expect(client.getQueryData<{ pages: unknown[] }>(key)?.pages[1]).toBe(older);
+  });
+
+  it("catches a push after a stale in-flight read settles without a fast no-progress loop", async () => {
+    vi.useFakeTimers();
+    let finishOld!: (page: { data: TicketEvent[]; next_cursor: null }) => void;
+    fetchEvents
+      .mockResolvedValueOnce({ data: [entry(1)], next_cursor: null })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishOld = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({ data: [entry(2)], next_cursor: null })
+      .mockResolvedValue({ data: [], next_cursor: null });
+    const { client } = open({ push: true });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    act(() =>
+      pushFrame?.({
+        type: "ticket_activity",
+        project_id: "project",
+        ticket_id: "ticket",
+        position: 1,
+      }),
+    );
+    let refresh!: Promise<void>;
+    act(() => {
+      refresh = client.invalidateQueries({ queryKey: factoryKeys.ticket("project", "ticket") });
+    });
+    act(() =>
+      pushFrame?.({
+        type: "ticket_activity",
+        project_id: "project",
+        ticket_id: "ticket",
+        position: 2,
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      finishOld({ data: [], next_cursor: null });
+      await refresh;
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(screen.getByText("Comment 2")).toBeInTheDocument();
+    expect(fetchEvents).toHaveBeenCalledTimes(3);
+    act(() =>
+      pushFrame?.({
+        type: "ticket_activity",
+        project_id: "project",
+        ticket_id: "ticket",
+        position: 3,
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(4);
+  });
+
+  it("falls back after disconnect or subscription handoff until a new acknowledgement", async () => {
+    vi.useFakeTimers();
+    let connected = true;
+    let status!: () => void;
+    vi.spyOn(sessionUpdatesSocket, "isConnected").mockImplementation(() => connected);
+    vi.spyOn(sessionUpdatesSocket, "subscribeStatus").mockImplementation((listener) => {
+      status = listener;
+      return () => {};
+    });
+    fetchEvents.mockResolvedValue({ data: [entry(1)], next_cursor: null });
+    open({ push: true });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    const ack = () =>
+      pushFrame?.({
+        type: "ticket_activity",
+        project_id: "project",
+        ticket_id: "ticket",
+        position: 1,
+      });
+    act(ack);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5100);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(1);
+    act(() => {
+      connected = false;
+      status();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5100);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(2);
+    act(() => {
+      connected = true;
+      status();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5100);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(3);
+    act(ack);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5100);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(3);
+    act(() => pushFrame?.({ type: "ticket_subscriptions_reset" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5100);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(4);
+    act(ack);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5100);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(4);
+  });
+
+  it("replays an interrupted lane load-more with its cursor and acknowledged marker", async () => {
+    let finishSeen!: (value: { ticket_id: string; seen_position: number }) => void;
+    vi.mocked(markTicketSeen).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishSeen = resolve;
+        }),
+    );
+    fetchEvents.mockResolvedValue({ data: [entry(1)], next_cursor: null });
+    const { client } = open();
+    await screen.findByText("Comment 1");
+    const key = [...factoryKeys.board("project"), "lane", "open"];
+    const page = {
+      tickets: [{ id: "ticket", last_position: 1 }],
+      unread: ["ticket"],
+      next_cursor: "older" as string | null,
+    };
+    const next = {
+      tickets: [{ id: "other", last_position: 0 }],
+      unread: ["other"],
+      next_cursor: null,
+    };
+    client.setQueryData(key, { pages: [page], pageParams: [null] });
+    let finishOld!: (value: typeof page) => void;
+    const read = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<typeof page>((resolve) => {
+            finishOld = resolve;
+          }),
+      )
+      .mockResolvedValue(next);
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey: key,
+      queryFn: ({ pageParam }) => {
+        expect(pageParam).toBe("older");
+        return read();
+      },
+      initialPageParam: null as string | null,
+      getNextPageParam: (value: typeof page) => value.next_cursor,
+      staleTime: Infinity,
+    });
+    const stop = observer.subscribe(() => {});
+    try {
+      const original = observer.fetchNextPage().catch(() => undefined);
+      await act(async () => finishSeen({ ticket_id: "ticket", seen_position: 1 }));
+      await waitFor(() =>
+        expect(client.getQueryData<{ pages: unknown[] }>(key)?.pages).toHaveLength(2),
+      );
+      const result = client.getQueryData<{ pages: (typeof page)[]; pageParams: unknown[] }>(key)!;
+      expect(result.pageParams).toEqual([null, "older"]);
+      expect(result.pages[0].unread).toEqual([]);
+      expect(result.pages[1].tickets[0].id).toBe("other");
+      expect(read).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        finishOld(page);
+        await original;
+      });
+      expect(client.getQueryData<typeof result>(key)?.pages).toHaveLength(2);
+    } finally {
+      stop();
+    }
+  });
+
   it("makes no timed reads for an acknowledged idle ticket", async () => {
     vi.useFakeTimers();
     fetchEvents.mockResolvedValue({ data: [entry(1)], next_cursor: null });

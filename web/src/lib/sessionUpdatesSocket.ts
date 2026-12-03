@@ -30,6 +30,7 @@ import {
   type TabChannel,
   type UpdatesTransport,
   type TicketWatch,
+  type WatchOptions,
   ticketWatchKey,
 } from "@/lib/sharedSessionUpdates";
 
@@ -43,6 +44,8 @@ export type SessionUpdatesFrame =
   | { type: "hosts_changed" }
   | { type: "projects_changed" }
   | { type: "heartbeat" }
+  // Local control: a different socket now owns this tab's subscriptions.
+  | { type: "ticket_subscriptions_reset" }
   | { type: "ticket_activity"; project_id: string; ticket_id: string; position: number }
   | { type: "ticket_removed"; project_id: string; ticket_id: string };
 
@@ -200,21 +203,30 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    * @param options - `force` re-sends an unchanged set, which makes the server
    *   restate it in a snapshot.
    */
-  setWatched(ids: string[], options?: { force?: boolean }): void {
+  setWatched(ids: string[], options?: WatchOptions): void {
     const key = [...ids].sort().join(",");
-    if (key === this.watchedKey && options?.force !== true) return;
+    const tickets = options?.tickets?.slice(0, SERVER_MAX_WATCHED_TICKETS);
+    const ticketsKey =
+      tickets === undefined ? this.ticketsKey : tickets.map(ticketWatchKey).sort().join(",");
+    if (
+      key === this.watchedKey &&
+      ticketsKey === this.ticketsKey &&
+      options?.force !== true &&
+      options?.forceTickets !== true
+    )
+      return;
     this.watchedKey = key;
     this.watched = ids;
+    if (tickets !== undefined) {
+      if (tickets.length > 0) this.ticketsEnabled = true;
+      this.tickets = tickets;
+      this.ticketsKey = ticketsKey;
+    }
     this.sendWatch();
   }
 
   setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
-    const key = tickets.map(ticketWatchKey).sort().join(",");
-    if (key === this.ticketsKey && options?.force !== true) return;
-    if (tickets.length > 0) this.ticketsEnabled = true;
-    this.tickets = tickets.slice(0, SERVER_MAX_WATCHED_TICKETS);
-    this.ticketsKey = key;
-    this.sendWatch();
+    this.setWatched(this.watched, { tickets, forceTickets: options?.force });
   }
 
   /**

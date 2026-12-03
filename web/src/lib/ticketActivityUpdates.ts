@@ -17,7 +17,10 @@ export function watchTicketActivity(
     [...subscriptions.values()].map((item) => item.ticket),
     { force: true },
   );
+  let disposed = false;
   return () => {
+    if (disposed) return;
+    disposed = true;
     unsubscribe();
     entry.count -= 1;
     if (entry.count === 0) subscriptions.delete(key);

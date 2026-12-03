@@ -13,6 +13,7 @@ import {
   type TabChannel,
   type UpdatesTransport,
   type TicketWatch,
+  type WatchOptions,
 } from "./sharedSessionUpdates";
 
 // Several tabs in one test process. The browser pieces a real tab would share
@@ -123,8 +124,8 @@ class FakeTransport implements UpdatesTransport {
   connected = false;
   watched: string[] = [];
   tickets: TicketWatch[] = [];
-  setWatchedTickets(tickets: TicketWatch[]): void {
-    this.tickets = tickets;
+  setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
+    this.setWatched(this.watched, { tickets, forceTickets: options?.force });
   }
   serverLags = false;
   /** Every watch-set sent to the server, in order. */
@@ -152,10 +153,19 @@ class FakeTransport implements UpdatesTransport {
     return () => this.statusListeners.delete(listener);
   }
 
-  setWatched(watched: string[], options?: { force?: boolean }): void {
+  setWatched(watched: string[], options?: WatchOptions): void {
     const unchanged = [...watched].sort().join(",") === [...this.watched].sort().join(",");
-    if (unchanged && options?.force !== true) return;
+    const ticketKey = (tickets: TicketWatch[]) =>
+      tickets
+        .map((ticket) => `${ticket.project_id}:${ticket.ticket_id}`)
+        .sort()
+        .join(",");
+    const ticketsChanged =
+      options?.tickets !== undefined && ticketKey(options.tickets) !== ticketKey(this.tickets);
+    if (unchanged && !ticketsChanged && options?.force !== true && options?.forceTickets !== true)
+      return;
     this.watched = watched;
+    if (options?.tickets !== undefined) this.tickets = options.tickets;
     this.watches.push([...watched].sort());
     if (this.serverLags) this.unanswered.push(watched);
     else this.serverWatched = new Set(watched);
@@ -266,6 +276,24 @@ describe("SharedSessionUpdates", () => {
     expect(first.transport.watched.toSorted()).toEqual(["a", "b", "c"]);
   });
 
+  it("avoids unchanged follower snapshots but re-acknowledges fresh ticket subscribers", async () => {
+    const first = openTab(["a", "b"]);
+    await settle();
+    const second = openTab(["a", "b"]);
+    await settle();
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    second.updates.setWatchedTickets([ticket]);
+    const before = first.transport.watches.length;
+    second.updates.setWatched(["a"]);
+    expect(first.transport.watches).toHaveLength(before);
+    second.updates.setWatchedTickets([ticket], { force: true });
+    expect(first.transport.watches).toHaveLength(before + 1);
+    expect(first.transport.tickets).toEqual([ticket]);
+    const leaderBefore = first.transport.watches.length;
+    first.updates.setWatchedTickets([ticket], { force: true });
+    expect(first.transport.watches).toHaveLength(leaderBefore + 1);
+  });
+
   it("merges ticket watches without evicting a previously acknowledged ticket at the cap", async () => {
     const first = openTab([]);
     await settle();
@@ -281,6 +309,66 @@ describe("SharedSessionUpdates", () => {
     expect(first.transport.tickets).toEqual(tickets);
     second.updates.setWatchedTickets([]);
     expect(first.transport.tickets).toEqual([{ project_id: "project", ticket_id: "new" }]);
+  });
+
+  it("resets ticket health when a detached socket yields to a capped leader's filtered snapshot", async () => {
+    const many = Array.from({ length: SERVER_MAX_WATCHED }, (_, index) => `s${index}`);
+    const first = openTab(many);
+    await settle();
+    first.updates.setWatchedTickets(
+      Array.from({ length: 10 }, (_, index) => ({
+        project_id: "project",
+        ticket_id: String(index),
+      })),
+    );
+    first.transport.setConnected(true);
+    const second = openTab(["follower"]);
+    await settle();
+    const ticket = { project_id: "project", ticket_id: "excluded" };
+    second.updates.setWatchedTickets([ticket]);
+    second.transport.setConnected(true);
+    second.transport.push({ type: "ticket_activity", ...ticket, position: 4 });
+    second.frames.length = 0;
+    first.updates.setWatched(["leader"]);
+    await vi.advanceTimersByTimeAsync(REJECTION_RETRY_MS + 1);
+    first.transport.push({ type: "heartbeat" });
+    expect(second.transport.running).toBe(true);
+    expect(first.transport.tickets).not.toContainEqual(ticket);
+    first.transport.push({ type: "snapshot", items: [row("leader")] });
+    expect(second.transport.running).toBe(false);
+    expect(second.updates.isConnected()).toBe(true);
+    expect(second.frames).toContainEqual({ type: "ticket_subscriptions_reset" });
+    expect(second.frames.some((frame) => frame.type === "snapshot")).toBe(false);
+    second.frames.length = 0;
+    first.transport.push({ type: "heartbeat" });
+    expect(second.frames).toEqual([{ type: "heartbeat" }]);
+    first.updates.setWatchedTickets([]);
+    first.transport.push({ type: "ticket_activity", ...ticket, position: 5 });
+    expect(second.frames.at(-1)).toEqual({ type: "ticket_activity", ...ticket, position: 5 });
+  });
+
+  it("re-acknowledges its existing own socket when a handoff stalls", async () => {
+    const first = openTab(["leader"]);
+    await settle();
+    const second = openTab(["follower"]);
+    await settle();
+    await vi.advanceTimersByTimeAsync(LEADER_SILENCE_MS);
+    expect(second.transport.running).toBe(true);
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    second.updates.setWatchedTickets([ticket]);
+    second.transport.setConnected(true);
+    second.transport.push({ type: "ticket_activity", ...ticket, position: 4 });
+    first.transport.push({ type: "heartbeat" });
+    expect(second.transport.running).toBe(true);
+    const before = second.transport.watches.length;
+    second.frames.length = 0;
+    await vi.advanceTimersByTimeAsync(LEADER_SILENCE_MS);
+    expect(second.transport.running).toBe(true);
+    expect(second.transport.watches).toHaveLength(before + 1);
+    expect(second.transport.tickets).toEqual([ticket]);
+    expect(second.frames).toEqual([{ type: "ticket_subscriptions_reset" }]);
+    second.transport.push({ type: "ticket_activity", ...ticket, position: 4 });
+    expect(second.frames.at(-1)).toEqual({ type: "ticket_activity", ...ticket, position: 4 });
   });
 
   it("sends follower ticket frames through the existing shared connection", async () => {

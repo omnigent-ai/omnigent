@@ -29,7 +29,7 @@ export async function readActivityPage({
     ? index === 0
     : index === cached.pages.length - 1 && page.next_cursor === null;
   if (!newestEnd) return page;
-  const position = Math.max(-1, ...page.data.map((event) => event.position));
+  const position = page.data.reduce((newest, event) => Math.max(newest, event.position), -1);
   if (position < 0) return readPage(pageParam);
   if (readAfter === undefined) {
     return loadsOlder
@@ -90,7 +90,8 @@ async function recoverBackward(
         pendingNewer: undefined,
       };
     }
-    if (remaining === 1 || page.next_cursor === after) {
+    if (page.next_cursor === after) return { ...cached, pendingNewer: undefined };
+    if (remaining === 1) {
       return { ...cached, pendingNewer: { data: accumulated, after: page.next_cursor!, boundary } };
     }
     return read(page.next_cursor, accumulated, remaining - 1);

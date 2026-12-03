@@ -282,16 +282,18 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
       .then(async ({ seen_position }) => {
         if (cancelled) return;
         // A stale lane response must not restore a marker the server acknowledged.
-        const interrupted = new Set(
-          queryClient
-            .getQueryCache()
-            .findAll({ queryKey: laneKey, fetchStatus: "fetching" })
-            .map((query) => query.queryHash),
-        );
-        await queryClient.cancelQueries({ queryKey: laneKey });
+        const interrupted = queryClient
+          .getQueryCache()
+          .findAll({ queryKey: laneKey, predicate: (query) => query.state.fetchStatus !== "idle" })
+          .map((query) => ({ query, meta: query.state.fetchMeta }));
+        const interruptedKeys = new Set(interrupted.map(({ query }) => query.queryHash));
+        await queryClient.cancelQueries({
+          queryKey: laneKey,
+          predicate: (query) => interruptedKeys.has(query.queryHash),
+        });
         if (!cancelled) {
           queryClient.setQueriesData<InfiniteData<LanePage>>(
-            { queryKey: [...factoryKeys.board(projectId), "lane"] },
+            { queryKey: laneKey },
             (data) =>
               data && {
                 ...data,
@@ -308,9 +310,17 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
               },
           );
         }
+        for (const { query, meta } of interrupted) {
+          if (query.isActive()) {
+            void query
+              .fetch(undefined, { meta: meta ?? undefined, cancelRefetch: false })
+              .catch(() => undefined);
+          }
+        }
         void queryClient.invalidateQueries({
           queryKey: laneKey,
-          predicate: (query) => query.state.data === undefined || interrupted.has(query.queryHash),
+          predicate: (query) =>
+            query.state.data === undefined && !interruptedKeys.has(query.queryHash),
         });
       })
       // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
