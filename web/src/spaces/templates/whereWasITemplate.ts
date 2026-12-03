@@ -1288,7 +1288,11 @@ ${SPACE_KIT_HELPERS}
     // Only for a session Omnigent reports waiting: it shows the answer UI of those alone.
     if (preview || !live.pending || !owns(live.pending, sessionId) || !client.sessions.showPendingInput) return document.createDocumentFragment();
     return el('button', { type: 'button', class: 'link-button answer', text: 'Answer', on: { click: function (event) {
-      client.sessions.showPendingInput(sessionId, { anchor: event.currentTarget }).then(function () { schedule(); }, function (error) {
+      client.sessions.showPendingInput(sessionId, { anchor: event.currentTarget }).then(function (result) {
+        // Confirmed answered: a read that ran before the server recorded it may still say waiting.
+        if (result && result.answered) repollLive();
+        schedule();
+      }, function (error) {
         notice('Could not show what it asks: ' + message(error), 'error');
       });
     } } });

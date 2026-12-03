@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -116,15 +117,23 @@ export function SpacePendingInputPopover({
         `${item.elicitation.elicitationId}@${item.elicitation.nativeDelivery?.attempt ?? ""}`,
     ),
   ].join("|");
-  useEffect(() => {
+  // The delay needs a quiet interval: a press it holds starts it over, so clicking on and on
+  // (as a lure in the space might ask) never reaches a control.
+  const armTimerRef = useRef<number | undefined>(undefined);
+  const holdOff = useCallback(() => {
     setArmed(false);
-    const timer = window.setTimeout(() => setArmed(true), SPACE_PENDING_INPUT_ARM_DELAY_MS);
-    return () => window.clearTimeout(timer);
-  }, [arming]);
+    window.clearTimeout(armTimerRef.current);
+    armTimerRef.current = window.setTimeout(() => setArmed(true), SPACE_PENDING_INPUT_ARM_DELAY_MS);
+  }, []);
+  useEffect(() => {
+    holdOff();
+    return () => window.clearTimeout(armTimerRef.current);
+  }, [arming, holdOff]);
   const holdUntilArmed = (event: SyntheticEvent) => {
     if (armed) return;
     event.preventDefault();
     event.stopPropagation();
+    holdOff();
   };
   // Keys that press a control; typing into a text field (which can resize the popover) goes on.
   const holdKeysUntilArmed = (event: KeyboardEvent) => {

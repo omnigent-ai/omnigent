@@ -165,6 +165,30 @@ describe("SpacePendingInputPopover", () => {
     }
   });
 
+  it("takes answers only after a quiet interval, so clicking on and on never reaches a control", async () => {
+    renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
+    const pause = (ms: number) =>
+      act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, ms);
+        });
+      });
+
+    // Presses 200 ms apart, past the delay since it opened: each one starts the hold over.
+    for (const _press of [1, 2, 3, 4]) {
+      fireEvent.click(approveButton);
+      // eslint-disable-next-line no-await-in-loop -- presses are a fixed time apart
+      await pause(200);
+    }
+    expect(armed()).toBe(false);
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+
+    await waitUntilArmed();
+    fireEvent.click(approveButton);
+    await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(1));
+  });
+
   it("holds Enter and Space on its controls until armed", async () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
     const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });

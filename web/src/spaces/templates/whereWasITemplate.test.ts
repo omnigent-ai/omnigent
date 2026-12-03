@@ -122,6 +122,8 @@ function startRadar({
   const pendingListeners = new Set<(items: unknown[]) => void>();
   const pendingErrorListeners = new Set<(error: unknown) => void>();
   const shown: { sessionId: string; anchor: Element }[] = [];
+  // Each answer UI stays open until the test closes it.
+  const shownResolvers: ((result: { answered: boolean }) => void)[] = [];
   const setPendingInput = (items: unknown[]) => {
     for (const listener of pendingListeners) listener(items);
   };
@@ -166,7 +168,9 @@ function startRadar({
             },
             showPendingInput: (sessionId: string, options: { anchor: Element }) => {
               shown.push({ sessionId, anchor: options.anchor });
-              return Promise.resolve({ answered: true });
+              return new Promise<{ answered: boolean }>((resolve) => {
+                shownResolvers.push(resolve);
+              });
             },
           }
         : {}),
@@ -217,6 +221,7 @@ function startRadar({
     },
     pendingListenerCount: () => pendingListeners.size,
     shown,
+    closeShown: (answered: boolean) => shownResolvers.shift()?.({ answered }),
     ready: () => listeners.radar !== undefined,
   };
 }
@@ -1229,10 +1234,13 @@ describe("where was I tasks", () => {
 
   it("shows Awaiting response with Answer while Omnigent says a session waits, and Answer asks Omnigent to show it", async () => {
     let waiting = true;
-    const { emit, ready, setPendingInput, pendingListenerCount, shown } = startRadar({
+    let calls = 0;
+    const { emit, ready, setPendingInput, pendingListenerCount, shown, closeShown } = startRadar({
       pendingInput: true,
-      listSessions: () =>
-        Promise.resolve({ items: [{ id: "s1", status: "idle", needsInput: waiting }] }),
+      listSessions: () => {
+        calls += 1;
+        return Promise.resolve({ items: [{ id: "s1", status: "idle", needsInput: waiting }] });
+      },
     });
     await waitFor(() => expect(ready()).toBe(true));
     emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
@@ -1249,11 +1257,18 @@ describe("where was I tasks", () => {
     answer.click();
     expect(shown).toEqual([{ sessionId: "s1", anchor: answer }]);
 
-    // Answered anywhere: Omnigent's report drops it, and the read that asks for confirms it
-    // without waiting for the next poll.
-    waiting = false;
+    // The answer in flight drops it from Omnigent's report; the read that asks for runs before
+    // the server has recorded the answer, so it still says waiting.
+    const before = calls;
     setPendingInput([]);
+    await waitFor(() => expect(calls).toBe(before + 1));
     await waitFor(() => expect(card()?.querySelector("button.answer")).toBeNull());
+    expect(card()?.textContent).toContain("Awaiting response");
+
+    // The server records it and the answer UI closes answered: one more read, at once.
+    waiting = false;
+    closeShown(true);
+    await waitFor(() => expect(calls).toBe(before + 2));
     await waitFor(() => expect(card()?.textContent).not.toContain("Awaiting response"));
 
     // Turning live status off stops listening.
