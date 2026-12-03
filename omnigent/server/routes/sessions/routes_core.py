@@ -177,6 +177,7 @@ from omnigent.server.routes._sessions.common import (
     _DEVIN_NATIVE_WRAPPER_LABEL_VALUE,
     _EXTERNAL_CONVERSATION_ITEM_TYPE,
     _FORK_HISTORY_NATIVE_HARNESSES,
+    _TURN_LEVEL_CAP_LABEL,
     _logger,
     get_server_runner_router,
     set_server_runner_router,
@@ -303,6 +304,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_journal import titled_for_workflow_run
+from omnigent.server.session_level_cap import continuation_level_cap, refuse_capped_source
 from omnigent.server.session_orchestration import (
     require_archive_outside_source_lineage,
     require_named_source_private,
@@ -1878,6 +1880,8 @@ def register_core_routes(
                 conversation_store,
                 permission_store,
             )
+            # Before any placement check, so the refusal names the real reason.
+            refuse_capped_source(source, "start other sessions")
             if body.parent_session_id is not None:
                 raise OmnigentError(
                     "Orchestration creates independent sessions", code=ErrorCode.INVALID_INPUT
@@ -1986,6 +1990,8 @@ def register_core_routes(
                 host_id=body.host_id,
                 host_type=body.host_type,
             )
+            # A sibling joins a capped session's family at its user's own level.
+            refuse_capped_source(sibling_source, "start other sessions")
             if body.initial_items:
                 raise OmnigentError(
                     "Siblings start a fresh conversation", code=ErrorCode.INVALID_INPUT
@@ -2407,6 +2413,7 @@ def register_core_routes(
                 host_id=parsed_metadata.host_id,
                 host_type=parsed_metadata.host_type,
             )
+            refuse_capped_source(sibling_source, "start other sessions")
             if (
                 "project_id" in parsed_metadata.model_fields_set
                 and parsed_metadata.project_id != sibling_source.project_id
@@ -2463,6 +2470,8 @@ def register_core_routes(
                 conversation_store=conversation_store,
                 runner_router=runner_router,
             )
+            # Refused before the bundle is stored.
+            refuse_capped_source(parent_conv, "start other sessions")
 
         sandbox_profile = await prepare_profile(
             request,
@@ -5623,6 +5632,15 @@ def register_core_routes(
                 "Source session has no agent binding — cannot fork.",
                 code=ErrorCode.INVALID_INPUT,
             )
+        # A fork or side chat of a capped session would run at its user's own level. A
+        # continuation replaces the session, so it keeps the session's cap.
+        continuation_cap: int | None = None
+        if continue_source:
+            continuation_cap = continuation_level_cap(source)
+        else:
+            refuse_capped_source(
+                source, "start side chats" if body.side_chat else "be forked into a new session"
+            )
 
         sandbox_profile = await prepare_profile(
             request, body, user_id=user_id, inherited_session_id=source_id
@@ -5998,6 +6016,10 @@ def register_core_routes(
             if continue_source and continuation_identity_id is not None:
                 extra_labels[PROJECT_IDENTITY_LABEL_KEY] = continuation_identity_id
                 extra_labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] = "1"
+
+        # Written after the drop rules, so the continuation keeps its cap whatever they drop.
+        if continuation_cap is not None:
+            extra_labels[_TURN_LEVEL_CAP_LABEL] = str(continuation_cap)
 
         # Side chats use the source for shared-runner routing and stay hidden
         # from the sidebar while appearing in the Workspace rail.

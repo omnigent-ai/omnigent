@@ -194,6 +194,7 @@ from omnigent.server.routes._sessions.common import (
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
+    _TURN_LEVEL_CAP_LABEL,
     _intentional_stop_sessions,
     _interrupt_fenced_sessions,
     _logger,
@@ -325,6 +326,7 @@ from omnigent.server.schemas import (
     SessionEventInput,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
+from omnigent.server.session_level_cap import has_level_cap, refuse_capped_source
 from omnigent.server.session_live_state import (
     forget_live_status,
     handoff_count,
@@ -1128,6 +1130,32 @@ def register_events_routes(
 
     event_router = APIRouter(route_class=_SessionEventBodyLimitRoute)
 
+    async def _from_capped_parents_runner(
+        request: Request | _RunnerEventContext | StartupInputContext, conv: Any, body: Any
+    ) -> bool:
+        """Whether *body* is a message a runner sends a child for its parent, as
+        ``sys_session_send`` does, and the parent has a level cap.
+
+        A capped session can't create children, so this guards only a child that was
+        made some other way. It reads the parent's label, so it runs only while Factory,
+        the only creator of capped sessions, may be on.
+        """
+        factory = getattr(request.app.state, "factory", None)
+        if (
+            body.type != "message"
+            or conv.parent_conversation_id is None
+            or not isinstance(request, Request)
+            or ORCHESTRATION_SOURCE_HEADER in request.headers
+            or RUNNER_TUNNEL_TOKEN_HEADER not in request.headers
+            or factory is None
+            or not factory.may_be_enabled()
+        ):
+            return False
+        parent_labels = await asyncio.to_thread(
+            conversation_store.get_labels, conv.parent_conversation_id, (_TURN_LEVEL_CAP_LABEL,)
+        )
+        return has_level_cap(parent_labels)
+
     def _has_bound_runner_authority(
         request: Request | _RunnerEventContext | StartupInputContext, conv: Any
     ) -> bool:
@@ -1648,9 +1676,17 @@ def register_events_routes(
                 permission_store,
                 target_id=session_id,
             )
+            # The other session runs at its user's own level, so it would act on the
+            # capped session's words with more than the cap allows.
+            refuse_capped_source(source, "send messages to other sessions")
             from omnigent.server.session_orchestration import orchestration_message
 
             body = orchestration_message(source.id, body.data.get("message"))
+        elif await _from_capped_parents_runner(request, conv, body):
+            raise OmnigentError(
+                "A session with a level cap can't send messages to other sessions",
+                code=ErrorCode.FORBIDDEN,
+            )
         native_shell_authorized = False
         if (
             body.type == "message"

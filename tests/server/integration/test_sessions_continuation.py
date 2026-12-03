@@ -17,14 +17,18 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import select
 from starlette.datastructures import Headers
 
+from omnigent.db.db_models import SqlConversation, current_workspace_id
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostHelloFrame
-from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
 from omnigent.server.routes.sessions import routes_events
 from omnigent.server.schemas import SessionEventInput
@@ -843,3 +847,81 @@ async def test_continuation_keeps_the_original_sharing(
     assert (await auth_client.get(f"/v1/sessions/{new_id}", headers=stranger)).status_code == (
         expected
     )
+
+
+def _all_session_ids(db_uri: str) -> set[str]:
+    """Every stored session, side chats and children included."""
+    with get_or_create_engine(db_uri).connect() as connection:
+        return set(
+            connection.execute(
+                select(SqlConversation.id).where(
+                    SqlConversation.workspace_id == current_workspace_id()
+                )
+            ).scalars()
+        )
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+async def test_a_capped_session_continues_with_its_cap_and_is_never_forked(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    """A continuation replaces its session, so it keeps the session's level cap. A fork
+    or side chat would be a new session at the user's own level, so both are refused
+    with nothing written."""
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = await create_placed_session(client, store)
+    # Written as the server's capped create writes it.
+    store.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    before = _all_session_ids(db_uri)
+    for body in ({}, {"side_chat": True}):
+        refused = await client.post(f"/v1/sessions/{source_id}/fork", json=body)
+        assert refused.status_code == 403, refused.text
+        assert "A session with a level cap can't" in refused.text
+    assert _all_session_ids(db_uri) == before
+
+    continued = await continue_session(client, store, source_id, command)
+
+    assert continued.is_success, continued.text
+    new_id = continued.json()["session_id"]
+    assert store.get_labels(new_id, (_TURN_LEVEL_CAP_LABEL,)) == {
+        _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
+    }
+    assert live_runner.superseded == [(source_id, new_id, command)]
+    # The continuation can't be forked either.
+    refused = await client.post(f"/v1/sessions/{new_id}/fork", json={})
+    assert refused.status_code == 403, refused.text
+
+
+@pytest.mark.parametrize("cap", ["", "editor", str(LEVEL_OWNER)])
+@pytest.mark.parametrize("command", COMMANDS)
+async def test_a_session_whose_cap_cant_be_read_doesnt_continue(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    cap: str,
+) -> None:
+    """A damaged cap refuses the continuation, before the runner is told anything, so
+    the session never goes on at its user's own level."""
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = await create_placed_session(client, store)
+    store.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: cap})
+    before = _all_session_ids(db_uri)
+    posts_before = len(live_runner.posts)
+
+    refused = await continue_session(client, store, source_id, command)
+
+    assert refused.status_code == 403, refused.text
+    assert "level cap can't be read" in refused.text
+    assert _all_session_ids(db_uri) == before
+    assert live_runner.superseded == []
+    sent = live_runner.posts[posts_before:]
+    assert [body for _path, body in sent if body.get("type") == "clear"] == []
+    assert not orchestration._session_is_moving(source_id)

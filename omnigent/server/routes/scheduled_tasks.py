@@ -66,6 +66,7 @@ from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
     validate_session_model_metadata,
 )
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
     _read_state_entry,
@@ -132,6 +133,7 @@ from omnigent.server.scheduled.workflow_automations import (
     workflow_session_reuse_error,
     workflow_skill_prefix,
 )
+from omnigent.server.session_level_cap import has_level_cap, refuse_capped_source
 from omnigent.server.session_mcp_selection import (
     MAX_SESSION_MCP_SERVICES,
     SessionMcpSelection,
@@ -1178,6 +1180,35 @@ def create_scheduled_tasks_router(
                 code=ErrorCode.INVALID_INPUT,
             )
 
+    async def _require_runs_of_itself_when_capped(
+        source_id: str | None, session_mode: str | None, session_id: str | None
+    ) -> None:
+        """Let an agent's session with a level cap schedule only runs that continue it,
+        such as its own reminders.
+
+        Any other run would send its message into, or start, a session at the
+        user's own level.
+
+        :param source_id: The verified agent session the request comes from, or
+            ``None`` for a person.
+        :param session_mode: The task's session mode once the request applies.
+        :param session_id: The session the task's runs continue once it applies.
+        :raises OmnigentError: ``FORBIDDEN`` otherwise.
+        """
+        if source_id is None:
+            return
+        labels = await asyncio.to_thread(
+            conversation_store.get_labels, source_id, (_TURN_LEVEL_CAP_LABEL,)
+        )
+        if not has_level_cap(labels):
+            return
+        if session_mode == "continue" and normalize_uuid(session_id or "") == source_id:
+            return
+        raise OmnigentError(
+            "A session with a level cap can only schedule runs that continue it",
+            code=ErrorCode.FORBIDDEN,
+        )
+
     async def _require_source_session(
         source_id: str, owner: str, *, cloned_task_id: str | None = None
     ) -> tuple[Conversation, str]:
@@ -1205,6 +1236,8 @@ def create_scheduled_tasks_router(
                 "An automation can't start from a sub-agent's session or a side chat",
                 code=ErrorCode.INVALID_INPUT,
             )
+        # Every run would copy it into a session at its user's own level.
+        refuse_capped_source(conv, "be copied into an automation")
         source_of = conv.labels.get(SCHEDULED_TASK_SOURCE_LABEL_KEY)
         if source_of and (cloned_task_id is None or source_of != cloned_task_id):
             raise OmnigentError(
@@ -1658,7 +1691,7 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
-        require_agent_origin(
+        source_id = require_agent_origin(
             request,
             action=_AGENT_AUTOMATION_ACTION,
             owner=owner,
@@ -1666,6 +1699,7 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        await _require_runs_of_itself_when_capped(source_id, body.session_mode, body.session_id)
         await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
         _reject_proactive_agent(body.agent_id)
         workflow: Workflow | None = None
@@ -2449,7 +2483,7 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Update mutable fields of a task and re-sync the scheduler."""
         owner = _owner(request)
-        require_agent_origin(
+        source_id = require_agent_origin(
             request,
             action=_AGENT_AUTOMATION_ACTION,
             owner=owner,
@@ -2459,6 +2493,11 @@ def create_scheduled_tasks_router(
         )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = _require_owned(scheduled_task_id, owner_id)
+        await _require_runs_of_itself_when_capped(
+            source_id,
+            body.session_mode if "session_mode" in body.model_fields_set else stored.session_mode,
+            body.session_id if "session_id" in body.model_fields_set else stored.session_id,
+        )
         await require_automation_scope(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
         )

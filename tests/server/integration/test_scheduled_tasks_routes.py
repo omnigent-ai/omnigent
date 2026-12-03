@@ -42,6 +42,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_RE
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.routes import scheduled_tasks as scheduled_tasks_routes
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes.sessions import routes_events
 from omnigent.server.scheduled import harness_settings
 from omnigent.server.scheduled.dispatch_scheduler import (
@@ -437,6 +438,74 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
         assert updated.status_code == expected_status, updated.text
         stored = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
         assert stored.json()["state"] == ("paused" if expected_status == 200 else "active")
+
+
+@pytest.mark.parametrize("capped", [True, False], ids=["capped", "uncapped"])
+async def test_a_capped_session_schedules_only_runs_that_continue_it(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    capped: bool,
+) -> None:
+    """A capped session's agent may set its own reminders, but no run that would start
+    a session or message another one at the user's own level, and no session copies
+    it into an automation."""
+    token = "capped-automation-token"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source_id = _session_with_history(db_uri)
+    other = _owned_session(db_uri)
+    conversations.set_runner_id(source_id, token_bound_runner_id(token))
+    if capped:
+        # Written as the server's capped create writes it.
+        conversations.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    agent = {
+        **_headers(),
+        ORCHESTRATION_SOURCE_HEADER: source_id,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # A new session on every run, runs into another session, or runs from a copy.
+        for body in (
+            _create_body(),
+            _create_body(session_mode="continue", session_id=other),
+            _create_body(source_session_id=source_id),
+        ):
+            created = await client.post("/v1/scheduled-tasks", json=body, headers=agent)
+            if capped:
+                assert created.status_code == 403, created.text
+                assert "level cap" in created.text
+            else:
+                assert created.status_code == 200, created.text
+        # Its own reminders: runs that continue it.
+        own = await client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(session_mode="continue", session_id=source_id),
+            headers=agent,
+        )
+        assert own.status_code == 200, own.text
+        task_url = f"/v1/scheduled-tasks/{own.json()['id']}"
+        paused = await client.patch(task_url, json={"state": "paused"}, headers=agent)
+        assert paused.status_code == 200, paused.text
+        # An update can't send them anywhere else.
+        for change in ({"session_id": other}, {"session_mode": "new"}):
+            moved = await client.patch(task_url, json=change, headers=agent)
+            assert moved.status_code == (403 if capped else 200), moved.text
+            if not capped:
+                await client.patch(
+                    task_url,
+                    json={"session_mode": "continue", "session_id": source_id},
+                    headers=agent,
+                )
+    stored = await auth_client.get(task_url, headers=_headers())
+    assert (stored.json()["session_mode"], stored.json()["session_id"]) == ("continue", source_id)
+    # The person can't copy a capped session into an automation either.
+    copied = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(source_session_id=source_id), headers=_headers()
+    )
+    assert copied.status_code == (403 if capped else 200), copied.text
+    listed = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()
+    assert len(listed["scheduled_tasks"]) == (1 if capped else 5)
 
 
 async def test_automations_gate_is_checked_per_request(

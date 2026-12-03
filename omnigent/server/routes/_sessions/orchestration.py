@@ -434,6 +434,11 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_level_cap import (
+    continuation_level_cap,
+    refuse_capped_identity_session,
+    refuse_capped_source,
+)
 from omnigent.server.session_mcp_selection import (
     mcp_selection_for,
     session_mcp_services,
@@ -13326,12 +13331,16 @@ async def _create_session_from_existing_agent(
     :param level_cap: The most the session may ever do in its project, below
         *user_id*'s own level, such as ``LEVEL_EDIT``. Only server code passes it. It is
         written as a server-internal label when the session is stored, and nothing
-        changes that label afterwards.
+        changes that label afterwards. A continuation of a capped session (a native
+        role's ``/clear``) keeps the lower of the two caps. An identity's session
+        can't have a cap.
     :returns: The newly created session snapshot, its conversation row, and
         the request body after project defaults were applied.
     :raises OmnigentError: 404 if no agent matches ``body.agent_id``;
         403/404 if ``parent_session_id`` or session-scoped ``agent_id``
-        fails authorization.
+        fails authorization; 403 when the parent or *created_by* has a level cap,
+        or a continued session's cap can't be read; 400 for a cap other than Viewer
+        or Editor, or a cap on an identity's session.
     """
     from omnigent.server.routes._session_create_validation import (
         IdentitySessionTaken,
@@ -13353,6 +13362,16 @@ async def _create_session_from_existing_agent(
             permission_store=getattr(request.app.state, "permission_store", None),
         )
 
+    if level_cap is not None:
+        from omnigent.factory.notifications import LEVEL_CAPS
+
+        if level_cap not in LEVEL_CAPS:
+            raise OmnigentError(
+                "A session can be capped only at Viewer or Editor", code=ErrorCode.INVALID_INPUT
+            )
+        refuse_capped_identity_session(getattr(body, "project_identity_id", None))
+    # A capped session's workers would run at its user's own level.
+    refuse_capped_source(created_by, "start other sessions")
     continuation = await authorize_role_continuation(
         request,
         body,
@@ -13361,6 +13380,8 @@ async def _create_session_from_existing_agent(
         permission_store=permission_store,
     )
     if continuation is not None:
+        # A continuation replaces its source, so it keeps the source's cap.
+        level_cap = continuation_level_cap(continuation, level_cap)
         continuation_harness = await asyncio.to_thread(
             _resolve_harness, continuation, agent_store=agent_store, agent_cache=agent_cache
         )
@@ -13415,6 +13436,9 @@ async def _create_session_from_existing_agent(
                 raise OmnigentError(
                     "Role continuation source is no longer active", code=ErrorCode.CONFLICT
                 )
+    if level_cap is not None:
+        # Also an identity that a capped continuation would take over.
+        refuse_capped_identity_session(project_identity_id)
     # Set when another start of the same identity bound its session first.
     taken_by: str | None = None
     if (
@@ -13441,13 +13465,6 @@ async def _create_session_from_existing_agent(
     _reject_reserved_cost_control_label_seed(body.labels)
     _reject_server_reserved_label_seed(body.labels, at_creation=True)
     _scope_muted_label_seed(body.labels, user_id)
-    if level_cap is not None:
-        from omnigent.factory.notifications import LEVEL_CAPS
-
-        if level_cap not in LEVEL_CAPS:
-            raise OmnigentError(
-                "A session can be capped only at Viewer or Editor", code=ErrorCode.INVALID_INPUT
-            )
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
     apply_browser_agent_tools_creation_labels(body.labels, request.headers)
@@ -13560,6 +13577,8 @@ async def _create_session_from_existing_agent(
         if body.parent_session_id is not None
         else None
     )
+    # A capped session's children and sub-agents would run at its user's own level.
+    refuse_capped_source(_parent_for_routing, "start other sessions")
     approval_required = project_identity_id is not None or any(
         session is not None and role_requires_approval(session.labels)
         for session in (_parent_for_routing, created_by, continuation)
