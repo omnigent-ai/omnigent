@@ -56,6 +56,8 @@ interface ShareChange {
   fromForm: boolean;
   /** A listed person's current level. */
   current?: FactoryShareLevel;
+  /** Set when the change asks first: whether the caller's id was unknown then. */
+  unknownCaller?: boolean;
 }
 
 /** A route this server lacks answers without an error code; Factory refusals carry one. */
@@ -151,9 +153,8 @@ export function FactoryShareDialog({
   // while the caller's id is unknown, any change may be theirs.
   const mayBeCaller = ({ userId, fromForm, current }: ShareChange) => {
     if (owner) return false;
-    // The caller manages this project, so a listed Viewer or Editor isn't them.
-    if (current !== undefined && current !== "manager") return false;
-    if (viewerId === null) return true;
+    // The unknown caller manages this project, so a listed Viewer or Editor isn't them.
+    if (viewerId === null) return current === undefined || current === "manager";
     return fromForm ? userId.toLowerCase() === viewerId.toLowerCase() : userId === viewerId;
   };
   const refreshShares = () =>
@@ -200,7 +201,7 @@ export function FactoryShareDialog({
     setError(null);
     const caller = level !== "manager" && mayBeCaller(change);
     if (caller && !confirmed) {
-      setSelfChange(change);
+      setSelfChange({ ...change, unknownCaller: viewerId === null });
       return;
     }
     if (level === null) {
@@ -294,7 +295,6 @@ export function FactoryShareDialog({
         {selfChange && (
           <SelfChangeAlert
             change={selfChange}
-            identityKnown={viewerId !== null}
             busy={busy}
             onConfirm={() => apply(selfChange, true)}
             onCancel={() => setSelfChange(null)}
@@ -418,14 +418,11 @@ function listErrorMessage(shares: {
 /** Asks before a change that may end the caller's own Manager access. */
 function SelfChangeAlert({
   change,
-  identityKnown,
   busy,
   onConfirm,
   onCancel,
 }: {
   change: ShareChange;
-  /** Whether the caller's id is known, so the change is known to be theirs. */
-  identityKnown: boolean;
   busy: boolean;
   onConfirm: () => void;
   onCancel: () => void;
@@ -436,7 +433,7 @@ function SelfChangeAlert({
     ? "You won’t be able to open this project again unless someone shares it with you."
     : "You won’t be able to manage its team or who has access unless someone makes you a Manager again.";
   let confirm = removing ? "Remove my access" : "Give up Manager";
-  if (!identityKnown) {
+  if (change.unknownCaller) {
     title = "Is this your own access?";
     detail =
       "Omnigent couldn’t confirm who you’re signed in as. If this is your own access, you’ll stop managing this project’s team and who has access.";

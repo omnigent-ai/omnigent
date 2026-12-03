@@ -350,6 +350,19 @@ describe("Factory project sharing", () => {
     expect(writes(recorded).map((call) => call.method)).toEqual(["PUT", "DELETE"]);
   });
 
+  it("asks before removing the caller's own row even when it's listed below Manager", async () => {
+    // A list read before the caller was made Manager again can still show them as Viewer.
+    signedIn.id = BOB;
+    const recorded = serve([share(BOB, "viewer")]);
+    renderShare({ owner: false });
+    const dialog = await openShare();
+    fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${BOB}` }));
+    expect(await within(dialog).findByRole("alertdialog")).toHaveTextContent(
+      "Remove your own access?",
+    );
+    expect(writes(recorded)).toEqual([]);
+  });
+
   it("asks before any Manager's removal while the caller's id is unknown", async () => {
     const recorded = serve([share(BOB, "manager"), share(CAROL, "viewer")]);
     const invalidate = renderShare({ owner: false });
