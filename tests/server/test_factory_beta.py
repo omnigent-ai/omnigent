@@ -8,6 +8,7 @@ import contextlib
 import itertools
 import logging
 import re
+import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -21,9 +22,15 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 import omnigent
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import hooks, kinds, routes, tools, workers
+from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
-from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
+from omnigent.factory.beta.store import (
+    BetaCapError,
+    BetaRateLimitError,
+    BetaStoreError,
+    day_of,
+)
 from omnigent.factory.beta.tools import BetaTool, BetaToolCall, BetaToolProvider
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
@@ -241,10 +248,36 @@ def test_beta_routes_stay_out_of_the_public_api_reference(
         assert {route.path for route in mounted} >= {
             "/v1/projects/{project_id}/beta-sample",
             "/v1/projects/{project_id}/beta-sample/{key}",
+            "/v1/projects/{project_id}/factory/beta/spend",
         }
-        assert not any("beta-sample" in path for path in app.openapi()["paths"])
+        assert not {route.path for route in mounted} & app.openapi()["paths"].keys()
     finally:
         app.state.factory.close()
+
+
+@pytest.mark.asyncio
+async def test_the_spend_route_needs_read_access_and_returns_integer_micros(
+    make: Any, db_uri: str
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    url = f"/v1/projects/{project}/factory/beta/spend"
+    bob = {"X-Forwarded-Email": BOB}
+    assert (await client.get(url, headers=bob)).status_code == 404
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    key = total_key(day_of(time.time()), "root")
+    app.state.factory.beta.add_to_totals(project, "cost_day", {key: 123}, field="micros")
+    response = await client.get(url, headers=bob)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total_micros"] == 123 and type(body["total_micros"]) is int
+    assert len(body["by_day"]) == 30 and body["by_day"][-1]["micros"] == 123
+    assert body["unit"] == "micro_usd" and body["approximate"] is True
+    assert body["approximation_reasons"] == ["lossy_collection"]
+    assert (await client.get(url, params={"days": 400})).status_code == 200
+    for days in (0, -1, 401):
+        assert (await client.get(url, params={"days": days})).status_code == 400
 
 
 # ── Tools ──────────────────────────────────────────────────────────────────

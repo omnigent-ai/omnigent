@@ -106,6 +106,18 @@ def test_documents_replace_by_key_and_list_in_key_order(
         "a:1",
         "a:2",
     ]
+    # A range runs from the first key that starts with one prefix through the last key
+    # that starts with another, and either end may be left open.
+    ranged = store.list_docs(project, "note", first_prefix="a:2", last_prefix="b")
+    assert [doc.key for doc in ranged.items] == ["a:2", "b"]
+    assert [doc.key for doc in store.list_docs(project, "note", first_prefix="b").items] == [
+        "b",
+        "c",
+    ]
+    assert [doc.key for doc in store.list_docs(project, "note", last_prefix="a").items] == [
+        "a:1",
+        "a:2",
+    ]
     store.put_doc(project, "seen", "x", {"v": 1})
     seen = store.get_doc(project, "seen", "x")
     assert seen is not None and seen.expires_day == day_of(clock.now) + 30
@@ -469,8 +481,9 @@ def test_every_kind_refuses_free_text_keys_on_writes_and_reads(
             assert text not in str(refused.value)
         assert store.put_doc(scope, name, kind.key.example(), {"v": 1}) is True
         assert store.get_doc(scope, name, kind.key.example()) is not None
-    with pytest.raises(BetaStoreError, match="prefix"):
-        store.list_docs(project, "note", prefix="Q4 revenue")
+    for bound in ("prefix", "first_prefix", "last_prefix"):
+        with pytest.raises(BetaStoreError, match="prefix"):
+            store.list_docs(project, "note", **{bound: "Q4 revenue"})
 
 
 def test_refusals_name_their_limit_and_when_to_retry(
@@ -682,6 +695,12 @@ def test_reads_skip_payloads_they_cannot_open(
         [],
         [{"v": 1, "n": 1}],
     ]
+    # Each page counts the rows it left out, so a caller can say that it did.
+    assert store.list_docs(project, "note", limit=len(docs)).unreadable == len(docs)
+    first_events = store.read_events(
+        project, "usage", first_day=day, last_day=day, limit=len(payloads)
+    )
+    assert first_events.unreadable == len(payloads)
     logged = "\n".join(record.getMessage() for record in caplog.records)
     for error in (
         "BetaStoreError",
@@ -848,12 +867,15 @@ def test_every_scan_is_limited(
     store.get_doc(project, "note", "warm-up")
     with recorded_statements(engines=[store._engine]) as statements:
         store.list_docs(project, "note", prefix="a")
+        store.list_docs(project, "note", first_prefix="a", last_prefix="b")
         store.read_events(project, "usage", first_day=day, last_day=day)
     selects = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
-    hinted = store._engine.dialect.name != "mysql" or all(
-        "MAX_EXECUTION_TIME" in statement for statement in selects
-    )
-    assert len(selects) == 2 and hinted
+    mysql = store._engine.dialect.name == "mysql"
+    hinted = not mysql or all("MAX_EXECUTION_TIME" in statement for statement in selects)
+    assert len(selects) == 3 and hinted
+    # MySQL reads documents in key order along the primary key, never through the index
+    # by age.
+    assert not mysql or all("FORCE INDEX (PRIMARY)" in statement for statement in selects[:2])
     assert all("LIMIT" in statement.upper() for statement in selects)
 
 

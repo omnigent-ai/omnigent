@@ -6,10 +6,12 @@ mounted, if some feature listed one; no flag is read then. Each event instead pa
 the beta tier's scoped gate (:meth:`~omnigent.factory.runtime.FactoryRuntime.beta_open`
 for its project: the owner's ``factory`` flag, which holds the kill switch, beta
 storage's readiness and the project's opt-in) and is skipped while it's closed.
-Callbacks run off the request path. Turn ends can repeat and events can be dropped,
-so callbacks must be idempotent: key what they write by the event, never count it
-twice. A store refusal (a cap, a rate limit, an oversized value) is logged, counted
-in :data:`REFUSED` and dropped; nothing here fails the session.
+Callbacks run off the request path, and events can be dropped. Turn ends can repeat,
+so turn-end callbacks must be idempotent: key what they write by the event, never
+count it twice. Each cost delta arrives at most once, and the cost callback adds it
+to an approximate daily total (see :mod:`omnigent.factory.beta.cost`). A store
+refusal (a cap, a rate limit, an oversized value) is logged, counted in
+:data:`REFUSED` and dropped; nothing here fails the session.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from collections import Counter
 from collections.abc import Callable
 from typing import TYPE_CHECKING, TypeVar
 
+from omnigent.factory.beta.cost import record
 from omnigent.factory.beta.store import BetaStoreError
 
 if TYPE_CHECKING:
@@ -32,11 +35,17 @@ _EventT = TypeVar("_EventT", "SessionCostDelta", "SessionTurnEnd")
 #: Callbacks for a turn's end in a Factory session, called with the runtime.
 TURN_END: list[Callable[[FactoryRuntime, SessionTurnEnd], None]] = []
 #: Callbacks for a priced turn in a Factory session, called with the runtime.
-COST_DELTA: list[Callable[[FactoryRuntime, SessionCostDelta], None]] = []
+COST_DELTA: list[Callable[[FactoryRuntime, SessionCostDelta], None]] = [record]
 
 #: Store refusals the callbacks dropped, by refusal (``BetaCapError``, ...).
 REFUSED: Counter[str] = Counter()
 _lock = threading.Lock()
+
+
+def count_refused(refusal: str, count: int = 1) -> None:
+    """Add *count* dropped store refusals of the kind *refusal* to :data:`REFUSED`."""
+    with _lock:
+        REFUSED[refusal] += count
 
 
 def _always() -> bool:
@@ -74,8 +83,7 @@ def _dispatcher(
             try:
                 callback(runtime, event)
             except BetaStoreError as exc:
-                with _lock:
-                    REFUSED[type(exc).__name__] += 1
+                count_refused(type(exc).__name__)
                 _logger.warning(
                     "A beta session hook's write was refused and dropped (%s): %s",
                     type(exc).__name__,

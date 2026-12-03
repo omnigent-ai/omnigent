@@ -26,7 +26,7 @@ DOC_KINDS = {
     "slack_msg": (107, 20000, "id:slack_ts", "project", 2.0, 20, 30),
     "mandate_proposal": (108, 50, "id", "project", 2.0, 20, None),
     "memory": (110, 1000, "hash", "project", 2.0, 20, None),
-    "cost_day": (111, 20000, "revision:session_id", "project", 2.0, 20, 400),
+    "cost_day": (111, 20000, "day:session_id", "project", 2.0, 20, 400),
     "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None),
     "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None),
 }
@@ -36,9 +36,10 @@ RESERVED_DOC_CODES = {105: "slack_binding", 109: "attention", 114: "slack_channe
 # Fields: code, ttl_days, day_cap, rows_per_second, burst.
 EVENT_STREAMS = {
     "usage": (100, 30, 50000, 5.0, 50),
-    "cost": (101, 30, 50000, 5.0, 50),
     "slack_audit": (102, 90, 50000, 5.0, 50),
 }
+# Stream codes of removed streams, so no other stream may take them.
+RESERVED_STREAM_CODES = {101: "cost"}
 # Fields: code, max_attempts, lease_seconds, backoff_seconds, writes_per_second, burst.
 QUEUES = {"slack_out": (100, 5, 60, 30, 2.0, 20)}
 
@@ -78,6 +79,9 @@ def test_codes_are_unique_per_table_and_clear_of_the_store_s_own() -> None:
     reserved = {kinds.COUNTER_KIND_CODE, kinds.DEAD_LETTER_KIND_CODE, kinds.LEASE_QUEUE_CODE}
     assert max(reserved) < kinds.FEATURE_CODE_MIN
     assert not {kind.code for kind in kinds.DOC_KINDS.values()} & RESERVED_DOC_CODES.keys()
+    assert not {stream.code for stream in kinds.EVENT_STREAMS.values()} & (
+        RESERVED_STREAM_CODES.keys()
+    )
 
 
 @pytest.mark.parametrize("name", list(kinds.DOC_KINDS))
@@ -99,6 +103,10 @@ def test_key_formats_combine_parts_and_alternatives() -> None:
     # A session id's public form passes as a token, whatever system issued it.
     session = kinds.key_format(kinds.SESSION_ID)
     assert all(session.matches(sid) for sid in ("conv_0e5d2c9a", "8123456789012345678"))
+    # A day always has six digits, so days of different lengths still sort in order.
+    day = kinds.key_format(kinds.DAY, kinds.SESSION_ID)
+    assert day.matches("009999:root") and day.matches("010000:root")
+    assert not any(day.matches(key) for key in ("9999:root", "1234567:root", "020790"))
 
 
 def test_a_workspace_kind_needs_a_ttl() -> None:
