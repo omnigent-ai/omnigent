@@ -84,6 +84,10 @@ from omnigent.harness_plugins import (
 from omnigent.host.launch_audit import request_client_audit_attributes
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
+from omnigent.runner.chrome_browser_profile import (
+    ChromeBrowserProfileSetup,
+    configured_profile_setup,
+)
 from omnigent.runtime import (
     get_terminal_registry,
     pending_elicitations,
@@ -2025,6 +2029,7 @@ def create_app(
     space_store: SpaceStore | None = None,
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
+    chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2080,6 +2085,10 @@ def create_app(
         ``app.state`` when set, else ``sharing_mode``). Read-only modes cap project
         levels too, unless a deployment sets ``factory_cap_project_levels`` on
         ``app.state`` to ``False``, read on each call.
+    :param chrome_browser_profile_setup: Which pages mean a host's Chrome profile
+        needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
+        feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
+        (JSON); unset or invalid turns profile setup off.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -6101,6 +6110,11 @@ def create_app(
                 on_host_update=_on_hosts_changed,
                 harness_install=app.state.harness_install,
                 sandbox_config=sandbox_config,
+                chrome_profile_setup=(
+                    (chrome_browser_profile_setup or configured_profile_setup())
+                    if resolved_feature_flags.enabled(Feature.CHROME_BROWSER)
+                    else None
+                ),
             ),
             prefix="/v1",
             tags=["hosts"],

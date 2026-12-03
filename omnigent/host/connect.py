@@ -76,6 +76,7 @@ from omnigent.host.frames import (
     RUNNER_LOG_TAIL_HEADING,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeProfileSetupSettingsFrame,
     HostCloneRepositoryFrame,
     HostConnectionErrorFrame,
     HostCreateDirFrame,
@@ -204,6 +205,7 @@ from omnigent.process_logging import (
     should_log_to_stderr,
 )
 from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
+from omnigent.runner.chrome_browser_profile import CHROME_BROWSER_PROFILE_SETUP_ENV
 from omnigent.runner.identity import (
     RUNNER_AUTH_REJECTED_EXIT_CODE,
     RUNNER_CONNECT_MARKER_ENV_VAR,
@@ -881,6 +883,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Path of the host-owned Chrome's state file, where runners record
         # which session owns which tab.
         "OMNIGENT_CHROME_BROWSER_STATE_FILE",
+        # Which pages mean the Chrome profile needs a managed sign-in (JSON, no
+        # secrets); a self-hosted fallback when the server sends no setting.
+        "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP",
     }
     # Windows system / profile constants (SYSTEMROOT is mandatory for Winsock,
     # USERPROFILE for Path.home(), etc.); a no-op on POSIX. See _platform.
@@ -1368,6 +1373,9 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        # The server's Chrome browser profile setup (JSON) for this connection;
+        # it replaces the host's own environment value for new runners.
+        self._chrome_profile_setup_json: str | None = None
         from omnigent.onboarding.provider_config import load_config
 
         host_config = load_config().get("host", {})
@@ -2252,6 +2260,8 @@ class HostProcess:
             inference_config=frame.inference_config,
             session_env=session_env,
         )
+        if self._chrome_profile_setup_json is not None:
+            env[CHROME_BROWSER_PROFILE_SETUP_ENV] = self._chrome_profile_setup_json
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
@@ -5935,6 +5945,8 @@ class HostProcess:
                 _tel_install_id = _get_install_id()
         except Exception:  # noqa: BLE001
             pass
+        # A server that no longer sends the setting must not inherit the last one's.
+        self._chrome_profile_setup_json = None
         hello = HostHelloFrame(
             version=VERSION,
             frame_protocol_version=1,
@@ -6325,6 +6337,8 @@ class HostProcess:
                 ws,
                 self._encode_frame(await self._handle_probe_harness_accounts(frame)),
             )
+        elif isinstance(frame, HostChromeProfileSetupSettingsFrame):
+            self._chrome_profile_setup_json = json.dumps(frame.profile_setup)
         elif isinstance(frame, HostRefreshHarnessesFrame):
             refresh_result = await self._handle_refresh_harnesses(frame)
             if refresh_result.status == "ok":

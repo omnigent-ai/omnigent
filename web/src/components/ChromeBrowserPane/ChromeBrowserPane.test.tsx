@@ -238,6 +238,42 @@ describe("ChromeBrowserPane", () => {
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
 
+  it("shows that the browser needs signing in, without a setup action", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    await act(async () => {
+      socket().receiveJson({ type: "profile", status: "needs_setup" });
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "This browser needs to be signed in to open this page.",
+    );
+    expect(screen.queryByRole("button", { name: /set up/i })).toBeNull();
+
+    await act(async () => {
+      socket().receiveJson({ type: "profile", status: "ready" });
+    });
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("shows the host's message while setup runs", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    await act(async () => {
+      socket().receiveJson({
+        type: "profile",
+        status: "setting_up",
+        message: "Finish signing in in the Chrome window on test-laptop.",
+      });
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Finish signing in in the Chrome window on test-laptop.",
+    );
+  });
+
   it("holds no connection while it is off screen", () => {
     render(<ChromeBrowserPane conversationId="conv_1" active={false} />);
     expect(FakeWebSocket.instances).toHaveLength(0);
