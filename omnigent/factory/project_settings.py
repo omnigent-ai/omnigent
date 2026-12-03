@@ -56,6 +56,7 @@ from omnigent.factory.identity_store import (
     insert_lead_if_missing,
     retired_identities,
 )
+from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.stages import (
     REVIEW_STAGE_SETTING,
     STAGE_EDIT_TICKET_MAX,
@@ -311,10 +312,17 @@ class SqlAlchemyFactorySettingsStore:
     """Reads and writes ``projects.config.factory`` on the shared Omnigent database.
 
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
+    :param session_ids: How the deployment's session ids are stored, for the events
+        a stage edit records.
     """
 
-    def __init__(self, storage_location: str) -> None:
-        self._identities = SqlAlchemyProjectIdentityStore(storage_location)
+    def __init__(
+        self, storage_location: str, *, session_ids: SessionIdCodec = UUID_SESSION_IDS
+    ) -> None:
+        self._session_ids = session_ids
+        self._identities = SqlAlchemyProjectIdentityStore(
+            storage_location, session_ids=session_ids
+        )
         self._session = make_named_managed_session_maker(
             get_or_create_engine(storage_location),
             query_name_prefix="omnigent.factory.project_settings",
@@ -588,6 +596,7 @@ class SqlAlchemyFactorySettingsStore:
                         "reason": "stage_removed",
                     },
                     actor=actor,
+                    session_ids=self._session_ids,
                 )
             settings[STAGES_SETTING] = change.stages.document()
             config[FACTORY_CONFIG_KEY] = settings

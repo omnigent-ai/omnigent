@@ -35,6 +35,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.ticket_store import DELETE_BATCH, Page, parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
@@ -124,7 +125,7 @@ def _stored_overrides(stored: str | None) -> dict[str, Any]:
     return overrides if isinstance(overrides, dict) else {}
 
 
-def _identity(row: SqlProjectIdentity) -> ProjectIdentity:
+def _identity(row: SqlProjectIdentity, session_ids: SessionIdCodec) -> ProjectIdentity:
     overrides = _stored_overrides(row.session_overrides)
     legacy_agent = overrides.get("agent_id")
     agent_id = row.agent_id or (parse_id(legacy_agent) if isinstance(legacy_agent, str) else None)
@@ -135,8 +136,8 @@ def _identity(row: SqlProjectIdentity) -> ProjectIdentity:
         agent_id=agent_id,
         instructions=row.instructions,
         session_overrides=overrides,
-        active_session_id=row.active_session_id,
-        created_by_session_id=row.created_by_session_id,
+        active_session_id=public_session_id(session_ids, row.active_session_id),
+        created_by_session_id=public_session_id(session_ids, row.created_by_session_id),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -419,9 +420,13 @@ class SqlAlchemyProjectIdentityStore:
     """Project identities on the shared Omnigent database.
 
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
+    :param session_ids: How the deployment's session ids are stored.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(
+        self, storage_location: str, *, session_ids: SessionIdCodec = UUID_SESSION_IDS
+    ) -> None:
+        self._session_ids = session_ids
         self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.factory.identity_store"
@@ -460,7 +465,7 @@ class SqlAlchemyProjectIdentityStore:
                     "Turn Factory on for the project first; that creates its Lead.",
                     code=ErrorCode.CONFLICT,
                 )
-            return _identity(lead)
+            return _identity(lead, self._session_ids)
 
         return run_write_transaction(self._session_immediate, "get_project_lead", write)
 
@@ -490,7 +495,7 @@ class SqlAlchemyProjectIdentityStore:
         agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
         stored_overrides = _overrides(session_overrides or {})
         stored_agent = _agent_reference(None if agent_id is UNCHANGED_AGENT else agent_id)
-        creator = parse_id(created_by_session_id)
+        creator = self._session_ids.to_stored(created_by_session_id)
         if created_by_session_id and creator is None:
             raise _invalid("created_by_session_id is not a session id")
 
@@ -530,7 +535,7 @@ class SqlAlchemyProjectIdentityStore:
             )
             session.add(row)
             session.flush()
-            return _identity(row)
+            return _identity(row, self._session_ids)
 
         return _sized(
             lambda: run_write_transaction(
@@ -558,7 +563,7 @@ class SqlAlchemyProjectIdentityStore:
             return None
         with self._session("select_project_identity") as session:
             row = session.get(SqlProjectIdentity, key)
-            return _identity(row) if row is not None else None
+            return _identity(row, self._session_ids) if row is not None else None
 
     def list_identities(
         self, project_id: str, *, after: str | None = None, limit: int = 50
@@ -595,7 +600,7 @@ class SqlAlchemyProjectIdentityStore:
             rows = list(session.execute(stmt).scalars())
         page = rows[:limit]
         cursor = f"{page[-1].created_at}:{page[-1].id}" if len(rows) > limit else None
-        return Page([_identity(row) for row in page], cursor)
+        return Page([_identity(row, self._session_ids) for row in page], cursor)
 
     def update_identity(
         self,
@@ -659,7 +664,7 @@ class SqlAlchemyProjectIdentityStore:
             if stored_instructions is not None and stored_instructions != row.instructions:
                 row.instructions = stored_instructions
             # Canonicalize old rows even when this edit only changes ordinary metadata.
-            previous = _identity(row)
+            previous = _identity(row, self._session_ids)
             row.agent_id = previous.agent_id
             if "agent_id" in previous.session_overrides:
                 remaining = dict(previous.session_overrides)
@@ -679,7 +684,7 @@ class SqlAlchemyProjectIdentityStore:
                 row.session_overrides = stored_overrides
             row.updated_at = now_epoch()
             session.flush()
-            return _identity(row)
+            return _identity(row, self._session_ids)
 
         return _sized(
             lambda: run_write_transaction(
@@ -703,15 +708,23 @@ class SqlAlchemyProjectIdentityStore:
             identity, or when another session was bound since.
         """
         key = self._key(project_id, identity_id)
-        active = parse_id(session_id)
+        active = self._session_ids.to_stored(session_id)
         if key is None or (session_id is not None and active is None):
             return False
+
+        stored_expected = expected
+        if expected is not _ANY_SESSION and expected is not None:
+            if not isinstance(expected, str):
+                return False
+            stored_expected = self._session_ids.to_stored(expected)
+            if stored_expected is None:
+                return False
 
         def write(session: Session) -> bool:
             row = session.get(SqlProjectIdentity, key, with_for_update=True)
             if row is None:
                 return False
-            if expected is not _ANY_SESSION and row.active_session_id != expected:
+            if expected is not _ANY_SESSION and row.active_session_id != stored_expected:
                 return row.active_session_id == active
             row.active_session_id = active
             return True
