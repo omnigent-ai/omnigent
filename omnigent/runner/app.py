@@ -77,7 +77,11 @@ from omnigent.harness_plugins import (
 )
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.llms.errors import detect_request_size_overflow
-from omnigent.native.failure_telemetry import failure_log_attributes, normalize_failure_context
+from omnigent.native.failure_telemetry import (
+    failure_log_attributes,
+    normalize_failure_context,
+    terminal_failure_context,
+)
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
@@ -2415,6 +2419,22 @@ def create_runner_app(
             error["cause"] = diagnosis.cause
             if diagnosis.remediation:
                 error["remediation"] = diagnosis.remediation
+        try:
+            context = terminal_failure_context(
+                {
+                    "terminal_failure_context_version": 1,
+                    "terminal_failure_provenance": "required_terminal_exit_event",
+                    "terminal_failure_raw_exit_status": event.exit_status,
+                    "terminal_failure_instance_id": event.terminal_instance_id,
+                    "terminal_failure_launch_id": event.lifecycle_context.get(
+                        "terminal_launch_id"
+                    ),
+                }
+            )
+        except Exception:  # noqa: BLE001 - optional evidence cannot replace the exit failure.
+            context = {}
+        if context:
+            error["failure_context"] = dict(context)
         return error
 
     def _live_terminal_pane_snapshot(conv_id: str) -> str | None:
@@ -2652,14 +2672,18 @@ def create_runner_app(
             error.get("message"),
             extra=exit_log,
         )
-        _publish_event(
-            event.session_id,
-            {
-                "type": "session.status",
-                "status": "failed",
-                "error": error,
-            },
-        )
+        status_event: dict[str, Any] = {
+            "type": "session.status",
+            "status": "failed",
+            "error": error,
+        }
+        try:
+            context = terminal_failure_context(error.get("failure_context"))
+        except Exception:  # noqa: BLE001 - keep the original failure if evidence is unavailable.
+            context = {}
+        if context:
+            status_event["failure_context"] = dict(context)
+        _publish_event(event.session_id, status_event)
         # The turn is over (its terminal exited), so drop any interrupt still
         # pending for it — otherwise its stale grace timer, or a reused child's
         # next idle consuming that pending record, could mis-settle a later
@@ -4534,6 +4558,13 @@ def create_runner_app(
             event["response_id"] = response_id
         if status == "failed":
             source = source_error if source_error is not None else (error or {})
+            if (error or {}).get("code") == "required_terminal_exited":
+                try:
+                    context = terminal_failure_context(source.get("failure_context"))
+                except Exception:  # noqa: BLE001 - diagnostics must not replace a failed status.
+                    context = {}
+                if context:
+                    event["failure_context"] = dict(context)
             dimensions: dict[str, str] = {}
             for key in ("code", "type", "status"):
                 value = source.get(key)
