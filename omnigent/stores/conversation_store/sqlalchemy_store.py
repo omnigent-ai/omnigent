@@ -53,6 +53,10 @@ from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
 from omnigent.db.db_models import (
     LABEL_VALUE_MAX_LEN,
+    SqlA2uiAction,
+    SqlA2uiSessionHead,
+    SqlA2uiSurface,
+    SqlA2uiWaiter,
     SqlAgent,
     SqlComment,
     SqlConversation,
@@ -254,6 +258,8 @@ _LABEL_KEY_BATCH_SIZE = 500
 # Remembered external ids checked per call. An id past the bound is not reported present,
 # so its session is read again, which is safe.
 _MAX_EXTERNAL_ID_PROBES = 200
+# Rows of one A2UI table a session-delete transaction removes at most.
+_DELETE_A2UI_BATCH_SIZE = 200
 _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
@@ -327,6 +333,50 @@ _SEARCH_MAX_CANDIDATES = 2_000
 # Escapes LIKE wildcards in a search query. ``/``, as SQLAlchemy's own
 # ``autoescape`` uses, sidesteps MySQL's backslash handling in string literals.
 _LIKE_ESCAPE = "/"
+
+
+def _delete_a2ui_rows_batch(
+    session: Session,
+    model: type[SqlA2uiSurface | SqlA2uiWaiter | SqlA2uiAction],
+    key: QueryableAttribute[str],
+    conversation_ids: tuple[str, ...],
+) -> int:
+    """Delete up to :data:`_DELETE_A2UI_BATCH_SIZE` of the sessions' rows from one A2UI table.
+
+    The batch's primary keys are read in key order and deleted by key, so the
+    delete touches only the rows it read.
+
+    :param key: The table's primary key column after ``conversation_id``.
+    :returns: How many were deleted; fewer than a batch means none are left.
+    """
+    keys: list[tuple[str, str]] = []
+    for conversation_id in sorted(set(conversation_ids)):
+        if len(keys) == _DELETE_A2UI_BATCH_SIZE:
+            break
+        keys.extend(
+            (conversation_id, row_key)
+            for row_key in session.scalars(
+                select(key)
+                .where(
+                    model.workspace_id == current_workspace_id(),
+                    model.conversation_id == conversation_id,
+                )
+                .order_by(key)
+                .limit(_DELETE_A2UI_BATCH_SIZE - len(keys))
+                # Its secondary indexes share the leading columns; MySQL can pick one and sort.
+                .with_hint(model, "FORCE INDEX (PRIMARY)", "mysql")
+            )
+        )
+    if keys:
+        session.execute(
+            delete(model)
+            .where(
+                model.workspace_id == current_workspace_id(),
+                tuple_(model.conversation_id, key).in_(keys),
+            )
+            .execution_options(synchronize_session=False)
+        )
+    return len(keys)
 
 
 def _binary_id_hex(value: bytes | memoryview | str) -> str:
@@ -10259,7 +10309,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         all direct/indirect children), then deletes their items, labels,
         comments, policies, and session-permission rows before deleting
         the conversation rows themselves (children before parent), and
-        finally their journals.
+        finally their A2UI rows and journals.
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
@@ -10510,6 +10560,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 cleanup_metadata(
                     subtree_ids, retained_tasks, deleted_labels, deleted_conversations
                 )
+                self._delete_a2ui_rows(subtree_ids)
                 self._delete_session_journals(subtree_ids)
             except SQLAlchemyError:
                 _logger.exception(
@@ -10538,6 +10589,42 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         return True
+
+    def _delete_a2ui_rows(self, conversation_ids: list[str]) -> None:
+        """Delete the sessions' A2UI surfaces, waiters, actions and heads, a batch per transaction.
+
+        Surfaces go first, so an action racing the deletion finds its surface gone;
+        the head rows, the sessions' write locks, go last.
+        """
+        tables = (
+            (SqlA2uiSurface, SqlA2uiSurface.instance_id),
+            (SqlA2uiWaiter, SqlA2uiWaiter.waiter_id),
+            (SqlA2uiAction, SqlA2uiAction.action_id),
+        )
+        for batch_ids in batched(conversation_ids, _DELETE_METADATA_BATCH_SIZE):
+            for model, key in tables:
+                while (
+                    run_write_transaction(
+                        self._session_immediate,
+                        "delete_session_a2ui_rows",
+                        lambda session, model=model, key=key, batch=batch_ids: (
+                            _delete_a2ui_rows_batch(session, model, key, batch)
+                        ),
+                    )
+                    == _DELETE_A2UI_BATCH_SIZE
+                ):
+                    pass
+            # One head row per session, so the batch of sessions bounds this delete.
+            run_write_transaction(
+                self._session_immediate,
+                "delete_session_a2ui_heads",
+                lambda session, batch=batch_ids: session.execute(
+                    delete(SqlA2uiSessionHead).where(
+                        SqlA2uiSessionHead.workspace_id == current_workspace_id(),
+                        SqlA2uiSessionHead.conversation_id.in_(batch),
+                    )
+                ),
+            )
 
     def _delete_session_journals(self, conversation_ids: list[str]) -> None:
         """Delete journals in bounded transactions.
