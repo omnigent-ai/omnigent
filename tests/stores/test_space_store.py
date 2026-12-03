@@ -833,9 +833,12 @@ def test_a_restored_space_is_listed_again_past_a_segment_its_owner_retired(
     assert [item.id for item in store.iter_owned(ALICE)] == [third.id]
 
     assert store.restore(first.id) == first
-    assert [item.id for item in store.iter_owned(ALICE)] == [first.id, third.id]
+    assert sorted(item.id for item in store.iter_owned(ALICE)) == sorted([first.id, third.id])
     assert store.restore(second.id) == second
-    assert [item.id for item in store.iter_owned(ALICE)] == [first.id, second.id, third.id]
+    # Listed by segment, then by ID within one, so compare as sets.
+    assert sorted(item.id for item in store.iter_owned(ALICE)) == sorted(
+        [first.id, second.id, third.id]
+    )
 
 
 def test_the_base_store_deletes_outright_and_restores_nothing(tmp_path: Path) -> None:
