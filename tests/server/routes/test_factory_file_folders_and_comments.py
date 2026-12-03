@@ -122,16 +122,13 @@ async def test_files_keep_a_folder_in_their_metadata_and_list_by_it(
     )
     assert [item["path"] for item in first["data"] + rest["data"]] == paths
 
-    for bad in ("../x", "a/" * file_folders.FOLDER_MAX_DEPTH + "z", "x" * 81, "a\x00b"):
-        response = await client.patch(f"{url}/{top['id']}", json={"folder": bad}, headers=AS_ALICE)
-        assert response.status_code == 400, bad
-        assert (
-            await client.post(folders_url, json={"path": bad}, headers=AS_ALICE)
-        ).status_code == 400, bad
+    # Each entry point refuses an unusable folder; the unit tests below hold the full matrix.
+    refused = await client.patch(f"{url}/{top['id']}", json={"folder": "../x"}, headers=AS_ALICE)
+    assert refused.status_code == 400
     assert (await _upload(client, url, folder="..")).status_code == 400
-    assert (
-        await client.post(folders_url, json={"path": " / "}, headers=AS_ALICE)
-    ).status_code == 400
+    for bad in ("a\x00b", " / "):
+        response = await client.post(folders_url, json={"path": bad}, headers=AS_ALICE)
+        assert response.status_code == 400, bad
     # Placeholders are never project files.
     listed = _ok(await client.get(url, params={"limit": 100}, headers=AS_ALICE))
     assert {item["id"] for item in listed["data"]} == {spec["id"], top["id"], attached["id"]}
@@ -199,11 +196,14 @@ async def test_file_comments_live_under_the_files_scope_at_each_level(
     )
     assert (alices["path"], alices["created_by"], alices["status"]) == (doc["id"], ALICE, "draft")
     assert alices["conversation_id"] == files.files_scope(project_id)
-    _created(
-        await client.post(
-            f"{url}/{other['id']}/comments", json={"body": "x", **anchor}, headers=AS_ALICE
+    # Two of the scope's comments are on another file, so at least one of them falls on a
+    # page before the last, and a one-comment page of this file comes back empty.
+    for body in ("x", "y"):
+        _created(
+            await client.post(
+                f"{url}/{other['id']}/comments", json={"body": body, **anchor}, headers=AS_ALICE
+            )
         )
-    )
 
     _share(db_uri, project_id, LEVEL_READ)
     listed = _ok(await client.get(comments, headers=AS_BOB))
@@ -214,15 +214,18 @@ async def test_file_comments_live_under_the_files_scope_at_each_level(
     bobs = _created(await client.post(comments, json={"body": "Agreed", **anchor}, headers=AS_BOB))
     # Pages read the scope's comments in id order and keep this file's.
     seen: list[str] = []
+    empty_with_cursor = 0
     after: str | None = None
     for _ in range(4):
         page = _ok(
             await client.get(comments, params={"limit": 1, "after": after}, headers=AS_ALICE)
         )
         seen += [item["id"] for item in page["data"]]
+        empty_with_cursor += not page["data"] and page["next_cursor"] is not None
         if (after := page["next_cursor"]) is None:
             break
-    assert sorted(seen) == sorted([alices["id"], bobs["id"]])
+    assert after is None and sorted(seen) == sorted([alices["id"], bobs["id"]])
+    assert empty_with_cursor >= 1
 
     # Any Editor resolves; only the author rewrites; the author or a Manager deletes.
     alice_comment = f"{comments}/{alices['id']}"
