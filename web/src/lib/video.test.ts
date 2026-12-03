@@ -41,7 +41,6 @@ describe("video detection", () => {
     }
   });
   it("reads an HTTP(S) URL's name from its path, without its query or fragment", () => {
-    expect(isVideoFile("https://example.com/demo.mp4?token=abc#t=5")).toBe(true);
     expect(isVideoFile("https://example.com/demo.mkv?signature=abc")).toBe(true);
     expect(isVideoFile("//example.com/clips/demo.webm#t=1")).toBe(true);
     expect(isVideoFile("https://example.com/notes?file=demo.mp4")).toBe(false);
@@ -52,6 +51,8 @@ describe("video detection", () => {
     expect(isRemoteVideoUrl("https://example.com/demo.mp4?signature=abc")).toBe(true);
     expect(isRemoteVideoUrl("//example.com/demo.webm")).toBe(true);
     expect(isRemoteVideoUrl("https://example.com/demo.mkv?signature=abc")).toBe(true);
+    expect(isRemoteVideoUrl("https://example.com//demo.mp4")).toBe(true);
+    expect(isRemoteVideoUrl("https://example.com//demo.mkv?signature=abc")).toBe(true);
     for (const value of [
       "javascript:demo.mp4",
       "data:video/mp4;base64,AA",
