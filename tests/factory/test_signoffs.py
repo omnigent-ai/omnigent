@@ -264,8 +264,7 @@ def test_any_reviewer_the_owner_lists_approves_and_other_identities_are_refused(
     db_uri: str, factory: FactoryRuntime, project: Project
 ) -> None:
     first = identities.create_identity(factory, _as(project, OWNER), name="First reviewer")
-    # An agent made the second one, so only being a reviewer keeps agents from editing it.
-    second = identities.create_identity(factory, _agent(project), name="Second reviewer")
+    second = identities.create_identity(factory, _as(project, OWNER), name="Second reviewer")
     unlisted = identities.create_identity(factory, _as(project, OWNER), name="Helper")
     chosen = _reviewing(factory, project, [first["id"], second["id"]])
     ticket = tickets.create_ticket(factory, _as(chosen, OWNER), title="t")["id"]

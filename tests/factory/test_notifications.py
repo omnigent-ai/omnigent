@@ -26,7 +26,12 @@ from omnigent.db.db_models import (
 from omnigent.entities import Project
 from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, REVIEWER_SETTING, ProjectIdentity
+from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    REVIEWER_SETTING,
+    ProjectIdentity,
+    reviewer_settings,
+)
 from omnigent.factory.notifications import FactoryNotifications, TurnActor, turn_level
 from omnigent.factory.responder import (
     ASKER,
@@ -776,7 +781,7 @@ async def test_with_several_reviewers_review_goes_to_the_first_one_only(board: _
     second = board.role(project, "Second reviewer")
     worker = board.session(project)
     board.factory.settings.update(
-        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: [first.id, second.id]}
+        project.id, actor_user_id=OWNER, changes=reviewer_settings([first.id, second.id])
     )
     project = board.factory.project(project.id)
     assert project is not None
@@ -800,7 +805,7 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     second = board.role(project, "Second reviewer")
     worker = board.session(project)
     board.factory.settings.update(
-        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: [first.id, second.id]}
+        project.id, actor_user_id=OWNER, changes=reviewer_settings([first.id, second.id])
     )
     project = board.factory.project(project.id)
     assert project is not None

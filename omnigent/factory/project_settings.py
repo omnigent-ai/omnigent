@@ -9,7 +9,8 @@ A project is a Factory project only when ``enabled`` is true and its reserved
 Lead row exists.
 
 Known settings are checked before they're stored, and those naming identities
-(``router_identity``, ``reviewer_identity``, ``retired_roles``) against the identities
+(``router_identity``, ``reviewer_identity``, ``extra_reviewer_identities``,
+``retired_roles``) against the identities
 under the project row's lock. ``stages`` and the end stages' ``stage_outcomes`` change
 only through :meth:`SqlAlchemyFactorySettingsStore.update_stages`, which also moves the
 tickets of removed stages.
@@ -45,6 +46,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import (
+    EXTRA_REVIEWERS_SETTING,
     IDENTITY_MAX_COUNT,
     LEAD_IDENTITY_UUID,
     RETIRE_REASON_MAX_CHARS,
@@ -54,11 +56,12 @@ from omnigent.factory.identity_store import (
     ROUTER_SETTING,
     SqlAlchemyProjectIdentityStore,
     effective_router,
+    extra_reviewer_identities,
     identity_ids,
     insert_lead_if_missing,
     named_reviewers,
     retired_identities,
-    reviewer_setting,
+    reviewer_identities,
 )
 from omnigent.factory.redaction import log_stored_redactions, scan_text
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
@@ -112,6 +115,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "landing",
         ROUTER_SETTING,
         REVIEWER_SETTING,
+        EXTRA_REVIEWERS_SETTING,
         RETIRED_SETTING,
         REVIEW_STAGE_SETTING,
     }
@@ -253,8 +257,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
     if key == "mandate":
         return validate_mandate(value)
     if key == REVIEWER_SETTING:
-        # An empty list names no reviewer, so it removes the setting, as None does.
-        return reviewer_setting(validate_reviewers(value))
+        if not isinstance(value, str) or not _PROJECT_ID.fullmatch(value):
+            raise _invalid(f"{REVIEWER_SETTING} must be an identity id")
     if key == "board_readers":
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
@@ -270,10 +274,23 @@ def _check_identity_settings(session: Session, project_id: str, settings: dict[s
     if router is not None and not (isinstance(router, str) and _PROJECT_ID.match(router)):
         raise _invalid(f"{ROUTER_SETTING} must be an identity id")
     stored = settings.get(REVIEWER_SETTING)
-    reviewers = set(validate_reviewers(stored)) if stored is not None else set()
+    if stored is not None:
+        _checked(REVIEWER_SETTING, stored, project_id)
+    extras = extra_reviewer_identities(settings)
+    extra = settings.get(EXTRA_REVIEWERS_SETTING)
+    # A first reviewer changed by an older server leaves harmless, stale extras.
+    if extra is not None and not extras:
+        settings.pop(EXTRA_REVIEWERS_SETTING)
+    reviewers = ({stored} if stored is not None else set()) | set(extras)
     if RETIRED_SETTING in settings:
         settings[RETIRED_SETTING] = validate_retired_roles(settings[RETIRED_SETTING])
     present = set(identity_ids(session, project_id))
+    for identity_id in extras:
+        identity = get_envelope_row(
+            session, SqlProjectIdentity, (current_workspace_id(), project_id, identity_id)
+        )
+        if identity is not None and identity.created_by_session_id is not None:
+            raise _invalid("Extra reviewers must be identities created by a person")
     retired = retired_identities(settings)
     named = set(retired) | reviewers | ({router} if router else set())
     if named - present:
@@ -455,7 +472,19 @@ class SqlAlchemyFactorySettingsStore:
                     settings.pop(key, None)
                 else:
                     settings[key] = value
-            if {ROUTER_SETTING, REVIEWER_SETTING, RETIRED_SETTING} & checked.keys():
+            if EXTRA_REVIEWERS_SETTING in checked and checked[EXTRA_REVIEWERS_SETTING] is not None:
+                proposed = checked[EXTRA_REVIEWERS_SETTING]
+                if not isinstance(proposed, dict) or not extra_reviewer_identities(settings):
+                    raise _invalid(
+                        "extra_reviewer_identities must name up to four distinct extra reviewers "
+                        "bound to the first"
+                    )
+            if {
+                ROUTER_SETTING,
+                REVIEWER_SETTING,
+                EXTRA_REVIEWERS_SETTING,
+                RETIRED_SETTING,
+            } & checked.keys():
                 _check_identity_settings(session, project_id, settings)
             config[FACTORY_CONFIG_KEY] = settings
             encoded = (
@@ -544,7 +573,7 @@ class SqlAlchemyFactorySettingsStore:
                         "choose another router first",
                         code=ErrorCode.CONFLICT,
                     )
-                if identity in (named_reviewers(settings.get(REVIEWER_SETTING)) or ()):
+                if identity in reviewer_identities(settings):
                     raise OmnigentError(
                         "This identity reviews the project's changes; "
                         "take it off the reviewers first",

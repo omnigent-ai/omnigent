@@ -543,7 +543,7 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
         refused = await client.put(url, json=body, headers=AS_ALICE)
         assert refused.status_code == status, (body, refused.text)
         assert message in refused.text, (body, refused.text)
-    assert _stored_reviewers(db_uri, project_id) == [first, second]
+    assert _stored_reviewers(db_uri, project_id) == first
     # A listed reviewer can't be retired until it's off the list.
     busy = await client.post(_url(project_id, f"/{second}/retire"), json=retire, headers=AS_ALICE)
     assert busy.status_code == 409, busy.text
@@ -553,7 +553,7 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
             project_id,
             actor_user_id=BOB,
             actor_level=LEVEL_MANAGE,
-            changes={REVIEWER_SETTING: [second]},
+            changes={REVIEWER_SETTING: second},
         )
     assert forbidden.value.code == ErrorCode.FORBIDDEN
     # An empty list leaves approving to the owner alone.
@@ -591,7 +591,7 @@ async def test_a_single_stored_reviewer_reads_as_a_list_of_one(
         assert _stored_reviewers(db_uri, project_id) == other
     listed = await client.put(url, json={"identity_ids": [other, checker]}, headers=AS_ALICE)
     assert listed.status_code == 200, listed.text
-    assert _stored_reviewers(db_uri, project_id) == [other, checker]
+    assert _stored_reviewers(db_uri, project_id) == other
     # Deleting reviewers takes them off the list, back to a plain id, then to none.
     for identity_id, left in ((other, checker), (checker, None)):
         deleted = await client.delete(_url(project_id, f"/{identity_id}"), headers=AS_ALICE)

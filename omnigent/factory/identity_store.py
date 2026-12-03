@@ -9,7 +9,9 @@ The project's Lead is the identity with the reserved id :data:`LEAD_IDENTITY_UUI
 shown in the API as :data:`LEAD_IDENTITY_ID`, so the primary key allows one per
 project. The store keeps the data rules: name and size limits, the override
 allowlist, and the owner-only rules, checked against the locked project row.
-Callers check the levels below the owner before calling it.
+Callers check the levels below the owner before calling it. The first reviewer stays
+in a scalar setting; extra reviewers are bound to it in a separate setting and must
+be roles created by people, so older servers also protect them from agent edits.
 """
 
 from __future__ import annotations
@@ -63,8 +65,10 @@ LEAD_NAME = "Lead"
 ROUTER_SETTING = "router_identity"
 #: The identities whose sessions sign off changes for the owner (``approved``), chosen
 #: by the owner in person; their names and instructions are the owner's to change.
-#: The setting holds one identity id, or a list of them when there are several.
+#: The first reviewer stays a scalar id so older servers keep recognizing it.
 REVIEWER_SETTING = "reviewer_identity"
+#: Other reviewers, bound to the first: {"first": identity_id, "ids": [identity_id, ...]}.
+EXTRA_REVIEWERS_SETTING = "extra_reviewer_identities"
 #: Most identities a project may name as its reviewers.
 REVIEWER_IDENTITY_MAX = 5
 RETIRED_SETTING = "retired_roles"
@@ -279,7 +283,7 @@ def protected_identities(settings: Mapping[str, Any]) -> dict[str, str]:
     router = settings.get(ROUTER_SETTING)
     if isinstance(router, str):
         protected.setdefault(router, "the identity that receives the project's routed events")
-    for reviewer in named_reviewers(settings.get(REVIEWER_SETTING)) or ():
+    for reviewer in reviewer_identities(settings):
         protected.setdefault(reviewer, "one of the project's reviewers")
     return protected
 
@@ -323,11 +327,7 @@ def effective_router(settings: Mapping[str, Any], identity_ids: list[str]) -> st
 
 
 def named_reviewers(value: object) -> tuple[str, ...] | None:
-    """The identity ids a stored reviewer setting names, in the owner's order.
-
-    A single id reads as a list of one. Returns ``None`` when *value* is neither an id
-    nor a list of ids, so callers can tell a malformed setting from an empty one.
-    """
+    """Parse reviewer request input as ordered ids, or return None for malformed input."""
     if isinstance(value, str):
         return (value,)
     if isinstance(value, list) and all(isinstance(entry, str) for entry in value):
@@ -335,23 +335,59 @@ def named_reviewers(value: object) -> tuple[str, ...] | None:
     return None
 
 
-def reviewer_setting(identity_ids: Sequence[str]) -> str | list[str] | None:
-    """How the reviewer setting stores *identity_ids*.
+def reviewer_settings(identity_ids: Sequence[str]) -> dict[str, Any]:
+    """Store the first reviewer as a scalar and bind any extras to that first id.
 
-    One reviewer is stored as a plain id, as servers that allow only one reviewer
-    store it, so they still read it. No reviewers removes the setting.
+    Null values remove settings when the owner clears or shortens the list.
     """
-    if not identity_ids:
-        return None
-    return identity_ids[0] if len(identity_ids) == 1 else list(identity_ids)
+    first = identity_ids[0] if identity_ids else None
+    return {
+        REVIEWER_SETTING: first,
+        EXTRA_REVIEWERS_SETTING: {"first": first, "ids": list(identity_ids[1:])}
+        if len(identity_ids) > 1
+        else None,
+    }
 
 
-def reviewer_identities(settings: Mapping[str, Any]) -> tuple[str, ...]:
-    """The identities the owner chose to review the project's changes, in the owner's
-    order, without retired ones. Any of them may approve a change."""
+def extra_reviewer_identities(settings: Mapping[str, Any]) -> tuple[str, ...]:
+    """Read well-formed extras only while they still belong to the current first id."""
+    first = settings.get(REVIEWER_SETTING)
+    extra = settings.get(EXTRA_REVIEWERS_SETTING)
+    if not (
+        isinstance(first, str)
+        and parse_id(first) == first
+        and isinstance(extra, dict)
+        and set(extra) == {"first", "ids"}
+        and extra["first"] == first
+        and isinstance(extra["ids"], list)
+        and 1 <= len(extra["ids"]) < REVIEWER_IDENTITY_MAX
+        and all(isinstance(entry, str) and parse_id(entry) == entry for entry in extra["ids"])
+    ):
+        return ()
+    ids = extra["ids"]
+    if first in ids or len(set(ids)) != len(ids):
+        return ()
+    return tuple(ids)
+
+
+def reviewer_identities(
+    settings: Mapping[str, Any], *, present: Sequence[str] | None = None
+) -> tuple[str, ...]:
+    """The current reviewers, in the owner's order, without retired identities.
+
+    A stale or malformed extra setting grants no authority. A list in the scalar
+    setting is malformed too, so it grants no reviewer authority. When the caller
+    has read the project's identities, *present* also excludes deleted or unknown ids.
+    """
+    first = settings.get(REVIEWER_SETTING)
+    if not isinstance(first, str) or parse_id(first) != first:
+        return ()
     retired = retired_identities(settings)
-    named = named_reviewers(settings.get(REVIEWER_SETTING)) or ()
-    return tuple(dict.fromkeys(entry for entry in named if entry not in retired))
+    return tuple(
+        entry
+        for entry in (first, *extra_reviewer_identities(settings))
+        if entry not in retired and (present is None or entry in present)
+    )
 
 
 def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
@@ -390,13 +426,16 @@ def _forget_identity(project: SqlProject, identity_id: str) -> None:
     if settings.get(ROUTER_SETTING) == identity_id:
         settings.pop(ROUTER_SETTING)
         named = True
-    reviewers = named_reviewers(settings.get(REVIEWER_SETTING))
-    if reviewers is not None and identity_id in reviewers:
-        kept = reviewer_setting([entry for entry in reviewers if entry != identity_id])
-        if kept is None:
-            settings.pop(REVIEWER_SETTING)
-        else:
-            settings[REVIEWER_SETTING] = kept
+    first = settings.get(REVIEWER_SETTING)
+    reviewers = (first, *extra_reviewer_identities(settings)) if isinstance(first, str) else ()
+    if identity_id in reviewers:
+        for key, value in reviewer_settings(
+            [entry for entry in reviewers if entry != identity_id]
+        ).items():
+            if value is None:
+                settings.pop(key, None)
+            else:
+                settings[key] = value
         named = True
     if named:
         config[FACTORY_CONFIG_KEY] = settings

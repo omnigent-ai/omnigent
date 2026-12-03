@@ -25,7 +25,6 @@ from omnigent.factory.agent_rules import require_identity_agent
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     OWNER_ONLY_OVERRIDE_KEYS,
-    REVIEWER_SETTING,
     ROUTER_SETTING,
     UNCHANGED_AGENT,
     ProjectIdentity,
@@ -35,8 +34,9 @@ from omnigent.factory.identity_store import (
     identity_key,
     retired_identities,
     reviewer_identities,
+    reviewer_settings,
 )
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_settings, validate_reviewers
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.auth import LEVEL_MANAGE
@@ -159,7 +159,10 @@ def list_identities(
     project = caller.project
     page = factory.identities.list_identities(project.id, after=after, limit=limit)
     complete = after is None and page.next_cursor is None
-    router_id = router_identity(factory, project, page.items if complete else None)
+    all_identities = (
+        page.items if complete else factory.identities.list_identities(project.id).items
+    )
+    router_id = router_identity(factory, project, all_identities)
     settings = factory_settings(project.config)
     return {
         "object": "list",
@@ -175,14 +178,24 @@ def list_identities(
         ],
         "next_cursor": page.next_cursor,
         "router_identity_id": api_identity_id(router_id) if router_id else None,
-        **_reviewers_view(settings, "reviewer_identity_id", "reviewer_identity_ids"),
+        **_reviewers_view(
+            settings,
+            "reviewer_identity_id",
+            "reviewer_identity_ids",
+            present=[item.id for item in all_identities],
+        ),
     }
 
 
-def _reviewers_view(settings: Mapping[str, Any], first: str, every: str) -> dict[str, Any]:
+def _reviewers_view(
+    settings: Mapping[str, Any], first: str, every: str, *, present: Sequence[str] | None = None
+) -> dict[str, Any]:
     """The project's reviewers as the API shows them: *first* holds the first one, or
     ``None``, as before a project could name several, and *every* holds them all."""
-    reviewers = [api_identity_id(identity_id) for identity_id in reviewer_identities(settings)]
+    reviewers = [
+        api_identity_id(identity_id)
+        for identity_id in reviewer_identities(settings, present=present)
+    ]
     return {first: reviewers[0] if reviewers else None, every: reviewers}
 
 
@@ -406,7 +419,7 @@ def set_reviewer(
     project = factory.settings.update(
         caller.project.id,
         actor_user_id=caller.user_id,
-        changes={REVIEWER_SETTING: keys if keys else None},
+        changes=reviewer_settings(validate_reviewers(keys)),
     )
     if project is None:
         raise not_found()
