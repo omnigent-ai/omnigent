@@ -27,7 +27,10 @@ vi.mock("./pullRequestImages", () => ({
 
 import { PULL_REQUEST_MARKDOWN_COMPONENTS } from "@/newPullRequestPage/shell/PullRequestDetails";
 
+import { PullRequestLinkingSessionsContext } from "@/newPullRequestPage/hooks/pullRequestReadSession";
+
 import { PullRequestImageScope } from "./PullRequestPageImage";
+import { PullRequestPageScope } from "./PullRequestPageScope";
 
 const PR_URL = "https://github.com/octo/private/pull/370";
 const ASSET = "https://github.com/user-attachments/assets/0f1e2d3c-aaaa-bbbb-cccc-1234567890ab";
@@ -165,4 +168,41 @@ it("waits for the host before showing anything else", async () => {
   state.load.mockResolvedValue({ kind: "loaded", url: "blob:image-1" });
   renderImage();
   await waitFor(() => expect(screen.queryByText("Loading image…")).toBeNull());
+});
+
+/** The parent's page, whose list reads the PR through its sub-agent `conv_1`. */
+const SUB_AGENT_LINKS = {
+  conversationId: "conv_parent",
+  linkingSessionOf: (prUrl: string) => (prUrl === PR_URL ? "conv_1" : undefined),
+};
+
+describe("PullRequestPageImage for a sub-agent's PR in its parent's page", () => {
+  function renderOnPage(conversationId: string) {
+    return render(
+      <PullRequestLinkingSessionsContext.Provider value={SUB_AGENT_LINKS}>
+        <PullRequestPageScope enabled conversationId={conversationId} prUrl={PR_URL} active>
+          <Image src={ASSET} alt="Screenshot" />
+        </PullRequestPageScope>
+      </PullRequestLinkingSessionsContext.Provider>,
+    );
+  }
+
+  it("reads the image through the sub-agent that links the PR, never the parent", async () => {
+    state.load.mockResolvedValue({ kind: "loaded", url: "blob:image-1" });
+    renderOnPage("conv_parent");
+    expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveAttribute(
+      "src",
+      "blob:image-1",
+    );
+    expect(state.load.mock.calls.map(([target]) => target)).toEqual([
+      { conversationId: "conv_1", prUrl: PR_URL },
+    ]);
+  });
+
+  it("reads through the viewed session where another session's view holds the links", async () => {
+    state.load.mockResolvedValue({ kind: "loaded", url: "blob:image-1" });
+    renderOnPage("conv_1");
+    await screen.findByRole("img", { name: "Screenshot" });
+    expect(state.load).toHaveBeenCalledWith({ conversationId: "conv_1", prUrl: PR_URL }, ASSET);
+  });
 });

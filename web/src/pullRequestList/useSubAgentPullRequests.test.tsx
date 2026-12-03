@@ -3,7 +3,10 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { invalidateSessionDescendants } from "@/hooks/useSessionDescendants";
+import {
+  invalidateSessionDescendants,
+  sessionDescendantsQueryKey,
+} from "@/hooks/useSessionDescendants";
 import type { PullRequestAssociation } from "@/newPullRequestPage/hooks/usePullRequests";
 import { sessionPullRequestsKey } from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import { authenticatedFetch } from "@/lib/identity";
@@ -289,6 +292,30 @@ describe("cachedLinkingSessionOf", () => {
     });
     await waitFor(() => expect(result.current.linkingSessionOf?.(url(4))).toBe("child-a"));
     expect(result.current.linkingSessionOf).not.toBe(first);
+  });
+
+  it("follows the cache on its own, with no other hook reading the sub-agents", async () => {
+    const client = new QueryClient();
+    const wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useCachedLinkingSessionOf(PARENT, true), { wrapper });
+    expect(result.current).toBeUndefined();
+
+    act(() => {
+      client.setQueryData(sessionPullRequestsKey(PARENT), { prs: [], synced: true });
+      client.setQueryData(sessionDescendantsQueryKey(PARENT), {
+        rows: [
+          {
+            depth: 1,
+            info: { id: "child-a", parent_session_id: PARENT, title: "x:a", task_summary: null },
+          },
+        ],
+        truncated: false,
+      });
+      client.setQueryData(sessionPullRequestsKey("child-a"), { prs: [pr(6)], synced: true });
+    });
+    expect(result.current?.(url(6))).toBe("child-a");
   });
 
   it("is undefined while switched off", () => {

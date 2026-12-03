@@ -25,6 +25,7 @@ import type * as PendingReviewChangesModule from "@/pullRequestReviews/pendingRe
 import type { PendingHold } from "@/pullRequestReviews/pendingReviewChanges";
 import { draftOwner } from "@/lib/workspaceDraftOwner";
 
+import { PullRequestChangesHereContext } from "./pullRequestChangesHere";
 import type * as RouteModule from "./pullRequestPageRoute";
 import {
   headerAccountFor,
@@ -109,9 +110,13 @@ const infoKey = (session: string, prUrl = PR_URL) =>
   pullRequestRecordKey("pr-page-github-info", prUrl, sessionRecordOwner(session));
 
 let client: QueryClient;
-function renderTrigger(value: PullRequestHeaderAccount) {
+function renderTrigger(value: PullRequestHeaderAccount, { changesHere = true } = {}) {
   const wrapper = ({ children }: { children: ReactNode }) => (
-    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    <QueryClientProvider client={client}>
+      <PullRequestChangesHereContext.Provider value={changesHere}>
+        {children}
+      </PullRequestChangesHereContext.Provider>
+    </QueryClientProvider>
   );
   return render(<PullRequestAccountTrigger account={value} fit="full" />, { wrapper });
 }
@@ -158,6 +163,13 @@ describe("the header's account", () => {
     served.methods = new Set();
     renderTrigger(account());
     expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("shows the account with no switch where the view can't change its PR, as a sub-agent's", () => {
+    renderTrigger(account(), { changesHere: false });
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.getByLabelText("Changes as @octo")).toHaveTextContent("@octo");
+    expect(switches.sent).toEqual([]);
   });
 
   it("switches through the session that changes the PR, saying the choice is the repository's", async () => {

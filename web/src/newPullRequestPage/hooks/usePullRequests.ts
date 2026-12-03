@@ -1107,7 +1107,7 @@ export function usePullRequestInfo(
     !!options.linkingSession &&
     options.linkingSession !== context.conversationId;
   const sessionOptions = pullRequestInfoQueryOptions(context);
-  // The session's own info as another view cached it; a PR's read doesn't read it again.
+  // The session's own info: as another view cached it, or read here while a sub-agent reads the PR.
   const session = useQuery({
     ...sessionOptions,
     enabled: readsThroughSubAgent && sessionOptions.enabled,

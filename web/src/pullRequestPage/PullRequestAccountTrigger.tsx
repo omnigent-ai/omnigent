@@ -27,6 +27,7 @@ import {
 import { pullRequestReadSessionOf } from "@/newPullRequestPage/hooks/pullRequestReadSession";
 
 import { DESCRIBED_MENU_CONTENT_CLASS, DescribedMenuRadioItem } from "./describedMenuItems";
+import { usePullRequestChangesHere } from "./pullRequestChangesHere";
 import { usePullRequestMethodServed } from "./pullRequestPageRoute";
 import {
   forgetRepositoryAccounts,
@@ -146,7 +147,9 @@ export function PullRequestAccountTrigger({
   const held = stateHeld || repositoryWritesUnresolved(queryClient, prUrl);
   const login = shownLogin(info.auth.selected_account);
   const accounts = (info.auth.accounts ?? []).filter((option) => shownLogin(option.login));
-  const switchable = accountSwitchingOffered(info, served) && accounts.length > 1;
+  // A view that can't change its PR, such as a sub-agent's in its parent, shows the account only.
+  const changesHere = usePullRequestChangesHere();
+  const switchable = changesHere && accountSwitchingOffered(info, served) && accounts.length > 1;
   const name = login ? `Changes as @${login}` : `Changes as an account not known yet`;
   if (!switchable) {
     return (

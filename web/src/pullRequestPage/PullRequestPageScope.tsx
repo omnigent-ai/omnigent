@@ -8,6 +8,8 @@ import {
   secondaryReadPriority,
 } from "@/hooks/secondaryReadPriority";
 
+import { usePullRequestLinkingSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
+
 import { PullRequestImageScope } from "./PullRequestPageImage";
 import { LifecycleSurfaceContext } from "./pullRequestLifecycleActions";
 
@@ -29,6 +31,9 @@ export function PullRequestPageScope({
 }) {
   // This pane's page: a confirmation opened here shows here alone.
   const surface = useId();
+  // A sub-agent's PR reads its attachments through that sub-agent, as it reads the PR.
+  const imageReader =
+    usePullRequestLinkingSession(conversationId, prUrl ?? undefined) ?? conversationId;
   // One column, the same with the flag on or off so a flip keeps the details mounted: the
   // status takes its line, and the details take the rest without spilling past the pane.
   return (
@@ -37,7 +42,7 @@ export function PullRequestPageScope({
         <div className="flex h-full min-h-0 flex-col">
           <div className="min-h-0 flex-1">
             {enabled && prUrl ? (
-              <PullRequestImageScope conversationId={conversationId} prUrl={prUrl}>
+              <PullRequestImageScope conversationId={imageReader} prUrl={prUrl}>
                 {children}
               </PullRequestImageScope>
             ) : (

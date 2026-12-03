@@ -66,15 +66,20 @@ function info(sessionId: string, prUrl: string | null): PullRequestInfo {
   } as PullRequestInfo;
 }
 
+/** The PR a request names in its `pr_url` query or body field, if any. */
+function pullRequestOf(input: RequestInfo | URL, init?: RequestInit): string | null {
+  const query = new URL(String(input), "http://localhost").searchParams.get("pr_url");
+  if (query !== null) return query;
+  const body: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+  return body && typeof body === "object" && "pr_url" in body ? String(body.pr_url) : null;
+}
+
 /** Each request's session and whether it names PR 7. */
 const requests = () =>
-  fetchMock.mock.calls.map(([input, init]) => {
-    const text = `${String(input)} ${typeof init?.body === "string" ? init.body : ""}`;
-    return {
-      session: /\/v1\/sessions\/([^/]+)\//.exec(String(input))?.[1],
-      namesPullRequest: text.includes(encodeURIComponent(PR)) || text.includes(PR),
-    };
-  });
+  fetchMock.mock.calls.map(([input, init]) => ({
+    session: /\/v1\/sessions\/([^/]+)\//.exec(String(input))?.[1],
+    namesPullRequest: pullRequestOf(input, init) === PR,
+  }));
 
 /** The parent's view, whose list reads `linkingSessionOf`'s PRs through their sub-agent. */
 function linkingSessionsOf(linkingSessionOf?: (url: string) => string | undefined) {
@@ -103,8 +108,7 @@ beforeEach(() => {
   fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const session = /\/v1\/sessions\/([^/]+)\//.exec(url)?.[1] ?? "";
-    const text = `${url} ${typeof init?.body === "string" ? init.body : ""}`;
-    const prUrl = text.includes(encodeURIComponent(PR)) || text.includes(PR) ? PR : null;
+    const prUrl = pullRequestOf(input, init) === PR ? PR : null;
     if (url.includes("/diff")) {
       return new Response(JSON.stringify({ object: "session.github.pr_diff", patch: "" }));
     }

@@ -469,7 +469,20 @@ def test_a_sub_agents_pr_opens_from_the_list_through_that_sub_agent(
     expect(sidebar.get_by_role("button", name="Review", exact=True)).to_have_count(0)
     expect(sidebar.get_by_placeholder(re.compile(r"^Add a comment"))).to_have_count(0)
     expect(sidebar.get_by_role("button", name="Edit", exact=True)).to_have_count(0)
-    assert {"GetPullRequest", "ListPullRequestFiles"} <= {read.split()[0] for read in reads}, reads
+    # The overview, its changes, commits, review threads and stack all read the PR.
+    expected = {
+        "GetPullRequest",
+        "ListPullRequestFiles",
+        "GetPullRequestDiff",
+        "ListPullRequestCommits",
+        "ListReviewThreads",
+        "GetPullRequestNativeStack",
+    }
+    # Request events arrive only inside Playwright calls, so the wait steps the page's own clock.
+    deadline = time.monotonic() + 60
+    while not expected <= {read.split()[0] for read in reads}:
+        assert time.monotonic() < deadline, sorted({read.split()[0] for read in reads})
+        page.wait_for_timeout(250)
     elsewhere = [read for read in reads if not read.endswith(f"via {session.sub_agent_id}")]
     assert elsewhere == [], elsewhere
 

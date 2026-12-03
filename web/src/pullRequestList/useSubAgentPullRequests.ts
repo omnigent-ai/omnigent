@@ -5,7 +5,7 @@
 // event for it. An archive or a delete is event-driven: its frame removes the sub-agent's rows at once.
 
 import { type QueryClient, useQueries, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import {
   type SessionDescendants,
   sessionDescendantsQueryKey,
@@ -145,15 +145,19 @@ export function cachedLinkingSessionOf(
 }
 
 /**
- * {@link cachedLinkingSessionOf}, the same function while its PRs and sub-agents stay the same,
- * so a poll that changes nothing rebuilds nothing that reads it.
+ * {@link cachedLinkingSessionOf}, kept up to date as the cache changes, and the same function
+ * while its PRs and sub-agents stay the same, so a poll that changes nothing rebuilds nothing.
  */
 export function useCachedLinkingSessionOf(
   conversationId: string,
   enabled: boolean,
 ): LinkingSessionOf | undefined {
   const queryClient = useQueryClient();
-  const pairs = enabled ? cachedLinkingPairs(queryClient, conversationId) : null;
+  // Follows the cache itself, so it never waits for another hook to re-render it.
+  const pairs = useSyncExternalStore(
+    useCallback((onChange) => queryClient.getQueryCache().subscribe(onChange), [queryClient]),
+    () => (enabled ? cachedLinkingPairs(queryClient, conversationId) : null),
+  );
   return useMemo(() => (pairs === null ? undefined : linkingSessionOfPairs(pairs)), [pairs]);
 }
 

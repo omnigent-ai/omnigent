@@ -3048,7 +3048,7 @@ export function PullRequestPanelDetails({
       ? activeTab
       : null;
   const stackDiff = usePullRequestStackDiff({
-    conversationId,
+    conversationId: detailReadSession,
     pr: layout ? (info.data?.pr ?? null) : null,
     stack,
     surface: shownSurface,
@@ -3075,8 +3075,9 @@ export function PullRequestPanelDetails({
   });
   // Where this shell reads neither way, the session's host lists them once it serves both reads.
   const editsServed = usePullRequestEditsServed(conversationId);
-  const hostListsCommits = usePullRequestMethodServed(conversationId, "listPullRequestCommits");
-  const hostDiffsCommits = usePullRequestMethodServed(conversationId, "getCommitDiff");
+  // Commits read through the session that reads the PR, so its host decides whether they show.
+  const hostListsCommits = usePullRequestMethodServed(detailReadSession, "listPullRequestCommits");
+  const hostDiffsCommits = usePullRequestMethodServed(detailReadSession, "getCommitDiff");
   const hostCommitsUrl = prUrl ?? info.data?.pr?.url;
   const hostCommits =
     hostListsCommits && hostDiffsCommits && !!prLocation && !!hostCommitsUrl && !!headSha;
