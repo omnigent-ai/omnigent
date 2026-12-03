@@ -380,10 +380,10 @@ async def test_project_delete_removes_its_files_in_batches(
     assert app.state.factory.project(project_id) is not None
     remaining = [item for item in saved if file_store.get(item["id"]) is not None]
     assert len(remaining) == 1 and not _blobs(app).exists(saved[0]["id"])
-    # Each of the two batches reads the scope through its index, oldest first.
+    # Two batches inspect three scopes, then the active-scope emptiness check stops.
     scans = [statement for statement in statements if "FROM files" in statement]
     scans = [statement for statement in scans if "ORDER BY files.created_at" in statement]
-    assert scans and all("files.session_id = ?" in statement for statement in scans)
+    assert len(scans) == 7 and all("files.session_id = ?" in statement for statement in scans)
     reference_queries = [
         statement
         for statement in statements

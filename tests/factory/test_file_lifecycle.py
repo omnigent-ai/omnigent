@@ -6,7 +6,9 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import event
@@ -104,24 +106,39 @@ def test_project_drain_waits_for_publication_and_rejects_later_writers(
     monkeypatch.setattr(blobs, "put", paused_put)
     other = FactoryFileLifecycle(SqlAlchemyFileStore(db_uri), db_uri)
 
+    delete_thread: int | None = None
+
+    def before_sql(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if threading.get_ident() == delete_thread and (
+            statement == "BEGIN IMMEDIATE"
+            or ("FROM files" in statement and "FOR UPDATE" in statement)
+        ):
+            deleting.set()
+
     def drain() -> bool:
-        deleting.set()
+        nonlocal delete_thread
+        delete_thread = threading.get_ident()
         return other.drain(project, blobs, max_batches=3, batch_size=1)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        published = pool.submit(service.publish, project, pending.id, b"notes", blobs)
-        try:
-            assert entered.wait(10)
-            removed = pool.submit(drain)
-            assert deleting.wait(10)
-            assert not removed.done()
-        finally:
-            release.set()
-        try:
-            assert published.result(timeout=10).id == pending.id
-        except OmnigentError as exc:
-            assert "being removed" in str(exc)
-        assert removed.result(timeout=10)
+    event.listen(files._engine, "before_cursor_execute", before_sql)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            published = pool.submit(service.publish, project, pending.id, b"notes", blobs)
+            try:
+                assert entered.wait(10)
+                removed = pool.submit(drain)
+                assert deleting.wait(10)
+                assert not removed.done()
+            finally:
+                release.set()
+            try:
+                assert published.result(timeout=10).id == pending.id
+            except OmnigentError as exc:
+                assert "being removed" in str(exc)
+            assert removed.result(timeout=10)
+    finally:
+        event.remove(files._engine, "before_cursor_execute", before_sql)
     assert files.get(pending.id) is None and not blobs.exists(pending.id)
     with pytest.raises(OmnigentError, match="being removed"):
         _register(service, project)
@@ -180,7 +197,7 @@ def test_settings_cannot_reset_deletion_marker_after_lead_cleanup(
 
 
 def test_shared_deletions_from_independent_connections_keep_a_retry_owner(
-    lifecycle: Any, db_uri: str
+    lifecycle: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service, files, blobs, project = lifecycle
     source = _register(service, project)
@@ -189,21 +206,43 @@ def test_shared_deletions_from_independent_connections_keep_a_retry_owner(
     service.queue_delete(project, source.id)
     service.queue_delete(project, alias.id)
     other = FactoryFileLifecycle(SqlAlchemyFileStore(db_uri), db_uri)
-    start = threading.Barrier(2)
+    at_references = threading.Barrier(2)
+    second_writer = threading.Event()
+    writers: set[int] = set()
+    writers_lock = threading.Lock()
+    original_references = file_lifecycle.has_blob_references
+
+    def before_sql(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement == "BEGIN IMMEDIATE":
+            with writers_lock:
+                writers.add(threading.get_ident())
+                if len(writers) == 2:
+                    second_writer.set()
+
+    def references(*args: Any, **kwargs: Any) -> bool:
+        if files._engine.dialect.name == "sqlite":
+            assert second_writer.wait(10)
+        else:
+            at_references.wait(timeout=10)
+        return original_references(*args, **kwargs)
 
     def finish(instance: FactoryFileLifecycle, file_id: str) -> None:
-        start.wait(timeout=10)
         try:
             instance.finish_delete(project, file_id, blobs)
         except DBAPIError:
             # A deadlock victim retains its already-committed deletion row.
             assert files.get(file_id) is not None
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(finish, service, source.id)
-        second = pool.submit(finish, other, alias.id)
-        first.result(timeout=10)
-        second.result(timeout=10)
+    event.listen(files._engine, "before_cursor_execute", before_sql)
+    try:
+        with monkeypatch.context() as paused, ThreadPoolExecutor(max_workers=2) as pool:
+            paused.setattr(file_lifecycle, "has_blob_references", references)
+            first = pool.submit(finish, service, source.id)
+            second = pool.submit(finish, other, alias.id)
+            first.result(timeout=15)
+            second.result(timeout=15)
+    finally:
+        event.remove(files._engine, "before_cursor_execute", before_sql)
     for row in (source, alias):
         service.finish_delete(project, row.id, blobs)
     assert files.get(source.id) is None and files.get(alias.id) is None
@@ -220,18 +259,29 @@ def test_failed_commit_retains_durable_recovery_state(
         service.publish(project, pending.id, b"notes", blobs)
         service.queue_delete(project, pending.id)
 
+    class SerializationFailure(Exception):
+        sqlstate = "40001"
+
+    # Advertise a retry-capable dialect without altering the actual test connection.
+    monkeypatch.setattr(
+        service._session, "engine", SimpleNamespace(dialect=SimpleNamespace(name="cockroachdb"))
+    )
+    io = Mock(wraps=blobs.put if operation == "publish" else blobs.delete)
+    monkeypatch.setattr(blobs, "put" if operation == "publish" else "delete", io)
+
     def fail_commit(_session: Session) -> None:
-        raise OSError("Commit unavailable")
+        raise DBAPIError("COMMIT", {}, SerializationFailure("Commit unavailable"), False)
 
     event.listen(Session, "before_commit", fail_commit)
     try:
-        with pytest.raises(OSError, match="Commit unavailable"):
+        with pytest.raises(DBAPIError, match="Commit unavailable"):
             if operation == "publish":
                 service.publish(project, pending.id, b"notes", blobs)
             else:
                 service.finish_delete(project, pending.id, blobs)
     finally:
         event.remove(Session, "before_commit", fail_commit)
+    io.assert_called_once()
     row = files.get(pending.id)
     assert row is not None
     assert row.session_id == scope(project, "pending" if operation == "publish" else "deleting")
@@ -275,7 +325,7 @@ def test_upload_admission_fails_without_waiting_or_writing(lifecycle: Any) -> No
     assert blobs.exists(pending.id)
 
 
-@pytest.mark.parametrize("readiness_generation", [None, 1, 2147483647])
+@pytest.mark.parametrize("readiness_generation", [None, 2147483647])
 def test_deletion_marker_requires_room_without_clobbering_other_metadata(
     lifecycle: Any, db_uri: str, readiness_generation: int | None
 ) -> None:

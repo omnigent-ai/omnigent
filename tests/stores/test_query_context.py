@@ -142,6 +142,7 @@ def test_file_store_names_each_application_query(db_uri: str) -> None:
             "omnigent.file_store.list_session_files_for_delete",
             "omnigent.file_store.delete_session_files",
             "omnigent.file_store.count_blob_key_refs",
+            "omnigent.file_store.count_blob_key_refs",
         ]
 
 
