@@ -10,7 +10,9 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from sqlalchemy import select
 
+from omnigent.db.db_models import SqlProjectTicket
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings, ticket_store, tickets
@@ -145,15 +147,16 @@ def test_an_empty_update_answers_only_those_allowed(
     )
 
 
+@pytest.mark.parametrize("requester", [OWNER, "BuildBot", "none"])
 def test_tickets_start_in_the_initial_stage_and_move_only_to_the_projects_stages(
-    factory: FactoryRuntime, project: Project
+    factory: FactoryRuntime, project: Project, requester: str
 ) -> None:
-    owner = _as(project)
+    owner = FactoryCaller(requester, project, LEVEL_EDIT)
     created = tickets.create_ticket(factory, owner, title="  Fix the login  ")
     assert (created["title"], created["stage_id"], created["requested_by"]) == (
         "Fix the login",
         "open",
-        OWNER,
+        requester,
     )
     [event] = tickets.list_events(factory, owner, created["id"])["data"]
     assert event["kind"] == "created" and event["payload"]["stage"]["id"] == "open"
@@ -161,8 +164,18 @@ def test_tickets_start_in_the_initial_stage_and_move_only_to_the_projects_stages
         lambda: tickets.create_ticket(factory, owner, title="x", stage_id="nope"),
         ErrorCode.INVALID_INPUT,
     )
-    moved = tickets.update_ticket(factory, owner, created["id"], stage_id="review")
+    moved = tickets.update_ticket(
+        factory, _as(project, LEVEL_EDIT), created["id"], stage_id="review"
+    )
     assert (moved["stage_id"], moved["latest_update"]) == ("review", "Moved to Review")
+    assert moved["requested_by"] == requester
+    with factory.tickets._session("inspect_owner_projection") as session:
+        assert (
+            session.scalar(
+                select(SqlProjectTicket.owner_id).where(SqlProjectTicket.id == created["id"])
+            )
+            == requester
+        )
     move = tickets.list_events(factory, owner, created["id"])["data"][-1]["payload"]
     assert move["changes"] == {"stage_id": "review"}
     assert (move["stage"]["id"], move["previous_stage"]["id"]) == ("review", "open")
@@ -1466,3 +1479,28 @@ def test_damaged_role_name_only_blocks_views_that_need_roles(
     assert UNREADABLE_ROWS[SqlProjectIdentity.__tablename__] == before + (2 if assigned else 0)
     assert ("Unreadable stored content in project_identities" in caplog.text) is assigned
     assert role.name not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "kind", ["bug", "off_list_id", "private prose", "Bug", "a" * 65, "", " bug "]
+)
+def test_kind_labels_preserved_and_only_listed_ids_projected(
+    factory: FactoryRuntime, project: Project, kind: str
+) -> None:
+    caller = _as(project)
+    label = {"key": "kind", "value": kind}
+    created = tickets.create_ticket(factory, caller, title="Work", labels=[label])
+    assert created["labels"] == [label]
+    ticket = _file(factory, project)
+    result = tickets.update_ticket(factory, caller, ticket, add_labels=[label])
+    assert result["labels"] == [label]
+    result = tickets.update_ticket(factory, caller, ticket, title="Retitled")
+    assert result["labels"] == [label]
+    with factory.tickets._session("inspect_kind_projection") as session:
+        rows = session.execute(
+            select(SqlProjectTicket.id, SqlProjectTicket.kind).where(
+                SqlProjectTicket.project_id == project.id
+            )
+        )
+        expected = "bug" if kind == "bug" else None
+        assert dict(rows.all()) == {created["id"]: expected, ticket: expected}

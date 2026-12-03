@@ -59,6 +59,9 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri
     )
     [created] = tickets.list_events(project_id, ticket.id).items
     assert created.actor.session_id == "42"
+    updated = tickets.update_ticket(project_id, ticket.id, actor=agent, title="Renamed")
+    assert updated is not None and updated.title == "Renamed"
+    assert tickets.latest_event(project_id, ticket.id, "updated").actor.session_id == "42"
     appended = tickets.append_event(project_id, ticket.id, kind="comment", payload={}, actor=agent)
     assert appended is not None and appended.actor.session_id == "42"
 

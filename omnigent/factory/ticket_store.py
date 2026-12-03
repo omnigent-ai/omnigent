@@ -58,6 +58,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
+from omnigent.factory.ticket_kinds import project_kinds
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.uuid import parse_uuid as parse_id
 
@@ -465,6 +466,7 @@ class SqlAlchemyProjectTicketStore:
                 created_at=now,
                 updated_at=now,
             )
+            _keep_filter_columns(session, row)
             session.add(row)
             created = {**(payload or {}), **recorded}
             session.add(_event_row(row, 0, "created", created, actor, now, self._session_ids))
@@ -731,6 +733,7 @@ class SqlAlchemyProjectTicketStore:
             moves = set(changes) == {"stage_id"} and stage_id != row.stage_id
             for name, value in changes.items():
                 setattr(row, name, value)
+            _keep_filter_columns(session, row)
             _append(
                 session,
                 row,
@@ -837,6 +840,8 @@ class SqlAlchemyProjectTicketStore:
             ]
             if events and change.latest_update is not None:
                 row.latest_update = change.latest_update
+            if changed or events:
+                _keep_filter_columns(session, row)
             flush_envelope_rows(session)
             return _ticket(row), [_event(event, self._session_ids) for event in events]
 
@@ -1440,7 +1445,7 @@ class SqlAlchemyProjectTicketStore:
             return count_project_tickets(session, project_id, limit=limit)
 
     def delete_project_ticket_batch(self, project_id: str) -> dict[str, int]:
-        """Remove at most 5,000 rows, including activity, without decrypting them."""
+        """Remove at most :data:`DELETE_BATCH` rows, including activity, without decryption."""
 
         def write(session: Session) -> dict[str, int]:
             if _lock_project(session, project_id) is None:
@@ -1456,7 +1461,7 @@ class SqlAlchemyProjectTicketStore:
                     .with_for_update()
                 )
             )
-            budget = 5_000
+            budget = DELETE_BATCH
             deleted = 0
             for ticket_id in ids:
                 key = (current_workspace_id(), project_id, ticket_id)
@@ -1471,7 +1476,7 @@ class SqlAlchemyProjectTicketStore:
                 deleted += 1
             return {
                 "deleted": deleted,
-                "removed_rows": 5_000 - budget,
+                "removed_rows": DELETE_BATCH - budget,
                 "remaining": count_project_tickets(session, project_id),
             }
 
@@ -1543,6 +1548,34 @@ def _delete_child_batch(
     if ids:
         session.execute(delete(model).where(*_child_filter(model, key), order.in_(ids)))
     return len(ids)
+
+
+def owner_filter_id(requested_by: str | None) -> str | None:
+    """Preserve the authenticated requester's canonical ID for its owner lane."""
+    return requested_by or None
+
+
+def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
+    """Derive filter values from current sources, preserving every encrypted label."""
+    # Import locally: assignee encoding also uses this store's id parser.
+    from omnigent.factory.assignees import assigned_identity
+
+    labels = {label["key"]: label.get("value", "") for label in row.labels}
+    row.owner_id = owner_filter_id(row.requested_by)
+    row.assignee_id = assigned_identity(labels.get("assignee"))
+    kind = labels.get("kind")
+    config: dict[str, Any] = {}
+    if kind:
+        with session.no_autoflush:
+            project = session.get(
+                SqlProject,
+                (
+                    current_workspace_id() if row.workspace_id is None else row.workspace_id,
+                    row.project_id,
+                ),
+            )
+        config = project_entity(project).config if project is not None else {}
+    row.kind = kind if kind and kind in project_kinds(config) else None
 
 
 def _lock_project(session: Session, project_id: str) -> Project | None:
@@ -1786,6 +1819,7 @@ def move_locked_ticket(
     """
     ticket.stage_id = stage_id
     ticket.latest_update = latest_update
+    _keep_filter_columns(session, ticket)
     if not _has_room(ticket, stage_move=True):
         ticket.updated_at = now_epoch()
         return False
