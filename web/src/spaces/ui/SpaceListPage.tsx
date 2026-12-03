@@ -16,6 +16,8 @@ import {
   Trash2Icon,
 } from "lucide-react";
 
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
+
 import { PageScroll } from "@/components/PageScroll";
 import { Button } from "@/components/ui/button";
 import {
@@ -36,7 +38,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { spaceSharingAvailable } from "@/lib/permissionsApi";
 import { useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import type { SharedSpace, Space } from "@/spaces/api/spaceApi";
+import { type SharedSpace, type Space, getSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt } from "@/spaces/host/spaceBuild";
 import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
 import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
@@ -46,6 +48,7 @@ import { SpaceStartDialog } from "./SpaceStart";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { IN_APP_SPACE_OPEN, appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
 import {
+  invalidateSpaces,
   usePinSpace,
   useRenameSpace,
   useSharedSpaces,
@@ -70,12 +73,31 @@ function ownSubtitle(space: Space, pinned: boolean): string {
   return pinned ? `${state} · Pinned to sidebar` : state;
 }
 
-/** Opens a draft's build again in New session, with the description it was made for. */
-function resumeDraft(space: Space, navigate: ReturnType<typeof useNavigate>): void {
-  if (!space.draft) return;
-  markSpaceSessionPending(space.id);
-  const prompt = composeSpaceBuildPrompt(space, space.draft.description);
-  navigate(appPathFromUrl(spaceBoardNewSessionUrl(space.id, prompt)));
+/**
+ * Opens a draft's build again in New session, with the description it was made for. The
+ * server is asked first: a session may have taken the draft since the list was loaded.
+ */
+async function resumeDraft(
+  listed: Space,
+  navigate: ReturnType<typeof useNavigate>,
+  queryClient: QueryClient,
+): Promise<void> {
+  let current: Space;
+  try {
+    current = await getSpace(listed.id);
+  } catch {
+    invalidateSpaces(queryClient);
+    toast.error(`Couldn’t open “${listed.name}”.`);
+    return;
+  }
+  if (!current.draft) {
+    invalidateSpaces(queryClient);
+    toast(`“${current.name}” was started in a session, so there is no draft to resume.`);
+    return;
+  }
+  markSpaceSessionPending(current.id);
+  const prompt = composeSpaceBuildPrompt(current, current.draft.description);
+  navigate(appPathFromUrl(spaceBoardNewSessionUrl(current.id, prompt)));
 }
 
 /** One space as a card like an automation's row; it opens the space full screen. A draft
@@ -97,6 +119,7 @@ function SpaceRow({
   onRename?: () => void;
 }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const pin = usePinSpace();
   const hasMenu = onDelete !== undefined || onRename !== undefined || pinned !== undefined;
   const draft = space.draft !== undefined && space.draft !== null;
@@ -118,7 +141,7 @@ function SpaceRow({
         aria-label={draft ? `Resume building ${space.name}` : `Open ${space.name}`}
         onClick={() =>
           draft
-            ? resumeDraft(space, navigate)
+            ? void resumeDraft(space, navigate, queryClient)
             : navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN })
         }
         className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:content-['']"
@@ -146,7 +169,7 @@ function SpaceRow({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="min-w-40">
             {draft && (
-              <DropdownMenuItem onSelect={() => resumeDraft(space, navigate)}>
+              <DropdownMenuItem onSelect={() => void resumeDraft(space, navigate, queryClient)}>
                 <PlayIcon className="size-4" />
                 Resume build
               </DropdownMenuItem>
@@ -422,6 +445,8 @@ export function SpaceListPage() {
         <DeleteSpaceDialog
           space={deleteTarget}
           draft={deleteTarget.draft != null}
+          // The list holds the viewer's own spaces.
+          undoable
           onClose={() => setDeleteTarget(null)}
           onCloseAutoFocus={(event) => focusRow(event, deleteTarget.id)}
         />

@@ -542,7 +542,7 @@ async def test_a_description_makes_an_unbuilt_draft_that_the_list_shows_until_it
     assert shared.status_code == 200 and shared.json()["draft"] is None
 
     too_long = await client.post(
-        "/v1/spaces", json={"name": "Long", "description": "x" * 8001}, headers=_as(ALICE)
+        "/v1/spaces", json={"name": "Long", "description": "x" * 17000}, headers=_as(ALICE)
     )
     assert too_long.status_code == 400
 

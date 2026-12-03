@@ -131,8 +131,9 @@ MAX_SESSION_SPACES = 20
 SPACE_RESTORE_WINDOW_S = 60 * 60
 # Trashed spaces one request purges at most, so a request's work stays bounded.
 _PURGE_PER_CALL = 8
-# The most text a space's first description keeps (the build message it becomes).
-MAX_DRAFT_DESCRIPTION_CHARS = 8000
+# The most a space's first description may take, as JSON (a document holds 32 KiB, and JSON
+# escapes control and non-ASCII characters, so the bound is on the encoded size).
+MAX_DRAFT_DESCRIPTION_BYTES = 16 * 1024
 COMMENT_STATUSES = frozenset({"draft", "addressed"})
 MAX_COMMENT_CHARS = 4000
 _KNOWN_CAPABILITIES = frozenset({"data.read", "data.write", "sessions.read"})
@@ -295,9 +296,10 @@ def _space_name(value: Any) -> str:
 def _draft_description(value: Any) -> str:
     if value is None:
         return ""
-    if not isinstance(value, str) or len(value) > MAX_DRAFT_DESCRIPTION_CHARS:
+    encoded = isinstance(value, str) and json.dumps(value).encode("utf-8")
+    if not encoded or len(encoded) > MAX_DRAFT_DESCRIPTION_BYTES:
         raise InvalidInput(
-            f"description must be text of at most {MAX_DRAFT_DESCRIPTION_CHARS} characters"
+            f"description must be text of at most {MAX_DRAFT_DESCRIPTION_BYTES} bytes as JSON"
         )
     return value
 
@@ -947,14 +949,20 @@ class SpaceService:
         # The name, mode and owner a template reads from code/ alone.
         self._save_settings(space, mode="space", name=space.name)
         if text:
-            with self._writing_own_files():
-                self._own_draft(space).create(
-                    "draft",
-                    "current",
-                    {"description": text},
-                    "draft-" + _digest([space.id, text]),
-                    self.viewer.user_id,
-                )
+            try:
+                with self._writing_own_files():
+                    self._own_draft(space).create(
+                        "draft",
+                        "current",
+                        {"description": text},
+                        "draft-" + _digest([space.id, text]),
+                        self.viewer.user_id,
+                    )
+            except BaseException:
+                # Not left behind without the description the caller asked for.
+                with contextlib.suppress(Exception):
+                    self.store.delete(space.id)
+                raise
         self._purge_trash()
         return self._app(space, self.access.permissions(self.viewer.user_id, space))
 
@@ -970,9 +978,21 @@ class SpaceService:
         except (StoreError, OSError):
             _log.warning("could not purge trashed spaces", exc_info=True)
             return
-        # The viewer's own folders for them go now; others' the next time they ask.
-        for space_id in purged:
-            self._forget_own(space_id)
+        for space in purged:
+            # The owner's folder for the space and the purging viewer's go now; any other
+            # viewer's the next time they ask for it.
+            self._forget_folder_of(space.owner_id, space.owner_registration, space.id)
+            self._forget_own(space.id)
+
+    def _forget_folder_of(self, user_id: str, registration: str | None, space_id: str) -> None:
+        """Remove another user's folder for a purged space; best effort, as :meth:`_forget_own`."""
+        files = self.store.user_files(user_id, owner_registration=registration)
+        if not files.supports_delete:
+            return
+        try:
+            files.delete_tree(f"{USER_SPACES_ROOT}/{space_id}")
+        except (StoreError, OSError):
+            _log.warning("could not remove a purged space's folder", exc_info=True)
 
     def _after_owned_write(self) -> None:
         """A write for the viewer's registration that lands after that account was deleted
@@ -1098,19 +1118,28 @@ class SpaceService:
             if not owned_by(space, self.viewer.user_id, self.viewer.registration)
         ]
         permissions = self.access.permissions_many(self.viewer.user_id, others)
-        readable = [
+        # A space in its restore window is kept with its entry and the viewer's folder, so a
+        # restore finds them; it is only hidden from the list meanwhile.
+        trashed = {
+            item["space_id"]
+            for item in opened
+            if item["space_id"] not in found and self.store.trashed(item["space_id"]) is not None
+        }
+        kept = [
             item
             for item in opened
-            if item["space_id"] in found and permissions.get(item["space_id"], NO_ACCESS).read
+            if item["space_id"] in trashed
+            or (item["space_id"] in found and permissions.get(item["space_id"], NO_ACCESS).read)
         ]
-        if len(readable) != len(opened):
+        readable = [item for item in kept if item["space_id"] in found]
+        if len(kept) != len(opened):
             # Revoked, deleted or now the viewer's own: forget them.
             try:
-                self._save_shelf("opened", "all", current, {"items": readable})
+                self._save_shelf("opened", "all", current, {"items": kept})
             except (StoreError, OSError):
                 _log.warning("could not prune the opened spaces", exc_info=True)
             for item in opened:
-                if item["space_id"] not in found:
+                if item["space_id"] not in found and item["space_id"] not in trashed:
                     self._forget_own(item["space_id"])
         # Newest first, then by ID; a cursor names the last entry returned, so entries pruned
         # between pages never shift the next page past one the viewer can open.
@@ -1236,8 +1265,11 @@ class SpaceService:
         return self._remove(space)
 
     def _remove(self, space: Space) -> dict:
-        """Takes the space out of the live set; see :meth:`delete`."""
-        if self.store.supports_restore:
+        """Takes the space out of the live set; see :meth:`delete`. Only the owner gets the
+        restore window: a manager who isn't the owner deletes it outright."""
+        if self.store.supports_restore and owned_by(
+            space, self.viewer.user_id, self.viewer.registration
+        ):
             keep_until = time.time() + SPACE_RESTORE_WINDOW_S
             # The sharing stays with the trashed space: nothing reads it while it is trashed,
             # and purge_trash drops it with the files.
@@ -1263,8 +1295,9 @@ class SpaceService:
         trashed = self.store.trashed(app_id)
         if trashed is None or not owned_by(trashed, self.viewer.user_id, self.viewer.registration):
             raise NotFound("Space not found")
-        self._after_owned_write()
-        restored = self.store.restore(app_id)
+        # Notifies a deleted account's cleanup only after the space is back in its owner's index.
+        with self._writing_own_files():
+            restored = self.store.restore(app_id)
         if restored is None:
             raise NotFound("Space not found")
         return self._app(restored, self.access.permissions(self.viewer.user_id, restored))

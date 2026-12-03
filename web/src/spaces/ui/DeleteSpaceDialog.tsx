@@ -53,6 +53,7 @@ export function announceSpaceDeleted(
 export function DeleteSpaceDialog({
   space,
   draft = false,
+  undoable = false,
   onClose,
   onDeleted,
   onCloseAutoFocus,
@@ -60,13 +61,15 @@ export function DeleteSpaceDialog({
   space: Pick<Space, "id" | "name">;
   /** The space is the viewer's unbuilt draft: the dialog discards it rather than deletes it. */
   draft?: boolean;
+  /** The viewer owns the space, the only one who can undo a delete. */
+  undoable?: boolean;
   onClose: () => void;
   onDeleted?: () => void;
   /** Where focus goes once the dialog closes; Radix's default is the element that opened it. */
   onCloseAutoFocus?: (event: Event) => void;
 }) {
   const info = useServerInfo();
-  const restorable = info !== "loading" && info.space_restore === true;
+  const restorable = undoable && info !== "loading" && info.space_restore === true;
   const queryClient = useQueryClient();
   const deleteSpace = useDeleteSpace();
   const discardDraft = useDiscardDraftSpace();

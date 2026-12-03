@@ -684,8 +684,9 @@ class LocalSpaceStore(SpaceStore):
                 ):
                     owned.append(space)
                 elif not self._read_only:
-                    with contextlib.suppress(FileNotFoundError):
-                        (owner_dir / segment / space_id).unlink()
+                    self._drop_stale_marker(
+                        owner_dir, segment, space_id, owner_id, owner_registration
+                    )
             if number < last and (len(owned) == limit or reads_left == 0 or number > start_number):
                 return owned, f"{self._segment_name(number + 1)}/"
         return owned, None
@@ -779,6 +780,44 @@ class LocalSpaceStore(SpaceStore):
         found = self._trashed_record(space_id, time.time())
         return found[0] if found is not None else None
 
+    def _drop_stale_marker(
+        self, owner_dir: Path, segment: str, space_id: str, owner_id: str, registration: str | None
+    ) -> None:
+        """Removes an owner-index marker whose space is gone. Checked under the owner's lock,
+        which a restore holds while it puts the space back, so a space being restored is never
+        taken for a stale marker."""
+        try:
+            with self._owner_index(owner_dir):
+                current = self._read_metadata(space_id)
+                if (
+                    current is not None
+                    and current.owner_id == owner_id
+                    and current.owner_registration == registration
+                ):
+                    return
+                with contextlib.suppress(FileNotFoundError):
+                    (owner_dir / segment / space_id).unlink()
+        except Conflict:
+            # Busy with another change to the owner's index: the marker waits for a later page.
+            return
+
+    def _restorable_segment(self, owner_dir: Path, space: Space, segment: str) -> str:
+        """The segment a restored space is listed under: its own if that has room, else the
+        newest segment with room. Rewrites the space's metadata when it moves."""
+        try:
+            used = len(os.listdir(owner_dir / segment))
+        except FileNotFoundError:
+            used = 0
+        if used < _OWNER_SEGMENT_SIZE:
+            return segment
+        moved = self._segment_with_room(owner_dir)
+        _replace_file(
+            self._tmp_dir,
+            self._retained_root / space.id / _METADATA_FILE,
+            self._metadata(space, moved),
+        )
+        return moved
+
     def restore(self, space_id: str) -> Space | None:
         with self._metadata_lock:
             found = self._trashed_record(space_id, time.time())
@@ -789,10 +828,9 @@ class LocalSpaceStore(SpaceStore):
             if live.exists():
                 return None
             owner_dir = self._owner_dir(space.owner_id, space.owner_registration)
+            # Held across the marker and the move, so a listing never sees one without the other.
             with self._owner_index(owner_dir):
-                # The marker goes back first: a crash after it leaves a marker whose space is
-                # gone, which a page of the owner's spaces removes, rather than a space no page
-                # lists.
+                segment = self._restorable_segment(owner_dir, space, segment)
                 self._index_space(owner_dir, segment, space_id)
                 try:
                     os.replace(self._retained_root / space_id, live)
@@ -822,8 +860,8 @@ class LocalSpaceStore(SpaceStore):
         now: float,
         before_purge: Callable[[str], None] | None = None,
         limit: int = 8,
-    ) -> list[str]:
-        purged: list[str] = []
+    ) -> list[Space]:
+        purged: list[Space] = []
         with self._metadata_lock:
             try:
                 with os.scandir(self._retained_root) as entries:
@@ -842,6 +880,7 @@ class LocalSpaceStore(SpaceStore):
                 until = _trash_until(retained)
                 if until is not None and until > now:
                     continue
+                record = self._parse_record(space_id, retained)
                 if before_purge is not None:
                     try:
                         before_purge(space_id)
@@ -856,7 +895,8 @@ class LocalSpaceStore(SpaceStore):
                     os.replace(retained, trash)
                 except FileNotFoundError:
                     continue
-                purged.append(space_id)
+                if record is not None:
+                    purged.append(record[0])
         self._empty_trash()
         return purged
 

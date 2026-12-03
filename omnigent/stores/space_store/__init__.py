@@ -450,13 +450,13 @@ class SpaceStore(ABC):
         now: float,
         before_purge: Callable[[str], None] | None = None,
         limit: int = 8,
-    ) -> list[str]:
+    ) -> list[Space]:
         """Permanently remove up to *limit* trashed spaces whose window passed by *now*.
 
         *before_purge* runs for each space first, to drop the sharing kept for it; if it
         raises, that space is kept and tried again on a later call.
 
-        :returns: The IDs removed.
+        :returns: The spaces removed, as they were trashed.
         """
         del now, before_purge, limit
         return []

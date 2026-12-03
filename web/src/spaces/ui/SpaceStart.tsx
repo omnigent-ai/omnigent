@@ -55,19 +55,22 @@ function SpaceStartContent({
   }, []);
   const openNewSession = useCallback(
     (space: Space, prompt: string) => {
+      // The new space is a draft in the list, which must not keep showing the old one.
+      invalidateSpaces(queryClient);
       markSpaceSessionPending(space.id);
       // Leaving New session without sending the message keeps the space as a draft.
       navigate(appPathFromUrl(spaceBoardNewSessionUrl(space.id, prompt)));
       onLeave?.();
     },
-    [navigate, onLeave],
+    [navigate, onLeave, queryClient],
   );
   const build = async (description: string) => {
     const space = await createSpace(spaceNameFrom(description), description);
-    // The new space is a draft in the list, which must not keep showing the old one.
-    invalidateSpaces(queryClient);
     if (dismissed.current) {
-      void deleteSpace(space.id).catch(() => undefined);
+      // Cancelled meanwhile: the list refreshes once the space is gone, never showing it.
+      void deleteSpace(space.id)
+        .catch(() => undefined)
+        .finally(() => invalidateSpaces(queryClient));
       return;
     }
     openNewSession(space, composeSpaceBuildPrompt(space, description));

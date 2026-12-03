@@ -447,6 +447,7 @@ export function SpaceActions({
       {deleting && (
         <DeleteSpaceDialog
           space={space}
+          undoable={space.owner_id === space.viewer_id}
           onClose={() => setDeleting(false)}
           onDeleted={onDeleted}
           onCloseAutoFocus={focusTrigger(menuTriggerRef)}

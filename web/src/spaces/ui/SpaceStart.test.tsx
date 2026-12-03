@@ -137,6 +137,38 @@ describe("New space", () => {
     expect(location().pathname).toBe("/space");
   });
 
+  it("refreshes the list only after a space whose create finished after Cancel is deleted", async () => {
+    let finishCreate: (space: Space) => void = () => {};
+    vi.mocked(createSpace).mockReturnValue(
+      new Promise<Space>((resolve) => {
+        finishCreate = resolve;
+      }),
+    );
+    let finishDelete: () => void = () => {};
+    vi.mocked(deleteSpace).mockReturnValue(
+      new Promise((resolve) => {
+        finishDelete = () => resolve({ restorableUntil: null });
+      }),
+    );
+    const { queryClient } = renderWithSpaces(<SpaceStartDialog open onOpenChange={vi.fn()} />, {
+      path: "/space",
+    });
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const dialog = screen.getByRole("dialog", { name: "New space" });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Describe the space" }), {
+      target: { value: "A reading list" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Build" }));
+    await waitFor(() => expect(createSpace).toHaveBeenCalled());
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    finishCreate(CREATED);
+    await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("new-1"));
+    // The space is still there until its delete finishes, so the list must not refetch it yet.
+    expect(invalidate).not.toHaveBeenCalled();
+    finishDelete();
+    await waitFor(() => expect(invalidate).toHaveBeenCalled());
+  });
+
   it("keeps the description and explains a failed build", async () => {
     vi.mocked(createSpace).mockRejectedValue(new Error("Spaces are turned off."));
     renderWithSpaces(<SpaceStartDialog open onOpenChange={vi.fn()} />);

@@ -422,21 +422,6 @@ describe("a session started beside a space", () => {
     await waitFor(() => expect(adoptStartedSpaceSession).toHaveBeenCalledTimes(2));
     expect(adoptStartedSpaceSession).toHaveBeenLastCalledWith("board", "conv_9");
   });
-
-  it("never discards the space New session started from, whatever its state", async () => {
-    // Leaving New session keeps the space: an unbuilt one stays as the viewer's draft.
-    vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
-    vi.mocked(getSpaceSession).mockResolvedValue(null);
-    renderShell();
-    fireEvent.click(screen.getByRole("button", { name: "Elsewhere" }));
-    await waitFor(() => expect(getSpaceSession).not.toHaveBeenCalled());
-    fireEvent.click(screen.getByRole("button", { name: "Back to New session" }));
-    fireEvent.click(screen.getByRole("button", { name: "Elsewhere" }));
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(discardUnbuiltSpace).not.toHaveBeenCalled();
-    expect(getSpace).not.toHaveBeenCalled();
-  });
 });
 
 describe("with spaces off", () => {

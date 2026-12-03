@@ -14,6 +14,7 @@ import pytest
 from omnigent.spaces import constraints as constraints_module
 from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
+from omnigent.spaces.access import SpacePermissions
 from omnigent.spaces.constraints import ConstraintGuard, ConstraintViolation
 from omnigent.spaces.documents import StoreLimits
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
@@ -4491,5 +4492,44 @@ def test_a_discarded_draft_can_be_restored_as_a_draft(spaces: Fixture) -> None:
 def test_a_description_too_long_is_refused_before_a_space_is_made(spaces: Fixture) -> None:
     service = spaces.service()
     with pytest.raises(InvalidInput):
-        service.create("Too long", "x" * (service_module.MAX_DRAFT_DESCRIPTION_CHARS + 1))
+        service.create("Too long", "x" * (service_module.MAX_DRAFT_DESCRIPTION_BYTES + 1))
+    # Control characters take six bytes each as JSON: far fewer characters than the bound
+    # still exceed it, and nothing may be left behind.
+    with pytest.raises(InvalidInput):
+        service.create("Escaped", "\x00" * 8000)
     assert service.list_owned() == {"items": [], "next_cursor": None}
+
+
+def test_only_the_owner_can_undo_a_delete_so_another_manager_deletes_outright(
+    spaces: Fixture,
+) -> None:
+    owner = spaces.service()
+    app = publish_board(owner)
+    manage = SpacePermissions(read=True, write_data=True, publish=True, manage=True)
+    spaces.access.share(app, 2, manage)
+    manager = spaces.service(2)
+
+    deleted = manager.delete(app["id"])
+    assert deleted == {"id": app["id"], "deleted": True, "restorable_until": None}
+    with pytest.raises(NotFound):
+        owner.restore(app["id"])
+
+
+def test_a_restore_notifies_a_deleted_accounts_cleanup_only_after_the_space_is_written_back(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = spaces.service()
+    app = publish_board(owner)
+    owner.delete(app["id"])
+    events: list[str] = []
+    real_restore = spaces.store.restore
+
+    def restore(space_id: str):  # type: ignore[no-untyped-def]
+        events.append("restore")
+        return real_restore(space_id)
+
+    monkeypatch.setattr(spaces.store, "restore", restore)
+    monkeypatch.setattr(owner, "_after_owned_write", lambda: events.append("notify"))
+    owner.restore(app["id"])
+    # A deleted account's cleanup that starts before the write would miss the restored space.
+    assert events == ["restore", "notify"]

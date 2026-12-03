@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from omnigent.spaces import service as service_module
-from tests.spaces.conftest import READ, Fixture, GrantedAccess, person
+from tests.spaces.conftest import EDIT, READ, Fixture, GrantedAccess, person
 from tests.spaces.test_space_service import publish_board
 
 
@@ -61,7 +61,11 @@ def test_shared_with_you_is_the_spaces_the_viewer_opened(unlisted: Fixture) -> N
     assert opened_ids(owner) == []
 
 
-def test_revoked_and_deleted_spaces_drop_out_and_are_forgotten(unlisted: Fixture) -> None:
+def test_revoked_and_deleted_spaces_drop_out_and_are_forgotten(
+    unlisted: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Restore window passed: a deleted space is gone for good, not kept for an undo.
+    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", 0)
     owner = unlisted.service(1)
     kept, revoked, deleted = (publish_board(owner) for _ in range(3))
     for app in (kept, revoked, deleted):
@@ -177,3 +181,27 @@ def test_a_malformed_cursor_is_invalid_input(unlisted: Fixture, cursor: object) 
         unlisted.service(2).shared(cursor=cursor)
     with pytest.raises(InvalidInput):
         unlisted.service(2).templates(cursor=cursor)
+
+
+def test_a_trashed_space_keeps_the_viewers_entry_and_folder_until_it_is_restored(
+    unlisted: Fixture,
+) -> None:
+    owner = unlisted.service(1)
+    app = publish_board(owner)
+    unlisted.access.share(app, 2, EDIT)
+    reader = unlisted.service(2)
+    reader.content(app["id"])
+    # The viewer's own space session for the space, kept in their folder.
+    reader.set_space_session(app["id"], {"session_id": "s_read"})
+    folder = unlisted.store._user_dir(person(2)) / "spaces" / app["id"]
+    assert folder.exists()
+
+    owner.delete(app["id"])
+    # Hidden from the list while trashed, but neither the entry nor the folder is pruned.
+    assert reader.shared()["items"] == []
+    assert opened_ids(reader) == [app["id"]]
+    assert folder.exists()
+
+    owner.restore(app["id"])
+    assert [item["id"] for item in reader.shared()["items"]] == [app["id"]]
+    assert reader.get_space_session(app["id"])["session_id"] == "s_read"

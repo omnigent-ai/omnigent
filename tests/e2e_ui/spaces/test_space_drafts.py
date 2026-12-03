@@ -9,36 +9,14 @@ runs, so the build is never sent.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-
 import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
-from tests._helpers.live_server import isolated_local_server
 from tests._helpers.polling import poll_until
-from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
 
 _DESCRIPTION = "Watch our checkout error rate"
 _UI_MS = 20_000
-
-
-@pytest.fixture(scope="module")
-def spaces_server(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Run a server with ``OMNIGENT_FEATURES=spaces`` and yield its URL."""
-    with isolated_local_server(
-        tmp_path_factory.mktemp("spaces_drafts_server"),
-        env={
-            "OMNIGENT_FEATURES": "spaces",
-            "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
-            "PYTHONPATH": server_pythonpath(_REPO_ROOT),
-        },
-        executable=server_executable(),
-        cwd=compat_server_cwd(),
-        health_timeout=180.0,
-    ) as base_url:
-        yield base_url
 
 
 def _spaces(base: str) -> list[dict]:
@@ -47,6 +25,8 @@ def _spaces(base: str) -> list[dict]:
     return resp.json()["items"]
 
 
+# Drafts and restore need a server from this release on.
+@pytest.mark.min_server_version("0.25.0")
 def test_an_unbuilt_space_survives_leaving_and_reloading_until_it_is_discarded(
     page: Page, spaces_server: str
 ) -> None:

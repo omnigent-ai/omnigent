@@ -783,7 +783,7 @@ def test_a_trashed_space_past_its_window_is_not_restored_and_is_purged(
     assert store.trashed(space.id) is None
     assert store.restore(space.id) is None
     # Not purged until a purge step runs; then its files and its trash marker go.
-    assert store.purge_trash(now=time.time()) == [space.id]
+    assert [item.id for item in store.purge_trash(now=time.time())] == [space.id]
     assert store.purge_trash(now=time.time()) == []
     assert not (Path(store.storage_location) / ".retained" / space.id).exists()
     assert store.restore(space.id) is None
@@ -814,7 +814,7 @@ def test_purge_keeps_trash_whose_window_is_open_and_retries_refused_ones(
     assert asked == [expired.id]
     assert (retained / expired.id).is_dir()
 
-    assert store.purge_trash(now=now) == [expired.id]
+    assert [item.id for item in store.purge_trash(now=now)] == [expired.id]
     assert not (retained / expired.id).exists()
     assert (retained / open_window.id).is_dir()
     assert store.restore(open_window.id) == open_window
@@ -854,3 +854,52 @@ def test_the_base_store_deletes_outright_and_restores_nothing(tmp_path: Path) ->
     assert SpaceStore.trashed(store, space.id) is None
     assert SpaceStore.restore(store, space.id) is None
     assert SpaceStore.purge_trash(store, now=time.time()) == []
+
+
+def test_a_restored_space_takes_a_segment_with_room_when_its_own_is_full(
+    store: LocalSpaceStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    monkeypatch.setattr(local_module, "_OWNER_SEGMENT_SIZE", 2)
+    first, second = store.create(ALICE, "A"), store.create(ALICE, "B")
+    store.trash(first.id, keep_until=time.time() + 3600)
+    store.trash(second.id, keep_until=time.time() + 3600)
+    # The emptied segment fills again before the first space comes back.
+    refills = [store.create(ALICE, name) for name in ("C", "D")]
+
+    assert store.restore(first.id) == first
+    owner_dir = store._owner_dir(ALICE)
+    assert len(os.listdir(owner_dir / "s00000000")) == 2
+    assert store._read_record(first.id)[1] == "s00000001"
+    assert sorted(item.id for item in store.iter_owned(ALICE)) == sorted(
+        [first.id, *(refill.id for refill in refills)]
+    )
+
+
+def test_a_listing_during_a_restore_never_drops_the_space_being_restored(
+    store: LocalSpaceStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    space = store.create(ALICE, "Board")
+    store.trash(space.id, keep_until=time.time() + 3600)
+    listings: list[threading.Thread] = []
+    real_replace = os.replace
+
+    def replace_after_a_listing_starts(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        # The space is put back: a listing starts meanwhile, sees the owner's marker and no
+        # space yet, and must wait for the restore instead of removing the marker.
+        if str(source).endswith(space.id) and "retained" in str(source):
+            listing = threading.Thread(target=lambda: list(store.iter_owned(ALICE)))
+            listing.start()
+            listings.append(listing)
+            time.sleep(0.2)
+        return real_replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(local_module.os, "replace", replace_after_a_listing_starts)
+    assert store.restore(space.id) == space
+    for listing in listings:
+        listing.join(timeout=30)
+    monkeypatch.setattr(local_module.os, "replace", real_replace)
+    assert [item.id for item in store.iter_owned(ALICE)] == [space.id]
