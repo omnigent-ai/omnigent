@@ -1,6 +1,11 @@
 import { create } from "zustand";
 
 import {
+  applyCustomTheme,
+  readCustomTheme,
+  STORAGE_KEY as CUSTOM_THEME_STORAGE_KEY,
+} from "@/lib/customTheme";
+import {
   applyThemePalette,
   readThemePalette,
   STORAGE_KEY,
@@ -41,6 +46,7 @@ export function reloadThemePalette(): void {
 export function followThemePaletteChanges(): () => void {
   const onStorage = (event: StorageEvent) => {
     if (event.key === STORAGE_KEY) reloadThemePalette();
+    if (event.key === CUSTOM_THEME_STORAGE_KEY) applyCustomTheme(readCustomTheme());
   };
   window.addEventListener("storage", onStorage);
   return () => window.removeEventListener("storage", onStorage);
