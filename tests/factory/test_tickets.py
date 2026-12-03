@@ -556,6 +556,49 @@ def test_a_finish_date_follows_stage_edits(
     assert tickets.get_ticket(factory, _as(edited), merged)["completed_at"] is None
 
 
+def test_the_summary_counts_delivered_work_by_the_stage_each_ticket_is_in(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "merged", "name": "Merged", "is_complete": True, "outcome": "done"},
+                {"id": "shipped", "name": "Shipped", "is_complete": True, "outcome": "done"},
+                {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
+            ]
+        },
+        moves={},
+    )
+    edited = factory.project(project.id)
+    assert edited is not None
+    owner = _as(edited)
+    _file(factory, edited, "Still open")
+    for stage in ("merged", "merged", "shipped"):
+        tickets.update_ticket(factory, owner, _file(factory, edited), stage_id=stage)
+    # Done once and cancelled since: it counts where it is now.
+    regretted = _file(factory, edited, "Regretted")
+    tickets.update_ticket(factory, owner, regretted, stage_id="merged")
+    tickets.update_ticket(factory, owner, regretted, stage_id="dropped")
+    summary = tickets.ticket_summary(factory, owner)
+    assert [
+        (row["id"], row["is_complete"], row["outcome"], row["count"]) for row in summary["stages"]
+    ] == [
+        ("open", False, None, 1),
+        ("merged", True, "done", 2),
+        ("shipped", True, "done", 1),
+        ("dropped", True, "cancelled", 1),
+    ]
+    assert summary["delivered"] == {"count": 3, "more": False}
+    assert summary["cancelled"] == {"count": 1, "more": False}
+    # A total past a stage's bound says so, as the stage does.
+    monkeypatch.setattr(tickets, "SUMMARY_STAGE_COUNT_MAX", 1)
+    capped = tickets.ticket_summary(factory, owner)
+    assert capped["delivered"] == {"count": 2, "more": True}
+
+
 def test_assignees_store_the_role_id_and_show_its_current_name(
     factory: FactoryRuntime, project: Project
 ) -> None:

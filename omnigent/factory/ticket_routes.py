@@ -195,7 +195,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.get(tickets_path + "/summary")
     async def ticket_summary(request: Request, caller: reader) -> dict[str, Any]:
-        """How many tickets each stage holds, counted up to a bound per stage."""
+        """How many tickets each stage holds, counted up to a bound per stage, with the
+        delivered and cancelled totals of the end stages."""
         return await run(request, caller, tickets.ticket_summary)
 
     @router.get(ticket_path)

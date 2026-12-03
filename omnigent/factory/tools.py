@@ -293,7 +293,9 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "ticket_summary",
-        "Count the tickets in each stage, up to a bound per stage." + _SCOPE,
+        "Count the tickets in each stage, up to a bound per stage, with each stage's "
+        "is_complete and outcome, and how many are in done end stages (delivered) and in "
+        "cancelled end stages. A ticket counts by the stage it's in now." + _SCOPE,
         _NoArguments,
         _in_thread(tickets.ticket_summary),
     ),
