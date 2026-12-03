@@ -74,7 +74,10 @@ class EnvelopeCipher(Protocol):
         ...
 
     def decrypt(self, metadata: dict[str, str], ciphertext: bytes) -> bytes:
-        """Return the plaintext for *ciphertext* written with *metadata*."""
+        """Return plaintext, or raise EnvelopeDecodeError for permanent damage.
+
+        Other failures mean temporary unavailability and fail the whole read.
+        """
         ...
 
 

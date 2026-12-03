@@ -321,10 +321,10 @@ def test_batch_helpers_preserve_mixed_types_order_bounds_and_domains(
     set_envelope_cipher(factory, domain="factory")
     set_envelope_cipher(default)
     text_column = EnvelopedText(1024, domain="factory")
-    json_column = EnvelopedJSON(1024, domain="factory")
+    json_column = EnvelopedJSON(128, domain="factory")
     values = [
         ("123", text_column),
-        ({"title": "other"}, EnvelopedJSON(1024)),
+        ({"title": "other"}, EnvelopedJSON(256)),
         (123, json_column),
         ("", text_column),
     ]
@@ -378,7 +378,17 @@ def test_batch_size_bounds_match_column_types(text: bool) -> None:
     with pytest.raises(envelope.EnvelopeSizeError):
         seal_many(workspace, ["abcd"], max_stored_bytes=1, domain="default")
     with pytest.raises(envelope.EnvelopeDecodeError):
-        open_many(workspace, [seal_text("abcd")], max_stored_bytes=1, domain="default")
+        raw = seal_text("abcd") if text else seal("abcd")
+        open_many(workspace, [raw], max_stored_bytes=1, domain="default")
+    set_envelope_cipher(_BatchCipher())
+    raw = seal_text("abcd") if text else seal("abcd")
+    bound = len(raw)
+    assert seal_many(workspace, ["abcd"], max_stored_bytes=bound, domain="default") == [raw]
+    assert open_many(workspace, [raw], max_stored_bytes=bound, domain="default") == ["abcd"]
+    with pytest.raises(envelope.EnvelopeSizeError):
+        seal_many(workspace, ["abcd"], max_stored_bytes=bound - 1, domain="default")
+    with pytest.raises(envelope.EnvelopeDecodeError):
+        open_many(workspace, [raw], max_stored_bytes=bound - 1, domain="default")
 
 
 @pytest.mark.parametrize("failure", ["encrypt", "decrypt", "count", "damage", "header", "scope"])
@@ -428,3 +438,37 @@ def test_column_domain_is_part_of_the_sqlalchemy_type_cache() -> None:
         EnvelopedJSON(1024, domain="factory")._static_cache_key
         != EnvelopedJSON(1024)._static_cache_key
     )
+
+
+@pytest.mark.parametrize("damage", [False, True])
+def test_single_value_cipher_fallback_preserves_damage_slots(
+    monkeypatch: pytest.MonkeyPatch,
+    damage: bool,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id
+
+    cipher = _XorCipher()
+    set_envelope_cipher(cipher)
+    workspace = current_workspace_id()
+    bounds = {"max_stored_bytes": 1024, "domain": "default"}
+    stored = envelope.seal_envelopes(workspace, [0, 1, 2], **bounds)
+    decrypt = cipher.decrypt
+    calls = 0
+
+    def fail_one(metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            if damage:
+                raise envelope.EnvelopeDecodeError("damaged")
+            raise RuntimeError("unavailable")
+        return decrypt(metadata, ciphertext)
+
+    monkeypatch.setattr(cipher, "decrypt", fail_one)
+    if damage:
+        opened = envelope.open_json_envelope_page(workspace, stored, **bounds)
+        assert opened[0] == 0 and opened[2] == 2
+        assert isinstance(opened[1], envelope.EnvelopeDecodeError)
+    else:
+        with pytest.raises(EnvelopeCipherUnavailableError):
+            envelope.open_json_envelope_page(workspace, stored, **bounds)
