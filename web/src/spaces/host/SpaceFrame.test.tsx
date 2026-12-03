@@ -1302,6 +1302,10 @@ describe("SpaceFrame", () => {
     it("opens the session's composer by the selection while the space fills the screen", async () => {
       useSpaceRailRequest.setState({ fullScreenSpaceId: APP.id });
       const { select } = selectInFrame("conv_story");
+      // The actions render outside the frame, so a screen reader hears them from this live region.
+      expect(screen.getByRole("status").textContent).toBe(
+        "Text selected. Actions: Reply, Ask in side chat.",
+      );
 
       fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
 
@@ -1333,15 +1337,6 @@ describe("SpaceFrame", () => {
         expect.stringContaining("Signups climbed"),
         expect.stringContaining("702 weekly signups"),
       ]);
-    });
-
-    it("announces the selection's actions, which a keyboard user reaches from the frame", () => {
-      selectInFrame("conv_story");
-
-      expect(screen.getByRole("status").textContent).toBe(
-        "Text selected. Actions: Reply, Ask in side chat.",
-      );
-      expect(screen.getByRole("button", { name: /Reply/ })).toBeInTheDocument();
     });
   });
 });
