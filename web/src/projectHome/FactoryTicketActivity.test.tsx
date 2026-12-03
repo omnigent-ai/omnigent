@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { Link, MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -46,10 +46,18 @@ function open({
   push = false,
   lastPosition = 10,
   queryClient,
-}: { newest?: boolean; search?: string; push?: boolean; lastPosition?: number; queryClient?: QueryClient } = {}) {
-  const client = queryClient ?? new QueryClient({
-    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
-  });
+}: {
+  newest?: boolean;
+  search?: string;
+  push?: boolean;
+  lastPosition?: number;
+  queryClient?: QueryClient;
+} = {}) {
+  const client =
+    queryClient ??
+    new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
   clients.push(client);
   return {
     client,
@@ -278,22 +286,38 @@ describe("Factory activity paging", () => {
     };
     client.setQueryData(laneKey, stale);
     let finishLane!: (value: typeof stale) => void;
-    const refresh = client
-      .fetchQuery({
-        queryKey: laneKey,
-        queryFn: () =>
+    const fresh = {
+      ...stale,
+      pages: [
+        {
+          ...stale.pages[0],
+          tickets: [...stale.pages[0].tickets, { id: "new-ticket", last_position: 0 }],
+          unread: ["new-ticket"],
+        },
+      ],
+    };
+    const readLane = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
           new Promise<typeof stale>((resolve) => {
             finishLane = resolve;
           }),
-      })
-      .catch(() => undefined);
-    await act(async () => finishSeen({ ticket_id: "ticket", seen_position: 1 }));
-    expect(client.getQueryData<typeof stale>(laneKey)?.pages[0].unread).toEqual([]);
-    await act(async () => {
-      finishLane(stale);
-      await refresh;
-    });
-    expect(client.getQueryData<typeof stale>(laneKey)?.pages[0].unread).toEqual([]);
+      )
+      .mockResolvedValue(fresh);
+    const observer = new QueryObserver(client, { queryKey: laneKey, queryFn: readLane });
+    const stop = observer.subscribe(() => {});
+    try {
+      await act(async () => finishSeen({ ticket_id: "ticket", seen_position: 1 }));
+      await waitFor(() =>
+        expect(client.getQueryData<typeof stale>(laneKey)?.pages[0].tickets).toHaveLength(2),
+      );
+      expect(readLane).toHaveBeenCalledTimes(2);
+      await act(async () => finishLane(stale));
+      expect(client.getQueryData<typeof stale>(laneKey)?.pages[0].unread).toEqual(["new-ticket"]);
+    } finally {
+      stop();
+    }
   });
 
   it("does not patch lane caches from a marker response after the ticket closes", async () => {

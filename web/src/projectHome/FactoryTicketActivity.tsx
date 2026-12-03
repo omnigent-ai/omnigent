@@ -282,29 +282,36 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
       .then(async ({ seen_position }) => {
         if (cancelled) return;
         // A stale lane response must not restore a marker the server acknowledged.
+        const interrupted = new Set(
+          queryClient
+            .getQueryCache()
+            .findAll({ queryKey: laneKey, fetchStatus: "fetching" })
+            .map((query) => query.queryHash),
+        );
         await queryClient.cancelQueries({ queryKey: laneKey });
+        if (!cancelled) {
+          queryClient.setQueriesData<InfiniteData<LanePage>>(
+            { queryKey: [...factoryKeys.board(projectId), "lane"] },
+            (data) =>
+              data && {
+                ...data,
+                pages: data.pages.map((page) => ({
+                  ...page,
+                  unread: page.unread.filter(
+                    (id) =>
+                      id !== ticketId ||
+                      page.tickets.some(
+                        (ticket) => ticket.id === id && ticket.last_position > seen_position,
+                      ),
+                  ),
+                })),
+              },
+          );
+        }
         void queryClient.invalidateQueries({
           queryKey: laneKey,
-          predicate: (query) => query.state.data === undefined,
+          predicate: (query) => query.state.data === undefined || interrupted.has(query.queryHash),
         });
-        if (cancelled) return;
-        queryClient.setQueriesData<InfiniteData<LanePage>>(
-          { queryKey: [...factoryKeys.board(projectId), "lane"] },
-          (data) =>
-            data && {
-              ...data,
-              pages: data.pages.map((page) => ({
-                ...page,
-                unread: page.unread.filter(
-                  (id) =>
-                    id !== ticketId ||
-                    page.tickets.some(
-                      (ticket) => ticket.id === id && ticket.last_position > seen_position,
-                    ),
-                ),
-              })),
-            },
-        );
       })
       // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
       .catch(() => undefined);
