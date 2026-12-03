@@ -5703,6 +5703,7 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
         "OMNIGENT_DEBUG_LOG_CLIENT_SECRET_COMMAND": "credential-helper --format raw",
         "OMNIGENT_MCP_AUTH_STATUS_FILE": "/srv/omnigent/mcp-auth-status.json",
         "OMNIGENT_CHROME_BROWSER_CDP_URL": "http://127.0.0.1:9222",
+        "OMNIGENT_CHROME_BROWSER_STATE_FILE": "/srv/omnigent/chrome-browser/state.json",
     }
 
     env = _build_runner_env(
@@ -5753,6 +5754,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     assert env["OMNIGENT_MCP_AUTH_STATUS_FILE"] == "/srv/omnigent/mcp-auth-status.json"
     # The runner's Chrome browser bridge attaches to this loopback DevTools address.
     assert env["OMNIGENT_CHROME_BROWSER_CDP_URL"] == "http://127.0.0.1:9222"
+    # ...and records which session owns which tab in the host's state file.
+    assert env["OMNIGENT_CHROME_BROWSER_STATE_FILE"] == "/srv/omnigent/chrome-browser/state.json"
     # KUBECONFIG is a filesystem path (not a secret) — kubectl, helm, k9s
     # need it to resolve the user's cluster contexts and namespaces.
     assert env["KUBECONFIG"] == "/home/alice/.kube/config"
