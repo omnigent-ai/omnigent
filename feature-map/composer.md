@@ -501,9 +501,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   dial, distinct from the new-session composer's effort choice.
 - Press Ctrl+Shift+M (Ctrl on every platform) to open the model picker without
   the gear; press Ctrl+Shift+L to focus the message box.
-- With CodeMirror and `chat_composer_codemirror` enabled, type `/model ` to
-  filter the inline list; Enter applies a row, Tab fills it, and Escape closes it.
-  Retry a failed catalog from the list. The textarea keeps the settings picker.
+- With CodeMirror and `chat_composer_codemirror` enabled, submit bare `/model`
+  to open the inline list instead of settings. Type `/model ` to filter it; Enter
+  applies a row, Tab fills it, and Escape closes it. Retry a failed catalog from
+  the list. The textarea keeps the settings picker.
 - In a new native session on a managed sandbox, open the model picker while it
   shows **Provisioning sandbox…**: it lists the provider's default catalog, the
   rows the new-session picker offered, until the session's host or its own

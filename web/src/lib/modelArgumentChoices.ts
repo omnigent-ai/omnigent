@@ -44,8 +44,15 @@ export function modelArgumentChoices(
     };
   });
   if (selection.offersDefault) {
+    let defaultValue = "__default__";
+    while (
+      rows.some((row) => row.value === defaultValue) ||
+      selection.unlistedModel === defaultValue
+    )
+      defaultValue += "_";
     rows.unshift({
-      value: DEFAULT_MODEL_CHOICE,
+      value: defaultValue,
+      applyValue: DEFAULT_MODEL_CHOICE,
       label: "Default",
       detail: "The agent's own model",
       current: selection.defaultCurrent,

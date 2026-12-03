@@ -282,7 +282,7 @@ export function useSessionPickerInputs(
   const catalogStatus = () => {
     if (codexModelOptions.length > 0 || !probeEnabled || !session?.hostId) return "ready";
     if (hostProbe.isError) return "error";
-    if (hostProbeOptions != null) return "ready";
+    if (hostProbeOptions !== undefined) return "ready";
     // Without data, a previously settled probe failed, even while retrying.
     if (hostProbe.isFetched) return "error";
     return hostProbe.isFetching ? "loading" : "ready";

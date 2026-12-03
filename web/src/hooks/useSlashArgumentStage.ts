@@ -188,10 +188,16 @@ export function useSlashArgumentStage({
     // The send chord in ⌘↵ mode sends, whichever row is highlighted.
     if (shouldPreferSendOverCompletion || event.altKey || event.ctrlKey || event.metaKey)
       return false;
-    if (index === retryIndex && event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      stage.retry?.();
-      return true;
+    if (index === retryIndex && !event.shiftKey) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        stage.retry?.();
+        return true;
+      }
+      if (event.key === "Tab") {
+        event.preventDefault();
+        return true;
+      }
     }
     const option = stage.options[index];
     if (!option) return false;

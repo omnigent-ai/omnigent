@@ -7,7 +7,8 @@ const OPTIONS = [
   { id: "gpt" },
 ];
 const defaultRow = {
-  value: "default",
+  value: "__default__",
+  applyValue: "default",
   label: "Default",
   detail: "The agent's own model",
   current: false,
@@ -33,6 +34,21 @@ describe("modelArgumentChoices", () => {
       { ...defaultRow, current: true },
       ...modelRows,
     ]);
+  });
+
+  it("keeps the synthetic Default distinct from colliding catalog and current ids", () => {
+    const options = [
+      { id: "default", displayName: "Catalog default" },
+      { id: "__default__", displayName: "Other" },
+    ];
+    const rows = modelArgumentChoices(options, { current: "default", supportsModelReset: true });
+    expect(rows.map((row) => row.value)).toEqual(["__default___", "default", "__default__"]);
+    expect(rows[0]).toMatchObject({ label: "Default", applyValue: "default", current: false });
+    expect(rows.filter((row) => row.current).map((row) => row.value)).toEqual(["default"]);
+    expect(new Set(rows.map((row) => row.value)).size).toBe(rows.length);
+
+    const unlisted = modelArgumentChoices([], { current: "__default__", supportsModelReset: true });
+    expect(unlisted.map((row) => row.value)).toEqual(["__default___", "__default__"]);
   });
 
   it("keeps an unlisted current model checked and disabled", () => {

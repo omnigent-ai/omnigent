@@ -4527,6 +4527,7 @@ function ComposerImpl(
       : null;
     const parts = trimmed.split(/\s+/);
     const cmd = parts[0].toLowerCase();
+    const arg = parts[1] ?? "";
     const opensGenericSideChat =
       cmd === "/side" &&
       !usesNativeSideChatFork(sessionHarness) &&
@@ -4537,6 +4538,21 @@ function ComposerImpl(
       pendingSideChatSessionsRef.current.has(useChatStore.getState().conversationId ?? "")
     )
       return;
+
+    if (
+      cmd === "/model" &&
+      !arg &&
+      text === undefined &&
+      showModel &&
+      canOpenModelArguments &&
+      (skill === null || skill.command === parts[0])
+    ) {
+      tailTextareaRef.current?.focus({ preventScroll: true });
+      setValue("/model ");
+      dirtyRef.current = true;
+      setCommandError(null);
+      return;
+    }
 
     // A send is actually happening: report it for both pointer clicks (which
     // reach here via the form submit) and Enter-key sends. Placed after the
@@ -4579,7 +4595,6 @@ function ComposerImpl(
       (skill !== null || isSlashCommandText(trimmed)) &&
       !carriesMessageContext(draft, files, sendContext)
     ) {
-      const arg = parts[1] ?? "";
       const sendSkill = (match: { command: string; args: string }) => {
         appendEntry(trimmed);
         onSendSlashCommand?.(match.command.slice(1), match.args);
@@ -4605,13 +4620,6 @@ function ComposerImpl(
       }
       if (cmd === "/goal" && showGoal && arg) {
         goalMessage = `/goal ${trimmed.slice(parts[0].length).trim()}`;
-      }
-      if (cmd === "/model" && !arg && text === undefined && showModel && canOpenModelArguments) {
-        tailTextareaRef.current?.focus({ preventScroll: true });
-        setValue("/model ");
-        dirtyRef.current = true;
-        setCommandError(null);
-        return;
       }
       // Bare "/model" when the session has a switchable model (claude-native):
       // sent as plaintext it would open Claude's interactive selector inside the

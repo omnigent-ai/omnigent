@@ -219,6 +219,10 @@ describe("useSlashArgumentStage's keys", () => {
       },
     );
     expect(stage.result.current.index).toBe(0);
+    const tab = { ...key("Tab"), preventDefault: vi.fn() };
+    expect(stage.result.current.handleKey(tab, intent)).toBe(true);
+    expect(tab.preventDefault).toHaveBeenCalledOnce();
+    expect(retry).not.toHaveBeenCalled();
     act(() => void stage.result.current.handleKey(key("Enter"), intent));
     expect(retry).toHaveBeenCalledOnce();
   });

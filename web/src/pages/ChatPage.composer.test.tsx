@@ -11484,7 +11484,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       const opus = screen.getByTestId("slash-argument-option-opus");
       const sonnet = screen.getByTestId("slash-argument-option-sonnet");
       expect(within(opus).getByLabelText("Current")).toBeInTheDocument();
-      expect(screen.getByTestId("slash-argument-option-default")).toBeInTheDocument();
+      expect(screen.getByTestId("slash-argument-option-__default__")).toBeInTheDocument();
       expect(editor).toHaveAttribute("aria-activedescendant", opus.id);
       fireEvent.keyDown(editor, { key: "ArrowDown" });
       expect(editor).toHaveAttribute("aria-activedescendant", sonnet.id);
@@ -11501,10 +11501,24 @@ describe("Composer with the CodeMirror release flag on", () => {
       const { editor } = await modelComposer();
       act(() => useChatStore.setState({ sessionModelOverride: null, llmModel: "opus" }));
       type(editor, "/model ");
-      const row = screen.getByTestId("slash-argument-option-default");
+      const row = screen.getByTestId("slash-argument-option-__default__");
       expect(within(menu()!).getAllByLabelText("Current")).toHaveLength(1);
       expect(within(row).getByLabelText("Current")).toBeInTheDocument();
       expect(editor).toHaveAttribute("aria-activedescendant", row.id);
+    });
+
+    it("keeps Default distinct from a catalog model named default", async () => {
+      const { editor } = await modelComposer({
+        codexModelOptions: [{ id: "default", displayName: "Catalog default" }],
+      });
+      act(() => useChatStore.setState({ sessionModelOverride: "default", llmModel: null }));
+      type(editor, "/model ");
+      const reset = screen.getByTestId("slash-argument-option-__default__");
+      const model = screen.getByTestId("slash-argument-option-default");
+      expect(reset).not.toBe(model);
+      expect(within(reset).queryByLabelText("Current")).toBeNull();
+      expect(within(model).getByLabelText("Current")).toBeInTheDocument();
+      expect(editor).toHaveAttribute("aria-activedescendant", model.id);
     });
 
     it("does not check a model while Smart Routing is active", async () => {
@@ -11629,6 +11643,19 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(menu()).not.toBeNull();
     });
 
+    it("opens bare /model without reporting a send", async () => {
+      const analytics = vi.fn();
+      setOmnigentHostConfig({ analytics });
+      onTestFinished(() => setOmnigentHostConfig({}));
+      const { editor } = await modelComposer();
+      type(editor, "/model");
+      fireEvent.submit(editor.closest("form")!);
+      expect(menu()).not.toBeNull();
+      expect(
+        analytics.mock.calls.filter(([event]) => event.componentId === "chat.composer.send"),
+      ).toHaveLength(0);
+    });
+
     it("refocuses and opens the list when a blurred composer submits bare /model", async () => {
       const { editor } = await modelComposer();
       type(editor, "/model");
@@ -11659,7 +11686,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       const { editor, props, rerender } = await modelComposer();
       act(() => useChatStore.setState({ sessionModelOverride: null, llmModel: null }));
       type(editor, "/model ");
-      const defaultRow = screen.getByTestId("slash-argument-option-default");
+      const defaultRow = screen.getByTestId("slash-argument-option-__default__");
       expect(editor).toHaveAttribute("aria-activedescendant", defaultRow.id);
       scroll.mockClear();
       type(editor, "son");
@@ -11692,7 +11719,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       const { editor } = await modelComposer({ codexModelOptions: [] });
       type(editor, "/model ");
       expect(menu()).toHaveTextContent("None listed for this session");
-      expect(screen.getByTestId("slash-argument-option-default")).toBeInTheDocument();
+      expect(screen.getByTestId("slash-argument-option-__default__")).toBeInTheDocument();
       type(editor, "custom-id");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(useChatStore.getState().setModel).toHaveBeenCalledWith("custom-id", expect.anything());
@@ -11745,7 +11772,7 @@ describe("Composer with the CodeMirror release flag on", () => {
         within(screen.getByTestId("slash-argument-option-opus")).queryByLabelText("Current"),
       ).toBeNull();
       expect(editor).toHaveAttribute("aria-activedescendant", sonnet.id);
-      expect(screen.queryByTestId("slash-argument-option-default")).toBeNull();
+      expect(screen.queryByTestId("slash-argument-option-__default__")).toBeNull();
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(useChatStore.getState().setModel).toHaveBeenCalledWith("sonnet", {
         expectConfirmation: true,
@@ -11814,7 +11841,8 @@ describe("Composer with the CodeMirror release flag on", () => {
         replyDraft,
       });
       const { editor } = await modelComposer();
-      expect(composerTargetOf(editor)!.value).toBe("/model ");
+      expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Earlier text");
+      expect(composerTargetOf(editor)!.value).toMatch(/\/model $/);
       expect(menu()).toBeNull();
     });
 
