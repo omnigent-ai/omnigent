@@ -294,19 +294,9 @@ def test_people_write_for_the_human_and_agents_for_agents(
 
 
 def test_a_final_update_needs_the_completed_stage_and_is_for_the_human(
-    db_uri: str, project: Project
+    factory: FactoryRuntime, project: Project, writer: FactoryCaller
 ) -> None:
-    conversations = SqlAlchemyConversationStore(db_uri)
-    factory = FactoryRuntime(
-        db_uri,
-        enabled_for=lambda _owner: True,
-        access_provider=DefaultProjectAccessProvider(),
-        conversation_store=conversations,
-    )
-    owner, agent = _as(project), _as(project, agent=True)
-    conversations.create_conversation(
-        conversation_id=agent.source_session_id, project_id=project.id
-    )
+    owner, agent = _as(project), writer
     ticket = _file(factory, project)
     for call in (
         lambda: tickets.comment_on_ticket(factory, owner, ticket, text=FINAL, final=True),
@@ -325,15 +315,24 @@ def test_a_final_update_needs_the_completed_stage_and_is_for_the_human(
         _refused(call, ErrorCode.INVALID_INPUT)
     assert tickets.get_ticket(factory, owner, ticket)["stage_id"] == "open"
     # Moving into the completed stage and posting the final update is one write.
-    done = tickets.update_ticket(
-        factory, agent, ticket, stage_id="done", comment=FINAL, final=True
-    )
-    assert done["stage_id"] == "done" and done["latest_update"] == FINAL[:300]
+    text = f"The deploy key {SECRET} was rotated. {FINAL}"
+    redacted = text.replace(SECRET, "[REDACTED]")
+    expected = {
+        "text": redacted,
+        "audience": "human",
+        "final": True,
+        "redacted": _audit("final_update", "latest_update"),
+    }
+    done = tickets.update_ticket(factory, agent, ticket, stage_id="done", comment=text, final=True)
+    assert done["stage_id"] == "done"
+    assert done["latest_update"] == redacted[: tickets.LATEST_UPDATE_MAX_CHARS]
     *_, move, final = tickets.list_events(factory, owner, ticket)["data"]
     assert move["payload"]["changes"] == {"stage_id": "done"}
-    assert final["payload"] == {"text": FINAL, "audience": "human", "final": True}
-    again = tickets.comment_on_ticket(factory, agent, ticket, text=FINAL, final=True)
-    assert again["comment"]["payload"]["audience"] == "human"
+    assert final["payload"] == expected
+    again = tickets.comment_on_ticket(factory, agent, ticket, text=text, final=True)
+    assert again["comment"]["payload"] == expected
+    assert again["ticket"]["latest_update"] == redacted[: tickets.LATEST_UPDATE_MAX_CHARS]
+    assert SECRET not in _stored(factory, project, ticket)
 
 
 def test_assignees_store_the_role_id_and_show_its_current_name(
@@ -701,25 +700,6 @@ def test_an_agents_card_summary_is_stored_redacted_and_audited(
     assert SECRET not in _stored(factory, project, ticket)
 
 
-def test_an_agents_final_update_is_stored_redacted_and_audited(
-    writer: FactoryCaller, factory: FactoryRuntime, project: Project
-) -> None:
-    ticket = _file(factory, project)
-    text = f"The deploy key {SECRET} was rotated. {FINAL}"
-    redacted = text.replace(SECRET, "[REDACTED]")
-    done = tickets.update_ticket(
-        factory, writer, ticket, stage_id="done", comment=text, final=True
-    )
-    assert done["latest_update"] == redacted[: tickets.LATEST_UPDATE_MAX_CHARS]
-    assert _events(factory, project, ticket)[-1]["payload"] == {
-        "text": redacted,
-        "audience": "human",
-        "final": True,
-        "redacted": _audit("final_update", "latest_update"),
-    }
-    assert SECRET not in _stored(factory, project, ticket)
-
-
 @pytest.mark.parametrize("field", ["title", "description"])
 def test_an_agents_text_fields_are_stored_redacted_and_audited(
     writer: FactoryCaller, factory: FactoryRuntime, project: Project, field: str
@@ -845,12 +825,15 @@ def test_an_agents_label_values_are_stored_redacted_and_audited(
         assert _stored(factory, project, filed["id"]) == before_stored
 
     keyed = tickets.update_ticket(
-        factory, agent, filed["id"], add_labels=[{"key": SECRET, "value": SECRET}]
+        factory,
+        agent,
+        filed["id"],
+        add_labels=[{"key": "clean-key", "value": "clean"}, {"key": SECRET, "value": SECRET}],
     )
     assert {"key": SECRET, "value": "[REDACTED]"} in keyed["labels"]
     audit = _events(factory, project, filed["id"])[-1]["payload"]["redacted"]
-    assert audit == _audit("label:0")
-    assert SECRET not in repr(audit)
+    assert audit == _audit("label:1")
+    assert SECRET not in repr(audit) and "clean-key" not in repr(audit)
 
 
 def test_an_agents_session_involvement_is_stored_redacted_and_logged(

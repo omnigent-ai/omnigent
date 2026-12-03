@@ -697,6 +697,32 @@ def test_redact_log_text_filters_labeled_and_unlabeled_token_shapes(
             "workspace PAT [REDACTED]",
             ("databricks_token",),
         ),
+        (
+            'password=;supersecret and token: "x y"',
+            ";supersecret",
+            'password=[REDACTED] and token: "[REDACTED]"',
+            ("labeled_secret",),
+        ),
+        (
+            f"key {provider_key} and {workspace_pat}",
+            provider_key,
+            "key [REDACTED] and [REDACTED]",
+            ("sk_api_key", "databricks_token"),
+        ),
+        (
+            "gh" + "p_" + "A" * 20 + " xo" + "xb-" + "1234567890-abc",
+            "A" * 20,
+            "[REDACTED] [REDACTED]",
+            ("github_token", "slack_token"),
+        ),
+        ("AI" + "za" + "B" * 24, "B" * 24, "[REDACTED]", ("google_api_key",)),
+        # Matching an earlier redaction leaves it unchanged and adds no hit.
+        (
+            "Bearer token=abc and Authorization: [REDACTED] already",
+            "abc",
+            "Bearer [REDACTED] and Authorization: [REDACTED] already",
+            ("labeled_secret", "bearer_token"),
+        ),
     )
 
     for sample, secret, expected, rules in samples:
@@ -725,6 +751,7 @@ def test_redact_log_text_filters_labeled_and_unlabeled_token_shapes(
     "message",
     [
         "auth token invalidation failed",
+        "refresh token rotation failed",
         "password rotation failed",
         "client secret validation pending",
         "db-credential resolver unavailable",
@@ -734,6 +761,7 @@ def test_redact_log_text_filters_labeled_and_unlabeled_token_shapes(
 def test_default_app_logs_skip_whitespace_credential_matching(message: str) -> None:
     """Application logs keep prose while still redacting explicit secret assignments."""
     assert redact_log_text(message) == message
+    assert redact_log_text_with_hits(message) == (message, ())
     raw = f"{message}; password=synthetic-assigned-value"
     expected = f"{message}; password=[REDACTED]"
     record = logging.LogRecord("omnigent.example", logging.ERROR, __file__, 1, "%s", (raw,), None)
@@ -746,44 +774,6 @@ def test_default_app_logs_skip_whitespace_credential_matching(message: str) -> N
     assert row["message"] == expected
     assert row["stack_trace"] == f"ValueError: {expected}"
     assert row["attributes"] == {"detail": expected}
-
-
-@pytest.mark.parametrize(
-    ("text", "expected", "rules"),
-    [
-        (
-            'password=;supersecret and token: "x y"',
-            'password=[REDACTED] and token: "[REDACTED]"',
-            ("labeled_secret",),
-        ),
-        ("see https://u:p@h.example/x", "see https://[REDACTED]@h.example/x", ("url_userinfo",)),
-        (
-            "key sk-" + "TestKey123" * 2 + " and dapi" + "Test1234567890",
-            "key [REDACTED] and [REDACTED]",
-            ("sk_api_key", "databricks_token"),
-        ),
-        (
-            "gh" + "p_" + "A" * 20 + " xo" + "xb-" + "1234567890-abc",
-            "[REDACTED] [REDACTED]",
-            ("github_token", "slack_token"),
-        ),
-        ("AI" + "za" + "B" * 24, "[REDACTED]", ("google_api_key",)),
-        # A match that only finds an earlier redaction changes nothing, so isn't named.
-        (
-            "Bearer token=abc and Authorization: [REDACTED] already",
-            "Bearer [REDACTED] and Authorization: [REDACTED] already",
-            ("labeled_secret", "bearer_token"),
-        ),
-        ("refresh token rotation failed", "refresh token rotation failed", ()),
-    ],
-)
-def test_redact_log_text_with_hits_names_the_rules_and_keeps_the_output(
-    text: str, expected: str, rules: tuple[str, ...]
-) -> None:
-    """Named hits preserve the existing redaction output."""
-    assert redact_log_text_with_hits(text) == (expected, rules)
-    assert redact_log_text_with_hits(text, hit_prefix_chars=10_000) == (expected, rules)
-    assert redact_log_text(text) == expected
 
 
 def test_redact_log_text_with_hits_names_the_whitespace_rule_only_when_asked() -> None:
@@ -1397,6 +1387,9 @@ def test_log_once_respects_level_and_captures_exc_info(
 )
 def test_redact_log_text_strips_url_userinfo(text: str, expected: str) -> None:
     assert redact_log_text(text) == expected
+    rules = ("url_userinfo",) if text != expected else ()
+    assert redact_log_text_with_hits(text) == (expected, rules)
+    assert redact_log_text_with_hits(text, hit_prefix_chars=10_000) == (expected, rules)
 
 
 def test_redact_log_text_handles_large_url_without_userinfo_in_linear_time() -> None:
