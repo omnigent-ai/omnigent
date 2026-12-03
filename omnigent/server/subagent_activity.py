@@ -127,15 +127,7 @@ def _claude_native_ids(child: Conversation) -> list[tuple[str, str]]:
 def claude_subagent_completion_statuses(
     children: list[Conversation], store: ConversationStore
 ) -> dict[str, str]:
-    """The terminal statuses the parents' transcripts recorded for Claude sub-agents.
-
-    Reads the completion markers with one query per distinct parent.
-
-    :param children: Child conversations, e.g. one parent's Claude sub-agents.
-    :param store: Store holding the parents' items.
-    :returns: Terminal status by child id, e.g. ``{"conv_child1": "completed"}``;
-        children without a recorded result are omitted.
-    """
+    """Recorded terminal statuses by child id, reading markers once per parent."""
     siblings_by_parent: dict[str, list[Conversation]] = {}
     for child in children:
         if child.parent_conversation_id is not None:
