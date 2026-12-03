@@ -650,7 +650,10 @@ class SqlAlchemyBetaFactoryStore:
         return True
 
     def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
-        """The document, or ``None`` when missing, unreadable or gated off."""
+        """The document, or ``None`` when missing, permanently damaged or gated off.
+
+        :raises EnvelopeCipherUnavailableError: A temporary cipher outage prevents the read.
+        """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         raw_key = _key(spec, key)
