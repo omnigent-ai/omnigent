@@ -11,7 +11,7 @@ Scheduled tasks (automations) have grants of the same shape, keyed by
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
 from omnigent.entities import Account, ResolvedAccess, ScheduledTaskPermission, SessionPermission
 from omnigent.errors import ErrorCode, OmnigentError
@@ -58,6 +58,18 @@ def scheduled_task_sharing_unsupported() -> OmnigentError:
         "Sharing automations is not supported by this server.",
         code=ErrorCode.FORBIDDEN,
     )
+
+
+class FoundAccount(NamedTuple):
+    """An existing account a typed ID resolved to.
+
+    :param id: The account's stored ID, e.g. ``"ann@example.com"``.
+    :param in_use: Whether anyone has used it: it owns a session or project, has
+        signed in, or is an admin. ``False`` for a placeholder an earlier share left.
+    """
+
+    id: str
+    in_use: bool
 
 
 class PermissionStore(ABC):
@@ -282,6 +294,21 @@ class PermissionStore(ABC):
     def get_user(self, user_id: str) -> Account | None:
         """Read the target account and generation before an operation on another user."""
         ...
+
+    def find_account(self, user_id: str) -> FoundAccount | None:
+        """Return the existing account *user_id* names, ignoring letter case.
+
+        Accounts someone has used (they own a session or project, signed in, or
+        are an admin) rank above unused ones, such as a placeholder an earlier
+        share left under a mistyped spelling. An exact match wins within a rank.
+        Several used accounts differing only in case resolve to the exact one if
+        it exists, or else to none.
+
+        :param user_id: The ID as typed, e.g. ``"Ann@Example.com"``.
+        :returns: The account and whether it has been used, or ``None`` when
+            nothing matches or the match is ambiguous.
+        """
+        return FoundAccount(user_id, in_use=True) if self.user_exists(user_id) else None
 
     @abstractmethod
     def user_exists(self, user_id: str) -> bool:

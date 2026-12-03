@@ -138,6 +138,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
   const [newUserId, setNewUserId] = useState("");
   const [newLevel, setNewLevel] = useState("1");
   const [error, setError] = useState<string | null>(null);
+  // A share to an address nobody has used here: someone new, or a typo.
+  const [unknownGrantee, setUnknownGrantee] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(false);
   const [checkingPermissions, setCheckingPermissions] = useState(false);
   const blockedNoticeId = useId();
@@ -199,8 +201,9 @@ export function PermissionsModal(props: PermissionsModalProps) {
     let accessGranted = existingLevel >= level;
     try {
       if (!accessGranted) {
-        await grant.mutateAsync({ userId, level, ensureMinimum });
+        const granted = await grant.mutateAsync({ userId, level, ensureMinimum });
         accessGranted = true;
+        setUnknownGrantee(granted.new_account ? granted.user_id : null);
       }
       await prepareFileShare();
       return true;
@@ -246,6 +249,7 @@ export function PermissionsModal(props: PermissionsModalProps) {
 
   function handleRevoke(userId: string) {
     setError(null);
+    if (userId === unknownGrantee) setUnknownGrantee(null);
     revoke.mutate(userId, {
       onError: (err) => setError(err.message),
     });
@@ -540,6 +544,13 @@ export function PermissionsModal(props: PermissionsModalProps) {
         </form>
 
         {visibleError && <p className="text-sm text-destructive">{visibleError}</p>}
+        {unknownGrantee && !visibleError && (
+          <p role="status" className="text-sm text-warning" data-testid="share-unknown-grantee">
+            Nobody has used this app as <span className="font-medium">{unknownGrantee}</span> yet.
+            They&apos;ll see this session once they sign in with exactly that address. If it&apos;s
+            not right, remove it below and share again.
+          </p>
+        )}
 
         {/* Keep the default stacking below sm: one row of Copy link + QR +
             Done overflows a phone-width dialog and widens the whole grid. */}

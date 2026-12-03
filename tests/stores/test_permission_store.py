@@ -13,10 +13,12 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import create_engine, event
+from sqlalchemy import update as sa_update
+from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import SqlUser, workspace_scope
 from omnigent.entities import ScheduledTaskPermission, SessionPermission
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
@@ -34,12 +36,14 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.permission_store import (
     MAX_GRANTS_PAGE_SIZE,
     MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE,
+    FoundAccount,
     PermissionStore,
 )
 from omnigent.stores.permission_store import sqlalchemy_store as permission_module
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
 
@@ -594,6 +598,74 @@ def test_ensure_user_with_admin_flag(store: SqlAlchemyPermissionStore) -> None:
     assert store.is_admin("admin@test.com") is True, (
         "Expected is_admin=True for a user created with is_admin=True"
     )
+
+
+def _owns_a_session(store: SqlAlchemyPermissionStore, db_uri: str, user_id: str) -> None:
+    """Make *user_id* an account someone uses: it owns a session."""
+    store.ensure_user(user_id)
+    store.grant(user_id, _create_conversation(db_uri), LEVEL_OWNER)
+
+
+def test_find_account_prefers_a_used_account_in_any_letter_case(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """A share typed in other letter case reaches the account someone uses."""
+    _owns_a_session(store, db_uri, "ann@example.com")
+    assert store.find_account("ann@example.com") == FoundAccount("ann@example.com", True)
+    assert store.find_account("Ann@Example.COM") == FoundAccount("ann@example.com", True)
+    assert store.find_account("ann.lee@example.com") is None
+
+
+def test_find_account_ranks_a_placeholder_from_an_earlier_share_below_the_real_account(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """A mis-share left an account row under its spelling; it never wins over the real one."""
+    store.ensure_user("Aaron@example.com")
+    # Before the real person has used the server, the placeholder is all there is.
+    assert store.find_account("Aaron@example.com") == FoundAccount("Aaron@example.com", False)
+    assert store.find_account("AARON@example.com") == FoundAccount("Aaron@example.com", False)
+
+    _owns_a_session(store, db_uri, "aaron@example.com")
+    for typed in ("Aaron@example.com", "AARON@example.com", "aaron@example.com"):
+        assert store.find_account(typed) == FoundAccount("aaron@example.com", True), typed
+
+
+def test_find_account_keeps_an_exact_match_when_several_used_accounts_differ_in_case(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """Two used accounts differing only in case: the exact one wins, others are ambiguous."""
+    _owns_a_session(store, db_uri, "Bob@example.com")
+    _owns_a_session(store, db_uri, "bob@example.com")
+    assert store.find_account("bob@example.com") == FoundAccount("bob@example.com", True)
+    assert store.find_account("BOB@example.com") is None
+
+    # Unused accounts differing only in case are ambiguous too.
+    store.ensure_user("Dan@example.com")
+    store.ensure_user("dan@example.com")
+    assert store.find_account("DAN@example.com") is None
+
+
+def test_find_account_counts_projects_sign_ins_and_admins_as_use_and_skips_deleted(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """Owning a project, a recorded sign-in or admin rights mark an account used."""
+    SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "zz-project", "eve@example.com")
+    store.ensure_user("eve@example.com")
+    store.ensure_user("fay@example.com")
+    store.ensure_user("gus@example.com", is_admin=True)
+    store.ensure_user("Cat@example.com")
+    with Session(create_engine(db_uri)) as session:
+        session.execute(
+            sa_update(SqlUser).where(SqlUser.id == "fay@example.com").values(last_login_at=1)
+        )
+        session.execute(
+            sa_update(SqlUser).where(SqlUser.id == "Cat@example.com").values(deleted_at=1)
+        )
+        session.commit()
+    assert store.find_account("EVE@example.com") == FoundAccount("eve@example.com", True)
+    assert store.find_account("FAY@example.com") == FoundAccount("fay@example.com", True)
+    assert store.find_account("GUS@example.com") == FoundAccount("gus@example.com", True)
+    assert store.find_account("cat@example.com") is None
 
 
 def test_ensure_user_does_not_overwrite_admin_flag(

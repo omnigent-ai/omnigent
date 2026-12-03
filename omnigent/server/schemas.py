@@ -4361,11 +4361,15 @@ class PermissionObject(BaseModel):
         ``"conv_abc123"``.
     :param level: Numeric permission level (1=read, 2=edit,
         3=manage).
+    :param new_account: Set on a new share when nobody uses the server under
+        ``user_id`` yet (no session or project owned, no sign-in recorded):
+        someone new, or a mistyped address.
     """
 
     user_id: str
     conversation_id: str
     level: int
+    new_account: bool = False
 
 
 # ─────────────────────────────────────────────────────────────────────

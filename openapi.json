@@ -7049,6 +7049,12 @@
             "title": "Level",
             "type": "integer"
           },
+          "new_account": {
+            "default": false,
+            "description": "Set on a new share when nobody uses the server under `user_id` yet (no session or project owned, no sign-in recorded): someone new, or a mistyped address.",
+            "title": "New Account",
+            "type": "boolean"
+          },
           "user_id": {
             "description": "The grantee, e.g. `\"alice@example.com\"`.",
             "title": "User Id",

@@ -33,6 +33,7 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
     AuthProvider,
 )
@@ -84,6 +85,10 @@ class _PermissionListResponse(TypedDict):
     next_cursor: str | None
     # The caller's automation that overwrites this session's sharing on each run.
     managed_by_automation: _ManagingAutomation | None
+
+
+# Sentinel grantees a share must name exactly, never by a letter-case match.
+_RESERVED_GRANTEES = frozenset({RESERVED_USER_PUBLIC, RESERVED_USER_LOCAL})
 
 
 def _session_workspace(conversation_store: ConversationStore, session_id: str) -> str | None:
@@ -146,37 +151,47 @@ def register_permissions_routes(
                 "Permissions not enabled",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        if body.user_id == user_id:
+        # Grants match sign-ins exactly, so a share typed in other letter case is
+        # stored under the account someone uses; reserved names never match by case.
+        grantee = body.user_id
+        grantee_in_use = grantee in _RESERVED_GRANTEES
+        if not grantee_in_use:
+            found = await asyncio.to_thread(permission_store.find_account, grantee)
+            if found is not None and found.id not in _RESERVED_GRANTEES:
+                grantee, grantee_in_use = found.id, found.in_use
+        if grantee == user_id:
             raise OmnigentError(
                 "Cannot modify your own permissions",
                 code=ErrorCode.FORBIDDEN,
             )
-        if body.user_id == RESERVED_USER_PUBLIC:
+        if grantee == RESERVED_USER_PUBLIC:
             require_public_grant_allowed(request.app.state, level=body.level)
-        target = await asyncio.to_thread(permission_store.get_user, body.user_id)
-        with target_account_scope(body.user_id, target.account_generation if target else None):
-            existing = await asyncio.to_thread(permission_store.get, body.user_id, session_id)
+        target = await asyncio.to_thread(permission_store.get_user, grantee)
+        with target_account_scope(grantee, target.account_generation if target else None):
+            existing = await asyncio.to_thread(permission_store.get, grantee, session_id)
             if existing is not None and existing.level == LEVEL_OWNER:
                 raise OmnigentError(
                     "Cannot modify owner permissions",
                     code=ErrorCode.FORBIDDEN,
                 )
-            await asyncio.to_thread(permission_store.ensure_user, body.user_id)
+            await asyncio.to_thread(permission_store.ensure_user, grantee)
             perm = await asyncio.to_thread(
                 permission_store.grant,
-                body.user_id,
+                grantee,
                 session_id,
                 body.level,
                 ensure_minimum=body.ensure_minimum,
             )
         # Push the now-shared session to the GRANTEE's open tabs so it
         # appears in their sidebar without a list poll.
-        _announce_session_added(body.user_id, session_id)
-        add_audit_attrs(target_user_id=body.user_id, level=perm.level)
+        _announce_session_added(grantee, session_id)
+        add_audit_attrs(target_user_id=grantee, level=perm.level)
         return PermissionObject(
             user_id=perm.user_id,
             conversation_id=perm.conversation_id,
             level=perm.level,
+            # Nobody uses the app under this ID: someone new, or a mistyped address.
+            new_account=not grantee_in_use,
         )
 
     @router.delete(

@@ -22,6 +22,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from omnigent.db.account_authority import account_generation, lock_account, require_active_account
 from omnigent.db.db_models import (
     SqlConversationMetadata,
+    SqlProject,
     SqlScheduledTask,
     SqlScheduledTaskShare,
     SqlSessionPermission,
@@ -51,6 +52,7 @@ from omnigent.stores.permission_store import (
     MAX_GRANTEE_ID_CHARS,
     MAX_GRANTS_PAGE_SIZE,
     MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE,
+    FoundAccount,
     PermissionStore,
     require_grantee_id_fits,
 )
@@ -833,6 +835,48 @@ class SqlAlchemyPermissionStore(PermissionStore):
         with self._session("read_target_account") as session:
             row = session.get(SqlUser, (current_workspace_id(), user_id))
             return _to_account(row) if row is not None and row.deleted_at is None else None
+
+    def find_account(self, user_id: str) -> FoundAccount | None:
+        """Find an existing account in any letter case. See base class for contract."""
+        workspace = current_workspace_id()
+        with self._session("find_share_account") as session:
+            rows = session.execute(
+                select(SqlUser.id, SqlUser.is_admin, SqlUser.last_login_at).where(
+                    SqlUser.workspace_id == workspace,
+                    func.lower(SqlUser.id) == user_id.lower(),
+                    SqlUser.deleted_at.is_(None),
+                )
+            ).all()
+            if not rows:
+                return None
+            candidates = [row.id for row in rows]
+            used = {row.id for row in rows if row.is_admin or row.last_login_at is not None}
+            used.update(
+                session.scalars(
+                    select(SqlSessionPermission.user_id).where(
+                        SqlSessionPermission.workspace_id == workspace,
+                        SqlSessionPermission.user_id.in_(candidates),
+                        SqlSessionPermission.level >= LEVEL_OWNER,
+                    )
+                ).all()
+            )
+            used.update(
+                session.scalars(
+                    select(SqlProject.user_id).where(
+                        SqlProject.workspace_id == workspace,
+                        SqlProject.user_id.in_(candidates),
+                    )
+                ).all()
+            )
+        if user_id in used:
+            return FoundAccount(user_id, in_use=True)
+        if len(used) == 1:
+            return FoundAccount(next(iter(used)), in_use=True)
+        if used:
+            return None
+        if user_id in candidates:
+            return FoundAccount(user_id, in_use=False)
+        return FoundAccount(candidates[0], in_use=False) if len(candidates) == 1 else None
 
     def user_exists(self, user_id: str) -> bool:
         """Check for a user row. See base class for contract."""
