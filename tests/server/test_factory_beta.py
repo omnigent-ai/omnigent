@@ -11,6 +11,7 @@ import logging
 import math
 import random
 import re
+import threading
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -1101,17 +1102,41 @@ async def test_ticket_filing_records_usage_and_recording_failure_does_not_fail_r
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True)
     url = f"/v1/projects/{project}/tickets"
-    response = await client.post(url, json={"title": "A recorded ticket"})
-    assert response.status_code == 200, response.text
+    entered, release, recorded = threading.Event(), threading.Event(), threading.Event()
+    append = app.state.factory.beta.append_events
+
+    def blocked(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert release.wait(timeout=5)
+        result = append(*args, **kwargs)
+        recorded.set()
+        return result
+
+    monkeypatch.setattr(app.state.factory.beta, "append_events", blocked)
+    request = asyncio.create_task(client.post(url, json={"title": "A recorded ticket"}))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        response = await asyncio.wait_for(asyncio.shield(request), timeout=0.5)
+        assert response.status_code == 200, response.text
+        assert not recorded.is_set()
+    finally:
+        release.set()
+        await request
+    assert await asyncio.to_thread(recorded.wait, 5)
     telemetry_url = f"/v1/projects/{project}/telemetry"
     assert (await client.get(telemetry_url)).json()["counts"] == {"ticket.filed": 1}
 
+    failed = threading.Event()
+
     def fail(*_args: Any, **_kwargs: Any) -> Any:
+        failed.set()
         raise RuntimeError("usage storage unavailable")
 
     monkeypatch.setattr(app.state.factory.beta, "append_events", fail)
     response = await client.post(url, json={"title": "A ticket despite the outage"})
     assert response.status_code == 200, response.text
+    assert await asyncio.to_thread(failed.wait, 5)
+    assert await asyncio.to_thread(app.state.factory._stores["usage_delivery"].flush)
 
 
 @pytest.mark.asyncio

@@ -6,14 +6,20 @@ that survived collection and retention; they are not an audit log.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import logging
+import queue
+import threading
 import time
 from collections import Counter
+from collections.abc import Callable
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from omnigent.db import utils as db_utils
 from omnigent.factory.beta.kinds import EVENT_STREAMS
 from omnigent.factory.beta.store import DAY_RANGE_MAX, PAGE_MAX, BetaStoreError, day_of
 
@@ -39,6 +45,58 @@ TURN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 USAGE_DAYS_MAX = min(DAY_RANGE_MAX, EVENT_STREAMS["usage"].ttl_days)
 #: Bound both database work and memory, even on projects with many surviving records.
 TELEMETRY_MAX_PAGES = 20
+#: Pending usage events per runtime; further submissions are dropped.
+USAGE_QUEUE_MAX = 1_000
+
+
+class UsageDelivery:
+    """Deliver optional usage on one worker with a bounded, lossy queue."""
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[tuple[contextvars.Context, Callable[[], None]]] = queue.Queue(
+            maxsize=USAGE_QUEUE_MAX
+        )
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._drain, name="factory-usage", daemon=True)
+        self._thread.start()
+
+    def submit(self, call: Callable[[], None]) -> None:
+        """Capture the caller's workspace and authority without sharing SQL sessions."""
+        context = contextvars.copy_context()
+        context.run(db_utils._shared_read_sessions.set, None)
+        with suppress(queue.Full):
+            self._queue.put_nowait((context, call))
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait up to *timeout* seconds for queued events to finish."""
+        with self._queue.all_tasks_done:
+            return self._queue.all_tasks_done.wait_for(
+                lambda: not self._queue.unfinished_tasks, timeout
+            )
+
+    def close(self) -> None:
+        """Stop delivery and discard events that have not started."""
+        self._stop.set()
+        self._thread.join(timeout=5)
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+            self._queue.task_done()
+
+    def _drain(self) -> None:
+        while not self._stop.is_set():
+            try:
+                context, call = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                context.run(call)
+            except Exception:
+                _logger.warning("Couldn't deliver Factory usage", exc_info=True)
+            finally:
+                self._queue.task_done()
 
 
 class TelemetryOptions(BaseModel):

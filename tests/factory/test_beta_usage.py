@@ -13,7 +13,13 @@ from typing import Any
 
 import pytest
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db import utils as db_utils
+from omnigent.db.account_authority import (
+    account_authority_scope,
+    account_generation,
+    current_account_user,
+)
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Conversation, MessageData, NewConversationItem
 from omnigent.factory.beta import cleanup, usage
@@ -110,6 +116,9 @@ def test_runtime_seam_stays_dark(
             engines=[get_or_create_engine(db_uri), store._engine]
         ) as statements:
             runtime.record_usage("ticket.filed", project_id=project)
+            runtime.queue_usage("ticket.filed", project_id=project)
+            if "usage_delivery" in runtime._stores:
+                assert runtime._stores["usage_delivery"].flush()
         assert "beta" not in runtime._stores
         reads = [statement for statement in statements if not statement.startswith("PRAGMA")]
         if state == "not-opted-in":
@@ -118,6 +127,54 @@ def test_runtime_seam_stays_dark(
             assert reads == []
     finally:
         runtime._stores["beta"] = store
+
+
+def test_queued_usage_captures_context_and_drops_events_when_full(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(usage, "USAGE_QUEUE_MAX", 1)
+    entered, release = threading.Event(), threading.Event()
+    captured: list[Any] = []
+
+    def blocked(name: str, **kwargs: Any) -> None:
+        entered.set()
+        assert release.wait(timeout=5)
+        captured.append(
+            (
+                name,
+                kwargs,
+                current_workspace_id(),
+                current_account_user(),
+                account_generation("owner@example.test"),
+                db_utils._shared_read_sessions.get(),
+            )
+        )
+
+    monkeypatch.setattr(runtime, "record_usage", blocked)
+    before = int(time.time())
+    try:
+        with workspace_scope(7), account_authority_scope("owner@example.test", "generation"):
+            token = db_utils._shared_read_sessions.set({})
+            try:
+                runtime.queue_usage("ticket.filed", project_id=project, subject_id="first")
+            finally:
+                db_utils._shared_read_sessions.reset(token)
+        assert entered.wait(timeout=5)
+        runtime.queue_usage("ticket.filed", project_id=project, subject_id="second")
+        runtime.queue_usage("ticket.filed", project_id=project, subject_id="dropped")
+        assert captured == []
+    finally:
+        release.set()
+    assert runtime._stores["usage_delivery"].flush()
+    assert [event[1]["subject_id"] for event in captured] == ["first", "second"]
+    assert captured[0][0] == "ticket.filed"
+    assert captured[0][1]["project_id"] == project
+    assert before <= captured[0][1]["created_at"] <= int(time.time())
+    assert captured[0][2:] == (7, "owner@example.test", "generation", None)
+    assert captured[1][2:] == (0, None, None, None)
+    runtime.close()
+    runtime.queue_usage("ticket.filed", project_id=project)
+    assert "usage_delivery" not in runtime._stores
 
 
 def test_turn_end_is_durable_across_midnight_and_different_runtime_instances(
@@ -279,7 +336,13 @@ def test_window_counts_page_budget_and_unknown_versions(
     assert sum(result["counts"].values()) == 198
     assert result["reasons"] == ["lossy_collection", "unreadable_events", "scan_limit"]
     assert all("LIMIT" in statement for statement in statements if "SELECT" in statement)
-    assert len(result["by_day"]) == 7
+    today = day_of(clock.now)
+    assert result["by_day"] == [
+        {"day": day, "counts": {}} for day in range(today - 6, today - 1)
+    ] + [
+        {"day": today - 1, "counts": {"ticket.filed": 1}},
+        {"day": today, "counts": {"ticket.filed": 196, "turn.ended": 1}},
+    ]
     assert cleanup.delete_project(store, project, max_batches=50)
     assert usage.telemetry(store, project, now=clock.now)["counts"] == {}
 

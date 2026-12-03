@@ -721,7 +721,7 @@ def create_ticket(
             events=_ask_events(settled),
         )
     factory.ticket_events_written(ticket)
-    factory.record_usage(
+    factory.queue_usage(
         "ticket.filed",
         project_id=caller.project.id,
         user_id=None if caller.source_session_id else caller.user_id,

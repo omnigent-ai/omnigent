@@ -334,6 +334,48 @@ class FactoryRuntime:
         except Exception:
             _logger.warning("Couldn't record Factory usage", exc_info=True)
 
+    def queue_usage(
+        self,
+        name: str,
+        *,
+        project_id: str,
+        user_id: str | None = None,
+        session_id: str | None = None,
+        subject_id: str | None = None,
+    ) -> None:
+        """Queue optional usage without waiting for beta storage on the request path."""
+        try:
+            if not self.may_be_enabled() or not self.beta_ready():
+                return
+            from omnigent.factory.beta.usage import EVENT_PROPERTIES, UsageDelivery
+
+            if name not in EVENT_PROPERTIES:
+                return
+            created_at = int(time.time())
+            if not self._lock.acquire(blocking=False):
+                return
+            try:
+                if self._cost_buffer_closed:
+                    return
+                delivery = self._stores.get("usage_delivery")
+                if delivery is None:
+                    delivery = UsageDelivery()
+                    self._stores["usage_delivery"] = delivery
+                delivery.submit(
+                    lambda: self.record_usage(
+                        name,
+                        project_id=project_id,
+                        user_id=user_id,
+                        session_id=session_id,
+                        subject_id=subject_id,
+                        created_at=created_at,
+                    )
+                )
+            finally:
+                self._lock.release()
+        except Exception:
+            _logger.warning("Couldn't queue Factory usage", exc_info=True)
+
     def may_be_enabled(self) -> bool:
         """Whether an unknown project owner could have Factory enabled. Runs no query."""
         return self._may_be_enabled is None or self._may_be_enabled()
@@ -1297,8 +1339,8 @@ class FactoryRuntime:
             _logger.exception("Factory beta retention run failed")
 
     def close(self) -> None:
-        """Leave the server's session hooks, write the buffered cost totals and release
-        the beta store's pool, if opened."""
+        """Stop the background hooks and usage delivery, write buffered cost totals,
+        and release the beta store's pool, if opened."""
         stop_beta, self._stop_beta_hooks = self._stop_beta_hooks, None
         if stop_beta is not None:
             stop_beta()
@@ -1306,9 +1348,12 @@ class FactoryRuntime:
             self._cost_buffer_closed = True
             unregister, self._unregister_hooks = self._unregister_hooks, None
             cost_buffer = self._stores.pop("cost_buffer", None)
+            usage_delivery = self._stores.pop("usage_delivery", None)
         if unregister is not None:
             unregister()
-        # After the hook worker has stopped, and before the beta pool closes.
+        if usage_delivery is not None:
+            usage_delivery.close()
+        # After the hook workers have stopped, and before the beta pool closes.
         if cost_buffer is not None:
             cost_buffer.close()
         beta = self._stores.get("beta")
