@@ -1,0 +1,568 @@
+"""Approximate daily Factory spend: buffered costs, in-place totals and the spend view."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import replace
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.db_models import workspace_scope
+from omnigent.db.utils import get_or_create_engine
+from omnigent.entities import Conversation
+from omnigent.factory.beta import cost, hooks, kinds
+from omnigent.factory.beta.cost import CostBuffer, spend
+from omnigent.factory.beta.store import (
+    ADD_MAX,
+    WORKSPACE_SCOPE,
+    Additions,
+    BetaStoreError,
+    SqlAlchemyBetaFactoryStore,
+    day_of,
+)
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.runtime import FactoryRuntime, SessionCostDelta
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
+from tests.factory.conftest import FakeClock
+
+COST_DAY = kinds.DOC_KINDS["cost_day"]
+
+
+@pytest.fixture(autouse=True)
+def _refusals(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
+    counted: Counter[str] = Counter()
+    monkeypatch.setattr(hooks, "REFUSED", counted)
+    return counted
+
+
+@pytest.fixture
+def runtime(
+    db_uri: str, project: str, store: SqlAlchemyBetaFactoryStore
+) -> Iterator[FactoryRuntime]:
+    """A runtime whose project is a Factory project, using the test's beta store."""
+    SqlAlchemyProjectStore(db_uri).create(project, "Cost board", None)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=None, changes={"enabled": True}
+    )
+    factory = FactoryRuntime(
+        db_uri, enabled_for=lambda _: True, access_provider=DefaultProjectAccessProvider()
+    )
+    factory._stores["beta"] = store
+    yield factory
+    factory.close()
+
+
+def _delta(
+    project: str, amount: float = 0.123456, *, root: str = "root", owner: str | None = None
+) -> SessionCostDelta:
+    conversation = Conversation(
+        id="child", root_conversation_id=root, project_id=project, created_at=0, updated_at=0
+    )
+    return SessionCostDelta(conversation, owner, amount)
+
+
+def _micros(store: SqlAlchemyBetaFactoryStore, project: str, key: str) -> int | None:
+    doc = store.get_doc(project, "cost_day", key)
+    return None if doc is None else doc.payload["micros"]
+
+
+def _raw(db_uri: str, project: str, key: str) -> bytes | None:
+    """A cost_day document's stored bytes, read past the store."""
+    docs = SqlBetaFactoryDoc
+    with get_or_create_engine(db_uri).connect() as connection:
+        return connection.execute(
+            sa.select(sa.type_coerce(docs.payload, sa.LargeBinary)).where(
+                docs.workspace_id == 0,
+                docs.project_id == project,
+                docs.kind == COST_DAY.code,
+                docs.doc_key == key.encode(),
+            )
+        ).scalar_one_or_none()
+
+
+def _counter(db_uri: str, project: str) -> int:
+    """The project's count of cost_day documents, as the cap counter holds it."""
+    docs = SqlBetaFactoryDoc
+    with get_or_create_engine(db_uri).connect() as connection:
+        payload = connection.execute(
+            sa.select(docs.payload).where(
+                docs.workspace_id == 0,
+                docs.project_id == project,
+                docs.kind == kinds.COUNTER_KIND_CODE,
+                docs.doc_key == COST_DAY.code.to_bytes(2, "big"),
+            )
+        ).scalar_one()
+    return payload["n"]
+
+
+# ── Buffer and flush ───────────────────────────────────────────────────────
+
+
+def test_two_flushes_add_up_and_each_write_renews_the_ttl(
+    runtime: FactoryRuntime, store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+) -> None:
+    buffer = CostBuffer(runtime, clock=clock, start=False)
+    day = day_of(clock.now)
+    key = f"{day}:root"
+    buffer.add(_delta(project, 0.1))
+    buffer.add(_delta(project, 0.02))
+    assert buffer.flush() == 1
+    first = store.get_doc(project, "cost_day", key)
+    assert first is not None and first.payload == {"v": 1, "micros": 120_000}
+    assert first.expires_day == day + COST_DAY.ttl_days
+    # The next flush adds to the same total. This cost was buffered before midnight and
+    # flushed after it, so it keeps its day, and the total expires after this write.
+    buffer.add(_delta(project, 0.000001))
+    clock.now += 86_400
+    assert buffer.flush() == 1
+    second = store.get_doc(project, "cost_day", key)
+    assert second is not None and second.payload == {"v": 1, "micros": 120_001}
+    assert second.expires_day == day + 1 + COST_DAY.ttl_days
+    assert buffer.flush() == 0 and buffer.dropped == 0
+
+
+def test_costs_keep_their_workspace_and_day_and_a_full_buffer_drops_the_rest(
+    runtime: FactoryRuntime,
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    buffer = CostBuffer(runtime, capacity=2, clock=clock, start=False)
+    day = day_of(clock.now)
+    with workspace_scope(7):
+        SqlAlchemyProjectStore(db_uri).create(project, "Workspace cost board", None)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project, actor_user_id=None, changes={"enabled": True}
+        )
+        buffer.add(_delta(project, 0.5))
+    buffer.add(_delta(project, 0.25))
+    # The buffer holds two totals; more costs for those two still fit.
+    buffer.add(_delta(project, 0.25))
+    for root in ("other", "third"):
+        buffer.add(_delta(project, 1.0, root=root))
+    buffer.add(_delta(project, float("nan")))
+    buffer.add(_delta(project, 1.0, root="not a session id"))
+    assert buffer.dropped == 4
+    assert sum("Dropped Factory cost" in record.message for record in caplog.records) == 1
+    # Flushed the next day, each total still goes to the day it was buffered.
+    clock.now += 86_400
+    assert buffer.flush() == 2
+    with workspace_scope(7):
+        assert _micros(store, project, f"{day}:root") == 500_000
+    assert _micros(store, project, f"{day}:root") == 500_000
+    assert _micros(store, project, f"{day}:other") is None
+
+
+def test_a_flush_rechecks_the_gate_and_drops_what_it_cannot_write(
+    runtime: FactoryRuntime,
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    _refusals: Counter[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = CostBuffer(runtime, clock=clock, start=False)
+    asked: list[str | None] = []
+    buffer.add(_delta(project, owner="session-owner"))
+    runtime._enabled_for = lambda owner: asked.append(owner) or False
+    with recorded_statements(db_uri, engines=[store._engine]) as statements:
+        assert buffer.flush() == 0
+    assert statements == [] and asked == ["session-owner"]
+    assert buffer.dropped == 1
+    # A refused write is counted with the hooks' refusals. Any other failure only drops.
+    runtime._enabled_for = lambda _owner: True
+    add_to_totals = store.add_to_totals
+
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise BetaStoreError("refused")
+
+    monkeypatch.setattr(store, "add_to_totals", refuse)
+    buffer.add(_delta(project))
+    assert buffer.flush() == 0 and _refusals == Counter({"BetaStoreError": 1})
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("storage unavailable")
+
+    monkeypatch.setattr(store, "add_to_totals", fail)
+    buffer.add(_delta(project))
+    assert buffer.flush() == 0 and buffer.dropped == 3
+    # A failed write may have committed, so its amounts aren't kept for another try.
+    monkeypatch.setattr(store, "add_to_totals", add_to_totals)
+    assert buffer.flush() == 0
+    assert _micros(store, project, f"{day_of(clock.now)}:root") is None
+
+
+def test_totals_past_the_write_rate_wait_for_the_next_flush(
+    runtime: FactoryRuntime,
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slow = replace(COST_DAY, writes_per_second=1.0, burst=2)
+    monkeypatch.setitem(kinds.DOC_KINDS, "cost_day", slow)
+    buffer = CostBuffer(runtime, clock=clock, start=False)
+    day = day_of(clock.now)
+    for root in ("a", "b", "c"):
+        buffer.add(_delta(project, 0.000001, root=root))
+    assert buffer.flush() == 2
+    assert [_micros(store, project, f"{day}:{root}") for root in "abc"] == [1, 1, None]
+    # The deferred total keeps its amount and gains later ones, and goes first next time.
+    buffer.add(_delta(project, 0.000002, root="c"))
+    buffer.add(_delta(project, 0.000001, root="a"))
+    clock.now += 1
+    assert buffer.flush() == 1
+    assert [_micros(store, project, f"{day}:{root}") for root in "abc"] == [1, 1, 3]
+    clock.now += 1
+    assert buffer.flush() == 1 and _micros(store, project, f"{day}:a") == 2
+    assert buffer.dropped == 0
+    # At shutdown there is no next flush, so what the rate defers is dropped.
+    for root in ("d", "e", "f"):
+        buffer.add(_delta(project, 0.000001, root=root))
+    clock.now += 10
+    buffer.close()
+    assert buffer.dropped == 1
+
+
+def test_the_registered_callback_buffers_integer_micros_for_the_flush(
+    runtime: FactoryRuntime, store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+) -> None:
+    assert cost.record in hooks.COST_DELTA
+    buffer = CostBuffer(runtime, clock=clock, start=False)
+    runtime._stores["cost_buffer"] = buffer
+    runtime.start_beta_hooks()
+    runtime.cost_delta(_delta(project).conversation, None, 0.1234564)
+    assert buffer.flush() == 1
+    assert _micros(store, project, f"{day_of(clock.now)}:root") == 123_456
+
+
+# ── Shutdown ───────────────────────────────────────────────────────────────
+
+
+def test_shutdown_writes_what_is_buffered(
+    runtime: FactoryRuntime, store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    runtime.start_beta_hooks()
+    runtime.cost_delta(_delta(project).conversation, None, 0.25)
+    buffer = runtime._stores["cost_buffer"]
+    assert isinstance(buffer, CostBuffer) and buffer._thread.is_alive()
+    day = day_of(time.time())
+    runtime.close()
+    assert not buffer._thread.is_alive()
+    assert _micros(store, project, f"{day}:root") == 250_000
+    # A cost after shutdown starts nothing, until the server starts its hooks again.
+    cost.record(runtime, _delta(project))
+    buffer.add(_delta(project))
+    assert "cost_buffer" not in runtime._stores and buffer.dropped == 1
+    runtime.start_beta_hooks()
+    cost.record(runtime, _delta(project))
+    assert isinstance(runtime._stores["cost_buffer"], CostBuffer)
+
+
+def test_a_flush_running_at_shutdown_and_the_last_flush_write_each_amount_once(
+    runtime: FactoryRuntime,
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = CostBuffer(runtime, clock=clock, start=False)
+    entered, release = threading.Event(), threading.Event()
+    add_to_totals = store.add_to_totals
+    calls: list[dict[str, int]] = []
+
+    def blocked(project_id: str, kind: str, amounts: Any, *, field: str) -> Any:
+        calls.append(dict(amounts))
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(10)
+        return add_to_totals(project_id, kind, amounts, field=field)
+
+    monkeypatch.setattr(store, "add_to_totals", blocked)
+    buffer.add(_delta(project, 0.000001))
+    running = threading.Thread(target=buffer.flush)
+    running.start()
+    assert entered.wait(10)
+    # Costs that arrive during that flush are left for the next one.
+    buffer.add(_delta(project, 0.000002))
+    closing = threading.Thread(target=buffer.close)
+    closing.start()
+    closing.join(timeout=0.3)
+    assert closing.is_alive(), "the last flush waits for the running one"
+    release.set()
+    running.join(timeout=10)
+    closing.join(timeout=10)
+    assert not running.is_alive() and not closing.is_alive()
+    key = f"{day_of(clock.now)}:root"
+    assert calls == [{key: 1}, {key: 2}]
+    assert _micros(store, project, key) == 3
+
+
+def test_a_callback_waiting_for_the_store_lock_cannot_restart_a_closed_buffer(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waiting, release = threading.Event(), threading.Event()
+    original_store = runtime._store
+    created: list[CostBuffer] = []
+
+    def build_buffer(factory: FactoryRuntime) -> CostBuffer:
+        buffer = CostBuffer(factory, start=False)
+        created.append(buffer)
+        return buffer
+
+    def delayed_store(name: str, build: Any) -> Any:
+        if name == "cost_buffer":
+            waiting.set()
+            assert release.wait(5)
+        return original_store(name, build)
+
+    monkeypatch.setattr(cost, "CostBuffer", build_buffer)
+    monkeypatch.setattr(runtime, "_store", delayed_store)
+    callback = threading.Thread(target=cost.record, args=(runtime, _delta(project)))
+    callback.start()
+    try:
+        assert waiting.wait(5)
+        runtime.close()
+    finally:
+        release.set()
+        callback.join(timeout=5)
+    assert not callback.is_alive()
+    assert created == []
+    assert runtime._stores.get("cost_buffer") is None
+
+
+# ── In-place totals ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("existing", [True, False], ids=["existing-total", "new-total"])
+def test_two_servers_adding_to_one_total_lose_neither_addition(
+    db_uri: str,
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    existing: bool,
+) -> None:
+    other = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True, clock=clock)
+    key = f"{day_of(clock.now)}:root"
+    # Another total first, so the cap counter already exists and both servers lock it.
+    store.add_to_totals(project, "cost_day", {f"{day_of(clock.now)}:seed": 1}, field="micros")
+    if existing:
+        store.add_to_totals(project, "cost_day", {key: 1}, field="micros")
+    locked, release = threading.Event(), threading.Event()
+
+    def pause_after_the_locked_read(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if not locked.is_set() and "FROM beta_factory_docs" in statement:
+            locked.set()
+            assert release.wait(30)
+
+    results: dict[str, Any] = {}
+
+    def add(name: str, beta: SqlAlchemyBetaFactoryStore, amount: int) -> None:
+        try:
+            results[name] = beta.add_to_totals(project, "cost_day", {key: amount}, field="micros")
+        except Exception as exc:  # pragma: no cover - reported by the assertion below
+            results[name] = exc
+
+    sa.event.listen(store._engine, "after_cursor_execute", pause_after_the_locked_read)
+    try:
+        first = threading.Thread(target=add, args=("first", store, 100))
+        first.start()
+        assert locked.wait(10)
+        second = threading.Thread(target=add, args=("second", other, 20))
+        second.start()
+        second.join(timeout=0.3)
+        if existing:
+            assert second.is_alive(), "the second server waits for the first one's lock"
+        release.set()
+        first.join(timeout=60)
+        second.join(timeout=60)
+    finally:
+        release.set()
+        sa.event.remove(store._engine, "after_cursor_execute", pause_after_the_locked_read)
+        other.close()
+    assert results == {"first": Additions(added=(key,)), "second": Additions(added=(key,))}
+    assert _micros(store, project, key) == 120 + int(existing)
+    # The cap counter counted the total once, even when both servers raced to create it.
+    assert _counter(db_uri, project) == 2
+
+
+@pytest.mark.parametrize("damage", ["bad-envelope", "unknown-version", "not-an-integer"])
+def test_an_unreadable_total_is_kept_its_amount_dropped_and_spend_says_so(
+    runtime: FactoryRuntime,
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+    damage: str,
+) -> None:
+    day = day_of(clock.now)
+    key, fine = f"{day}:root", f"{day}:other"
+    stored: dict[str, Any] = {
+        "bad-envelope": {"v": 1, "micros": 1_000},
+        "unknown-version": {"v": 9, "micros": 1_000},
+        "not-an-integer": {"v": 1, "micros": "1000"},
+    }[damage]
+    store.put_doc(project, "cost_day", key, stored)
+    if damage == "bad-envelope":
+        docs = SqlBetaFactoryDoc
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(docs)
+                .where(
+                    docs.workspace_id == 0,
+                    docs.project_id == project,
+                    docs.kind == COST_DAY.code,
+                    docs.doc_key == key.encode(),
+                )
+                .values(payload=sa.type_coerce(b"not an envelope", sa.LargeBinary))
+            )
+    before = _raw(db_uri, project, key)
+    buffer = CostBuffer(runtime, clock=clock, start=False)
+    buffer.add(_delta(project, 0.000005))
+    buffer.add(_delta(project, 0.000007, root="other"))
+    assert buffer.flush() == 1
+    assert _raw(db_uri, project, key) == before
+    assert _micros(store, project, fine) == 7
+    assert buffer.unreadable == 1 and buffer.dropped == 1
+    assert sum("Kept 1 unreadable beta cost_day" in r.message for r in caplog.records) == 1
+    result = spend(store, project, days=1, now=clock.now)
+    assert result["total_micros"] == 7
+    assert result["approximation_reasons"] == ["lossy_collection", "unreadable_totals"]
+
+
+def test_new_totals_past_the_cap_are_refused_and_counted(
+    runtime: FactoryRuntime,
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    _refusals: Counter[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(kinds.DOC_KINDS, "cost_day", replace(COST_DAY, cap=2))
+    day = day_of(clock.now)
+    store.add_to_totals(project, "cost_day", {f"{day}:a": 1}, field="micros")
+    buffer = CostBuffer(runtime, clock=clock, start=False)
+    for root in ("a", "b", "c", "d"):
+        buffer.add(_delta(project, 0.000001, root=root))
+    # The existing total and the first new one are written; the cap refuses the rest.
+    assert buffer.flush() == 2
+    assert [_micros(store, project, f"{day}:{root}") for root in "abcd"] == [2, 1, None, None]
+    assert _refusals == Counter({"BetaCapError": 2}) and buffer.dropped == 2
+    assert _counter(db_uri, project) == 2
+
+
+def test_the_store_checks_amounts_and_runs_nothing_gated_off(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    closed: set[str],
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = f"{day_of(clock.now)}:root"
+    refused: list[dict[str, Any]] = [{key: 1.5}, {key: True}, {"free text": 1}]
+    for amounts in refused:
+        with pytest.raises(BetaStoreError):
+            store.add_to_totals(project, "cost_day", amounts, field="micros")
+    workspace_kind = replace(COST_DAY, code=904, scope=kinds.Scope.WORKSPACE, ttl_days=30)
+    monkeypatch.setitem(kinds.DOC_KINDS, "workspace_totals", workspace_kind)
+    with pytest.raises(BetaStoreError, match="only a project"):
+        store.add_to_totals(WORKSPACE_SCOPE, "workspace_totals", {key: 1}, field="micros")
+    too_many = {f"{day_of(clock.now)}:r{n}": 1 for n in range(ADD_MAX + 1)}
+    with pytest.raises(BetaStoreError, match="at most"):
+        store.add_to_totals(project, "cost_day", too_many, field="micros")
+    assert store.add_to_totals(project, "cost_day", {}, field="micros") == Additions()
+    closed.add(project)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.add_to_totals(project, "cost_day", {key: 1}, field="micros") is None
+    assert statements == []
+
+
+# ── Spend ──────────────────────────────────────────────────────────────────
+
+
+def test_spend_reads_only_the_window_one_day_at_a_time(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+) -> None:
+    today = day_of(clock.now)
+    for day in (today - 3, today - 2, today - 1, today):
+        store.add_to_totals(
+            project, "cost_day", {f"{day}:a": day - today + 10, f"{day}:b": 1}, field="micros"
+        )
+    with recorded_statements(engines=[store._engine]) as statements:
+        result = spend(store, project, days=2, now=clock.now)
+    assert result["by_day"] == [
+        {"day": today - 1, "micros": 10},
+        {"day": today, "micros": 11},
+    ]
+    assert result["total_micros"] == 21 and type(result["total_micros"]) is int
+    assert (result["first_day"], result["last_day"]) == (today - 1, today)
+    assert result["unit"] == "micro_usd" and result["approximate"] is True
+    assert result["approximation_reasons"] == ["lossy_collection"]
+    selects = [s for s in statements if s.lstrip().startswith("SELECT")]
+    assert len(selects) == 2 and all("LIMIT" in s.upper() for s in selects)
+    assert spend(store, project, days=400, now=clock.now)["total_micros"] == 7 + 8 + 9 + 10 + 4
+    for days in (0, -1, 401):
+        with pytest.raises(BetaStoreError):
+            spend(store, project, days=days, now=clock.now)
+
+
+def test_spend_pages_through_a_busy_day(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cost, "PAGE_MAX", 2)
+    today = day_of(clock.now)
+    store.add_to_totals(
+        project, "cost_day", {f"{today}:{root}": 1 for root in "abcde"}, field="micros"
+    )
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert spend(store, project, days=1, now=clock.now)["total_micros"] == 5
+    assert sum(s.lstrip().startswith("SELECT") for s in statements) == 3
+
+
+# ── Gate-off ───────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("closing", ["flag", "opt-in", "readiness"])
+def test_gated_off_no_cost_is_buffered_written_or_read(
+    runtime: FactoryRuntime,
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    db_uri: str,
+    closing: str,
+) -> None:
+    asked: list[str | None] = []
+    if closing == "flag":
+        runtime._enabled_for = lambda owner: asked.append(owner) or False
+    elif closing == "readiness":
+        runtime._beta_ready = lambda: False
+    else:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project, actor_user_id=None, changes={"enabled": False}
+        )
+    runtime.start_beta_hooks()
+    conversation = _delta(project).conversation
+    with recorded_statements(db_uri, engines=[store._engine]) as statements:
+        runtime.cost_delta(conversation, "session-owner", 0.5)
+    assert not any("beta_factory_" in statement for statement in statements)
+    assert "cost_buffer" not in runtime._stores
+    if closing == "flag":
+        # The session owner's flag is asked before anything is read.
+        assert asked == ["session-owner"] and statements == []
+    runtime.close()
+    assert _micros(store, project, f"{day_of(time.time())}:root") is None

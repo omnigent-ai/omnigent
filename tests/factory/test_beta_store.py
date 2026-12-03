@@ -682,6 +682,12 @@ def test_reads_skip_payloads_they_cannot_open(
         [],
         [{"v": 1, "n": 1}],
     ]
+    # Each page counts the rows it left out, so a caller can say that it did.
+    assert store.list_docs(project, "note", limit=len(docs)).unreadable == len(docs)
+    first_events = store.read_events(
+        project, "usage", first_day=day, last_day=day, limit=len(payloads)
+    )
+    assert first_events.unreadable == len(payloads)
     logged = "\n".join(record.getMessage() for record in caplog.records)
     for error in (
         "BetaStoreError",
