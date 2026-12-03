@@ -393,13 +393,17 @@ describe("a role's session settings", () => {
     expect(identityPermissionModes(null)).toEqual([]);
   });
 
-  it.each([false, true])(
-    "keeps owner settings unchanged on a Manager save (legacy agent: %s)",
-    async (legacyAgent) => {
+  it.each(["modern", "legacy", "redacted"])(
+    "keeps owner settings unchanged on a Manager save (response: %s)",
+    async (representation) => {
+      const legacyAgent = representation === "legacy";
+      const redacted = representation === "redacted";
       const role = {
         ...PLACED,
+        agent_id: redacted ? undefined : PLACED.agent_id,
+        ...(redacted && { owner_set: ["agent_id", "permission_mode", "workspace"] }),
         session_overrides: {
-          ...PLACED.session_overrides,
+          ...(redacted ? { model: "gpt-5" } : PLACED.session_overrides),
           ...(legacyAgent ? { agent_id: PLACED.agent_id } : {}),
         },
       };
@@ -407,6 +411,15 @@ describe("a role's session settings", () => {
       renderHome();
       const dialog = await openTeam();
       pick(dialog, "Designer");
+      expect(
+        recorded.find(
+          (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
+        )?.path,
+      ).toContain("redact_owner_settings=true");
+      expect(
+        within(dialog).getByText("Set by owner: Agent, Permission mode, Workspace."),
+      ).toBeInTheDocument();
+      expect(dialog).not.toHaveTextContent("ag_codex");
 
       expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveValue("gpt-5");
       for (const label of ["Agent", "Permission mode"]) {
@@ -425,11 +438,10 @@ describe("a role's session settings", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
       expect(await within(dialog).findByText(SETTINGS_NOTE)).toBeInTheDocument();
       const [patch] = writes(recorded);
-      expect(patch.path).toBe(`${PROJECT}/identities/${DESIGNER_ID}`);
+      expect(patch.path).toBe(`${PROJECT}/identities/${DESIGNER_ID}?redact_owner_settings=true`);
       expect(JSON.parse(patch.body!)).toEqual({
         session_overrides: {
-          permission_mode: "approve-for-me",
-          workspace: "/work/design",
+          ...(!redacted && { permission_mode: "approve-for-me", workspace: "/work/design" }),
           model: "gpt-5.1",
           cost_control: "off",
         },
@@ -701,6 +713,7 @@ describe("a role's session settings", () => {
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(writes(recorded)[0].path).toBe(`${PROJECT}/identities?redact_owner_settings=true`);
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       name: "PM",
       instructions: "",
@@ -783,7 +796,7 @@ describe("the Factory Team", () => {
     expect(writes(recorded)).toEqual([
       {
         method: "PATCH",
-        path: `${PROJECT}/identities/${DESIGNER_ID}`,
+        path: `${PROJECT}/identities/${DESIGNER_ID}?redact_owner_settings=true`,
         body: JSON.stringify({ instructions: "Own the layouts and the copy." }),
       },
     ]);
@@ -1304,12 +1317,12 @@ describe("the Factory Team", () => {
     expect(writes(recorded)).toEqual([
       {
         method: "PATCH",
-        path: `${PROJECT}/identities/orchestrator`,
+        path: `${PROJECT}/identities/orchestrator?redact_owner_settings=true`,
         body: JSON.stringify({ instructions: "Batch reviews daily." }),
       },
       {
         method: "POST",
-        path: `${PROJECT}/identities/${DESIGNER_ID}/retire`,
+        path: `${PROJECT}/identities/${DESIGNER_ID}/retire?redact_owner_settings=true`,
         body: JSON.stringify({ reason: "Design is done" }),
       },
       { method: "DELETE", path: `${PROJECT}/identities/${DESIGNER_ID}`, body: undefined },
@@ -1589,7 +1602,7 @@ describe("Factory routing and opt-in", () => {
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(writes(recorded)[0]).toEqual({
       method: "POST",
-      path: `${PROJECT}/identities/${DESIGNER_ID}/restore`,
+      path: `${PROJECT}/identities/${DESIGNER_ID}/restore?redact_owner_settings=true`,
       body: undefined,
     });
     await within(dialog).findByRole("button", { name: "Retire…" });

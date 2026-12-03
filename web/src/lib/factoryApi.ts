@@ -257,6 +257,8 @@ export interface ProjectIdentity {
   router: boolean;
   /** Whether it's the Reviewer the owner chose. */
   reviewer?: boolean;
+  /** Names of settings configured by the owner; values may be redacted for shared callers. */
+  owner_set?: string[];
   retired: { retired_at: number; reason: string } | null;
 }
 
@@ -284,6 +286,7 @@ export interface IdentitySessionStart {
 export const LEAD_IDENTITY_ID = "orchestrator";
 /** Most identities a project lists at once; the server caps a project well below it. */
 const IDENTITY_PAGE = 100;
+const IDENTITY_VIEW_QUERY = { redact_owner_settings: "true" };
 
 /** Change the project's mandate (Manager or owner, in person). */
 export function updateMandate(projectId: string, mandate: string): Promise<FactorySettings> {
@@ -302,7 +305,7 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
 /** The project's identities, oldest first; one page holds them all. */
 export async function listIdentities(projectId: string): Promise<IdentityPage> {
   const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
+    projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE, ...IDENTITY_VIEW_QUERY })}`),
   );
   return { ...page, data: page.data.map(normalizeIdentity) };
 }
@@ -329,7 +332,11 @@ export async function createIdentity(
   },
 ): Promise<ProjectIdentity> {
   return normalizeIdentity(
-    await send<ProjectIdentity>(projectPath(projectId, "/identities"), "POST", identity),
+    await send<ProjectIdentity>(
+      projectPath(projectId, `/identities${query(IDENTITY_VIEW_QUERY)}`),
+      "POST",
+      identity,
+    ),
   );
 }
 
@@ -340,7 +347,11 @@ export async function updateIdentity(
   edit: IdentityEdit,
 ): Promise<ProjectIdentity> {
   return normalizeIdentity(
-    await send<ProjectIdentity>(identityPath(projectId, identityId), "PATCH", edit),
+    await send<ProjectIdentity>(
+      identityPath(projectId, identityId) + query(IDENTITY_VIEW_QUERY),
+      "PATCH",
+      edit,
+    ),
   );
 }
 
@@ -351,7 +362,11 @@ export async function retireIdentity(
   reason: string,
 ): Promise<ProjectIdentity> {
   return normalizeIdentity(
-    await send<ProjectIdentity>(identityPath(projectId, identityId, "/retire"), "POST", { reason }),
+    await send<ProjectIdentity>(
+      identityPath(projectId, identityId, "/retire") + query(IDENTITY_VIEW_QUERY),
+      "POST",
+      { reason },
+    ),
   );
 }
 
@@ -361,9 +376,12 @@ export async function restoreIdentity(
   identityId: string,
 ): Promise<ProjectIdentity> {
   return normalizeIdentity(
-    await request<ProjectIdentity>(identityPath(projectId, identityId, "/restore"), {
-      method: "POST",
-    }),
+    await request<ProjectIdentity>(
+      identityPath(projectId, identityId, "/restore") + query(IDENTITY_VIEW_QUERY),
+      {
+        method: "POST",
+      },
+    ),
   );
 }
 
