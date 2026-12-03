@@ -1,7 +1,7 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
-import { useCallback, useEffect, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,6 +23,7 @@ import {
 } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
+import { useProjectComposerStore } from "./ProjectHomeHeader";
 import { PROJECT_PANEL_TICKET_PARAM, projectTicketPanelSearch } from "./projectHomeNavigation";
 import { AmbiguousFactoryProjectError, useFactoryProject } from "./useFactoryProject";
 
@@ -126,6 +127,19 @@ function FactoryProjectHome({
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
+  const [expansion, setExpansion] = useState({ ticketId, expanded: false });
+  // Each newly selected ticket starts restored, including browser-history navigation.
+  if (expansion.ticketId !== ticketId) setExpansion({ ticketId, expanded: false });
+  const expanded = expansion.ticketId === ticketId && expansion.expanded;
+  const composerOpen = Boolean(composer);
+  const [previousComposerOpen, setPreviousComposerOpen] = useState(composerOpen);
+  if (previousComposerOpen !== composerOpen) {
+    setPreviousComposerOpen(composerOpen);
+    if (composerOpen) setExpansion((current) => ({ ...current, expanded: false }));
+  }
+  const boardParams = new URLSearchParams(searchParams);
+  boardParams.delete(PROJECT_PANEL_TICKET_PARAM);
+  const boardHref = `?${boardParams}`;
   const closePanel = useCallback(() => {
     const next = new URLSearchParams(searchParams);
     next.delete(PROJECT_PANEL_TICKET_PARAM);
@@ -140,12 +154,14 @@ function FactoryProjectHome({
         !isKeyOwningOverlayOpen() &&
         !(event.target instanceof HTMLElement && isTextEntry(event.target))
       ) {
-        closePanel();
+        event.preventDefault();
+        if (expanded) setExpansion({ ticketId, expanded: false });
+        else closePanel();
       }
     }
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [ticketId, closePanel]);
+  }, [ticketId, closePanel, expanded]);
 
   if (settings.isPending) {
     return (
@@ -172,7 +188,13 @@ function FactoryProjectHome({
   const level = settings.data.permission_level;
   return (
     <div className="flex min-h-0 min-w-0 flex-1">
-      <div className="relative flex min-h-0 min-w-0 flex-1">
+      <div
+        hidden={expanded}
+        className={cn(
+          "relative min-h-0 min-w-0 flex-1",
+          expanded ? "hidden" : ticketId !== null ? "hidden md:flex" : "flex",
+        )}
+      >
         <FactoryTicketBoard
           projectId={projectId}
           projectName={projectName}
@@ -187,7 +209,10 @@ function FactoryProjectHome({
         <aside
           aria-label="Ticket"
           data-escape-owner=""
-          className="flex w-[28rem] max-w-[45vw] shrink-0 flex-col pt-1 pr-4 pb-4"
+          className={cn(
+            "flex min-h-0 min-w-0 flex-col pt-1 pr-4 pb-4 pl-4",
+            expanded ? "flex-1" : "w-full shrink-0 md:w-[28rem] md:max-w-[45vw] md:pl-0",
+          )}
         >
           <FactoryTicketPanel
             key={ticketId}
@@ -196,6 +221,12 @@ function FactoryProjectHome({
             stages={stages}
             canEdit={canEditBoard(level)}
             onClose={closePanel}
+            boardHref={boardHref}
+            expanded={expanded}
+            onExpandedChange={(next) => {
+              if (next) useProjectComposerStore.getState().setOpen(false);
+              setExpansion({ ticketId, expanded: next });
+            }}
           />
         </aside>
       )}
