@@ -9,6 +9,7 @@ the stores.
 from __future__ import annotations
 
 import asyncio
+import base64
 import itertools
 import logging
 import signal
@@ -425,12 +426,119 @@ async def test_list_sessions_side_chat_reread_is_bounded(
     assert reads[2:] == [(2, cursor), (4, cursor)]
 
 
-def test_side_chat_reread_keeps_earlier_read_when_wider_read_overfills() -> None:
-    """A wider read that writes overfilled leaves the earlier read's rows and cursor together."""
+@pytest.mark.parametrize(
+    (
+        "page_rows",
+        "expected_limits",
+        "expected_ids",
+        "expected_page_index",
+        "allow_reread",
+        "has_more",
+    ),
+    [
+        pytest.param([[]], [2], [], 0, True, True, id="empty-capped-page"),
+        pytest.param([["visible-1"]], [2], ["visible-1"], 0, True, True, id="short-capped-page"),
+        pytest.param(
+            [["visible-1", "hidden-1"], ["visible-1", "hidden-1"]],
+            [2, 3],
+            ["visible-1"],
+            1,
+            True,
+            True,
+            id="unchanged-hidden-count",
+        ),
+        pytest.param(
+            [["hidden-1", "hidden-2"], ["hidden-1"]],
+            [2, 4],
+            [],
+            1,
+            True,
+            True,
+            id="decreased-hidden-count",
+        ),
+        pytest.param(
+            [["visible-1", "hidden-1"], ["visible-1", "hidden-1", "visible-2"]],
+            [2, 3],
+            ["visible-1", "visible-2"],
+            1,
+            True,
+            True,
+            id="wider-page-fills-limit",
+        ),
+        pytest.param(
+            [
+                ["hidden-1", "hidden-2"],
+                ["hidden-1", "visible-1", "hidden-2", "hidden-3"],
+                ["hidden-1", "visible-1", "hidden-2", "hidden-3", "visible-2"],
+            ],
+            [2, 4, 5],
+            ["visible-1", "visible-2"],
+            2,
+            True,
+            True,
+            id="multiple-growing-ranges",
+        ),
+        pytest.param(
+            [[f"hidden-{index}" for index in range(count)] for count in (2, 4, 6, 8)],
+            [2, 4, 6, 8],
+            [],
+            3,
+            True,
+            True,
+            id="three-reread-cap",
+        ),
+        pytest.param(
+            [["visible-1", "hidden-1"]],
+            [2],
+            ["visible-1"],
+            0,
+            False,
+            True,
+            id="backward-page",
+        ),
+        pytest.param(
+            [["visible-1", "hidden-1"]],
+            [2],
+            ["visible-1"],
+            0,
+            True,
+            False,
+            id="exhausted-page",
+        ),
+        pytest.param(
+            [["visible-1", "visible-2"]],
+            [2],
+            ["visible-1", "visible-2"],
+            0,
+            True,
+            True,
+            id="full-visible-page",
+        ),
+        pytest.param(
+            [["kept", "hidden-1"], ["new-1", "new-2", "kept"]],
+            [2, 3],
+            ["kept"],
+            0,
+            True,
+            True,
+            id="wider-read-overfills",
+        ),
+        pytest.param([[]], [2], [], 0, True, False, id="empty-exhausted-page"),
+    ],
+)
+def test_side_chat_reread_uses_only_larger_ranges(
+    page_rows: list[list[str]],
+    expected_limits: list[int],
+    expected_ids: list[str],
+    expected_page_index: int,
+    allow_reread: bool,
+    has_more: bool,
+) -> None:
+    """Refill only growing ranges while keeping the chosen page's rows and cursor together."""
     from omnigent.server.routes.sessions import routes_core
 
-    def conversation(conversation_id: str, *, side_chat: bool = False) -> Conversation:
-        labels = {SIDE_CHAT_LABEL_KEY: "1"} if side_chat else {}
+    def conversation(conversation_id: str) -> Conversation:
+        labels = {SIDE_CHAT_LABEL_KEY: "1"} if conversation_id.startswith("hidden-") else {}
         return Conversation(
             id=conversation_id,
             created_at=1,
@@ -439,28 +547,31 @@ def test_side_chat_reread_keeps_earlier_read_when_wider_read_overfills() -> None
             labels=labels,
         )
 
-    first = PagedList(
-        data=[conversation("kept"), conversation("hidden", side_chat=True)],
-        first_id="kept",
-        last_id="hidden",
-        has_more=True,
-    )
-    overfilled = PagedList(
-        data=[conversation("new-1"), conversation("new-2"), conversation("kept")],
-        first_id="new-1",
-        last_id="kept",
-        has_more=True,
-    )
+    pages = [
+        PagedList(
+            data=[conversation(conversation_id) for conversation_id in rows],
+            first_id=rows[0] if rows else None,
+            last_id=(
+                base64.urlsafe_b64encode(f"page-{index}".encode()).decode()
+                if rows or has_more
+                else None
+            ),
+            has_more=has_more,
+        )
+        for index, rows in enumerate(page_rows)
+    ]
+    expected_page = pages[expected_page_index]
+    expected_pagination = (expected_page.first_id, expected_page.last_id, expected_page.has_more)
     limits: list[int] = []
 
     def read_page(limit: int) -> PagedList[Conversation]:
         limits.append(limit)
-        return first if len(limits) == 1 else overfilled
+        return pages[min(len(limits) - 1, len(pages) - 1)]
 
-    page = routes_core._list_page_without_side_chats(read_page, 2, allow_reread=True)
-    assert limits == [2, 3]
-    assert [conv.id for conv in page.data] == ["kept"]
-    assert (page.first_id, page.last_id, page.has_more) == ("kept", "hidden", True)
+    page = routes_core._list_page_without_side_chats(read_page, 2, allow_reread=allow_reread)
+    assert limits == expected_limits
+    assert [conv.id for conv in page.data] == expected_ids
+    assert (page.first_id, page.last_id, page.has_more) == expected_pagination
 
 
 @pytest.mark.usefixtures("distinct_store_clock")

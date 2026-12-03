@@ -472,14 +472,19 @@ def _list_page_without_side_chats(
     :param allow_reread: Whether a short page may be re-read with a wider limit.
     :returns: The visible sessions and the store's cursor for them.
     """
-    page = read_page(limit)
+    requested_limit = limit
+    page = read_page(requested_limit)
     visible = _without_side_chats(page.data)
     for _ in range(_SIDE_CHAT_PAGE_REREADS if allow_reread else 0):
         if not page.has_more or len(visible) >= limit:
             break
         # Room for exactly the side chats seen so far, so the wider read holds at
         # most ``limit`` visible rows unless rows changed in between.
-        wider = read_page(limit + len(page.data) - len(visible))
+        wider_limit = limit + len(page.data) - len(visible)
+        if wider_limit <= requested_limit:
+            break
+        requested_limit = wider_limit
+        wider = read_page(requested_limit)
         wider_visible = _without_side_chats(wider.data)
         if len(wider_visible) > limit:
             break
