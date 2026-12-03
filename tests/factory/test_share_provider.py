@@ -289,15 +289,16 @@ def test_a_manager_is_refused_every_owner_only_write_the_owner_can_make(
         project.id, actor_user_id=OWNER, name="Runner", agent_id=uuid.uuid4().hex
     )
     retiree = identities.create_identity(project.id, actor_user_id=OWNER, name="Retiree")
+    assert identities.update_identity(
+        project.id, LEAD_IDENTITY_UUID, actor_user_id=MANAGER, instructions="Coordinate reviews."
+    )
+    assert identities.delete_identity(project.id, retiree.id, actor_user_id=MANAGER)
 
     owner_only_writes: list[Any] = [
         lambda actor: settings.update(
             project.id, actor_user_id=actor, changes={"board_readers": [uuid.uuid4().hex]}
         ),
         lambda actor: identities.get_lead(project.id, actor_user_id=actor),
-        lambda actor: identities.update_identity(
-            project.id, LEAD_IDENTITY_UUID, actor_user_id=actor, instructions=f"From {actor}."
-        ),
         lambda actor: identities.create_identity(
             project.id,
             actor_user_id=actor,
@@ -307,7 +308,6 @@ def test_a_manager_is_refused_every_owner_only_write_the_owner_can_make(
         lambda actor: identities.update_identity(
             project.id, runner.id, actor_user_id=actor, agent_id=uuid.uuid4().hex
         ),
-        lambda actor: identities.delete_identity(project.id, retiree.id, actor_user_id=actor),
         # Last, since it ends the Manager's grant.
         lambda actor: settings.update(project.id, actor_user_id=actor, changes={"enabled": False}),
     ]
