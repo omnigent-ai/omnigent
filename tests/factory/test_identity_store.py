@@ -17,9 +17,11 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
+from omnigent.db.envelope_rows import flush_envelope_rows
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store, redaction
 from omnigent.factory.identity_store import (
+    IDENTITY_MAX_COUNT,
     LEAD_IDENTITY_UUID,
     LEAD_NAME,
     OWNER_ONLY_OVERRIDE_KEYS,
@@ -29,6 +31,7 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.stores.project_store.access import LEVEL_MANAGE
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
@@ -139,10 +142,8 @@ def test_the_lead_is_one_reserved_row_that_inherits_every_default(
 def test_identities_have_unique_names_and_a_bounded_count(
     store: SqlAlchemyProjectIdentityStore,
     project: str,
-    monkeypatch: pytest.MonkeyPatch,
     db_uri: str,
 ) -> None:
-    monkeypatch.setattr(identity_store, "IDENTITY_MAX_COUNT", 2)
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project, actor_user_id=OWNER, changes={"enabled": True}
     )
@@ -174,13 +175,31 @@ def test_identities_have_unique_names_and_a_bounded_count(
         name="Writer",
         instructions=os.urandom(5_000).hex(),
     )
+    for index in range(IDENTITY_MAX_COUNT - 2):
+        store.create_identity(project, actor_user_id=OWNER, name=f"Role {index}")
+    assert len(store.list_identities(project).items) == IDENTITY_MAX_COUNT
     store.create_identity(project, actor_user_id=OWNER, name="Writer")
     # The Lead doesn't count toward the cap.
-    _refused(
-        ErrorCode.INVALID_INPUT, store.create_identity, project, actor_user_id=OWNER, name="Third"
+    with pytest.raises(OmnigentError) as caught:
+        store.create_identity(project, actor_user_id=OWNER, name="One too many")
+    assert caught.value.code == ErrorCode.INVALID_INPUT
+    assert str(caught.value) == (
+        f"A project can have at most {IDENTITY_MAX_COUNT} identities besides its "
+        "Lead, retired ones included; delete one, such as an old retired identity, to free a slot"
     )
     renamed = store.update_identity(project, reviewer.id, actor_user_id=OWNER, name="Reviewer")
     assert renamed is not None and renamed.name == "Reviewer"
+    renamed = store.update_identity(project, reviewer.id, actor_user_id=OWNER, name="REVIEWER")
+    assert renamed is not None and renamed.name == "REVIEWER"
+    for reserved in ("lead", "Orchestrator"):
+        _refused(
+            ErrorCode.INVALID_INPUT,
+            store.update_identity,
+            project,
+            reviewer.id,
+            actor_user_id=OWNER,
+            name=reserved,
+        )
     _refused(
         ErrorCode.ALREADY_EXISTS,
         store.update_identity,
@@ -196,6 +215,80 @@ def test_identities_have_unique_names_and_a_bounded_count(
         actor_user_id=OWNER,
         name="Lost",
     )
+
+
+@pytest.mark.parametrize("include_lead", [False, True])
+@pytest.mark.parametrize("exclude_self", [False, True])
+def test_other_names_bounds_the_query_and_decryption_without_negative_filters(
+    store: SqlAlchemyProjectIdentityStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    include_lead: bool,
+    exclude_self: bool,
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    # Include excess rows to exercise the bound even for projects already over the cap.
+    rows = [
+        SqlProjectIdentity(
+            project_id=project,
+            id=f"{index + 2:032x}",
+            name=f"Role {index}",
+            instructions="",
+            created_at=0,
+        )
+        for index in range(IDENTITY_MAX_COUNT + 3)
+    ]
+    if include_lead:
+        rows.append(
+            SqlProjectIdentity(
+                project_id=project,
+                id=LEAD_IDENTITY_UUID,
+                name=LEAD_NAME,
+                instructions="",
+                created_at=0,
+            )
+        )
+    with store._session("seed_identity_names") as session:
+        session.add_all(rows)
+        flush_envelope_rows(session)
+    cipher.calls.clear()
+    limits: list[int] = []
+
+    def record_limit(
+        _conn: Any, _cursor: Any, statement: str, _parameters: Any, context: Any, _many: bool
+    ) -> None:
+        if not statement.lstrip().upper().startswith("SELECT"):
+            return
+        assert context.compiled is not None
+        limit = context.compiled.statement._limit_clause
+        limits.append(context.compiled_parameters[0][context.compiled.bind_names[limit]])
+
+    sa.event.listen(store._engine, "before_cursor_execute", record_limit)
+    try:
+        with recorded_statements(engines=[store._engine]) as statements:
+            with store._session("test_other_names") as session:
+                names = store._other_names(
+                    session, project, exclude_id=f"{2:032x}" if exclude_self else None
+                )
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", record_limit)
+    assert names == {f"role {index}" for index in range(int(exclude_self), IDENTITY_MAX_COUNT + 1)}
+    assert cipher.calls == [("decrypt", 0, IDENTITY_MAX_COUNT + 1)]
+    assert limits == [22]
+    queries = [statement for statement in statements if statement.startswith("SELECT")]
+    assert len(queries) == 1
+    statement = queries[0]
+    assert "!=" not in statement and "<>" not in statement and "NOT IN" not in statement
+    assert "project_identities.workspace_id =" in statement
+    assert "project_identities.project_id =" in statement
+    assert "ORDER BY project_identities.id" in statement
+    if store._engine.dialect.name == "mysql":
+        assert "FROM project_identities FORCE INDEX (PRIMARY)" in statement
+        print(f"Recorded MySQL identity-name query: {statement}; limit={limits[0]}")
 
 
 @pytest.mark.parametrize(
