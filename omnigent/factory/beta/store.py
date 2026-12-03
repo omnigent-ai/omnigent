@@ -134,8 +134,7 @@ _DAY_SECONDS = 86_400
 #: What reading a damaged row raises: ValueError for a bad envelope, JSON or UTF-8,
 #: ZstdError for a corrupt compression frame, the missing-cipher error for encrypted
 #: data, and RecursionError for JSON nested too deeply to parse.
-_TEMPORARY = (EnvelopeCipherUnavailableError,)
-_UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError, *_TEMPORARY)
+_UNREADABLE = (ValueError, zstandard.ZstdError, EnvelopeCipherUnavailableError, RecursionError)
 
 # Keyed by the item's queue code, then its id.
 _DEAD_LETTERS = DocKind(
