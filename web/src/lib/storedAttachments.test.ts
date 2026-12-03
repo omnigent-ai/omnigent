@@ -82,7 +82,7 @@ describe("stored attachments", () => {
     expect(loaded!.get(ids[0]!)?.name).toBe("screenshot.png");
   });
 
-  it("writes a file again, under the id records already name, after its save failed", async () => {
+  it("writes a file again, under the id records already name, a while after its save failed", async () => {
     const file = screenshot();
     abortNextPut();
     const [id] = saveAttachments([file]);
@@ -90,7 +90,16 @@ describe("stored attachments", () => {
     expect(saveAttachments([file])).toEqual([id]);
     await savedAttachmentsSettled();
     expect(await (await nextPage()).loadAttachments([id!])).toEqual(new Map());
+    const put = vi.mocked(IDBObjectStore.prototype.put);
+    const fileWrites = () =>
+      put.mock.contexts.filter((store) => (store as IDBObjectStore).name === "files").length;
+    const written = fileWrites();
 
+    // A save on the next keystroke doesn't try the write again; one a minute later does.
+    expect(saveAttachments([file])).toEqual([id]);
+    await savedAttachmentsSettled();
+    expect(fileWrites()).toBe(written);
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
     expect(saveAttachments([file])).toEqual([id]);
     await savedAttachmentsSettled();
 
@@ -172,6 +181,27 @@ describe("stored attachments", () => {
 
     document.dispatchEvent(new Event("visibilitychange"));
     await page.savedAttachmentsSettled();
+
+    expect((await (await nextPage()).loadAttachments([id!]))!.get(id!)?.name).toBe(
+      "screenshot.png",
+    );
+  });
+
+  it("reports a read that fails as unreadable, so a later page can still load the file", async () => {
+    const [id] = saveAttachments([screenshot()]);
+    await savedAttachmentsSettled();
+
+    const page = await nextPage();
+    const get = IDBObjectStore.prototype.get;
+    vi.spyOn(IDBObjectStore.prototype, "get").mockImplementationOnce(function (
+      this: IDBObjectStore,
+      ...args: Parameters<IDBObjectStore["get"]>
+    ) {
+      const request = get.apply(this, args);
+      request.addEventListener("success", () => this.transaction.abort());
+      return request;
+    });
+    expect(await page.loadAttachments([id!])).toBeNull();
 
     expect((await (await nextPage()).loadAttachments([id!]))!.get(id!)?.name).toBe(
       "screenshot.png",

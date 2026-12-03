@@ -1073,6 +1073,11 @@ export interface ConversationState {
      * is left, so the composer adds it after newer input instead of dropping it.
      */
     recovered?: boolean;
+    /**
+     * The records a recovered draft came from. They stay until a composer takes
+     * the draft, so a reload before then still finds the message.
+     */
+    recoveredFrom?: RecoveredRecords;
   } | null;
   /**
    * Stable id set by the failedSendDraft restore path so the next send()
@@ -8995,6 +9000,12 @@ export function takeFailedSendDraft(
   const appended = hasDraft && appendsRecovered && failed.recovered === true;
   const restore = (!hasDraft || appended) && !delivered;
   const tracked = restore && !appended;
+  if (failed.recoveredFrom) {
+    // The composer holds the message now, or has dropped it: its records can go.
+    consumeRecoveredRecords(conversationId, failed.recoveredFrom);
+    if (restore && failed.recoveredFrom.unreadFileIds)
+      keepUnloadedDraftFiles(conversationId, failed.recoveredFrom.unreadFileIds);
+  }
   const patch: Partial<ConversationState> = { failedSendDraft: null };
   if (!delivered) patch.pendingRetryStableId = tracked ? (failed.stableId ?? null) : null;
   // A discarded failure must not untrack an earlier draft still in the composer.
@@ -9090,6 +9101,23 @@ async function boundedSendVerdict(
 /** Attachments loaded for a restore by stable id, or null if storage couldn't be read. */
 type RestoredAttachments = ReadonlyMap<string, File[]> | null;
 
+/** The unanswered-send and queued records a recovered draft came from (see `unsentSendToRestore`). */
+interface RecoveredRecords {
+  unsent: readonly string[];
+  queued: readonly string[];
+  /** Attachments storage couldn't read; the composer's draft names them for a later page. */
+  unreadFileIds?: readonly string[];
+}
+
+function consumeRecoveredRecords(conversationId: string, from: RecoveredRecords): void {
+  for (const stableId of from.unsent) forgetUnsentSend(conversationId, stableId);
+  if (from.queued.length === 0) return;
+  rememberQueuedSends(
+    conversationId,
+    peekQueuedSends(conversationId).filter((send) => !from.queued.includes(send.stableId)),
+  );
+}
+
 /**
  * The send a previous page of this tab left unanswered, as a failed-send draft.
  *
@@ -9138,13 +9166,12 @@ function unsentSendToRestore(
     restoreUnsentSendWithAttachments(conversationId, items, [...unsent, ...queued]);
     return null;
   }
-  for (const record of unsent) forgetUnsentSend(conversationId, record.stableId);
-  if (queued.length > 0) {
-    rememberQueuedSends(
-      conversationId,
-      stored.filter((send) => queuedHere.has(send.stableId)),
-    );
-  }
+  // Consumed once something lasting holds the message: the composer that takes the draft, or
+  // here when there's nothing to show.
+  const recoveredFrom: RecoveredRecords = {
+    unsent: unsent.map((record) => record.stableId),
+    queued: queued.map((send) => send.stableId),
+  };
   const deliveredIds = new Set(
     items.flatMap((item) => [
       item.id,
@@ -9168,7 +9195,10 @@ function unsentSendToRestore(
     (send) => send.authorId === viewerId && !deliveredIds.has(send.stableId),
   );
   const [first] = sends;
-  if (first === undefined) return null;
+  if (first === undefined) {
+    consumeRecoveredRecords(conversationId, recoveredFrom);
+    return null;
+  }
   // Joined as drafts, not text, so each message keeps its reply cards.
   const joined = sends
     .map((send) => restoreReplyDraft(send.text, send.replyDraft))
@@ -9176,16 +9206,14 @@ function unsentSendToRestore(
   const replyDraft = snapshotReplyDraft(joined);
   const text = serializeReplyDraft(joined);
   const files = sends.flatMap((send) => attachments?.get(send.stableId) ?? []);
-  // The records are consumed so the text comes back once; files storage couldn't read now stay
-  // named by the composer's draft, which brings them back on a later page.
-  if (attachments === null) {
-    keepUnloadedDraftFiles(
-      conversationId,
-      sends.flatMap((send) => send.fileIds ?? []),
-    );
+  const unreadFileIds = attachments === null ? sends.flatMap((send) => send.fileIds ?? []) : [];
+  // An image-only message whose files expired has nothing to show; one whose files storage
+  // couldn't read has its composer's draft name them, which brings them back on a later page.
+  if (text.trim() === "" && files.length === 0) {
+    keepUnloadedDraftFiles(conversationId, unreadFileIds);
+    consumeRecoveredRecords(conversationId, recoveredFrom);
+    return null;
   }
-  // An image-only message whose files expired, or are still to load, has nothing to show now.
-  if (text.trim() === "" && files.length === 0) return null;
   return {
     conversationId,
     text,
@@ -9195,6 +9223,7 @@ function unsentSendToRestore(
     ...(replyDraft ? { replyDraft } : {}),
     serverRefused: false,
     recovered: true,
+    recoveredFrom: { ...recoveredFrom, ...(unreadFileIds.length > 0 ? { unreadFileIds } : {}) },
   };
 }
 

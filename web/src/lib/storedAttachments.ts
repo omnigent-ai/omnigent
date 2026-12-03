@@ -13,6 +13,8 @@ const USES = "uses";
 export const SAVED_ATTACHMENTS_TTL_MS = 24 * 60 * 60_000;
 // How often a page marks the files it holds as used again, so an open page's files don't expire.
 const REMARK_AFTER_MS = SAVED_ATTACHMENTS_TTL_MS / 4;
+// A write that failed (no room, say) isn't tried again on every keystroke's save.
+const RETRY_WRITE_AFTER_MS = 60_000;
 
 interface StoredFile {
   id: string;
@@ -30,9 +32,11 @@ let fileIds = new WeakMap<File, string>();
 // The File behind each id while something on this page still holds it, to write back bytes
 // another page deleted.
 const liveFiles = new Map<string, WeakRef<File>>();
-// Ids whose bytes this page has seen stored, and ids whose bytes it is writing now.
+// Ids whose bytes this page has seen stored, ids whose bytes it is writing now, and when a write
+// of an id last failed.
 const stored = new Set<string>();
 const writing = new Set<string>();
+const failedWrites = new Map<string, number>();
 // When this page last marked each id used.
 const marked = new Map<string, number>();
 // Ids this page saved, loaded or named; its own prune leaves them alone.
@@ -160,7 +164,10 @@ async function writeFiles(
     transaction.objectStore(USES).put({ id: record.id, at: now } satisfies FileUse);
   }
   await committed(transaction);
-  for (const record of records) stored.add(record.id);
+  for (const record of records) {
+    stored.add(record.id);
+    failedWrites.delete(record.id);
+  }
 }
 
 /** The ids of `ids` with a File something on this page still holds, with that File. */
@@ -193,7 +200,12 @@ export function saveAttachments(files: readonly File[]): string[] {
   if (ids.length > 0 && trackers.size > 0)
     remarkTimer ??= setInterval(remarkTracked, REMARK_AFTER_MS);
   const now = Date.now();
-  const unwritten = [...byId.keys()].filter((id) => !stored.has(id) && !writing.has(id));
+  const unwritten = [...byId.keys()].filter(
+    (id) =>
+      !stored.has(id) &&
+      !writing.has(id) &&
+      now - (failedWrites.get(id) ?? -Infinity) >= RETRY_WRITE_AFTER_MS,
+  );
   const checking = due(
     [...byId.keys()].filter((id) => stored.has(id)),
     now,
@@ -218,6 +230,7 @@ export function saveAttachments(files: readonly File[]): string[] {
       // Not saved (no room, say): a reload brings back the text alone, unless a later save of
       // these files, by this or any other record, gets them in.
       for (const id of [...unwritten, ...checking]) marked.delete(id);
+      for (const id of unwritten) failedWrites.set(id, now);
     })
     .finally(() => {
       for (const id of unwritten) writing.delete(id);
@@ -323,6 +336,7 @@ export async function resetStoredAttachments(): Promise<void> {
   fileIds = new WeakMap();
   liveFiles.clear();
   stored.clear();
+  failedWrites.clear();
   writing.clear();
   marked.clear();
   held.clear();

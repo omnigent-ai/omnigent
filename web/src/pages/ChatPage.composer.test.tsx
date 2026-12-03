@@ -8083,18 +8083,43 @@ describe("Composer reply quotes", () => {
     expect(storedDraft("conv_test")).toEqual({ text: "", fileIds: [savedId] });
   });
 
-  it("drops a restored draft's loading attachment once the draft is sent", async () => {
+  it("sends a restored draft's loading attachment with its message once it loads", async () => {
     const { finishLoading } = await restoreDraftWithLoadingAttachment("look at this");
     const props = composerProps();
     render(<Composer {...props} />);
 
     fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(props.onSend).toHaveBeenCalledWith("look at this", undefined);
+    expect(props.onSend).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     await act(finishLoading);
 
+    await waitFor(() => expect(props.onSend).toHaveBeenCalledTimes(1));
+    const [text, sent] = vi.mocked(props.onSend).mock.calls[0]!;
+    expect([text, (sent ?? []).map((file: File) => file.name)]).toEqual([
+      "look at this",
+      ["notes.txt"],
+    ]);
+    // The next draft starts clean.
+    expect(textarea()).toHaveValue("");
     expect(screen.queryByLabelText("Remove notes.txt")).toBeNull();
     expect(getSessionDraft("conv_test")).toBeUndefined();
     expect(storedDraft("conv_test")).toBeUndefined();
+  });
+
+  it("sends the caption of a draft whose attachment can't be read, leaving it for a later page", async () => {
+    const { savedId } = await restoreDraftWithLoadingAttachment("look at this");
+    // This page's load is over and couldn't read the attachment.
+    draftFiles.loaded = Promise.resolve();
+    const props = composerProps();
+    render(<Composer {...props} />);
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    await waitFor(() => expect(props.onSend).toHaveBeenCalledWith("look at this", undefined));
+    // The next message typed here doesn't take it; the draft's record keeps it for a later page.
+    fireEvent.change(textarea(), { target: { value: "next question" } });
+    expect(getSessionDraft("conv_test")?.files).toEqual([]);
+    expect(storedDraft("conv_test")).toEqual({ text: "next question", fileIds: [savedId] });
   });
 
   it("drops a failed-send draft whose message already committed under its stable id", () => {

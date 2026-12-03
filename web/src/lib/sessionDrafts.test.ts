@@ -176,6 +176,31 @@ describe("session drafts", () => {
     expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({ conversation: "something else" });
   });
 
+  it("leaves files a sent message couldn't read for a later page's draft, not the next message here", async () => {
+    const fileIds = await saveDraftWithAttachment("conversation");
+
+    vi.resetModules();
+    const release = holdAttachmentLoad();
+    const page = await import("./sessionDrafts");
+    expect(page.hasUnloadedDraftFiles("conversation")).toBe(true);
+    // The message went with its caption alone.
+    page.deferUnloadedDraftFiles("conversation");
+    page.setSessionDraft("conversation", { text: "", files: [] });
+    expect(page.hasUnloadedDraftFiles("conversation")).toBe(false);
+    page.setSessionDraft("conversation", { text: "next question", files: [] });
+    release();
+    await page.sessionDraftFilesLoaded();
+    expect(page.getSessionDraft("conversation")).toEqual({ text: "next question", files: [] });
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
+      conversation: { text: "next question", fileIds },
+    });
+
+    vi.resetModules();
+    const later = await import("./sessionDrafts");
+    await later.sessionDraftFilesLoaded();
+    expect(fileNames(later.getSessionDraft("conversation")?.files)).toEqual(["notes.txt"]);
+  });
+
   it("keeps a draft's loading attachments when its text is deleted", async () => {
     const fileIds = await saveDraftWithAttachment("conversation");
 

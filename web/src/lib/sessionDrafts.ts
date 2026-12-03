@@ -30,6 +30,10 @@ const draftRevisions = new Map<string, number>();
 // unreadable. The draft keeps them, and its record names them, until they load or it is sent or
 // discarded; editing its text, even to nothing, doesn't let them go.
 const unloadedFileIds = new Map<string, string[]>();
+// Saved attachments of a message sent while this page couldn't read them. The record names them,
+// so a later page brings them back to the draft; this page doesn't, so its next message won't take
+// them.
+const laterPageFileIds = new Map<string, string[]>();
 // The saved attachments each stored draft names, as last written.
 const namedFileIds = new Map<string, string[]>();
 
@@ -87,8 +91,13 @@ function saveDraftsToStorage(): void {
   try {
     const entries: Record<string, StoredDraft> = {};
     namedFileIds.clear();
-    for (const [id, draft] of sessionDrafts) {
-      const fileIds = [...(unloadedFileIds.get(id) ?? []), ...saveAttachments(draft.files)];
+    for (const id of new Set([...sessionDrafts.keys(), ...laterPageFileIds.keys()])) {
+      const draft = sessionDrafts.get(id) ?? { text: "", files: [] };
+      const fileIds = [
+        ...(laterPageFileIds.get(id) ?? []),
+        ...(unloadedFileIds.get(id) ?? []),
+        ...saveAttachments(draft.files),
+      ];
       if (!draft.text && !draft.reviewComments?.length && !fileIds.length) continue;
       if (fileIds.length) namedFileIds.set(id, fileIds);
       const tagged =
@@ -142,7 +151,9 @@ async function loadDraftFiles(): Promise<void> {
 
 let draftFilesLoaded = loadDraftFiles();
 pruneSavedAttachments();
-trackAttachments(() => [...unloadedFileIds.values(), ...namedFileIds.values()].flat());
+trackAttachments(() =>
+  [...unloadedFileIds.values(), ...laterPageFileIds.values(), ...namedFileIds.values()].flat(),
+);
 
 /**
  * Load the attachments the drafts name but don't hold yet, as a page does when it loads. For
@@ -201,6 +212,28 @@ export function keepUnloadedDraftFiles(conversationId: string, fileIds: readonly
   unloadedFileIds.set(conversationId, [...named, ...fileIds.filter((id) => !named.includes(id))]);
   if (!sessionDrafts.has(conversationId))
     sessionDrafts.set(conversationId, { text: "", files: [] });
+  saveDraftsToStorage();
+  notifyListeners();
+}
+
+/** Whether `conversationId`'s draft names saved attachments it doesn't hold yet. */
+export function hasUnloadedDraftFiles(conversationId: string): boolean {
+  return unloadedFileIds.has(conversationId);
+}
+
+/**
+ * Leave the attachments `conversationId`'s draft couldn't load for a later page, apart from the
+ * draft: its message goes without them, and the next one typed here mustn't take them.
+ */
+export function deferUnloadedDraftFiles(conversationId: string): void {
+  const fileIds = unloadedFileIds.get(conversationId);
+  if (!fileIds) return;
+  unloadedFileIds.delete(conversationId);
+  const later = laterPageFileIds.get(conversationId) ?? [];
+  laterPageFileIds.set(conversationId, [...later, ...fileIds.filter((id) => !later.includes(id))]);
+  const draft = sessionDrafts.get(conversationId);
+  if (draft && !draft.text && !draft.files.length && !draft.reviewComments?.length)
+    sessionDrafts.delete(conversationId);
   saveDraftsToStorage();
   notifyListeners();
 }
@@ -359,6 +392,7 @@ export function clearSessionDrafts(): void {
   sessionDrafts.clear();
   retiredDraftIds.clear();
   unloadedFileIds.clear();
+  laterPageFileIds.clear();
   draftRevisions.clear();
   saveDraftsToStorage();
   notifyListeners();

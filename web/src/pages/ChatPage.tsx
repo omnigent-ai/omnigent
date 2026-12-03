@@ -175,8 +175,10 @@ import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import {
+  deferUnloadedDraftFiles,
   discardUnloadedDraftFiles,
   getSessionDraft,
+  hasUnloadedDraftFiles,
   promoteSessionDraft,
   sessionDraftFilesLoaded,
   setSessionDraft,
@@ -2547,6 +2549,8 @@ function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedbac
  * clip the last line. Only the pill itself takes pointer events so the
  * transcript underneath stays interactive.
  */
+type SubmitOptions = { resetNativeInputSession?: boolean } & ComposerSendOptions;
+
 /**
  * The message-input composer: textarea, attachments, slash-command
  * suggestions menu, and the send/stop controls. Exported for direct
@@ -4436,10 +4440,30 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
   };
 
-  const submit = ({
-    resetNativeInputSession = false,
-    queue = false,
-  }: { resetNativeInputSession?: boolean } & ComposerSendOptions = {}) => {
+  // A send waiting for its draft's attachments to load (see `submit`), then the send to make.
+  const [sendAwaitingFiles, setSendAwaitingFiles] = useState<{
+    conversationId: string;
+    options: SubmitOptions;
+  } | null>(null);
+  const [sendReady, setSendReady] = useState<SubmitOptions | null>(null);
+  const awaitingDraftFiles = sendAwaitingFiles?.conversationId === conversationId;
+  useEffect(() => {
+    if (sendAwaitingFiles === null || sendAwaitingFiles.conversationId !== conversationId) return;
+    let current = true;
+    void sessionDraftFilesLoaded().then(() => {
+      if (!current) return;
+      // Loaded files have joined the composer by now. Ones still unread, storage couldn't read:
+      // the message goes without them, and a later page brings them back.
+      deferUnloadedDraftFiles(sendAwaitingFiles.conversationId);
+      setSendAwaitingFiles(null);
+      setSendReady(sendAwaitingFiles.options);
+    });
+    return () => {
+      current = false;
+    };
+  }, [sendAwaitingFiles, conversationId]);
+
+  const submit = ({ resetNativeInputSession = false, queue = false }: SubmitOptions = {}) => {
     // The /btw overlay locks the composer — never send while it's open.
     if (composerLockedByBtw) return;
     const trimmed = fullText.trim();
@@ -4448,9 +4472,16 @@ function ComposerImpl(
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
       disabled ||
       sendDisabledReason !== null ||
-      hasPendingElicitation
+      hasPendingElicitation ||
+      awaitingDraftFiles
     )
       return;
+    // A restored draft's attachments can still be loading; they belong to this message, so it
+    // waits for them (see the effect below).
+    if (conversationId && hasUnloadedDraftFiles(conversationId)) {
+      setSendAwaitingFiles({ conversationId, options: { resetNativeInputSession, queue } });
+      return;
+    }
     // Offline drafting: Enter and Mod+Enter land here too, so nothing sends until reconnect.
     if (sendBlockedOffline) {
       toast.error(offlineSendReason);
@@ -4622,8 +4653,6 @@ function ComposerImpl(
       onSend(outgoing.text, sendFiles);
     }
     if (draft.quotes.length === 0 && goalMessage) refreshGoalAfterActivity();
-    // Attachments still loading weren't in what went out; they mustn't join the next message.
-    if (conversationId) discardUnloadedDraftFiles(conversationId);
     dirtyRef.current = true;
     clearComposerAfterSend(resetNativeInputSession);
     resetMentions();
@@ -4631,6 +4660,15 @@ function ComposerImpl(
     if (conversationId) clearLocalReviewContexts(conversationId);
     setMention(null);
   };
+
+  // Runs after the render that put the loaded files in the composer, so they go with it.
+  const submitRef = useRef(submit);
+  submitRef.current = submit;
+  useEffect(() => {
+    if (sendReady === null) return;
+    setSendReady(null);
+    submitRef.current(sendReady);
+  }, [sendReady]);
 
   // The workflow dialogs send straight to the chat and leave the draft alone.
   const sendWorkflowMessage = (message: string) => {
@@ -5446,13 +5484,18 @@ function ComposerImpl(
                             isReadOnly ||
                             sendBlockedOffline ||
                             sendDisabledReason !== null ||
-                            hasPendingElicitation
+                            hasPendingElicitation ||
+                            awaitingDraftFiles
                       }
                       title={
                         showInterruptButton
                           ? undefined
                           : (sendDisabledReason ??
-                            (sendBlockedOffline ? offlineSendReason : undefined))
+                            (sendBlockedOffline
+                              ? offlineSendReason
+                              : awaitingDraftFiles
+                                ? "Loading attachments…"
+                                : undefined))
                       }
                       label={showInterruptButton ? "Interrupt" : "Send"}
                     />
