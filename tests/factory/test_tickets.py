@@ -680,6 +680,17 @@ def test_an_agents_card_summary_is_stored_redacted_and_audited(
         )
         assert payload["audience"] == "human"
         assert payload["redacted"] == _audit("comment", "latest_update")
+    mixed = tickets.comment_on_ticket(
+        factory,
+        agent,
+        ticket,
+        text=f"{SECRET} " + "Plain words. " * 25 + "token=x",
+        audience="human",
+    )
+    assert mixed["comment"]["payload"]["redacted"] == [
+        {"field": "comment", "rules": ["labeled_secret", "github_token"]},
+        {"field": "latest_update", "rules": ["github_token"]},
+    ]
     # A secret past the summary's cut doesn't reach the card, so only the comment has it.
     words = "Plain words. " * 25
     late = tickets.comment_on_ticket(
@@ -808,9 +819,17 @@ def test_an_agents_session_involvement_is_stored_redacted_and_logged(
         uuid.uuid4().hex,
     )
     tickets.link_session(factory, writer, ticket, agent_session, involvement=f"Used {SECRET}")
-    # Linking records no activity entry, so the log line is the audit.
-    [logged] = [record.getMessage() for record in caplog.records]
+    # Linking records no activity entry, so only the post-write log is its audit.
+    [logged] = [
+        record.getMessage()
+        for record in caplog.records
+        if "Stored redacted" in record.getMessage()
+    ]
     assert "involvement" in logged and "github_token" in logged and SECRET not in logged
+    caplog.clear()
+    with pytest.raises(OmnigentError):
+        tickets.link_session(factory, writer, uuid.uuid4().hex, agent_session, involvement=SECRET)
+    assert not any("Stored redacted" in record.getMessage() for record in caplog.records)
     caplog.clear()
     tickets.link_session(
         factory, _as(project), ticket, person_session, involvement=f"Used {SECRET}"

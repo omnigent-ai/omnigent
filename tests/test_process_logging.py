@@ -762,8 +762,9 @@ _JWT = ".".join(("eyJ" + "HeaderA1" * 2, "PayloadB2" * 2, "SignatureC3" * 2))
 def test_redact_log_text_with_hits_names_the_rules_and_keeps_the_output(
     text: str, expected: str, rules: tuple[str, ...]
 ) -> None:
-    """Each expected text is what redact_log_text returned before it named its rules."""
+    """Named hits preserve the existing redaction output."""
     assert redact_log_text_with_hits(text) == (expected, rules)
+    assert redact_log_text_with_hits(text, hit_prefix_chars=10_000) == (expected, rules)
     assert redact_log_text(text) == expected
 
 
@@ -1464,3 +1465,20 @@ def test_stdio_hardening_tolerates_reconfigure_failure(
     monkeypatch.setattr(sys, "stderr", _FakeStream("cp1252", raises=True))
 
     ensure_stdio_survives_unencodable_output()  # must not raise
+
+
+@pytest.mark.parametrize(
+    ("text", "limit", "rules"),
+    [
+        ("token=x " + "gh" + "p_" + "A" * 20, 6, ()),
+        ("token=x " + "gh" + "p_" + "A" * 20, 16, ("labeled_secret",)),
+        ("gh" + "p_" + "A" * 20 + " token=x", 11, ("github_token",)),
+        ("Bearer token=abc", 100, ("labeled_secret", "bearer_token")),
+    ],
+)
+def test_redaction_prefix_hits_follow_the_final_output(
+    text: str, limit: int, rules: tuple[str, ...]
+) -> None:
+    redacted, found = redact_log_text_with_hits(text, hit_prefix_chars=limit)
+    assert redacted == redact_log_text(text)
+    assert found == rules

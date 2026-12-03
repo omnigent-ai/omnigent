@@ -183,11 +183,45 @@ def redact_log_text(text: str, *, include_whitespace_credentials: bool = False) 
     )[0]
 
 
+def _redact_with_provenance(
+    text: str,
+    provenance: list[int],
+    pattern: re.Pattern[str],
+    replacement: Callable[[re.Match[str]], str],
+    rule_bit: int,
+) -> tuple[str, list[int]]:
+    """Carry rule attribution through replacements so later shifts preserve prefix hits."""
+    parts: list[str] = []
+    attributed: list[int] = []
+    cursor = 0
+    for match in pattern.finditer(text):
+        parts.append(text[cursor : match.start()])
+        attributed.extend(provenance[cursor : match.start()])
+        original, replaced = match.group(), replacement(match)
+        parts.append(replaced)
+        if original == replaced:
+            attributed.extend(provenance[match.start() : match.end()])
+        else:
+            # All replacement functions preserve group 1, when present, as a prefix.
+            prefix = len(match.group(1)) if match.lastindex else 0
+            attributed.extend(provenance[match.start() : match.start() + prefix])
+            bits = rule_bit
+            for previous in provenance[match.start() + prefix : match.end()]:
+                bits |= previous
+            attributed.extend([bits] * (len(replaced) - prefix))
+        cursor = match.end()
+    parts.append(text[cursor:])
+    attributed.extend(provenance[cursor:])
+    return "".join(parts), attributed
+
+
 def redact_log_text_with_hits(
-    text: str, *, include_whitespace_credentials: bool = False
+    text: str, *, include_whitespace_credentials: bool = False, hit_prefix_chars: int | None = None
 ) -> tuple[str, tuple[str, ...]]:
     """Redact secrets as :func:`redact_log_text` does, and name the rules that did it.
 
+    :param hit_prefix_chars: When set, name only rules contributing to this many
+        characters of the final redacted output. The returned text stays complete.
     :returns: The redacted text, and the names of the rules that changed it, in the
         order they ran. A rule whose matches leave the text unchanged, such as one that
         finds only an earlier redaction, isn't named.
@@ -200,11 +234,22 @@ def redact_log_text_with_hits(
         rules.append(("spaced_labeled_secret", _WHITESPACE_SECRET_PATTERN, _replace_named_secret))
     rules += [(name, pattern, _replace_secret) for name, pattern in _SECRET_PATTERNS]
     hits: list[str] = []
-    for name, pattern, replace in rules:
-        redacted = pattern.sub(replace, text)
+    provenance = [0] * len(text) if hit_prefix_chars is not None else None
+    for index, (name, pattern, replace) in enumerate(rules):
+        if provenance is None:
+            redacted = pattern.sub(replace, text)
+        else:
+            redacted, provenance = _redact_with_provenance(
+                text, provenance, pattern, replace, 1 << index
+            )
         if redacted != text:
             hits.append(name)
             text = redacted
+    if provenance is not None:
+        retained = 0
+        for bits in provenance[: max(0, hit_prefix_chars or 0)]:
+            retained |= bits
+        hits = [name for index, (name, _, _) in enumerate(rules) if retained & (1 << index)]
     return text, tuple(hits)
 
 

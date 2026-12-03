@@ -244,7 +244,7 @@ def _scanned(
         return text
     found.append({"field": field, "rules": list(rules)})
     logger.info(
-        "Redacted a secret from the %s an agent wrote on a ticket in project %s, session %s: %s",
+        "Secret scan matched the %s field for a ticket write in project %s, session %s: %s",
         field,
         caller.project.id,
         session_id,
@@ -387,8 +387,17 @@ def _summary(comment: dict[str, Any] | None, original: str | None) -> str | None
     summary = comment["text"][:LATEST_UPDATE_MAX_CHARS]
     found = comment.get("redacted", [])
     if found and original is not None and summary != original[:LATEST_UPDATE_MAX_CHARS]:
+        if SCAN_FAILED_RULE in found[0]["rules"]:
+            rules = (SCAN_FAILED_RULE,)
+        else:
+            try:
+                _, rules = redact_log_text_with_hits(
+                    original, hit_prefix_chars=LATEST_UPDATE_MAX_CHARS
+                )
+            except Exception:  # noqa: BLE001 — the stored comment is already sanitized
+                rules = (SCAN_FAILED_RULE,)
         comment["redacted"] = [entry for entry in found if entry["field"] != "latest_update"] + [
-            {"field": "latest_update", "rules": found[0]["rules"]}
+            {"field": "latest_update", "rules": list(rules)}
         ]
     return summary
 
@@ -940,15 +949,22 @@ def link_session(
     factory.require_coordination(caller.source_session_id, "Linking sessions to tickets")
     if involvement is not None and len(involvement) > INVOLVEMENT_MAX_CHARS:
         raise _invalid(f"involvement can be at most {INVOLVEMENT_MAX_CHARS} characters")
+    found: list[dict[str, Any]] = []
     if involvement is not None:
-        # A link records no activity entry, so the scan's log line is its audit.
-        involvement = _scanned(caller, "involvement", involvement, INVOLVEMENT_MAX_CHARS, [])
+        involvement = _scanned(caller, "involvement", involvement, INVOLVEMENT_MAX_CHARS, found)
     with _store_errors():
         link = factory.tickets.link_session(
             caller.project.id, ticket_id, session_id, involvement=involvement
         )
     if link is None:
         raise _ticket_not_found()
+    if found:
+        logger.info(
+            "Stored redacted ticket involvement in project %s, session %s: %s",
+            caller.project.id,
+            session_id,
+            ", ".join(found[0]["rules"]),
+        )
     return _session_view(link)
 
 
