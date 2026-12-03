@@ -14,7 +14,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.db.utils import now_epoch
-from omnigent.factory import files
+from omnigent.factory import file_lifecycle, files
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.ticket_store import TicketStoreError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
@@ -42,6 +42,7 @@ def _ticking_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give each saved file its own second, so newest-first follows the save order."""
     ticks = itertools.count(now_epoch())
     monkeypatch.setattr(file_store_module, "now_epoch", lambda: next(ticks))
+    monkeypatch.setattr(file_lifecycle, "now_epoch", lambda: next(ticks))
 
 
 @pytest_asyncio.fixture
@@ -265,6 +266,22 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
     assert app.state.factory.file_store.get(file_id) is None
     assert not _blobs(app).exists(file_id)
 
+    def fail_cleanup(_key: str) -> None:
+        raise OSError("Cleanup unavailable")
+
+    with monkeypatch.context() as cleanup_failure:
+        cleanup_failure.setattr(_blobs(app), "delete", fail_cleanup)
+        assert (await _upload(client, attachments)).status_code == 400
+    retry_id = failed_files[-1]
+    retained = app.state.factory.file_store.get(retry_id)
+    assert retained is not None and retained.session_id == file_lifecycle.scope(
+        project_id, "deleting"
+    )
+    assert _blobs(app).exists(retry_id)
+    _created(await _upload(client, f"/v1/projects/{project_id}/files"))
+    assert app.state.factory.file_store.get(retry_id) is None
+    assert not _blobs(app).exists(retry_id)
+
 
 async def test_a_core_file_route_cannot_read_a_scope_file(board: Any, db_uri: str) -> None:
     client, _app, project_id = board
@@ -366,7 +383,20 @@ async def test_project_delete_removes_its_files_in_batches(
     # Each of the two batches reads the scope through its index, oldest first.
     scans = [statement for statement in statements if "FROM files" in statement]
     scans = [statement for statement in scans if "ORDER BY files.created_at" in statement]
-    assert len(scans) == 2 and all("files.session_id = ?" in statement for statement in scans)
+    assert scans and all("files.session_id = ?" in statement for statement in scans)
+    reference_queries = [
+        statement
+        for statement in statements
+        if "FROM files" in statement
+        and "files.blob_key" in statement
+        and "SELECT files.id" in statement
+    ]
+    assert reference_queries
+    assert all("coalesce" not in statement.lower() for statement in reference_queries)
+    assert all(
+        "files.blob_key = ?" in statement or "files.id = ?" in statement
+        for statement in reference_queries
+    )
 
     _ok(await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE))
     for item in saved:
@@ -383,26 +413,26 @@ async def test_project_delete_cleans_committed_batches_after_a_later_failure(
         for index in range(2)
     ]
     file_store = app.state.factory.file_store
-    original_delete = file_store.delete_session_files_batch
+    lifecycle = app.state.factory.file_lifecycle
+    original_delete = lifecycle.queue_delete
     calls = 0
 
-    def fail_second_batch(scope: str, *, limit: int) -> tuple[int, list[str]]:
+    def fail_second_batch(project_id: str, file_id: str, **kwargs: Any) -> bool:
         nonlocal calls
         calls += 1
         if calls == 2:
             raise RuntimeError("batch unavailable")
-        return original_delete(scope, limit=limit)
+        return original_delete(project_id, file_id, **kwargs)
 
     monkeypatch.setattr(files, "FILE_DELETE_BATCH", 1)
     with monkeypatch.context() as failure:
-        failure.setattr(file_store, "delete_session_files_batch", fail_second_batch)
-        with pytest.raises(RuntimeError, match="batch unavailable"):
-            files.delete_project_files(file_store, _blobs(app), project_id, max_batches=3)
+        failure.setattr(lifecycle, "queue_delete", fail_second_batch)
+        assert not files.delete_project_files(app.state.factory, project_id, max_batches=3)
     assert file_store.get(saved[0]["id"]) is None
     assert not _blobs(app).exists(saved[0]["id"])
     assert file_store.get(saved[1]["id"]) is not None
     assert _blobs(app).exists(saved[1]["id"])
-    assert files.delete_project_files(file_store, _blobs(app), project_id, max_batches=3)
+    assert files.delete_project_files(app.state.factory, project_id, max_batches=3)
     assert not _blobs(app).exists(saved[1]["id"])
 
 
@@ -428,3 +458,64 @@ async def test_ticket_delete_removes_the_files_in_its_outputs(board: Any, db_uri
         assert file_store.get(item["id"]) is not None and _blobs(app).exists(item["id"])
     assert factory.tickets.get_ticket(project_id, doomed["id"]) is None
     assert factory.delete_ticket(project_id, doomed["id"]) is False
+
+
+@pytest.mark.parametrize("target", ["file", "project"])
+async def test_failed_blob_cleanup_returns_conflict_and_delete_retries(
+    board: Any, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    client, app, project_id = board
+    file_url = f"/v1/projects/{project_id}/files"
+    saved = _created(await _upload(client, file_url))
+    delete_url = f"{file_url}/{saved['id']}" if target == "file" else f"/v1/projects/{project_id}"
+
+    def fail_delete(_key: str) -> None:
+        raise OSError("Storage unavailable")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(_blobs(app), "delete", fail_delete)
+        result = await client.delete(delete_url, headers=AS_ALICE)
+        assert result.status_code == 409, result.text
+    row = app.state.factory.file_store.get(saved["id"])
+    assert row is not None and row.session_id == file_lifecycle.scope(project_id, "deleting")
+    assert _blobs(app).exists(saved["id"])
+    assert (await client.get(f"{file_url}/{saved['id']}", headers=AS_ALICE)).status_code == 404
+    _ok(await client.delete(delete_url, headers=AS_ALICE))
+    assert app.state.factory.file_store.get(saved["id"]) is None
+    assert not _blobs(app).exists(saved["id"])
+
+
+@pytest.mark.parametrize("older_store", [None, "configured", "project"])
+async def test_unsupported_file_storage_only_allows_empty_project_deletion(
+    board: Any, tmp_path: Path, older_store: str | None
+) -> None:
+    client, app, project_id = board
+    separate = SqlAlchemyFileStore(f"sqlite:///{tmp_path / 'separate-files.db'}")
+    original = app.state.factory.file_store
+    app.state.factory.file_store = separate
+    old_files = original if older_store == "project" else separate
+    if older_store:
+        old_files.create("old.txt", 1, session_id=files.files_scope(project_id))
+    upload = await _upload(client, f"/v1/projects/{project_id}/files")
+    assert upload.status_code == 400 and "doesn't keep project files" in upload.text
+    result = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+    assert result.status_code == (409 if older_store else 200), result.text
+    if older_store:
+        assert old_files.list(session_id=files.files_scope(project_id), limit=1).data
+
+
+@pytest.mark.parametrize("missing", ["file_store", "artifact_store"])
+async def test_missing_storage_retains_project_with_existing_files(
+    board: Any, missing: str
+) -> None:
+    client, app, project_id = board
+    saved = _created(await _upload(client, f"/v1/projects/{project_id}/files"))
+    factory = app.state.factory
+    original = getattr(factory, missing)
+    setattr(factory, missing, None)
+    result = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+    assert result.status_code == 409, result.text
+    setattr(factory, missing, original)
+    assert factory.file_store.get(saved["id"]) is not None
+    _ok(await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE))
+    assert not _blobs(app).exists(saved["id"])

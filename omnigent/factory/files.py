@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import logging
 import unicodedata
-import uuid
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -31,6 +30,7 @@ from omnigent.entities import StoredFile
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.file_folders import FOLDER_KEY, folder_path, register_folder
+from omnigent.factory.file_lifecycle import FILES_NAMESPACE, scope
 from omnigent.factory.instructions import fenced_data
 from omnigent.factory.ticket_store import (
     EVENT_PAGE_MAX,
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 #: The namespace of every project's files scope. Changing it would lose every stored file.
-FACTORY_FILES_NAMESPACE = uuid.UUID("5d0c7f3e-2b8a-4e61-9a47-0c2f6b1d8e93")
+FACTORY_FILES_NAMESPACE = FILES_NAMESPACE
 #: How a file came to the project: a person uploaded it, or an agent saved it.
 KINDS = ("upload", "artifact")
 OUTPUT_EVENT = "output"
@@ -90,7 +90,7 @@ def files_scope(project_id: str) -> str:
     project = parse_id(project_id)
     if project is None:
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-    return uuid.uuid5(FACTORY_FILES_NAMESPACE, project).hex
+    return scope(project)
 
 
 def content_path(project_id: str, file_id: str) -> str:
@@ -143,6 +143,7 @@ def _file_not_found() -> OmnigentError:
 def _stores(factory: FactoryRuntime) -> tuple[FileStore, ArtifactStore]:
     if factory.file_store is None or factory.artifact_store is None:
         raise _invalid("This server doesn't keep project files")
+    _ = factory.file_lifecycle
     return factory.file_store, factory.artifact_store
 
 
@@ -195,14 +196,9 @@ def _scoped_file(factory: FactoryRuntime, project_id: str, file_id: str) -> Stor
     return stored
 
 
-def _remove(file_store: FileStore, artifact_store: ArtifactStore, stored: StoredFile) -> bool:
-    """Delete a scope file's row, then its bytes once no other row shares them."""
-    if not file_store.delete(stored.id, session_id=stored.session_id):
-        return False
-    blob_key = stored.blob_key or stored.id
-    if file_store.is_blob_key_orphaned(blob_key):
-        artifact_store.delete(blob_key)
-    return True
+def _remove(factory: FactoryRuntime, project_id: str, file_id: str) -> bool:
+    _files, artifacts = _stores(factory)
+    return factory.file_lifecycle.remove(project_id, file_id, artifacts)
 
 
 def _record_output(
@@ -248,7 +244,7 @@ def save_file(
     # comments get, redact_log_text_with_hits() in omnigent/process_logging.py, once
     # Factory has it. Both the file and the ticket's output keep this text.
     require_level(caller, LEVEL_EDIT)
-    file_store, artifact_store = _stores(factory)
+    _file_store, artifact_store = _stores(factory)
     content_type, limit = upload_type(upload.filename, upload.content_type)
     if not upload.content:
         raise _invalid("The file is empty")
@@ -271,16 +267,18 @@ def save_file(
     metadata = {_METADATA_KEY: fields}
     if len(json.dumps(metadata).encode("utf-8")) > MAX_STORED_VALUE_BYTES:
         raise _invalid("The file title and description are too large to store")
-    stored = file_store.create(
+    lifecycle = factory.file_lifecycle
+    lifecycle.recover(caller.project.id, artifact_store)
+    stored = lifecycle.register(
+        caller.project.id,
         filename=_filename(upload.filename),
-        bytes=len(upload.content),
+        size=len(upload.content),
         content_type=content_type,
-        session_id=files_scope(caller.project.id),
-        source_metadata=metadata,
+        metadata=metadata,
     )
-    view = file_view(caller.project.id, stored)
     try:
-        artifact_store.put(stored.id, upload.content)
+        stored = lifecycle.publish(caller.project.id, stored.id, upload.content, artifact_store)
+        view = file_view(caller.project.id, stored)
         if ticket_id is not None:
             output = {"type": "file", "file_id": stored.id, "filename": stored.filename}
             output.update(
@@ -289,7 +287,7 @@ def save_file(
             _record_output(factory, caller, fields["ticket_id"], output)
     except BaseException:
         try:
-            _remove(file_store, artifact_store, stored)
+            _remove(factory, caller.project.id, stored.id)
         except Exception:
             _logger.warning("Couldn't remove a Factory file that failed to save", exc_info=True)
         raise
@@ -489,9 +487,18 @@ def delete_file(factory: FactoryRuntime, caller: FactoryCaller, file_id: str) ->
     :raises OmnigentError: ``FORBIDDEN`` for an agent deleting a file a person uploaded.
     """
     require_level(caller, LEVEL_EDIT)
-    stored = _scoped_file(factory, caller.project.id, file_id)
+    parsed = parse_id(file_id)
+    stored = factory.file_lifecycle.deletable(caller.project.id, parsed) if parsed else None
+    if stored is None:
+        raise _file_not_found()
     _require_agent_artifact(caller, stored, "delete")
-    if not _remove(*_stores(factory), stored):
+    try:
+        removed = _remove(factory, caller.project.id, stored.id)
+    except Exception as exc:
+        raise OmnigentError(
+            "File cleanup is incomplete; retry deletion", code=ErrorCode.CONFLICT
+        ) from exc
+    if not removed:
         raise _file_not_found()
 
 
@@ -499,7 +506,6 @@ def delete_ticket_files(factory: FactoryRuntime, project_id: str, ticket_id: str
     """Delete the files in a ticket's outputs, ahead of the ticket itself."""
     if factory.file_store is None or factory.artifact_store is None:
         return
-    scope = files_scope(project_id)
     after: str | None = None
     while True:
         page = factory.tickets.list_events_of_kind(
@@ -507,43 +513,16 @@ def delete_ticket_files(factory: FactoryRuntime, project_id: str, ticket_id: str
         )
         for event in page.items:
             file_id = parse_id(event.payload.get("file_id"))
-            stored = factory.file_store.get(file_id, session_id=scope) if file_id else None
+            stored = factory.file_lifecycle.deletable(project_id, file_id) if file_id else None
             if stored is not None:
-                _remove(factory.file_store, factory.artifact_store, stored)
+                _remove(factory, project_id, stored.id)
         if (after := page.next_cursor) is None:
             return
 
 
-def delete_project_files(
-    file_store: FileStore, artifact_store: ArtifactStore, project_id: str, *, max_batches: int
-) -> bool:
-    """Delete a project's files in batches through the scope's index, then their bytes.
-
-    Bytes go only once no other row shares them. A blob that can't be checked or
-    deleted is logged and left.
-
-    :returns: ``False`` when files remain after *max_batches*, so the caller must keep
-        the project and try again; otherwise ``True``.
-    """
-    scope = files_scope(project_id)
-    blob_keys: set[str] = set()
-    finished = False
-    try:
-        for _ in range(max_batches):
-            deleted, batch_keys = file_store.delete_session_files_batch(
-                scope, limit=FILE_DELETE_BATCH
-            )
-            blob_keys.update(batch_keys)
-            if deleted < FILE_DELETE_BATCH:
-                finished = True
-                break
-    finally:
-        for blob_key in sorted(blob_keys):
-            try:
-                if file_store.is_blob_key_orphaned(blob_key):
-                    artifact_store.delete(blob_key)
-            except Exception as exc:  # noqa: BLE001
-                _logger.warning(
-                    "Couldn't delete a Factory project file's bytes: %s", type(exc).__name__
-                )
-    return finished
+def delete_project_files(factory: FactoryRuntime, project_id: str, *, max_batches: int) -> bool:
+    """Drain active and incomplete files while preserving durable retry references."""
+    _files, artifacts = _stores(factory)
+    return factory.file_lifecycle.drain(
+        project_id, artifacts, max_batches=max_batches, batch_size=FILE_DELETE_BATCH
+    )

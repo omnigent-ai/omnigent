@@ -1,0 +1,259 @@
+"""Durable publication and cleanup of project files in the core files table."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import uuid
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from omnigent.db.db_models import SqlFile, SqlProject, current_workspace_id
+from omnigent.db.utils import (
+    generate_file_id,
+    get_or_create_engine,
+    make_named_managed_session_maker,
+    now_epoch,
+    run_write_transaction,
+)
+from omnigent.entities import StoredFile
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.stores.artifact_store import ArtifactStore
+from omnigent.stores.file_store import FileStore
+from omnigent.stores.file_store.sqlalchemy_store import (
+    SqlAlchemyFileStore,
+    _effective_blob_key,
+    _to_entity,
+    has_blob_references,
+)
+from omnigent.stores.project_store import FACTORY_CONFIG_KEY
+from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
+
+FILES_NAMESPACE = uuid.UUID("5d0c7f3e-2b8a-4e61-9a47-0c2f6b1d8e93")
+FILES_DELETING = "files_deleting"
+RECOVERY_BATCH = 10
+PENDING_TTL_SECONDS = 3600
+_logger = logging.getLogger(__name__)
+
+
+def scope(project_id: str, state: str = "active") -> str:
+    project_id = uuid.UUID(project_id).hex
+    name = project_id if state == "active" else f"{project_id}:{state}"
+    return uuid.uuid5(FILES_NAMESPACE, name).hex
+
+
+def supported(file_store: FileStore | None, project_storage_location: str) -> bool:
+    """Require the same managed engine for project and file transitions."""
+    return isinstance(
+        file_store, SqlAlchemyFileStore
+    ) and file_store._engine is get_or_create_engine(project_storage_location)
+
+
+def _conflict() -> OmnigentError:
+    return OmnigentError(
+        "Project files are being removed; retry deletion", code=ErrorCode.CONFLICT
+    )
+
+
+def _project(session: Session, project_id: str) -> SqlProject:
+    row = session.get(SqlProject, (current_workspace_id(), project_id), with_for_update=True)
+    if row is None:
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+    settings = decode_config(row.config).get(FACTORY_CONFIG_KEY, {})
+    if isinstance(settings, dict) and settings.get(FILES_DELETING):
+        raise _conflict()
+    return row
+
+
+class FactoryFileLifecycle:
+    """Wrap core file storage without exposing row-only mutation as a lifecycle API."""
+
+    def __init__(self, file_store: FileStore | None, project_storage_location: str) -> None:
+        if not supported(file_store, project_storage_location):
+            raise OmnigentError(
+                "This server doesn't keep project files", code=ErrorCode.INVALID_INPUT
+            )
+        assert isinstance(file_store, SqlAlchemyFileStore)
+        self._files = file_store
+        self._session = make_named_managed_session_maker(
+            file_store._engine, query_name_prefix="omnigent.factory.files", immediate=True
+        )
+        self._read = make_named_managed_session_maker(
+            file_store._engine, query_name_prefix="omnigent.factory.files"
+        )
+        self._publications = threading.BoundedSemaphore(4)
+
+    def register(
+        self,
+        project_id: str,
+        *,
+        filename: str,
+        content_type: str,
+        size: int,
+        metadata: dict[str, Any],
+    ) -> StoredFile:
+        file_id = generate_file_id()
+        created_at = now_epoch()
+
+        def write(session: Session) -> StoredFile:
+            _project(session, project_id)
+            row = SqlFile(
+                id=file_id,
+                created_at=created_at,
+                filename=filename,
+                bytes=size,
+                content_type=content_type,
+                session_id=scope(project_id, "pending"),
+                blob_key=file_id,
+                source_metadata=json.dumps(metadata),
+            )
+            session.add(row)
+            return _to_entity(row)
+
+        return run_write_transaction(self._session, "register_pending_file", write)
+
+    def publish(
+        self, project_id: str, file_id: str, content: bytes, artifacts: ArtifactStore
+    ) -> StoredFile:
+        if not self._publications.acquire(blocking=False):
+            raise OmnigentError("Too many file uploads; retry later", code=ErrorCode.CONFLICT)
+        try:
+            with self._session("publish_pending_file") as session:
+                row = session.get(SqlFile, (current_workspace_id(), file_id), with_for_update=True)
+                if row is None or row.session_id != scope(project_id, "pending"):
+                    raise _conflict()
+                artifacts.put(_effective_blob_key(row), content)
+                # The short project lock fences activation against its deletion marker.
+                _project(session, project_id)
+                row.session_id = scope(project_id)
+                row.created_at = now_epoch()
+                return _to_entity(row)
+        finally:
+            self._publications.release()
+
+    def deletable(self, project_id: str, file_id: str) -> StoredFile | None:
+        for state in ("active", "deleting"):
+            found = self._files.get(file_id, session_id=scope(project_id, state))
+            if found is not None:
+                return found
+        return None
+
+    def queue_delete(
+        self, project_id: str, file_id: str, *, stale_before: int | None = None
+    ) -> bool:
+        allowed = {scope(project_id, state) for state in ("active", "pending", "deleting")}
+
+        def write(session: Session) -> bool:
+            row = session.get(SqlFile, (current_workspace_id(), file_id), with_for_update=True)
+            if row is None or row.session_id not in allowed:
+                return False
+            if stale_before is not None and (
+                row.session_id != scope(project_id, "pending") or row.created_at > stale_before
+            ):
+                return False
+            row.session_id = scope(project_id, "deleting")
+            return True
+
+        return run_write_transaction(self._session, "queue_file_deletion", write)
+
+    def finish_delete(self, project_id: str, file_id: str, artifacts: ArtifactStore) -> bool:
+        # External I/O cannot run inside the automatic SQL transaction retry helper.
+        with self._session("finish_file_deletion") as session:
+            row = session.get(SqlFile, (current_workspace_id(), file_id), with_for_update=True)
+            if row is None:
+                return True
+            if row.session_id != scope(project_id, "deleting"):
+                return False
+            key = _effective_blob_key(row)
+            if not has_blob_references(session, key, exclude_id=row.id, lock=True):
+                artifacts.delete(key)
+            session.delete(row)
+        return True
+
+    def remove(self, project_id: str, file_id: str, artifacts: ArtifactStore) -> bool:
+        if not self.queue_delete(project_id, file_id):
+            return False
+        if not self.finish_delete(project_id, file_id, artifacts):
+            raise _conflict()
+        return True
+
+    def mark_project_deleting(self, project_id: str) -> None:
+        def write(session: Session) -> None:
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            if row is None:
+                return
+            config = decode_config(row.config)
+            settings = dict(config.get(FACTORY_CONFIG_KEY, {}))
+            settings[FILES_DELETING] = True
+            config[FACTORY_CONFIG_KEY] = settings
+            try:
+                row.config = encode_config(config)
+            except OmnigentError as exc:
+                raise OmnigentError(
+                    "Not enough room to start project deletion: shorten project defaults, "
+                    "the mandate or stages, then retry",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+
+        run_write_transaction(self._session, "mark_project_files_deleting", write)
+
+    def _page(
+        self, project_id: str, state: str, *, limit: int, before: int | None = None
+    ) -> list[str]:
+        with self._read("list_file_recovery_batch") as session:
+            query = select(SqlFile.id).where(
+                SqlFile.workspace_id == current_workspace_id(),
+                SqlFile.session_id == scope(project_id, state),
+            )
+            if before is not None:
+                query = query.where(SqlFile.created_at <= before)
+            return list(
+                session.scalars(query.order_by(SqlFile.created_at, SqlFile.id).limit(limit))
+            )
+
+    def recover(self, project_id: str, artifacts: ArtifactStore) -> None:
+        cutoff = now_epoch() - PENDING_TTL_SECONDS
+        for state in ("deleting", "pending"):
+            for file_id in self._page(
+                project_id,
+                state,
+                limit=RECOVERY_BATCH,
+                before=cutoff if state == "pending" else None,
+            ):
+                try:
+                    if state == "pending" and not self.queue_delete(
+                        project_id, file_id, stale_before=cutoff
+                    ):
+                        continue
+                    self.finish_delete(project_id, file_id, artifacts)
+                except Exception as exc:  # noqa: BLE001
+                    _logger.warning("Project file recovery deferred: %s", type(exc).__name__)
+
+    def drain(
+        self, project_id: str, artifacts: ArtifactStore, *, max_batches: int, batch_size: int
+    ) -> bool:
+        self.mark_project_deleting(project_id)
+        for _ in range(max_batches):
+            remaining = batch_size
+            for state in ("deleting", "pending", "active"):
+                if remaining == 0:
+                    break
+                found = self._page(project_id, state, limit=remaining)
+                for file_id in found:
+                    try:
+                        self.remove(project_id, file_id, artifacts)
+                    except Exception as exc:  # noqa: BLE001
+                        _logger.warning("Project file deletion deferred: %s", type(exc).__name__)
+                        return False
+                remaining -= len(found)
+            if remaining:
+                break
+        # Sources precede the deletion scope, so concurrent queueing cannot hide a row.
+        return not any(
+            self._page(project_id, state, limit=1) for state in ("active", "pending", "deleting")
+        )

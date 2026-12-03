@@ -6,10 +6,10 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import asc, desc, func, or_, select
+from sqlalchemy import asc, desc, or_, select
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
+from omnigent.db.db_models import SqlFile, current_workspace_id, normalize_uuid
 from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
@@ -49,6 +49,34 @@ def _effective_blob_key(row: SqlFile) -> str:
     return row.blob_key if row.blob_key is not None else row.id
 
 
+def has_blob_references(
+    session: Session,
+    blob_key: str,
+    *,
+    exclude_id: str | None = None,
+    lock: bool = False,
+) -> bool:
+    """Seek explicit references and the one possible legacy NULL-key owner."""
+    explicit = select(SqlFile.id).where(
+        SqlFile.workspace_id == current_workspace_id(), SqlFile.blob_key == blob_key
+    )
+    legacy = select(SqlFile.id).where(
+        SqlFile.workspace_id == current_workspace_id(),
+        SqlFile.id == blob_key,
+        SqlFile.blob_key.is_(None),
+    )
+    if exclude_id is not None:
+        explicit = explicit.where(SqlFile.id != exclude_id)
+        legacy = legacy.where(SqlFile.id != exclude_id)
+    if lock:
+        explicit = explicit.with_for_update()
+        legacy = legacy.with_for_update()
+    return (
+        session.execute(explicit.limit(1)).first() is not None
+        or session.execute(legacy).first() is not None
+    )
+
+
 def _delete_rows_returning_orphans(
     session: Session, rows: builtins.list[SqlFile]
 ) -> builtins.list[str]:
@@ -60,16 +88,8 @@ def _delete_rows_returning_orphans(
     orphaned: builtins.list[str] = []
     for blob_key in blob_keys:
         with query_name_scope("omnigent.file_store.count_blob_key_refs"):
-            still_referenced = session.execute(
-                select(SqlFile.id)
-                .where(
-                    SqlFile.workspace_id == current_workspace_id(),
-                    func.coalesce(SqlFile.blob_key, SqlFile.id, type_=Uuid16())
-                    == normalize_uuid(blob_key),
-                )
-                .limit(1)
-            ).first()
-        if still_referenced is None:
+            still_referenced = has_blob_references(session, blob_key)
+        if not still_referenced:
             orphaned.append(blob_key)
     return orphaned
 
@@ -168,18 +188,7 @@ class SqlAlchemyFileStore(FileStore):
         :returns: ``True`` when the blob is safe to delete (no referrers).
         """
         with self._session("count_blob_key_refs") as session:
-            row = session.execute(
-                select(SqlFile.id)
-                .where(
-                    SqlFile.workspace_id == current_workspace_id(),
-                    # id/blob_key are Uuid16 (binary); type the COALESCE so the
-                    # bound value is encoded the same way, not compared as text.
-                    func.coalesce(SqlFile.blob_key, SqlFile.id, type_=Uuid16())
-                    == normalize_uuid(blob_key),
-                )
-                .limit(1)
-            ).first()
-            return row is None
+            return not has_blob_references(session, blob_key)
 
     def get(
         self,

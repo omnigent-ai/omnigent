@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI, Request
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+    from omnigent.factory.file_lifecycle import FactoryFileLifecycle
     from omnigent.factory.identity_store import ProjectIdentity
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.auth import AuthProvider
@@ -1120,6 +1121,14 @@ class FactoryRuntime:
         )
 
     @property
+    def file_lifecycle(self) -> FactoryFileLifecycle:
+        from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+
+        return self._store(
+            "file_lifecycle", lambda: FactoryFileLifecycle(self.file_store, self._storage_location)
+        )
+
+    @property
     def tickets(self) -> SqlAlchemyProjectTicketStore:
         return self._store(
             "tickets",
@@ -1215,14 +1224,30 @@ class FactoryRuntime:
 
     def _delete_project_files(self, project_id: str) -> bool:
         """Delete the project's files in bounded batches; ``False`` while some remain."""
-        if self.file_store is None or self.artifact_store is None:
-            return True
         # Imported here because the files module builds on this one.
+        from omnigent.factory.file_lifecycle import scope, supported
         from omnigent.factory.files import delete_project_files
 
+        if self.artifact_store is None or not supported(self.file_store, self._storage_location):
+            from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+            # A changed storage configuration must not strand older file rows.
+            stores: list[FileStore] = [SqlAlchemyFileStore(self._storage_location)]
+            if self.file_store is not None:
+                stores.append(self.file_store)
+            try:
+                return not any(
+                    store.list(session_id=scope(project_id, state), limit=1).data
+                    for store in stores
+                    for state in ("active", "pending", "deleting")
+                )
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning(
+                    "Project file storage verification deferred: %s", type(exc).__name__
+                )
+                return False
         return delete_project_files(
-            self.file_store,
-            self.artifact_store,
+            self,
             project_id,
             max_batches=PROJECT_DELETE_MAX_BATCHES,
         )
