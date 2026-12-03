@@ -584,7 +584,7 @@ async def test_a_reply_and_the_handoff_it_settles_are_saved_together(
     assert board.sent.to() == [worker]
     assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
     written: list[None] = []
-    board.factory.on_ticket_events(lambda: written.append(None))
+    board.factory.on_ticket_events(lambda _change: written.append(None))
 
     def reply() -> None:
         caller = board.agent(project, worker)

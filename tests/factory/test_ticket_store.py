@@ -56,6 +56,27 @@ def _create(
     )
 
 
+def test_activity_watermark_reads_only_the_ticket_counter(
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+) -> None:
+    ticket = _create(store, project, "Slow page")
+    with _statements(store) as statements:
+        assert store.newest_position(project, ticket.id) == ticket.next_event_position - 1
+        assert store.newest_position(project, uuid.uuid4().hex) is None
+        with workspace_scope(99):
+            assert store.newest_position(project, ticket.id) is None
+        assert store.newest_position(uuid.uuid4().hex, ticket.id) is None
+    selects = _selects(statements)
+    assert len(selects) == 4
+    for query in selects:
+        assert "project_tickets.next_event_position" in query
+        assert "project_ticket_events" not in query
+        assert "project_tickets.title" not in query
+        assert "project_tickets.description" not in query
+        assert "workspace_id =" in query and "project_id =" in query and "id IN" in query
+
+
 def _pages(fetch: Any) -> list[list[Any]]:
     pages, cursor = [], None
     while True:

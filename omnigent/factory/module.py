@@ -302,7 +302,9 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
     from omnigent.factory.identity_sessions import create_identity_session_router
     from omnigent.factory.project_agents import create_project_agent_router
     from omnigent.factory.ticket_routes import create_ticket_router
+    from omnigent.factory.ticket_updates import socket_tickets
 
+    app.state.session_updates_extension = socket_tickets
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_session_router(access), prefix="/v1", tags=["factory"])

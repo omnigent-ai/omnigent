@@ -8812,6 +8812,11 @@
             "title": "Spaces",
             "type": "boolean"
           },
+          "ticket_activity_push": {
+            "default": false,
+            "title": "Ticket Activity Push",
+            "type": "boolean"
+          },
           "workflow_sharing": {
             "default": false,
             "title": "Workflow Sharing",

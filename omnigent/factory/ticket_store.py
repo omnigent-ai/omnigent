@@ -462,6 +462,28 @@ class SqlAlchemyProjectTicketStore:
             row = session.get(SqlProjectTicket, key)
             return _ticket(row) if row is not None else None
 
+    def newest_position(self, project_id: str, ticket_id: str) -> int | None:
+        """The committed activity watermark, using only the ticket's primary key."""
+        return self.newest_positions(project_id, [ticket_id]).get(parse_id(ticket_id) or "")
+
+    def newest_positions(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, int]:
+        """Bounded primary-key reads of activity counters, without ticket text or events."""
+        if len(ticket_ids) > EVENT_PAGE_MAX:
+            raise ValueError("Too many watched tickets")
+        project = parse_id(project_id)
+        ids = [parsed for value in ticket_ids if (parsed := parse_id(value)) is not None]
+        if project is None or not ids:
+            return {}
+        with self._session("watch_ticket_activity") as session:
+            rows = session.execute(
+                select(SqlProjectTicket.id, SqlProjectTicket.next_event_position).where(
+                    SqlProjectTicket.workspace_id == current_workspace_id(),
+                    SqlProjectTicket.project_id == project,
+                    SqlProjectTicket.id.in_(ids),
+                )
+            )
+            return {ticket_id: position - 1 for ticket_id, position in rows}
+
     def list_tickets(
         self,
         project_id: str,
@@ -733,6 +755,7 @@ class SqlAlchemyProjectTicketStore:
         ticket_id: str,
         *,
         after: str | None = None,
+        since_position: int | None = None,
         limit: int = 50,
         newest_first: bool = False,
     ) -> Page[TicketEvent]:
@@ -747,6 +770,8 @@ class SqlAlchemyProjectTicketStore:
             SqlProjectTicketEvent.project_id == project,
             SqlProjectTicketEvent.ticket_id == ticket,
         )
+        if since_position is not None:
+            stmt = stmt.where(SqlProjectTicketEvent.position > since_position)
         if after is not None:
             position, last_id = _split_cursor(after, 2)
             stmt = stmt.where(
