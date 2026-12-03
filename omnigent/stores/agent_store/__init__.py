@@ -284,9 +284,9 @@ class AgentStore(ABC):
         """
         List *owner*'s own agents, newest first, each by its own id.
 
-        Returns personal originals only: not project agents, and not legacy fork
-        or switch copies (a bundle stored under another id). Names may repeat: callers address
-        an agent by id. Reads a bounded number of rows per call, so a page may
+        Returns originals, including project agents. Legacy fork and switch copies
+        (a bundle stored under another id) are skipped. Names may repeat: callers
+        address an agent by id. Reads a bounded number of rows per call, so a page may
         hold fewer than ``limit`` agents; ``last_id`` is the last row read and
         continues the listing.
 
