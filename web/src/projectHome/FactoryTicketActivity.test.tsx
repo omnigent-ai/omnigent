@@ -258,6 +258,68 @@ describe("Factory activity paging", () => {
     await act(async () => finish({ data: [], next_cursor: null }));
   });
 
+  it("keeps a late stale lane refresh from restoring an acknowledged unread marker", async () => {
+    let finishSeen!: (value: { ticket_id: string; seen_position: number }) => void;
+    vi.mocked(markTicketSeen).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishSeen = resolve;
+        }),
+    );
+    fetchEvents.mockResolvedValue({ data: [entry(1)], next_cursor: null });
+    const { client } = open();
+    await screen.findByText("Comment 1");
+    const laneKey = [...factoryKeys.board("project"), "lane", "open"];
+    const stale = {
+      pages: [
+        { tickets: [{ id: "ticket", last_position: 1 }], unread: ["ticket"], next_cursor: null },
+      ],
+      pageParams: [null],
+    };
+    client.setQueryData(laneKey, stale);
+    let finishLane!: (value: typeof stale) => void;
+    const refresh = client
+      .fetchQuery({
+        queryKey: laneKey,
+        queryFn: () =>
+          new Promise<typeof stale>((resolve) => {
+            finishLane = resolve;
+          }),
+      })
+      .catch(() => undefined);
+    await act(async () => finishSeen({ ticket_id: "ticket", seen_position: 1 }));
+    expect(client.getQueryData<typeof stale>(laneKey)?.pages[0].unread).toEqual([]);
+    await act(async () => {
+      finishLane(stale);
+      await refresh;
+    });
+    expect(client.getQueryData<typeof stale>(laneKey)?.pages[0].unread).toEqual([]);
+  });
+
+  it("does not patch lane caches from a marker response after the ticket closes", async () => {
+    let finishSeen!: (value: { ticket_id: string; seen_position: number }) => void;
+    vi.mocked(markTicketSeen).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishSeen = resolve;
+        }),
+    );
+    fetchEvents.mockResolvedValue({ data: [entry(1)], next_cursor: null });
+    const { client, unmount } = open();
+    await screen.findByText("Comment 1");
+    const laneKey = [...factoryKeys.board("project"), "lane", "open"];
+    const stale = {
+      pages: [
+        { tickets: [{ id: "ticket", last_position: 1 }], unread: ["ticket"], next_cursor: null },
+      ],
+      pageParams: [null],
+    };
+    client.setQueryData(laneKey, stale);
+    unmount();
+    await act(async () => finishSeen({ ticket_id: "ticket", seen_position: 1 }));
+    expect(client.getQueryData(laneKey)).toBe(stale);
+  });
+
   it("marks only rendered events read and retains unread dots beyond a partial legacy page", async () => {
     let resolvePage!: (page: { data: TicketEvent[]; next_cursor: string | null }) => void;
     fetchEvents.mockImplementationOnce(
