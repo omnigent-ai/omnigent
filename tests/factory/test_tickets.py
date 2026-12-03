@@ -663,6 +663,23 @@ def test_an_agents_card_summary_is_stored_redacted_and_audited(
     )
     assert asked["ticket"]["latest_update"] == "Is [REDACTED] the right key?"
     assert asked["comment"]["payload"]["redacted"] == _audit("comment", "latest_update")
+    tickets.update_ticket(
+        factory,
+        agent,
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Question"}],
+        comment=f"Is {SECRET} the right key?",
+    )
+    for follow_up in (False, True):
+        if follow_up:
+            tickets.comment_on_ticket(factory, agent, ticket, text=f"Still checking {SECRET}")
+        payload = next(
+            event["payload"]
+            for event in reversed(_events(factory, project, ticket))
+            if event["kind"] == "comment"
+        )
+        assert payload["audience"] == "human"
+        assert payload["redacted"] == _audit("comment", "latest_update")
     # A secret past the summary's cut doesn't reach the card, so only the comment has it.
     words = "Plain words. " * 25
     late = tickets.comment_on_ticket(
@@ -758,7 +775,7 @@ def test_an_agents_label_values_are_stored_redacted_and_audited(
     [created] = [
         event for event in _events(factory, project, filed["id"]) if event["kind"] == "created"
     ]
-    assert created["payload"]["redacted"] == _audit("label:needs-human")
+    assert created["payload"]["redacted"] == _audit("label:0")
     tickets.update_ticket(
         factory, agent, filed["id"], add_labels=[{"key": "needs-human", "value": f"{SECRET}?"}]
     )
@@ -767,8 +784,15 @@ def test_an_agents_label_values_are_stored_redacted_and_audited(
         for event in reversed(_events(factory, project, filed["id"]))
         if event["kind"] == "updated"
     )
-    assert last["redacted"] == _audit("label:needs-human")
+    assert last["redacted"] == _audit("label:0")
     assert SECRET not in _stored(factory, project, filed["id"])
+
+    tickets.update_ticket(
+        factory, agent, filed["id"], add_labels=[{"key": SECRET, "value": SECRET}]
+    )
+    audit = _events(factory, project, filed["id"])[-1]["payload"]["redacted"]
+    assert audit == _audit("label:0")
+    assert SECRET not in repr(audit)
 
 
 def test_an_agents_session_involvement_is_stored_redacted_and_logged(
@@ -857,3 +881,39 @@ def test_a_failed_scan_redacts_all_of_an_agents_text(
     # People's writes don't use the scan, so they're stored as written.
     person = tickets.comment_on_ticket(factory, _as(project), ticket, text="Thanks")
     assert person["comment"]["payload"]["text"] == "Thanks"
+
+    before = _stored(factory, project, ticket)
+    with pytest.raises(OmnigentError, match="too short"):
+        tickets.update_ticket(factory, writer, ticket, stage_id="done", comment=FINAL, final=True)
+    assert _stored(factory, project, ticket) == before
+
+
+@pytest.mark.parametrize("source", ["comment", "created_label", "updated_label"])
+def test_redaction_preserves_the_recipient_at_the_question_length_limit(
+    writer: FactoryCaller,
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    monkeypatch.setattr(
+        factory,
+        "project_members",
+        lambda *_args, **_kwargs: {OWNER: LEVEL_MANAGE, PEER: LEVEL_EDIT},
+    )
+    text = "Notes. " + "x " * (236 if source == "comment" else 116) + "token=x @peer"
+    labels = [{"key": "needs-human", "value": "Question" if source == "comment" else text}]
+    if source == "created_label":
+        updated = tickets.create_ticket(factory, writer, title="Question", labels=labels)
+    else:
+        ticket = _file(factory, project)
+        updated = tickets.update_ticket(
+            factory,
+            writer,
+            ticket,
+            comment=text if source == "comment" else None,
+            add_labels=labels,
+        )
+    assert updated["ask"]["responders"] == [PEER]
+    assert "token=x" not in _stored(factory, project, updated["id"])
+    assert "token=[REDACTED]" in updated["ask"]["question"]

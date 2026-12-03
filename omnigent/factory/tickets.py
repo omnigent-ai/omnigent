@@ -24,7 +24,7 @@ import logging
 import re
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from omnigent.entities import Project
@@ -33,6 +33,7 @@ from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.asks import (
     ASK_EVENT,
     ASK_MEMBERS_MAX,
+    ASK_QUESTION_MAX_CHARS,
     Ask,
     answers,
     needs_human,
@@ -259,10 +260,10 @@ def _scanned_labels(
         {
             **label,
             "value": _scanned(
-                caller, f"label:{label['key']}", label["value"], LABEL_VALUE_MAX_CHARS, found
+                caller, f"label:{index}", label["value"], LABEL_VALUE_MAX_CHARS, found
             ),
         }
-        for label in labels
+        for index, label in enumerate(labels)
     ]
 
 
@@ -376,19 +377,20 @@ def _comment(
         _require_final_prose(stored)
         payload["final"] = True
     if found:
-        # A comment for the human also sets the card's summary, cut from its start.
-        if shown_to == "human" and (
-            stored[:LATEST_UPDATE_MAX_CHARS] != text[:LATEST_UPDATE_MAX_CHARS]
-        ):
-            found.append({"field": "latest_update", "rules": found[0]["rules"]})
         payload["redacted"] = found
     return payload
 
 
-def _summary(comment: dict[str, Any] | None) -> str | None:
+def _summary(comment: dict[str, Any] | None, original: str | None) -> str | None:
     if comment is None or comment["audience"] != "human":
         return None
-    return comment["text"][:LATEST_UPDATE_MAX_CHARS]
+    summary = comment["text"][:LATEST_UPDATE_MAX_CHARS]
+    found = comment.get("redacted", [])
+    if found and original is not None and summary != original[:LATEST_UPDATE_MAX_CHARS]:
+        comment["redacted"] = [entry for entry in found if entry["field"] != "latest_update"] + [
+            {"field": "latest_update", "rules": found[0]["rules"]}
+        ]
+    return summary
 
 
 # ── Views ───────────────────────────────────────────────────────────────────
@@ -557,6 +559,8 @@ def _settle(
     latest_ask: TicketEvent | None,
     comment: str | None,
     explicit: bool,
+    original_comment: str | None = None,
+    original_labels: Sequence[Mapping[str, Any]] | None = None,
 ) -> _Settled:
     """Check the sign-offs a write gives, and raise or answer an ask, from locked labels.
 
@@ -573,14 +577,22 @@ def _settle(
     )
     current = open_ask(before, latest_ask, requested_by=requested_by, owner=owner)
     if raises_ask(before, after):
+        routing_labels = original_labels if original_labels is not None else after
+        routing_question = original_comment if original_comment is not None else comment
         ask = route_ask(
-            after,
+            routing_labels,
             requested_by=requested_by,
             owner=owner,
             members=reads.members,
             asker=caller.user_id if caller.source_session_id is None else None,
-            question=comment if comment is not None else needs_human(after),
+            question=routing_question
+            if routing_question is not None
+            else needs_human(routing_labels),
             roles=reads.role_names,
+        )
+        stored_question = comment if comment is not None else needs_human(after)
+        ask = replace(
+            ask, question=(stored_question or "").strip()[:ASK_QUESTION_MAX_CHARS] or None
         )
         return _Settled(after, raised=ask, previous=current)
     acted = current is not None and answers(caller, current)
@@ -649,7 +661,8 @@ def create_ticket(
     description = _scanned(
         caller, "description", _description(description), DESCRIPTION_MAX_CHARS, found
     )
-    stored = _scanned_labels(caller, _labels(factory, caller.project, labels), found)
+    validated_labels = _labels(factory, caller.project, labels)
+    stored = _scanned_labels(caller, validated_labels, found)
     created: dict[str, Any] = {"title": title, "description": description, "labels": stored}
     if found:
         created["redacted"] = found
@@ -663,6 +676,7 @@ def create_ticket(
         latest_ask=None,
         comment=None,
         explicit=True,
+        original_labels=validated_labels,
     )
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
@@ -731,7 +745,8 @@ def update_ticket(
         if description is not None
         else None
     )
-    added = _scanned_labels(caller, _labels(factory, caller.project, add_labels), found)
+    validated_labels = _labels(factory, caller.project, add_labels)
+    added = _scanned_labels(caller, validated_labels, found)
     removed = {key.strip() for key in remove_labels}
     if removed & {label["key"] for label in added}:
         raise _invalid("A label key can't be both added and removed")
@@ -742,11 +757,8 @@ def update_ticket(
         if comment is not None
         else None
     )
-    posted = (
-        _comment(caller, _text(comment, "comment", COMMENT_MAX_CHARS), audience or default, final)
-        if comment is not None
-        else None
-    )
+    comment = _text(comment, "comment", COMMENT_MAX_CHARS) if comment is not None else None
+    posted = _comment(caller, comment, audience or default, final) if comment is not None else None
     requested = (new_title, new_description, stage_id, related, posted)
     if all(value is None for value in requested) and not added and not removed:
         return get_ticket(factory, caller, ticket_key)
@@ -769,6 +781,8 @@ def update_ticket(
             latest_ask=latest,
             comment=posted["text"] if posted is not None else None,
             explicit=explicit,
+            original_comment=comment,
+            original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
         )
         comment_payload = _marked(posted, settled, audience, caller)
         labels = settled.labels if settled.labels != ticket.labels else None
@@ -792,7 +806,7 @@ def update_ticket(
             payload["stage"] = moved_to.snapshot()
             if previous is not None:
                 payload["previous_stage"] = previous.snapshot()
-        summary = _summary(comment_payload)
+        summary = _summary(comment_payload, comment)
         if summary is None and changes:
             summary = f"Moved to {moved_to.name}" if moved_to is not None else "Updated the ticket"
         return TicketChange(
@@ -842,9 +856,8 @@ def comment_on_ticket(
     require_level(caller, LEVEL_EDIT)
     answering = _answers_person(factory, caller, ticket_id)
     default = _agent_default(factory, caller, audience, final=final, answering=answering)
-    posted = _comment(
-        caller, _text(text, "comment", COMMENT_MAX_CHARS), audience or default, final
-    )
+    text = _text(text, "comment", COMMENT_MAX_CHARS)
+    posted = _comment(caller, text, audience or default, final)
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         if final:
@@ -863,14 +876,14 @@ def comment_on_ticket(
         settles = _settles_handoffs(caller, comment_payload, answering)
         if settled.cleared_by is None:
             return TicketChange(
-                latest_update=_summary(comment_payload),
+                latest_update=_summary(comment_payload, text),
                 comment=comment_payload,
                 settles_handoffs_for=settles,
             )
         return TicketChange(
             labels=settled.labels,
             payload={"changes": {"labels": settled.labels}, "cleared_by": settled.cleared_by},
-            latest_update=_summary(comment_payload),
+            latest_update=_summary(comment_payload, text),
             comment=comment_payload,
             settles_handoffs_for=settles,
         )
