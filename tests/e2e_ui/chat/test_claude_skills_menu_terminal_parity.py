@@ -23,12 +23,14 @@ from tests._helpers.compat import runner_executable
 from tests._helpers.host import isolated_host
 from tests._helpers.native_session import create_native_session
 from tests._helpers.session import post_session_bundle
-from tests.e2e_ui.messages.test_message_render_parity import _select_view_mode
+from tests.e2e_ui.conftest import reset_mock_llm, set_fallback_mock_llm
+from tests.e2e_ui.messages.test_message_render_parity import _ASSISTANT, _select_view_mode
 from tests.e2e_ui.messages.test_native_claude_render_parity import (
     _focus_tui,
     _open_terminal_view,
     _wait_terminal_connected,
 )
+from tests.helpers.ui_configuration import validate_native_claude_mock_routing
 
 _CLAUDE_AGENT_YAML = """\
 name: skills_parity
@@ -317,3 +319,111 @@ def test_claude_menu_lists_plugin_commands_the_terminal_lists(
                 ) from None
         finally:
             client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.timeout(600)
+def test_claude_menu_skills_load_when_sent_from_composer(
+    request: pytest.FixtureRequest,
+    live_server: str,
+    mock_llm_server_url: str,
+    tmp_path: Path,
+    claude_managed_settings: None,
+) -> None:
+    """Every skill the chat menu offers for Claude loads when sent from the composer."""
+    if shutil.which("claude") is None or shutil.which("tmux") is None:
+        pytest.skip("needs the claude CLI and tmux")
+    validate_native_claude_mock_routing(mock_llm_server_url)
+    claude_config_dir = tmp_path / "claude-config"
+    for name in ("smart-router", "smart-router-orchestrator"):
+        _seed_skill(claude_config_dir / "skills" / "routing-pack", name, "Route work to a model.")
+    _seed_skill(claude_config_dir / "skills", "summarize-build", "Summarize the build.")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    # The caller's own Claude session settings must not reach the host's Claude launches.
+    host_env: dict[str, str | None] = {
+        name: None for name in os.environ if name.startswith(("ANTHROPIC_", "CLAUDE"))
+    }
+    host_env |= {
+        "CLAUDE_CONFIG_DIR": str(claude_config_dir),
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+    with (
+        httpx.Client(base_url=live_server, timeout=20) as client,
+        isolated_host(
+            tmp_path / "host",
+            live_server,
+            env=host_env,
+            command=_host_command(live_server, mock_llm_server_url),
+        ) as host,
+    ):
+        host.wait_online(client, timeout=120, poll_interval=0.5)
+        created = create_native_session(
+            client,
+            live_server,
+            harness="claude",
+            metadata={"host_id": host.host_id, "workspace": str(workspace)},
+        )
+        session_id = str(created["session_id"])
+        page = None
+        try:
+            reviewed_key = json.dumps(f"omnigent:imports-reviewed:{host.host_id}")
+            page = request.getfixturevalue("page")
+            started = time.monotonic()
+
+            def mark(step: str) -> None:
+                print(f"[journey {time.monotonic() - started:5.1f}s] {step}")
+
+            page.add_init_script(f"localStorage.setItem({reviewed_key}, 'true')")
+            page.goto(f"{live_server}/c/{session_id}")
+            _open_terminal_view(page)
+            _wait_terminal_connected(page)
+            mark("terminal connected")
+            composer = page.get_by_label("Message the agent")
+            menu_rows = page.locator('[data-testid^="slash-menu-item-"]')
+            loaded: dict[str, bool | None] = {}
+            menus: dict[str, list[str]] = {}
+            panes: dict[str, str] = {}
+            sends = (("/summ", "summarize-build"), ("/smar", "smart-router-orchestrator"))
+            for typed, name in sends:
+                _select_view_mode(page, "Chat")
+                composer.fill(typed)
+                row = page.get_by_test_id(f"slash-menu-item-{name}")
+                try:
+                    expect(row).to_be_visible(timeout=15_000)
+                except AssertionError:
+                    loaded[name] = None
+                    continue
+                page.wait_for_timeout(1_500)
+                menus[typed] = menu_rows.all_inner_texts()
+                mark(f"{typed} menu shows {menus[typed]}")
+                row.click()
+                composer.press_sequentially("investigate the build", delay=20)
+                reply = f"Scripted mock reply for {name}"
+                reset_mock_llm(mock_llm_server_url)
+                set_fallback_mock_llm(mock_llm_server_url, "default", reply)
+                set_fallback_mock_llm(mock_llm_server_url, _CLAUDE_MOCK_MODEL, reply)
+                page.get_by_role("button", name="Send", exact=True).click()
+                mark(f"sent /{name} investigate the build")
+                expect(page.locator(_ASSISTANT, has_text=reply).first).to_be_visible(
+                    timeout=90_000
+                )
+                cards = page.get_by_test_id("slash-command-card").all_inner_texts()
+                mark(f"reply rendered; skill cards {cards}")
+                page.wait_for_timeout(2_000)
+                requests = httpx.get(f"{mock_llm_server_url}/mock/requests", timeout=10).json()
+                loaded[name] = f"Body of {name}." in json.dumps(requests)
+                _open_terminal_view(page)
+                page.wait_for_timeout(4_000)
+                panes[name] = _terminal_pane(live_server, session_id)
+                unknown = [line for line in panes[name].splitlines() if "nknown" in line]
+                mark(f"terminal view; body reached model={loaded[name]}; pane {unknown}")
+        finally:
+            if page is not None:
+                page.close()
+            client.delete(f"/v1/sessions/{session_id}")
+    assert loaded["summarize-build"], f"flat user skill was not listed or loaded: {loaded}"
+    unloaded = [name for name, ok in loaded.items() if ok is False]
+    assert not unloaded, (
+        f"chat menu offered {unloaded} ({menus}) but Claude did not load them; terminal:\n"
+        + "\n".join(line for name in unloaded for line in panes[name].splitlines() if line.strip())
+    )
