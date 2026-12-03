@@ -11792,14 +11792,27 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
     });
     it("describes the reset a keyword filter runs instead of offering it as typed", async () => {
+      // A reset-capable session's footer says reset for the keyword filter.
+      const supported = await modelComposer({
+        modelPickerKind: "configured",
+        inferenceConfigured: true,
+        codexModelOptions: [{ id: "gpt-5-codex" }],
+      });
+      type(supported.editor, "/model off");
+      expect(
+        within(screen.getByTestId("slash-argument-menu")).getByTestId("slash-argument-footer")
+          .textContent,
+      ).toContain("reset");
+      supported.unmount();
+      // Without reset support the footer has no Enter action: the hint line
+      // above already says the handler refuses.
+      // The unmounted composer's draft persists, so the remounted one already
+      // holds "/model off" and its list opens without typing.
       const { editor } = await modelComposer({ codexModelOptions: [{ id: "gpt-5-codex" }] });
-      type(editor, "/model off");
       const menu = screen.getByTestId("slash-argument-menu");
       expect(within(menu).getByRole("status")).toHaveTextContent("does not support resetting");
-      expect(within(menu).getByTestId("slash-argument-footer")).toHaveTextContent("reset");
-      expect(
-        within(menu).getByRole("option", { name: /does not support resetting/ }),
-      ).toBeVisible();
+      const footer = within(menu).getByTestId("slash-argument-footer");
+      expect(within(footer).queryByText("↵")).toBeNull();
       fireEvent.keyDown(editor, { key: "Enter" });
       // Enter still hands the keyword to the handler, which refuses without
       // reset support — exactly what the hint said.

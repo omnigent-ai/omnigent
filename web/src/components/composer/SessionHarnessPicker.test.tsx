@@ -131,6 +131,15 @@ it("with a ⌘K source, offers Model and Reasoning Effort that change the sessio
   });
   await act(async () => chooseSettingValue(effort, "High"));
   await waitFor(() => expect(setEffort).toHaveBeenCalledWith("high"));
+
+  // ⌘K search matches real model ids, never the rows' selection keys.
+  const sonnetChoice = registeredPaletteCommands()
+    .find((command) => command.label === "Model")
+    ?.setting?.choices.find((choice) => choice.label === "Sonnet");
+  expect(sonnetChoice?.keywords).toEqual(["sonnet"]);
+  expect(
+    sonnetChoice?.keywords?.some((keyword) => keyword.startsWith("catalog:") || keyword === "0"),
+  ).toBe(false);
 });
 
 it("toasts a refused follow-up after the model applied", async () => {

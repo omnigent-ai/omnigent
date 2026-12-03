@@ -67,7 +67,7 @@ function enterFooterHint(
   active: ModelPickerRow | undefined,
   onRetryRow: boolean,
   filter: string,
-  typedHint: string | null | undefined,
+  typedAction: "reset" | "use as typed" | null,
 ): string | null {
   if (onRetryRow) return "retry";
   if (active !== undefined && !active.disabled) {
@@ -75,9 +75,8 @@ function enterFooterHint(
     if (filter === "" && active.checked) return "close";
     return "apply";
   }
-  // A reset-keyword filter with no highlight hands Enter to the reset handler.
-  if (filter !== "" && typedHint != null) return "reset";
-  if (filter !== "") return "use as typed";
+  // No action for an unsupported reset: the hint line above says why.
+  if (filter !== "") return typedAction;
   return null;
 }
 
@@ -88,6 +87,7 @@ export function SlashArgumentMenu({
   activeIndex,
   pending,
   typedHint,
+  typedAction,
   errorText,
   onChoose,
   onRetry,
@@ -100,6 +100,8 @@ export function SlashArgumentMenu({
   pending: boolean;
   /** What Enter does with the typed filter, when that differs from using it as typed. */
   typedHint?: string | null;
+  /** What the footer's Enter hint says the key does. */
+  typedAction?: "reset" | "use as typed" | null;
   /** The failure to report, when the caller knows more than the list does. */
   errorText?: string | null;
   onChoose: (option: ModelPickerRow) => void;
@@ -121,7 +123,7 @@ export function SlashArgumentMenu({
   const onRetryRow = showRetryRow && activeIndex === options.length;
   const enterAction = pending
     ? null
-    : enterFooterHint(options[activeIndex], onRetryRow, stage.filter, typedHint);
+    : enterFooterHint(options[activeIndex], onRetryRow, stage.filter, typedAction ?? null);
   const tabAction = tabCompletesRow(options[activeIndex]) ? "complete" : null;
   let hint: string | null = null;
   if (pending && (status !== "ready" || showRows)) hint = PENDING_TEXT;

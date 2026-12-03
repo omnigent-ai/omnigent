@@ -33,6 +33,8 @@ export interface ComposerConfigChoice {
   // The catalog row a model choice selects. Long catalogs search and group by
   // its creator; rows without one (Default, "(current)") stay ungrouped.
   modelOption?: NativeModelLabelFields;
+  /** What ⌘K search matches for this choice, when its selection key is not a name. */
+  keywords?: readonly string[];
 }
 
 /** A single labeled section (Models or Effort) of the harness config menu. */

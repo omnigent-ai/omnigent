@@ -302,6 +302,8 @@ export function SessionHarnessPicker({
         return {
           key: row.key,
           label: row.label,
+          // ⌘K search matches the real id, never this row's selection key.
+          keywords: [row.id],
           checked: row.checked,
           disabled: row.disabled,
           onSelect: () => selectModel(row.value),

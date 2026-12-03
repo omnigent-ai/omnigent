@@ -270,6 +270,7 @@ import {
   SESSION_CHANGE_PENDING_NOTICE,
   MODEL_RESET_KEYWORDS,
   MODEL_RESET_REFUSAL,
+  filterIsResetKeyword,
   modelPickerRows,
   resetArgumentHint,
 } from "@/lib/modelPickerRows";
@@ -4376,9 +4377,16 @@ function ComposerImpl(
   const argumentListId = useId();
   // A filter that reads as the handler's reset keyword gets a hint about the
   // reset Enter runs, not "as typed".
-  const argumentTypedHint = argumentStage.stage
-    ? resetArgumentHint(argumentStage.stage.filter, supportsModelReset)
-    : null;
+  const stageFilter = argumentStage.stage?.filter ?? null;
+  const argumentTypedHint =
+    stageFilter === null ? null : resetArgumentHint(stageFilter, supportsModelReset);
+  // The footer's Enter hint follows what the handler will do: a reset only
+  // when this session supports one.
+  let argumentTypedAction: "reset" | "use as typed" | null = null;
+  if (stageFilter !== null) {
+    if (filterIsResetKeyword(stageFilter) && supportsModelReset) argumentTypedAction = "reset";
+    else if (!filterIsResetKeyword(stageFilter)) argumentTypedAction = "use as typed";
+  }
   // Complete the token at the caret; inline suggestions only insert skills.
   const slashCompletion = useSlashCompletion({
     text: value,
@@ -5362,6 +5370,7 @@ function ComposerImpl(
                   activeIndex={argumentStage.index}
                   pending={configBusy || pendingModelChange !== null}
                   typedHint={argumentTypedHint}
+                  typedAction={argumentTypedAction}
                   errorText={inferenceError}
                   onChoose={argumentStage.choose}
                   onRetry={argumentStage.retry}

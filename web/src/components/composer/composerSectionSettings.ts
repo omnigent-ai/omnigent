@@ -72,7 +72,7 @@ export function composerSectionSetting(
       value: choice.key,
       label: choiceLabel(choice),
       description: kind.titleIs === "description" ? choice.title : undefined,
-      keywords: [choice.key],
+      keywords: choice.keywords ?? [choice.key],
       availability: choiceAvailability(choice, kind),
     })),
     choose: (key) => section.choices.find((choice) => choice.key === key)?.onSelect?.(),

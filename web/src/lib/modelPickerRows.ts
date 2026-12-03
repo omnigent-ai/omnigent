@@ -13,9 +13,14 @@ export const MODEL_RESET_REFUSAL =
 export const SESSION_CHANGE_PENDING_NOTICE =
   "A session change is still applying. Try again in a moment.";
 
+/** Whether a filter reads as one of the reset keywords. */
+export function filterIsResetKeyword(filter: string): boolean {
+  return MODEL_RESET_KEYWORDS.includes(filter.toLowerCase());
+}
+
 /** What Enter does with a filter that reads as a reset keyword, or null for a model name. */
 export function resetArgumentHint(filter: string, supportsReset: boolean): string | null {
-  if (!MODEL_RESET_KEYWORDS.includes(filter.toLowerCase())) return null;
+  if (!filterIsResetKeyword(filter)) return null;
   if (supportsReset) return "↵ resets the model to its default";
   return `↵ ${MODEL_RESET_REFUSAL}`;
 }
