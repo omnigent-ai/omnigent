@@ -1073,6 +1073,18 @@ def test_ucode_config_refreshes_live_models_and_builds_picker_options(
     (remembered,) = [catalog for _, catalog in claude_native._live_claude_discovery.values()]
     assert "fable" in remembered.families
 
+    # Opting in to fable between picker resolutions shows it from the reused discovery.
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    workspace_state.fable_enabled = True
+    entry = ProviderEntry(name="test", kind="databricks", profile="test-profile")
+    with claude_native.reusing_live_claude_discovery(300.0):
+        shown = claude_native._native_claude_config_from_entry(entry)
+    assert len(calls) == 2
+    assert shown is not None
+    assert shown.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+    assert "system.ai.claude-fable-5" in shown.routable_models
+
 
 def test_live_claude_catalog_reuses_a_recent_discovery_only_where_allowed(
     monkeypatch: pytest.MonkeyPatch,
@@ -1122,114 +1134,36 @@ def test_live_claude_catalog_reuses_a_recent_discovery_only_where_allowed(
     assert claude_native._live_claude_discovery[key] == (remembered_at - 301.0, newer)
 
 
-def _picker_resolution() -> contextlib.AbstractContextManager[object]:
-    """The host picker's resolution scope where one exists, else a plain resolution."""
-    scope = getattr(claude_native, "reusing_live_claude_discovery", None)
-    return scope(300.0) if scope is not None else contextlib.nullcontext()
-
-
-def test_ucode_config_shows_fable_opted_in_between_picker_resolutions(
+def test_live_claude_catalog_keeps_each_profile_and_workspace_apart(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Turning Fable on between two picker resolutions shows it on the second one."""
-    from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
-
-    workspace_state = UcodeWorkspaceState(
-        workspace_url="https://example.databricks.com",
-        claude_models={"opus": "system.ai.claude-opus-4-7"},
-        fable_enabled=False,
-        agents={
-            "claude": UcodeAgentState(
-                model="databricks-claude-opus",
-                base_url="https://example.databricks.com/ai-gateway/anthropic",
-                auth_command="printf token",
-            )
-        },
-    )
-    monkeypatch.setattr(
-        "omnigent.onboarding.databricks_config.get_workspace_url_for_profile",
-        lambda profile: "https://example.databricks.com",
-    )
-    monkeypatch.setattr(
-        "omnigent.onboarding.ucode_state.read_ucode_state",
-        lambda workspace_url: workspace_state,
-    )
+    """A reused discovery never answers for another profile's workspace."""
+    hosts = {"profile-a": "https://a.example.com", "profile-b": "https://b.example.com"}
     monkeypatch.setattr(
         "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
-        lambda profile: SimpleNamespace(host="https://example.databricks.com", token="token"),
+        lambda profile: SimpleNamespace(host=hosts[profile], token=f"token-{profile}"),
     )
-    families = {"fable": "system.ai.claude-fable-5", "opus": "system.ai.claude-opus-4-10"}
+    discovered: list[str] = []
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        discovered.append(host)
+        model = f"catalog-opus-{host.removeprefix('https://')[0]}"
+        return DatabricksClaudeCatalog(families={"opus": model}, model_ids=(model,))
+
     monkeypatch.setattr(
         "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
-        lambda host, token: DatabricksClaudeCatalog(
-            families=dict(families), model_ids=tuple(families.values())
-        ),
+        _discover,
     )
 
-    with _picker_resolution():
-        hidden = claude_native._ucode_config_for_profile("test-profile")
-    workspace_state.fable_enabled = True
-    with _picker_resolution():
-        shown = claude_native._ucode_config_for_profile("test-profile")
+    with claude_native.reusing_live_claude_discovery(300.0):
+        first_a = claude_native._live_claude_catalog("profile-a", hosts["profile-a"])
+        first_b = claude_native._live_claude_catalog("profile-b", hosts["profile-b"])
+        again_a = claude_native._live_claude_catalog("profile-a", hosts["profile-a"])
 
-    assert hidden is not None and shown is not None
-    assert "ANTHROPIC_DEFAULT_FABLE_MODEL" not in hidden.env
-    assert "system.ai.claude-fable-5" not in hidden.routable_models
-    assert shown.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
-    assert "system.ai.claude-fable-5" in shown.routable_models
-
-
-def test_ucode_config_keeps_each_profiles_workspace_models_apart(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A picker resolution for one profile never answers with another workspace's models."""
-    from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
-
-    urls = {"profile-a": "https://a.databricks.com", "profile-b": "https://b.databricks.com"}
-    served = {
-        "https://a.databricks.com": "system.ai.claude-opus-a",
-        "https://b.databricks.com": "system.ai.claude-opus-b",
-    }
-
-    def _state(workspace_url: str) -> UcodeWorkspaceState:
-        return UcodeWorkspaceState(
-            workspace_url=workspace_url,
-            claude_models={"opus": "system.ai.claude-opus-cached"},
-            fable_enabled=False,
-            agents={
-                "claude": UcodeAgentState(
-                    model="databricks-claude-opus",
-                    base_url=f"{workspace_url}/ai-gateway/anthropic",
-                    auth_command="printf token",
-                )
-            },
-        )
-
-    monkeypatch.setattr(
-        "omnigent.onboarding.databricks_config.get_workspace_url_for_profile", urls.get
-    )
-    monkeypatch.setattr("omnigent.onboarding.ucode_state.read_ucode_state", _state)
-    monkeypatch.setattr(
-        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
-        lambda profile: SimpleNamespace(host=urls[profile], token=f"token-{profile}"),
-    )
-    monkeypatch.setattr(
-        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
-        lambda host, token: DatabricksClaudeCatalog(
-            families={"opus": served[host]}, model_ids=(served[host],)
-        ),
-    )
-
-    with _picker_resolution():
-        first_a = claude_native._ucode_config_for_profile("profile-a")
-        first_b = claude_native._ucode_config_for_profile("profile-b")
-        again_a = claude_native._ucode_config_for_profile("profile-a")
-
-    assert first_a is not None and first_b is not None and again_a is not None
-    assert first_a.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-a"
-    assert first_b.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-b"
-    assert again_a.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-a"
-    assert first_b.routable_models == ("system.ai.claude-opus-b",)
+    assert first_a.families == {"opus": "catalog-opus-a"}
+    assert first_b.families == {"opus": "catalog-opus-b"}
+    assert again_a is first_a
+    assert discovered == [hosts["profile-a"], hosts["profile-b"]]
 
 
 def test_claude_native_static_model_options_list_nothing(
