@@ -3,10 +3,11 @@
 import base64
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 
 from omnigent.db.db_models import SqlConversationItem, workspace_scope
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
@@ -59,17 +60,29 @@ def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):
         entered.set()
         assert release.wait(10)
 
-    def competing_cleanup(*, cancel=False):
-        competing.wait(timeout=5)
-        return second.settle_pending_inputs(session.id, cancel=cancel)
+    def observe_lock_attempt(connection, cursor, statement, parameters, context, executemany):
+        statement = statement.upper()
+        if not release.is_set() and (
+            statement.startswith("BEGIN IMMEDIATE")
+            or ("FOR UPDATE" in statement and "CONVERSATIONS" in statement)
+        ):
+            competing.wait(timeout=5)
 
-    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=3) as pool:
+    with (
+        ExitStack() as listeners,
+        monkeypatch.context() as patch,
+        ThreadPoolExecutor(max_workers=3) as pool,
+    ):
         patch.setattr(first, "_lock_conversation", held_lock)
         cleanup = pool.submit(first.settle_pending_inputs, session.id, cancel=True)
         try:
             assert entered.wait(5)
-            finish = pool.submit(competing_cleanup)
-            other_stop = pool.submit(competing_cleanup, cancel=True)
+            event.listen(second._conv_engine, "before_cursor_execute", observe_lock_attempt)
+            listeners.callback(
+                event.remove, second._conv_engine, "before_cursor_execute", observe_lock_attempt
+            )
+            finish = pool.submit(second.settle_pending_inputs, session.id)
+            other_stop = pool.submit(second.settle_pending_inputs, session.id, cancel=True)
             competing.wait(timeout=5)
             assert not finish.done() and not other_stop.done()
         finally:
@@ -189,10 +202,14 @@ def test_host_pagination_and_workspace_isolation(db_uri):
         store.append(session_id, [_input()])
     assert store.list_host_conversation_ids(host_id, limit=2) == ids[:2]
     assert store.list_host_conversation_ids(host_id, after=ids[1], limit=2) == ids[2:]
+    original_inputs = {session_id: store.list_pending_inputs(session_id) for session_id in ids}
     with workspace_scope(17):
         assert store.list_host_conversation_ids(host_id) == []
         assert store.list_pending_inputs(ids[0]) == []
         assert store.settle_pending_inputs(ids[0], cancel=True) == []
+    assert {
+        session_id: store.list_pending_inputs(session_id) for session_id in ids
+    } == original_inputs
     if not db_uri.startswith("sqlite"):
         return  # The plan check below uses SQLite's EXPLAIN syntax.
     with store._session("test_host_query_plan") as db:
