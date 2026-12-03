@@ -8,8 +8,61 @@ from unittest.mock import Mock, call
 import pytest
 import sqlalchemy as sa
 from alembic import command
+from sqlalchemy.exc import DBAPIError
 
+from omnigent.db.db_models import SqlFile
 from omnigent.db.utils import _build_alembic_config
+from tests.db.test_migration_beta_events_purge_index import _migrate
+from tests.db.test_migration_beta_events_purge_index import engine as engine
+
+
+def test_postgresql_repairs_failed_build_and_preserves_shared_rows(
+    db_uri: str, engine: sa.Engine
+) -> None:
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL concurrent index recovery")
+    index = "ix_files_workspace_blob_key_id"
+    _migrate(db_uri, engine, command.downgrade, "7a1d9c4e82b6")
+    rows = [
+        {
+            "workspace_id": 7,
+            "id": digit * 32,
+            "blob_key": "a" * 32,
+            "created_at": 1,
+            "filename": "shared.txt",
+            "bytes": 5,
+        }
+        for digit in ("a", "b")
+    ]
+    with engine.begin() as connection:
+        connection.execute(SqlFile.__table__.insert(), rows)
+    validity = sa.text(
+        "SELECT indexrelid, indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"
+    )
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        connection.execute(sa.text(f"DROP INDEX CONCURRENTLY {index}"))
+        with pytest.raises(DBAPIError):
+            connection.execute(
+                sa.text(f"CREATE UNIQUE INDEX CONCURRENTLY {index} ON files (blob_key)")
+            )
+        assert connection.execute(validity, {"name": index}).one()[1] is False
+    _migrate(db_uri, engine, command.upgrade, "4f6a7b8c9d0e")
+    found = {item["name"]: item for item in sa.inspect(engine).get_indexes("files")}[index]
+    assert found["column_names"] == ["workspace_id", "blob_key", "id"]
+    assert not found["unique"]
+    with engine.connect() as connection:
+        repaired = connection.execute(validity, {"name": index}).one()
+        assert repaired[1] is True
+        columns = [SqlFile.__table__.c[name] for name in rows[0]]
+        assert [
+            dict(row._mapping)
+            for row in connection.execute(sa.select(*columns).order_by(SqlFile.id))
+        ] == rows
+    # A valid index survives compatibility rollback and is reused on retry.
+    _migrate(db_uri, engine, command.downgrade, "7a1d9c4e82b6")
+    _migrate(db_uri, engine, command.upgrade, "4f6a7b8c9d0e")
+    with engine.connect() as connection:
+        assert connection.execute(validity, {"name": index}).one() == repaired
 
 
 @pytest.mark.parametrize("valid", [None, True, False])
