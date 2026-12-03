@@ -310,6 +310,23 @@ function createFloatingComposerController(deps) {
       discard(serverUrl, existing);
     }
     const panel = deps.createPanel(serverUrl);
+    // TEMP DEBUG (remove before merge): log every blur, focus, mouseDown and setOpacity.
+    {
+      const tag = (what) =>
+        console.log(
+          `[floating-debug] ${what} focused=${panel.isFocused()} visible=${panel.isVisible()}`,
+        );
+      const realSetOpacity = panel.setOpacity.bind(panel);
+      panel.setOpacity = (value) => {
+        tag(`setOpacity(${value}) fading=${fades.has(panel)}`);
+        realSetOpacity(value);
+      };
+      panel.on("blur", () => tag("blur"));
+      panel.on("focus", () => tag("focus"));
+      panel.webContents.on("input-event", (_event, input) => {
+        if (input.type === "mouseDown") tag("mouseDown");
+      });
+    }
     panel.setAlwaysOnTop(true, "floating");
     panel.setVisibleOnAllWorkspaces(true, {
       visibleOnFullScreen: true,
@@ -499,6 +516,7 @@ function createFloatingComposerController(deps) {
      * blur comes for it: fade every visible panel here instead.
      */
     appResigned() {
+      console.log(`[floating-debug] appResigned panels=${panels.size}`);
       for (const panel of panels.values()) {
         if (panel.isDestroyed() || !panel.isVisible() || fades.has(panel)) continue;
         panel.setOpacity(FLOATING_COMPOSER_UNFOCUSED_OPACITY);

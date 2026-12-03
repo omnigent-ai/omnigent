@@ -7313,6 +7313,8 @@ if (!gotLock) {
       buildMenu();
     });
     // macOS: another app took the focus, so the floating panel fades even if it kept the key window.
+    // TEMP DEBUG (remove before merge): log the macOS app switch.
+    app.on("did-resign-active", () => console.log("[floating-debug] did-resign-active"));
     app.on("did-resign-active", () => floatingComposerController?.appResigned());
 
     app.on("activate", () => {
