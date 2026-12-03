@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -18,13 +19,14 @@ import pytest_asyncio
 from fastapi import FastAPI
 from starlette.datastructures import Headers
 
-from omnigent.entities.conversation import ErrorData
+from omnigent.entities.conversation import ErrorData, MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
 from omnigent.server.routes.sessions import routes_core
@@ -42,7 +44,14 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests.server.helpers import build_agent_bundle, create_test_agent
+from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
+from tests.server.helpers import (
+    RecordingRunner,
+    build_agent_bundle,
+    create_test_agent,
+    install_recording_runner,
+)
 from tests.server.integration.test_managed_launch_failure_teardown import (
     _Env,
 )
@@ -145,6 +154,35 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
     return response.json()["id"]
 
 
+async def test_workflow_plan_is_available_while_managed_first_input_waits_for_host(
+    startup_env: _Env,
+) -> None:
+    startup_env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "workflows"})
+    saved = await startup_env.client.post(
+        "/v1/workflows",
+        json={
+            "name": "Review changes",
+            "description": "Review the local changes.",
+            "steps": [
+                {"id": "review", "name": "Review the diff", "goal": "Identify regressions."}
+            ],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    workflow = saved.json()
+    session_id = await _create(startup_env, workflow_id=workflow["id"])
+    assert len(startup_env.conv_store.list_pending_inputs(session_id)) == 1
+    journal = await startup_env.client.get(f"/v1/sessions/{session_id}/journal")
+    assert journal.status_code == 200, journal.text
+    plan = journal.json()["data"][1]
+    assert plan["workflow_id"] == workflow["id"]
+    assert plan["content"]["steps"] == workflow["steps"]
+    assert plan["content"]["source"] == "workflow"
+    runs = await startup_env.client.get(f"/v1/workflows/{workflow['id']}/runs")
+    assert runs.status_code == 200, runs.text
+    assert [run["session_id"] for run in runs.json()["data"]] == [session_id]
+
+
 def _bind(env: _Env, session_id: str):
     env.conv_store.set_host_id(session_id, uuid4().hex, "/tmp/managed-workspace")
     return env.conv_store.list_pending_inputs(session_id)[0]
@@ -159,11 +197,13 @@ def _bind(env: _Env, session_id: str):
     ],
 )
 @pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("origin", [None, "loop"])
 async def test_saved_input_survives_service_recreation_and_dispatches_once(
     startup_env: _Env,
     monkeypatch: pytest.MonkeyPatch,
     name: str,
     native: bool,
+    origin: str | None,
     scheduled,
     scheduled_run_context,
     caplog,
@@ -174,7 +214,11 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
     runner = _stub_runner(monkeypatch, forwarded)
     try:
         with scheduled_run_scope(scheduled_run_context if scheduled else None):
-            session_id = await _create(env, name=name)
+            session_id = await _create(
+                env,
+                name=name,
+                initial_input={**_INPUT, "data": {**_INPUT["data"], "origin": origin}},
+            )
         original = env.app.state.startup_inputs
         entry = env.conv_store.list_pending_inputs(session_id)[0]
         assert entry.status == "in_progress"
@@ -189,6 +233,10 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
         snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
         assert snapshot["items"] == [], "accepted input must not be seeded as history"
         assert snapshot["pending_inputs"][0]["content"] == _INPUT["data"]["content"]
+        if origin is None:
+            assert "origin" not in snapshot["pending_inputs"][0]
+        else:
+            assert snapshot["pending_inputs"][0]["origin"] == origin
         pending_id = snapshot["pending_inputs"][0]["pending_id"]
         assert not [event for event in forwarded if event.get("type") == "message"]
 
@@ -228,9 +276,11 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
         await runner.aclose()
 
 
+@pytest.mark.parametrize("origin", [None, "loop"])
 async def test_refused_delivery_retains_input_until_explicit_retry(
     startup_env: _Env,
     monkeypatch: pytest.MonkeyPatch,
+    origin: str | None,
     scheduled_run_context,
     caplog,
     debug_log_rows,
@@ -238,7 +288,10 @@ async def test_refused_delivery_retains_input_until_explicit_retry(
     caplog.set_level(logging.INFO)
     env = startup_env
     with scheduled_run_scope(scheduled_run_context):
-        session_id = await _create(env)
+        session_id = await _create(
+            env,
+            initial_input={**_INPUT, "data": {**_INPUT["data"], "origin": origin}},
+        )
     entry = _bind(env, session_id)
     startup = env.app.state.startup_inputs
     denied = True
@@ -290,12 +343,25 @@ async def test_refused_delivery_retains_input_until_explicit_retry(
             item["type"] == "error" and item["data"]["code"] == "startup_input_failed"
             for item in snapshot["items"]
         )
+        [refused_input] = snapshot["failed_inputs"]
+        assert refused_input["content"] == _INPUT["data"]["content"]
+        if origin is None:
+            assert "origin" not in refused_input
+        else:
+            assert refused_input["origin"] == origin
+        assert snapshot["pending_inputs"] == []
         denied = False
         env.conv_store.set_runner_id(session_id, uuid4().hex)
         retried = await env.client.post(
             f"/v1/sessions/{session_id}/events", json={"type": "retry_session"}
         )
         assert retried.status_code == 202, retried.text
+        # A retry queues the input again, so it is no longer undelivered.
+        snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
+        assert snapshot["failed_inputs"] == []
+        assert [entry["pending_id"] for entry in snapshot["pending_inputs"]] == [
+            refused_input["pending_id"]
+        ]
         await startup._deliver(
             env.app, session_id, env.conv_store.list_pending_inputs(session_id)[0]
         )
@@ -321,13 +387,274 @@ async def test_refused_delivery_retains_input_until_explicit_retry(
         await runner.aclose()
 
 
-@pytest.mark.parametrize("bundled", [False, True])
+@pytest.mark.parametrize("child", [False, True], ids=["managed", "child"])
+async def test_cancelled_bundled_create_finishes_only_without_parent(
+    startup_env: _Env,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    child: bool,
+) -> None:
+    env = startup_env
+    observer = SqlAlchemyConversationStore(db_uri)
+    metadata = {"host_type": "managed", "initial_input": _INPUT}
+    runner: RecordingRunner | None = None
+    if child:
+        agent = await create_test_agent(env.client)
+        parent = await env.client.post("/v1/sessions", json={"agent_id": agent["id"]})
+        assert parent.status_code == 201, parent.text
+        parent_id = parent.json()["id"]
+        observer.set_runner_id(parent_id, "parent-runner")
+        metadata["parent_session_id"] = parent_id
+        runner = install_recording_runner(monkeypatch)
+
+    launched = asyncio.Event()
+    launch = routes_core._run_managed_launch
+
+    async def capture_launch(**kwargs: Any) -> None:
+        launched.set()
+        await launch(**kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", capture_launch)
+    startup = env.app.state.startup_inputs
+    enqueue = startup.enqueue
+    saving: asyncio.Queue[str] = asyncio.Queue()
+    release_save = asyncio.Event()
+    interrupted = []
+
+    async def held_enqueue(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        assert observer.get_conversation(session_id) is not None
+        assert observer.list_pending_inputs(session_id) == []
+        saving.put_nowait(session_id)
+        try:
+            await release_save.wait()
+        except asyncio.CancelledError:
+            interrupted.append(session_id)
+            raise
+        return await enqueue(session_id, *args, **kwargs)
+
+    monkeypatch.setattr(startup, "enqueue", held_enqueue)
+    unattended_before = routes_core._unattended_work.copy()
+    request = asyncio.create_task(
+        env.client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps(metadata)},
+            files={"bundle": ("agent.tar.gz", build_agent_bundle("bundled"), "application/gzip")},
+        )
+    )
+    try:
+        session_id = await asyncio.wait_for(saving.get(), timeout=5)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        release_save.set()
+        if child:
+            assert runner is not None
+            assert interrupted == [session_id]
+            # The stopped child is undone: removed, and dropped from its parent's runner.
+            assert observer.get_conversation(session_id) is None
+            assert ("DELETE", f"/v1/sessions/{session_id}") in runner.requests
+            # Released through the runner it inherited, on the control path.
+            assert (session_id, "parent-runner", True) in runner.lookups
+            assert observer.list_pending_inputs(session_id) == []
+            assert not launched.is_set()
+            assert env.app.state.managed_launches.get(session_id) is None
+        else:
+            assert interrupted == []
+            await asyncio.wait_for(launched.wait(), timeout=5)
+            [pending] = observer.list_pending_inputs(session_id)
+            assert pending.data.content == _INPUT["data"]["content"]
+            monkeypatch.setattr(startup, "enqueue", enqueue)
+            followup = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+            assert followup.status_code == 202, followup.text
+            assert len(observer.list_pending_inputs(session_id)) == 2
+    finally:
+        release_save.set()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        await poll_until_async(
+            lambda: not routes_core._unattended_work.difference(unattended_before), timeout_s=5
+        )
+        if runner is not None:
+            await runner.client.aclose()
+    if not child:
+        assert "failed after its request was cancelled" not in caplog.text
+
+
+async def test_cancelled_bundled_child_insert_is_undone(
+    startup_env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bundled child insert that commits after its request is cancelled is undone."""
+    import threading
+
+    env = startup_env
+    observer = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(env.client)
+    parent = await env.client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    observer.set_runner_id(parent_id, "parent-runner")
+    runner = install_recording_runner(monkeypatch)
+    inserted: list[str] = []
+    stored, delivered = threading.Event(), threading.Event()
+    create_from_bundle = routes_core._create_session_from_bundle
+
+    def held_insert(*args: Any, **kwargs: Any) -> Any:
+        result = create_from_bundle(*args, **kwargs)
+        inserted.append(result.session_id)
+        stored.set()
+        # The row is committed; its result reaches the request only after the cancel.
+        assert delivered.wait(5)
+        return result
+
+    monkeypatch.setattr(routes_core, "_create_session_from_bundle", held_insert)
+    request = asyncio.create_task(
+        env.client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps({"parent_session_id": parent_id})},
+            files={"bundle": ("agent.tar.gz", build_agent_bundle("bundled"), "application/gzip")},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(stored.wait, 5)
+        request.cancel()
+        delivered.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        delivered.set()
+        await runner.client.aclose()
+    [child_id] = inserted
+    assert observer.get_conversation(child_id) is None
+    assert ("DELETE", f"/v1/sessions/{child_id}") in runner.requests
+    # Released through the runner it inherited, on the control path.
+    assert (child_id, "parent-runner", True) in runner.lookups
+
+
+async def test_cancelled_child_undo_outlasts_another_cancel(
+    startup_env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child's request cancelled again while its create is undone still undoes all of it."""
+    env = startup_env
+    observer = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(env.client)
+    parent = await env.client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    observer.set_runner_id(parent_id, "parent-runner")
+    releasing, released = asyncio.Event(), asyncio.Event()
+
+    async def held_release(runner_request: httpx.Request) -> httpx.Response:
+        # Releasing the runner session is the undo's first step; deleting the session follows.
+        if runner_request.method == "DELETE":
+            releasing.set()
+            await released.wait()
+        return httpx.Response(202, json={"queued": True})
+
+    runner = install_recording_runner(monkeypatch, held_release)
+    saving: asyncio.Queue[str] = asyncio.Queue()
+
+    async def stalled_enqueue(session_id: str, *_: Any, **__: Any) -> None:
+        saving.put_nowait(session_id)
+        await asyncio.Future()
+
+    monkeypatch.setattr(env.app.state.startup_inputs, "enqueue", stalled_enqueue)
+    request = asyncio.create_task(
+        env.client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": parent_id,
+                "host_type": "managed",
+                "initial_input": _INPUT,
+            },
+        )
+    )
+    try:
+        session_id = await asyncio.wait_for(saving.get(), timeout=5)
+        request.cancel()
+        await asyncio.wait_for(releasing.wait(), timeout=5)
+        assert observer.get_conversation(session_id) is not None
+        request.cancel()
+        # The request waits out its undo instead of ending at the second cancel.
+        await asyncio.sleep(0.2)
+        assert not request.done()
+        released.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        released.set()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        await runner.client.aclose()
+    assert observer.get_conversation(session_id) is None
+    assert runner.requests[-1] == ("DELETE", f"/v1/sessions/{session_id}")
+
+
+async def test_cancelled_bundled_validation_leaves_no_session(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes import sandbox_inference
+
+    env = startup_env
+    before = {conv.id for conv in env.conv_store.list_conversations().data}
+    validating = asyncio.Event()
+    prepare = sandbox_inference.prepare_create_inference
+
+    async def held_validation(*args: Any, **kwargs: Any) -> Any:
+        validating.set()
+        await asyncio.Future()
+        return await prepare(*args, **kwargs)
+
+    monkeypatch.setattr(sandbox_inference, "prepare_create_inference", held_validation)
+    unattended_before = routes_core._unattended_work.copy()
+    request = asyncio.create_task(
+        env.client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps({"host_type": "managed", "initial_input": _INPUT})},
+            files={"bundle": ("agent.tar.gz", build_agent_bundle("bundled"), "application/gzip")},
+        )
+    )
+    try:
+        await asyncio.wait_for(validating.wait(), timeout=5)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert not routes_core._unattended_work.difference(unattended_before)
+        assert {conv.id for conv in env.conv_store.list_conversations().data} == before
+    finally:
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("bundled", "cancelled"), [(False, False), (True, False), (False, True), (True, True)]
+)
 async def test_multipart_input_keeps_attachment_in_session_namespace(
-    startup_env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch, bundled: bool
+    startup_env: _Env,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    bundled: bool,
+    cancelled: bool,
 ) -> None:
     env = startup_env
     agent = await create_test_agent(env.client)
-    metadata = {"host_type": "managed", "initial_input": _INPUT}
+    repositories = ["https://github.com/acme/api", "https://github.com/acme/web"]
+    monkeypatch.setattr(
+        type(env.app.state.sandbox_config),
+        "provider_ui_capabilities",
+        lambda _: {"modal": {"multi_repo": True}},
+    )
+    metadata = {"host_type": "managed", "initial_input": _INPUT, "workspaces": repositories}
+    launches = []
+    launch = routes_core._run_managed_launch
+
+    async def capture_launch(**kwargs: Any) -> None:
+        launches.append(kwargs)
+        await launch(**kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", capture_launch)
     files = [("initial_files", ("context.txt", b"context that outlives the tab", "text/plain"))]
     if bundled:
         files.append(
@@ -335,15 +662,51 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
         )
     else:
         metadata["agent_id"] = agent["id"]
-    response = await env.client.post(
+    create = env.client.post(
         "/v1/sessions",
         data={"metadata": json.dumps(metadata)},
         files=files,
     )
-    assert response.status_code == 201, response.text
-    session_id = response.json()["session_id" if bundled else "id"]
+    if cancelled:
+        uploading: list[str] = []
+        release_upload = asyncio.Event()
+        upload = env.app.state.initial_file_upload
+
+        async def held_upload(request: Any, session_id: str, file: Any) -> dict[str, Any]:
+            assert SqlAlchemyConversationStore(db_uri).get_conversation(session_id) is not None
+            assert not file.file.closed
+            uploading.append(session_id)
+            await release_upload.wait()
+            assert not file.file.closed
+            return await upload(request, session_id, file)
+
+        monkeypatch.setattr(env.app.state, "initial_file_upload", held_upload)
+        unattended_before = routes_core._unattended_work.copy()
+        request = asyncio.create_task(create)
+        try:
+            await poll_until_async(lambda: uploading, timeout_s=5)
+            # The client gives up before the parsed upload is stored.
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            [session_id] = uploading
+        finally:
+            release_upload.set()
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+            await poll_until_async(
+                lambda: not routes_core._unattended_work.difference(unattended_before), timeout_s=5
+            )
+        assert "failed after its request was cancelled" not in caplog.text
+    else:
+        response = await create
+        assert response.status_code == 201, response.text
+        session_id = response.json()["session_id" if bundled else "id"]
+    await poll_until_async(lambda: bool(launches), timeout_s=5)
+    assert [repo.url for repo in launches[0]["repos"]] == repositories
     snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
     blocks = snapshot["pending_inputs"][0]["content"]
+    assert blocks[1:] == _INPUT["data"]["content"]
     assert blocks[0]["type"] == "input_file" and blocks[0]["filename"] == "context.txt"
     stored = SqlAlchemyFileStore(db_uri).get(blocks[0]["file_id"], session_id=session_id)
     assert stored is not None and stored.session_id == session_id
@@ -444,9 +807,13 @@ async def test_stop_before_host_ready_cancels_all_saved_inputs(
     assert forwarded == []
 
 
-async def test_stop_cancels_local_dispatch_and_clears_saved_input(startup_env: _Env) -> None:
+async def test_stop_cancels_local_dispatch_and_clears_saved_input(
+    startup_env: _Env, scheduled_run_context, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
     env = startup_env
-    session_id = await _create(env)
+    with scheduled_run_scope(scheduled_run_context):
+        session_id = await _create(env)
     startup = env.app.state.startup_inputs
     entry = _bind(env, session_id)
     entered = asyncio.Event()
@@ -470,14 +837,31 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(startup_env: _
     assert stopped.is_set() and delivery.cancelled()
     assert env.conv_store.list_pending_inputs(session_id) == []
 
+    [interrupted] = [
+        r
+        for r in caplog.records
+        if getattr(r, "event_name", None) == "scheduled_run_prompt_dispatch_interrupted"
+    ]
+    assert interrupted.attributes["run_id"] == scheduled_run_context.run_id
+    assert interrupted.attributes["input_id"] == entry.id
+    assert interrupted.attributes["outcome"] == "not_sent"
+    assert not any(
+        getattr(r, "event_name", None) == "scheduled_run_prompt_sent" for r in caplog.records
+    )
 
+
+@pytest.mark.parametrize("origin", [None, "loop"])
 async def test_uncertain_native_submission_is_not_retried_on_restart(
-    startup_env: _Env, scheduled_run_context, caplog
+    startup_env: _Env, scheduled_run_context, caplog, origin: str | None
 ) -> None:
     caplog.set_level(logging.INFO)
     env = startup_env
     with scheduled_run_scope(scheduled_run_context):
-        session_id = await _create(env, name=CODEX_NATIVE_CODING_AGENT.agent_name)
+        session_id = await _create(
+            env,
+            name=CODEX_NATIVE_CODING_AGENT.agent_name,
+            initial_input={**_INPUT, "data": {**_INPUT["data"], "origin": origin}},
+        )
     entry = _bind(env, session_id)
     startup = env.app.state.startup_inputs
     entered = asyncio.Event()
@@ -512,6 +896,9 @@ async def test_uncertain_native_submission_is_not_retried_on_restart(
     pending_inputs.reset_for_tests()
     await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
     assert env.conv_store.list_pending_inputs(session_id) == []
+    history = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    [message] = [item for item in history if item["type"] == "message"]
+    assert message.get("origin") == origin
 
 
 @pytest.mark.parametrize(
@@ -641,6 +1028,75 @@ async def test_native_mirror_retry_does_not_consume_next_identical_input(
     assert len([event for event in forwarded if event.get("type") == "message"]) == 2
     snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
     assert len([item for item in snapshot["items"] if item["type"] == "message"]) == 2
+
+
+async def test_saved_input_waits_while_clear_moves_the_session(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A saved input the host worker meets while ``/clear`` moves the session waits.
+
+    It is neither run in the session being moved nor marked failed; once the
+    move ends the worker delivers it on its own, exactly once.
+    """
+    from omnigent.server.routes._sessions import orchestration
+
+    env = startup_env
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    session_id = await _create(env)
+    host_id = uuid4().hex
+    saved = env.conv_store.list_pending_inputs(session_id)[0]
+    env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
+    env.conv_store.set_runner_id(session_id, uuid4().hex)
+    _connect_host(env, host_id)
+    startup = env.app.state.startup_inputs
+
+    def turns() -> list[dict[str, Any]]:
+        return [event for event in forwarded if event.get("type") == "message"]
+
+    refused, passes = [0], [0]
+    waits_out_move, recover = startup._waits_out_session_move, startup._recover_session
+
+    async def count_refusals(*args: Any) -> bool:
+        waited = await waits_out_move(*args)
+        refused[0] += waited
+        return waited
+
+    async def count_passes(*args: Any) -> bool:
+        passes[0] += 1
+        return await recover(*args)
+
+    monkeypatch.setattr(startup, "_waits_out_session_move", count_refusals)
+    monkeypatch.setattr(startup, "_recover_session", count_passes)
+    moving = orchestration._mark_session_moving(session_id)
+    moving.__enter__()
+    startup.host_changed(env.app, host_id)
+    [(_, worker, _)] = startup._workers.values()
+    try:
+        # The worker keeps retrying while the move holds the session.
+        await poll_until_async(lambda: refused[0] >= 3, timeout_s=10)
+        [pending] = env.conv_store.list_pending_inputs(session_id)
+        assert (pending.id, pending.status) == (saved.id, "in_progress")
+        assert env.conv_store.list_items(session_id).data == []
+        assert turns() == []
+
+        moving.__exit__(None, None, None)
+        wake_startup_worker(host_id)
+        await poll_until_async(
+            lambda: len(turns()) == 1 and not env.conv_store.list_pending_inputs(session_id),
+            timeout_s=10,
+        )
+        # A full pass after the delivery finished does not deliver it again.
+        delivered_at = passes[0]
+        wake_startup_worker(host_id)
+        await poll_until_async(lambda: passes[0] > delivered_at, timeout_s=10)
+        assert len(turns()) == 1
+    finally:
+        if orchestration._session_is_moving(session_id):
+            moving.__exit__(None, None, None)
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        await runner.aclose()
 
 
 async def test_pending_input_retains_request_options_on_service_restart(startup_env: _Env) -> None:
@@ -921,11 +1377,20 @@ async def test_input_saved_while_startup_finishes_is_still_delivered(
     assert delivered == [saved.id]
 
 
+async def _listed_status(env: _Env, session_id: str) -> str:
+    response = await env.client.get("/v1/sessions")
+    assert response.status_code == 200, response.text
+    [listed] = [row for row in response.json()["data"] if row["id"] == session_id]
+    return listed["status"]
+
+
 async def test_failed_create_launch_is_visible_to_every_replica(
     startup_env: _Env,
 ) -> None:
     env = startup_env
     session_id = await _create(env)
+    # Lists keep a launching sandbox session working rather than done.
+    assert await _listed_status(env, session_id) == "running"
     host_id = uuid4().hex
     env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
     startup = env.app.state.startup_inputs
@@ -937,12 +1402,184 @@ async def test_failed_create_launch_is_visible_to_every_replica(
     assert pending.status == "failed"
     [error] = env.conv_store.list_items(session_id).data
     assert isinstance(error.data, ErrorData) and "spend limit reached" in error.data.message
+    assert await _listed_status(env, session_id) == "failed"
+    # The snapshot keeps the undelivered message so the client can show it.
+    snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
+    assert snapshot["pending_inputs"] == []
+    assert [entry["content"] for entry in snapshot["failed_inputs"]] == [_INPUT["data"]["content"]]
     # Another replica has no tracker entry for the launch.
     env.app.state.managed_launches = type(env.app.state.managed_launches)()
     assert not await startup.accepts(conv, env.app)
     assert (
         await startup._recover_session(env.app, session_id, _connect_host(env, host_id)) is False
     )
+
+
+async def test_undelivered_inputs_name_the_transcript_items_around_them(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clients place each undelivered message next to the items saved around it, not last."""
+    env = startup_env
+    session_id = await _create(env)
+    startup = env.app.state.startup_inputs
+
+    def append_replies(response_id: str) -> list[str]:
+        saved = env.conv_store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=response_id,
+                    data=MessageData(
+                        role="assistant",
+                        agent="startup-probe",
+                        content=[{"type": "output_text", "text": f"Reply {index}"}],
+                    ),
+                )
+                for index in range(21)
+            ],
+        )
+        return [item.id for item in saved]
+
+    earlier = append_replies("resp_earlier")
+    follow_up = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "Second input"}]},
+    }
+    await startup.enqueue(
+        session_id,
+        SessionEventInput.model_validate(follow_up),
+        user_id=None,
+        headers=Headers(),
+        first=False,
+    )
+    later = append_replies("resp_later")
+    await startup.record_launch_failure(session_id, "spend limit reached")
+    snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
+    first, second = snapshot["failed_inputs"]
+    # Each side names the nearest 20 items, skipping the other undelivered input.
+    assert first["preceding_item_ids"] == []
+    assert first["following_item_ids"] == earlier[:20]
+    assert second["preceding_item_ids"] == earlier[::-1][:20]
+    assert second["following_item_ids"] == later[:20]
+
+    # An input resolved while its neighbors are read drops out; the read still succeeds.
+    first_input, _ = env.conv_store.list_pending_inputs(session_id)
+    list_items = env.conv_store.list_items
+    resolved: list[str] = []
+
+    def resolve_before_neighbor_lookup(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("after") == first_input.id and not resolved:
+            assert env.conv_store.transition_pending_input(
+                conversation_id, first_input.id, expected="failed", status=None
+            )
+            resolved.append(first_input.id)
+        return list_items(conversation_id, *args, **kwargs)
+
+    monkeypatch.setattr(env.conv_store, "list_items", resolve_before_neighbor_lookup)
+    response = await env.client.get(f"/v1/sessions/{session_id}")
+    assert response.status_code == 200, response.text
+    assert resolved == [first_input.id]
+    assert response.json()["failed_inputs"] == [second]
+
+
+async def test_registration_timeout_fences_prompt_before_provider_hint(
+    startup_env: _Env, db_uri: str
+) -> None:
+    from omnigent.server.managed_hosts import ManagedLaunchTracker
+    from omnigent.server.scheduled.fire import _ClaimedRunRecorder
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests.server.helpers import FakeSandboxLauncher
+    from tests.server.scheduled.test_claimed_fire import _claim, _deps, _runs
+    from tests.server.test_managed_hosts import _injected_config
+
+    env = startup_env
+    session_id = await _create(env)
+    [saved] = env.conv_store.list_pending_inputs(session_id)
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    store.configure_dispatch(True)
+    claimed = _claim(store, execution_target="managed_sandbox", host_id=None, workspace=None)
+    host_id = claimed.lease.run.host_id
+    fake = FakeSandboxLauncher()
+    env.host_store.register_managed_host(
+        host_id=host_id,
+        name="late-host",
+        user_id="local",
+        token="launch-token",
+        token_expires_at=2**31,
+        provider=fake.provider,
+        sandbox_id="late-sandbox",
+    )
+    startup = env.app.state.startup_inputs
+    startup.dispatch = AsyncMock(return_value={})
+    tracker = ManagedLaunchTracker()
+    tracker.begin(session_id)
+    state = tracker.get(session_id)
+    assert state is not None
+    hint_started = asyncio.Event()
+    release_hint = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def hint() -> str:
+        loop.call_soon_threadsafe(hint_started.set)
+        release_hint.wait()
+        return "Inspect provider logs."
+
+    state.host_online_failure_hint = hint
+
+    async def launching() -> None:
+        try:
+            await asyncio.Future()
+        finally:
+            state.host_online_failure_hint = None
+
+    launch = asyncio.create_task(launching())
+    recorder = _ClaimedRunRecorder(
+        _deps(
+            store,
+            conversation_store=env.conv_store,
+            host_store=env.host_store,
+            startup_inputs=startup,
+            managed_launches=tracker,
+            sandbox_config=_injected_config(fake),
+        ),
+        claimed.task,
+        claimed.lease,
+        registration_timeout_s=0.01,
+    )
+    await recorder.session_created(session_id)
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+    failure = asyncio.create_task(recorder.hand_off_managed(conv, claimed.task, lambda *_: launch))
+    try:
+        await asyncio.wait_for(hint_started.wait(), 5)
+        env.conv_store.set_host_id(session_id, host_id, "/tmp/workspace")
+        env.conv_store.set_runner_id(session_id, uuid4().hex)
+        connection = _connect_host(env, host_id)
+        # A new worker and a delivery that already read the pending item both lose the claim.
+        assert not await startup._recover_session(env.app, session_id, connection)
+        context = StartupInputContext(env.app, Headers(), saved.created_by, saved.id)
+        assert not await context.claim(env.conv_store, session_id)
+        await startup._deliver(env.app, session_id, saved)
+        startup.dispatch.assert_not_awaited()
+        release_hint.set()
+        await asyncio.wait_for(failure, 5)
+    finally:
+        release_hint.set()
+        for task in (failure, launch):
+            task.cancel()
+        await asyncio.gather(failure, launch, return_exceptions=True)
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "sandbox_registration_timeout")
+    assert run.error == (
+        "the sandbox did not register within 0.01 seconds — Inspect provider logs."
+    )
+    [error] = env.conv_store.list_items(session_id).data
+    assert isinstance(error.data, ErrorData)
+    assert error.data.message == f"The message could not be delivered: {run.error}"
+    assert env.conv_store.list_pending_inputs(session_id)[0].status == "failed"
+    assert fake.terminated == ["late-sandbox"]
+    assert state.host_online_failure_hint is None
 
 
 async def _session_count(env: _Env) -> int:
@@ -1027,7 +1664,8 @@ async def test_launch_cancelled_at_shutdown_before_binding_fails_its_saved_input
     env = startup_env
     session_id = await _create(env)
 
-    await asyncio.wait_for(cancel_managed_launch_tasks(drain_s=0.2), timeout=5)
+    # The drain precedes the launch's five-second failure-recording window.
+    await asyncio.wait_for(cancel_managed_launch_tasks(drain_s=0.2), timeout=budget(10.0))
 
     conv = env.conv_store.get_conversation(session_id)
     assert conv is not None and conv.labels[STARTUP_LABEL] == "failed"
@@ -1129,6 +1767,135 @@ async def test_native_receipt_wakes_the_host_worker(
     assert conv is not None and woken == [conv.host_id]
 
 
+async def test_unconfirmed_native_submission_stops_holding_later_inputs(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A submitted input the CLI never echoes is failed, so later messages are not held."""
+    env = startup_env
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    entry = _bind(env, session_id)
+    startup = env.app.state.startup_inputs
+    pending_id = pending_inputs.record(
+        session_id, [{"type": "input_text", "text": _TEXT}], stable_id=entry.id
+    )
+
+    async def dispatch(context: StartupInputContext, session_id: str, _: SessionEventInput):
+        assert await context.claim(env.conv_store, session_id)
+        return {"queued": True, "pending_id": pending_id}
+
+    startup.dispatch = dispatch
+    woken: list[str] = []
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", woken.append)
+    await startup._deliver(env.app, session_id, entry)
+    await asyncio.gather(*startup._receipt_watches)
+
+    [failed] = env.conv_store.list_pending_inputs(session_id)
+    assert failed.id == entry.id and failed.status == "failed"
+    assert not await startup.has_undelivered(session_id)
+    assert pending_inputs.pending_id_for_stable_id(session_id, entry.id) is None
+    [notice] = env.conv_store.list_items(session_id).data
+    assert isinstance(notice.data, ErrorData) and notice.data.code == "startup_input_failed"
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and woken == [conv.host_id]
+
+
+async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = startup_env
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    entry = _bind(env, session_id)
+    startup = env.app.state.startup_inputs
+
+    async def dispatch(context: StartupInputContext, session_id: str, _: SessionEventInput):
+        assert await context.claim(env.conv_store, session_id)
+        return {"queued": True, "pending_id": "pending"}
+
+    startup.dispatch = dispatch
+    await startup._deliver(env.app, session_id, entry)
+    pending_inputs.reset_for_tests()
+    await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
+    assert env.conv_store.list_pending_inputs(session_id) == []
+
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
+    await startup._expire_unconfirmed(session_id, entry.id, "pending")
+    assert not [
+        item
+        for item in env.conv_store.list_items(session_id).data
+        if isinstance(item.data, ErrorData)
+    ]
+
+
+@pytest.mark.parametrize("failed_reads", [False, True])
+async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, failed_reads: bool
+) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from omnigent.server import startup_inputs
+
+    env = startup_env
+    session_id = await _create(env, initial_input=None)
+    conversation = env.conv_store.get_conversation(session_id)
+    assert conversation is not None
+    startup = env.app.state.startup_inputs
+    tunnels = Mock()
+    tunnels.get.return_value = object()
+    monkeypatch.setattr(env.app.state, "tunnel_registry", tunnels)
+    delays: list[float] = []
+    first_page = [replace(conversation, id=f"{index:032x}") for index in range(1, 33)]
+    completed_scans = 0
+
+    def read_page(*_: Any, after: str | None, limit: int) -> list[Any]:
+        nonlocal completed_scans
+        assert limit == 32
+        if failed_reads and completed_scans < 8:
+            completed_scans += 1
+            raise RuntimeError("temporarily unavailable")
+        if after is None:
+            return first_page
+        assert after == first_page[-1].id
+        completed_scans += 1
+        return [conversation]
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+        if completed_scans == 10:
+            tunnels.get.return_value = None
+        await asyncio.sleep(0)
+
+    reads = Mock(side_effect=read_page)
+    deliver = AsyncMock(return_value=True)
+    monkeypatch.setattr(env.conv_store, "list_conversations_by_runner_id", reads)
+    monkeypatch.setattr(startup, "drains_here", Mock(return_value=True))
+    monkeypatch.setattr(startup_inputs, "restore_pending_inputs", AsyncMock())
+    monkeypatch.setattr(
+        startup,
+        "has_undelivered",
+        AsyncMock(
+            side_effect=lambda session_id: completed_scans == 8 and session_id == first_page[0].id
+        ),
+    )
+    monkeypatch.setattr(startup, "deliver_pending", deliver)
+    monkeypatch.setattr(
+        startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
+    )
+    startup.runner_changed(env.app, "runner-recovery")
+    [(_, worker)] = startup._runner_workers.values()
+    await asyncio.wait_for(worker, timeout=5)
+
+    idle_delays = [0.5, 1, 2, 4, 8, 16, 30, 30]
+    expected_idle = (
+        idle_delays if failed_reads else [delay for idle in idle_delays for delay in (0.25, idle)]
+    )
+    assert delays == [*expected_idle, 0.25, 0.25, 0.25, 0.5]
+    assert reads.call_count == len(delays)
+    deliver.assert_awaited_once_with(env.app, first_page[0].id, first_page[0])
+    assert not startup._runner_workers
+
+
 async def test_waking_a_host_worker_sets_its_event(startup_env: _Env) -> None:
     env = startup_env
     host_id = uuid4().hex
@@ -1147,12 +1914,21 @@ async def test_waking_a_host_worker_sets_its_event(startup_env: _Env) -> None:
 
 @pytest.mark.parametrize(
     "failed_stage",
-    ["runner_start", "input_claim", "prompt_send", "dispatch_bookkeeping", "post_delivery"],
+    [
+        "runner_start",
+        "input_claim",
+        "prompt_send",
+        "dispatch_bookkeeping",
+        "post_delivery",
+        "post_delivery_cancelled",
+    ],
 )
 async def test_saved_delivery_identifies_failed_boundary(
     startup_env, monkeypatch, scheduled_run_context, caplog, failed_stage
 ):
     caplog.set_level(logging.INFO)
+    cancelled = failed_stage == "post_delivery_cancelled"
+    reported_stage = failed_stage.removesuffix("_cancelled")
     env = startup_env
     with scheduled_run_scope(scheduled_run_context):
         session_id = await _create(env)
@@ -1183,26 +1959,48 @@ async def test_saved_delivery_identifies_failed_boundary(
             "_publish_input_consumed",
             Mock(side_effect=RuntimeError("bookkeeping failed after acceptance")),
         )
-    elif failed_stage == "post_delivery":
+    elif reported_stage == "post_delivery":
         monkeypatch.setattr(
-            env.conv_store, "set_labels", Mock(side_effect=RuntimeError("bookkeeping failed"))
+            env.conv_store,
+            "set_labels",
+            Mock(
+                side_effect=(
+                    asyncio.CancelledError("bookkeeping cancelled")
+                    if cancelled
+                    else RuntimeError("bookkeeping failed")
+                )
+            ),
         )
     try:
-        await env.app.state.startup_inputs._deliver(env.app, session_id, entry)
+        startup = env.app.state.startup_inputs
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError, match="bookkeeping cancelled"):
+                await startup._deliver(env.app, session_id, entry)
+            assert env.conv_store.list_pending_inputs(session_id) == []
+            assert not await startup.retry(session_id)
+            await startup._deliver(env.app, session_id, entry)
+            assert len([event for event in forwarded if event.get("type") == "message"]) == 1
+        else:
+            await startup._deliver(env.app, session_id, entry)
     finally:
         await runner.aclose()
-    failures = [
-        r for r in caplog.records if getattr(r, "event_name", None) == "scheduled_run_stage_failed"
-    ]
+    failure_event = (
+        "scheduled_run_prompt_dispatch_interrupted" if cancelled else "scheduled_run_stage_failed"
+    )
+    failures = [r for r in caplog.records if getattr(r, "event_name", None) == failure_event]
+    if cancelled:
+        assert not any(
+            getattr(r, "event_name", None) == "scheduled_run_stage_failed" for r in caplog.records
+        )
     assert len(failures) == 1
     assert failures[0].attributes["failure_stage"] == (
-        "prompt_send" if failed_stage == "dispatch_bookkeeping" else failed_stage
+        "prompt_send" if failed_stage == "dispatch_bookkeeping" else reported_stage
     )
     if failed_stage == "dispatch_bookkeeping":
         assert len([event for event in forwarded if event.get("type") == "message"]) == 1
     assert failures[0].attributes["outcome"] == (
         "sent"
-        if failed_stage == "post_delivery"
+        if reported_stage == "post_delivery"
         else "uncertain"
         if failed_stage in {"prompt_send", "dispatch_bookkeeping"}
         else "not_sent"
@@ -1213,4 +2011,4 @@ async def test_saved_delivery_identifies_failed_boundary(
             for r in caplog.records
             if getattr(r, "event_name", None) == "scheduled_run_prompt_sent"
         ]
-    ) == int(failed_stage == "post_delivery")
+    ) == int(reported_stage == "post_delivery")

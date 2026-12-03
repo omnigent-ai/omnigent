@@ -74,6 +74,7 @@ export DAYTONA_API_KEY=dtn_…
 # Optional: a non-default API endpoint or target region
 # export DAYTONA_API_URL=https://app.daytona.io/api
 # export DAYTONA_TARGET=us
+# export DAYTONA_OUTBOUND_PROXY_URL=https://user:pass@proxy.example.com:28431
 ```
 
 ## CLI-launched sandboxes
@@ -150,7 +151,27 @@ sandbox:
   daytona:
     image: docker.io/<you>/omnigent-host:latest  # default: official image
     env: [OPENAI_API_KEY, ANTHROPIC_API_KEY, GIT_TOKEN]
+    cpu: 4                   # vCPUs; default: 2
+    memory: 8                # GiB; default: 4
+    disk: 20                 # GiB; default: Daytona's own
+    auto_delete_interval: 60 # minutes; default: never auto-delete
 ```
+
+The default 2 vCPU / 4 GiB fits a host driving one interactive
+session. A workspace that builds and tests inside the sandbox needs
+more: at 4 GiB a real monorepo suite does not OOM-kill, it silently
+starves — the cgroup hits its memory ceiling continuously, containers
+the tests start cannot get memory, and specs fail with no `oom_kill`
+to point at.
+
+`auto_delete_interval` makes Daytona delete a sandbox that has stayed
+stopped for that many minutes (`0` deletes on stop). It does not stop a
+running sandbox or clean it up after a failed delete request.
+
+With `sandbox.stop_on_archive: true`, archived sandboxes can expire too.
+Resuming after expiry creates a fresh workspace, losing uncommitted changes.
+Sizing and auto-delete settings apply only to new sandboxes; resumed sandboxes
+keep the settings they were created with.
 
 A top-level `sandbox.host_config:` (provider-agnostic) holds verbatim
 in-sandbox `~/.omnigent/config.yaml` content — e.g. a `providers:`
@@ -264,13 +285,11 @@ it.
   Daytona's sandbox boundaries, and the shared org key can enumerate
   and delete any user's sandbox. Same single-tenant-org shape as the
   Modal provider; scope the org to this workload and nothing else.
-- **The launch token's lifetime is 7 days.** Daytona sandboxes have no
-  platform lifetime cap, so the per-launch host token must outlive a
-  long-running sandbox across tunnel reconnects — a longer window than
-  Modal's ~25h. A leaked token is replayable against the server for
-  that window; a relaunch mints a fresh one. Deployments injecting
-  their own launcher can set a shorter `token_ttl_s` on
-  `ManagedSandboxConfig` if their sandboxes are short-lived.
+- **The host token's default validity window is 7 days.** Connected hosts
+  renew the same token halfway through that window, extending the validity
+  of any leaked copy too. Disconnected tokens expire after the last renewal
+  plus that window; a relaunch mints a fresh token. Admins can override the
+  window with [`sandbox.token_ttl_s`](../README.md#run-hosts-in-cloud-sandboxes).
 - **The Tier 1/2 relay workaround is a TLS-terminating MITM.** A relay
   on an allowlisted wildcard domain (`*.vercel.app` / `*.workers.dev`)
   must be an L7 service — it terminates TLS and re-originates, so it
@@ -317,5 +336,6 @@ it.
 | `DAYTONA_API_KEY` | CLI machine / server | Daytona API credentials (required) |
 | `DAYTONA_API_URL` | CLI machine / server | Non-default Daytona API endpoint |
 | `DAYTONA_TARGET` | CLI machine / server | Target region for new sandboxes |
+| `DAYTONA_OUTBOUND_PROXY_URL` | CLI machine / server | Proxy URL new sandboxes route HTTP(S) traffic through (may embed credentials; set at sandbox creation only, as resuming keeps the original proxy) |
 | `OMNIGENT_DAYTONA_HOST_IMAGE` | CLI machine / server | Override the host image ref (`sandbox.daytona.image` takes precedence) |
 | `OMNIGENT_DAYTONA_SANDBOX_ENV` | CLI machine / server | Comma-separated launcher-side env var names to inject (`sandbox.daytona.env` takes precedence for managed) |

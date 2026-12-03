@@ -19,12 +19,16 @@ from omnigent.debug_logging import current_session_id_scope, debug_event, log_at
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
+from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
 from omnigent.server.scheduled.schedule import (
     host_ownership_key,
+    is_queued_trigger_key,
+    is_trigger_automation,
     manual_trigger_key,
     next_scheduled_time,
     occurrence_host_id,
     scheduled_trigger_key,
+    timer_interval,
 )
 from omnigent.server.scheduled.telemetry import (
     run_log_context,
@@ -204,6 +208,18 @@ class StartupLease:
 
         await self._transition("starting", conversation_id=conversation_id, committed=log_session)
 
+    async def begin_dispatch(self) -> None:
+        """Record that the prompt is about to leave this executor; raise if the lease was lost.
+
+        Recovery takes an interrupted startup as unsent only while this was never recorded.
+        """
+        await self._write(
+            lambda: self._store.renew_starting_run(
+                self.run.id, now=self._now, lease_seconds=self._lease_seconds, dispatching=True
+            ),
+            renewing=True,
+        )
+
     async def finish(
         self,
         status: str,
@@ -212,11 +228,14 @@ class StartupLease:
         error: str | None = None,
         error_code: str | None = None,
         failure_stage: str | None = None,
+        retryable: bool = False,
     ) -> None:
         """Record prompt delivery or a known startup failure, with a live lease.
 
         ``succeeded`` is for a prompt delivered into a continued session, whose
-        run does not wait for the turn it joins.
+        run does not wait for the turn it joins. A ``failed`` startup is
+        *retryable* only when its prompt never reached the agent; the task's
+        retry settings then decide whether it runs again.
         """
         if status not in {"running", "succeeded", "failed", "skipped"}:
             raise ValueError(
@@ -227,32 +246,63 @@ class StartupLease:
             )
 
         finished_at = self._now()
-
-        def log_outcome(_previous: ScheduledTaskRun) -> None:
-            _logger.info(
-                "Scheduled run %s startup ended with status %s",
-                self.run.id,
-                status,
-                extra=_run_event(
-                    "scheduled_run_startup_ended",
-                    self.run,
-                    target=self._target,
-                    outcome=status,
-                    error_code=error_code,
-                    failure_stage=failure_stage or startup_failure_stage(error_code),
-                    startup_delay_seconds=_seconds(finished_at - self.run.scheduled_at),
-                    prompt_delay_seconds=_seconds(finished_at - self.run.scheduled_at)
-                    if status in ("running", "succeeded")
-                    else None,
-                ),
-            )
-
         await self._transition(
             status,
             conversation_id=conversation_id,
             error=error,
             error_code=error_code,
-            committed=log_outcome,
+            retryable=retryable,
+            committed=lambda _previous: self._log_startup_ended(
+                status, error_code=error_code, failure_stage=failure_stage, finished_at=finished_at
+            ),
+        )
+
+    async def hand_back_timer_firing(self, host_id: str) -> None:
+        """Return this timer firing unsent, for the replica that owns *host_id* to claim.
+
+        The run records ``skipped``: ``timer_host_moved``, or ``timer_cancelled`` when the
+        timer was cancelled first, which leaves nothing to claim.
+
+        :param host_id: The host the timer's session moved to, e.g. ``"host_2"``.
+        :raises StartupLeaseLost: If the run's lease no longer matches.
+        """
+        finished_at = self._now()
+        await self._write(
+            lambda: self._store.hand_back_timer_firing(self.run, now=self._now, host_id=host_id),
+            committed=lambda _previous: self._log_startup_ended(
+                "skipped",
+                error_code=self.run.error_code,
+                failure_stage=None,
+                finished_at=finished_at,
+            ),
+        )
+
+    def _log_startup_ended(
+        self, status: str, *, error_code: str | None, failure_stage: str | None, finished_at: float
+    ) -> None:
+        """Log how this run's startup ended, once that outcome is committed.
+
+        :param status: The run's outcome, e.g. ``"skipped"``.
+        :param error_code: Its error code, e.g. ``"timer_host_moved"``, or ``None``.
+        :param failure_stage: The stage that failed, or ``None`` to derive it from the code.
+        :param finished_at: When the outcome was decided, as a Unix time.
+        """
+        _logger.info(
+            "Scheduled run %s startup ended with status %s",
+            self.run.id,
+            status,
+            extra=_run_event(
+                "scheduled_run_startup_ended",
+                self.run,
+                target=self._target,
+                outcome=status,
+                error_code=error_code,
+                failure_stage=failure_stage or startup_failure_stage(error_code),
+                startup_delay_seconds=_seconds(finished_at - self.run.scheduled_at),
+                prompt_delay_seconds=_seconds(finished_at - self.run.scheduled_at)
+                if status in ("running", "succeeded")
+                else None,
+            ),
         )
 
     def _when_writes_settle(self, callback: Callable[[], None]) -> None:
@@ -271,6 +321,7 @@ class StartupLease:
         conversation_id: str | None = None,
         error: str | None = None,
         error_code: str | None = None,
+        retryable: bool = False,
         committed: Callable[[ScheduledTaskRun], None] | None = None,
     ) -> None:
         await self._write(
@@ -281,6 +332,7 @@ class StartupLease:
                 conversation_id=conversation_id,
                 error=error,
                 error_code=error_code,
+                retryable=retryable,
             ),
             committed=committed,
         )
@@ -347,9 +399,9 @@ class StartupLease:
 
 
 ClaimedFire = Callable[[ScheduledTask, StartupLease], Awaitable[None]]
-ReconcileStartup = Callable[
-    [ScheduledTaskRun], Awaitable[Literal["running", "succeeded", "failed"] | None]
-]
+# What recovery found; ``unsent`` is a failed startup whose prompt never reached the agent.
+RecoveryResult = Literal["running", "succeeded", "failed", "unsent"]
+ReconcileStartup = Callable[[ScheduledTaskRun], Awaitable[RecoveryResult | None]]
 # Receives host ownership keys and returns the subset this replica owns.
 OwnedHosts = Callable[[Sequence[str]], Awaitable[Collection[str]]]
 # Acts as the task's owner for the calls one startup or recovery makes.
@@ -358,6 +410,16 @@ FireIdentity = Callable[[ScheduledTask], AbstractAsyncContextManager[object]]
 DispatchEnabled = Callable[[], bool]
 # Read before each wait between polls.
 PollInterval = Callable[[], float]
+# Given the current time, when a trigger automation's busy session should next be checked,
+# skipping this poll unrecorded; ``None`` polls now. Asked only for trigger automations.
+BusyUntil = Callable[[ScheduledTask, int], Awaitable[int | None]]
+# Whether the session an automation continues is still busy with an earlier prompt. Asked
+# only for automations whose ``overlap_mode`` isn't ``allow`` and that have no unfinished run.
+SessionBusy = Callable[[ScheduledTask], Awaitable[bool]]
+
+# With a busy check, the server tries to poll a trigger automation this often instead of
+# following the trigger's saved schedule.
+TRIGGER_POLL_SECONDS = 2 * 60
 
 
 class FireIdentityRevoked(Exception):
@@ -368,7 +430,7 @@ class FireIdentityRevoked(Exception):
     """
 
 
-_RECOVERY_RESULTS = ("running", "succeeded", "failed")
+_RECOVERY_RESULTS = ("running", "succeeded", "failed", "unsent")
 
 
 async def _owns_every_host(keys: Sequence[str]) -> Collection[str]:
@@ -419,6 +481,8 @@ class PersistentTaskScheduler:
         owned_hosts: OwnedHosts = _owns_every_host,
         dispatch_enabled: DispatchEnabled = _always_enabled,
         poll_interval: PollInterval | None = None,
+        busy_until: BusyUntil | None = None,
+        session_busy: SessionBusy | None = None,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
         renewal_seconds: float = DEFAULT_SCHEDULER_CONFIG.renewal_seconds,
@@ -437,12 +501,15 @@ class PersistentTaskScheduler:
         )
         store.check_dispatch_support()
         store.configure_dispatch(True)
+        store.configure_trigger_polling(TRIGGER_POLL_SECONDS if busy_until is not None else None)
         self._store = store
         self._on_fire = on_fire
         self._on_expired = on_expired
         self._owned_hosts = owned_hosts
         self._dispatch_enabled = dispatch_enabled
         self._poll_interval = poll_interval
+        self._busy_until = busy_until
+        self._session_busy = session_busy
         self._now = now
         self._poll_seconds = config.poll_seconds
         self._renewal_seconds = config.renewal_seconds
@@ -551,14 +618,16 @@ class PersistentTaskScheduler:
             await self._claim_due()
             await self._claim_pending()
 
-    async def run_now(self, task: ScheduledTask) -> ScheduledTaskRun | None:
+    async def run_now(
+        self, task: ScheduledTask, *, authorized_session_id: str | None = None
+    ) -> ScheduledTaskRun | None:
         """Record a Run now request for the host's owner to start on its next poll.
 
         Starting it inside the request would tie the startup to the request's
         context, which request cancellation tears down when the response ends.
         Returns the recorded run, or None if the task was deleted.
         """
-        trigger_key = manual_trigger_key()
+        trigger_key = manual_trigger_key(authorized_session_id)
         host_id = occurrence_host_id(task, trigger_key)
         with workspace_scope(task.workspace_id):
             return await asyncio.to_thread(
@@ -570,10 +639,11 @@ class PersistentTaskScheduler:
             )
 
     async def _claim_pending(self) -> None:
-        """Start Run now requests whose host this replica owns, one page per poll.
+        """Start Run now requests, retries and queued occurrences on this replica's hosts.
 
-        The cursor persists across polls and wraps at the end, so requests owned
-        by other replicas cost each poll at most one page.
+        One page per poll: the cursor persists across polls and wraps at the end, so
+        requests owned by other replicas cost each poll at most one page. A queued
+        occurrence stays pending while the previous run is going.
         """
         if self._stopped or len(self._startups) >= self._max_startups:
             return
@@ -590,8 +660,13 @@ class PersistentTaskScheduler:
                 return
             self._pending_cursor = (run.workspace_id, run.id)
             try:
-                if host_ownership_key(run.workspace_id, run.host_id) in owned:
-                    await self._start_pending(run)
+                if host_ownership_key(run.workspace_id, run.host_id) not in owned:
+                    continue
+                waits, queued_task = False, None
+                if is_queued_trigger_key(run.trigger_key):
+                    waits, queued_task = await self._queued_run_waits(run)
+                if not waits:
+                    await self._start_pending(run, queued_task)
             except Exception:
                 _logger.exception(
                     "Could not start a requested run %s; will check it again on a later poll",
@@ -601,11 +676,17 @@ class PersistentTaskScheduler:
         if len(runs) < self._batch_size:
             self._pending_cursor = None
 
-    async def _start_pending(self, run: ScheduledTaskRun) -> None:
+    async def _start_pending(
+        self, run: ScheduledTaskRun, queued_task: ScheduledTask | None
+    ) -> None:
         now = int(self._now())
         with workspace_scope(run.workspace_id):
             claimed = await asyncio.to_thread(
-                self._store.claim_pending_run, run, now=now, lease_seconds=self._lease_seconds
+                self._store.claim_pending_run,
+                run,
+                now=now,
+                lease_seconds=self._lease_seconds,
+                queued_task=queued_task,
             )
         if claimed is None:
             return
@@ -630,7 +711,7 @@ class PersistentTaskScheduler:
             try:
                 if not await self._validate_schedule(task):
                     continue
-                next_run = await asyncio.to_thread(next_scheduled_time, task, int(self._now()))
+                next_run = await self._next_occurrence(task, int(self._now()))
                 with workspace_scope(task.workspace_id):
                     if next_run is None:
                         await asyncio.to_thread(self._store.complete_schedule, task)
@@ -651,9 +732,199 @@ class PersistentTaskScheduler:
         if len(tasks) < self._batch_size:
             self._initialization_cursor = None
 
+    async def _next_occurrence(self, task: ScheduledTask, now: int) -> int | None:
+        """The saved schedule's next occurrence, or sooner for a trigger the server can check.
+
+        A trigger polls every ``TRIGGER_POLL_SECONDS`` but never past its saved schedule's
+        next occurrence, so a schedule that ends (``COUNT`` or ``UNTIL``) still ends it.
+        """
+        occurrence = await asyncio.to_thread(next_scheduled_time, task, now)
+        if occurrence is not None and self._busy_until is not None and is_trigger_automation(task):
+            return min(occurrence, now + TRIGGER_POLL_SECONDS)
+        return occurrence
+
+    async def _skip_busy_occurrence(self, task: ScheduledTask, *, now: int, next_run: int) -> bool:
+        """Move a busy trigger automation's due poll to its next check, recording no run.
+
+        The next check is no later than *next_run*, the schedule's next occurrence. Returns
+        True when this occurrence must not be claimed. A failed busy check returns False, so
+        the occurrence is sent as it would be without skipping.
+        """
+        if self._busy_until is None or not is_trigger_automation(task):
+            return False
+        assert task.next_run_at is not None
+        try:
+            with workspace_scope(task.workspace_id):
+                until = await self._busy_until(task, now)
+        except Exception:
+            _logger.exception(
+                "Could not check whether task %s's session is busy; sending its prompt", task.id
+            )
+            return False
+        if until is None or until <= now:
+            return False
+        until = min(until, next_run)
+        with workspace_scope(task.workspace_id):
+            advanced = await asyncio.to_thread(
+                self._store.skip_scheduled_occurrence, task, now=now, next_run_at=until
+            )
+        _log_event(
+            _logger.info,
+            "Skipped occurrence %s of task %s: its session is still busy",
+            task.next_run_at,
+            task.id,
+            extra=debug_event(
+                "scheduled_run_skipped_busy",
+                task_id=task.id,
+                task_workspace_id=task.workspace_id,
+                scheduled_at=task.next_run_at,
+                trigger_key=scheduled_trigger_key(task.next_run_at),
+                target=task.execution_target,
+                next_check_at=until,
+                advanced=advanced,
+            ),
+        )
+        # A task that changed since it was listed is re-read on the next poll.
+        return True
+
+    async def _defer_overlapping_occurrence(
+        self, task: ScheduledTask, *, now: int, next_run: int | None, host_id: str | None
+    ) -> Literal["deferred", "idle", "unchecked"]:
+        """Skip or queue a due occurrence while the automation's previous run is going.
+
+        Asked only for an automation whose ``overlap_mode`` is ``skip`` or ``queue``;
+        trigger automations have their own busy check. A ``queue`` task with an
+        occurrence already queued defers this one too, so the queued one starts first.
+        ``deferred`` means this occurrence must not be claimed, and ``idle`` that nothing
+        was going, which its claim checks again. Any other task, a ``skip`` task's last
+        occurrence, and a failed check, is ``unchecked``: the occurrence starts.
+        """
+        if (
+            task.overlap_mode not in ("skip", "queue")
+            or task.kind != "automation"
+            or is_trigger_automation(task)
+        ):
+            return "unchecked"
+        queues = task.overlap_mode == "queue"
+        if next_run is None and not queues:
+            # Skipping the last occurrence would complete the task without running it.
+            return "unchecked"
+        assert task.next_run_at is not None
+        try:
+            going: str | None = None
+            if queues:
+                with workspace_scope(task.workspace_id):
+                    if await asyncio.to_thread(self._store.has_queued_run, task):
+                        going = "queued"
+            going = going or await self._previous_run_going(task, now)
+        except Exception:
+            _logger.exception(
+                "Could not check whether task %s's previous run is still going; starting "
+                "this occurrence",
+                task.id,
+            )
+            return "unchecked"
+        if going is None:
+            return "idle"
+        with workspace_scope(task.workspace_id):
+            if queues:
+                run = await asyncio.to_thread(
+                    self._store.queue_overlapping_occurrence,
+                    task,
+                    now=now,
+                    next_run_at=next_run,
+                    host_id=host_id,
+                )
+            else:
+                assert next_run is not None
+                run = await asyncio.to_thread(
+                    self._store.skip_overlapping_occurrence,
+                    task,
+                    now=now,
+                    next_run_at=next_run,
+                    host_id=host_id,
+                    # A run can end before the skip is written, so the write checks it again.
+                    running_since=now - STALE_RUN_MAX_AGE_SECONDS if going == "run" else None,
+                )
+        if run is None:
+            # The task changed, its run just ended or only stale runs were in the way; the
+            # next poll decides again.
+            return "deferred"
+        queued = run.status == "scheduled"
+        _log_event(
+            _logger.info,
+            "%s occurrence %s of task %s: %s",
+            "Queued" if queued else "Skipped",
+            task.next_run_at,
+            task.id,
+            "another occurrence is already queued"
+            if run.error_code == "queue_full"
+            else "its previous run is still going",
+            extra=debug_event(
+                "scheduled_run_queued" if queued else "scheduled_run_skipped_overlap",
+                task_id=task.id,
+                task_workspace_id=task.workspace_id,
+                scheduled_at=task.next_run_at,
+                trigger_key=scheduled_trigger_key(task.next_run_at),
+                target=task.execution_target,
+                run_id=run.id,
+                error_code=run.error_code,
+            ),
+        )
+        return "deferred"
+
+    async def _previous_run_going(
+        self, task: ScheduledTask, now: int
+    ) -> Literal["run", "session"] | None:
+        """What keeps the task's previous run going: a run of it, or the session it continues."""
+        with workspace_scope(task.workspace_id):
+            if await asyncio.to_thread(
+                self._store.has_unfinished_run,
+                task.id,
+                running_since=now - STALE_RUN_MAX_AGE_SECONDS,
+            ):
+                return "run"
+            if self._session_busy is not None and await self._session_busy(task):
+                return "session"
+        return None
+
+    async def _queued_run_waits(self, run: ScheduledTaskRun) -> tuple[bool, ScheduledTask | None]:
+        """Whether a queued occurrence stays queued, and the task that decision was made on.
+
+        It waits while its task still queues and the previous run is going. A paused or
+        deleted task's queued run doesn't wait: the claim records it as skipped. One
+        whose task now allows overlap starts; a task moved to ``skip`` has none left,
+        since that edit skips it. A failed check starts it, as for an occurrence that
+        comes due.
+        """
+        with workspace_scope(run.workspace_id):
+            task = await asyncio.to_thread(self._store.get_run_task, run)
+        if (
+            task is None
+            or task.state not in ("active", "completed")
+            or task.overlap_mode != "queue"
+        ):
+            return False, task
+        try:
+            return await self._previous_run_going(task, int(self._now())) is not None, task
+        except Exception:
+            _logger.exception(
+                "Could not check whether queued run %s can start; starting it", run.id
+            )
+            return False, task
+
     async def _validate_schedule(self, task: ScheduledTask) -> bool:
         try:
-            await asyncio.to_thread(validate_rrule, task.rrule)
+            if task.kind == "timer":
+                # A timer keeps its own whole-second interval, not an automation's minimum.
+                timer_interval(task.rrule)
+            else:
+                await asyncio.to_thread(
+                    validate_rrule,
+                    task.rrule,
+                    # COUNT counts from creation here, so a one-time rule fires once.
+                    allow_single_fire=True,
+                )
         except RRuleSearchError:
             raise
         except RRuleValidationError:
@@ -729,9 +1000,11 @@ class PersistentTaskScheduler:
                                 if status not in _RECOVERY_RESULTS:
                                     raise ValueError(
                                         f"Invalid recovery result {status!r}. "
-                                        "Expected 'running', 'succeeded', 'failed', or None "
-                                        "to check again later."
+                                        "Expected 'running', 'succeeded', 'failed', 'unsent', "
+                                        "or None to check again later."
                                     )
+                                unsent = status == "unsent"
+                                status = "failed" if unsent else status
                                 transition = asyncio.ensure_future(
                                     asyncio.to_thread(
                                         self._store.transition_starting_run,
@@ -746,6 +1019,7 @@ class PersistentTaskScheduler:
                                         error_code="startup_expired"
                                         if status == "failed"
                                         else None,
+                                        retryable=unsent,
                                     )
                                 )
                                 # Logged on completion, even if this sweep times out first.
@@ -862,9 +1136,27 @@ class PersistentTaskScheduler:
                             target=task.execution_target,
                         ),
                     )
-                    next_run = await asyncio.to_thread(next_scheduled_time, task, now)
+                    next_run = await self._next_occurrence(task, now)
                     if self._stopped:
                         return
+                    # A skip only defers a poll, so the last occurrence of a schedule that ends
+                    # is always sent.
+                    if next_run is not None and await self._skip_busy_occurrence(
+                        task, now=now, next_run=next_run
+                    ):
+                        continue
+                    overlap = await self._defer_overlapping_occurrence(
+                        task, now=now, next_run=next_run, host_id=host_id
+                    )
+                    if overlap == "deferred":
+                        continue
+                    # A run can start after the check, such as a retry another replica
+                    # claims, so the claim checks again. Only then is the store asked to.
+                    recheck = (
+                        {"running_since": now - STALE_RUN_MAX_AGE_SECONDS}
+                        if overlap == "idle"
+                        else {}
+                    )
                     with workspace_scope(task.workspace_id):
                         run = await asyncio.to_thread(
                             self._store.claim_scheduled_run,
@@ -873,12 +1165,14 @@ class PersistentTaskScheduler:
                             next_run_at=next_run,
                             host_id=host_id,
                             lease_seconds=self._lease_seconds,
+                            **recheck,
                         )
                     if run is None:
                         _log_event(
                             _logger.info,
                             "Skipped occurrence %s of task %s: it was already claimed, "
-                            "or the task changed after it was listed",
+                            "the task changed after it was listed, or its claim could not "
+                            "confirm that no run of it is going",
                             task.next_run_at,
                             task.id,
                             extra=debug_event(
