@@ -2010,6 +2010,25 @@ def test_read_transcript_leaves_unflagged_login_text_untouched(
     assert _assistant_transcript_text(tmp_path, raw_text) == raw_text
 
 
+def test_read_transcript_endpoint_zero_uses_endpoint_guidance(tmp_path: Path) -> None:
+    raw_text = (
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0."
+    )
+    rendered = _assistant_transcript_text(tmp_path, raw_text, is_api_error=True)
+
+    assert rendered.startswith(raw_text + "\n\n")
+    assert "endpoint is disabled" in rendered
+    assert "rate limit is 0" in rendered
+    assert "omni setup" not in rendered
+
+
+def test_read_transcript_unflagged_endpoint_zero_prose_is_untouched(tmp_path: Path) -> None:
+    raw_text = (
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0."
+    )
+    assert _assistant_transcript_text(tmp_path, raw_text) == raw_text
+
+
 @pytest.mark.parametrize(
     "raw_text",
     [
@@ -2018,6 +2037,7 @@ def test_read_transcript_leaves_unflagged_login_text_untouched(
         # single-line anchor alone would miss them.
         "Login expired · Please run /login",
         "OAuth token revoked · Please run /login",
+        "Please run /login · API Error: 401 Invalid Token",
         "Your organization has disabled API key authentication · Run /login "
         "to sign in with your claude.ai account",
     ],
@@ -5033,6 +5053,7 @@ _FRAMEWORK_PROMPT = "Keep framework metadata separate."
         ),
         (("--", "--append-system-prompt=Positional."), None),
         (("--", "--append-system-prompt-file=missing.md"), None),
+        (("--", "--resume", "session-id"), None),
     ],
     ids=[
         "no-user-prompt",
@@ -5043,6 +5064,7 @@ _FRAMEWORK_PROMPT = "Keep framework metadata separate."
         "final-empty-joined-value-clears",
         "after-end-of-options",
         "file-after-end-of-options",
+        "resume-after-end-of-options",
     ],
 )
 def test_augment_claude_args_appends_caller_system_prompt(
@@ -5077,6 +5099,54 @@ def test_augment_claude_args_appends_caller_system_prompt(
         # The caller's prompt is sent once, so the launch command does not grow by its size.
         del omnigent_args[prompt_index : prompt_index + 2]
         assert args == [*merged_args, *omnigent_args]
+
+
+@pytest.mark.parametrize(
+    "user_args",
+    [
+        ("--resume", "session-id"),
+        ("--resume=session-id",),
+        ("-r", "session-id"),
+        ("--continue",),
+        ("-c",),
+        ("--from-pr", "123"),
+        ("--teleport",),
+        ("--resume", "session-id", "--append-system-prompt", "Review carefully."),
+        ("--append-system-prompt=Review carefully.", "--continue", "--fork-session"),
+    ],
+    ids=[
+        "resume-separate-value",
+        "resume-joined-value",
+        "resume-short",
+        "continue",
+        "continue-short",
+        "from-pr",
+        "teleport",
+        "resume-with-user-prompt",
+        "continue-fork-with-user-prompt",
+    ],
+)
+def test_augment_claude_args_sends_resumed_launch_prompt_through_session_start(
+    tmp_path: Path, user_args: tuple[str, ...]
+) -> None:
+    """
+    A resumed conversation can replay the system prompt recorded when it began,
+    so Omnigent's prompt rides SessionStart and the caller's flags pass through.
+    """
+    omnigent_args = augment_claude_args(
+        (), bridge_dir=tmp_path, python_executable="/venv/bin/python"
+    )
+
+    args = augment_claude_args(
+        user_args,
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        append_system_prompt=_FRAMEWORK_PROMPT,
+    )
+
+    assert args == [*user_args, *omnigent_args]
+    startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    assert startup_context.read_text(encoding="utf-8") == _FRAMEWORK_PROMPT
 
 
 @pytest.mark.parametrize(
@@ -10313,6 +10383,26 @@ def test_hook_record_stop_failure_output_limit_details_are_rewritten() -> None:
             "Context limit reached",
         ),
         ("Login expired · Please run /login", "native_turn_error", "Login expired"),
+        (
+            "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0.",
+            "model_endpoint_disabled",
+            "Please run /login · API Error: 403",
+        ),
+        (
+            'Please run /login · API Error: 403 Budget "example" has reached its limit of $1.',
+            "native_turn_error",
+            "Please run /login · API Error: 403 Budget",
+        ),
+        (
+            "Please run /login · API Error: 429 rate limit exceeded",
+            "native_turn_error",
+            "Please run /login · API Error: 429",
+        ),
+        (
+            "Please run /login · API Error: 503 Service Unavailable",
+            "native_turn_error",
+            "Please run /login · API Error: 503",
+        ),
         ("API Error: 500 upstream failed", "native_turn_error", "API Error: 500 upstream failed"),
     ],
 )

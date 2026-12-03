@@ -907,10 +907,15 @@ def test_fresh_terminal_turn_reports_running_before_first_model_output(
             while time.monotonic() < deadline:
                 snapshot = _json(rig.api.get(f"/v1/sessions/{session.id}"))
                 bridge = read_bridge_state(session.bridge)
+                # Running status and the user transcript arrive through separate posts.
+                items = _json(
+                    rig.api.get(f"/v1/sessions/{session.id}/items", params={"limit": 100})
+                )["data"]
                 if (
                     snapshot.get("status") == "running"
                     and bridge is not None
                     and bridge.active_turn_id == turn["id"]
+                    and any(item.get("role") == "user" for item in items)
                 ):
                     break
                 time.sleep(0.1)
@@ -922,9 +927,6 @@ def test_fresh_terminal_turn_reports_running_before_first_model_output(
             )
             assert snapshot.get("status") == "running", snapshot.get("status")
             assert bridge is not None and bridge.active_turn_id == turn["id"]
-            items = _json(rig.api.get(f"/v1/sessions/{session.id}/items", params={"limit": 100}))[
-                "data"
-            ]
             assert len([item for item in items if item.get("role") == "user"]) == 1
             assert not any(item.get("role") == "assistant" for item in items)
         finally:

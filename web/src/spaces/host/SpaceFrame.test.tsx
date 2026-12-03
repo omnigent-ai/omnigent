@@ -1,4 +1,12 @@
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -23,6 +31,16 @@ import {
 } from "./spaceWatchCache";
 import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
 import { useSpaceComposerQuotes, type SpaceComposerQuote } from "@/lib/spaceComposerQuotes";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Conversation } from "@/hooks/useConversations";
+import { SidebarDataContext } from "@/hooks/useSidebarData";
+import * as sessionsApi from "@/lib/sessionsApi";
+
+vi.mock("@/lib/sessionsApi", async (importActual) => ({
+  ...(await importActual<typeof sessionsApi>()),
+  getSession: vi.fn(),
+  approve: vi.fn(),
+}));
 
 // The New automation form needs the server's agents and hosts; here it only shows its draft.
 vi.mock("../ui/CreateSpaceAutomationDialog", () => ({
@@ -680,6 +698,499 @@ describe("SpaceFrame", () => {
       list("r2");
       await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: false }));
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("the viewer's sessions waiting for input", () => {
+    const PROMPT = {
+      elicitation_id: "eli_1",
+      params: { message: "Deploy to staging?", mode: "form", requested_schema: {} },
+    };
+    beforeEach(() => {
+      // The page has transient activation, as after any click in Omnigent.
+      Object.defineProperty(navigator, "userActivation", {
+        value: { isActive: true },
+        configurable: true,
+      });
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [PROMPT],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      vi.mocked(sessionsApi.approve).mockReset();
+      vi.mocked(sessionsApi.approve).mockResolvedValue(
+        {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
+      );
+    });
+    afterEach(() => {
+      Reflect.deleteProperty(navigator, "userActivation");
+    });
+
+    const row = (id: string, count: number, updatedAt = 1_700_000_000) =>
+      ({
+        id,
+        title: "Deploy check",
+        updated_at: updatedAt,
+        created_at: 1_700_000_000,
+        pending_elicitations_count: count,
+      }) as Conversation;
+
+    /**
+     * The Inbox's rows: `local` with answers in flight subtracted, `server` as the server counts.
+     * Each is one row per session ID.
+     */
+    interface Counts {
+      local: Record<string, number>;
+      server: Record<string, number>;
+      /** When the server's rows last changed; a change reloads their snapshots. */
+      serverUpdatedAt?: number;
+    }
+    const sidebarFor = ({ local, server, serverUpdatedAt = 1_700_000_000 }: Counts) =>
+      ({
+        inboxRows: Object.entries(local).map(([id, count]) => row(id, count)),
+        serverInboxRows: Object.entries(server).map(([id, count], index) =>
+          row(id, count, serverUpdatedAt + index),
+        ),
+      }) as never;
+
+    function connectWithPendingInput(initial: Counts) {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      function Tree({ sidebar }: { sidebar: never }) {
+        return (
+          <QueryClientProvider client={queryClient}>
+            <SidebarDataContext.Provider value={sidebar}>
+              <MemoryRouter>
+                <SpaceFrame
+                  app={APP}
+                  content={{ ...CONTENT, capabilities: ["data.read", "sessions.read"] }}
+                  onRevisionChanged={() => {}}
+                />
+              </MemoryRouter>
+            </SidebarDataContext.Provider>
+          </QueryClientProvider>
+        );
+      }
+      const view = render(<Tree sidebar={sidebarFor(initial)} />);
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      const port = FakeMessageChannel.created[0].port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      const call = (
+        id: string,
+        method: string,
+        params: Record<string, unknown>,
+        deadlineMs = 5_000,
+      ) =>
+        act(() => {
+          onMessage(
+            new MessageEvent("message", {
+              data: { v: 1, kind: "request", id, method, params, deadlineMs },
+            }),
+          );
+        });
+      const posted = () =>
+        port.postMessage.mock.calls.map(
+          ([message]) => message as { kind: string; id?: string; event?: string },
+        );
+      const responseFor = (id: string) =>
+        posted().find((message) => message.kind === "response" && message.id === id);
+      const eventsOf = (event: string) => posted().filter((message) => message.event === event);
+      const allow = async (id: string, params: Record<string, unknown> = { subscribe: true }) => {
+        call(id, "sessions.v1.pendingInput", params);
+        fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+        await waitFor(() => expect(responseFor(id)).toMatchObject({ ok: true }));
+      };
+      const show = async (id: string, sessionId: string) => {
+        // A click inside the space: focus moving into its frame.
+        act(() => {
+          (document.activeElement as HTMLElement | null)?.blur();
+          frame.focus();
+        });
+        call(id, "sessions.v1.showPendingInput", {
+          sessionId,
+          rect: { x: 10, y: 10, width: 40, height: 20 },
+        });
+        await waitFor(() => expect(responseFor(id)).toBeDefined());
+        return (responseFor(id) as unknown as { result?: { token: string } }).result?.token;
+      };
+      return {
+        frame,
+        call,
+        responseFor,
+        eventsOf,
+        allow,
+        show,
+        setCounts: (counts: Counts) => view.rerender(<Tree sidebar={sidebarFor(counts)} />),
+      };
+    }
+
+    it("says which sessions wait once the viewer allows it, and shows one's own card after a click", async () => {
+      const { responseFor, eventsOf, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      expect(responseFor("p1")).toMatchObject({
+        result: {
+          items: [{ sessionId: "sess_1", kind: "permission", count: 1, since: 1_700_000_000 }],
+        },
+      });
+      // Only which session and what kind: nothing of the prompt reaches the frame.
+      expect(JSON.stringify(responseFor("p1"))).not.toContain("Deploy to staging?");
+
+      const token = await show("s1", "sess_1");
+      const popover = await screen.findByTestId("space-pending-input-popover");
+      expect(popover).toHaveTextContent("Deploy to staging?");
+      expect(JSON.stringify(responseFor("s1"))).not.toContain("Deploy to staging?");
+
+      // Answered elsewhere: the server stops counting it, the card closes, the frame hears both.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: true }),
+      ]);
+      expect(eventsOf("sessions.pendingInput")).toEqual([expect.objectContaining({ items: [] })]);
+    });
+
+    it("doesn't call a session answered when it only left the loaded rows", async () => {
+      const { eventsOf, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+
+      // Other sessions' activity pushes it out of the sidebar's window while it still waits.
+      setCounts({ local: {}, server: {} });
+
+      await waitFor(() => expect(eventsOf("sessions.pendingInputClosed")).toHaveLength(1));
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: false }),
+      ]);
+    });
+
+    it("shows a prompt mirrored into a parent under either session it is listed for", async () => {
+      const { allow, show, responseFor } = connectWithPendingInput({
+        local: { parent: 1, child: 1 },
+        server: { parent: 1, child: 1 },
+      });
+      await allow("p1");
+      // Both sessions name the shared prompt's kind, though the Inbox lists it under one.
+      expect(responseFor("p1")).toMatchObject({
+        result: {
+          items: expect.arrayContaining([
+            expect.objectContaining({ sessionId: "parent", kind: "permission" }),
+            expect.objectContaining({ sessionId: "child", kind: "permission" }),
+          ]),
+        },
+      });
+      // The Inbox lists the shared prompt once; each session's own card still shows it.
+      const showsThePrompt = async (requestId: string, sessionId: string) => {
+        await show(requestId, sessionId);
+        const popover = await screen.findByTestId("space-pending-input-popover");
+        await waitFor(() => expect(popover).toHaveTextContent("Deploy to staging?"));
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      };
+      await showsThePrompt("s0", "parent");
+      // Calls that act for the viewer are a second apart at least.
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 1_100);
+        });
+      });
+      await showsThePrompt("s1", "child");
+    });
+
+    it("reports a child session whose prompt only its parent's row mirrors, and answers the child", async () => {
+      // Only the parent is a sidebar row; its snapshot carries the child's prompt.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+      });
+      await allow("p1");
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          result: {
+            items: expect.arrayContaining([
+              expect.objectContaining({ sessionId: "parent", kind: "permission" }),
+              expect.objectContaining({ sessionId: "child", kind: "permission", count: 1 }),
+            ]),
+          },
+        }),
+      );
+      const token = await show("s1", "child");
+      expect(responseFor("s1")).toMatchObject({ ok: true });
+      const popover = await screen.findByTestId("space-pending-input-popover");
+      await waitFor(() => expect(popover).toHaveTextContent("Deploy to staging?"));
+      await waitFor(() =>
+        expect(within(popover).getByTestId("space-pending-input-cards")).toHaveAttribute(
+          "data-armed",
+        ),
+      );
+      fireEvent.click(
+        await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
+      );
+      // The answer goes to the session that owns the prompt, not the row that mirrors it.
+      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
+      expect(vi.mocked(sessionsApi.approve).mock.calls[0][0]).toBe("child");
+      // Once the parent no longer mirrors it, the child counts as answered.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 0 }, server: { parent: 0 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: true }),
+        ]),
+      );
+    });
+
+    it("keeps a mirrored child's card while its answer is in flight, and back after it fails", async () => {
+      let rejectAnswer: (error: Error) => void = () => undefined;
+      vi.mocked(sessionsApi.approve).mockReturnValue(
+        new Promise((_resolve, reject) => {
+          rejectAnswer = reject;
+        }),
+      );
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+      });
+      await allow("p1");
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          result: {
+            items: expect.arrayContaining([expect.objectContaining({ sessionId: "child" })]),
+          },
+        }),
+      );
+      await show("s1", "child");
+      const popover = await screen.findByTestId("space-pending-input-popover");
+      await waitFor(() =>
+        expect(within(popover).getByTestId("space-pending-input-cards")).toHaveAttribute(
+          "data-armed",
+        ),
+      );
+      fireEvent.click(
+        await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
+      );
+      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
+      // The answer in flight drops the parent's local count; the server still counts it.
+      setCounts({ local: { parent: 0 }, server: { parent: 1 } });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+
+      await act(async () => {
+        rejectAnswer(new Error("offline"));
+        await Promise.resolve();
+      });
+      setCounts({ local: { parent: 1 }, server: { parent: 1 } });
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId("space-pending-input-popover")).getByRole("button", {
+            name: /^(Accept|Approve|Allow)/,
+          }),
+        ).toBeEnabled(),
+      );
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+    });
+
+    it("keeps a mirrored child's card open while its parent's snapshot reloads or fails", async () => {
+      const mirrored = { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } };
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [mirrored],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const { allow, show, eventsOf, responseFor, setCounts } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+      });
+      await allow("p1");
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          result: {
+            items: expect.arrayContaining([expect.objectContaining({ sessionId: "child" })]),
+          },
+        }),
+      );
+      await show("s1", "child");
+      await screen.findByTestId("space-pending-input-popover");
+      const settle = () =>
+        act(async () => {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 50);
+          });
+        });
+
+      // The parent changed while it still waits: its snapshot reloads, and hasn't answered yet.
+      vi.mocked(sessionsApi.getSession).mockReturnValue(new Promise(() => {}));
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
+      await settle();
+      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      // No report to the frame has dropped the child.
+      const reports = () =>
+        (eventsOf("sessions.pendingInput") as unknown as { items: { sessionId: string }[] }[]).map(
+          (event) => event.items.map((item) => item.sessionId),
+        );
+      expect(reports().every((ids) => ids.includes("child"))).toBe(true);
+
+      // Nor does a reload that fails.
+      vi.mocked(sessionsApi.getSession).mockRejectedValue(new Error("offline"));
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_900 });
+      await settle();
+      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(reports().every((ids) => ids.includes("child"))).toBe(true);
+
+      // A loaded snapshot without the child's prompt answers it, and the report drops it.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [PROMPT],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_001_300 });
+      await waitFor(() => expect(reports().at(-1)).toEqual(["parent"]));
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ answered: true }),
+        ]),
+      );
+    });
+
+    it("keeps the card open until the server confirms, and brings it back when the answer fails", async () => {
+      let rejectAnswer: (error: Error) => void = () => undefined;
+      vi.mocked(sessionsApi.approve).mockReturnValue(
+        new Promise((_resolve, reject) => {
+          rejectAnswer = reject;
+        }),
+      );
+      const { eventsOf, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      const popover = await screen.findByTestId("space-pending-input-popover");
+
+      // Its cards take answers once they've been on screen a moment.
+      await waitFor(() =>
+        expect(within(popover).getByTestId("space-pending-input-cards")).toHaveAttribute(
+          "data-armed",
+        ),
+      );
+      fireEvent.click(
+        await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
+      );
+      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
+      // The answer in flight drops the local count; the server still counts it.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 1 } });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+
+      await act(async () => {
+        rejectAnswer(new Error("offline"));
+        await Promise.resolve();
+      });
+      setCounts({ local: { sess_1: 1 }, server: { sess_1: 1 } });
+      // The card comes back to be answered again, and the frame heard nothing closed.
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId("space-pending-input-popover")).getByRole("button", {
+            name: /^(Accept|Approve|Allow)/,
+          }),
+        ).toBeEnabled(),
+      );
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+
+      // Closed by the viewer before any answer landed: not answered.
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: false }),
+      ]);
+    });
+
+    it("opens nothing for a call that ran out of time while the viewer decided to allow it", async () => {
+      const { frame, call, responseFor } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      act(() => frame.focus());
+      call(
+        "s1",
+        "sessions.v1.showPendingInput",
+        { sessionId: "sess_1", rect: { x: 0, y: 0, width: 1, height: 1 } },
+        100,
+      );
+      const allowButton = await screen.findByRole("button", { name: "Allow" });
+      // The call's deadline (as short as the protocol allows here) passes before Allow.
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 250);
+        });
+      });
+
+      fireEvent.click(allowButton);
+      await waitFor(() =>
+        expect(responseFor("s1")).toMatchObject({ ok: false, error: { code: "CANCELLED" } }),
+      );
+      expect(screen.queryByTestId("space-pending-input-popover")).toBeNull();
+    });
+
+    it("answers a second read at once when the kinds already loaded", async () => {
+      const { call, responseFor, allow } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1");
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        call("p2", "sessions.v1.pendingInput", {});
+        await vi.advanceTimersByTimeAsync(100);
+        expect(responseFor("p2")).toMatchObject({ ok: true });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("refuses to show a session that isn't waiting, or without a click in the space", async () => {
+      const { call, responseFor, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1", {});
+
+      call("s1", "sessions.v1.showPendingInput", {
+        sessionId: "sess_1",
+        rect: { x: 0, y: 0, width: 1, height: 1 },
+      });
+      await waitFor(() =>
+        expect(responseFor("s1")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await show("s2", "sess_1");
+      expect(responseFor("s2")).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+      expect(screen.queryByTestId("space-pending-input-popover")).toBeNull();
     });
   });
 

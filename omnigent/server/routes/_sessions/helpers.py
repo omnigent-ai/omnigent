@@ -2529,6 +2529,10 @@ def _record_daily_cost(
         # Sub-agent: no direct owner grant — fall back to the root session's
         # owner so sub-agent spend is attributed rather than silently dropped.
         owner = conversation_store.get_session_owner_authority(conv.root_conversation_id)
+    from omnigent.server.session_hooks import notify_cost_delta
+
+    # Also for sessions without an owner grant, such as a single-user server's.
+    notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd)
     if owner is None:
         return
     from omnigent.db.account_authority import target_account_scope
@@ -3133,6 +3137,16 @@ async def _persist_external_permission_mode_change(
             f"{sorted(_CLAUDE_NATIVE_READABLE_PERMISSION_MODES)}; got {mode!r}",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.factory.role_launch import (
+        role_permission_args,
+        role_relaunch_args,
+        role_requires_approval,
+    )
+
+    if role_requires_approval(conv.labels):
+        role_permission_args("claude-native", mode)
+        role_relaunch_args("claude-native", conv.labels, conv.terminal_launch_args)
+
     # Legacy forwarders omit provenance; their reports may be passive startup
     # observations, so only explicitly observed transitions add a launch flag.
     initial_observation = body.data.get("initial_observation", True)
@@ -3184,6 +3198,17 @@ async def _persist_external_codex_approval_mode_change(
             "or data.approval_mode",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.factory.role_launch import (
+        role_codex_report_args,
+        role_permission_args,
+        role_relaunch_args,
+        role_requires_approval,
+    )
+
+    is_role = role_requires_approval(conv.labels)
+    if is_role and raw_mode is not None:
+        role_permission_args("codex-native", raw_mode)
+
     if raw_args is not None:
         if not isinstance(raw_args, list):
             raise OmnigentError(
@@ -3192,6 +3217,9 @@ async def _persist_external_codex_approval_mode_change(
             )
         try:
             permission_args = _validate_terminal_launch_args(raw_args)
+            if is_role:
+                permission_args = role_codex_report_args(conv.labels, permission_args or [])
+                role_relaunch_args("codex-native", conv.labels, conv.terminal_launch_args)
             terminal_launch_args = _validate_terminal_launch_args(
                 _merge_codex_permission_launch_args(
                     conv.terminal_launch_args, permission_args or []
@@ -3202,6 +3230,10 @@ async def _persist_external_codex_approval_mode_change(
                 f"invalid terminal_launch_args: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        if is_role:
+            terminal_launch_args = role_relaunch_args(
+                "codex-native", conv.labels, terminal_launch_args
+            )
         if conv.terminal_launch_args != terminal_launch_args:
             await asyncio.to_thread(
                 conversation_store.update_conversation,
@@ -7554,6 +7586,7 @@ async def _wait_for_managed_runner_tunnel(
     settle_failure: bool = True,
     conversation_store: ConversationStore | None = None,
     host_id: str | None = None,
+    acknowledged: bool = False,
 ) -> bool:
     """
     Wait for a launched managed runner to connect, failing the launch on timeout.
@@ -7574,12 +7607,17 @@ async def _wait_for_managed_runner_tunnel(
         from after a timeout, or ``None`` to wait only for *runner_id*.
     :param host_id: Host the runner was launched on. A binding to any other
         host is not followed.
+    :param acknowledged: Whether the host confirmed it spawned *runner_id*. A
+        spawned runner may still be booting or retrying a slow tunnel
+        handshake, so it gets the same longer wait a message relaunch gives it.
     :returns: ``True`` when the runner connected; ``False`` on timeout.
     """
     from omnigent.server.managed_hosts import is_move_claim
     from omnigent.server.routes import sessions as _facade
 
     connect_timeout_s = _facade._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
+    if acknowledged:
+        connect_timeout_s *= _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR
     follow_deadline = time.monotonic() + _facade._MANAGED_RUNNER_REPLACEMENT_WAIT_S
     awaited_runner_ids: set[str] = set()
     while True:
@@ -9598,22 +9636,24 @@ async def _relay_persist(
     conversation_store: ConversationStore | None,
     session_id: str,
     item: NewConversationItem,
-) -> None:
+) -> str | None:
     """
     Persist a single conversation item from the relay.
 
     :param conversation_store: Store instance, or ``None`` to skip.
     :param session_id: Session/conversation identifier.
     :param item: The item to persist.
+    :returns: Its persisted id, or None when persistence was unavailable.
     """
     if conversation_store is None:
-        return
+        return None
     try:
-        await asyncio.to_thread(
+        persisted = await asyncio.to_thread(
             conversation_store.append,
             session_id,
             [item],
         )
+        return persisted[-1].id if persisted else None
     except Exception:  # noqa: BLE001
         _logger.exception(
             "Relay persist failed for session=%s",
@@ -9711,7 +9751,7 @@ async def _flush_relay_text(
     deny_reason: str | None = None,
     evaluate_response_phase: bool = False,
     turn_final: bool = False,
-) -> None:
+) -> str | None:
     """
     Persist buffered assistant text as a message item and clear the buffer.
 
@@ -9777,17 +9817,17 @@ async def _flush_relay_text(
         segment. Empty segments never invoke policies.
     """
     if not text_acc:
-        return
+        return None
     text = "".join(text_acc)
     if not text.strip():
         # Whitespace-only: nothing worth persisting. Drop it so it neither
         # accumulates into the next segment nor replays as an empty bubble.
         text_acc.clear()
         inflight_text.reset_text(session_id)
-        return
+        return None
     if conversation_store is None:
         text_acc.clear()
-        return
+        return None
     if deny_reason is None and evaluate_response_phase:
         deny_reason = await _relay_response_policy_deny_reason(
             conversation_store, session_id, text, turn_final=turn_final
@@ -9834,7 +9874,7 @@ async def _flush_relay_text(
             session_id,
             extra={"session_id": session_id},
         )
-        return
+        return None
     # Confirmed persisted — now safe to clear. Synchronous (no await before
     # the next yield), so no reconnect observes the committed message and a
     # stale replay together.
@@ -9850,6 +9890,8 @@ async def _flush_relay_text(
         item=persisted[0].to_api_dict(),
     )
     session_stream.publish(session_id, done_event.model_dump())
+
+    return persisted[-1].id if persisted else None
 
 
 def _agent_provider_family(agent: Agent) -> str | None:
@@ -11779,8 +11821,13 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
     from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX
 
+    if ROLE_CONTINUATION_SOURCE_LABEL_KEY in labels:
+        raise OmnigentError(
+            "Role continuation requires a validated source", code=ErrorCode.INVALID_INPUT
+        )
     if any(key.startswith(PROFILE_LABEL_PREFIX) for key in labels):
         raise OmnigentError(
             "Sandbox profile labels are server-owned", code=ErrorCode.INVALID_INPUT
@@ -11813,6 +11860,23 @@ def _reject_server_reserved_label_seed(
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+
+    if any(
+        key in labels
+        for key in (
+            PROJECT_IDENTITY_LABEL_KEY,
+            PROJECT_IDENTITY_PENDING_LABEL_KEY,
+            ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        )
+    ):
+        raise OmnigentError(
+            "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
+        )
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:

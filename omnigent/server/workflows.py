@@ -110,6 +110,12 @@ _stores: dict[str, WorkflowStore] = {}
 _stores_lock = threading.Lock()
 
 
+def clear_store_cache(database_uri: str) -> None:
+    """Forget the cached store for a database being closed."""
+    with _stores_lock:
+        _stores.pop(database_uri, None)
+
+
 def open_store(conversation_store: object) -> WorkflowStore | None:
     """Return the workflow store beside the session metadata, or ``None`` without SQL.
 

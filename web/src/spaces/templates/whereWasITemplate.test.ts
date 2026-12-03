@@ -1,5 +1,5 @@
 import { waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   WHERE_WAS_I_GUIDE,
@@ -103,6 +103,7 @@ function startRadar({
   delivery = "sent",
   allowErrors = false,
   listSessions = () => Promise.resolve({ items: [] }),
+  pendingInput = false,
 }: {
   html?: string;
   preview?: boolean;
@@ -114,7 +115,16 @@ function startRadar({
   allowErrors?: boolean;
   /** The viewer's session list, one page per call, as the host answers sessions.v1.list. */
   listSessions?: (params: { limit?: number; after?: string }) => Promise<unknown>;
+  /** Whether the host reports the sessions waiting for the viewer's answer. */
+  pendingInput?: boolean;
 } = {}) {
+  // The SDK's pending-input listeners and the answer UIs the page asked Omnigent to show.
+  const pendingListeners = new Set<(items: unknown[]) => void>();
+  const pendingErrorListeners = new Set<(error: unknown) => void>();
+  const shown: { sessionId: string; anchor: Element }[] = [];
+  const setPendingInput = (items: unknown[]) => {
+    for (const listener of pendingListeners) listener(items);
+  };
   const { listeners, writes, pages, failing, collection } = recordingCollections();
   let actionListener: Listener | null = null;
   const requests: { action: string; params: unknown }[] = [];
@@ -138,7 +148,30 @@ function startRadar({
     can: (requirement: string) => (requirement === "write" ? canWrite : canAct),
     ui: { colorScheme: "light" },
     data: { collection },
-    sessions: { canList: true, list: listSessions },
+    sessions: {
+      canList: true,
+      list: listSessions,
+      ...(pendingInput
+        ? {
+            onPendingInputChange: (
+              listener: (items: unknown[]) => void,
+              onError?: (error: unknown) => void,
+            ) => {
+              pendingListeners.add(listener);
+              if (onError) pendingErrorListeners.add(onError);
+              return () => {
+                pendingListeners.delete(listener);
+                if (onError) pendingErrorListeners.delete(onError);
+              };
+            },
+            showPendingInput: (sessionId: string, options: { anchor: Element }) => {
+              shown.push({ sessionId, anchor: options.anchor });
+              // The answer UI stays open.
+              return new Promise<{ answered: boolean }>(() => {});
+            },
+          }
+        : {}),
+    },
     navigation: {
       openSession: () => Promise.resolve({ opened: true }),
       newAutomation: (params: unknown) => {
@@ -179,6 +212,12 @@ function startRadar({
     reports,
     requests,
     automations,
+    setPendingInput,
+    failPendingInput: (error: unknown) => {
+      for (const onError of pendingErrorListeners) onError(error);
+    },
+    pendingListenerCount: () => pendingListeners.size,
+    shown,
     ready: () => listeners.radar !== undefined,
   };
 }
@@ -1118,10 +1157,198 @@ describe("where was I tasks", () => {
       ],
       nextCursor: null,
     });
-    await waitFor(() => expect(link()?.getAttribute("title")).toBe("Needs your input"));
+    await waitFor(() => expect(link()?.getAttribute("title")).toBe("Awaiting response"));
     expect(link()?.querySelector(".live-dot")?.getAttribute("data-live")).toBe("needs_input");
-    expect(card()?.textContent).toContain("Needs your input");
+    expect(card()?.textContent).toContain("Awaiting response");
     expect(card()?.querySelector(".live-dot")?.getAttribute("data-live")).toBe("needs_input");
+  });
+
+  it("reads from the first page soon after an answer, once for a burst of changes, and polls faster while something waits", async () => {
+    let waiting = true;
+    const asked: { after?: string }[] = [];
+    // Four pages: a poll reads three and stops with a cursor; s1 is on the first.
+    const pages: Record<string, { items: unknown[]; nextCursor: string | null }> = {
+      first: { items: [{ id: "s1", status: "idle", needsInput: true }], nextCursor: "c2" },
+      c2: { items: [{ id: "x2", status: "idle" }], nextCursor: "c3" },
+      c3: { items: [{ id: "x3", status: "idle" }], nextCursor: "c4" },
+      c4: { items: [{ id: "x4", status: "idle" }], nextCursor: null },
+    };
+    const delays: number[] = [];
+    const realSetTimeout = window.setTimeout.bind(window);
+    const timers = vi.spyOn(window, "setTimeout").mockImplementation(((
+      handler: () => void,
+      ms?: number,
+    ) => {
+      if (ms === 3000 || ms === 20000) delays.push(ms);
+      // Keep the long poll timers from firing during the test.
+      return realSetTimeout(handler, ms === 3000 || ms === 20000 ? 60_000 : ms);
+    }) as typeof setTimeout);
+    const { emit, ready, setPendingInput, pendingListenerCount } = startRadar({
+      pendingInput: true,
+      listSessions: (params) => {
+        asked.push(params);
+        const page = pages[params.after ?? "first"];
+        if (!params.after) {
+          return Promise.resolve({
+            ...page,
+            items: [{ id: "s1", status: "idle", needsInput: waiting }],
+          });
+        }
+        return Promise.resolve(page);
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+    const card = () => document.querySelector('.session[data-omnigent-label="Ramp checkout flag"]');
+
+    button("Show live status")?.click();
+    await waitFor(() => expect(asked).toHaveLength(3));
+    await waitFor(() => expect(card()?.textContent).toContain("Awaiting response"));
+    // Something waits, so the next poll comes sooner.
+    await waitFor(() => expect(delays.at(-1)).toBe(3000));
+    await waitFor(() => expect(pendingListenerCount()).toBe(1));
+    setPendingInput([
+      { sessionId: "s1", kind: "question", count: 1, since: 1 },
+      { sessionId: "x2", kind: "permission", count: 1, since: 1 },
+    ]);
+    await waitFor(() => expect(card()?.querySelector("button.answer")).not.toBeNull());
+
+    // Answered: a burst of report changes asks for one read, from the first page (not page c4,
+    // where the last walk stopped), and the card follows that read.
+    waiting = false;
+    const before = asked.length;
+    setPendingInput([{ sessionId: "x2", kind: "permission", count: 1, since: 1 }]);
+    setPendingInput([]);
+    await waitFor(() => expect(card()?.textContent).not.toContain("Awaiting response"));
+    const fresh = asked.slice(before);
+    expect(fresh[0]).toEqual({ limit: 100 });
+    expect(fresh.filter((params) => !params.after)).toHaveLength(1);
+    // Nothing waits now: back to the usual pace.
+    await waitFor(() => expect(delays.at(-1)).toBe(20000));
+    timers.mockRestore();
+  });
+
+  it.each(["resolves", "fails"])(
+    "keeps reading when live status is turned off and on while a read is out, and it %s",
+    async (outcome) => {
+      let settleFirst: (ok: boolean) => void = () => undefined;
+      let calls = 0;
+      const { emit, ready } = startRadar({
+        listSessions: () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Promise((resolve, reject) => {
+              settleFirst = (ok) =>
+                ok ? resolve({ items: [] }) : reject({ code: "UNAVAILABLE", message: "blip" });
+            });
+          }
+          return Promise.resolve({ items: [{ id: "s1", status: "idle", needsInput: true }] });
+        },
+      });
+      await waitFor(() => expect(ready()).toBe(true));
+      emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+      await waitFor(() => expect(button("Show live status")).toBeDefined());
+      const card = () =>
+        document.querySelector('.session[data-omnigent-label="Ramp checkout flag"]');
+
+      button("Show live status")?.click();
+      await waitFor(() => expect(calls).toBe(1));
+      button("Live status on")?.click();
+      await waitFor(() => expect(button("Show live status")).toBeDefined());
+      button("Show live status")?.click();
+      await waitFor(() => expect(button("Live status on")).toBeDefined());
+      // The old read settles: the live status turned on again reads for itself.
+      settleFirst(outcome === "resolves");
+
+      await waitFor(() => expect(calls).toBe(2));
+      await waitFor(() => expect(card()?.textContent).toContain("Awaiting response"));
+      expect(button("Live status on")).toBeDefined();
+    },
+  );
+
+  it("takes Answer from Omnigent's report and the status from the space's own polls", async () => {
+    let waiting = true;
+    const { emit, ready, setPendingInput, pendingListenerCount, shown } = startRadar({
+      pendingInput: true,
+      listSessions: () =>
+        Promise.resolve({ items: [{ id: "s1", status: "idle", needsInput: waiting }] }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+    const card = () => document.querySelector('.session[data-omnigent-label="Ramp checkout flag"]');
+    expect(card()?.querySelector("button.answer")).toBeNull();
+
+    button("Show live status")?.click();
+    await waitFor(() => expect(pendingListenerCount()).toBe(1));
+    await waitFor(() => expect(card()?.textContent).toContain("Awaiting response"));
+    // Only once Omnigent reports it can it show the session's answer UI.
+    expect(card()?.querySelector("button.answer")).toBeNull();
+    setPendingInput([{ sessionId: "s1", kind: "question", count: 1, since: 1 }]);
+    await waitFor(() => expect(card()?.querySelector("button.answer")).not.toBeNull());
+    const answer = card()?.querySelector("button.answer") as HTMLButtonElement;
+    expect(answer.textContent).toBe("Answer");
+    answer.click();
+    expect(shown).toEqual([{ sessionId: "s1", anchor: answer }]);
+
+    // Omnigent's report drops it: Answer goes, and the status stays the poll's.
+    waiting = false;
+    setPendingInput([]);
+    await waitFor(() => expect(card()?.querySelector("button.answer")).toBeNull());
+    expect(card()?.textContent).toContain("Awaiting response");
+
+    // Turning live status off stops listening.
+    button("Live status on")?.click();
+    await waitFor(() => expect(pendingListenerCount()).toBe(0));
+  });
+
+  it("removes a listener whose start failed when live status is turned off, so retries don't pile up", async () => {
+    const { emit, ready, failPendingInput, pendingListenerCount } = startRadar({
+      pendingInput: true,
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+
+    const failOnceAndTurnOff = async () => {
+      button("Show live status")?.click();
+      await waitFor(() => expect(pendingListenerCount()).toBe(1));
+      failPendingInput({ code: "PERMISSION_DENIED", message: "denied" });
+      button("Live status on")?.click();
+      await waitFor(() => expect(pendingListenerCount()).toBe(0));
+    };
+    await failOnceAndTurnOff();
+    await failOnceAndTurnOff();
+  });
+
+  it("keeps a waiting session the poll found even when Omnigent's report leaves it out", async () => {
+    // Omnigent reports only the sessions it has loaded; the poll reads further.
+    const { emit, ready, setPendingInput, pendingListenerCount } = startRadar({
+      pendingInput: true,
+      listSessions: () =>
+        Promise.resolve({
+          items: [
+            { id: "s1", status: "idle", needsInput: true },
+            { id: "s2", status: "idle", needsInput: true },
+          ],
+        }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    const quiet = { id: "s2", title: "Ramp notes", task: "rollout", status: "idle" };
+    emit("radar", [
+      { id: "current", version: "v1", value: { ...RADAR, sessions: [...RADAR.sessions, quiet] } },
+    ]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+    const link = () => document.querySelector('.session-link[data-omnigent-label="Ramp notes"]');
+    const card = () => document.querySelector('.session[data-omnigent-label="Ramp checkout flag"]');
+
+    button("Show live status")?.click();
+    await waitFor(() => expect(pendingListenerCount()).toBe(1));
+    setPendingInput([{ sessionId: "s1", kind: "permission", count: 1, since: 1 }]);
+
+    await waitFor(() => expect(card()?.querySelector("button.answer")).not.toBeNull());
+    await waitFor(() => expect(link()?.getAttribute("title")).toBe("Awaiting response"));
   });
 
   it("names where a next step sits on its task's track", async () => {

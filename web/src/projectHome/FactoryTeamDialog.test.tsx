@@ -1,0 +1,1733 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { ProjectHomePage } from "@/pages/ProjectHomePage";
+import {
+  APPROVAL_SKIPPING_MODES,
+  OWNER_ONLY_OVERRIDE_KEYS,
+  identityPermissionModes,
+  IdentitySessionSettings,
+} from "./FactoryIdentitySettings";
+import { useFactoryProject } from "./useFactoryProject";
+import { FactoryOptInField } from "./FactoryOptInField";
+import { SETTINGS_NOTE, SNAPSHOT_NOTE, teamAccess } from "./FactoryTeamDialog";
+
+vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: vi.fn() }));
+vi.mock("@/shell/NewChatDialog", () => ({ NewChatLandingScreen: () => null }));
+vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
+  ProjectKanbanBoard: () => <p data-testid="sessions-board">Sessions</p>,
+}));
+// The owner's agent picker; a Manager's dialog must never ask for it.
+const agentsMock = vi.hoisted(() => vi.fn());
+vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: agentsMock }));
+const AGENTS = [
+  {
+    id: "ag_claude",
+    name: "claude-native-ui",
+    display_name: "Claude Code",
+    harness: "claude-native",
+  },
+  { id: "ag_codex", name: "codex-native-ui", display_name: "Codex", harness: "codex-native" },
+  { id: "ag_cursor", name: "cursor-native-ui", display_name: "Cursor", harness: "cursor-native" },
+  { id: "ag_devin", name: "devin-native-ui", display_name: "Devin", harness: "devin-native" },
+].map((agent) => ({ description: null, skills: [], ...agent }));
+
+const PROJECT_ID = "0123456789abcdef0123456789abcdef";
+const REVIEWER_ID = "11111111111111111111111111111111";
+const DESIGNER_ID = "22222222222222222222222222222222";
+const LIVE_SESSION = "conv_live";
+const NEW_SESSION = "conv_new";
+const PROJECT = `/v1/projects/${PROJECT_ID}`;
+// Every Factory route a project home could call; none may be called while it's off.
+const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/identities\b/;
+const VIEWER = 1;
+const EDITOR = 2;
+const MANAGER = 3;
+const OWNER = 4;
+
+interface Recorded {
+  method: string;
+  path: string;
+  body: string | undefined;
+}
+
+type Reply = [status: number, body: unknown];
+
+function identity(overrides: Record<string, unknown>) {
+  return {
+    object: "project.identity",
+    project_id: PROJECT_ID,
+    is_lead: false,
+    instructions: "",
+    session_overrides: {},
+    agent_id: null,
+    active_session_id: null,
+    created_by_session_id: null,
+    created_at: 1_700_000_000,
+    updated_at: null,
+    router: false,
+    reviewer: false,
+    retired: null,
+    ...overrides,
+  };
+}
+
+const LEAD = identity({
+  id: "orchestrator",
+  name: "Lead",
+  is_lead: true,
+  router: true,
+  instructions: "Batch reviews into one summary.",
+});
+const REVIEWER = identity({ id: REVIEWER_ID, name: "Reviewer", reviewer: true });
+const DESIGNER = identity({
+  id: DESIGNER_ID,
+  name: "Designer",
+  instructions: "Own the layouts.",
+});
+
+/**
+ * A server for one Factory project named Payments: the caller's own when `owned`,
+ * else shared with them at `level`. `override` answers a request first.
+ */
+function serve({
+  owned,
+  optedIn = true,
+  level = OWNER,
+  identities = [LEAD, REVIEWER, DESIGNER],
+  override,
+  projectConfig = {},
+}: {
+  owned: boolean;
+  projectConfig?: Record<string, unknown>;
+  optedIn?: boolean;
+  level?: number;
+  identities?: unknown[];
+  override?: (
+    method: string,
+    path: string,
+    body: unknown,
+  ) => Reply | undefined | Promise<Reply | undefined>;
+}): Recorded[] {
+  const recorded: Recorded[] = [];
+  let storedIdentities = identities;
+  let enabled = optedIn;
+  let routerId =
+    (identities as { id: string; router?: boolean }[]).find((role) => role.router)?.id ?? null;
+  let reviewerId =
+    (identities as { id: string; reviewer?: boolean }[]).find((role) => role.reviewer)?.id ?? null;
+  const settings = {
+    project_id: PROJECT_ID,
+    enabled: true,
+    mandate: "Keep payments safe.",
+    stages: { stages: [{ id: "open", name: "Open" }], initial_stage_id: "open" },
+    permission_level: owned ? MANAGER : level,
+  };
+  const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+  async function answer(method: string, path: string, body: unknown): Promise<Reply> {
+    const fromOverride = await override?.(method, path, body);
+    if (fromOverride) return fromOverride;
+    if (path === "/v1/sessions/projects") {
+      return [200, owned ? [{ id: PROJECT_ID, name: "Payments" }] : []];
+    }
+    if (path === "/v1/factory/shared-projects") {
+      const shared = { id: PROJECT_ID, name: "Payments", shared: true, permission_level: level };
+      return [200, list(owned ? [] : [shared])];
+    }
+    if (path === PROJECT) {
+      return [
+        200,
+        {
+          id: PROJECT_ID,
+          name: "Payments",
+          config: { factory: { enabled: optedIn }, ...projectConfig },
+        },
+      ];
+    }
+    if (path === `${PROJECT}/factory`) {
+      if (method === "PUT") enabled = (body as { enabled: boolean }).enabled;
+      return method === "PUT" || enabled
+        ? [200, { ...settings, enabled }]
+        : [404, { error: { code: "not_found", message: "Off" } }];
+    }
+    if (path === `${PROJECT}/factory/router` || path === `${PROJECT}/factory/reviewer`) {
+      const selected = (body as { identity_id: string | null }).identity_id;
+      if (path.endsWith("/router")) routerId = selected ?? "orchestrator";
+      else reviewerId = selected;
+      storedIdentities = (storedIdentities as { id: string }[]).map((role) => ({
+        ...role,
+        router: role.id === routerId,
+        reviewer: role.id === reviewerId,
+      }));
+      return [200, { identity_id: path.endsWith("/router") ? routerId : reviewerId }];
+    }
+    if (path === `${PROJECT}/factory/settings` && method === "PATCH") {
+      return [200, { ...settings, ...(body as object) }];
+    }
+    if (path.startsWith(`${PROJECT}/tickets`) || path === `${PROJECT}/read-state`) {
+      return [200, path.endsWith("/summary") ? { stages: [] } : list([])];
+    }
+    if (path === `${PROJECT}/identities` && method === "POST") {
+      const created = identity({ id: "33333333333333333333333333333333", ...(body as object) });
+      storedIdentities = [...storedIdentities, created];
+      return [201, created];
+    }
+    if (path === `${PROJECT}/identities` && method === "GET") {
+      return [
+        200,
+        {
+          ...list(storedIdentities),
+          router_identity_id: routerId,
+          reviewer_identity_id: reviewerId,
+        },
+      ];
+    }
+    const match = new RegExp(`^${PROJECT}/identities/([^/]+)(/.*)?$`).exec(path);
+    if (match) {
+      const [, id, rest = ""] = match;
+      const found = (storedIdentities as { id: string }[]).find((item) => item.id === id) ?? {};
+      if (rest === "/session") {
+        return [200, { identity_id: id, session_id: NEW_SESSION, created: true }];
+      }
+      if (rest === "" && method === "DELETE") {
+        storedIdentities = (storedIdentities as { id: string }[]).filter((item) => item.id !== id);
+        return [200, { id, deleted: true }];
+      }
+      if ((rest === "" && method === "PATCH") || rest === "/retire" || rest === "/restore") {
+        let next = { ...found, ...(body as object) };
+        if (rest === "/retire")
+          next = {
+            ...found,
+            retired: { retired_at: 1, reason: (body as { reason: string }).reason },
+          };
+        if (rest === "/restore") next = { ...found, retired: null };
+        storedIdentities = (storedIdentities as { id: string }[]).map((item) =>
+          item.id === id ? next : item,
+        );
+        return [200, next];
+      }
+    }
+    return [404, { error: { code: "not_found", message: "Not found." } }];
+  }
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const raw = typeof init?.body === "string" ? init.body : undefined;
+      recorded.push({ method, path: `${url.pathname}${url.search}`, body: raw });
+      const [status, reply] = await answer(
+        method,
+        url.pathname,
+        raw === undefined ? undefined : JSON.parse(raw),
+      );
+      return new Response(JSON.stringify(reply), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    }),
+  );
+  return recorded;
+}
+
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{location.pathname}</output>;
+}
+
+function renderHome(factory = true, showSettings = false, factoryAvailable = factory) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          factory_available: factoryAvailable,
+          features: { factory },
+        }}
+      >
+        <MemoryRouter initialEntries={["/projects/Payments"]}>
+          <Routes>
+            <Route
+              path="/projects/:projectName"
+              element={
+                <>
+                  <ProjectHomePage />
+                  {showSettings && <FactoryOptInField projectId={PROJECT_ID} />}
+                </>
+              }
+            />
+            <Route path="/c/:sessionId" element={<p>Session page</p>} />
+          </Routes>
+          <LocationProbe />
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
+  );
+  return client;
+}
+
+function renderSettings(agentId: string, overrides: Record<string, unknown>) {
+  return render(
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      <IdentitySessionSettings
+        projectId={PROJECT_ID}
+        agentId={agentId}
+        overrides={overrides}
+        onChange={vi.fn()}
+        onAgentChange={vi.fn()}
+        agentSelectionSupported
+        owner
+        canEdit
+      />
+    </QueryClientProvider>,
+  ).container;
+}
+
+function renderOptIn(factory: boolean) {
+  return render(
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory } }}
+      >
+        <FactoryOptInField projectId={PROJECT_ID} />
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
+  );
+}
+
+async function openTeam() {
+  fireEvent.click(await screen.findByRole("button", { name: "Team" }));
+  const dialog = await screen.findByTestId("factory-team-dialog");
+  await within(dialog).findByRole("navigation", { name: "Team" });
+  return dialog;
+}
+
+function pick(dialog: HTMLElement, name: string) {
+  fireEvent.click(within(within(dialog).getByRole("navigation")).getByRole("button", { name }));
+}
+
+const writes = (recorded: Recorded[]) => recorded.filter((call) => call.method !== "GET");
+
+beforeEach(() => {
+  agentsMock.mockReset();
+  agentsMock.mockReturnValue({ data: AGENTS, isSuccess: true, isPlaceholderData: false });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+async function pickOption(dialog: HTMLElement, label: string, option: string) {
+  fireEvent.pointerDown(within(dialog).getByRole("combobox", { name: label }), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  fireEvent.click(await screen.findByRole("option", { name: option }));
+}
+
+async function optionsOf(dialog: HTMLElement, label: string): Promise<string[]> {
+  fireEvent.pointerDown(within(dialog).getByRole("combobox", { name: label }), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  const options = (await screen.findAllByRole("option")).map((option) => option.textContent);
+  fireEvent.keyDown(screen.getAllByRole("option")[0], { key: "Escape" });
+  return options;
+}
+
+/** A role the owner gave its own agent and placement. */
+const PLACED = {
+  ...DESIGNER,
+  agent_id: "ag_codex",
+  session_overrides: {
+    permission_mode: "approve-for-me",
+    workspace: "/work/design",
+    model: "gpt-5",
+  },
+};
+
+describe("a role's session settings", () => {
+  it("keeps ownership separate from a management-or-higher permission level", () => {
+    expect(teamAccess(false, OWNER)).toEqual({ owner: false, canManage: true });
+    expect(teamAccess(false, EDITOR)).toEqual({ owner: false, canManage: false });
+  });
+
+  it("never offers a mode that skips approval, for any harness", () => {
+    for (const harness of [
+      "claude-native",
+      "codex-native",
+      "cursor-native",
+      "devin-native",
+      "native-claude",
+    ]) {
+      const offered = identityPermissionModes(harness).map((mode) => mode.value);
+      expect(offered.length).toBeGreaterThan(0);
+      expect(offered.filter((mode) => APPROVAL_SKIPPING_MODES.has(mode))).toEqual([]);
+    }
+    expect(identityPermissionModes("claude-native").map((mode) => mode.label)).toEqual([
+      "Manual",
+      "Plan",
+      "Accept edits",
+      "Auto",
+    ]);
+    expect(identityPermissionModes("cursor-native").map((mode) => mode.value)).toEqual([
+      "ask",
+      "plan",
+      "auto-review",
+    ]);
+    expect(identityPermissionModes("devin-native").map((mode) => mode.value)).toEqual([
+      "accept-edits",
+      "smart",
+    ]);
+    expect(identityPermissionModes("antigravity-native")).toEqual([]);
+    expect(identityPermissionModes("claude-sdk")).toEqual([]);
+    expect(identityPermissionModes(null)).toEqual([]);
+  });
+
+  it.each(["modern", "legacy", "redacted"])(
+    "keeps owner settings unchanged on a Manager save (response: %s)",
+    async (representation) => {
+      const legacyAgent = representation === "legacy";
+      const redacted = representation === "redacted";
+      const role = {
+        ...PLACED,
+        agent_id: redacted ? undefined : PLACED.agent_id,
+        ...(redacted && { owner_set: ["agent_id", "permission_mode", "workspace"] }),
+        session_overrides: {
+          ...(redacted ? { model: "gpt-5" } : PLACED.session_overrides),
+          ...(legacyAgent ? { agent_id: PLACED.agent_id } : {}),
+        },
+      };
+      const recorded = serve({ owned: false, level: MANAGER, identities: [LEAD, role] });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      expect(
+        recorded.find(
+          (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
+        )?.path,
+      ).toContain("redact_owner_settings=true");
+      expect(
+        within(dialog).getByText("Set by owner: Agent, Permission mode, Workspace."),
+      ).toBeInTheDocument();
+      expect(dialog).not.toHaveTextContent("ag_codex");
+
+      expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveValue("gpt-5");
+      for (const label of ["Agent", "Permission mode"]) {
+        expect(within(dialog).queryByRole("combobox", { name: label })).toBeNull();
+      }
+      for (const key of OWNER_ONLY_OVERRIDE_KEYS) {
+        expect(dialog).not.toHaveTextContent(key);
+      }
+      expect(dialog).not.toHaveTextContent("/work/design");
+      expect(agentsMock).not.toHaveBeenCalled();
+
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+        target: { value: "gpt-5.1" },
+      });
+      await pickOption(dialog, "Cost control", "Off");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      expect(await within(dialog).findByText(SETTINGS_NOTE)).toBeInTheDocument();
+      const [patch] = writes(recorded);
+      expect(patch.path).toBe(`${PROJECT}/identities/${DESIGNER_ID}?redact_owner_settings=true`);
+      expect(JSON.parse(patch.body!)).toEqual({
+        session_overrides: {
+          ...(!redacted && { permission_mode: "approve-for-me", workspace: "/work/design" }),
+          model: "gpt-5.1",
+          cost_control: "off",
+        },
+      });
+    },
+  );
+
+  it.each([true, false])(
+    "preserves legacy-only agents and gates unsupported controls (owner: %s)",
+    async (owned) => {
+      const legacy = [
+        LEAD,
+        { ...DESIGNER, session_overrides: { agent_id: "ag_claude", model: "old-model" } },
+      ].map(({ agent_id: _agent, reviewer: _reviewer, ...role }) => role);
+      const recorded = serve({
+        owned,
+        level: MANAGER,
+        identities: legacy,
+        override: (method, path) =>
+          method === "GET" && path === `${PROJECT}/identities`
+            ? [
+                200,
+                {
+                  object: "list",
+                  data: legacy,
+                  next_cursor: null,
+                  router_identity_id: "orchestrator",
+                },
+              ]
+            : undefined,
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      expect(within(dialog).queryByRole("combobox", { name: "Reviews changes" })).toBeNull();
+      if (owned) expect(within(dialog).getByRole("combobox", { name: "Agent" })).toBeDisabled();
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+        target: { value: "new-model" },
+      });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+      expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+        session_overrides: { agent_id: "ag_claude", model: "new-model" },
+      });
+      if (owned) {
+        pick(dialog, "New role");
+        expect(within(dialog).getByRole("combobox", { name: "Agent" })).toBeDisabled();
+      }
+    },
+  );
+
+  it("treats a modern null agent as authoritative over a nested legacy alias", async () => {
+    const recorded = serve({
+      owned: true,
+      identities: [
+        LEAD,
+        { ...DESIGNER, agent_id: null, session_overrides: { agent_id: "ag_claude" } },
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "Start session" })).not.toBeDisabled();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+      target: { value: "new-model" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      session_overrides: { model: "new-model" },
+    });
+  });
+
+  it("offers the owner only their agent's modes that keep approval, Auto the most hands-off", async () => {
+    const recorded = serve({ owned: true, identities: [LEAD, PLACED] });
+    renderHome();
+    const dialog = await openTeam();
+
+    // The Lead runs the project's default agent, which the project doesn't set here.
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+
+    pick(dialog, "Designer");
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "Project / agent default",
+      "Read Only",
+      "Ask for approval",
+      "Approve for me",
+    ]);
+    expect(within(dialog).getByText(/workspace: "\/work\/design"/)).toBeInTheDocument();
+
+    // Moving to Claude Code drops the Codex mode, and its list ends at Auto.
+    await pickOption(dialog, "Agent", "Claude Code");
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toHaveTextContent(
+      "Project / agent default",
+    );
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "Project / agent default",
+      "Manual",
+      "Plan",
+      "Accept edits",
+      "Auto",
+    ]);
+    await pickOption(dialog, "Permission mode", "Auto");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      agent_id: "ag_claude",
+      session_overrides: { permission_mode: "auto", model: "gpt-5" },
+    });
+    await waitFor(() =>
+      expect(within(dialog).getByRole("combobox", { name: "Agent" })).toBeEnabled(),
+    );
+    await pickOption(dialog, "Agent", "Project default");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+    expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({ agent_id: null });
+  });
+
+  it("never offers a stored mode that skips approval, even one an older server kept", async () => {
+    const stored = { permission_mode: "bypassPermissions" };
+    const recorded = serve({
+      owned: true,
+      identities: [LEAD, { ...DESIGNER, agent_id: "ag_claude", session_overrides: stored }],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "Project / agent default",
+      "Manual",
+      "Plan",
+      "Accept edits",
+      "Auto",
+    ]);
+    const model = within(dialog).getByRole("textbox", { name: "Model" });
+    fireEvent.change(model, { target: { value: " model name " } });
+    expect(model).toHaveValue(" model name ");
+    fireEvent.blur(model);
+    expect(model).toHaveValue("model name");
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(writes(recorded)).toHaveLength(0);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove permission_mode" }));
+    fireEvent.change(model, { target: { value: " keyboard submission " } });
+    fireEvent.submit(within(dialog).getByRole("button", { name: "Save" }).closest("form")!);
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      session_overrides: { model: "keyboard submission" },
+    });
+  });
+
+  it("lets Managers save instructions but requires owner repair before changing an unsafe overlay", async () => {
+    const recorded = serve({
+      owned: false,
+      level: MANAGER,
+      identities: [
+        LEAD,
+        { ...DESIGNER, session_overrides: { permission_mode: "bypassPermissions" } },
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(
+      within(dialog).getByText(/Ask the project owner to choose a supported permission mode/),
+    ).toBeInTheDocument();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Updated instructions" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({ instructions: "Updated instructions" });
+    await within(dialog).findByTestId("factory-team-saved");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
+      target: { value: "high" },
+    });
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(writes(recorded)).toHaveLength(1);
+  });
+
+  it("uses the inherited project harness for modes even when the role chooses another agent", async () => {
+    serve({
+      owned: true,
+      projectConfig: { harness: "codex-native" },
+    });
+    const dialog = renderSettings("ag_claude", {});
+    await waitFor(() =>
+      expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).not.toBeDisabled(),
+    );
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "Project / agent default",
+      "Read Only",
+      "Ask for approval",
+      "Approve for me",
+    ]);
+  });
+
+  it.each([
+    ["Cursor", "ag_cursor", "ask"],
+    ["Devin", "ag_devin", "accept-edits"],
+  ])("chooses a safe explicit mode when switching to %s", async (label, agentId, mode) => {
+    const recorded = serve({ owned: true });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    await pickOption(dialog, "Agent", label);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      agent_id: agentId,
+      session_overrides: { permission_mode: mode },
+    });
+  });
+
+  it("keeps session settings read-only while discovery is incomplete", async () => {
+    agentsMock.mockReturnValue({ data: AGENTS, isSuccess: true, isPlaceholderData: true });
+    serve({ owned: true });
+    const dialog = renderSettings(PLACED.agent_id, PLACED.session_overrides);
+    expect(within(dialog).getByRole("combobox", { name: "Agent" })).toBeDisabled();
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+  });
+
+  it("displays a stored Codex default as approve for me without rewriting it", async () => {
+    const recorded = serve({
+      owned: true,
+      identities: [
+        LEAD,
+        {
+          ...PLACED,
+          session_overrides: { ...PLACED.session_overrides, permission_mode: "default" },
+        },
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    await waitFor(() =>
+      expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).not.toBeDisabled(),
+    );
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toHaveTextContent(
+      "Approve for me",
+    );
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+      target: { value: "other-model" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!).session_overrides.permission_mode).toBe("default");
+  });
+
+  it.each([
+    { label: "empty", effort: "" },
+    { label: "permitted", effort: "high" },
+  ])("creates a Manager's role with $label overrides", async ({ effort }) => {
+    const recorded = serve({ owned: false, level: MANAGER });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "New role");
+    expect(within(dialog).queryByRole("combobox", { name: "Permission mode" })).toBeNull();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "  PM " },
+    });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
+      target: { value: effort },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(writes(recorded)[0].path).toBe(`${PROJECT}/identities?redact_owner_settings=true`);
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      name: "PM",
+      instructions: "",
+      ...(effort && { session_overrides: { effort } }),
+    });
+    expect(await within(dialog).findByRole("button", { name: "Save" })).toBeDisabled();
+    expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("PM");
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("the Factory Team", () => {
+  it("doesn't show Team or request identities when the server reports Factory off", async () => {
+    const recorded = serve({
+      owned: true,
+      optedIn: false,
+      projectConfig: { factory: { enabled: true } },
+    });
+    renderHome();
+    expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(recorded.some((call) => call.path === `${PROJECT}/factory`)).toBe(true),
+    );
+    expect(screen.queryByRole("button", { name: "Team" })).not.toBeInTheDocument();
+    expect(recorded.filter((call) => /\/identities/.test(call.path))).toEqual([]);
+  });
+
+  it.each([
+    { label: "Viewer", level: VIEWER },
+    { label: "Editor", level: EDITOR },
+  ])("is read-only for a $label", async ({ level }) => {
+    const recorded = serve({ owned: false, level, identities: [LEAD, REVIEWER, PLACED] });
+    renderHome();
+    const dialog = await openTeam();
+
+    pick(dialog, "Mandate");
+    expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toHaveAttribute("readonly");
+    expect(within(dialog).queryByRole("button", { name: "Save mandate" })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: /New role/ })).toBeNull();
+
+    for (const name of ["Lead", "Reviewer", "Designer"]) {
+      pick(dialog, name);
+      expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveAttribute(
+        "readonly",
+      );
+      for (const action of [/^Save$/, /session/, /Retire/, /Delete/, /Restore/]) {
+        expect(within(dialog).queryByRole("button", { name: action })).toBeNull();
+      }
+    }
+    expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
+    expect(within(dialog).getByRole("combobox", { name: "Cost control" })).toBeDisabled();
+    expect(within(dialog).queryByRole("combobox", { name: "Permission mode" })).toBeNull();
+    expect(dialog).not.toHaveTextContent("/work/design");
+    expect(within(dialog).queryByRole("combobox", { name: "Agent" })).toBeNull();
+    expect(writes(recorded)).toEqual([]);
+  });
+
+  it("lets a Manager edit protected roles while owner settings stay hidden", async () => {
+    const recorded = serve({ owned: false, level: MANAGER });
+    renderHome();
+    const dialog = await openTeam();
+
+    for (const name of ["Lead", "Reviewer"]) {
+      pick(dialog, name);
+      expect(within(dialog).getByRole("textbox", { name: "Instructions" })).not.toHaveAttribute(
+        "readonly",
+      );
+      expect(within(dialog).getByRole("button", { name: /^Save$/ })).toBeInTheDocument();
+    }
+    pick(dialog, "Designer");
+    expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Delete…" })).toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: /session/ })).toBeNull();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Own the layouts and the copy." },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(await within(dialog).findByText(SNAPSHOT_NOTE)).toBeInTheDocument();
+
+    expect(writes(recorded)).toEqual([
+      {
+        method: "PATCH",
+        path: `${PROJECT}/identities/${DESIGNER_ID}?redact_owner_settings=true`,
+        body: JSON.stringify({ instructions: "Own the layouts and the copy." }),
+      },
+    ]);
+  });
+
+  it("requires saving role edits before a session can be launched", async () => {
+    const recorded = serve({ owned: true });
+    renderHome();
+    const dialog = await openTeam();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "New instructions" },
+    });
+    const start = within(dialog).getByRole("button", { name: "Start session" });
+    expect(start).toBeDisabled();
+    fireEvent.click(start);
+    expect(writes(recorded)).toEqual([]);
+  });
+
+  it("retries an initial team load failure", async () => {
+    let failed = true;
+    serve({
+      owned: true,
+      override: (method, path) =>
+        failed && method === "GET" && path === `${PROJECT}/identities`
+          ? [503, { error: { message: "Temporary failure" } }]
+          : undefined,
+    });
+    renderHome();
+    fireEvent.click(await screen.findByRole("button", { name: "Team" }));
+    const dialog = await screen.findByTestId("factory-team-dialog");
+    await within(dialog).findByText("Couldn’t load this project’s team.");
+    expect(within(dialog).queryByRole("navigation", { name: "Team" })).toBeNull();
+    failed = false;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
+    await within(dialog).findByRole("navigation", { name: "Team" });
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps a newly created role available when refreshing the team fails", async () => {
+    let created = false;
+    serve({
+      owned: true,
+      override: (method, path) => {
+        if (method === "POST" && path === `${PROJECT}/identities`) created = true;
+        return created && method === "GET" && path === `${PROJECT}/identities`
+          ? [503, { error: { message: "Temporary failure" } }]
+          : undefined;
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "New role");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "Operator" },
+    });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Handle requests" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
+    await within(dialog).findByText(/Couldn't refresh the team/);
+    expect(await within(dialog).findByRole("button", { name: "Save" })).toBeDisabled();
+    expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("Operator");
+    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue(
+      "Handle requests",
+    );
+    expect(within(dialog).getByRole("button", { name: "Start session" })).toBeEnabled();
+    expect(
+      within(within(dialog).getByRole("navigation")).getByRole("button", { name: "Operator" }),
+    ).toBeInTheDocument();
+  });
+
+  it("uses a successful save response even if refreshing the team then fails", async () => {
+    let saved = false;
+    serve({
+      owned: true,
+      override: (method, path, body) => {
+        if (method === "PATCH" && path === `${PROJECT}/identities/orchestrator`) {
+          saved = true;
+          return [200, { ...LEAD, ...(body as object) }];
+        }
+        return saved && method === "GET" && path === `${PROJECT}/identities`
+          ? [503, { error: { message: "Temporary failure" } }]
+          : undefined;
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Saved instructions" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await within(dialog).findByText(/Couldn't refresh the team/);
+    expect(within(dialog).getByRole("button", { name: "Start session" })).not.toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue(
+      "Saved instructions",
+    );
+  });
+
+  it("refreshes untouched fields while preserving only locally edited overlay keys", async () => {
+    let latest = {
+      ...PLACED,
+      name: "Designer",
+      instructions: "Original",
+      session_overrides: { ...PLACED.session_overrides, effort: "low" },
+    };
+    const recorded = serve({
+      owned: false,
+      level: MANAGER,
+      override: (method, path) =>
+        method === "GET" && path === `${PROJECT}/identities`
+          ? [
+              200,
+              {
+                object: "list",
+                data: [LEAD, latest],
+                next_cursor: null,
+                reviewer_identity_id: null,
+              },
+            ]
+          : undefined,
+    });
+    const client = renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "Designer " },
+    });
+    latest = { ...latest, name: "Updated designer", instructions: "First remote change" };
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID, "identities"] });
+    });
+    await waitFor(() =>
+      expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue(
+        "First remote change",
+      ),
+    );
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("Updated designer");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+      target: { value: " local-model " },
+    });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "Local designer" },
+    });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Local instructions" },
+    });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
+      target: { value: "" },
+    });
+    latest = {
+      ...latest,
+      name: "Remote designer",
+      instructions: "Second remote change",
+      session_overrides: { ...latest.session_overrides, workspace: "/work/new" },
+    };
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID, "identities"] });
+    });
+    await within(within(dialog).getByRole("navigation")).findByRole("button", {
+      name: "Remote designer",
+    });
+    expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("Local designer");
+    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue(
+      "Local instructions",
+    );
+    expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue("");
+    expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveValue(" local-model ");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      name: "Local designer",
+      instructions: "Local instructions",
+      session_overrides: {
+        ...PLACED.session_overrides,
+        workspace: "/work/new",
+        model: "local-model",
+      },
+    });
+  });
+
+  it.each(["role", "mandate", "create"])(
+    "locks %s fields through mutation settlement",
+    async (kind) => {
+      let finishWrite = () => {};
+      let finishRefresh = () => {};
+      const pendingWrite = new Promise<void>((resolve) => {
+        finishWrite = resolve;
+      });
+      const pendingRefresh = new Promise<void>((resolve) => {
+        finishRefresh = resolve;
+      });
+      let written = false;
+      let refreshing = false;
+      const recorded = serve({
+        owned: true,
+        override: async (method, path) => {
+          if (method === "PATCH" || (method === "POST" && path === `${PROJECT}/identities`)) {
+            await pendingWrite;
+            written = true;
+          }
+          if (written && method === "GET" && path === `${PROJECT}/identities`) {
+            refreshing = true;
+            await pendingRefresh;
+            if (kind === "role") return [503, { error: { message: "Team unavailable" } }];
+          }
+          return undefined;
+        },
+      });
+      renderHome();
+      const dialog = await openTeam();
+      if (kind === "mandate") pick(dialog, "Mandate");
+      if (kind === "role") {
+        pick(dialog, "Designer");
+        fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
+      }
+      if (kind === "create") {
+        pick(dialog, "New role");
+        fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+          target: { value: "Operator" },
+        });
+      }
+      const fieldName = kind === "mandate" ? "Mandate" : "Instructions";
+      const field = () => within(dialog).getByRole("textbox", { name: fieldName });
+      fireEvent.change(field(), { target: { value: "Submitted value" } });
+      const action = kind === "mandate" ? "Save mandate" : kind === "create" ? "Add role" : "Save";
+      fireEvent.click(within(dialog).getByRole("button", { name: action }));
+      await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+      expect(field()).toHaveAttribute("readonly");
+      if (kind === "mandate") {
+        pick(dialog, "Designer");
+        pick(dialog, "Mandate");
+        expect(field()).toHaveAttribute("readonly");
+        expect(within(field().closest("form")!).getByRole("button")).toBeDisabled();
+        fireEvent.submit(field().closest("form")!);
+        expect(writes(recorded)).toHaveLength(1);
+      }
+      if (kind === "role") {
+        expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeDisabled();
+        expect(within(dialog).getByRole("button", { name: "Delete Designer" })).toBeDisabled();
+        expect(within(dialog).getByRole("button", { name: "Start session" })).toBeDisabled();
+      }
+      if (kind !== "mandate")
+        expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
+      if (kind === "create")
+        expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveAttribute("readonly");
+      await act(async () => finishWrite());
+      if (kind !== "mandate") {
+        await waitFor(() => expect(refreshing).toBe(true));
+        expect(field()).toHaveAttribute("readonly");
+        if (kind === "role") {
+          expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeDisabled();
+          expect(within(dialog).getByRole("button", { name: "Delete Designer" })).toBeDisabled();
+          expect(within(dialog).getByRole("button", { name: "Start session" })).toBeDisabled();
+        }
+        expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
+        if (kind === "create")
+          expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveAttribute("readonly");
+        await act(async () => finishRefresh());
+      }
+      await waitFor(() => expect(field()).not.toHaveAttribute("readonly"));
+      expect(field()).toHaveValue("Submitted value");
+      if (kind === "create") {
+        expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("Operator");
+        expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+      } else if (kind === "mandate") {
+        expect(within(dialog).getByRole("button", { name: action })).toBeDisabled();
+        expect(writes(recorded)).toHaveLength(1);
+      } else {
+        expect(within(dialog).getByText(SNAPSHOT_NOTE)).toBeInTheDocument();
+      }
+    },
+  );
+
+  it.each(["retire", "restore", "delete"])(
+    "locks editing while %s settles across pane remounts",
+    async (action) => {
+      let finishWrite = () => {};
+      let finishRefresh = () => {};
+      const pendingWrite = new Promise<void>((resolve) => {
+        finishWrite = resolve;
+      });
+      const pendingRefresh = new Promise<void>((resolve) => {
+        finishRefresh = resolve;
+      });
+      let written = false;
+      let refreshing = false;
+      const recorded = serve({
+        owned: true,
+        identities: [
+          LEAD,
+          {
+            ...DESIGNER,
+            retired: action === "restore" ? { retired_at: 1, reason: "Paused" } : null,
+          },
+        ],
+        override: async (method, path) => {
+          if (method === "POST" || method === "DELETE") {
+            await pendingWrite;
+            written = true;
+          }
+          if (written && method === "GET" && path === `${PROJECT}/identities`) {
+            refreshing = true;
+            await pendingRefresh;
+            return [503, { error: { message: "Team unavailable" } }];
+          }
+          return undefined;
+        },
+      });
+      renderHome();
+      const dialog = await openTeam();
+      const roleName = action === "restore" ? "Designer(retired)" : "Designer";
+      pick(dialog, roleName);
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+        target: { value: "Unsaved draft" },
+      });
+      if (action === "retire") {
+        fireEvent.click(within(dialog).getByRole("button", { name: "Retire…" }));
+        fireEvent.change(within(dialog).getByRole("textbox", { name: "Why retire this role" }), {
+          target: { value: "Paused" },
+        });
+        fireEvent.click(within(dialog).getByRole("button", { name: "Retire Designer" }));
+      } else if (action === "delete") {
+        fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
+        fireEvent.click(within(dialog).getByRole("button", { name: "Delete Designer" }));
+      } else fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+      expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+      fireEvent.submit(within(dialog).getByRole("button", { name: "Save" }).closest("form")!);
+      expect(writes(recorded)).toHaveLength(1);
+      pick(dialog, "Mandate");
+      pick(dialog, roleName);
+      expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveAttribute(
+        "readonly",
+      );
+      expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
+      expect(within(dialog).getByRole("button", { name: "Delete…" })).toBeDisabled();
+      await act(async () => finishWrite());
+      await waitFor(() => expect(refreshing).toBe(true));
+      if (action !== "delete") {
+        expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveAttribute(
+          "readonly",
+        );
+        expect(within(dialog).getByRole("button", { name: "Delete…" })).toBeDisabled();
+      }
+      await act(async () => finishRefresh());
+      await within(dialog).findByText(/Your changes are kept/);
+      if (action === "delete") {
+        expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toBeInTheDocument();
+        expect(
+          within(within(dialog).getByRole("navigation")).queryByRole("button", {
+            name: "Designer",
+          }),
+        ).toBeNull();
+      } else {
+        await waitFor(() =>
+          expect(within(dialog).getByRole("textbox", { name: "Instructions" })).not.toHaveAttribute(
+            "readonly",
+          ),
+        );
+        expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue(
+          DESIGNER.instructions,
+        );
+        expect(
+          within(dialog).getByRole("button", { name: action === "retire" ? "Restore" : "Retire…" }),
+        ).toBeEnabled();
+      }
+      expect(writes(recorded)).toHaveLength(1);
+    },
+  );
+
+  it("keeps the current draft when a background team refresh fails", async () => {
+    let failRefresh = false;
+    serve({
+      owned: true,
+      override: (method, path) =>
+        method === "GET" && path === `${PROJECT}/identities` && failRefresh
+          ? [503, { error: { message: "Temporary failure" } }]
+          : undefined,
+    });
+    const client = renderHome();
+    const dialog = await openTeam();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Keep this draft" },
+    });
+    failRefresh = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID, "identities"] });
+    });
+    expect(await within(dialog).findByText(/Couldn't refresh the team/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue(
+      "Keep this draft",
+    );
+  });
+
+  it("starts a role's session through its start route, with no body, and opens it", async () => {
+    const recorded = serve({ owned: true });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(`/c/${NEW_SESSION}`),
+    );
+    expect(writes(recorded)).toEqual([
+      { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
+    ]);
+  });
+
+  it("opens the Lead's live session instead of starting another", async () => {
+    const recorded = serve({
+      owned: true,
+      identities: [{ ...LEAD, active_session_id: LIVE_SESSION }, REVIEWER],
+      override: (method, path) =>
+        method === "POST" && path === `${PROJECT}/identities/orchestrator/session`
+          ? [200, { identity_id: "orchestrator", session_id: LIVE_SESSION, created: false }]
+          : undefined,
+    });
+    renderHome();
+    const dialog = await openTeam();
+    expect(within(dialog).queryByRole("button", { name: "Start session" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open session" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),
+    );
+    expect(writes(recorded)).toEqual([
+      { method: "POST", path: `${PROJECT}/identities/orchestrator/session`, body: undefined },
+    ]);
+  });
+
+  it("links others to a role's live session and starts nothing", async () => {
+    const recorded = serve({
+      owned: false,
+      level: MANAGER,
+      identities: [LEAD, { ...DESIGNER, active_session_id: LIVE_SESSION }],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    expect(within(dialog).queryByRole("button", { name: /session/ })).toBeNull();
+    expect(
+      within(dialog).getByText("Only the project owner starts Lead’s sessions."),
+    ).toBeVisible();
+    pick(dialog, "Designer");
+    expect(within(dialog).getByRole("link", { name: "Open session" })).toHaveAttribute(
+      "href",
+      `/c/${LIVE_SESSION}`,
+    );
+    expect(writes(recorded)).toEqual([]);
+  });
+
+  it("says running sessions keep their instructions once the mandate is saved", async () => {
+    let refuse = true;
+    const recorded = serve({
+      owned: true,
+      override: (method, path) =>
+        refuse && method === "PATCH" && path === `${PROJECT}/factory/settings`
+          ? [403, { error: { message: "Mandate refused" } }]
+          : undefined,
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Mandate");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Mandate" }), {
+      target: { value: "Keep payments safe and fast." },
+    });
+    expect(within(dialog).queryByText(SNAPSHOT_NOTE)).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save mandate" }));
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Mandate refused");
+    expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toHaveValue(
+      "Keep payments safe and fast.",
+    );
+    expect(within(dialog).queryByText(SNAPSHOT_NOTE)).toBeNull();
+    refuse = false;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save mandate" }));
+    expect(await within(dialog).findByText(SNAPSHOT_NOTE)).toBeInTheDocument();
+    expect(writes(recorded)).toHaveLength(2);
+    expect(writes(recorded).slice(1)).toEqual([
+      {
+        method: "PATCH",
+        path: `${PROJECT}/factory/settings`,
+        body: JSON.stringify({ mandate: "Keep payments safe and fast." }),
+      },
+    ]);
+  });
+
+  it("lets a Manager edit the Lead, and retire and delete roles", async () => {
+    const recorded = serve({ owned: false, level: MANAGER });
+    renderHome();
+    const dialog = await openTeam();
+    expect(within(dialog).queryByRole("textbox", { name: "Name" })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: /Retire/ })).toBeNull();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Batch reviews daily." },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(await within(dialog).findByText(SNAPSHOT_NOTE)).toBeInTheDocument();
+
+    pick(dialog, "Designer");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retire…" }));
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Why retire this role" }), {
+      target: { value: "Design is done " },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retire Designer" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+    await within(dialog).findByRole("button", { name: "Restore" });
+    expect(within(dialog).getByText("Retired: Design is done")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete Designer" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(3));
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("button", { name: /Designer/ })).toBeNull(),
+    );
+    expect(writes(recorded)).toEqual([
+      {
+        method: "PATCH",
+        path: `${PROJECT}/identities/orchestrator?redact_owner_settings=true`,
+        body: JSON.stringify({ instructions: "Batch reviews daily." }),
+      },
+      {
+        method: "POST",
+        path: `${PROJECT}/identities/${DESIGNER_ID}/retire?redact_owner_settings=true`,
+        body: JSON.stringify({ reason: "Design is done" }),
+      },
+      { method: "DELETE", path: `${PROJECT}/identities/${DESIGNER_ID}`, body: undefined },
+    ]);
+  });
+
+  it.each(["retire", "restore", "delete"])(
+    "keeps a successful %s visible when the following refresh fails",
+    async (action) => {
+      let changed = false;
+      serve({
+        owned: true,
+        identities: [
+          LEAD,
+          {
+            ...DESIGNER,
+            agent_id: null,
+            session_overrides: { agent_id: "ag_claude" },
+            retired: action === "restore" ? { retired_at: 1, reason: "Paused" } : null,
+          },
+        ],
+        override: (method, path) => {
+          if (method === "POST" || method === "DELETE") changed = true;
+          return changed && method === "GET" && path === `${PROJECT}/identities`
+            ? [503, { error: { message: "Temporary failure" } }]
+            : undefined;
+        },
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, action === "restore" ? "Designer(retired)" : "Designer");
+      if (action === "restore") {
+        fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      } else if (action === "delete") {
+        fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
+        fireEvent.click(within(dialog).getByRole("button", { name: "Delete Designer" }));
+      } else {
+        fireEvent.click(within(dialog).getByRole("button", { name: "Retire…" }));
+        fireEvent.change(within(dialog).getByRole("textbox", { name: "Why retire this role" }), {
+          target: { value: "Paused" },
+        });
+        fireEvent.click(within(dialog).getByRole("button", { name: "Retire Designer" }));
+      }
+      await within(dialog).findByText(/Couldn't refresh the team/);
+      if (action === "delete") {
+        expect(
+          within(within(dialog).getByRole("navigation")).queryByRole("button", {
+            name: "Designer",
+          }),
+        ).toBeNull();
+        expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toBeInTheDocument();
+      } else if (action === "retire") {
+        expect(within(dialog).getByText("Retired: Paused")).toBeInTheDocument();
+        await waitFor(() =>
+          expect(within(dialog).getByRole("button", { name: "Restore" })).toBeEnabled(),
+        );
+        expect(within(dialog).queryByRole("button", { name: "Retire…" })).toBeNull();
+      } else {
+        expect(within(dialog).queryByText("Retired: Paused")).toBeNull();
+        await waitFor(() =>
+          expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeEnabled(),
+        );
+      }
+      if (action !== "delete") {
+        expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+        expect(within(dialog).getByRole("combobox", { name: "Agent" })).toHaveTextContent(
+          "Project default",
+        );
+      }
+    },
+  );
+
+  it("shows a refused save or start inline and keeps the draft", async () => {
+    serve({
+      owned: true,
+      override: (method, path) => {
+        if (method === "PATCH" && path === `${PROJECT}/identities/${REVIEWER_ID}`) {
+          return [
+            403,
+            {
+              error: { code: "forbidden", message: "Only the project owner, in person, can edit" },
+            },
+          ];
+        }
+        if (method === "POST" && path.endsWith("/session")) {
+          return [
+            400,
+            { error: { code: "invalid_input", message: "Reviewer is retired; restore it" } },
+          ];
+        }
+        return undefined;
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Reviewer");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review everything." },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "You can't do this: Only the project owner, in person, can edit",
+    );
+    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue(
+      "Review everything.",
+    );
+    expect(within(dialog).queryByText(SNAPSHOT_NOTE)).toBeNull();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "" },
+    });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
+    await waitFor(() =>
+      expect(within(dialog).getByText("Reviewer is retired; restore it")).toBeInTheDocument(),
+    );
+    expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments");
+  });
+});
+
+function OwnershipProbe() {
+  const { owner, pending } = useFactoryProject("Payments");
+  return <output>{!pending && owner ? "Owned legacy folder" : "Resolving folder"}</output>;
+}
+
+describe("Factory routing and opt-in", () => {
+  it("retains cached ownership after a failed project-list refresh", async () => {
+    let failed = false;
+    serve({
+      owned: true,
+      override: (_method, path) =>
+        failed && path === "/v1/sessions/projects"
+          ? [503, { error: { code: "unavailable", message: "Unavailable" } }]
+          : undefined,
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
+        >
+          <OwnershipProbe />
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    await screen.findByText("Owned legacy folder");
+    failed = true;
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ["projects"] });
+    });
+    expect(client.getQueryState(["projects"])?.status).toBe("error");
+    expect(screen.getByText("Owned legacy folder")).toBeInTheDocument();
+  });
+
+  it("recognizes caller-owned legacy folders independently of their null project ID", async () => {
+    const recorded = serve({
+      owned: true,
+      override: (_method, path) =>
+        path === "/v1/sessions/projects" ? [200, [{ id: null, name: "Payments" }]] : undefined,
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
+        >
+          <OwnershipProbe />
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    await screen.findByText("Owned legacy folder");
+    expect(recorded.some((call) => call.path.startsWith("/v1/factory/shared-projects"))).toBe(
+      false,
+    );
+  });
+
+  it.each([false, true])(
+    "lets a Manager choose the router but reserves Reviewer selection for the owner (refresh fails: %s)",
+    async (failRefresh) => {
+      let written = false;
+      const recorded = serve({
+        owned: false,
+        level: MANAGER,
+        override: (method, path) => {
+          if (method === "PUT") written = true;
+          return failRefresh && written && method === "GET" && path === `${PROJECT}/identities`
+            ? [503, { error: { message: "Team unavailable" } }]
+            : undefined;
+        },
+      });
+      renderHome();
+      const dialog = await openTeam();
+      expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toBeDisabled();
+      fireEvent.change(within(dialog).getByRole("combobox", { name: "Receives routed events" }), {
+        target: { value: DESIGNER_ID },
+      });
+      await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+      expect(writes(recorded)[0]).toEqual({
+        method: "PUT",
+        path: `${PROJECT}/factory/router`,
+        body: JSON.stringify({ identity_id: DESIGNER_ID }),
+      });
+      await waitFor(() =>
+        expect(
+          within(dialog).getByRole("combobox", { name: "Receives routed events" }),
+        ).not.toBeDisabled(),
+      );
+      expect(within(dialog).getByRole("combobox", { name: "Receives routed events" })).toHaveValue(
+        DESIGNER_ID,
+      );
+      expect(
+        recorded.filter(
+          (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
+        ).length,
+      ).toBeGreaterThan(1);
+      fireEvent.change(within(dialog).getByRole("combobox", { name: "Receives routed events" }), {
+        target: { value: "" },
+      });
+      await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+      await waitFor(() =>
+        expect(
+          within(dialog).getByRole("combobox", { name: "Receives routed events" }),
+        ).toHaveValue("orchestrator"),
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "lets the owner choose a Reviewer (refresh fails: %s)",
+    async (failRefresh) => {
+      let written = false;
+      const recorded = serve({
+        owned: true,
+        override: (method, path) => {
+          if (method === "PUT") written = true;
+          return failRefresh && written && method === "GET" && path === `${PROJECT}/identities`
+            ? [503, { error: { message: "Team unavailable" } }]
+            : undefined;
+        },
+      });
+      renderHome();
+      const dialog = await openTeam();
+      fireEvent.change(within(dialog).getByRole("combobox", { name: "Reviews changes" }), {
+        target: { value: DESIGNER_ID },
+      });
+      await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+      expect(writes(recorded)[0]).toEqual({
+        method: "PUT",
+        path: `${PROJECT}/factory/reviewer`,
+        body: JSON.stringify({ identity_id: DESIGNER_ID }),
+      });
+      await waitFor(() =>
+        expect(
+          within(dialog).getByRole("combobox", { name: "Reviews changes" }),
+        ).not.toBeDisabled(),
+      );
+      expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveValue(
+        DESIGNER_ID,
+      );
+      expect(
+        recorded.filter(
+          (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
+        ).length,
+      ).toBeGreaterThan(1);
+    },
+  );
+
+  it("restores a retired role for a Manager", async () => {
+    const recorded = serve({
+      owned: false,
+      level: MANAGER,
+      identities: [LEAD, { ...DESIGNER, retired: { retired_at: 1, reason: "Paused" } }],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer(retired)");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(writes(recorded)[0]).toEqual({
+      method: "POST",
+      path: `${PROJECT}/identities/${DESIGNER_ID}/restore?redact_owner_settings=true`,
+      body: undefined,
+    });
+    await within(dialog).findByRole("button", { name: "Retire…" });
+    expect(within(dialog).queryByText("Retired: Paused")).toBeNull();
+  });
+
+  it("uses the server opt-in rather than stale project config and enables Factory", async () => {
+    const recorded = serve({
+      owned: true,
+      optedIn: false,
+      projectConfig: { factory: { enabled: true } },
+    });
+    renderHome(true, true);
+    const toggle = await screen.findByRole("switch", { name: "Factory" });
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(toggle);
+    await screen.findByRole("button", { name: "Team" });
+    expect(writes(recorded)[0]).toEqual({
+      method: "PUT",
+      path: `${PROJECT}/factory`,
+      body: JSON.stringify({ enabled: true }),
+    });
+  });
+
+  it("retries a failed Factory setting load and retains its state after a rejected toggle", async () => {
+    let failLoad = true;
+    const recorded = serve({
+      owned: true,
+      override: (method, path) => {
+        if (path !== `${PROJECT}/factory`) return undefined;
+        if (method === "GET" && failLoad)
+          return [503, { error: { message: "Settings unavailable" } }];
+        if (method === "PUT") return [403, { error: { message: "Change refused" } }];
+        return undefined;
+      },
+    });
+    renderOptIn(true);
+    const toggle = await screen.findByRole("switch", { name: "Factory" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Settings unavailable");
+    expect(toggle).toBeDisabled();
+    expect(writes(recorded)).toEqual([]);
+    failLoad = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(toggle);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Change refused");
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(toggle).toBeEnabled();
+    expect(writes(recorded)).toEqual([
+      { method: "PUT", path: `${PROJECT}/factory`, body: JSON.stringify({ enabled: false }) },
+    ]);
+  });
+
+  it.each([false, true])(
+    "keeps a confirmed Factory toggle when refresh fails (initial: %s)",
+    async (enabled) => {
+      let written = false;
+      const recorded = serve({
+        owned: true,
+        optedIn: enabled,
+        override: (method, path) => {
+          if (path !== `${PROJECT}/factory`) return undefined;
+          if (method === "PUT") written = true;
+          if (method === "GET" && written)
+            return [503, { error: { message: "Settings unavailable" } }];
+          return undefined;
+        },
+      });
+      renderOptIn(true);
+      const toggle = await screen.findByRole("switch", { name: "Factory" });
+      await waitFor(() => expect(toggle).toBeEnabled());
+      fireEvent.click(toggle);
+      expect(await screen.findByRole("alert")).toHaveTextContent("Settings unavailable");
+      expect(toggle).toHaveAttribute("aria-checked", String(!enabled));
+      expect(toggle).toBeDisabled();
+      expect(writes(recorded)).toEqual([
+        { method: "PUT", path: `${PROJECT}/factory`, body: JSON.stringify({ enabled: !enabled }) },
+      ]);
+    },
+  );
+
+  it("turns Factory off without caching null as the board settings", async () => {
+    serve({ owned: true });
+    renderHome(true, true);
+    const toggle = await screen.findByRole("switch", { name: "Factory" });
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    await screen.findByRole("button", { name: "Team" });
+    fireEvent.click(toggle);
+    await screen.findByTestId("sessions-board");
+    expect(screen.queryByRole("button", { name: "Team" })).toBeNull();
+  });
+
+  it("hides opt-in for shared Managers", async () => {
+    serve({ owned: false, level: MANAGER });
+    renderHome(true, true);
+    await screen.findByRole("button", { name: "Team" });
+    expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull();
+  });
+
+  it("opens shared Team when runtime availability is on but the caller rollout is off", async () => {
+    serve({ owned: false, level: MANAGER });
+    renderHome(false, true, true);
+    const dialog = await openTeam();
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull();
+  });
+
+  it("keeps owner opt-in hidden when only shared Factory access is available", async () => {
+    const recorded = serve({ owned: true });
+    await act(async () => {
+      renderOptIn(false);
+    });
+    expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull();
+    expect(recorded).toEqual([]);
+  });
+
+  it("makes no Factory requests with the feature off, including from settings", async () => {
+    const recorded = serve({ owned: true });
+    renderHome(false, true);
+    await screen.findByTestId("sessions-board");
+    expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Team" })).toBeNull();
+    expect(recorded.filter((call) => FACTORY_ROUTE.test(call.path))).toEqual([]);
+  });
+});

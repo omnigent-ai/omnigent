@@ -48,8 +48,8 @@ class AgentOrigin:
     runner_id: str | None = None
     #: What a named source session lacked, e.g. ``"an owned source session"``.
     missing: str | None = None
-    #: Whether the token's runner hosts more sessions than are checked. If it does, no
-    #: session is verified, rather than an arbitrary subset of them.
+    #: Whether the runner exceeded the lookup limit or a bound session's parent
+    #: chain could not be resolved. No partial set of sessions is verified.
     overflow: bool = False
 
 
@@ -59,6 +59,29 @@ def is_agent_connection(connection: HTTPConnection) -> bool:
         ORCHESTRATION_SOURCE_HEADER in connection.headers
         or RUNNER_TUNNEL_TOKEN_HEADER in connection.headers
     )
+
+
+def _parent_chain_is_unresolved(
+    session: Conversation, conversation_store: ConversationStore
+) -> bool:
+    """Check whether ownership failed before reaching a root session.
+
+    A chain that cannot be followed cannot prove whose session it is, even on a
+    shared runner. Token-only calls must then verify nothing rather than guess.
+    """
+    seen: set[str] = set()
+    # Use the same chain limit as require_owned_session.
+    for _ in range(32):
+        if session.id in seen:
+            return True
+        seen.add(session.id)
+        if session.parent_conversation_id is None:
+            return False
+        parent = conversation_store.get_conversation(session.parent_conversation_id, label_keys=())
+        if parent is None:
+            return True
+        session = parent
+    return True
 
 
 def resolve_agent_origin(
@@ -77,7 +100,7 @@ def resolve_agent_origin(
       unless the session is bound to a token's runner.
     - Without a named session, a runner token speaks for the caller's sessions bound
       to its runner. A runner with more than :data:`MAX_RUNNER_SESSIONS` sessions
-      reports an overflow instead.
+      reports an overflow instead, as does a runner with an unresolved bound session.
     - Anything else verifies no session.
 
     The token-only answer may name several sessions. A limit that restricts agents
@@ -98,12 +121,17 @@ def resolve_agent_origin(
         return AgentOrigin(is_agent=False)
     auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
 
-    def owned(session_id: str) -> Conversation | None:
+    def owned(session_id: str, *, allow_inactive: bool = False) -> Conversation | None:
         if owner is None or permission_store is None:
             return None
         try:
             return require_owned_session(
-                session_id, owner, conversation_store, permission_store, label_keys=()
+                session_id,
+                owner,
+                conversation_store,
+                permission_store,
+                allow_inactive=allow_inactive,
+                label_keys=(),
             )
         except OmnigentError:
             return None
@@ -121,9 +149,13 @@ def resolve_agent_origin(
         )
         if len(bound) > MAX_RUNNER_SESSIONS:
             return AgentOrigin(is_agent=True, overflow=True)
-        session_ids = frozenset(
-            session.id for session in bound if auth_off or owned(session.id) is not None
-        )
+        verified: set[str] = set()
+        for session in bound:
+            if auth_off or owned(session.id, allow_inactive=True) is not None:
+                verified.add(session.id)
+            elif _parent_chain_is_unresolved(session, conversation_store):
+                return AgentOrigin(is_agent=True, overflow=True)
+        session_ids = frozenset(verified)
         return AgentOrigin(
             is_agent=True, session_ids=session_ids, runner_id=runner_id if session_ids else None
         )
