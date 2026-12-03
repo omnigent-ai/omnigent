@@ -1,4 +1,4 @@
-import type { AssistantMessagePhase } from "./conversationItems";
+import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Mirrors sdks/python-client/omnigent_client/_blocks.py.
 //
@@ -13,6 +13,7 @@ import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import { capitalizeAgentName } from "./agentLabels";
 import { agentRootName } from "./forkHarness";
 import { nativeCodingAgentForAgentName } from "./nativeCodingAgents";
+import { WORKFLOW_QUESTION_PHASE } from "./sessionJournal";
 import type { RoutingDecisionExtras } from "./routingDecision";
 import type {
   AgyPermission,
@@ -253,6 +254,8 @@ export interface UserMessageBlock {
    * Absent on blocks hydrated from history (`items`), which mount fresh.
    */
   stableKey?: string;
+  /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
+  origin?: string;
 }
 
 // ── Tool calls ───────────────────────────────────────────
@@ -363,6 +366,7 @@ export interface RoutingDecisionBlock {
 
 export interface TerminalCommandBlock {
   type: "terminal_command";
+  submission?: TerminalCommandSubmission;
   ctx: BlockContext;
   /** `"input"` for the command line; `"output"` for stdout/stderr. */
   kind: "input" | "output";
@@ -416,6 +420,11 @@ export interface TextDone {
 export interface ReasoningStartBlock {
   type: "reasoning_start";
   ctx: BlockContext;
+  /**
+   * The persisted item a delta-streamed section turned out to be. Kept out of
+   * `ctx.itemId` so reconnect and dedupe still treat the streamed section as in flight.
+   */
+  streamedItemId?: string;
 }
 
 /**
@@ -543,6 +552,7 @@ const AGENT_TURN_ERROR_CODES = new Set([
 const SPECIFIC_ERROR_CODES = new Set([
   "connection_error",
   "context_length_exceeded",
+  "output_limit_exceeded",
   "rate_limit_exceeded",
   "codex_thread_reset",
   "session_agent_missing",
@@ -694,6 +704,8 @@ export interface ElicitationBlock {
    * elicitation.
    */
   askUserQuestion?: Record<string, unknown> | null;
+  /** For a workflow question, the ID of the plan step it's about. */
+  journalStep?: string;
   /**
    * Full ExitPlanMode tool_input (untruncated) — present when the
    * gated tool is Claude's built-in ExitPlanMode. ApprovalCard
@@ -713,6 +725,7 @@ export interface ElicitationBlock {
     cwd: string | null;
     reason: string | null;
     execPolicyAmendment: string[] | null;
+    requestFingerprint?: string | null;
   } | null;
   /**
    * Claude-native edit-tool prompts only: when true, the card renders
@@ -774,9 +787,50 @@ export type AnyBlock =
   | PolicyDeniedBlock
   | ResponseEndBlock;
 
+/** The transcript items a block shows: its own, or the one its streamed reasoning became. */
+export function itemIdsShownBy(block: AnyBlock): string[] {
+  const ids = block.ctx.itemId === null ? [] : [block.ctx.itemId];
+  if (block.type === "reasoning_start" && block.streamedItemId) ids.push(block.streamedItemId);
+  return ids;
+}
+
+// Snapshot item ids include entries the renderer drops; live blocks extend that order.
+export function orderedTranscriptItemIds(loadedItemIds: string[], blocks: AnyBlock[]): string[] {
+  const ids = new Set(loadedItemIds);
+  for (const block of blocks) {
+    for (const id of itemIdsShownBy(block)) ids.add(id);
+  }
+  return [...ids];
+}
+
 /** Whether a block is a pending card that parks the agent's turn until it is answered. */
 export function isPendingBlockingElicitation(block: AnyBlock): boolean {
   return block.type === "elicitation" && block.status === "pending" && block.isBlocking !== false;
+}
+
+/**
+ * The plan step a workflow question is about, when it's `sessionId`'s own
+ * question rather than a mirrored sub-agent's; null for any other prompt.
+ */
+export function workflowQuestionStep(
+  question: { phase: string; journalStep?: string; targetSessionId?: string | null },
+  sessionId: string | null,
+): string | null {
+  if (question.phase !== WORKFLOW_QUESTION_PHASE || !question.journalStep) return null;
+  const own = question.targetSessionId == null || question.targetSessionId === sessionId;
+  return own ? question.journalStep : null;
+}
+
+/** `sessionId`'s pending workflow questions, as `[step ID, elicitation ID]`, oldest first. */
+export function pendingWorkflowQuestions(
+  blocks: readonly AnyBlock[],
+  sessionId: string | null,
+): [string, string][] {
+  return blocks.flatMap((block): [string, string][] => {
+    if (block.type !== "elicitation" || block.status !== "pending") return [];
+    const step = workflowQuestionStep(block, sessionId);
+    return step === null ? [] : [[step, block.elicitationId]];
+  });
 }
 
 /** Whether a pending blocking card answers `sessionId`'s own prompt, not a mirrored sub-agent's. */

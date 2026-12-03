@@ -226,6 +226,30 @@ to browsers (e.g. `docker compose up` with no proxy, reached over
 plain HTTP). That's fine for a single window; put a proxy in front once
 you or your team routinely open several.
 
+## Turning on space sharing
+
+Spaces (the `spaces` feature) can be shared when the server's permission
+store keeps space grants (the server reports `space_sharing: true`). A grant
+names a username, and a store that keeps grants removes an account's grants
+when it is deleted and refuses to register that username again until they are
+gone. So:
+
+1. Upgrade every server replica first, then turn on `spaces`. If it is already
+   on, finish the rolling upgrade before anyone shares a space: an older
+   replica can delete an account and register its username again without
+   removing the grants, and the new account inherits them.
+2. Once anyone has shared a space, don't run a release without space sharing
+   against that store, even with `spaces` turned off: turning the feature off
+   leaves the grants in place, and that release's account deletion and
+   registration would let a new account inherit them. Roll back further only
+   after removing the grants, which drops every share.
+
+Spaces with per-viewer collections are refused by releases from before them,
+so while replicas are mixed, or after a rollback, those spaces don't load there
+rather than keep private records as shared ones.
+
+See [`designs/SPACES.md`](../designs/SPACES.md) for details.
+
 ## Execution model
 
 Omnigent runs in two pieces that talk to each other over a
@@ -286,7 +310,9 @@ fallback.
 
 Before deploying the server, make client builds containing the PKCE update
 available through your CLI, mobile, and Slack distribution channels, and
-announce that older clients must upgrade to sign in again. Test both an old
+announce that older clients must upgrade to sign in again. Confirm the live
+App Store and Play Store builds contain the PKCE client, not just the version
+number in the repository: mobile builds are released by hand and can lag main. Test both an old
 and an updated client against a staging server with your actual identity
 provider. The old client must show the upgrade page without signing in; the
 updated client must complete fresh sign-in and browser approval. Preserve
@@ -430,8 +456,12 @@ multi-provider configurations. It queries managed host rows directly and
 detaches a sandbox generation only after its host has stayed offline past
 `terminate_after_offline_days`. Provider termination failures remain recorded
 for a later sweep, while the session history and durable host binding stay
-available for a fresh sandbox generation. Both
-`terminate_after_offline_days` and `sweep_interval_s` must be positive integers.
+available for a fresh sandbox generation. Every server process sweeps on its
+own schedule: the first sweep runs at a random point within the first
+`sweep_interval_s` after startup, and later sweeps follow every
+`sweep_interval_s` ±10%, so replicas restarted together by a rollout don't scan
+the host table at the same moment. Both `terminate_after_offline_days` and
+`sweep_interval_s` must be positive integers.
 
 **The host image.** Most sandboxes boot from the official prebaked host image (`ghcr.io/omnigent-ai/omnigent-host:latest`, published by CI from the `host` target of [`docker/Dockerfile`](docker/Dockerfile)), so the host starts in seconds instead of installing Omnigent at boot. The image ships the coding-harness CLIs (`claude`, `codex`, `pi`, `kiro-cli`). Blaxel uses `blaxel/omnigent-host:latest`, which combines this host runtime with Blaxel's required `sandbox-api`. E2B uses its provider template. Gensee uses a provider-managed runtime rather than this registry-image setting. To use a custom image with a provider that accepts one, build the same `host` target and point the provider config at it:
 
@@ -637,8 +667,16 @@ admins: [you@yourcompany.com]         # who can manage members
 across when you switch, so they keep their sessions and admin rights:
 
 ```bash
-omnigent debug migrate-accounts-to-oidc <database-url> --domain yourcompany.com
+omnigent debug migrate-accounts-to-oidc <database-url> --domain yourcompany.com \
+  --space-dir /data/spaces
 ```
+
+`--space-dir` is the server's space directory (`<data dir>/spaces` unless
+the config sets `space_location`), so the command can refuse users who own
+spaces instead of cutting them off. A `--config` whose file sets
+`space_location` works too; pass `--no-spaces` instead for a server that
+never kept any. Without any of these it checks only this machine's default
+space directory, and warns when there is none.
 
 For the provider-specific walkthroughs (GitHub OAuth, Google Workspace,
 generic OIDC), see

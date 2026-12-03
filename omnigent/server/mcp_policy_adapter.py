@@ -9,10 +9,12 @@ from typing import Any
 from fastapi import HTTPException, Request, Response
 
 from omnigent.entities import Conversation
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.mcp_gateway import gateway_backend
-from omnigent.server.mcp_identity import mcp_policy_actor
+from omnigent.server.mcp_identity import mcp_policy_actor, runner_authorized
 from omnigent.server.mcp_registry import McpRegistry, McpService
+from omnigent.server.permissions import session_owner_id
 from omnigent.server.registry_gateway import execute_registry_tool, registry_user
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._sessions.helpers import _build_actor, _load_agent_spec_for_session
@@ -27,7 +29,8 @@ from omnigent.stores.permission_store import PermissionStore
 class McpPolicyContext:
     conversation: Conversation
     config: MCPServerConfig
-    service: McpService
+    #: Registry service for remote execution; ``None`` for server-run Factory tools.
+    service: McpService | None
     credential_user: str
     policy_actor: dict[str, str] | None
 
@@ -57,6 +60,8 @@ class McpPolicyAdapter:
         conv = await asyncio.to_thread(self.conversation_store.get_conversation, session_id)
         if conv is None or conv.archived:
             raise HTTPException(404, "MCP session is unavailable")
+        if service_id == FACTORY_MCP_SERVICE:
+            return await self._authorize_factory(request, conv, caller)
         spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, self.agent_store)
         config = (
             next(
@@ -84,9 +89,37 @@ class McpPolicyAdapter:
             conv, config, service, user, mcp_policy_actor(request, conv, caller)
         )
 
+    async def _authorize_factory(
+        self, request: Request, conv: Conversation, caller: str | None
+    ) -> McpPolicyContext:
+        """Only the session's runner may reach Factory tools, and only while its gate is open.
+
+        Every request asks the gate again, so turning Factory off for the session's
+        owner or project takes effect without a reconnect.
+        """
+        factory = getattr(request.app.state, "factory", None)
+        if factory is None or not factory.has_tool_providers():
+            raise HTTPException(404, "MCP service is unavailable")
+        if not runner_authorized(request, conv):
+            raise HTTPException(403, "Factory tools require the session's runner")
+        owner = await asyncio.to_thread(
+            session_owner_id, self.conversation_store, self.permission_store, conv
+        )
+        if not await asyncio.to_thread(factory.session_active, conv, owner):
+            raise HTTPException(403, "Factory isn't on for this session")
+        return McpPolicyContext(
+            conv,
+            MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry"),
+            None,
+            registry_user(_build_actor(caller)),
+            mcp_policy_actor(request, conv, caller),
+        )
+
     async def list_tools(
         self, request: Request, context: McpPolicyContext
     ) -> list[dict[str, Any]]:
+        if context.service is None:
+            return request.app.state.factory.tool_schemas()
         backend = gateway_backend(request.app.state.mcp_registry, request.app.state)
         tools = await backend.list_tools(context.service, context.credential_user)
         return [
@@ -103,9 +136,13 @@ class McpPolicyAdapter:
         rpc_id: int | str | None,
         params: dict[str, Any],
     ) -> Response:
-        name = f"{context.service.id}__{params['name']}"
+        name = f"{context.config.name}__{params['name']}"
 
         async def execute(arguments: dict[str, Any]) -> dict[str, Any]:
+            if context.service is None:
+                return await request.app.state.factory.call_tool(
+                    context.conversation, params["name"], arguments, context.policy_actor
+                )
             return await execute_registry_tool(
                 request,
                 context.conversation,

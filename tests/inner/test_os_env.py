@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import os
 import shlex
 import shutil
@@ -27,6 +28,7 @@ from omnigent.inner.os_env import (
     CallerProcessOSEnvironment,
     _child_shell_env,
     _handle_helper_request,
+    _HelperProcessClient,
     _project_root,
     _read_impl,
     _shell_impl,
@@ -876,6 +878,73 @@ class _UnreadReply:
         self._stdout.close()
 
 
+@pytest.mark.parametrize("failure_at", ["write", "flush"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"op": "read", "path": "notes.txt"}, id="read"),
+        pytest.param({"op": "write", "path": "notes.txt", "content": "next"}, id="write"),
+        pytest.param(
+            {"op": "edit", "path": "notes.txt", "oldText": "before", "newText": "after"},
+            id="edit",
+        ),
+        pytest.param({"op": "delete", "path": "notes.txt"}, id="delete"),
+        pytest.param({"op": "shell", "command": "true", "timeout": 1}, id="shell"),
+    ],
+)
+def test_helper_send_failure_does_not_prove_the_request_was_undelivered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, object],
+    failure_at: str,
+) -> None:
+    helper = _HelperProcessClient(cwd=tmp_path, shell_path="/bin/sh", sandbox=_inactive_policy())
+    delivered: list[dict[str, object]] = []
+    processes: list[Mock] = []
+
+    def start() -> None:
+        if helper._proc is not None:
+            return
+        first = not processes
+        process = Mock()
+
+        def write(line: str) -> int:
+            delivered.append(json.loads(line))
+            if first and failure_at == "write":
+                raise BrokenPipeError("request accepted before the write failed")
+            return len(line)
+
+        process.stdin.write.side_effect = write
+        if first and failure_at == "flush":
+            process.stdin.flush.side_effect = BrokenPipeError(
+                "request accepted before flush failed"
+            )
+        process.stdout.readline.return_value = '{"content": "observed"}\n'
+        processes.append(process)
+        helper._proc = process
+
+    def stop() -> None:
+        helper._proc = None
+
+    monkeypatch.setattr(helper, "_ensure_started_locked", start)
+    monkeypatch.setattr(helper, "_stop_locked", stop)
+    try:
+        result = helper.request(payload)
+        if payload["op"] == "read":
+            assert result == {"content": "observed"}
+            assert delivered == [payload, payload]
+            assert len(processes) == 2
+        else:
+            assert "may already have run" in result.get("error", ""), result
+            assert "not sent again" in result["error"]
+            assert delivered == [payload]
+            assert len(processes) == 1 and helper._proc is None
+            assert helper.request({"op": "read", "path": "notes.txt"}) == {"content": "observed"}
+            assert delivered == [payload, {"op": "read", "path": "notes.txt"}]
+    finally:
+        helper.close()
+
+
 def _fail_next_request(
     os_env: CallerProcessOSEnvironment, *, delivered: bool
 ) -> subprocess.Popen[str]:
@@ -886,6 +955,52 @@ def _fail_next_request(
     else:
         helper.stdin = _UnsentRequest(helper.stdin)  # type: ignore[assignment]
     return helper
+
+
+@pytest.mark.parametrize("stderr_text", ["", "helper startup failed\n", "helper failed: café\n"])
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
+def test_helper_exit_detail_does_not_wait_for_stderr_eof(
+    tmp_path: Path, stderr_text: str, encoding: str
+) -> None:
+    os_env = _helper_env(tmp_path, "none")
+    read_fd, write_fd = os.pipe()
+    try:
+        with (
+            os.fdopen(read_fd, "r", encoding=encoding) as stderr_reader,
+            os.fdopen(write_fd, "wb", buffering=0) as stderr_writer,
+        ):
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, sys; os.close(1); "
+                    "os.write(2, sys.argv[1].encode(sys.argv[2])); os._exit(7)",
+                    stderr_text,
+                    encoding,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=stderr_writer,
+                text=True,
+                encoding=encoding,
+            )
+            process.stderr = stderr_reader
+            os_env._helper._proc = process
+            assert process.stdout is not None
+            assert process.stdout.read() == ""
+            # A surviving descendant can keep this pipe open after the helper exits.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                result = executor.submit(os_env._helper._helper_exit_detail_locked)
+                try:
+                    detail = result.result(timeout=5)
+                finally:
+                    stderr_writer.close()
+            assert process.wait(timeout=10) == 7
+            expected = "OS environment helper exited with code 7"
+            if stderr_text:
+                expected += f": {stderr_text.strip()}"
+            assert detail == expected
+    finally:
+        os_env.close()
 
 
 @pytest.mark.parametrize("backend", _HELPER_BACKENDS)
@@ -988,15 +1103,17 @@ def test_read_is_answered_by_a_new_helper_when_the_first_dies_before_replying(
 
 
 @pytest.mark.parametrize("backend", _HELPER_BACKENDS)
-def test_request_that_never_reached_its_helper_runs_once_on_a_new_one(
-    tmp_path: Path, backend: str
-) -> None:
-    """Any op is safe to send again when the helper never received it."""
+def test_mutation_send_failure_requires_an_explicit_retry(tmp_path: Path, backend: str) -> None:
+    """A failed send leaves delivery uncertain even when this fault sent no bytes."""
     workspace = tmp_path.resolve()
     os_env = _helper_env(workspace, backend)
     try:
         assert asyncio.run(os_env.shell("true")).get("exit_code") == 0
         first_helper = _fail_next_request(os_env, delivered=False)
+        result = asyncio.run(os_env.shell("echo once >> marker.txt"))
+        assert "may already have run" in result.get("error", ""), result
+        assert not (workspace / "marker.txt").exists()
+        assert os_env._helper._proc is None
         result = asyncio.run(os_env.shell("echo once >> marker.txt"))
         assert result.get("exit_code") == 0, result
         assert (workspace / "marker.txt").read_text() == "once\n"

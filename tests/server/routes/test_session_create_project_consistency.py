@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from pydantic.version import version_short
 
 from omnigent.db.utils import builtin_agent_id
+from omnigent.errors import OmnigentError
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -384,7 +385,17 @@ async def test_legacy_multi_error_order_starts_with_agent_id(
     ]
 
 
-@pytest.mark.parametrize("config_field", [("workspace", 123), ("git", "yes")])
+@pytest.mark.parametrize(
+    "config_field",
+    [
+        ("workspace", 123),
+        ("git", "yes"),
+        # The proactive-agent guard reads agent_id only after it validates.
+        ("agent_id", 123),
+        ("agent_id", ["not", "an", "id"]),
+        ("agent_id", {"id": "x"}),
+    ],
+)
 async def test_malformed_project_config_is_structured_400(
     project_create_client: httpx.AsyncClient,
     config_field: tuple[str, object],
@@ -550,6 +561,37 @@ async def test_shared_chokepoint_is_reusable_by_non_route_creators(
     assert resolved.body.workspace == "/scheduled"
 
 
+async def test_a_project_default_cannot_bind_the_proactive_agent(
+    project_create_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The hidden agent runs only on its schedule, whichever way a create names it."""
+    from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
+
+    # Seeded at boot, so a create that names it would otherwise find it.
+    SqlAlchemyAgentStore(db_uri).create(
+        PROACTIVE_AGENT_ID, "proactive", f"{CUSTOM_AGENT_ID}/bundle"
+    )
+    project_id = await _project(
+        project_create_client, {"agent_id": PROACTIVE_AGENT_ID, "workspace": "/work/project"}
+    )
+    response = await project_create_client.post(
+        "/v1/sessions", json={"project_id": project_id}, headers=_headers()
+    )
+    assert response.status_code == 400, response.text
+    assert "built-in schedule" in response.text
+    listed = await project_create_client.get("/v1/sessions", headers=_headers())
+    assert listed.json()["data"] == []
+    # Uploads and imports resolve project defaults through the same chokepoint.
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    with pytest.raises(OmnigentError, match="built-in schedule"):
+        await resolve_project_session_create(
+            body=ProjectSessionCreateRequest(project_id=project_id),
+            user_id=ALICE,
+            project_store=SqlAlchemyProjectStore(db_uri),
+        )
+
+
 def _import_payload(external_session_id: str, **extra: object) -> dict[str, object]:
     return {
         "source": "claude",
@@ -578,6 +620,7 @@ def _seed_claude_import_agent(db_uri: str) -> None:
 
 async def test_import_with_project_defaults_workspace_and_files_session(
     project_create_client: httpx.AsyncClient,
+    project_create_app: FastAPI,
     db_uri: str,
 ) -> None:
     """An import naming a project consumes the resolver's decisions for real."""
@@ -595,6 +638,29 @@ async def test_import_with_project_defaults_workspace_and_files_session(
     assert session.status_code == 200, session.text
     assert session.json()["workspace"] == "/work/import"
     assert session.json()["project_id"] == project_id
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    source_id = response.json()["session_id"]
+    project_create_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory"}
+    )
+    agent_headers = {
+        **_headers(),
+        **_bind_runner(db_uri, source_id),
+        ORCHESTRATION_SOURCE_HEADER: source_id,
+    }
+    inherited = await project_create_client.post(
+        "/v1/imports",
+        json=_import_payload("inherited-import"),
+        headers=agent_headers,
+    )
+    assert inherited.status_code == 201, inherited.text
+    imported = SqlAlchemyConversationStore(db_uri).get_conversation(inherited.json()["session_id"])
+    assert imported is not None and imported.project_id == project_id
+    assert imported.workspace is None
 
 
 async def test_import_with_unowned_or_unknown_project_is_404(
