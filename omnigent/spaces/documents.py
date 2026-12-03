@@ -1494,7 +1494,7 @@ class ImmutableDocumentStore:
                 raise
             return self._claim_capacity(collection, doc_id)
 
-    def _slot_order(self, collection: str, doc_id: str) -> list[str]:
+    def _slot_order(self, collection: str, doc_id: str) -> Sequence[str]:
         """Every capacity slot, in the order *doc_id* probes them, starting from its hash."""
         capacity = self._limits.max_records_per_collection
         directory = f"{self._root}/.capacity/{collection}"
