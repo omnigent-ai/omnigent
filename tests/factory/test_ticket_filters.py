@@ -138,19 +138,38 @@ def test_custom_kind_list_is_used_by_writer_and_fill(
 ) -> None:
     with tickets._session_immediate("custom_kinds") as session:
         row = session.get(SqlProject, (0, project))
-        row.config = '{"factory":{"enabled":true,"kinds":["incident","private prose"]}}'
+        row.config = (
+            '{"factory":{"enabled":true,"kinds":[{"id":"incident","name":"Incident"},'
+            '{"id":"private prose","name":"Legacy"}]}}'
+        )
     ticket = _create(tickets, project, [{"key": "kind", "value": "incident"}])
     assert _columns(tickets, project, ticket)[2] == "incident"
     tickets.update_ticket(project, ticket, actor=ACTOR, labels=[{"key": "kind", "value": "bug"}])
     assert _columns(tickets, project, ticket)[2] is None
     assert project_kinds({"factory": {"kinds": ["incident", "private prose", 1]}}) == {"incident"}
     assert project_kinds({"factory": {"kinds": "bug"}}) == set()
+    assert (
+        project_kinds({"factory": {"kinds": [{"name": "bug"}, {"id": 1}, {"id": "Bug"}]}}) == set()
+    )
     custom = _create(tickets, project, [{"key": "kind", "value": "incident"}])
     with tickets._session_immediate("seed_stale_custom_kind") as session:
         session.execute(update(SqlProjectTicket).values(kind="stale"))
     _fill(tickets, project)
     assert _columns(tickets, project, ticket)[2] is None
     assert _columns(tickets, project, custom)[2] == "incident"
+
+
+@pytest.mark.parametrize("labels", [[], [{"key": "kind", "value": "bug"}]])
+def test_projection_write_avoids_extra_flush_and_unused_project_read(
+    tickets: SqlAlchemyProjectTicketStore, project: str, labels: list[dict[str, str]]
+) -> None:
+    ticket = _create(tickets, project, [])
+    with recorded_statements(engines=[tickets._engine]) as statements:
+        tickets.update_ticket(project, ticket, actor=ACTOR, title="Updated", labels=labels)
+    assert sum(statement.startswith("UPDATE project_tickets") for statement in statements) == 1
+    project_reads = [statement for statement in statements if "FROM projects" in statement]
+    assert len(project_reads) == bool(labels)
+    assert _columns(tickets, project, ticket) == (OWNER, None, "bug" if labels else None)
 
 
 @pytest.mark.parametrize(

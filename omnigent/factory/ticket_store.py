@@ -1647,20 +1647,21 @@ def _keep_filter_columns(
     # Import locally: assignee encoding also uses this store's id parser.
     from omnigent.factory.assignees import assigned_identity
 
-    if config is None:
-        project = session.get(
-            SqlProject,
-            (
-                current_workspace_id() if row.workspace_id is None else row.workspace_id,
-                row.project_id,
-            ),
-        )
-        config = project_entity(project).config if project is not None else {}
     labels = {label["key"]: label.get("value", "") for label in row.labels}
     row.owner_id = row.requested_by.lower() if row.requested_by else None
     row.assignee_id = assigned_identity(labels.get("assignee"))
     kind = labels.get("kind")
-    row.kind = kind if kind in project_kinds(config) else None
+    if kind and config is None:
+        with session.no_autoflush:
+            project = session.get(
+                SqlProject,
+                (
+                    current_workspace_id() if row.workspace_id is None else row.workspace_id,
+                    row.project_id,
+                ),
+            )
+        config = project_entity(project).config if project is not None else {}
+    row.kind = kind if kind and kind in project_kinds(config or {}) else None
 
 
 def _lock_project(session: Session, project_id: str) -> Project | None:
