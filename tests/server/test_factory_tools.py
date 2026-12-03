@@ -406,6 +406,43 @@ async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agen
     failed, role = await _call(client, agent, "identity_create", name="Helper")
     assert not failed, role
     assert role["agent_id"] is None
+    store = SqlAlchemyProjectIdentityStore(db_uri)
+    store.update_identity(
+        project_id, role["id"], actor_user_id=ALICE, session_overrides={"permission_mode": "plan"}
+    )
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    _as(db_uri, agent, BOB)
+    for redact in (False, True):
+        option = {"redact_owner_settings": True} if redact else {}
+        failed, page = await _call(client, agent, "identity_list", **option)
+        assert not failed, page
+        viewed = next(item for item in page["data"] if item["id"] == role["id"])
+        assert viewed["session_overrides"] == ({} if redact else {"permission_mode": "plan"})
+        assert ("agent_id" in viewed) is not redact
+        assert viewed["owner_set"] == ["permission_mode"]
+        failed, edited = await _call(
+            client,
+            agent,
+            "identity_update",
+            identity_id=role["id"],
+            session_overrides={"model": "m1"},
+            **option,
+        )
+        assert not failed, edited
+        assert edited["session_overrides"] == (
+            {"model": "m1"} if redact else {"model": "m1", "permission_mode": "plan"}
+        )
+        store.update_identity(
+            project_id,
+            role["id"],
+            actor_user_id=ALICE,
+            session_overrides={"permission_mode": "plan"},
+        )
+    failed, created = await _call(
+        client, agent, "identity_create", name="Redacted", redact_owner_settings=True
+    )
+    assert not failed and "agent_id" not in created, created
+    _as(db_uri, agent, ALICE)
     for reference in (IDENTITY_AGENT_ID, None):
         failed, output = await _call(
             client, agent, "identity_update", identity_id=role["id"], agent_id=reference

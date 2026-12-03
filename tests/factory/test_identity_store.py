@@ -288,14 +288,27 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         "model": "m2",
         "effort": "high",
     }
+    preserved = store.update_identity(
+        project, identity.id, actor_user_id=MANAGER, session_overrides={"model": "m2"}
+    )
+    assert preserved is not None and preserved.session_overrides == {**kept, "model": "m2"}
+    large = store.update_identity(
+        project,
+        identity.id,
+        actor_user_id=OWNER,
+        session_overrides={"mcp_services": "x" * 4096},
+    )
+    assert large is not None
     _refused(
-        ErrorCode.FORBIDDEN,
+        ErrorCode.INVALID_INPUT,
         store.update_identity,
         project,
         identity.id,
         actor_user_id=MANAGER,
-        session_overrides={"model": "m2"},
+        name="Changed",
+        session_overrides={"model": "m" * 4096},
     )
+    assert store.get_identity(project, identity.id) == large
     cleared = store.update_identity(
         project, identity.id, actor_user_id=OWNER, session_overrides={}
     )
@@ -334,15 +347,11 @@ def test_a_manager_cant_set_placement_or_tool_overrides(
         actor_user_id=MANAGER,
         session_overrides={key: value},
     )
-    # Clearing the owner's choice is a change too.
-    _refused(
-        ErrorCode.FORBIDDEN,
-        store.update_identity,
-        project,
-        placed.id,
-        actor_user_id=MANAGER,
-        session_overrides={},
+    # Hidden owner choices survive replacement of the Manager's editable overlay.
+    preserved = store.update_identity(
+        project, placed.id, actor_user_id=MANAGER, session_overrides={}
     )
+    assert preserved is not None and preserved.session_overrides == {key: value}
     updated = store.update_identity(
         project, plain.id, actor_user_id=OWNER, session_overrides={key: value}
     )
@@ -664,7 +673,12 @@ def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
         connection.execute(
             sa.update(SqlProjectIdentity)
             .where(SqlProjectIdentity.project_id == project, SqlProjectIdentity.id == role.id)
-            .values(agent_id=None, session_overrides=json.dumps({"agent_id": agent_id}))
+            .values(
+                agent_id=None,
+                session_overrides=json.dumps(
+                    {"agent_id": agent_id, "permission_mode": "bypassPermissions"}
+                ),
+            )
         )
     legacy = store.get_identity(project, role.id)
     assert legacy is not None and legacy.agent_id == agent_id
@@ -677,6 +691,15 @@ def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
         session_overrides={"model": "m2"},
     )
     assert changed is not None and changed.agent_id == agent_id
+    assert changed.session_overrides == {"model": "m2", "permission_mode": "bypassPermissions"}
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.update_identity,
+        project,
+        role.id,
+        actor_user_id=OWNER,
+        session_overrides={"permission_mode": "bypassPermissions"},
+    )
     for reference in (None, agent_id, uuid.uuid4().hex):
         _refused(
             ErrorCode.FORBIDDEN,
@@ -698,7 +721,7 @@ def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
     )
     cleared = store.update_identity(project, role.id, actor_user_id=OWNER, agent_id=None)
     assert cleared is not None and cleared.agent_id is None
-    assert cleared.session_overrides == {"model": "m2"}
+    assert cleared.session_overrides == {"model": "m2", "permission_mode": "bypassPermissions"}
     restored = store.update_identity(project, role.id, actor_user_id=OWNER, agent_id=agent_id)
     assert restored is not None and restored.agent_id == agent_id
     for invalid in ("", "not-an-id", 123):
