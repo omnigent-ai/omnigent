@@ -765,7 +765,7 @@ class SpaceService:
             # Deleting a space can't reach the folders other users keep for it; each goes
             # the next time its user asks for the space. A trashed space keeps them for a
             # restore, and they go when it is purged.
-            if not self.store.supports_restore or self.store.trashed(app_id) is None:
+            if self._gone(app_id):
                 self._forget_own(app_id)
             raise NotFound("Space not found")
         permissions = self.access.permissions(self.viewer.user_id, space)
@@ -803,6 +803,13 @@ class SpaceService:
         if writing and not owned_by(space, self.viewer.user_id, self.viewer.registration):
             _mark_space_folders(files)
         return PrefixedFiles(files, f"{USER_SPACES_ROOT}/{space.id}")
+
+    def _gone(self, space_id: str) -> bool:
+        """Whether the space is neither live nor in its restore window. Trashed is read first:
+        a restore that lands between the two reads shows up as live, never as gone."""
+        if self.store.trashed(space_id) is not None:
+            return False
+        return self.store.get(space_id) is None
 
     def _forget_own(self, space_id: str) -> None:
         """Remove the viewer's folder for a space that no longer exists; best effort, and
@@ -1120,15 +1127,16 @@ class SpaceService:
         permissions = self.access.permissions_many(self.viewer.user_id, others)
         # A space in its restore window is kept with its entry and the viewer's folder, so a
         # restore finds them; it is only hidden from the list meanwhile.
-        trashed = {
+        # Looked up again before anything is forgotten: a restore may have put it back meanwhile.
+        missing = {
             item["space_id"]
             for item in opened
-            if item["space_id"] not in found and self.store.trashed(item["space_id"]) is not None
+            if item["space_id"] not in found and not self._gone(item["space_id"])
         }
         kept = [
             item
             for item in opened
-            if item["space_id"] in trashed
+            if item["space_id"] in missing
             or (item["space_id"] in found and permissions.get(item["space_id"], NO_ACCESS).read)
         ]
         readable = [item for item in kept if item["space_id"] in found]
@@ -1139,7 +1147,7 @@ class SpaceService:
             except (StoreError, OSError):
                 _log.warning("could not prune the opened spaces", exc_info=True)
             for item in opened:
-                if item["space_id"] not in found and item["space_id"] not in trashed:
+                if item["space_id"] not in found and item["space_id"] not in missing:
                     self._forget_own(item["space_id"])
         # Newest first, then by ID; a cursor names the last entry returned, so entries pruned
         # between pages never shift the next page past one the viewer can open.

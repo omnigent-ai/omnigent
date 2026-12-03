@@ -759,13 +759,25 @@ class LocalSpaceStore(SpaceStore):
             except FileNotFoundError:
                 return False
         owner_dir = self._owner_dir(space.owner_id, space.owner_registration)
-        with contextlib.suppress(FileNotFoundError):
-            (owner_dir / segment / space_id).unlink()
+        self._unlist_trashed(owner_dir, segment, space_id)
         # As in delete(): a busy owner index only puts off retiring the emptied segment.
         with contextlib.suppress(OSError, Conflict):
             if not os.listdir(owner_dir / segment):
                 self._drop_empty_segment(owner_dir, segment)
         return True
+
+    def _unlist_trashed(self, owner_dir: Path, segment: str, space_id: str) -> None:
+        """Removes a trashed space's owner-index marker, unless a restore has put the space back
+        meanwhile (it holds the same owner lock while it does)."""
+        try:
+            with self._owner_index(owner_dir):
+                if self._space_dir(space_id).exists():
+                    return
+                with contextlib.suppress(FileNotFoundError):
+                    (owner_dir / segment / space_id).unlink()
+        except Conflict:
+            # Busy: the marker stays, and a listing removes it as stale once the space is trashed.
+            return
 
     def _trashed_record(self, space_id: str, now: float) -> tuple[Space, str] | None:
         if not isinstance(space_id, str) or _SPACE_ID.fullmatch(space_id) is None:
@@ -880,7 +892,11 @@ class LocalSpaceStore(SpaceStore):
                 until = _trash_until(retained)
                 if until is not None and until > now:
                     continue
-                record = self._parse_record(space_id, retained)
+                try:
+                    record = self._parse_record(space_id, retained)
+                except CorruptData:
+                    # Unreadable metadata: its files still go, with nothing to report.
+                    record = None
                 if before_purge is not None:
                     try:
                         before_purge(space_id)

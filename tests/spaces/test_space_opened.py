@@ -205,3 +205,34 @@ def test_a_trashed_space_keeps_the_viewers_entry_and_folder_until_it_is_restored
     owner.restore(app["id"])
     assert [item["id"] for item in reader.shared()["items"]] == [app["id"]]
     assert reader.get_space_session(app["id"])["session_id"] == "s_read"
+
+
+def test_a_shared_list_racing_an_undo_keeps_the_restored_viewers_entry_and_folder(
+    unlisted: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = unlisted.service(1)
+    app = publish_board(owner)
+    unlisted.access.share(app, 2, EDIT)
+    reader = unlisted.service(2)
+    reader.content(app["id"])
+    reader.set_space_session(app["id"], {"session_id": "s_read"})
+    owner.delete(app["id"])
+    folder = unlisted.store._user_dir(person(2)) / "spaces" / app["id"]
+    real_get_many = unlisted.store.get_many
+    raced: list[bool] = []
+
+    def get_many_racing_an_undo(space_ids):  # type: ignore[no-untyped-def]
+        # The lookup misses the trashed space; Undo puts it back before the list decides.
+        if not raced:
+            raced.append(True)
+            owner.restore(app["id"])
+            return {}
+        return real_get_many(space_ids)
+
+    monkeypatch.setattr(unlisted.store, "get_many", get_many_racing_an_undo)
+    assert reader.shared()["items"] == []
+    monkeypatch.setattr(unlisted.store, "get_many", real_get_many)
+
+    assert opened_ids(reader) == [app["id"]]
+    assert folder.exists()
+    assert [item["id"] for item in reader.shared()["items"]] == [app["id"]]

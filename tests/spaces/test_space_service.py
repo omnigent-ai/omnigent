@@ -4497,7 +4497,13 @@ def test_a_description_too_long_is_refused_before_a_space_is_made(spaces: Fixtur
     # still exceed it, and nothing may be left behind.
     with pytest.raises(InvalidInput):
         service.create("Escaped", "\x00" * 8000)
+    # Accented text is refused for the same reason: escaped, 3,000 characters are 18 KB.
+    with pytest.raises(InvalidInput):
+        service.create("Accented", "é" * 3000)
     assert service.list_owned() == {"items": [], "next_cursor": None}
+    # The longest ASCII text the bound takes is accepted.
+    accepted = service.create("Boundary", "x" * 16382)
+    assert accepted["draft"] == {"description": "x" * 16382}
 
 
 def test_only_the_owner_can_undo_a_delete_so_another_manager_deletes_outright(
@@ -4533,3 +4539,32 @@ def test_a_restore_notifies_a_deleted_accounts_cleanup_only_after_the_space_is_w
     owner.restore(app["id"])
     # A deleted account's cleanup that starts before the write would miss the restored space.
     assert events == ["restore", "notify"]
+
+
+def test_a_read_racing_an_undo_keeps_the_restored_viewers_draft_and_session(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = spaces.service()
+    app = owner.create("Reading list", "Kept through the race")
+    owner.set_space_session(app["id"], {"session_id": "s_build"})
+    owner.delete(app["id"])
+    real_get = spaces.store.get
+    raced: list[bool] = []
+
+    def get_racing_an_undo(space_id: str):  # type: ignore[no-untyped-def]
+        # The read sees the space trashed; Undo puts it back before the read decides.
+        if not raced and space_id == app["id"]:
+            raced.append(True)
+            assert spaces.store.restore(space_id) is not None
+            return None
+        return real_get(space_id)
+
+    monkeypatch.setattr(spaces.store, "get", get_racing_an_undo)
+    with pytest.raises(NotFound):
+        owner.get(app["id"])
+    monkeypatch.setattr(spaces.store, "get", real_get)
+
+    own = spaces.store._user_dir(person(1)) / "spaces" / app["id"]
+    kept = {part for path in own.rglob("*.json") for part in path.relative_to(own).parts}
+    assert {"draft", "session"} <= kept
+    assert owner.get_space_session(app["id"])["session_id"] == "s_build"

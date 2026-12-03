@@ -903,3 +903,21 @@ def test_a_listing_during_a_restore_never_drops_the_space_being_restored(
         listing.join(timeout=30)
     monkeypatch.setattr(local_module.os, "replace", real_replace)
     assert [item.id for item in store.iter_owned(ALICE)] == [space.id]
+
+
+def test_a_trash_finishing_after_a_restore_leaves_the_restored_space_listed(
+    store: LocalSpaceStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    space = store.create(ALICE, "Board")
+    real_unlist = store._unlist_trashed
+
+    def restore_before_the_trash_unlists(owner_dir, segment, space_id):  # type: ignore[no-untyped-def]
+        # The trash has released its lock; the space is put back before its marker is removed.
+        assert store.restore(space_id) == space
+        real_unlist(owner_dir, segment, space_id)
+
+    monkeypatch.setattr(store, "_unlist_trashed", restore_before_the_trash_unlists)
+    assert store.trash(space.id, keep_until=time.time() + 3600) is True
+    assert [item.id for item in store.iter_owned(ALICE)] == [space.id]
