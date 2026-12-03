@@ -213,25 +213,19 @@ describe("ticket cleanup", () => {
     fetchMock
       .mockResolvedValueOnce(
         mockResponse(
-          { error: { code: "not_found", message: "Not found" } },
+          { error: { code: "not_found", message: "Project not found" } },
           { ok: false, status: 404 },
         ),
       )
       .mockResolvedValueOnce(mockResponse(body, init));
-    await expect(deleteProjectTickets("p_1", true)).rejects.toThrow();
+    await expect(deleteProjectTickets("p_1", true)).rejects.toThrow("Project not found");
   });
 
   it.each([
-    { status: 404, body: { error: { message: "Project not found" } }, dryRun: true },
     { status: 403, body: { detail: "Not Found" }, dryRun: true },
     { status: 404, body: { detail: "Not Found" }, dryRun: false },
   ])("does not ignore cleanup refusal %#", async ({ status, body, dryRun }) => {
     fetchMock.mockResolvedValueOnce(mockResponse(body, { ok: false, status }));
-    if (status === 404 && dryRun) {
-      fetchMock.mockResolvedValueOnce(
-        mockResponse({ accounts_enabled: false, factory_ticket_cleanup: true }),
-      );
-    }
     await expect(deleteProjectTickets("p_1", dryRun)).rejects.toThrow();
   });
 });

@@ -161,18 +161,23 @@ async def test_a_gated_off_project_delete_runs_no_factory_query(
     project_id = await _create_project(client)
     _seed(db_uri, project_id, namespace=namespace)
     before = _factory_rows(db_uri, project_id)
+    config = (await client.get(f"/v1/projects/{project_id}")).json()["config"]
     info = await client.get("/v1/info")
     assert info.status_code == 200 and info.json()["factory_ticket_cleanup"] is True
     with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
         preview = await client.post(f"/v1/projects/{project_id}/tickets:delete-all?dry_run=true")
         assert preview.status_code == 200 and preview.json()["remaining"] == 0
+        cleanup = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+        assert cleanup.status_code == 200
+        assert cleanup.json() == {"deleted": 0, "removed_rows": 0, "remaining": 0}
+        assert (await client.get(f"/v1/projects/{project_id}")).json()["config"] == config
         response = await client.delete(f"/v1/projects/{project_id}")
 
     assert response.status_code == 200
     assert statements, "the project delete itself should have run"
     touched = [s for s in statements if any(table in s for table in FACTORY_TABLES)]
     assert touched == [] and not any("beta_factory" in s for s in statements)
-    # Preview only opens the project reader; no Factory data store is opened.
+    # Never-used cleanup only opens the project reader, with no Factory data stores.
     assert set(app.state.factory._stores) == {"projects"}
     assert _factory_rows(db_uri, project_id) == before
 
