@@ -28,6 +28,7 @@ from fastapi.responses import Response
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent import a2ui_integration
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.utils import (
     generate_agent_id,
@@ -14925,6 +14926,12 @@ async def _handle_mcp_tools_call(
         return _mcp_error_response(rpc_id, -32000, "Invalid runner MCP operation id")
     operation_id = cast("str | None", operation_id_value)
     is_retry = request_state_str is not None
+    # MCP surfaces need the optional package and the server's A2UI service and feature.
+    a2ui = (
+        a2ui_integration.integration()
+        if request is not None and a2ui_integration.enabled(request.app.state)
+        else None
+    )
 
     def _runner_execute_body(
         execute_params: dict[str, Any],
@@ -14934,6 +14941,9 @@ async def _handle_mcp_tools_call(
         body: dict[str, Any] = {"method": "tools/call", "params": execute_params}
         if operation_id is not None:
             body["_omnigent_operation"] = {"id": operation_id, "step": step}
+        if a2ui is not None:
+            # Ask the runner to lift A2UI surfaces out of the result for display.
+            body["_omnigent_a2ui"] = True
         return body
 
     _logger.debug(
@@ -15284,6 +15294,7 @@ async def _handle_mcp_tools_call(
             )
 
     output: str = exec_data.get("result", {}).get("output", "")
+    original_output = output
     _logger.debug(
         "MCP tools/call execute: session=%r tool=%r output_len=%d",
         session_id,
@@ -15334,6 +15345,35 @@ async def _handle_mcp_tools_call(
             )
         output = (
             result_policy.data if isinstance(result_policy.data, str) else str(result_policy.data)
+        )
+
+    if a2ui is not None and runner_client is not None:
+
+        async def _evaluate_a2ui_part(part_json: str) -> PolicyResult:
+            # Judged by the result's engine, read-only: no label or state write persists.
+            async with _policy_evaluation_lock(session_id):
+                return await engine.evaluate(
+                    EvaluationContext(
+                        phase=Phase.TOOL_RESULT,
+                        content={"result": part_json},
+                        tool_name=namespaced_name,
+                        request_data={"name": namespaced_name, "arguments": arguments},
+                        actor=actor,
+                    ),
+                    read_only=True,
+                )
+
+        output = await a2ui.render_mcp_parts(
+            request,
+            session_id,
+            exec_data.get("result", {}).get("a2ui_parts"),
+            spec=spec,
+            tool_name=namespaced_name,
+            base_op_id=operation_id or uuid.uuid4().hex,
+            result_policy=result_policy,
+            original_output=original_output,
+            final_output=output,
+            evaluate_part=_evaluate_a2ui_part,
         )
 
     result: dict[str, Any] = {"content": [{"type": "text", "text": output}]}
