@@ -3,6 +3,8 @@
 import json
 from types import SimpleNamespace
 
+import httpx
+
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
@@ -653,6 +655,42 @@ async def test_a_responder_writes_nothing_and_its_lead_messages_stay_marked_untr
         )
     )
     assert "may message only the project's Lead" in json.dumps(refused), refused
+
+
+async def test_a_source_that_names_no_session_is_refused_like_a_responder(
+    multi_user_client, db_uri
+):
+    """A malformed source gets 403 on a ticket write; a responder too, and others still write."""
+    client = multi_user_client
+    project = await _project(client, ALICE, "zz-malformed-source (throwaway)")
+    pid = project["id"]
+    link = await client.put(f"/v1/projects/{pid}/slack", json=LINK, headers=_as_user(ALICE))
+    tickets = f"/v1/projects/{pid}/tickets"
+    ticket = await client.post(tickets, json={"title": "Ship it"}, headers=_as_user(ALICE))
+    comments = f"{tickets}/{ticket.json()['id']}/comments"
+
+    async def comment(headers: dict[str, str]) -> httpx.Response:
+        return await client.post(comments, json={"text": "Checked."}, headers=headers)
+
+    for source in ("session", "lead", "conv_short", "0" * 31):
+        refused = await comment({**_as_user(ALICE), ORCHESTRATION_SOURCE_HEADER: source})
+        assert refused.status_code == 403, (source, refused.text)
+        assert "isn't a valid session ID" in refused.text
+    conversations, permissions = (
+        SqlAlchemyConversationStore(db_uri),
+        SqlAlchemyPermissionStore(db_uri),
+    )
+    responder = conversations.create_conversation(
+        project_id=pid, labels={SLACK_RESPONDER_LABEL_KEY: f"{link.json()['id']}:{THREAD}"}
+    )
+    agent = conversations.create_conversation(project_id=pid)
+    for session in (responder, agent):
+        permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    refused = await comment(_session_headers(db_uri, responder.id, ALICE))
+    assert refused.status_code == 403 and "Slack thread's responder" in refused.text
+    for headers in (_session_headers(db_uri, agent.id, ALICE), _as_user(ALICE)):
+        written = await comment(headers)
+        assert written.status_code == 201, written.text
 
 
 async def test_a_manager_signed_in_with_other_letter_case_can_change_the_link(

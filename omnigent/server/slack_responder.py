@@ -21,7 +21,7 @@ from omnigent.stores.conversation_store import (
     SLACK_RESPONDER_LABEL_KEY,
     SLACK_RESPONDER_ROLE_LABEL_KEY,
 )
-from omnigent.util.uuid import normalize_uuid
+from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -226,15 +226,27 @@ def responder_of(conversation: Conversation) -> SlackResponder | None:
     return SlackResponder(normalize_uuid(conversation.id), binding_id, thread_ts, role_id)
 
 
+def _names_a_session(source: str) -> bool:
+    """Whether *source* is a session ID in a form the store accepts."""
+    try:
+        uuid_to_bytes(source)
+    except InvalidUuidError:
+        return False
+    return True
+
+
 def calling_responder_lineage(
     request: Request, conversations: ConversationStore
 ) -> SlackResponder | None:
     """The responder the calling agent runs under, itself or as a sub-agent or side chat.
 
-    Requests without the orchestration-source header (people) never are. A lineage
-    deeper than the bound is treated as a responder, so it is refused rather than let in.
+    Requests without the orchestration-source header (people) never are. A source that
+    names no session, or a lineage deeper than the bound, can't be checked, so it is
+    treated as a responder and refused rather than let in.
     """
     raw_source = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
+    if raw_source and not _names_a_session(raw_source):
+        return SlackResponder("", "", "")
     current_id = normalize_uuid(raw_source) if raw_source else None
     seen: set[str] = set()
     while current_id is not None:
@@ -264,6 +276,12 @@ def refuse_slack_responder(
     """
     if ORCHESTRATION_SOURCE_HEADER not in request.headers:
         return
+    source = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
+    if source and not _names_a_session(source):
+        raise OmnigentError(
+            f"{action} is refused: the calling session's ID isn't a valid session ID",
+            code=ErrorCode.FORBIDDEN,
+        )
     if calling_responder_lineage(request, conversations) is not None:
         raise OmnigentError(
             f"{action} is refused for a Slack thread's responder. Ask the project's Lead "
