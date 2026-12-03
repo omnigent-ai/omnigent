@@ -1163,6 +1163,68 @@ describe("where was I tasks", () => {
     expect(card()?.querySelector(".live-dot")?.getAttribute("data-live")).toBe("needs_input");
   });
 
+  it("reads from the first page soon after an answer, once for a burst of changes, and polls faster while something waits", async () => {
+    let waiting = true;
+    const asked: { after?: string }[] = [];
+    // Four pages: a poll reads three and stops with a cursor; s1 is on the first.
+    const pages: Record<string, { items: unknown[]; nextCursor: string | null }> = {
+      first: { items: [{ id: "s1", status: "idle", needsInput: true }], nextCursor: "c2" },
+      c2: { items: [{ id: "x2", status: "idle" }], nextCursor: "c3" },
+      c3: { items: [{ id: "x3", status: "idle" }], nextCursor: "c4" },
+      c4: { items: [{ id: "x4", status: "idle" }], nextCursor: null },
+    };
+    const delays: number[] = [];
+    const realSetTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation(((handler: () => void, ms?: number) => {
+      if (ms === 3000 || ms === 20000) delays.push(ms);
+      // Keep the long poll timers from firing during the test.
+      return realSetTimeout(handler, ms === 3000 || ms === 20000 ? 60_000 : ms);
+    }) as typeof setTimeout);
+    const { emit, ready, setPendingInput, pendingListenerCount } = startRadar({
+      pendingInput: true,
+      listSessions: (params) => {
+        asked.push(params);
+        const page = pages[params.after ?? "first"];
+        if (!params.after) {
+          return Promise.resolve({
+            ...page,
+            items: [{ id: "s1", status: "idle", needsInput: waiting }],
+          });
+        }
+        return Promise.resolve(page);
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+    const card = () => document.querySelector('.session[data-omnigent-label="Ramp checkout flag"]');
+
+    button("Show live status")?.click();
+    await waitFor(() => expect(asked).toHaveLength(3));
+    await waitFor(() => expect(card()?.textContent).toContain("Awaiting response"));
+    // Something waits, so the next poll comes sooner.
+    await waitFor(() => expect(delays.at(-1)).toBe(3000));
+    await waitFor(() => expect(pendingListenerCount()).toBe(1));
+    setPendingInput([
+      { sessionId: "s1", kind: "question", count: 1, since: 1 },
+      { sessionId: "x2", kind: "permission", count: 1, since: 1 },
+    ]);
+    await waitFor(() => expect(card()?.querySelector("button.answer")).not.toBeNull());
+
+    // Answered: a burst of report changes asks for one read, from the first page (not page c4,
+    // where the last walk stopped), and the card follows that read.
+    waiting = false;
+    const before = asked.length;
+    setPendingInput([{ sessionId: "x2", kind: "permission", count: 1, since: 1 }]);
+    setPendingInput([]);
+    await waitFor(() => expect(card()?.textContent).not.toContain("Awaiting response"));
+    const fresh = asked.slice(before);
+    expect(fresh[0]).toEqual({ limit: 100 });
+    expect(fresh.filter((params) => !params.after)).toHaveLength(1);
+    // Nothing waits now: back to the usual pace.
+    await waitFor(() => expect(delays.at(-1)).toBe(20000));
+  });
+
   it("takes Answer from Omnigent's report and the status from the space's own polls", async () => {
     let waiting = true;
     const { emit, ready, setPendingInput, pendingListenerCount, shown } = startRadar({
