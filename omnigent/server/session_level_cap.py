@@ -102,6 +102,9 @@ def continuation_level_cap(source: Conversation, requested: int | None = None) -
 
 #: Why a capped session doesn't launch, resume or take input while Factory is off.
 FACTORY_OFF_REFUSAL = "A session with a level cap can't run while Factory is off"
+#: The launch error code for a session that can't run at all right now, such as a
+#: capped session while Factory is off. Trying again won't help until that changes.
+SESSION_CANNOT_RUN_ERROR_CODE = "session_cannot_run"
 
 
 def capped_session_run_refusal(factory: Any, session: Conversation) -> str | None:
