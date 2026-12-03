@@ -188,6 +188,12 @@ the header menu), and each place is a separate entry point.
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode
   disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
+- `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
+  and edits added as outputs. Each stays a link and, once GitHub answers as the
+  viewer's connected account or publicly, shows Draft, Open, Closed or Merged,
+  plus merge conflicts and CI while open. Without a status the link stays
+  plain; older servers show no section
+  (`web/src/projectHome/FactoryTicketPullRequests.test.tsx`).
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;

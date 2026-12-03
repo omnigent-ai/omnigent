@@ -75,6 +75,7 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.stages import CANCELLED, DONE, Stage, Stages, project_stages
+from omnigent.factory.ticket_outputs import OUTPUT_EVENT, linked_pull_requests, output_events
 from omnigent.factory.ticket_store import (
     EVENT_PAGE_MAX,
     FILTER_COUNT_LANES_MAX,
@@ -82,6 +83,7 @@ from omnigent.factory.ticket_store import (
     FILTER_NULL,
     HANDOFF_PAYLOAD_KEY,
     RELATED_IDS_MAX,
+    TICKET_EVENT_CAP,
     TICKET_PAGE_MAX,
     Ticket,
     TicketChange,
@@ -131,6 +133,8 @@ COMPLETION_PAGE = EVENT_PAGE_MAX
 #: Activity reads one ``completed_since`` listing makes before it stops at a ticket:
 #: each history read counts one, plus one per entry it returns.
 COMPLETED_SINCE_EVENT_BUDGET = 1_000
+#: Most of a ticket's latest pull requests its listing returns, from one bounded read.
+PULL_REQUESTS_MAX = 20
 
 _Hit = TypeVar("_Hit")
 
@@ -759,8 +763,10 @@ def update_ticket(
     comment: str | None = None,
     audience: str | None = None,
     final: bool = False,
+    outputs: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """Edit a ticket's fields, move it, change its labels and post a comment, at once.
+    """Edit a ticket's fields, move it, change its labels, post a comment and add its
+    outputs (the pull requests its work opened), at once.
 
     Label adds and removes apply to the labels as they are when the write commits,
     so concurrent label edits all survive. A final update is valid only when the
@@ -793,6 +799,7 @@ def update_ticket(
     if removed & {label["key"] for label in added}:
         raise _invalid("A label key can't be both added and removed")
     related = _related(ticket_key, related_ids) if related_ids is not None else None
+    linked = output_events(outputs)
     answering = comment is not None and _answers_person(factory, caller, ticket_key)
     default = (
         _agent_default(factory, caller, audience, final=final, answering=answering)
@@ -802,7 +809,7 @@ def update_ticket(
     comment = _text(comment, "comment", COMMENT_MAX_CHARS) if comment is not None else None
     posted = _comment(caller, comment, audience or default, final) if comment is not None else None
     requested = (new_title, new_description, stage_id, related, posted)
-    if all(value is None for value in requested) and not added and not removed:
+    if all(value is None for value in requested) and not (added or removed or linked):
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
@@ -861,6 +868,8 @@ def update_ticket(
         summary = _summary(comment_payload, comment)
         if summary is None and changes:
             summary = f"Moved to {moved_to.name}" if moved_to is not None else "Updated the ticket"
+        if summary is None and linked:
+            summary = "Linked a pull request" if len(linked) == 1 else "Linked pull requests"
         return TicketChange(
             title=new_title,
             description=new_description,
@@ -872,7 +881,7 @@ def update_ticket(
             comment=comment_payload,
             comment_with_move=final and moved_to is not None,
             settles_handoffs_for=_settles_handoffs(caller, comment_payload, answering),
-            events=_ask_events(settled, redacted=ask_redacted),
+            events=(*_ask_events(settled, redacted=ask_redacted), *linked),
         )
 
     with _store_errors():
@@ -900,12 +909,15 @@ def comment_on_ticket(
     text: str,
     audience: str | None = None,
     final: bool = False,
+    outputs: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """Comment on a ticket (Editor); *final* posts its final update for the human.
+    """Comment on a ticket (Editor), adding any *outputs* it reports; *final* posts its
+    final update for the human.
 
     :returns: The ticket and the comment.
     """
     require_level(caller, LEVEL_EDIT)
+    linked = output_events(outputs)
     answering = _answers_person(factory, caller, ticket_id)
     default = _agent_default(factory, caller, audience, final=final, answering=answering)
     text = _text(text, "comment", COMMENT_MAX_CHARS)
@@ -931,6 +943,7 @@ def comment_on_ticket(
                 latest_update=_summary(comment_payload, text),
                 comment=comment_payload,
                 settles_handoffs_for=settles,
+                events=linked,
             )
         return TicketChange(
             labels=settled.labels,
@@ -938,6 +951,7 @@ def comment_on_ticket(
             latest_update=_summary(comment_payload, text),
             comment=comment_payload,
             settles_handoffs_for=settles,
+            events=linked,
         )
 
     hint = "; post the final update with the move into an end stage" if final else ""
@@ -1284,6 +1298,31 @@ def list_events(
     return {
         "data": [event_view(event, roles) for event in page.items],
         "next_cursor": page.next_cursor,
+    }
+
+
+def pull_requests(
+    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str
+) -> dict[str, Any]:
+    """The ticket's latest linked pull requests, oldest first.
+
+    One indexed read of its newest outputs finds up to :data:`PULL_REQUESTS_MAX`;
+    ``has_more`` says older outputs may link more.
+    """
+    require_level(caller, LEVEL_READ)
+    ticket = _found(factory, caller, ticket_id)
+    with _store_errors():
+        outputs = factory.tickets.recent_events(
+            caller.project.id,
+            ticket.id,
+            OUTPUT_EVENT,
+            before=TICKET_EVENT_CAP,
+            limit=EVENT_PAGE_MAX,
+        )
+    links = linked_pull_requests((event.payload for event in outputs), PULL_REQUESTS_MAX + 1)
+    return {
+        "data": [{"url": url} for url in reversed(links[:PULL_REQUESTS_MAX])],
+        "has_more": len(links) > PULL_REQUESTS_MAX or len(outputs) == EVENT_PAGE_MAX,
     }
 
 

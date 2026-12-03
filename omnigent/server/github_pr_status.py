@@ -1,0 +1,211 @@
+"""Live state and CI of GitHub pull requests, read-only and briefly cached.
+
+Feeds the status pills on a Factory ticket's pull request links. Reads use the
+viewer's own connected GitHub account when they have one, then GitHub's public API
+without credentials, and each account's results are cached apart, so nobody sees
+a status read with someone else's credentials. A PR GitHub won't show (no network,
+rate limit, private repo) has no status, and its link stays plain.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
+
+import httpx
+from cachetools import LRUCache
+
+from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.github_identity import resolve_access_token
+
+# A glance, not a feed; also keeps unauthenticated reads well under GitHub's hourly limit.
+CACHE_TTL_S = 60.0
+#: Cache scope of reads made without credentials, which every viewer may share.
+PUBLIC_SCOPE = "public"
+_FETCH_TIMEOUT_S = 6.0
+_API_BASE = "https://api.github.com/"
+# GitHub's owner and repository names; a dot-only name would leave the repository's path.
+_PR_URL = re.compile(
+    r"^https://github\.com/(?P<owner>[A-Za-z0-9][A-Za-z0-9-]*)/(?P<repo>(?!\.+/)[A-Za-z0-9_.-]+)"
+    r"/pull/(?P<number>[1-9][0-9]*)$"
+)
+_SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_FAILED_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "action_required"})
+_FAILED_STATES = frozenset({"failure", "error"})
+_NO_CHECKS = {"failing": 0, "pending": 0, "total": 0, "partial": False}
+
+_cache: WorkspaceScopedCache[tuple[str, str], tuple[float, dict[str, Any] | None]] = (
+    WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
+)
+
+#: Reads one GitHub REST path, raising :class:`GitHubReadError` when it can't.
+Fetch = Callable[[str], Awaitable[Any]]
+
+
+class GitHubReadError(Exception):
+    """GitHub didn't answer a read."""
+
+
+async def viewer_credential(app_state: Any, user_id: str | None) -> tuple[str, str | None]:
+    """The cache scope and token for reads as *user_id*'s connected GitHub account.
+
+    Without the server's GitHub integration or the user's connection, reads go
+    without credentials under :data:`PUBLIC_SCOPE`.
+
+    :returns: ``(scope, token)``; *token* is ``None`` for unauthenticated reads.
+    """
+    store = getattr(app_state, "github_store", None)
+    client = getattr(app_state, "github_client", None)
+    if store is None or client is None:
+        return PUBLIC_SCOPE, None
+    user = user_id if user_id is not None else RESERVED_USER_LOCAL
+    token = await resolve_access_token(user, store=store, client=client)
+    return (f"user:{user}", token) if token else (PUBLIC_SCOPE, None)
+
+
+def _client_fetch(client: httpx.AsyncClient, token: str | None) -> Fetch:
+    """Read paths as *token*'s account, then without credentials."""
+    accept = {"Accept": "application/vnd.github+json"}
+    attempts = ([{**accept, "Authorization": f"Bearer {token}"}] if token else []) + [accept]
+
+    async def fetch(path: str) -> Any:
+        for headers in attempts:
+            try:
+                response = await client.get(path, headers=headers)
+                if response.status_code == 200:
+                    return response.json()
+            except (httpx.HTTPError, ValueError):
+                continue
+        raise GitHubReadError(path)
+
+    return fetch
+
+
+async def _checks(owner: str, repo: str, sha: str, fetch: Fetch) -> tuple[dict[str, Any], bool]:
+    """Bucket the head commit's check runs and commit statuses into failing / pending / total."""
+    runs, combined = await asyncio.gather(
+        fetch(f"repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100"),
+        fetch(f"repos/{owner}/{repo}/commits/{sha}/status"),
+        return_exceptions=True,
+    )
+    failing = pending = total = 0
+    partial = False
+    read_any = False
+    try:
+        if isinstance(runs, BaseException):
+            raise runs
+        listed = runs.get("check_runs") or []
+        read_any = True
+        partial = int(runs.get("total_count") or 0) > len(listed)
+        for run in listed:
+            total += 1
+            if run.get("status") != "completed":
+                pending += 1
+            elif run.get("conclusion") in _FAILED_CONCLUSIONS:
+                failing += 1
+    except (GitHubReadError, AttributeError, TypeError, ValueError):
+        partial = True
+    try:
+        if isinstance(combined, BaseException):
+            raise combined
+        statuses = combined.get("statuses") or []
+        read_any = True
+        for status in statuses:
+            total += 1
+            if status.get("state") == "pending":
+                pending += 1
+            elif status.get("state") in _FAILED_STATES:
+                failing += 1
+    except (GitHubReadError, AttributeError, TypeError, ValueError):
+        partial = True
+    checks = {"failing": failing, "pending": pending, "total": total, "partial": partial}
+    return checks, read_any
+
+
+async def _read_status(url: str, fetch: Fetch) -> dict[str, Any] | None:
+    match = _PR_URL.match(url)
+    if match is None:
+        return None
+    owner, repo, number = match["owner"], match["repo"], match["number"]
+    try:
+        pr = await fetch(f"repos/{owner}/{repo}/pulls/{number}")
+    except GitHubReadError:
+        return None
+    if not isinstance(pr, dict) or pr.get("state") not in ("open", "closed"):
+        return None
+    state = "MERGED" if pr.get("merged_at") else "OPEN" if pr["state"] == "open" else "CLOSED"
+    head = pr.get("head")
+    sha = head.get("sha") if isinstance(head, dict) else None
+    if state == "OPEN" and isinstance(sha, str) and _SHA.match(sha):
+        checks, supported = await _checks(owner, repo, sha, fetch)
+    else:
+        checks, supported = dict(_NO_CHECKS), state != "OPEN"
+    mergeable = pr.get("mergeable_state")
+    return {
+        "url": url,
+        "state": state,
+        "is_draft": pr.get("draft") is True,
+        "merge_state_status": mergeable.upper() if isinstance(mergeable, str) else None,
+        "checks_supported": supported,
+        "checks": checks,
+    }
+
+
+async def _status(
+    url: str, scope: str, fetch: Fetch, now: Callable[[], float]
+) -> dict[str, Any] | None:
+    cached = _cache.get((scope, url))
+    if cached is not None and cached[0] > now():
+        return cached[1]
+    status = await _read_status(url, fetch)
+    current = now()
+    # Drop expired entries so the cache holds only PRs viewed in the last minute.
+    for key, (expires, _) in _cache.items():
+        if expires <= current:
+            _cache.pop(key, None)
+    # Failures are cached too, so an unreachable GitHub isn't asked again on every view.
+    _cache[(scope, url)] = (current + CACHE_TTL_S, status)
+    return status
+
+
+async def pull_request_statuses(
+    urls: Sequence[str],
+    *,
+    scope: str,
+    token: str | None = None,
+    fetch: Fetch | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    now: Callable[[], float] = time.monotonic,
+) -> list[dict[str, Any]]:
+    """The live status of each PR at *urls* that GitHub shows, in order; others are left out.
+
+    Each status is cached for :data:`CACHE_TTL_S` under *scope*.
+
+    :param urls: Canonical ``https://github.com/<owner>/<repo>/pull/<n>`` URLs; others
+        have no status.
+    :param scope: Whose reads these are: :data:`PUBLIC_SCOPE`, or the account *token* is.
+    :param token: The viewer's GitHub token, from :func:`viewer_credential`.
+    :param fetch: Reads one REST path; defaults to the GitHub API as *token*, then
+        without credentials.
+    :param transport: The GitHub API's HTTP transport (tests); ``None`` uses the network.
+    """
+    if not urls:
+        return []
+    if fetch is not None:
+        statuses = await asyncio.gather(*(_status(url, scope, fetch, now) for url in urls))
+        return [status for status in statuses if status is not None]
+    async with httpx.AsyncClient(
+        base_url=_API_BASE, timeout=_FETCH_TIMEOUT_S, transport=transport
+    ) as client:
+        return await pull_request_statuses(
+            urls, scope=scope, fetch=_client_fetch(client, token), now=now
+        )
+
+
+def clear_cache() -> None:
+    """Forget cached statuses (tests)."""
+    _cache.clear()

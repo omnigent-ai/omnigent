@@ -79,8 +79,10 @@ a question.
 
 ### What goes where on a ticket
 - The description holds the goal, what counts as done, and the current context.
-- Comments hold approaches, decisions, findings, evidence and results, and the link to
-  every pull request the work opens. Keep earlier comments; correct one with a new one.
+- Comments hold approaches, decisions, findings, evidence and results. Add every pull
+  request the work opens to the comment or update that reports it, as an `outputs` entry
+  of type `pull_request`, so the ticket lists it with its live state. Keep earlier
+  comments; correct one with a new one.
 - `omnigent_factory__ticket_update` changes the stage, description and labels, and can add
   the comment that explains the change in the same call. `add_labels` replaces any label
   with the same key, and `remove_labels` removes labels by key, so the others stay.

@@ -99,6 +99,24 @@ export interface TicketSession {
   involvement: string | null;
 }
 
+/** `GET .../pull-requests`: the ticket's latest linked pull requests, oldest first. */
+export interface TicketPullRequests {
+  data: { url: string }[];
+  /** Older outputs may link more than the listing read. */
+  has_more: boolean;
+}
+
+/** One linked pull request's live GitHub state, read as the viewer and up to a minute old. */
+export interface TicketPullRequestStatus {
+  url: string;
+  state: "OPEN" | "CLOSED" | "MERGED";
+  is_draft: boolean;
+  merge_state_status: string | null;
+  /** False when GitHub wouldn't show the head commit's checks. */
+  checks_supported?: boolean;
+  checks: { failing: number; pending: number; total: number; partial?: boolean };
+}
+
 export interface TicketReadState {
   ticket_id: string;
   unread: boolean;
@@ -247,6 +265,21 @@ export function listTicketSessions(
   after: string | null = null,
 ): Promise<Page<TicketSession>> {
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
+}
+
+export function listTicketPullRequests(
+  projectId: string,
+  ticketId: string,
+): Promise<TicketPullRequests> {
+  return request(ticketPath(projectId, ticketId, "/pull-requests"));
+}
+
+/** The linked pull requests GitHub shows; one it won't is left out. */
+export function getTicketPullRequestStatuses(
+  projectId: string,
+  ticketId: string,
+): Promise<{ data: TicketPullRequestStatus[] }> {
+  return request(ticketPath(projectId, ticketId, "/pull-requests/status"));
 }
 
 /** File a ticket in the project's first stage. */

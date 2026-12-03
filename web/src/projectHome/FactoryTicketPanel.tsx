@@ -40,6 +40,7 @@ import { FactoryTicketDecision } from "./FactoryTicketDecision";
 import { TicketAssigneePicker, TicketLabelChips, TicketLabelEditor } from "./FactoryTicketLabels";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
+import { FactoryTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 
 const NO_RELATED: string[] = [];
@@ -269,6 +270,7 @@ export function FactoryTicketPanel({
           </>
         )}
       </dl>
+      <FactoryTicketPullRequests projectId={projectId} ticketId={ticketId} />
       <FactoryTicketRoles
         projectId={projectId}
         ticketId={ticketId}
