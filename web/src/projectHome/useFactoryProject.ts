@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useProjects } from "@/hooks/useConversations";
 import { isFeatureEnabled } from "@/lib/capabilities";
@@ -9,6 +10,7 @@ import {
   listSharedFactoryProjects,
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
+import { dropFactoryDrafts } from "./factoryTicketDrafts";
 
 /** Probe shared projects only when the server can serve an enabled Factory owner. */
 export function useFactoryFeature(): boolean {
@@ -89,6 +91,11 @@ export function useFactoryProject(projectName: string): {
   const unavailable = settings.error instanceof ApiError && settings.error.status === 404;
   const denied =
     settings.error instanceof ApiError && [401, 403, 404].includes(settings.error.status);
+  // A project the viewer is refused keeps no unsent ticket text; an expired sign-in keeps it.
+  const refused = settings.error instanceof ApiError && [403, 404].includes(settings.error.status);
+  useEffect(() => {
+    if (refused && candidateId !== null) dropFactoryDrafts(candidateId);
+  }, [refused, candidateId]);
   return {
     owner: ownProject !== undefined,
     projectId: featureOn && settings.data !== undefined && !denied ? candidateId : null,

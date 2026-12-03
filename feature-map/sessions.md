@@ -175,18 +175,23 @@ the header menu), and each place is a separate entry point.
   a "Waiting on" line for others), each role's session status and related
   tickets. Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
-  long ones, and folds runs of agent notes until opened or linked to. Viewers can
-  read; Editors and Managers can create, edit, label, assign and move tickets, and
-  the server still refuses protected labels. On servers with ticket filters,
-  **Group** splits the stage columns into the lanes the server lists: Owner
-  lanes, where the database compares owner ids exactly. Each cell pages on its
-  own with **Load more**, and **Load more lanes** fetches the next lanes. Lanes
-  past the eighth start collapsed and load when expanded; folded end stages show
-  as one Finished column there too, reading none of their cells. Older servers without
-  ticket-service availability retain the sessions board
-  (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
+  long ones, and folds runs of agent notes until opened or linked to. The comment
+  box suggests the project's roles after "@" (a mention sends the comment to that
+  role), Ctrl+Enter or Cmd+Enter posts it, and the question's **Reply in your own
+  words** goes to it. Unsent comments and new tickets stay as drafts in this
+  browser window for the signed-in person, and a ticket's or project's go once
+  the viewer is refused it. Viewers can read; Editors and Managers can create,
+  edit, label, assign and move tickets, and the server still refuses protected
+  labels. On servers with ticket filters, **Group** splits the stage columns into
+  the lanes the server lists: Owner lanes, where the database compares owner ids
+  exactly. Each cell pages on its own with **Load more**, and **Load more lanes**
+  fetches the next lanes. Lanes past the eighth start collapsed and load when
+  expanded; folded end stages show as one Finished column there too, reading none
+  of their cells. Older servers without ticket-service availability retain the
+  sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactoryTicketDetails.test.tsx`,
-  `web/src/projectHome/FactoryTicketActivity.test.tsx`).
+  `web/src/projectHome/FactoryTicketActivity.test.tsx`,
+  `web/src/projectHome/FactoryRoleMentions.test.tsx`).
   When beta is available, the board's spend control is marked **Beta** and shows
   the last seven UTC days of approximate spend. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can

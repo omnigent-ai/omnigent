@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import type * as IdentityModule from "@/lib/identity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -52,6 +53,11 @@ vi.mock("@/projectHome/ProjectSessionPanel", () => ({
 }));
 
 vi.mock("@/lib/ticketActivityUpdates", () => ({ watchTicketActivity: vi.fn() }));
+// Drafts are kept once the server has said who's signed in.
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  getIdentityStatus: () => ({ kind: "signedIn", userId: null }),
+}));
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
@@ -323,6 +329,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
   useProjectBoardSearchStore.setState({ query: "" });
+  // Ticket drafts outlive a render, so each test starts without another's.
+  sessionStorage.clear();
 });
 
 describe("Expanded Factory ticket", () => {
@@ -1461,6 +1469,56 @@ describe("Factory ticket board levels", () => {
     );
     expect(await within(panel).findByText("Starting on this.")).toBeInTheDocument();
     expect(within(panel).queryByRole("alert")).toBeNull();
+  });
+
+  it("drops an unsent comment on a ticket that's removed while it's open", async () => {
+    const emitFrame = captureSessionFrames();
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
+      target: { value: "Half a thought" },
+    });
+    const drafts = () =>
+      Object.keys(sessionStorage).filter((key) => key.includes("factory-tickets"));
+    expect(drafts()).toHaveLength(1);
+    act(() => emitFrame({ type: "ticket_removed", project_id: PROJECT_ID, ticket_id: TICKET_ID }));
+    await within(panel).findByRole("alert");
+    expect(drafts()).toEqual([]);
+  });
+
+  it("keeps an unsent new ticket across closing the form, and files it with Ctrl+Enter", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Add an audit log" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+      target: { value: "Record who changed what." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    cleanup();
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Add an audit log");
+    const description = screen.getByRole("textbox", { name: "Description" });
+    expect(description).toHaveValue("Record who changed what.");
+    expect(recorded.some((request) => request.method === "POST")).toBe(false);
+    fireEvent.keyDown(description, { key: "Enter", ctrlKey: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${NEW_TICKET_ID}`),
+    );
+    expect(recorded).toContainEqual({
+      method: "POST",
+      path: `/v1/projects/${PROJECT_ID}/tickets`,
+      body: { title: "Add an audit log", description: "Record who changed what." },
+    });
+    // A filed ticket leaves no draft behind for the next one.
+    expect(Object.keys(sessionStorage).filter((key) => key.includes("factory-tickets"))).toEqual(
+      [],
+    );
   });
 
   it.each(["leave", "reopen", "edit"])(

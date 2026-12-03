@@ -2,7 +2,7 @@
 // sessions, related tickets and activity. Editors edit, move, label and comment;
 // everyone else reads.
 
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PencilIcon, RotateCcwIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -29,12 +29,14 @@ import {
   type FactoryStage,
   type Ticket,
   type TicketEdit,
+  type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { ApiError } from "@/lib/sessionsApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
+import { RoleMentionTextarea } from "./FactoryRoleMentions";
 import { StageIcon } from "./FactoryStageAppearance";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
@@ -47,8 +49,11 @@ import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
+import { submitOnCommandEnter } from "./factoryFormKeys";
+import { dropFactoryDrafts, useFactoryDraft } from "./factoryTicketDrafts";
 
 const NO_RELATED: string[] = [];
+const NO_ROLES: ProjectIdentity[] = [];
 
 interface TicketPanelLayoutProps {
   boardHref: string;
@@ -133,6 +138,7 @@ export function FactoryTicketPanel({
       ) {
         removalRevision.current += 1;
         setRemovedKey(`${projectId}:${ticketId}`);
+        dropFactoryDrafts(projectId, ticketId);
         setEditing(false);
         setTitle("");
         setDescription("");
@@ -148,6 +154,14 @@ export function FactoryTicketPanel({
   });
   const accessLost =
     ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
+  // A ticket the viewer is refused keeps no unsent comment. An expired sign-in (401) keeps it
+  // for the person to post once they're back.
+  const refused =
+    ticketQuery.error instanceof ApiError && [403, 404].includes(ticketQuery.error.status);
+  useEffect(() => {
+    if (refused) dropFactoryDrafts(projectId, ticketId);
+  }, [refused, projectId, ticketId]);
+  const commentBox = useRef<HTMLTextAreaElement>(null);
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
   if (!ticket) {
     return (
@@ -387,6 +401,10 @@ export function FactoryTicketPanel({
               identities={identities.data}
               canAnswer={canEdit}
               answer={answer}
+              onReply={() => {
+                commentBox.current?.scrollIntoView({ block: "center" });
+                commentBox.current?.focus();
+              }}
             />
           )}
           <TicketActivity
@@ -397,6 +415,8 @@ export function FactoryTicketPanel({
             paused={activityPaused}
             viewerId={viewerId}
             fileSessionId={leadSessionId}
+            roles={identities.data?.data ?? NO_ROLES}
+            commentBox={commentBox}
           />
         </>
       )}
@@ -483,6 +503,8 @@ function TicketActivity({
   paused,
   viewerId,
   fileSessionId,
+  roles,
+  commentBox,
 }: {
   projectId: string;
   ticketId: string;
@@ -491,8 +513,11 @@ function TicketActivity({
   paused: boolean;
   viewerId: string | null;
   fileSessionId: string | null;
+  /** The roles a comment can mention. */
+  roles: readonly ProjectIdentity[];
+  commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
-  const [text, setText] = useState("");
+  const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
   const comment = useTicketWrite(
     projectId,
     ticketId,
@@ -501,7 +526,8 @@ function TicketActivity({
   );
   function post(event: FormEvent) {
     event.preventDefault();
-    if (text.trim()) comment.mutate(text.trim());
+    // Ctrl/Cmd+Enter submits without the button, so a post in flight holds the next.
+    if (text.trim() && !comment.isPending) comment.mutate(text.trim());
   }
   return (
     <div className="flex flex-col gap-3">
@@ -516,13 +542,16 @@ function TicketActivity({
       )}
       {canEdit && (
         <form onSubmit={post} className="flex flex-col gap-2">
-          <Textarea
+          <RoleMentionTextarea
+            ref={commentBox}
             aria-label="Comment"
-            placeholder="Add a comment"
+            placeholder="Add a comment; @ mentions a role"
             value={text}
             maxLength={2000}
             rows={3}
-            onChange={(event) => setText(event.target.value)}
+            roles={roles}
+            onValueChange={setText}
+            onKeyDown={submitOnCommandEnter}
           />
           {comment.isError && <WriteError error={comment.error} />}
           <Button

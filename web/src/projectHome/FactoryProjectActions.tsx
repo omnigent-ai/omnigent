@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronDownIcon, MessageCirclePlusIcon, PlusIcon } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -22,6 +22,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { createTicket, factoryKeys, writeErrorMessage } from "@/lib/factoryApi";
 import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { submitOnCommandEnter } from "./factoryFormKeys";
+import { useFactoryDraft } from "./factoryTicketDrafts";
 import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
 
 /** Owns a New ticket draft and write while triggers beneath it can come and go. */
@@ -34,8 +36,13 @@ export function FactoryNewTicketDialog({
 }) {
   const formId = useId();
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState({ title: "", description: "" });
-  const { title, description } = draft;
+  const [title, setTitle] = useFactoryDraft(projectId, null, "title");
+  const [description, setDescription] = useFactoryDraft(projectId, null, "description");
+  // The draft as it stands when a filing finishes, which may be after edits made meanwhile.
+  const latestDraft = useRef({ title, description });
+  useEffect(() => {
+    latestDraft.current = { title, description };
+  });
   const mutationKey = [...factoryKeys.board(projectId), "create"];
   const creating = useIsMutating({ mutationKey }) > 0;
   const queryClient = useQueryClient();
@@ -50,11 +57,12 @@ export function FactoryNewTicketDialog({
       }),
     onSuccess: (_ticket, submitted) => {
       void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
-      setDraft((current) =>
-        current.title === submitted.title && current.description === submitted.description
-          ? { title: "", description: "" }
-          : current,
-      );
+      // A draft edited while the ticket was filed stays, whole, for the next ticket.
+      const current = latestDraft.current;
+      if (current.title === submitted.title && current.description === submitted.description) {
+        setTitle("");
+        setDescription("");
+      }
     },
   });
   function submit(event: FormEvent) {
@@ -96,7 +104,7 @@ export function FactoryNewTicketDialog({
             placeholder="Title"
             value={title}
             maxLength={160}
-            onChange={(event) => setDraft((current) => ({ ...current, title: event.target.value }))}
+            onChange={(event) => setTitle(event.target.value)}
           />
           <label className="text-sm font-medium" htmlFor={`${formId}-description`}>
             Description
@@ -107,9 +115,8 @@ export function FactoryNewTicketDialog({
             value={description}
             maxLength={3000}
             rows={6}
-            onChange={(event) =>
-              setDraft((current) => ({ ...current, description: event.target.value }))
-            }
+            onChange={(event) => setDescription(event.target.value)}
+            onKeyDown={submitOnCommandEnter}
           />
           {file.isError && (
             <p role="alert" className="text-sm text-destructive">
