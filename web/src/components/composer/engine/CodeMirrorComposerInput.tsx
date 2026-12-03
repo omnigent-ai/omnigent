@@ -2,6 +2,7 @@
 
 import { history, historyKeymap, isolateHistory, standardKeymap } from "@codemirror/commands";
 import { search, searchKeymap } from "@codemirror/search";
+import { composerFindPanel, composerFindTheme } from "./composerFindPanel";
 import {
   Annotation,
   ChangeSet,
@@ -835,7 +836,8 @@ function CodeMirrorComposer({
           ),
           readlineKeys(environment.mac),
           keymap.of(COMPOSER_EDITING_KEYMAP),
-          search({ top: true }),
+          search({ top: true, literal: true, createPanel: composerFindPanel }),
+          composerFindTheme,
           keymap.of(COMPOSER_SEARCH_KEYMAP),
           compartments.history.of(history()),
           EditorView.lineWrapping,
