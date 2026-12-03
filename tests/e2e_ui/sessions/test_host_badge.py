@@ -587,8 +587,7 @@ def test_host_badge_switches_the_session_to_another_host(
     directory = page.get_by_test_id("workspace-path-input")
     expect(directory).to_be_visible(timeout=15_000)
     directory.fill("/home/e2e/repo")
-    # Users submit straight from the path field, while its suggestions are open.
-    expect(page.get_by_test_id("workspace-path-dropdown")).to_be_visible(timeout=15_000)
+    expect(page.get_by_test_id("workspace-path-dropdown")).to_contain_text("/home/e2e/repo")
 
     switch = page.get_by_test_id("switch-host-button")
     expect(switch).to_be_enabled(timeout=15_000)

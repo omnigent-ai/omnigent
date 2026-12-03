@@ -13,7 +13,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { splitTypedPath, WorkspacePathField } from "./WorkspacePathField";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { useHostFilesystem, type HostFilesystemEntry } from "@/hooks/useHostFilesystem";
 
 vi.mock("@/hooks/useHostFilesystem", () => ({
@@ -281,14 +281,13 @@ describe("WorkspacePathField", () => {
     expect(onCommit).not.toHaveBeenCalled();
   });
 
-  it("closes only the suggestions, not the surrounding dialog, on Escape", () => {
+  it("closes only the suggestions on Escape inside a dialog", () => {
     mockListing(ENTRIES);
     const onOpenChange = vi.fn();
     render(
       <Dialog open onOpenChange={onOpenChange}>
-        <DialogContent>
+        <DialogContent aria-describedby={undefined}>
           <DialogTitle>Switch host</DialogTitle>
-          <DialogDescription>Pick a directory.</DialogDescription>
           <WorkspacePathField
             hostId="host_1"
             value={VALUE}
@@ -302,9 +301,7 @@ describe("WorkspacePathField", () => {
     const input = screen.getByTestId("workspace-path-input");
     fireEvent.focus(input);
     expect(screen.getByTestId("workspace-path-dropdown")).toBeTruthy();
-
     fireEvent.keyDown(input, { key: "Escape" });
-
     expect(screen.queryByTestId("workspace-path-dropdown")).toBeNull();
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
   });
@@ -359,9 +356,8 @@ describe("WorkspacePathField", () => {
     const onOpenChange = vi.fn();
     render(
       <Dialog open onOpenChange={onOpenChange}>
-        <DialogContent>
+        <DialogContent aria-describedby={undefined}>
           <DialogTitle>Switch host</DialogTitle>
-          <DialogDescription>Pick a directory.</DialogDescription>
           <WorkspacePathField
             hostId="host_1"
             value={VALUE}
@@ -387,9 +383,8 @@ describe("WorkspacePathField", () => {
     const onOpenChange = vi.fn();
     render(
       <Dialog open onOpenChange={onOpenChange}>
-        <DialogContent>
+        <DialogContent aria-describedby={undefined}>
           <DialogTitle>Switch host</DialogTitle>
-          <DialogDescription>Pick a directory.</DialogDescription>
           <WorkspacePathField
             hostId="host_1"
             value={VALUE}
