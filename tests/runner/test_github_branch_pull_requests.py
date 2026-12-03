@@ -239,13 +239,20 @@ def test_the_base_remote_gh_resolved_is_listed_before_tracking_and_origin(
     assert fake.list_request()[:2] == ("github.com", f"repos/{REPOSITORY}/pulls")
 
 
+@pytest.mark.parametrize(
+    "tracking",
+    [
+        f"https://github.com/{REPOSITORY}.git",
+        f"ssh://git@github.com:22/{REPOSITORY}.git",
+        f"https://github.com:443/{REPOSITORY}",
+    ],
+    ids=["https", "ssh-port", "https-port"],
+)
 def test_without_a_base_remote_the_branchs_tracking_remote_is_listed(
-    tmp_path: Path, fake: FakeGh
+    tmp_path: Path, fake: FakeGh, tracking: str
 ) -> None:
     root = _checkout(
-        tmp_path,
-        origin="https://github.com/someone/example-repo.git",
-        tracked=f"https://github.com/{REPOSITORY}.git",
+        tmp_path, origin="https://github.com/someone/example-repo.git", tracked=tracking
     )
     _git_config(root, "branch.main.remote", "tracked")
 
