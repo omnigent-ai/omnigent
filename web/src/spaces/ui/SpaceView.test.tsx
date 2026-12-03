@@ -458,6 +458,8 @@ describe("a space beside a session", () => {
       />,
     );
     await waitFor(() => expect(frameProps?.content.capabilities).toEqual(["data.read"]));
+    // The viewer uses the page first, which must not keep the capabilities they had before.
+    await useFrame();
 
     view.rerender(
       <SpaceView

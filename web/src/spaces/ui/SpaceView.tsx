@@ -283,8 +283,9 @@ export function SpaceView({
         <div className="flex min-w-0 flex-1 flex-col">
           {space.published_revision ? (
             <PublishedSpace
-              // A new revision of this space keeps its state; another space starts afresh.
-              key={space.id}
+              // A new revision of this space keeps its state; another space, or the viewer's
+              // changed access, starts afresh.
+              key={`${space.id}:${permissionsKey(space)}`}
               space={space}
               revision={space.published_revision}
               sessionId={sessionId}
