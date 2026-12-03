@@ -1424,3 +1424,41 @@ def test_notification_page_boundaries_do_not_query_or_decrypt(
             with pytest.raises(envelope.EnvelopeWorkspaceError):
                 store.notification_events([event, replace(event, workspace_id=1)])
     assert statements == [] and cipher.calls == []
+
+
+@pytest.mark.parametrize("payload", [None, [], "invalid", 42])
+def test_notification_page_isolates_non_object_payloads(
+    store: SqlAlchemyProjectTicketStore, project: str, payload: Any
+) -> None:
+    from omnigent.db.db_models import PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
+    from omnigent.db.envelope import EnvelopeDecodeError, seal_envelopes
+
+    ticket = _create(store, project, "Notification page")
+    bad = store.append_event(
+        project, ticket.id, kind="comment", payload={"text": "bad"}, actor=PERSON
+    )
+    good = store.append_event(
+        project, ticket.id, kind="comment", payload={"text": "good"}, actor=PERSON
+    )
+    assert bad is not None and good is not None
+    stored = seal_envelopes(
+        0,
+        [payload],
+        max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+        domain="factory",
+    )[0]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project,
+                SqlProjectTicketEvent.ticket_id == ticket.id,
+                SqlProjectTicketEvent.id == bad.id,
+            )
+            .values(payload=sa.type_coerce(stored, sa.LargeBinary))
+        )
+    pending = store.pending_notifications([NOTIFICATION_PENDING]).items
+    opened = store.notification_events(pending)
+    assert isinstance(opened[bad.id], EnvelopeDecodeError)
+    assert opened[good.id] == good

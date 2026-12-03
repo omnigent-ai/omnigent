@@ -21,6 +21,7 @@ def set_background_scope(provider: BackgroundScope | None) -> None:
     Providers must not block: notification workers enter them on the event loop.
     Creation or entry may raise EnvelopeCipherUnavailableError for a workspace outage.
     The wrapper binds the workspace; providers must not change it.
+    Principal state must propagate through asyncio.to_thread, for example via ContextVar.
     """
     global _provider
     _provider = provider

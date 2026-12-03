@@ -1133,6 +1133,8 @@ class SqlAlchemyProjectTicketStore:
             for (row, _stored), payload in zip(rows, payloads, strict=True):
                 if isinstance(payload, EnvelopeDecodeError):
                     result[row.id] = payload
+                elif not isinstance(payload, dict):
+                    result[row.id] = EnvelopeDecodeError("notification payload must be an object")
                 else:
                     set_committed_value(row, "payload", payload)
                     result[row.id] = _event(row, self._session_ids)
