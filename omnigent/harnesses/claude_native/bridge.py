@@ -11999,6 +11999,10 @@ MANAGED_SANDBOX_SIGN_IN_REMEDY = (
 _LOGIN_GUIDANCE_MANAGED_SANDBOX = (
     "`/login` is not available from the Omnigent web chat. " + MANAGED_SANDBOX_SIGN_IN_REMEDY
 )
+_MODEL_ENDPOINT_DISABLED_GUIDANCE = (
+    "This model endpoint is disabled because its configured rate limit is 0. "
+    "Ask the endpoint administrator to enable it."
+)
 
 
 def _login_guidance() -> str:
@@ -12070,8 +12074,8 @@ def _assistant_message_item(
     :param text: Assistant text block.
     :param is_api_error: Whether Claude Code flagged the record as its
         own API error (see :func:`_is_api_error_entry`). Gates the
-        output-limit rewrite and the ``/login`` guidance append, which
-        are safe only on CLI-authored text.
+        output-limit rewrite and appended guidance, which are safe only
+        on CLI-authored text.
     :param failure_context: Original error fields before display-text rewriting.
     :returns: Parsed transcript item.
     """
@@ -12096,8 +12100,7 @@ def _display_text(text: str, *, is_api_error: bool) -> str:
 
     :param text: Assistant or CLI error text, e.g. ``"Prompt is too long"``.
     :param is_api_error: Whether Claude Code authored the text as its own
-        error; gates the output-limit rewrite and the ``/login`` guidance
-        append.
+        error; gates the output-limit rewrite and appended guidance.
     :returns: The text to show, e.g. the context-overflow guidance.
     """
     stripped = text.strip()
@@ -12105,6 +12108,11 @@ def _display_text(text: str, *, is_api_error: bool) -> str:
         return _CONTEXT_OVERFLOW_REPLACEMENT
     if is_api_error and _OUTPUT_TOKEN_LIMIT_RE.match(stripped):
         return _OUTPUT_TOKEN_LIMIT_REPLACEMENT
+    if is_api_error:
+        from omnigent.runner.launch_failure import is_model_endpoint_disabled_error
+
+        if is_model_endpoint_disabled_error(stripped):
+            return f"{text.rstrip()}\n\n{_MODEL_ENDPOINT_DISABLED_GUIDANCE}"
     if is_api_error and _LOGIN_COMMAND_RE.search(stripped):
         return f"{text.rstrip()}\n\n{_login_guidance()}"
     return text
@@ -12118,17 +12126,24 @@ def program_status_turn_error(text: str) -> tuple[str, str]:
     the model: it ends the turn with "Prompt is too long" in its terminal
     status and fires no ``StopFailure`` hook, so that status is the only
     record of the cause. The text gets the same rewrite as a ``StopFailure``
-    message, and an overflow gets its own code so the failure card describes
-    it instead of a generic turn error.
+    message, and recognized endpoint denials and overflows get specific codes
+    for the failure card.
 
     :param text: Claude's error text, e.g. ``"Prompt is too long"``.
     :returns: ``(code, message)``, e.g. ``("context_length_exceeded",
-        "Context limit reached — ...")``; other errors keep
+        "Context limit reached — ...")``; unrecognized errors keep
         ``"native_turn_error"``.
     """
     if _CONTEXT_OVERFLOW_RE.match(text.strip()):
         return "context_length_exceeded", _CONTEXT_OVERFLOW_REPLACEMENT
-    return "native_turn_error", _display_text(text, is_api_error=True)
+    from omnigent.runner.launch_failure import is_model_endpoint_disabled_error
+
+    code = (
+        "model_endpoint_disabled"
+        if is_model_endpoint_disabled_error(text)
+        else "native_turn_error"
+    )
+    return code, _display_text(text, is_api_error=True)
 
 
 def _stripped_image_placeholder(source: _JsonObject) -> str:
