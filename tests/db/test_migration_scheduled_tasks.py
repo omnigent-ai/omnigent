@@ -795,12 +795,12 @@ class _RollbackDatabase:
                 self.drop()
                 self._engine = self._build(revision)
             else:
-                self._migrate_to(revision)
                 with self._engine.begin() as conn:
                     preparer = conn.dialect.identifier_preparer
                     for table in sa.inspect(conn).get_table_names():
                         if table != "alembic_version":
                             conn.execute(sa.text(f"DELETE FROM {preparer.quote(table)}"))
+                self._migrate_to(revision)
         except BaseException:
             self.drop()
             raise
@@ -828,9 +828,11 @@ class _RollbackDatabase:
             self._database = None
 
     def close(self) -> None:
-        self.drop()
-        if self._admin is not None:
-            self._admin.dispose()
+        try:
+            self.drop()
+        finally:
+            if self._admin is not None:
+                self._admin.dispose()
 
     def _build(self, revision: str) -> Engine:
         if self._admin is None:
@@ -873,6 +875,43 @@ class _RollbackDatabase:
             for head in heads
         )
         (command.downgrade if below_every_head else command.upgrade)(config, revision)
+
+
+def test_rollback_database_clears_completed_tasks_before_downgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    try:
+        engine = database.lend(_COMPLETED_STATE_REVISION)
+        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+        with engine.begin() as conn:
+            conn.execute(
+                tasks.insert().values(
+                    id=b"a" * 16,
+                    name="ended",
+                    prompt=b"p",
+                    rrule="FREQ=DAILY;COUNT=2",
+                    agent_id=b"g" * 16,
+                    timezone="UTC",
+                    state=4,
+                    created_at=1,
+                )
+            )
+        database.take_back(reusable=True)
+
+        assert database.lend(_DISPATCH_REVISION) is engine
+        with engine.connect() as conn:
+            assert MigrationContext.configure(conn).get_current_heads() == (_DISPATCH_REVISION,)
+            for table_name in sa.inspect(conn).get_table_names():
+                if table_name != "alembic_version":
+                    table = sa.Table(table_name, sa.MetaData(), autoload_with=conn)
+                    assert (
+                        conn.execute(sa.select(sa.func.count()).select_from(table)).scalar_one()
+                        == 0
+                    )
+    finally:
+        database.close()
 
 
 @pytest.fixture(scope="module")
