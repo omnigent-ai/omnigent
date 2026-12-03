@@ -50,12 +50,28 @@ export function projectSlackQueryKey(projectId: string) {
   return ["project-slack", projectId];
 }
 
+// How often the link is read again while its setup runs or waits to retry.
+const SETUP_POLL_MS = 3_000;
+
+/** Whether the server is still setting up the link's watcher, now or on a retry. */
+export function slackSetupPending(link: ProjectSlackLink | undefined): boolean {
+  return link?.setting_up === true || (link?.retrying_at ?? null) !== null;
+}
+
 export function useProjectSlack(projectId: string | null) {
   return useQuery({
     queryKey: projectSlackQueryKey(projectId ?? ""),
     queryFn: () => getProjectSlack(projectId ?? ""),
     enabled: projectId !== null,
+    refetchInterval: (query) => (slackSetupPending(query.state.data) ? SETUP_POLL_MS : false),
   });
+}
+
+/** The link's state as people read it, including a setup still running or retrying. */
+export function slackStateText(link: ProjectSlackLink, state: ProjectSlackState): string {
+  if (link.setting_up) return "Setting up the channel watcher…";
+  if ((link.retrying_at ?? null) !== null) return "Retrying…";
+  return SLACK_STATE_TEXT[state];
 }
 
 /** The link's saved settings to send again, minus what the server fills in. */
@@ -126,6 +142,8 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
     (mutation) => mutation.isError,
   )?.error as Error | undefined;
   const retry = data?.state !== undefined && RETRY_STATES.has(data.state);
+  const settingUp = data?.setting_up === true;
+  const retrying = !settingUp && slackSetupPending(data);
   const onSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (channelLink.trim()) save.mutate();
@@ -205,12 +223,17 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
             <span className="truncate font-medium">{slackChannelLabel(data)}</span>
             {data.state !== undefined && (
               <span className="text-muted-foreground" data-testid="project-slack-state">
-                {SLACK_STATE_TEXT[data.state]}
+                {slackStateText(data, data.state)}
               </span>
             )}
           </div>
-          {data.last_error && (
-            <p className="text-destructive" role="alert">
+          {data.last_error && !settingUp && (
+            // While a retry is due, the last failure is context, not the final word.
+            <p
+              className={retrying ? "text-muted-foreground" : "text-destructive"}
+              role={retrying ? undefined : "alert"}
+              data-testid="project-slack-error"
+            >
               {data.last_error}
             </p>
           )}
@@ -239,11 +262,17 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
                 size="sm"
                 variant="outline"
                 loading={toggle.isPending}
-                disabled={busy}
+                disabled={busy || settingUp}
                 data-testid="project-slack-toggle"
                 onClick={() => toggle.mutate(data.state === "disabled" || retry)}
               >
-                {data.state === "disabled" ? "Resume" : retry ? "Retry" : "Pause"}
+                {data.state === "disabled"
+                  ? "Resume"
+                  : retrying
+                    ? "Retry now"
+                    : retry
+                      ? "Retry"
+                      : "Pause"}
               </Button>
               <Button
                 type="button"

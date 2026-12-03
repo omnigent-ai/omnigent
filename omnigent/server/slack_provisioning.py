@@ -26,9 +26,11 @@ import contextlib
 import json
 import logging
 import os
+import random
 import re
 import secrets
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
 
@@ -37,6 +39,7 @@ import httpx
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.models.model_fallbacks import SLACK_WATCHER_MODELS
 from omnigent.server.slack_watcher_prompt import DEFAULT_WORKER_MODEL, watcher_prompt
+from omnigent.stores.project_slack_store import WATCHER_CREATE_SENT
 from omnigent.stores.project_store.access import same_user_id
 
 if TYPE_CHECKING:
@@ -219,8 +222,41 @@ class AutomationError(Exception):
     """The automation service refused or failed a request."""
 
 
+class AutomationUnavailableError(AutomationError):
+    """A timeout, a lost connection or a 502/503/504: worth trying again shortly.
+
+    :param maybe_sent: Whether the request may have reached the service, so a create
+        may have happened even though no answer came back.
+    """
+
+    def __init__(self, message: str, *, maybe_sent: bool = True) -> None:
+        super().__init__(message)
+        self.maybe_sent = maybe_sent
+
+
 # How long the Lead's host may take to sign and make one call.
 _HOST_CALL_TIMEOUT_S = 60.0
+# The host's own wording when its call to the automation service failed in transit.
+_HOST_UNREACHABLE = "the automation service is unreachable from the host: "
+# Statuses a gateway or a busy service answers with; the request may still have run.
+_UNAVAILABLE_STATUSES = frozenset({502, 503, 504})
+# Waits between attempts of one call that failed in transit, while the call is quick.
+CALL_RETRY_DELAYS_S: tuple[float, ...] = (2.0, 6.0)
+# A call isn't tried again once this long has passed since its first attempt; a slow
+# service is retried by the setup's own background retries instead.
+CALL_RETRY_BUDGET_S = 20.0
+# Waits before each background retry of a setup that failed in transit: about 5 minutes.
+SETUP_RETRY_DELAYS_S: tuple[float, ...] = (30.0, 90.0, 180.0)
+# How long Save or Retry waits for setup to finish; it carries on in the background.
+SETUP_REQUEST_WAIT_S = 25.0
+# How long one overlap check is reused; each lists every automation the owner has.
+OVERLAPS_FRESH_S = 600.0
+# Every wait varies by up to this fraction, so links that failed together don't retry together.
+_JITTER = 0.2
+
+
+def _jittered(seconds: float) -> float:
+    return seconds * random.uniform(1 - _JITTER, 1 + _JITTER)
 
 
 @dataclass(frozen=True)
@@ -243,12 +279,14 @@ class ViaHost:
             try:
                 self.registry.send_text(self.connection, encode_host_frame(frame))
             except ConnectionError as exc:
-                raise AutomationError("The project Lead's host went offline; retry") from exc
+                raise AutomationUnavailableError(
+                    "the project Lead's host is offline", maybe_sent=False
+                ) from exc
             try:
                 result = await asyncio.wait_for(future, timeout=_HOST_CALL_TIMEOUT_S)
             except TimeoutError as exc:
-                raise AutomationError(
-                    "The project Lead's host didn't answer in time; retry"
+                raise AutomationUnavailableError(
+                    f"the project Lead's host didn't answer within {_HOST_CALL_TIMEOUT_S:g} s"
                 ) from exc
         finally:
             self.connection.pending_automation_requests.pop(request_id, None)
@@ -256,6 +294,11 @@ class ViaHost:
             error = str(result["error"])
             if "login" in error.lower():
                 raise AutomationAuthError(error)
+            if error.startswith(_HOST_UNREACHABLE):
+                raise AutomationUnavailableError(
+                    "the automation service didn't answer the project Lead's host "
+                    f"({error.removeprefix(_HOST_UNREACHABLE)})"
+                )
             raise AutomationError(f"The project Lead's host refused the call: {error}")
         return int(result.get("status_code") or 0), str(result.get("body") or "")
 
@@ -302,8 +345,35 @@ class AutomationClient:
         path: str,
         token: str | ViaHost,
         body: dict[str, Any] | None = None,
+        *,
+        retry: bool = True,
     ) -> dict[str, Any]:
-        """One call, made directly with a bearer *token* or on the owner's host."""
+        """One call, tried again after a quick failure in transit unless *retry* is off.
+
+        :raises AutomationUnavailableError: it still failed in transit.
+        """
+        started = time.monotonic()
+        for delay in (*CALL_RETRY_DELAYS_S, None):
+            try:
+                return await self._call_once(method, path, token, body)
+            except AutomationUnavailableError:
+                if (
+                    not retry
+                    or delay is None
+                    or time.monotonic() - started + delay > CALL_RETRY_BUDGET_S
+                ):
+                    raise
+            await asyncio.sleep(_jittered(delay))
+        raise AssertionError("unreachable")
+
+    async def _call_once(
+        self,
+        method: str,
+        path: str,
+        token: str | ViaHost,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """One attempt, made directly with a bearer *token* or on the owner's host."""
         url = f"{self._base}{path}"
         if isinstance(token, ViaHost):
             status, text = await token.send(method, url, body)
@@ -316,8 +386,16 @@ class AutomationClient:
                         method, url, json=body, headers={"Authorization": f"Bearer {token}"}
                     )
                 except httpx.HTTPError as exc:
-                    raise AutomationError(f"The automation service is unreachable: {exc}") from exc
+                    reason = str(exc) or type(exc).__name__
+                    raise AutomationUnavailableError(
+                        f"the automation service is unreachable ({reason})",
+                        maybe_sent=not isinstance(exc, httpx.ConnectError),
+                    ) from exc
             status, text = response.status_code, response.text
+        if status in _UNAVAILABLE_STATUSES:
+            raise AutomationUnavailableError(
+                f"the automation service is temporarily unavailable ({status})"
+            )
         if status == 401 or (status == 403 and _LOGIN_PROBLEM.search(_error_detail(text))):
             raise AutomationAuthError(
                 f"The automation service refused the owner's login ({status}): "
@@ -342,7 +420,8 @@ class AutomationClient:
             raise AutomationError("The automation service returned a non-JSON answer") from exc
 
     async def create(self, token: str | ViaHost, task: dict[str, Any]) -> dict[str, Any]:
-        return await self._call("POST", "", token, task)
+        """Never repeated here: a lost answer may hide a created task, so look for it first."""
+        return await self._call("POST", "", token, task, retry=False)
 
     async def update(
         self, token: str | ViaHost, task_id: str, fields: dict[str, Any]
@@ -425,6 +504,15 @@ def _task_id(automation_id: str) -> str:
     return automation_id.rpartition("/")[2]
 
 
+# The setup steps, as a failed one is named on the link: "Couldn't <step>: <why>".
+_STEP_BOT = "check the app's Slack bot settings"
+_STEP_SIGN_IN = "reach the automation service as the project owner"
+_STEP_FIND = "check for a watcher an earlier setup may have left"
+_STEP_UPDATE = "update the channel watcher"
+_STEP_CREATE = "create the channel watcher"
+_STEP_SWITCH_ON = "switch the channel watcher on"
+
+
 def relay_marker(binding: SlackBinding) -> str:
     """Text every watcher prompt for *binding* contains, so a lost create is found again."""
     return f"/v1/slack-relay/{binding.id}"
@@ -458,6 +546,13 @@ class SlackProvisioner:
         self._transport = transport
         self._host_registry = host_registry
         self._conversations = conversations
+        # Per project: the running setup, its lock, and a scheduled background retry.
+        self._setups: dict[str, asyncio.Task[Any]] = {}
+        self._setup_locks: dict[str, asyncio.Lock] = {}
+        self._retries: dict[str, tuple[asyncio.TimerHandle, float]] = {}
+        # Per project: the last overlap check, as (binding id, automation id, checked at, names).
+        self._overlaps: dict[str, tuple[str, str, float, list[str]]] = {}
+        self._overlap_checks: dict[str, asyncio.Task[None]] = {}
 
     def _client(self, binding: SlackBinding) -> AutomationClient:
         if self._fixed_client is not None:
@@ -585,13 +680,29 @@ class SlackProvisioner:
             action=f"provision_{state}",
         )
 
+    def setup_status(self, project_id: str) -> dict[str, Any]:
+        """Whether a setup is running, and when a failed one is next retried (epoch seconds)."""
+        running = self._setups.get(project_id)
+        retry = self._retries.get(project_id)
+        return {
+            "setting_up": running is not None and not running.done(),
+            "retrying_at": int(retry[1]) if retry is not None else None,
+        }
+
+    def _cancel_retry(self, project_id: str) -> None:
+        retry = self._retries.pop(project_id, None)
+        if retry is not None:
+            retry[0].cancel()
+
     async def provision(
         self, project: Project, binding: SlackBinding, *, actor_user_id: str | None
     ) -> SlackBinding:
         """Create or update the watcher and switch it on; the link ends ``active``.
 
-        Retrying is safe: creation is keyed on the link's id, so a lost response
-        can't leave two watchers.
+        Waits up to ``SETUP_REQUEST_WAIT_S``, then answers with the link as it stands
+        while setup carries on (see :meth:`setup_status`). A setup that fails in transit
+        is retried in the background for about five minutes. There is never a second
+        watcher: a create whose answer was lost is looked for before another is made.
         """
         waiting = None
         if not self.config.api_url_for(binding):
@@ -603,6 +714,7 @@ class SlackProvisioner:
                 "The factory app's workspace is unknown. Its runtime must supply DATABRICKS_HOST "
                 "so the Slack automation signs in to the correct workspace; then Retry"
             )
+        self._cancel_retry(project.id)
         if waiting is not None:
             return await asyncio.to_thread(
                 self._store.set_state,
@@ -612,32 +724,92 @@ class SlackProvisioner:
                 last_error=waiting,
                 action="provision_waiting",
             )
+        setup = self._start_setup(project, binding, actor_user_id=actor_user_id, attempt=0)
+        done, _ = await asyncio.wait({setup}, timeout=SETUP_REQUEST_WAIT_S)
+        if setup in done:
+            return setup.result()
+        return await asyncio.to_thread(self._store.get, project.id) or binding
+
+    def _start_setup(
+        self, project: Project, binding: SlackBinding, *, actor_user_id: str | None, attempt: int
+    ) -> asyncio.Task[SlackBinding]:
+        async def run() -> SlackBinding:
+            lock = self._setup_locks.setdefault(project.id, asyncio.Lock())
+            # One setup at a time per link, so two never both create a watcher.
+            async with lock:
+                return await self._set_up(project, binding, actor_user_id, attempt)
+
+        setup = asyncio.create_task(run(), name=f"slack-watcher-setup-{project.id}")
+        self._setups[project.id] = setup
+
+        def finished(done: asyncio.Task[SlackBinding]) -> None:
+            if self._setups.get(project.id) is done:
+                del self._setups[project.id]
+            if not done.cancelled() and done.exception() is not None:
+                _logger.warning(
+                    "Slack watcher setup failed unexpectedly", exc_info=done.exception()
+                )
+
+        setup.add_done_callback(finished)
+        return setup
+
+    async def _set_up(
+        self,
+        project: Project,
+        binding: SlackBinding,
+        actor_user_id: str | None,
+        attempt: int,
+    ) -> SlackBinding:
+        """One setup attempt; on a failure in transit, schedules the next."""
+        latest = await asyncio.to_thread(self._store.get, project.id)
+        if latest is not None and latest.id == binding.id and latest.automation_id:
+            # A setup that waited on the lock picks up the ID an earlier one saved.
+            binding = replace(binding, automation_id=latest.automation_id)
         client = self._client(binding)
+        step = _STEP_BOT
         try:
             self.config.check_bot_identity(binding)
+            step = _STEP_SIGN_IN
             token = await self._credential(project, binding)
             task = self._task(project, binding)
-            # No idempotency key on create: find a watcher a lost answer left behind.
-            task_id = _task_id(binding.automation_id or "") or await self._find(
-                client, token, binding
-            )
+            task_id = _task_id(binding.automation_id or "")
             result: dict[str, Any] | None = None
+            if not task_id and await asyncio.to_thread(
+                self._store.watcher_may_exist, project.id, binding.id
+            ):
+                # Only here is every automation listed: an earlier create may have
+                # worked without its answer arriving.
+                step = _STEP_FIND
+                task_id = await self._find(client, token, binding) or ""
+                if task_id:
+                    binding = await self._save_watcher(project, task_id, actor_user_id)
             if task_id:
+                step = _STEP_UPDATE
                 try:
                     # An empty selection clears services an earlier version chose.
                     fields = {"mcp_services": [], **task, "state": _ACTIVE}
                     result = await client.update(token, task_id, fields)
                 except AutomationNotFoundError:
-                    task_id = None
+                    task_id = ""
             if not task_id:
+                step = _STEP_CREATE
+                await asyncio.to_thread(
+                    self._store.record,
+                    project.id,
+                    WATCHER_CREATE_SENT,
+                    binding_id=binding.id,
+                    actor_user_id=actor_user_id,
+                )
                 result = await client.create(token, task)
                 task_id = str(result.get("id") or "")
                 if not task_id:
-                    raise AutomationError("The automation service didn't return the new task's id")
+                    raise AutomationError("the automation service didn't return the new task's ID")
+                binding = await self._save_watcher(project, task_id, actor_user_id)
                 if result.get("state") != _ACTIVE:
+                    step = _STEP_SWITCH_ON
                     result = await client.set_state(token, task_id, _ACTIVE)
         except (AutomationAuthError, AutomationError) as exc:
-            return await self._fail(project.id, exc, actor_user_id=actor_user_id)
+            return await self._setup_failed(project, exc, step, actor_user_id, attempt)
         state = (result or {}).get("state")
         if state != _ACTIVE:
             # Keep the id so a retry updates this watcher instead of making another.
@@ -649,6 +821,7 @@ class SlackProvisioner:
                 last_error=f"The watcher was saved but is {state or 'not running'}; retry",
                 automation_id=task_id,
                 action="provision_error",
+                detail={"step": _STEP_SWITCH_ON},
             )
         # A configured bot is pinned as the link activates, so the watcher's first /state
         # read already has it and skips discovery.
@@ -677,9 +850,139 @@ class SlackProvisioner:
                 last_error=exc.message,
                 automation_id=task_id,
                 action="provision_error",
+                detail={"step": _STEP_SWITCH_ON},
             )
         self.sync_sharing(project)
         return active
+
+    async def _save_watcher(
+        self, project: Project, task_id: str, actor_user_id: str | None
+    ) -> SlackBinding:
+        """Save the watcher's ID at once, so whatever fails next never needs the full listing."""
+        return await asyncio.to_thread(
+            self._store.set_state,
+            project.id,
+            "claimed",
+            actor_user_id=actor_user_id,
+            automation_id=task_id,
+            action="watcher_saved",
+        )
+
+    async def _setup_failed(
+        self,
+        project: Project,
+        exc: Exception,
+        step: str,
+        actor_user_id: str | None,
+        attempt: int,
+    ) -> SlackBinding:
+        """Record which step failed and the one thing to do; retry a failure in transit."""
+        transient = isinstance(exc, AutomationUnavailableError)
+        retrying = transient and attempt < len(SETUP_RETRY_DELAYS_S)
+        signed_out = isinstance(exc, AutomationAuthError)
+        state = "needs_reconnect" if signed_out else "error"
+        if signed_out and step == _STEP_SIGN_IN:
+            # These already say exactly how to sign in again.
+            message = str(exc)
+        else:
+            reason = str(exc).rstrip(".")
+            if transient:
+                reason += (
+                    ". Trying again shortly"
+                    if retrying
+                    else ". Check that the project Lead's host is online, then click Retry"
+                )
+            lowered = reason[:1].lower() + reason[1:] if reason[1:2].islower() else reason
+            message = f"Couldn't {step}: {lowered}"
+        failed = await asyncio.to_thread(
+            self._store.set_state,
+            project.id,
+            state,
+            actor_user_id=actor_user_id,
+            last_error=message[:1000],
+            action=f"provision_{state}",
+            detail={"step": step, "attempt": attempt + 1},
+        )
+        if retrying:
+            self._retry_later(project, failed, actor_user_id=actor_user_id, attempt=attempt)
+        return failed
+
+    def _retry_later(
+        self, project: Project, binding: SlackBinding, *, actor_user_id: str | None, attempt: int
+    ) -> None:
+        delay = _jittered(SETUP_RETRY_DELAYS_S[attempt])
+
+        def start() -> None:
+            self._retries.pop(project.id, None)
+            retry = asyncio.create_task(
+                self._retry(project, binding, actor_user_id=actor_user_id, attempt=attempt + 1),
+                name=f"slack-watcher-retry-{project.id}",
+            )
+            # Held until it ends, so the task isn't collected while it runs.
+            self._setups.setdefault(project.id, retry)
+
+        self._cancel_retry(project.id)
+        handle = asyncio.get_running_loop().call_later(delay, start)
+        self._retries[project.id] = (handle, time.time() + delay)
+
+    async def _retry(
+        self, project: Project, binding: SlackBinding, *, actor_user_id: str | None, attempt: int
+    ) -> None:
+        """Set up again unless the link was changed, paused, removed or handed over meanwhile."""
+        project_id = project.id
+        try:
+            latest = await asyncio.to_thread(self._store.get, project_id)
+            if latest is None or latest.id != binding.id or latest.state != binding.state:
+                return
+            if self._projects is not None:
+                current = await asyncio.to_thread(
+                    self._projects.get, project.id, user_id=latest.owner_user_id
+                )
+                if current is None:
+                    return
+                project = current
+            await self._start_setup(project, latest, actor_user_id=actor_user_id, attempt=attempt)
+        except Exception:  # a background retry must not crash the server
+            _logger.warning("Couldn't retry the Slack watcher's setup", exc_info=True)
+        finally:
+            if self._setups.get(project_id) is asyncio.current_task():
+                del self._setups[project_id]
+
+    def known_overlaps(self, project: Project, binding: SlackBinding) -> list[str]:
+        """The latest :meth:`overlaps` answer, checked again in the background when stale.
+
+        Never waits: the check lists every automation the owner has, through their host.
+        """
+        if not binding.automation_id:
+            return []
+        known = self._overlaps.get(project.id)
+        fresh = (
+            known is not None
+            and known[:2] == (binding.id, binding.automation_id)
+            and time.monotonic() - known[2] < OVERLAPS_FRESH_S
+        )
+        running = self._overlap_checks.get(project.id)
+        if not fresh and (running is None or running.done()):
+
+            async def check() -> None:
+                try:
+                    names = await self.overlaps(project, binding)
+                except Exception:  # a background check must not crash the server
+                    _logger.warning("Couldn't check for overlapping watchers", exc_info=True)
+                    names = []
+                self._overlaps[project.id] = (
+                    binding.id,
+                    binding.automation_id or "",
+                    time.monotonic(),
+                    names,
+                )
+
+            self._overlap_checks[project.id] = asyncio.create_task(
+                check(), name=f"slack-watcher-overlaps-{project.id}"
+            )
+        if known is None or known[:2] != (binding.id, binding.automation_id):
+            return []
+        return known[3]
 
     def sync_sharing(self, project: Project) -> asyncio.Task[None]:
         """Share the watcher with the project's current members, in the background.
@@ -799,6 +1102,7 @@ class SlackProvisioner:
         self, project: Project, binding: SlackBinding, *, actor_user_id: str | None
     ) -> SlackBinding:
         """Pause the watcher; the link becomes ``disabled`` and keeps its channel."""
+        self._cancel_retry(project.id)
         if binding.automation_id:
             try:
                 token = await self._credential(project, binding)
@@ -822,6 +1126,7 @@ class SlackProvisioner:
         A watcher that can't be deleted is recorded; it can do nothing once the
         link is gone, because the relay refuses calls for unknown links.
         """
+        self._cancel_retry(project.id)
         if not binding.automation_id:
             return
         try:

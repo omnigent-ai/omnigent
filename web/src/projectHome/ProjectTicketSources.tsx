@@ -40,8 +40,9 @@ import { getShareableSessionLink } from "@/lib/shareLink";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 import {
   ProjectSlackSection,
-  SLACK_STATE_TEXT,
   slackChannelLabel,
+  slackSetupPending,
+  slackStateText,
   useProjectSlack,
 } from "@/shell/ProjectSlackSection";
 import { cn } from "@/lib/utils";
@@ -142,7 +143,10 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
   // The Slack bridge's watcher runs on the automation service, not in this list.
   const slack = useProjectSlack(projectId);
   const bridge = slack.data?.linked ? slack.data : null;
-  const bridgeFailed = bridge?.state === "error" || bridge?.state === "needs_reconnect";
+  // A link the server is still setting up or retrying hasn't failed yet.
+  const bridgeFailed =
+    (bridge?.state === "error" && !slackSetupPending(bridge)) ||
+    bridge?.state === "needs_reconnect";
   const [bridgeOpen, setBridgeOpen] = useState(false);
   const linkedCount = sources.length + (bridge ? 1 : 0);
   const loading = projectId !== null && data === undefined && !isError;
@@ -282,7 +286,7 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
                         !bridgeFailed && bridge.state !== "active" && "text-muted-foreground",
                       )}
                     >
-                      {bridge.state ? SLACK_STATE_TEXT[bridge.state] : ""}
+                      {bridge.state ? slackStateText(bridge, bridge.state) : ""}
                     </span>
                   </span>
                   <ChevronRightIcon

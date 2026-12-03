@@ -74,8 +74,28 @@ class _ManagedApi:
         self.grants: dict[str, set[str]] = {}
         self.refuse_sharing = False
         self.canonical = lambda user_id: user_id
+        # Per method, faults for the next calls: "timeout" (no answer), "lost" (done, but
+        # the answer never arrives) or "503".
+        self.faults: dict[str, list[str]] = {}
+        # Methods that time out on every call.
+        self.timing_out: set[str] = set()
+        self.create_state = "active"
 
     def handler(self, request: httpx.Request) -> httpx.Response:
+        queued = self.faults.get(request.method) or []
+        fault = queued.pop(0) if queued else None
+        if fault == "timeout" or request.method in self.timing_out:
+            self.calls.append((request.method, request.url.path, {}))
+            raise httpx.ReadTimeout("The read operation timed out", request=request)
+        if fault == "503":
+            self.calls.append((request.method, request.url.path, {}))
+            return httpx.Response(503, text="busy")
+        answer = self._answer(request)
+        if fault == "lost":
+            raise httpx.ReadTimeout("The read operation timed out", request=request)
+        return answer
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content) if request.content else {}
         path = request.url.path
         self.calls.append((request.method, path, body))
@@ -95,7 +115,7 @@ class _ManagedApi:
                 session_mode=create.session_mode,
                 execution_target=create.execution_target,
             )
-            task = {**create.model_dump(), "id": uuid.uuid4().hex, "state": "active"}
+            task = {**create.model_dump(), "id": uuid.uuid4().hex, "state": self.create_state}
             self.tasks[task["id"]] = task
             if self.drop_create_answer:
                 self.drop_create_answer = False
@@ -136,16 +156,22 @@ def _setup(
     config: SlackAutomationConfig = CONFIG,
     destination: dict | None = None,
     members: list[str] | None = None,
+    delay_s: float = 0.0,
 ):
     store = ProjectSlackStore(db_uri)
     service = _ManagedApi(status)
     members = [] if members is None else members
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(delay_s)
+        return service.handler(request)
+
     provisioner = SlackProvisioner(
         config,
         store,
         connection_store=_Connections(connection),
         connection_client=SimpleNamespace(),
-        transport=httpx.MockTransport(service.handler),
+        transport=httpx.MockTransport(answer),
         projects=SimpleNamespace(
             list_shares=lambda project_id, *, user_id: [
                 SimpleNamespace(user_id=member) for member in members
@@ -154,6 +180,9 @@ def _setup(
     )
     project = SimpleNamespace(
         id=uuid.uuid4().hex, name="zz-slack (throwaway)", user_id="ann.lee@example.com"
+    )
+    provisioner._projects.get = lambda project_id, *, user_id: (
+        project if (project_id, user_id) == (project.id, project.user_id) else None
     )
     binding = store.claim(
         project.id,
@@ -169,6 +198,38 @@ def _setup(
 
 def _run(coroutine):
     return asyncio.run(coroutine)
+
+
+@pytest.fixture
+def quick_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every retry happens at once, so the whole schedule runs inside one test."""
+    monkeypatch.setattr(slack_provisioning, "CALL_RETRY_DELAYS_S", (0.0, 0.0))
+    monkeypatch.setattr(slack_provisioning, "SETUP_RETRY_DELAYS_S", (0.05, 0.05, 0.05))
+
+
+async def _settled(provisioner: SlackProvisioner) -> None:
+    """Wait until no setup runs and none is scheduled to retry."""
+    for _ in range(500):
+        await asyncio.sleep(0.01)
+        if not provisioner._setups and not provisioner._retries:
+            return
+    raise AssertionError("setup never settled")
+
+
+def _provision_and_settle(provisioner: SlackProvisioner, project, binding):
+    """The first answer, as Save shows it, and the link once background retries end."""
+
+    async def run():
+        first = await provisioner.provision(project, binding, actor_user_id=None)
+        status = provisioner.setup_status(project.id)
+        await _settled(provisioner)
+        return first, status, provisioner._store.get(project.id)
+
+    return _run(run())
+
+
+def _methods(service: _ManagedApi) -> list[str]:
+    return [method for method, path, _ in service.calls if not path.endswith("/permissions")]
 
 
 def test_create_sends_the_managed_contract(db_uri: str) -> None:
@@ -476,10 +537,118 @@ def test_a_lost_create_answer_is_found_instead_of_duplicated(db_uri: str) -> Non
     service.drop_create_answer = True
     failed = _run(provisioner.provision(project, binding, actor_user_id=None))
     assert failed.state == "error" and "502" in (failed.last_error or "")
+    assert failed.last_error.startswith("Couldn't create the channel watcher:")
     assert len(service.tasks) == 1
     retried = _run(provisioner.provision(project, failed, actor_user_id=None))
     assert retried.state == "active" and len(service.tasks) == 1
     assert retried.automation_id == next(iter(service.tasks))
+    # The listing ran once, to find it; the create was never repeated.
+    assert _methods(service) == ["POST", "GET", "PATCH"]
+
+
+def test_a_create_whose_answer_timed_out_is_found_by_the_background_retry(
+    db_uri: str, quick_retries: None
+) -> None:
+    _, service, provisioner, project, binding = _setup(db_uri)
+    service.faults["POST"] = ["lost"]
+    first, status, settled = _provision_and_settle(provisioner, project, binding)
+    assert first.state == "error" and "Trying again shortly" in (first.last_error or "")
+    assert status["retrying_at"] is not None
+    assert settled.state == "active" and settled.last_error is None
+    assert [settled.automation_id] == list(service.tasks)
+    assert _methods(service) == ["POST", "GET", "PATCH"]
+    assert provisioner.setup_status(project.id) == {"setting_up": False, "retrying_at": None}
+
+
+def test_a_timeout_then_success_needs_no_retry_click(db_uri: str, quick_retries: None) -> None:
+    _, service, provisioner, project, binding = _setup(db_uri)
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    service.calls.clear()
+    service.faults["PATCH"] = ["timeout", "503"]
+    again = _run(provisioner.provision(project, active, actor_user_id=None))
+    assert again.state == "active" and again.automation_id == active.automation_id
+    # The saved ID is used, so nothing lists the owner's automations.
+    assert _methods(service) == ["PATCH", "PATCH", "PATCH"]
+
+
+def test_a_service_that_never_answers_ends_in_a_clear_error_and_one_watcher_at_most(
+    db_uri: str, quick_retries: None
+) -> None:
+    """The host's read timeout, every time: the link says which step failed and what to do."""
+    store, service, _, provisioner, project, binding = _via_host(
+        db_uri, host_owner="ann.lee@example.com"
+    )
+    service.timing_out = {"GET", "POST", "PATCH"}
+    first, _, settled = _provision_and_settle(provisioner, project, binding)
+    assert first.state == "error" and first.last_error.startswith(
+        "Couldn't create the channel watcher: the automation service didn't answer the "
+        "project Lead's host (The read operation timed out)"
+    )
+    assert settled.state == "error" and settled.automation_id is None
+    assert settled.last_error == (
+        "Couldn't check for a watcher an earlier setup may have left: the automation service "
+        "didn't answer the project Lead's host (The read operation timed out). Check that the "
+        "project Lead's host is online, then click Retry"
+    )
+    # A create that may have worked is never sent again; only the listing is retried.
+    assert _methods(service).count("POST") == 1
+    failures = [e.detail for e in store.audit(project.id) if e.action == "provision_error"]
+    assert sorted(detail["attempt"] for detail in failures) == [1, 2, 3, 4]
+    assert provisioner.setup_status(project.id) == {"setting_up": False, "retrying_at": None}
+
+
+def test_the_watcher_id_is_saved_before_it_is_switched_on(
+    db_uri: str, quick_retries: None
+) -> None:
+    _, service, provisioner, project, binding = _setup(db_uri)
+    service.create_state = "paused"
+    service.faults["PATCH"] = ["503"] * 12
+    _, _, settled = _provision_and_settle(provisioner, project, binding)
+    assert settled.state == "error" and settled.automation_id == next(iter(service.tasks))
+    assert settled.last_error.startswith("Couldn't update the channel watcher:")
+    service.faults.clear()
+    retried = _run(provisioner.provision(project, settled, actor_user_id=None))
+    assert retried.state == "active" and len(service.tasks) == 1
+    assert "GET" not in _methods(service) and _methods(service).count("POST") == 1
+
+
+def test_an_older_failed_setup_is_checked_for_a_watcher_it_left(db_uri: str) -> None:
+    """Before failures named their step, a failed setup may have created a watcher it lost."""
+    store, service, provisioner, project, binding = _setup(db_uri)
+    leftover = {"id": "left-1", "name": "old", "prompt": slack_provisioning.relay_marker(binding)}
+    service.tasks["left-1"] = leftover
+    store.set_state(
+        project.id, "error", actor_user_id=None, last_error="x", action="provision_error"
+    )
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    assert active.state == "active" and active.automation_id == "left-1"
+    assert _methods(service) == ["GET", "PATCH"]
+
+
+def test_save_answers_quickly_while_a_slow_setup_finishes_in_the_background(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(slack_provisioning, "SETUP_REQUEST_WAIT_S", 0.05)
+    _, service, provisioner, project, binding = _setup(db_uri, delay_s=0.2)
+    first, status, settled = _provision_and_settle(provisioner, project, binding)
+    assert first.state == "claimed" and status == {"setting_up": True, "retrying_at": None}
+    assert settled.state == "active" and len(service.tasks) == 1
+
+
+def test_the_board_never_waits_on_the_overlap_check(db_uri: str) -> None:
+    _, service, provisioner, project, binding = _setup(db_uri)
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    service.tasks["other"] = {"id": "other", "name": "hand-made", "prompt": "watch C0001"}
+
+    async def look() -> list[list[str]]:
+        seen = [provisioner.known_overlaps(project, active)]
+        await asyncio.gather(*provisioner._overlap_checks.values())
+        seen += [provisioner.known_overlaps(project, active) for _ in range(3)]
+        return seen
+
+    assert _run(look()) == [[], ["hand-made"], ["hand-made"], ["hand-made"]]
+    # One listing, however often the board asks.
+    assert _methods(service).count("GET") == 1
 
 
 def test_a_watcher_deleted_by_hand_is_recreated(db_uri: str) -> None:
@@ -900,13 +1069,11 @@ def test_provisions_through_the_lead_host_without_a_server_credential(db_uri: st
     )
     active = _run(provisioner.provision(project, binding, actor_user_id=None))
     assert active.state == "active", active.last_error
-    assert [frame.url for frame in registry.frames] == [
-        f"https://automation.example.com{TASKS}",
-        f"https://automation.example.com{TASKS}",
-    ]
+    # A new link creates its watcher straight away, without listing the owner's tasks.
+    assert [frame.url for frame in registry.frames] == [f"https://automation.example.com{TASKS}"]
     paused = _run(provisioner.pause(project, active, actor_user_id=None))
     assert paused.state == "disabled"
-    assert [call[0] for call in service.calls] == ["GET", "POST", "PATCH"]
+    assert [call[0] for call in service.calls] == ["POST", "PATCH"]
 
 
 def test_a_lead_host_owned_by_someone_else_is_not_used(db_uri: str) -> None:

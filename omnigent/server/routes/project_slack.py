@@ -252,7 +252,11 @@ def create_project_slack_router(
     def view(request: Request, binding: SlackBinding | None, *, can_manage: bool) -> dict:
         active = provisioner(request)
         link = active.config.automation_link(binding) if active and binding else None
-        return binding_json(binding, can_manage=can_manage, automation_link=link)
+        body = binding_json(binding, can_manage=can_manage, automation_link=link)
+        if active is not None and binding is not None:
+            # Whether setup is still running, and when a failed one is next retried.
+            body.update(active.setup_status(binding.project_id))
+        return body
 
     @router.get("")
     async def get_project_slack(request: Request, project_id: str) -> dict[str, Any]:
@@ -264,7 +268,7 @@ def create_project_slack_router(
         body["members_only"] = channel_is_members_only(project)
         active = provisioner(request)
         if binding is not None and can_manage and active is not None:
-            body["overlaps"] = await active.overlaps(project, binding)
+            body["overlaps"] = active.known_overlaps(project, binding)
         return body
 
     async def answering_role_json(project: Project) -> dict[str, Any]:

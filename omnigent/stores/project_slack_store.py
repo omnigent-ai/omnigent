@@ -32,6 +32,8 @@ from omnigent.errors import ErrorCode, OmnigentError
 
 BINDING_STATES = ("claimed", "active", "disabled", "error", "needs_reconnect")
 _AUDIT_PAGE_MAX = 100
+# Recorded just before a watcher create is sent, so a lost answer is looked for, not repeated.
+WATCHER_CREATE_SENT = "watcher_create_sent"
 _BOT_USER_ID_KEY = "_bot_user_id"
 # Slack workspace and user IDs, e.g. T0123ABC and U0456DEF.
 TEAM_ID = re.compile(r"^[TE][A-Z0-9]{2,30}$")
@@ -340,9 +342,11 @@ class ProjectSlackStore:
         automation_id: str | None = None,
         action: str | None = None,
         bot_identity: tuple[str, str] | None = None,
+        detail: dict[str, Any] | None = None,
     ) -> SlackBinding:
         """Move the link to *state*, recording why.
 
+        :param detail: More to record with the audit entry, e.g. the setup step that failed.
         :param bot_identity: ``(slack_team_id, bot_user_id)`` to pin in the same transaction,
             so an activated link never serves without it.
         :raises OmnigentError: ``NOT_FOUND`` when the project has no link; ``CONFLICT`` when
@@ -369,7 +373,7 @@ class ProjectSlackStore:
                 row.id,
                 actor_user_id,
                 action or state,
-                {"error": last_error} if last_error else None,
+                {**({"error": last_error} if last_error else {}), **(detail or {})} or None,
                 now,
             )
             if bot_identity is not None:
@@ -423,6 +427,29 @@ class ProjectSlackStore:
             self._record(session, project_id, binding_id, actor_user_id, action, detail, now)
 
         run_write_transaction(self._session, "record_slack_audit", write)
+
+    def watcher_may_exist(self, project_id: str, binding_id: str) -> bool:
+        """Whether setup may have made a watcher for *binding_id* without saving its ID.
+
+        True once a create was sent, or when a setup failed before failures named their
+        step, since that older setup saved the ID only once everything had worked.
+        """
+        audit = SqlProjectSlackAudit
+        with self._session("check_slack_watcher_created") as session:
+            rows = session.execute(
+                select(audit.action, audit.detail)
+                .where(
+                    audit.workspace_id == current_workspace_id(),
+                    audit.project_id == project_id,
+                    audit.binding_id == binding_id,
+                    audit.action.in_((WATCHER_CREATE_SENT, "provision_error")),
+                )
+                .limit(_AUDIT_PAGE_MAX)
+            ).all()
+        return any(
+            action == WATCHER_CREATE_SENT or not (detail or {}).get("step")
+            for action, detail in rows
+        )
 
     def audit(self, project_id: str, *, limit: int = 50) -> list[SlackAuditEntry]:
         """The project's audit entries, newest first."""

@@ -103,3 +103,52 @@ describe("ProjectSlackSection answering role", () => {
     expect(screen.queryByRole("switch")).not.toBeInTheDocument();
   });
 });
+
+describe("ProjectSlackSection setup progress", () => {
+  const failed = "Couldn't create the channel watcher: the automation service didn't answer";
+
+  it("shows a failure that is retried by itself as Retrying…", async () => {
+    slackApi.getProjectSlack.mockResolvedValue(
+      link({
+        linked: true,
+        channel_id: "C0456",
+        channel_name: "eng",
+        state: "error",
+        last_error: `${failed}. Trying again shortly`,
+        retrying_at: 1_800_000_000,
+      }),
+    );
+    renderSection();
+    expect(await screen.findByTestId("project-slack-state")).toHaveTextContent("Retrying…");
+    expect(screen.getByTestId("project-slack-error")).not.toHaveAttribute("role");
+    expect(screen.getByTestId("project-slack-toggle")).toHaveTextContent("Retry now");
+  });
+
+  it("can't be retried again while a setup is still running", async () => {
+    slackApi.getProjectSlack.mockResolvedValue(
+      link({ linked: true, channel_id: "C0456", state: "claimed", setting_up: true }),
+    );
+    renderSection();
+    expect(await screen.findByTestId("project-slack-state")).toHaveTextContent(
+      "Setting up the channel watcher…",
+    );
+    expect(screen.getByTestId("project-slack-toggle")).toBeDisabled();
+  });
+
+  it("names the failed step once retries are over", async () => {
+    slackApi.getProjectSlack.mockResolvedValue(
+      link({
+        linked: true,
+        channel_id: "C0456",
+        state: "error",
+        last_error: `${failed}. Check that the project Lead's host is online, then click Retry`,
+        retrying_at: null,
+      }),
+    );
+    renderSection();
+    expect(await screen.findByTestId("project-slack-state")).toHaveTextContent("Setup failed");
+    expect(screen.getByRole("alert")).toHaveTextContent("then click Retry");
+    expect(screen.getByTestId("project-slack-toggle")).toHaveTextContent("Retry");
+    expect(screen.getByTestId("project-slack-toggle")).toBeEnabled();
+  });
+});

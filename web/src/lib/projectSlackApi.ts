@@ -18,6 +18,10 @@ export interface ProjectSlackLink {
   /** The watcher's page on the automation service, once it exists. */
   automation_link?: string | null;
   last_error?: string | null;
+  /** Whether the watcher's setup is still running on the server. */
+  setting_up?: boolean;
+  /** When a setup that failed in transit is tried again, in epoch seconds. */
+  retrying_at?: number | null;
   owner_user_id?: string;
   updated_by_user_id?: string;
   updated_at?: number;
