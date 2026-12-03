@@ -729,6 +729,7 @@ const PAGE_SCRIPT = `
   const pendingCreates = {};
   const sentAnswers = new Map(); // task id -> { question, response }
   const ownShutdownAnswers = new Map(); // local action id -> shutdown task id
+  let goSubmission = null;
   const actions = new Map();
   const tracked = [];
   const recent = [];
@@ -755,6 +756,8 @@ const PAGE_SCRIPT = `
       for (const [key, pending] of unresolvedAnswers) {
         if (!pending || !pending.taskId) continue;
         const d = map.get(pending.taskId);
+        const awaitingShutdownReceipt = d && ["guardrail_stop", "kill"].includes(d.value.kind) && d.value.status === "needs_approval" && taskQuestion(d.value) === pending.question;
+        if (awaitingShutdownReceipt) continue;
         if (!d || d.value.response || !NEEDS.includes(d.value.status)) { unresolvedAnswers.delete(key); errs.delete(key); }
         else if (taskQuestion(d.value) !== pending.question) questionChanged(pending.taskId, pending.question);
       }
@@ -791,7 +794,7 @@ const PAGE_SCRIPT = `
       return receipt;
     });
   }
-  const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
+  const { act, openAction, lastTracked, reconcileUnresolved, track, mergeActions } = createActionTools({
     client: { agent: { request: requestAction, watch: (...args) => client.agent.watch(...args) } }, actions, tracked, recent, busy, unresolved, unresolvedByKey: unresolvedAnswers, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview || !canAct(), hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "reset", openStatuses: OPEN,
     isKeyProtected: (key, name) => name === "respond_to_task" || key === "ctl" || key === "off", retryBlockedReason: preStartRetryBlock,
@@ -822,14 +825,66 @@ const PAGE_SCRIPT = `
     const current = newestExperiment(experiments);
     for (const key of ["eval", "rev", "go"]) {
       const error = errs.get(key);
+      if (key === "go" && unresolved.has(key)) continue;
       if (!error || !error.binding || samePreStartBinding(key, error.binding, current)) continue;
       if (unresolved.has(key)) errs.set(key, { message: "An earlier request belonged to a different target or plan; check its status.", binding: error.binding });
       else errs.delete(key);
     }
   }
+  function currentGoIssue(binding, reconciling) {
+    if (ui.demo || ui.preview || !canAct()) return "Edit access is required to approve this plan.";
+    const current = theExperiment();
+    if (binding && !samePreStartBinding("go", binding, current)) return "This request belongs to a different target or plan.";
+    if (!reconciling && unresolved.has("go")) return "Reconcile the original Go request before approving again.";
+    if (busy.has("go")) return "A plan approval request is still being sent.";
+    if (!current || current.value.stage !== "planned") return "The experiment has moved past this step.";
+    if ((drafts["fb-plan"] || "").trim()) return "Send this with Revise, or clear it to approve this revision";
+    if (shutdownPending()) return "A turn-off is pending. Wait for its outcome before approving the plan.";
+    if (unansweredGuardrailBreach() || ["awaiting_approval", "breached"].includes(current.value.guardrail_status)) return "Resolve the guardrail breach before approving the plan.";
+    if (controlPending()) return "A control request is still unresolved. Retry it first.";
+    const work = workingAction();
+    if (busy.has("rev") || work && !(reconciling && work[0].action === "start_experiment")) return "Another pre-start action is still running.";
+    const plan = current.value.plan;
+    if (!plan || !Number.isInteger(plan.revision) || plan.revision < 1) return "The plan has no valid revision. Ask the space session to repair it before continuing.";
+    return recordBudgetIssue(current.value);
+  }
+  async function reconcileOriginalGo() {
+    const request = unresolvedRequests.get("go"), operationId = unresolved.get("go");
+    if (!request || busy.has("go-recovery")) return;
+    const prior = errs.get("go") || {};
+    const matches = (item) => item.action === request.name && item.params && item.params.request_id === request.requestId;
+    const known = [...actions.values()].find(matches);
+    busy.add("go-recovery"); scheduleRender();
+    try {
+      const snapshot = await client.agent.progress(known ? [known.id] : undefined);
+      if (unresolvedRequests.get("go") !== request) return;
+      let match = (snapshot.items || []).find(matches) || known;
+      mergeActions(snapshot.items || []);
+      if (!match) {
+        const issue = currentGoIssue(request.binding, true);
+        if (issue || !operationId) {
+          const next = (drafts["fb-plan"] || "").trim() ? " Clear the feedback to retry, or reload after checking the original request." : " Resolve this condition to retry, or reload after checking the original request.";
+          errs.set("go", { ...prior, message: (issue || "The original operation key is unavailable.") + next + " No new approval was sent." });
+          return;
+        }
+        const params = JSON.parse(request.params);
+        const receipt = await requestAction(request.name, params, { idempotencyKey: operationId });
+        if (unresolvedRequests.get("go") !== request) return;
+        match = { id: receipt.actionId, action: request.name, params, status: "pending" };
+      }
+      mergeActions([match]);
+      track(match.id); mergeActions(snapshot.items || []);
+      unresolved.delete("go"); unresolvedTargets.delete("go"); unresolvedRequests.delete("go");
+      errs.set("go", { message: "Recovered the original Go request. This is not a new approval; review its progress before continuing." });
+    } catch (error) {
+      if (unresolvedRequests.get("go") === request) errs.set("go", { ...prior, message: "Could not recover the original Go request: " + msg(error) + ". Its operation identity is unchanged; Retry will reconcile it again." });
+    } finally { busy.delete("go-recovery"); scheduleRender(); }
+  }
   function preStartRetryBlock(key, binding) {
     const c = theExperiment();
     const original = binding || (errs.get(key) && errs.get(key).binding);
+    if (key === "go" && unresolved.has(key)) return busy.has("go-recovery") ? "Checking the original request…" : "";
+    if (key === "go") { const issue = currentGoIssue(original); if (issue) return issue; }
     if (original && !samePreStartBinding(key, original, c)) return "This request belongs to a different target or plan.";
     if (c && unresolvedTargets.has(key) && unresolvedTargets.get(key) !== c.id) return "This request belongs to a different target.";
     const allowed = key === "eval" ? ["new", "not_feasible"] : key === "rev" ? ["planned", "running", "paused"] : ["planned"];
@@ -916,13 +971,22 @@ const PAGE_SCRIPT = `
     const go = document.getElementById("approve-plan"), hint = document.getElementById("plan-feedback-hint");
     if (go) go.disabled = ui.demo || ui.preview || !canAct() || !!String(value || "").trim() || go.dataset.blocked === "true";
     if (hint) hint.hidden = !String(value || "").trim();
+    const retry = document.querySelector('[data-retry-key="go"]');
+    if (retry) retry.disabled = !!preStartRetryBlock("go");
   }
   function errLine(key) {
     const e = errs.get(key);
     if (!e) return null;
     const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : "";
+    const receiptRecovery = key === "go" && unresolved.has(key);
+    const retry = () => {
+      if (key === "go" && (receiptRecovery || unresolved.has(key))) { if (goSubmission) goSubmission.retried = true; return reconcileOriginalGo(); }
+      if (["eval", "rev", "go"].includes(key) && preStartRetryBlock(key)) { scheduleRender(); return; }
+      if (key === "go" && goSubmission) goSubmission.retried = true;
+      return e.retry();
+    };
     return h("p", { class: "error", role: "alert" }, e.message + " ",
-      e.retry ? h("button", { type: "button", class: "link", disabled: !!blocked, onclick: () => e.retry() }, "Retry") : null,
+      e.retry ? h("button", { type: "button", class: "link", "data-retry-key": key, "data-omnigent-requires": key === "go" ? "action" : null, disabled: !!blocked, onclick: retry }, "Retry") : null,
       blocked ? " " + blocked : null);
   }
   function badge(text, tone) {
@@ -1107,6 +1171,21 @@ const PAGE_SCRIPT = `
       h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "write", disabled: busy.has("own") || [...busy].some((k) => k.startsWith("pick:")) || targetCreatePending() || suggestionRecoveryBusy(), onclick: () => pick(null) }, busy.has("own") ? "Starting…" : "Test this change")),
       errLine("own"));
   }
+  function fitSuggestionEvidence(source) {
+    const evidence = JSON.parse(JSON.stringify(source.slice(0, 3)));
+    const budget = RECORD_RESERVES.evidence;
+    if (jsonBytes(evidence) <= budget) return evidence;
+    for (const field of ["note", "title"]) for (const item of evidence) {
+      const original = item[field];
+      if (typeof original !== "string" || !original) continue;
+      item[field] = "";
+      if (jsonBytes(evidence) > budget) continue;
+      item[field] = original;
+      fitTextToBytes(evidence, item, field, budget, "The source references exceed the evidence reserve. Ask the space session to select fewer references.");
+      return evidence;
+    }
+    throw new Error("The source references exceed the evidence reserve. Ask the space session to select fewer references.");
+  }
   function pick(sugg) {
     if (targetCreatePending() || suggestionRecoveryBusy()) return;
     const key = sugg ? "pick:" + sugg.id : "own";
@@ -1120,7 +1199,7 @@ const PAGE_SCRIPT = `
           fitTextToBytes(holder, holder, "description", RECORD_RESERVES.description + jsonBytes({ description: "" }) - 2, "The suggestion description could not fit.");
           value.description = holder.description;
         }
-        if ((s.evidence || []).length) value.evidence = s.evidence.slice(0, 20);
+        if ((s.evidence || []).length) value.evidence = fitSuggestionEvidence(s.evidence);
 
       } else if (!value) {
         const title = (drafts["own-title"] || "").trim();
@@ -1360,12 +1439,11 @@ const PAGE_SCRIPT = `
         await act("rev", "revise_plan", params, undefined, () => addFeedback(c, text, "feedback", fbId), false, undefined, preStartBinding("rev", c));
       };
       const go = async () => {
-        if (shutdownPending()) return;
-        const text = (drafts[fbId] || "").trim();
-        if (text) { errs.set("go", { message: "Send this with Revise, or clear it to approve this revision" }); scheduleRender(); return; }
-        const budgetIssue = recordBudgetIssue(v); if (budgetIssue) { errs.set("go", { message: budgetIssue }); scheduleRender(); return; }
+        const binding = preStartBinding("go", c), issue = currentGoIssue(binding);
+        if (issue) { errs.set("go", { message: issue }); scheduleRender(); return; }
         const params = boundParams(c, "go", false); if (!params) return;
-        await act("go", "start_experiment", params, undefined, () => addFeedback(c, text || "Go", "go", fbId), false, undefined, preStartBinding("go", c));
+        const submission = { retried: false }; goSubmission = submission;
+        await act("go", "start_experiment", params, undefined, () => submission.retried ? null : addFeedback(c, "Go", "go", fbId), false, undefined, binding);
       };
       if (breachPending) out.push(h("p", { class: "error" }, "Turn the flag off or resolve the guardrail breach before changing the plan."));
       out.push(h("div", { class: "card" + (working ? "" : " attn-soft attn-target") },

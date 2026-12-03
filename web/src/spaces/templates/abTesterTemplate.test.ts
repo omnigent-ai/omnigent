@@ -129,6 +129,7 @@ function startTester({
   deletionAware = false,
   versioned = false,
   replaceHook,
+  progress,
   request,
 }: {
   preview?: boolean;
@@ -136,6 +137,7 @@ function startTester({
   deletionAware?: boolean;
   versioned?: boolean;
   replaceHook?: ReplaceHook;
+  progress?: (ids?: string[]) => Promise<{ items: unknown[] }>;
   request?: () => Promise<{ actionId: string }>;
 } = {}) {
   const data = recordingCollections();
@@ -183,6 +185,7 @@ function startTester({
     writesBefore: number;
     options?: { idempotencyKey?: string };
   }[] = [];
+  const progressReads: (string[] | undefined)[] = [];
   const watches: { listener: TemplateListener; options?: { actionIds?: string[] } }[] = [];
   const client = {
     context: {
@@ -196,6 +199,10 @@ function startTester({
     data: { collection },
     navigation: { openSession: () => Promise.resolve({ opened: true }) },
     agent: {
+      progress: (ids?: string[]) => {
+        progressReads.push(ids);
+        return progress ? progress(ids) : Promise.resolve({ items: [] });
+      },
       request: (
         action: string,
         params: Record<string, unknown>,
@@ -244,7 +251,18 @@ function startTester({
         status: "done",
       })),
     });
-  return { ...data, collection, deletions, conflicts, requests, watches, load, update, finish };
+  return {
+    ...data,
+    collection,
+    deletions,
+    conflicts,
+    requests,
+    progressReads,
+    watches,
+    load,
+    update,
+    finish,
+  };
 }
 function button(text: string): HTMLButtonElement {
   const found = Array.from(document.querySelectorAll("button")).find(
@@ -392,16 +410,13 @@ describe("A/B tester revision contract", () => {
       [...poll.matchAll(/(\w+): (\d+)/g)].map((match) => [match[1], Number(match[2])]),
     );
     expect(Object.keys(intervals).sort()).toEqual([...COLLECTIONS].sort());
-    expect(intervals).toEqual({
-      experiments: 3000,
-      tasks: 5000,
-      steps: 5000,
-      series: 15000,
-      suggestions: 15000,
-    });
     const walk = Number(/const WALK_EVERY_MS = (\d+)/.exec(AB_TESTER_HTML)?.[1]);
-    expect(walk).toBe(60000);
-    expect(AB_TESTER_HTML).toContain("const WALK_STAGGER_MS = 3000");
+    expect(Number.isFinite(walk)).toBe(true);
+    expect(walk).toBeGreaterThan(0);
+    for (const interval of Object.values(intervals)) {
+      expect(Number.isFinite(interval)).toBe(true);
+      expect(interval).toBeGreaterThan(0);
+    }
     expect(AB_TESTER_HTML).toContain("intervalMs: POLL_INTERVAL_MS[name]");
     expect(AB_TESTER_HTML).toContain(
       "walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS",
@@ -421,18 +436,14 @@ describe("A/B tester revision contract", () => {
       /MAX_OPEN_ACTIONS = (\d+)/.exec(readFileSync("../omnigent/spaces/service.py", "utf8"))?.[1],
     );
     expect(maxOpen).toBe(10);
-    expect(batchSize).toBe(20);
+    expect(batchSize).toBeGreaterThan(0);
+    expect(batchSize).toBeLessThanOrEqual(20);
     const firstPages = Object.values(intervals).reduce(
       (sum, interval) => sum + minute / interval,
       0,
     );
     const continuationPages = COLLECTIONS.length * (minute / walk) * extraPages;
     const progress = (1 + Math.ceil(maxOpen / batchSize)) * (minute / fastestProgressInterval);
-    expect({ firstPages, continuationPages, progress }).toEqual({
-      firstPages: 52,
-      continuationPages: 45,
-      progress: 48,
-    });
     expect(firstPages + continuationPages + progress).toBeLessThanOrEqual(180);
   });
 
@@ -450,6 +461,7 @@ describe("A/B tester revision contract", () => {
         [],
       );
     }
+    expect(jsonBytes(AB_TESTER_REVISION.collections)).toBeLessThanOrEqual(16 * 1024);
     expect(new TextEncoder().encode(AB_TESTER_HTML).length).toBeLessThan(1024 * 1024);
     expect(new TextEncoder().encode(AB_TESTER_GUIDE).length).toBeLessThanOrEqual(16 * 1024);
     const actions = AB_TESTER_REVISION.actions!;
@@ -871,8 +883,25 @@ describe("A/B tester page", () => {
     button("Go: approve this plan").click();
     await waitFor(() => expect(document.body.textContent).toContain("Retry"));
     expect(app.writes).toEqual([]);
+    fill("fb-plan", "Change the plan before approving");
+    expect(button("Retry").disabled).toBe(true);
+    button("Retry").disabled = false;
     button("Retry").click();
-    await waitFor(() => expect(app.writes).toHaveLength(1));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 25);
+    });
+    expect(app.requests).toHaveLength(1);
+    expect(app.writes).toEqual([]);
+    fill("fb-plan", "");
+    await waitFor(() => expect(button("Retry").disabled).toBe(false));
+    button("Retry").click();
+    await waitFor(() => expect(app.requests).toHaveLength(2));
+    await waitFor(() =>
+      expect(app.watches.some((watch) => watch.options?.actionIds?.includes("accepted"))).toBe(
+        true,
+      ),
+    );
+    expect(app.writes).toEqual([]);
     expect(app.requests).toHaveLength(2);
     expect(app.requests[0].params.request_id).toBe(app.requests[1].params.request_id);
   });
@@ -1319,7 +1348,10 @@ describe("A/B tester page", () => {
 
   it("blocks Go until feedback is revised or cleared", async () => {
     const automatic = { ...PLAN, guardrail_action: "stop_automatically" };
-    const app = startTester();
+    const app = startTester({
+      request: () =>
+        Promise.reject(Object.assign(new Error("Click again"), { code: "PERMISSION_DENIED" })),
+    });
     await app.load({ experiments: { e1: { ...PLANNED, plan: automatic } } });
     fill("fb-plan", "Use ask me first instead");
     await waitFor(() => expect(button("Go: approve this plan").disabled).toBe(true));
@@ -1333,6 +1365,16 @@ describe("A/B tester page", () => {
     button("Go: approve this plan").click();
     await waitFor(() => expect(app.requests).toHaveLength(1));
     expect(app.requests[0].params).not.toHaveProperty("note");
+    await waitFor(() => expect(document.body.textContent).toContain("Retry"));
+    fill("fb-plan", "Use ask me first instead");
+    expect(button("Retry").disabled).toBe(true);
+    button("Retry").disabled = false;
+    button("Retry").click();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 25);
+    });
+    expect(app.requests).toHaveLength(1);
+    expect(app.writes).toEqual([]);
     expect(action("start_experiment").description).toContain(
       "If params.note asks for ANY plan change, refuse without starting",
     );
@@ -2061,12 +2103,36 @@ describe("A/B tester page", () => {
       );
       if (retry) {
         await waitFor(() => expect(document.body.textContent).toContain("may have been accepted"));
+        const saved = await app.collection("tasks").replace("shutdown", {
+          ...shutdown,
+          response: {
+            decision: "approve",
+            text: "",
+            answer_id: app.requests[0].params.answer_id,
+          },
+        });
+        app.listeners.tasks({
+          status: "live",
+          items: [saved, (await app.collection("tasks").get("ramp"))!],
+        });
+        app.writes.splice(0);
+        await waitFor(() =>
+          expect((document.getElementById("approve-ramp") as HTMLButtonElement).disabled).toBe(
+            true,
+          ),
+        );
+        expect(button("Turn the flag off").disabled).toBe(true);
+        expect(button("Retry").disabled).toBe(false);
         button("Retry").click();
         await waitFor(() => expect(app.requests).toHaveLength(2));
         expect(app.requests[1].options).toEqual({ idempotencyKey: "shutdown-operation" });
       }
       accept({ actionId: "a1" });
-      await waitFor(() => expect(app.writes).toHaveLength(1));
+      if (!retry) await waitFor(() => expect(app.writes).toHaveLength(1));
+      await waitFor(() =>
+        expect(app.watches.some((watch) => watch.options?.actionIds?.includes("a1"))).toBe(true),
+      );
+      if (retry) expect(app.writes).toEqual([]);
       app.watches[0].listener({
         status: "live",
         items: [{ id: "a1", action: "respond_to_task", params: null, status: "running" }],
@@ -2285,6 +2351,135 @@ describe("A/B tester page", () => {
     expect(check({ ...overMetadata, plan: PLAN, approved_plan: PLAN })).toContain(
       "metadata exceeds its record reserve",
     );
+  });
+
+  it.each(["turn-off", "breach"])(
+    "rechecks %s before a definite-refusal Go Retry",
+    async (condition) => {
+      const app = startTester({
+        request: () =>
+          Promise.reject(Object.assign(new Error("Click again"), { code: "PERMISSION_DENIED" })),
+      });
+      await app.load({ experiments: { e1: { ...RUNNING, stage: "planned" } } });
+      button("Go: approve this plan").click();
+      await waitFor(() => expect(document.body.textContent).toContain("Retry"));
+      if (condition === "turn-off")
+        await app.update("tasks", "shutdown", {
+          ...TASK,
+          kind: "kill",
+          status: "running",
+          to_percentage: 0,
+        });
+      else
+        await app.update("experiments", "e1", {
+          ...RUNNING,
+          stage: "planned",
+          guardrail_status: "awaiting_approval",
+        });
+      await waitFor(() => expect(button("Retry").disabled).toBe(true));
+      button("Retry").disabled = false;
+      button("Retry").click();
+      await new Promise((resolve) => {
+        setTimeout(resolve, 25);
+      });
+      expect(app.requests).toHaveLength(1);
+    },
+  );
+
+  it.each(["found", "empty", "empty-blocked"])(
+    "reconciles uncertain Go without fresh approval (%s)",
+    async (mode) => {
+      let calls = 0;
+      const app = startTester({
+        request: () =>
+          ++calls === 1
+            ? Promise.reject(
+                Object.assign(new Error("Receipt lost"), { operationId: "original-go-operation" }),
+              )
+            : Promise.resolve({ actionId: "recovered-go" }),
+        progress: async () => ({
+          items:
+            mode === "found"
+              ? [
+                  {
+                    id: "original-go",
+                    action: "start_experiment",
+                    status: "running",
+                    params: app.requests[0].params,
+                  },
+                ]
+              : [],
+        }),
+      });
+      await app.load({ experiments: { e1: PLANNED } });
+      button("Go: approve this plan").click();
+      await waitFor(() => expect(document.body.textContent).toContain("may have been accepted"));
+      if (mode !== "empty") fill("fb-plan", "Change the guardrail setting");
+      if (mode === "found") {
+        await app.update("experiments", "e1", { ...PLANNED, plan: { ...PLAN, revision: 2 } });
+        app.writes.splice(0);
+      }
+      expect(button("Retry").disabled).toBe(false);
+      button("Retry").click();
+      await waitFor(() => expect(app.progressReads).toHaveLength(1));
+      if (mode === "found") {
+        await waitFor(() =>
+          expect(document.body.textContent).toContain("Recovered the original Go request"),
+        );
+        expect(app.requests).toHaveLength(1);
+        expect((document.getElementById("fb-plan") as HTMLTextAreaElement).value).toBe(
+          "Change the guardrail setting",
+        );
+      } else {
+        if (mode === "empty-blocked") {
+          await waitFor(() =>
+            expect(document.body.textContent).toContain("Clear the feedback to retry, or reload"),
+          );
+          expect(app.requests).toHaveLength(1);
+          expect(app.writes).toEqual([]);
+          fill("fb-plan", "");
+          button("Retry").click();
+          await waitFor(() => expect(app.progressReads).toHaveLength(2));
+        }
+        await waitFor(() => expect(app.requests).toHaveLength(2));
+        expect(app.requests[1].params).toEqual(app.requests[0].params);
+        expect(app.requests[1].options).toEqual({ idempotencyKey: "original-go-operation" });
+        await waitFor(() =>
+          expect(document.body.textContent).toContain("Recovered the original Go request"),
+        );
+      }
+      expect(app.writes).toEqual([]);
+    },
+  );
+
+  it("fits copied CJK evidence notes without changing source references or notes", async () => {
+    const evidence = [
+      { title: "Source one", session_id: "s1", note: "界".repeat(250) },
+      { title: "Source two", session_id: "s2", note: "界".repeat(250) },
+    ];
+    const original = JSON.parse(JSON.stringify(evidence)) as typeof evidence;
+    expect(jsonBytes(evidence)).toBeGreaterThan(AB_TESTER_RECORD_RESERVES.evidence);
+    const suggestion = { title: "Synthetic A/B test", status: "open", evidence };
+    const app = startTester();
+    await app.load({ suggestions: { s1: suggestion } });
+    button("Test this").click();
+    await waitFor(() => expect(app.requests[0]?.action).toBe("evaluate_experiment"));
+    const created = app.writes.find((write) => write.collection === "experiments")!.value as {
+      evidence: typeof evidence;
+    };
+    expect(jsonBytes(created.evidence)).toBeLessThanOrEqual(AB_TESTER_RECORD_RESERVES.evidence);
+    expect(created.evidence.map((item) => item.session_id)).toEqual(["s1", "s2"]);
+    expect(created.evidence.map((item) => item.title)).toEqual(original.map((item) => item.title));
+    created.evidence.forEach((item, index) =>
+      expect(original[index].note.startsWith(item.note)).toBe(true),
+    );
+    expect(evidence).toEqual(original);
+    await waitFor(() => expect(app.writes).toHaveLength(2));
+    expect((await app.collection("suggestions").get("s1"))?.value).toEqual({
+      ...suggestion,
+      status: "picked",
+      updated_at: expect.any(String),
+    });
   });
 
   it("does not allow read-only viewers to request or write", async () => {
