@@ -872,7 +872,8 @@ class SqlAlchemyBetaFactoryStore:
         Each batch is one transaction, so a reverse document never outlives the document
         that points at it. A reverse document goes only while its payload's
         ``project_id`` is this project's, so a claim another project has taken since
-        stays. Not gated: it runs when the project is deleted.
+        stays. A cipher outage aborts the transaction so both documents can be
+        retried later. Not gated: it runs when the project is deleted.
 
         :returns: How many *kind* documents went; callers loop until it returns 0.
         """
@@ -892,18 +893,25 @@ class SqlAlchemyBetaFactoryStore:
         )
         raw_payload = type_coerce(docs.payload, LargeBinary)
 
+        def open_document(stored: bytes) -> dict[str, Any]:
+            try:
+                return _payload(stored)
+            except EnvelopeCipherUnavailableError as error:
+                _log_cipher_unavailable(error, project, f"{kind} document cleanup")
+                # Returning zero would let the caller bulk-delete the owner rows.
+                raise
+            except _UNREADABLE:
+                return {}
+
         def write(session: Session) -> int:
             rows = list(session.execute(batch))
             for row in rows:
-                target = (_opened(row[1]) or {}).get(key_field)
+                target = open_document(row[1]).get(key_field)
                 if isinstance(target, str) and reverse.key.matches(target):
                     pk = _doc_pk(workspace, WORKSPACE_SCOPE, reverse.code, target.encode())
                     found = session.execute(select(raw_payload).where(*pk).with_for_update())
                     claim = found.first()
-                    if (
-                        claim is not None
-                        and (_opened(claim[0]) or {}).get("project_id") == project
-                    ):
+                    if claim is not None and open_document(claim[0]).get("project_id") == project:
                         session.execute(delete(docs).where(*pk))
                         self._count(session, workspace, WORKSPACE_SCOPE, reverse, -1, now)
                 pk = _doc_pk(workspace, project, source.code, row.doc_key)

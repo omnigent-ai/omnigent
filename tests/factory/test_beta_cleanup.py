@@ -8,12 +8,15 @@ from collections.abc import Iterator
 import pytest
 import sqlalchemy as sa
 
+from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
 from omnigent.db.db_models import workspace_scope
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import cleanup, kinds
 from omnigent.factory.beta.kinds import Scope
 from omnigent.factory.beta.store import WORKSPACE_SCOPE, SqlAlchemyBetaFactoryStore
+from tests.db.test_envelope import _XorCipher
 
 ALICE = "alice@example.com"
 
@@ -102,3 +105,59 @@ def test_a_large_cleanup_stops_at_its_batches_for_the_sweep_to_finish(
         pass
     assert _rows(db_uri, SqlBetaFactoryDoc, project) == 0
     assert store.list_docs(WORKSPACE_SCOPE, "slack_channel").items == []
+
+
+@pytest.mark.parametrize("unavailable_read", [1, 2])
+def test_cleanup_preserves_both_documents_until_the_cipher_recovers(
+    db_uri: str,
+    store: SqlAlchemyBetaFactoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+    unavailable_read: int,
+) -> None:
+    project, channel = uuid.uuid4().hex, "C0PROJECT"
+    cipher = _XorCipher()
+    monkeypatch.setattr(envelope, "_cipher", cipher)
+    store.put_doc(project, "slack_binding", kinds.ID.example, {"v": 1, "channel_id": channel})
+    store.put_doc(WORKSPACE_SCOPE, "slack_channel", channel, {"v": 1, "project_id": project})
+    before = [_rows(db_uri, SqlBetaFactoryDoc, scope) for scope in (project, WORKSPACE_SCOPE)]
+    decrypt, calls = cipher.decrypt, 0
+
+    def unavailable(metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        nonlocal calls
+        calls += 1
+        if calls == unavailable_read:
+            raise EnvelopeCipherUnavailableError("cipher temporarily unavailable")
+        return decrypt(metadata, ciphertext)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cipher, "decrypt", unavailable)
+        with pytest.raises(EnvelopeCipherUnavailableError):
+            cleanup.delete_project(store, project, max_batches=50)
+    assert [
+        _rows(db_uri, SqlBetaFactoryDoc, scope) for scope in (project, WORKSPACE_SCOPE)
+    ] == before
+    assert calls == unavailable_read
+    assert store.get_doc(project, "slack_binding", kinds.ID.example) is not None
+    assert store.get_doc(WORKSPACE_SCOPE, "slack_channel", channel) is not None
+
+    assert cleanup.delete_project(store, project, max_batches=50) is True
+    assert store.get_doc(project, "slack_binding", kinds.ID.example) is None
+    assert store.get_doc(WORKSPACE_SCOPE, "slack_channel", channel) is None
+
+
+@pytest.mark.parametrize("damaged_kind", ["slack_binding", "slack_channel"])
+def test_cleanup_still_removes_the_owner_when_a_payload_is_damaged(
+    db_uri: str, store: SqlAlchemyBetaFactoryStore, damaged_kind: str
+) -> None:
+    project, channel = uuid.uuid4().hex, "C0PROJECT"
+    store.put_doc(project, "slack_binding", kinds.ID.example, {"v": 1, "channel_id": channel})
+    store.put_doc(WORKSPACE_SCOPE, "slack_channel", channel, {"v": 1, "project_id": project})
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[damaged_kind].code)
+            .values(payload=sa.type_coerce(b"damaged", sa.LargeBinary))
+        )
+    assert cleanup.delete_project(store, project, max_batches=50) is True
+    assert _rows(db_uri, SqlBetaFactoryDoc, project) == 0
+    assert _rows(db_uri, SqlBetaFactoryDoc, WORKSPACE_SCOPE) > 0
