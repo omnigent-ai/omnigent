@@ -973,6 +973,17 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_items(self, conversation_id: str, item_ids: list[str]) -> dict[str, ConversationItem]:
+        """
+        Fetch the persisted items among *item_ids*, keyed by id.
+
+        :param conversation_id: The conversation to look in, e.g. ``"conv_abc123"``.
+        :param item_ids: Item ids, e.g. source-derived ``stable_id`` values.
+        :returns: The items that exist; absent ids are omitted.
+        """
+        items = {item_id: self.get_item(conversation_id, item_id) for item_id in item_ids}
+        return {item_id: item for item_id, item in items.items() if item is not None}
+
     @abstractmethod
     def list_items(
         self,

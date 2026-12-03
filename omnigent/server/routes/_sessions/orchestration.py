@@ -447,7 +447,7 @@ from omnigent.server.startup_inputs import (
 )
 from omnigent.server.subagent_activity import (
     claude_subagent_completion_markers,
-    claude_subagent_completion_status,
+    claude_subagent_completion_statuses,
     record_claude_subagent_return,
     record_subagent_activity,
 )
@@ -14773,13 +14773,11 @@ async def _child_session_summaries_from_conversations(
         return []
     child_ids = [child.id for child in children]
 
-    def _read_child_state() -> tuple[dict[str, list[ConversationItem]], dict[str, str | None]]:
+    def _read_child_state() -> tuple[dict[str, list[ConversationItem]], dict[str, str]]:
         message_items = conv_store.list_latest_message_items_for_conversations(child_ids, 10)
-        claude_completions = {
-            child.id: claude_subagent_completion_status(child, conv_store)
-            for child in children
-            if _is_claude_native_subagent(child)
-        }
+        claude_completions = claude_subagent_completion_statuses(
+            [child for child in children if _is_claude_native_subagent(child)], conv_store
+        )
         return message_items, claude_completions
 
     message_items_by_child, claude_completions = await asyncio.to_thread(_read_child_state)

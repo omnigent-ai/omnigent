@@ -95,13 +95,7 @@ def _completion_marker(kind: str, native_id: str, status: str) -> NewConversatio
     )
 
 
-def _completion_status(
-    parent_id: str,
-    kind: str,
-    native_id: str,
-    store: ConversationStore,
-) -> str | None:
-    marker = store.get_item(parent_id, _completion_marker_id(kind, native_id))
+def _marker_status(marker: ConversationItem | None, kind: str, native_id: str) -> str | None:
     if marker is None or not isinstance(marker.data, ResourceEventData):
         return None
     resource = marker.data.resource
@@ -119,20 +113,56 @@ def _completion_status(
     return status
 
 
+def _claude_native_ids(child: Conversation) -> list[tuple[str, str]]:
+    return [
+        (kind, native_id)
+        for kind, label in (
+            ("task", "omnigent.claude_native.subagent_id"),
+            ("call", "omnigent.claude_native.tool_use_id"),
+        )
+        if (native_id := child.labels.get(label))
+    ]
+
+
+def claude_subagent_completion_statuses(
+    children: list[Conversation], store: ConversationStore
+) -> dict[str, str]:
+    """The terminal statuses the parents' transcripts recorded for Claude sub-agents.
+
+    Reads the completion markers with one query per distinct parent.
+
+    :param children: Child conversations, e.g. one parent's Claude sub-agents.
+    :param store: Store holding the parents' items.
+    :returns: Terminal status by child id, e.g. ``{"conv_child1": "completed"}``;
+        children without a recorded result are omitted.
+    """
+    siblings_by_parent: dict[str, list[Conversation]] = {}
+    for child in children:
+        if child.parent_conversation_id is not None:
+            siblings_by_parent.setdefault(child.parent_conversation_id, []).append(child)
+    statuses: dict[str, str] = {}
+    for parent_id, siblings in siblings_by_parent.items():
+        markers = store.get_items(
+            parent_id,
+            [
+                _completion_marker_id(kind, native_id)
+                for child in siblings
+                for kind, native_id in _claude_native_ids(child)
+            ],
+        )
+        for child in siblings:
+            for kind, native_id in _claude_native_ids(child):
+                marker = markers.get(_completion_marker_id(kind, native_id))
+                status = _marker_status(marker, kind, native_id)
+                if status:
+                    statuses[child.id] = status
+                    break
+    return statuses
+
+
 def claude_subagent_completion_status(child: Conversation, store: ConversationStore) -> str | None:
     """The terminal status the parent's transcript recorded for a Claude sub-agent, if any."""
-    if child.parent_conversation_id is None:
-        return None
-    for kind, label in (
-        ("task", "omnigent.claude_native.subagent_id"),
-        ("call", "omnigent.claude_native.tool_use_id"),
-    ):
-        native_id = child.labels.get(label)
-        if native_id:
-            status = _completion_status(child.parent_conversation_id, kind, native_id, store)
-            if status:
-                return status
-    return None
+    return claude_subagent_completion_statuses([child], store).get(child.id)
 
 
 def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) -> str | None:

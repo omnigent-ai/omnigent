@@ -9654,6 +9654,44 @@ def test_get_item_returns_the_persisted_item_or_none(
     assert conversation_store.get_item(other.id, stable) is None
 
 
+def test_get_items_reads_the_persisted_items_in_one_query(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """``get_items`` returns only this conversation's items, from one SELECT."""
+    conv = conversation_store.create_conversation()
+    other = conversation_store.create_conversation()
+    present, foreign, missing = "ab" * 16, "ef" * 16, "01" * 16
+    for conversation_id, stable_id in ((conv.id, present), (other.id, foreign)):
+        conversation_store.append(
+            conversation_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=f"resp_{stable_id}",
+                    data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+                    stable_id=stable_id,
+                )
+            ],
+        )
+    selects = []
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    event.listen(conversation_store._conv_engine, "after_cursor_execute", capture)
+    try:
+        found = conversation_store.get_items(conv.id, [present, foreign, missing, present])
+    finally:
+        event.remove(conversation_store._conv_engine, "after_cursor_execute", capture)
+
+    assert list(found) == [present]
+    assert isinstance(found[present].data, MessageData)
+    assert found[present].data.content == [{"type": "input_text", "text": "hi"}]
+    assert len(selects) == 1
+    assert conversation_store.get_items(conv.id, []) == {}
+
+
 def test_append_without_stable_id_still_duplicates(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

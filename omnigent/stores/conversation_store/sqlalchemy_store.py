@@ -3238,6 +3238,32 @@ class SqlAlchemyConversationStore(ConversationStore):
             [data] = self._decode_item_data_batch([row.data])
             return _to_item(row, data)
 
+    def get_items(self, conversation_id: str, item_ids: list[str]) -> dict[str, ConversationItem]:
+        """
+        Fetch the persisted items among *item_ids* in one primary-key query.
+
+        :param conversation_id: The conversation to look in, e.g. ``"conv_abc123"``.
+        :param item_ids: Item ids, e.g. source-derived ``stable_id`` values.
+        :returns: The items that exist, keyed by id; absent ids are omitted.
+        """
+        unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return {}
+        with self._conv_session("get_items") as session:
+            rows = (
+                session.execute(
+                    select(SqlConversationItem).where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == conversation_id,
+                        SqlConversationItem.id.in_(unique_ids),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            decoded = self._decode_item_data_batch([row.data for row in rows])
+            return {row.id: _to_item(row, data) for row, data in zip(rows, decoded, strict=True)}
+
     def list_items(
         self,
         conversation_id: str,
