@@ -91,7 +91,7 @@ const client = {
   data: { collection: () => ({ watch: () => ({ dispose() {} }), create: async () => ({}) }) },
   agent: {
     watch: (listener) => { agentWatches.push(listener); return { dispose() {} }; },
-    request: () => new Promise((resolve) => requests.push(resolve)),
+    request: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
   },
 };
 const sandbox = {
@@ -120,7 +120,7 @@ const action = (id, status, requestedAt, summary = null) => ({
   record("requesting");
   deliver([old]);
   record("stale snapshot while requesting");
-  requests[0]({ actionId: "a2" });
+  requests[0].resolve({ actionId: "a2" });
   await flush();
   deliver([old]);
   record("requested action not listed yet");
@@ -130,6 +130,13 @@ const action = (id, status, requestedAt, summary = null) => ({
   record("requested action done");
   deliver([old, action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
   record("later snapshot keeps the newest result");
+  element("summarize").listeners.click();
+  await flush();
+  requests[1].reject(new Error("boom"));
+  await flush();
+  record("request rejected");
+  deliver([old, action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
+  record("snapshot after a rejected request");
   console.log(JSON.stringify(observed));
 })().catch((error) => { console.error(error); process.exit(1); });
 """
@@ -173,6 +180,13 @@ def test_the_example_page_has_one_status_source_while_following_a_request(tmp_pa
     assert observed["requested action done"]["status"] == "done: S"
     assert observed["requested action done"]["disabled"] is False
     assert observed["later snapshot keeps the newest result"]["status"] == "done: S"
+    # A failed request keeps its error until the next request, not an older outcome.
+    assert observed["request rejected"] == {
+        "step": "request rejected",
+        "status": "Could not request it: boom",
+        "disabled": False,
+    }
+    assert observed["snapshot after a rejected request"]["status"] == "Could not request it: boom"
 
 
 def test_the_skill_stays_a_short_first_build_guide() -> None:

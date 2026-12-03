@@ -63,8 +63,9 @@
   // flight, or until the requested action appears, it keeps the current status.
   let requested = null; // the action this page asked for, until it ends
   let requesting = false; // a request is in flight; its ID is not known yet
+  let failed = false; // the last request failed; keep its error until the next request
   client.agent.watch((snapshot) => {
-    if (requesting) return;
+    if (requesting || failed) return;
     if (requested) {
       const progress = snapshot.items.find((item) => item.id === requested);
       if (!progress) return;
@@ -100,6 +101,7 @@
   });
 
   $("summarize").addEventListener("click", async () => {
+    failed = false;
     requesting = true;
     $("summarize").disabled = true;
     $("status").textContent = "Requesting…";
@@ -107,6 +109,7 @@
       const { actionId } = await client.agent.request("summarize", {});
       requested = actionId;
     } catch (error) {
+      failed = true;
       $("status").textContent = "Could not request it: " + error.message;
       $("summarize").disabled = false;
     } finally {

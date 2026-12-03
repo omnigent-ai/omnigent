@@ -116,15 +116,17 @@ async def test_a_framework_skill_reference_is_granted_and_readable_without_bundl
         runner_workspace=tmp_path,
     )
     assert "# Spaces" in loaded
-    for path in ("references/sdk.md", "references/revisions.md"):
+    for path, heading in (
+        ("references/sdk.md", "# Space SDK reference"),
+        ("references/revisions.md", "# Revision reference"),
+    ):
         read = await execute_tool(
             tool_name="read_skill_file",
             arguments=json.dumps({"skill_name": "space", "path": path}),
             agent_spec=spec,
             runner_workspace=tmp_path,
         )
-        assert "not enabled" not in read, read
-        assert read.strip(), path
+        assert read.startswith(heading), read[:200]
 
 
 @pytest.mark.parametrize("workflows_enabled", [False, True])

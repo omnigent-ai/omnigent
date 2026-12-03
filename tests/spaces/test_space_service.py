@@ -3821,18 +3821,20 @@ def test_each_viewer_keeps_their_own_space_session(spaces: Fixture) -> None:
 
 
 @pytest.mark.parametrize(
-    "actions",
+    ("actions", "message"),
     [
-        [RUN_CARD_ACTION, RUN_CARD_ACTION],
-        [{"name": "run_card"}],
-        [{**RUN_CARD_ACTION, "handler": "x"}],
-        [{**RUN_CARD_ACTION, "params": {"$ref": "https://example.com/schema"}}],
+        ([RUN_CARD_ACTION, RUN_CARD_ACTION], "Action name run_card is declared twice"),
+        ([{"name": "run_card"}], "Action run_card needs a description"),
+        ([{**RUN_CARD_ACTION, "handler": "x"}], "Each action has a name, a description"),
+        ([{**RUN_CARD_ACTION, "params": {"$ref": "https://example.com/schema"}}], None),
     ],
 )
-def test_declared_actions_are_checked_at_upload(spaces: Fixture, actions: list) -> None:
+def test_declared_actions_are_checked_at_upload(
+    spaces: Fixture, actions: list, message: str | None
+) -> None:
     service = spaces.service()
     app = service.create("Synthetic action board")
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput, match=re.escape(message) if message else None):
         service.create_revision(
             app["id"],
             {
@@ -4310,25 +4312,10 @@ def test_an_undeclared_collection_names_the_declared_ones(spaces: Fixture) -> No
     assert str(refused.value).endswith("its collections are: cards")
 
 
-@pytest.mark.parametrize(
-    ("actions", "message"),
-    [
-        ([{"name": "Suggest Next!", "description": "Synthetic"}], "is not allowed: use up to 64"),
-        (
-            [
-                {"name": "run_card", "description": "Synthetic"},
-                {"name": "run_card", "description": "Synthetic"},
-            ],
-            "Action name run_card is declared twice",
-        ),
-    ],
-)
-def test_an_invalid_action_name_states_the_rule_or_the_clash(
-    spaces: Fixture, actions: list, message: str
-) -> None:
+def test_an_invalid_action_name_states_the_rule(spaces: Fixture) -> None:
     service = spaces.service()
     app = service.create("Synthetic action board")
-    with pytest.raises(InvalidInput, match=re.escape(message)):
+    with pytest.raises(InvalidInput, match="is not allowed: use up to 64 lowercase letters"):
         service.create_revision(
             app["id"],
             {
@@ -4336,7 +4323,7 @@ def test_an_invalid_action_name_states_the_rule_or_the_clash(
                 "sdk_version": 1,
                 "capabilities": [],
                 "collections": CARDS,
-                "actions": actions,
+                "actions": [{"name": "Suggest Next!", "description": "Synthetic"}],
             },
         )
 

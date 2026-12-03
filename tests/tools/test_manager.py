@@ -358,7 +358,7 @@ def test_schemas_include_read_skill_file_with_resources(
     has bundled resource files.
     """
     mgr = ToolManager(
-        _make_spec([skill_with_resources]),
+        _make_spec([skill_with_resources], spaces=False),
     )
     schemas = mgr.get_tool_schemas()
     names = [s["function"]["name"] for s in schemas]
