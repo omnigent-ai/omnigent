@@ -67,7 +67,7 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("next_event_position", "INTEGER", False),
         ("created_at", "BIGINT", False),
         ("updated_at", "BIGINT", False),
-        ("owner_id", "VARCHAR(256)", True),
+        ("owner_id", "VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin", True),
         ("assignee_id", "BINARY(16)", True),
         ("kind", "VARCHAR(64)", True),
     ],
