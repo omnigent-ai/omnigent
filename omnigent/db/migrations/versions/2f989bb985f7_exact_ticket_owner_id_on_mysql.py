@@ -15,7 +15,8 @@ before any code that does.
 
 On MySQL, changing the collation of this indexed column rebuilds the table. The
 ALTER copies ``project_tickets`` and blocks writes to it until the copy finishes;
-reads continue. The time grows with the number of tickets.
+reads continue during the copy. While the ALTER waits for an exclusive metadata
+lock, subsequent reads can queue behind it. The time grows with the number of tickets.
 
 Each direction reads the column's collation first and runs no DDL when the column
 already has the collation it wants. A retry after an interruption, or after a

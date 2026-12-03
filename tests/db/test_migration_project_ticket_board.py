@@ -17,9 +17,10 @@ import pytest
 import sqlalchemy as sa
 from alembic import command
 from sqlalchemy import orm
-from sqlalchemy.dialects import mysql
+from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.schema import CreateTable
 
 from omnigent.db.db_models import (
     SqlProjectIdentity,
@@ -234,7 +235,7 @@ def test_columns_keys_and_indexes(db_engine: Engine, table: str) -> None:
 
 
 @pytest.mark.parametrize("model", _MODELS, ids=lambda model: model.__tablename__)
-def test_mysql_column_types(model: Any) -> None:
+def test_model_column_types(model: Any) -> None:
     """On MySQL, IDs are BINARY(16) and envelopes VARBINARY of their cap, never a BLOB."""
     dialect = mysql.dialect()
     table = model.__table__
@@ -242,6 +243,10 @@ def test_mysql_column_types(model: Any) -> None:
         (column.name, column.type.compile(dialect=dialect), column.nullable)
         for column in table.columns
     ] == _COLUMNS[table.name]
+    if model is SqlProjectTicket:
+        for other_dialect in (postgresql.dialect(), sqlite.dialect()):
+            ddl = str(CreateTable(table).compile(dialect=other_dialect))
+            assert "owner_id VARCHAR(256)," in ddl
 
 
 def _check_constraints(engine: Engine) -> dict[str, set[tuple[str, str]]]:

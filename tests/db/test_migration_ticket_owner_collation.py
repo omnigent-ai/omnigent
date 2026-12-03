@@ -1,11 +1,4 @@
-"""Exact ``project_tickets.owner_id`` comparison on MySQL (revision 2f989bb985f7).
-
-Each test steps its database back to the previous revision and returns it to
-head afterwards. On MySQL the tests check the column's collation, that owner ids
-differing only by case or accents stay distinct, that the owner index survives
-the table rebuild, and that retries after a failure run no DDL. On the other
-engines the revision must not change the schema at all.
-"""
+"""Exact ``project_tickets.owner_id`` comparison on MySQL (revision 2f989bb985f7)."""
 
 from __future__ import annotations
 
@@ -18,12 +11,11 @@ import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.runtime.migration import HeadMaintainer
-from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.engine import Engine
-from sqlalchemy.schema import CreateTable
 
 from omnigent.db.db_models import SqlProjectTicket
 from omnigent.db.utils import _build_alembic_config, _get_current_db_revision, get_or_create_engine
+from tests._helpers.statements import recorded_statements
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "7a1d9c4e82b6"
@@ -51,26 +43,9 @@ def engine(db_uri: str) -> Iterator[Engine]:
     _migrate_on_one_connection(engine, "head")
 
 
-class _Statements:
-    """Record every statement an engine sends while the context is open."""
-
-    def __init__(self, engine: Engine) -> None:
-        self.engine = engine
-        self.sent: list[str] = []
-
-    def _record(self, _conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
-        self.sent.append(" ".join(statement.split()))
-
-    def __enter__(self) -> _Statements:
-        sa.event.listen(self.engine, "before_cursor_execute", self._record)
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        sa.event.remove(self.engine, "before_cursor_execute", self._record)
-
-    @property
-    def ddl(self) -> list[str]:
-        return [statement for statement in self.sent if _DDL.match(statement)]
+def _ddl(statements: list[str]) -> list[str]:
+    normalized = [" ".join(statement.split()) for statement in statements]
+    return [statement for statement in normalized if _DDL.match(statement)]
 
 
 def _stamp(engine: Engine, revision: str) -> None:
@@ -215,27 +190,15 @@ def _owner_lane_plan(engine: Engine, project: bytes) -> dict[str, Any]:
         )
 
 
-def test_the_model_compares_owner_ids_exactly_only_on_mysql() -> None:
-    table = SqlProjectTicket.__table__
-    mysql_ddl = str(CreateTable(table).compile(dialect=mysql.dialect()))
-    assert f"owner_id VARCHAR(256) CHARACTER SET utf8mb4 COLLATE {_EXACT}," in mysql_ddl
-    for dialect in (postgresql.dialect(), sqlite.dialect()):
-        assert "owner_id VARCHAR(256)," in str(CreateTable(table).compile(dialect=dialect))
-    column = table.c.owner_id
-    assert column.nullable and column.type.should_evaluate_none
-    owner_index = next(index for index in table.indexes if index.name == _INDEX)
-    assert [indexed.name for indexed in owner_index.columns] == _INDEX_COLUMNS
-
-
 def test_upgrade_makes_owner_ids_exact_on_mysql_and_changes_nothing_elsewhere(
     engine: Engine,
 ) -> None:
     project = uuid4().bytes
     before = _shape(engine)
     if engine.dialect.name != "mysql":
-        with _Statements(engine) as statements:
+        with recorded_statements(engines=[engine]) as statements:
             _migrate_on_one_connection(engine, _REVISION)
-        assert statements.ddl == []
+        assert _ddl(statements) == []
         assert _shape(engine) == before
         assert _get_current_db_revision(engine) == _REVISION
         return
@@ -247,9 +210,9 @@ def test_upgrade_makes_owner_ids_exact_on_mysql_and_changes_nothing_elsewhere(
     assert _matches(engine, project, "pat@x") == ["Pat@x", "pat@x"]
     assert _groups(engine, project) == [2, 2, 2]
 
-    with _Statements(engine) as statements:
+    with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _REVISION)
-    assert statements.ddl == [_ALTER_EXACT]
+    assert _ddl(statements) == [_ALTER_EXACT]
     assert _get_current_db_revision(engine) == _REVISION
     assert _collations(engine) == (_EXACT, table_collation)
     owner_id = next(column for column in _columns(engine, _TABLE) if column[0] == "owner_id")
@@ -272,9 +235,9 @@ def test_upgrade_makes_owner_ids_exact_on_mysql_and_changes_nothing_elsewhere(
 
     # A lost version stamp makes the upgrade run again, without any DDL.
     _stamp(engine, _PREVIOUS)
-    with _Statements(engine) as statements:
+    with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _REVISION)
-    assert statements.ddl == []
+    assert _ddl(statements) == []
     assert _get_current_db_revision(engine) == _REVISION
     assert _collations(engine) == (_EXACT, table_collation)
 
@@ -304,20 +267,23 @@ def test_upgrade_succeeds_on_retry_after_a_failure_that_follows_the_alter(
     before = _shape(engine)
     with monkeypatch.context() as patch:
         patch.setattr(HeadMaintainer, "update_to_step", _fail_before_stamp)
-        with _Statements(engine) as statements, pytest.raises(RuntimeError, match="injected"):
+        with (
+            recorded_statements(engines=[engine]) as statements,
+            pytest.raises(RuntimeError, match="injected"),
+        ):
             _migrate_on_one_connection(engine, _REVISION)
     assert _get_current_db_revision(engine) == _PREVIOUS
     if engine.dialect.name == "mysql":
         # MySQL commits DDL at once, so the ALTER stays applied without a stamp.
-        assert statements.ddl == [_ALTER_EXACT]
+        assert _ddl(statements) == [_ALTER_EXACT]
         assert _collations(engine)[0] == _EXACT
     else:
-        assert statements.ddl == []
+        assert _ddl(statements) == []
         assert _shape(engine) == before
 
-    with _Statements(engine) as statements:
+    with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _REVISION)
-    assert statements.ddl == []
+    assert _ddl(statements) == []
     assert _get_current_db_revision(engine) == _REVISION
     if engine.dialect.name == "mysql":
         assert _collations(engine)[0] == _EXACT
@@ -337,18 +303,21 @@ def test_downgrade_restores_the_default_collation_and_succeeds_on_retry(
 
     with monkeypatch.context() as patch:
         patch.setattr(HeadMaintainer, "update_to_step", _fail_before_stamp)
-        with _Statements(engine) as statements, pytest.raises(RuntimeError, match="injected"):
+        with (
+            recorded_statements(engines=[engine]) as statements,
+            pytest.raises(RuntimeError, match="injected"),
+        ):
             _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
     assert _get_current_db_revision(engine) == _REVISION
     if engine.dialect.name == "mysql":
-        assert statements.ddl == [_ALTER_DEFAULT]
+        assert _ddl(statements) == [_ALTER_DEFAULT]
         assert _collations(engine) == original_collations
     else:
-        assert statements.ddl == []
+        assert _ddl(statements) == []
 
-    with _Statements(engine) as statements:
+    with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert statements.ddl == []
+    assert _ddl(statements) == []
     assert _get_current_db_revision(engine) == _PREVIOUS
     assert _shape(engine) == before
     if engine.dialect.name == "mysql":
