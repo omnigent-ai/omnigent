@@ -200,16 +200,20 @@ function requestsWithMethod(hostPort: FakePort, method: string): Record<string, 
 }
 
 /** The refusals a host or server gives for a change check it does not support. */
-function refusalOf(refusal: "unsupported" | "invalid-argument") {
-  return refusal === "unsupported"
-    ? { code: "UNSUPPORTED", message: "No change feed." }
-    : { code: "INVALID_ARGUMENT", message: "Unknown method." };
+function refusalOf(refusal: "unsupported" | "invalid-argument" | "unavailable") {
+  if (refusal === "unsupported") {
+    return { code: "UNSUPPORTED", message: "No change feed." };
+  }
+  if (refusal === "unavailable") {
+    return { code: "UNAVAILABLE", message: "Temporarily unavailable." };
+  }
+  return { code: "INVALID_ARGUMENT", message: "Unknown method." };
 }
 
 /** Answers the change check a watch's first read waits for; "unsupported" plays a host without the feed. */
 async function answerChangeCheck(
   hostPort: FakePort,
-  answer: ChangeAnswer | "unsupported" | "invalid-argument" = RESYNC_ANSWER,
+  answer: ChangeAnswer | "unsupported" | "invalid-argument" | "unavailable" = RESYNC_ANSWER,
 ) {
   if (
     lastFrameMessage(hostPort) === undefined ||
@@ -983,11 +987,44 @@ describe("omnigent SDK runtime", () => {
         client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort);
-        // Its next read is now the 60 s safety read; the feed then stops answering.
+        // Its next read was the 60 s safety read; the feed stops answering at 3 s.
         await vi.advanceTimersByTimeAsync(3_000);
         await answerChangeCheck(hostPort, "unsupported");
+        // Its interval has long passed since the last read at 0, so it reads at once.
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+
+        await answerListReads(hostPort);
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(3);
+      });
+
+      it("keeps a watch's safety read on time while change checks keep failing", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 60_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        // The last read was at 0, so the safety read is due at 60 s. A failing check must not move it.
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, "unavailable");
+
+        await vi.advanceTimersByTimeAsync(57_000);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+      });
+
+      it("restores the 60 s safety read from the last read once the feed recovers", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 120_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        // A failed check, then a recovery with no change, at 9 s.
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, "unavailable");
+        await vi.advanceTimersByTimeAsync(6_000);
+        await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, resync: false, changed: [] });
         const reads = requestsWithMethod(hostPort, "data.v1.list").length;
 
+        await vi.advanceTimersByTimeAsync(50_000);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads);
         await vi.advanceTimersByTimeAsync(1_000);
 
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads + 1);

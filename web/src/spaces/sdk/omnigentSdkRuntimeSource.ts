@@ -493,6 +493,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         changeFeed.state = 'live';
         changeFeed.cursor = answer.cursor;
         releaseWatches(answer.changed, answer.resync);
+        feedWatchers.forEach(function (record) {
+          record.safetyDue();
+        });
         scheduleChangeCheck(answer.more ? 0 : CHANGE_CHECK_MS);
       },
       function (error) {
@@ -618,6 +621,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var active = true;
         var failures = 0;
         var timer = null;
+        // When the pending timer fires, and when the last successful read finished.
+        var dueAt = null;
+        var lastReadAt = null;
         var controller = null;
         var inFlight = false;
         var dirty = false;
@@ -640,24 +646,35 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             }, 0);
           }
         }
-        function schedule(delay) {
+        function armAt(dueMs) {
           if (!active) {
             return;
           }
           clearTimeout(timer);
+          timer = setTimeout(poll, Math.max(0, dueMs - Date.now()));
+          dueAt = dueMs;
+        }
+        // Moves the pending read earlier, never later, so a failure cannot postpone a read that is due.
+        function armAtOrEarlier(dueMs) {
+          if (!active || stopped || inFlight) {
+            return;
+          }
+          if (timer !== null && dueAt <= dueMs) {
+            return;
+          }
+          armAt(dueMs);
+        }
+        function schedule(delay) {
           var hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-          timer = setTimeout(poll, hidden ? Math.min(delay * 5, LIMITS.maxWatchIntervalMs) : delay);
+          armAt(Date.now() + (hidden ? Math.min(delay * 5, LIMITS.maxWatchIntervalMs) : delay));
         }
         // While the change feed answers, a watch reads on a change, and at least every CHANGE_SAFETY_MS
-        // whatever its interval or the tab's visibility, so a write the feed missed is re-read in time.
+        // of its last read, whatever its interval or the tab's visibility.
         function scheduleSafetyRead() {
-          if (!active) {
-            return;
-          }
-          clearTimeout(timer);
-          timer = setTimeout(poll, CHANGE_SAFETY_MS);
+          armAt(Date.now() + CHANGE_SAFETY_MS);
         }
         function poll() {
+          timer = null;
           if (!active || stopped) {
             return;
           }
@@ -674,6 +691,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                 return;
               }
               failures = 0;
+              lastReadAt = Date.now();
               snapshot = {
                 status: 'live',
                 items: page.items,
@@ -738,13 +756,19 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             clearTimeout(timer);
             poll();
           },
-          // Back on the watch's own interval once the feed stops answering. A read in flight
-          // picks the interval when it settles.
+          // The watch's own interval, counted from its last read, once the feed stops answering.
           rearm: function () {
-            if (stopped || !active || inFlight) {
+            if (record.deferred) {
               return;
             }
-            schedule(intervalMs);
+            armAtOrEarlier((lastReadAt === null ? Date.now() : lastReadAt) + intervalMs);
+          },
+          // The safety deadline, counted from the last read, once the feed answers again.
+          safetyDue: function () {
+            if (record.deferred || lastReadAt === null) {
+              return;
+            }
+            armAtOrEarlier(lastReadAt + CHANGE_SAFETY_MS);
           },
         };
         var handle = {
