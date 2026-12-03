@@ -26,7 +26,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import StaleCursorError
-from omnigent.stores.agent_store import _UNSET, AgentStore
+from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
 
 # ponytail: fixed read cap per "my agents" call. A user with more fork/switch
 # copies than this newer than an original sees that original only on a later
@@ -36,8 +36,7 @@ _USER_AGENT_READ_CAP = 50
 
 def _is_original(row: SqlAgent) -> bool:
     """Whether the row's bundle is stored under its own id (not a fork/switch copy)."""
-    location = row.bundle_location
-    return location.startswith((f"{row.id}/", f"ag_{row.id}/"))
+    return is_original_agent(row.id, row.bundle_location)
 
 
 class SqlAlchemyAgentStore(AgentStore):

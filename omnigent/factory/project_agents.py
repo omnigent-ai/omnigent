@@ -18,7 +18,7 @@ from omnigent.db.utils import generate_agent_id
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
-from omnigent.factory.agent_rules import agent_owner
+from omnigent.factory.agent_rules import agent_owner, is_owner_agent
 from omnigent.factory.module import gate
 from omnigent.server.bundles import copy_agent_bundle
 
@@ -68,12 +68,7 @@ def fork_agent(
     _require_owner_in_person(caller, "add an agent to the project")
     project = caller.project
     source = factory.agent_store.get(source_id)
-    if (
-        source is None
-        or source.kind != "user"
-        or source.session_id is not None
-        or source.created_by != agent_owner(project)
-    ):
+    if source is None or not is_owner_agent(source, project):
         raise OmnigentError("Agent not found", code=ErrorCode.NOT_FOUND)
     agent_id = generate_agent_id()
     location = copy_agent_bundle(factory.artifact_store, source.bundle_location, agent_id)

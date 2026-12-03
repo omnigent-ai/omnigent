@@ -23,6 +23,7 @@ from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
 from omnigent.spec import AgentSpec
 from omnigent.stores import AgentStore
+from omnigent.stores.agent_store import is_original_agent
 
 
 class AgentSource(Protocol):
@@ -53,17 +54,26 @@ def agent_owner(project: Project) -> str | None:
     return project.user_id
 
 
+def is_owner_agent(agent: Agent, project: Project) -> bool:
+    """Whether *agent* is one the owner of *project* keeps: a user agent they own whose
+    bundle is stored under its own id, as their agent lists show.
+
+    A fork or switch copy that stores another agent's bundle doesn't count. A
+    conversation that uses an agent doesn't make it a copy, so it plays no part.
+    """
+    return (
+        agent.kind == "user"
+        and is_original_agent(agent.id, agent.bundle_location)
+        and agent.created_by == agent_owner(project)
+    )
+
+
 def usable_by_identities(agent: Agent, project: Project) -> bool:
     """Whether *project*'s identities may run *agent*: a server agent, or one of the
     owner's own agents that is personal or belongs to *project*."""
     if agent.operator_authored:
         return True
-    return (
-        agent.kind == "user"
-        and agent.session_id is None
-        and agent.created_by == agent_owner(project)
-        and agent.project_id in (None, project.id)
-    )
+    return is_owner_agent(agent, project) and agent.project_id in (None, project.id)
 
 
 def spec_skips_approval(spec: AgentSpec, *, harness_override: str | None = None) -> bool:

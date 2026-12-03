@@ -32,16 +32,52 @@ from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _s
 pytestmark = pytest.mark.asyncio
 
 
-def _user_agent(db_uri: str, tmp_path: Path, owner: str, name: str, executor: str) -> str:
-    """An agent *owner* owns, with a real bundle."""
+def _user_agent(
+    db_uri: str,
+    tmp_path: Path,
+    owner: str,
+    name: str,
+    executor: str,
+    *,
+    project_id: str | None = None,
+) -> str:
+    """An agent *owner* owns, with a real bundle stored under its own id, as installs
+    and forks store theirs. With *project_id*, it is one of that project's agents."""
     agent_id = uuid.uuid4().hex
     location = f"{agent_id}/bundle"
     spec = f"spec_version: 1\nname: {name}\nexecutor:\n  config:\n    {executor}\n"
     LocalArtifactStore(str(tmp_path / "artifacts")).put(
         location, bundle_files({"config.yaml": spec.encode()})
     )
-    SqlAlchemyAgentStore(db_uri).create_user_agent(agent_id, name, location, owner=owner)
+    agents = SqlAlchemyAgentStore(db_uri)
+    if project_id is None:
+        agents.create_user_agent(agent_id, name, location, owner=owner)
+    else:
+        agents.create_project_agent(agent_id, name, location, owner=owner, project_id=project_id)
     return agent_id
+
+
+def _legacy_copy(db_uri: str, source_id: str, owner: str) -> str:
+    """A fork or switch copy that older servers made for a session: a row that stores
+    *source_id*'s bundle rather than one of its own, which the agent lists skip."""
+    agents = SqlAlchemyAgentStore(db_uri)
+    source = agents.get(source_id)
+    assert source is not None
+    agent_id = uuid.uuid4().hex
+    name = f"{source.name} (fork)"
+    agents.create_user_agent(agent_id, name, source.bundle_location, owner=owner)
+    return agent_id
+
+
+async def _used_by_a_session(
+    client: Any, db_uri: str, agent_id: str, headers: dict[str, str] = HEADERS
+) -> None:
+    """Start a plain session on *agent_id*, so a conversation references it."""
+    created = await client.post("/v1/sessions", json={"agent_id": agent_id}, headers=headers)
+    assert created.status_code == 201, created.text
+    assert created.json()["agent_id"] == agent_id
+    agent = SqlAlchemyAgentStore(db_uri).get(agent_id)
+    assert agent is not None and agent.session_id is not None
 
 
 async def test_an_agent_that_skips_approval_is_refused_when_set_and_when_a_session_starts(
@@ -99,16 +135,19 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     factory = client._transport.app.state.factory
-    personal = _user_agent(db_uri, tmp_path, ALICE, "mine", "harness: claude-sdk")
-    agents = SqlAlchemyAgentStore(db_uri)
-    mine = agents.get(personal)
-    assert mine is not None
-    here, elsewhere = uuid.uuid4().hex, uuid.uuid4().hex
-    for agent_id, project in ((here, project_id), (elsewhere, uuid.uuid4().hex)):
-        agents.create_project_agent(
-            agent_id, "copy", mine.bundle_location, owner=ALICE, project_id=project
-        )
-    bobs = _user_agent(db_uri, tmp_path, "bob@example.com", "bobs", "harness: claude-sdk")
+    sdk = "harness: claude-sdk"
+    personal = _user_agent(db_uri, tmp_path, ALICE, "mine", sdk)
+    here = _user_agent(db_uri, tmp_path, ALICE, "here", sdk, project_id=project_id)
+    elsewhere = _user_agent(db_uri, tmp_path, ALICE, "there", sdk, project_id=uuid.uuid4().hex)
+    bobs = _user_agent(db_uri, tmp_path, BOB, "bobs", sdk)
+    # A conversation using one of the owner's agents doesn't make it a session's private
+    # copy, so the agent stays usable. Bob's agent, used by his own session, stays his.
+    used = _user_agent(db_uri, tmp_path, ALICE, "used", sdk)
+    for agent_id in (used, here):
+        await _used_by_a_session(client, db_uri, agent_id)
+    await _used_by_a_session(client, db_uri, bobs, AS_BOB)
+    # A copy that stores another agent's bundle belongs to a session, so it's refused.
+    copy = _legacy_copy(db_uri, personal, ALICE)
     store = SqlAlchemyProjectIdentityStore(db_uri)
     project = factory.project(project_id)
 
@@ -124,9 +163,9 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
         start = factory.identity_session_fields(project, identity_id, explicit=set())
         return start.fields.get("agent_id", "inherits")
 
-    for usable in (personal, here, IDENTITY_AGENT_ID):
+    for usable in (personal, used, here, IDENTITY_AGENT_ID):
         assert runs(usable) == usable
-    for unusable in (elsewhere, bobs, uuid.uuid4().hex, "not-an-agent-id"):
+    for unusable in (elsewhere, bobs, copy, uuid.uuid4().hex, "not-an-agent-id"):
         refused = await client.patch(
             f"/v1/projects/{project_id}/identities/{identity_id}",
             json={"agent_id": unusable},
@@ -140,6 +179,19 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     assert started.status_code == 200, started.text
     session = await client.get(f"/v1/sessions/{started.json()['session_id']}", headers=HEADERS)
     assert session.json()["agent_id"] == PROJECT_AGENT_ID
+
+    # A fresh role session runs the agent its identity names, not the project's, even
+    # though other sessions already use that agent.
+    made = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": "Tester", "agent_id": used},
+        headers=HEADERS,
+    )
+    assert made.status_code == 200, made.text
+    started = await _start(client, project_id, made.json()["id"])
+    assert started.status_code == 200, started.text
+    session = await client.get(f"/v1/sessions/{started.json()['session_id']}", headers=HEADERS)
+    assert session.json()["agent_id"] == used
 
 
 async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
@@ -175,9 +227,12 @@ async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
     )
     assert used.status_code == 200, used.text
 
-    # Only the owner's own agents fork in; a server agent or another user's doesn't.
-    bobs = _user_agent(db_uri, tmp_path, "bob@example.com", "bobs", "harness: claude-sdk")
-    for source in (bobs, IDENTITY_AGENT_ID, uuid.uuid4().hex):
+    # Only the owner's own agents fork in; a server agent, another user's agent, even
+    # one his session uses, or a copy that stores another agent's bundle doesn't.
+    bobs = _user_agent(db_uri, tmp_path, BOB, "bobs", "harness: claude-sdk")
+    await _used_by_a_session(client, db_uri, bobs, AS_BOB)
+    legacy = _legacy_copy(db_uri, personal, ALICE)
+    for source in (bobs, legacy, IDENTITY_AGENT_ID, uuid.uuid4().hex):
         refused = await client.post(
             f"{agents_url}/fork", json={"agent_id": source}, headers=HEADERS
         )
@@ -210,6 +265,13 @@ async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
         personal,
         copy["id"],
     }
+
+    # The owner's agent still forks in once a session has used it.
+    await _used_by_a_session(client, db_uri, personal)
+    forked = await client.post(f"{agents_url}/fork", json={"agent_id": personal}, headers=HEADERS)
+    assert forked.status_code == 200, forked.text
+    assert forked.json()["id"] not in (personal, copy["id"])
+    assert forked.json()["project_id"] == project_id
 
 
 async def test_identity_sessions_need_a_server_that_can_check_their_agents(

@@ -11,6 +11,20 @@ from omnigent.entities import Agent, PagedList
 _UNSET: Any = object()
 
 
+def is_original_agent(agent_id: str, bundle_location: str) -> bool:
+    """Whether an agent is an original: its bundle is stored under its own id.
+
+    Installs, uploads, edits and forks all store an agent's bundle under its own id. A
+    fork or switch copy made by an older server stores the bundle of the agent it copied
+    instead; the owner's agent lists skip such copies. Whether a conversation uses the
+    agent plays no part.
+
+    :param agent_id: The agent's id, e.g. ``"0f1a2b3c..."``.
+    :param bundle_location: Its artifact key, e.g. ``"0f1a2b3c.../<sha256>"``.
+    """
+    return bundle_location.startswith((f"{agent_id}/", f"ag_{agent_id}/"))
+
+
 class AgentStore(ABC):
     """
     Abstract base for agent persistence.
