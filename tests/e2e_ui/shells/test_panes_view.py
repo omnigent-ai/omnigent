@@ -30,6 +30,7 @@ import httpx
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
+from tests._helpers.polling import poll_until
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests.e2e_ui._shell_states import wait_until_shells_read
 from tests.e2e_ui.conftest import _ensure_runner_online, _server_state, open_right_rail
@@ -326,6 +327,94 @@ def test_a_chat_in_a_split_paints_the_lone_chat_cards_colors(
     _select_view(page, "chat")
     expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
     assert page.evaluate(_CHAT_SURFACE_JS, "[data-chat-pane-body-host]") == lone
+
+
+# The floating cards' border colors: the sidebar body's, each shown main-view pane's beside the
+# plain card's from a probe inside it (so it reads that card's own --border), and the active
+# border's, read from a probe painted with it.
+_CARD_BORDERS_JS = """() => {
+  const probe = document.createElement("div");
+  probe.style.border = "1px solid var(--pane-active-border, var(--ring))";
+  document.body.append(probe);
+  const active = getComputedStyle(probe).borderTopColor;
+  probe.remove();
+  const sidebar = document.querySelector(
+    'aside[aria-label="Workspace"] [data-workspace-panel-content]'
+  );
+  const panes = [
+    ...document.querySelectorAll(
+      '[data-testid="split-panes-main-view"] [data-terminal-pane]:not([data-pane-hidden]) > div'
+    ),
+  ];
+  return {
+    active,
+    sidebar: getComputedStyle(sidebar).borderTopColor,
+    panes: panes.map((pane) => {
+      const plain = document.createElement("div");
+      plain.className = "border border-border/60";
+      pane.append(plain);
+      const plainColor = getComputedStyle(plain).borderTopColor;
+      plain.remove();
+      return { color: getComputedStyle(pane).borderTopColor, plain: plainColor };
+    }),
+  };
+}"""
+
+
+def _expect_active_cards(page: Page, *, sidebar: bool, panes: int) -> None:
+    """Wait until the sidebar card shows the active border or not, and ``panes`` main panes do.
+    While the sidebar shows it, the split's panes show plain cards."""
+    expected = {"sidebar": sidebar, "panes": panes}
+    last: dict[str, object] = {}
+
+    def settled() -> bool:
+        borders = page.evaluate(_CARD_BORDERS_JS)
+        seen = {
+            "sidebar": borders["sidebar"] == borders["active"],
+            "panes": sum(pane["color"] == borders["active"] for pane in borders["panes"]),
+        }
+        last.update(seen=seen, borders=borders)
+        # A pane that steps back shows exactly a plain card's border, in its own colors.
+        plain = not sidebar or all(pane["color"] == pane["plain"] for pane in borders["panes"])
+        return seen == expected and plain
+
+    try:
+        poll_until(settled, timeout_s=5.0, interval_s=0.1)
+    except AssertionError:
+        raise AssertionError(
+            f"active card borders {last['seen']}, expected {expected}: {last['borders']}"
+        ) from None
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_the_active_card_border_follows_the_keyboard_into_the_workspace_sidebar(
+    page: Page, panes_session: tuple[str, str], scheme: str
+) -> None:
+    """Floating beside a split, the workspace sidebar's card shows the active border while it has
+    the keyboard, and the split's focused pane takes it back once the keyboard returns. Beside a
+    lone pane, as before, no card shows it."""
+    page.emulate_media(color_scheme=scheme)
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    open_right_rail(page)
+    sidebar_body = page.get_by_role("complementary", name="Workspace").locator(
+        "[data-workspace-panel-content]"
+    )
+    sidebar_body.click(position={"x": 40, "y": 200})
+    _expect_active_cards(page, sidebar=False, panes=0)
+
+    shell = _split_from(page, panes, agent)
+    expect(shell).to_be_focused(timeout=30_000)
+    _expect_active_cards(page, sidebar=False, panes=1)
+
+    sidebar_body.click(position={"x": 40, "y": 200})
+    _expect_active_cards(page, sidebar=True, panes=0)
+
+    shell.focus()
+    _expect_active_cards(page, sidebar=False, panes=1)
 
 
 def test_a_tabs_sidebar_shell_splits_keeps_both_shells_through_a_reload_and_closes_whole(
