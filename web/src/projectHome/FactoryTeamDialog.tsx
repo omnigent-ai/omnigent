@@ -273,9 +273,28 @@ function SavedNote({ children }: { children: ReactNode }) {
   );
 }
 
-function useRefreshTeam(projectId: string) {
+function useTeamCache(projectId: string) {
   const queryClient = useQueryClient();
-  return () => queryClient.invalidateQueries({ queryKey: factoryKeys.identities(projectId) });
+  const queryKey = factoryKeys.identities(projectId);
+  return {
+    refresh: () => queryClient.invalidateQueries({ queryKey }),
+    cacheIdentity: (identity: ProjectIdentity) =>
+      queryClient.setQueryData<IdentityPage>(
+        queryKey,
+        (page) =>
+          page && {
+            ...page,
+            data: page.data.some((item) => item.id === identity.id)
+              ? page.data.map((item) => (item.id === identity.id ? identity : item))
+              : [...page.data, identity],
+          },
+      ),
+    removeCachedIdentity: (identityId: string) =>
+      queryClient.setQueryData<IdentityPage>(
+        queryKey,
+        (page) => page && { ...page, data: page.data.filter((item) => item.id !== identityId) },
+      ),
+  };
 }
 
 function MandateEditor({
@@ -360,8 +379,7 @@ function NewRoleForm({
   agentSelectionSupported: boolean;
   onCreated: (identityId: string) => void;
 }) {
-  const refresh = useRefreshTeam(projectId);
-  const queryClient = useQueryClient();
+  const { refresh, cacheIdentity } = useTeamCache(projectId);
   const [name, setName] = useState("");
   const [instructions, setInstructions] = useState("");
   const [overrides, setOverrides] = useState<SessionOverrides>({});
@@ -378,14 +396,7 @@ function NewRoleForm({
         }),
       }),
     onSuccess: async (identity) => {
-      queryClient.setQueryData<IdentityPage>(
-        factoryKeys.identities(projectId),
-        (page) =>
-          page && {
-            ...page,
-            data: [...page.data.filter((item) => item.id !== identity.id), identity],
-          },
-      );
+      cacheIdentity(identity);
       await refresh();
       onCreated(identity.id);
     },
@@ -515,8 +526,7 @@ function IdentityPane({
   access: TeamAccess;
   onDeleted: () => void;
 }) {
-  const refresh = useRefreshTeam(projectId);
-  const queryClient = useQueryClient();
+  const { refresh, cacheIdentity } = useTeamCache(projectId);
   const canEdit = access.canManage;
   const [name, setName] = useState(identity.name);
   const [instructions, setInstructions] = useState(identity.instructions);
@@ -551,11 +561,7 @@ function IdentityPane({
   const save = useMutation({
     mutationFn: (change: IdentityEdit) => updateIdentity(projectId, identity.id, change),
     onSuccess: async (next, change) => {
-      queryClient.setQueryData<IdentityPage>(
-        factoryKeys.identities(projectId),
-        (page) =>
-          page && { ...page, data: page.data.map((item) => (item.id === next.id ? next : item)) },
-      );
+      cacheIdentity(next);
       setName(next.name);
       setInstructions(next.instructions);
       setOverrides(next.session_overrides);
@@ -668,7 +674,7 @@ function IdentitySessionAction({
   hasUnsavedChanges: boolean;
 }) {
   const navigate = useNavigate();
-  const refresh = useRefreshTeam(projectId);
+  const { refresh } = useTeamCache(projectId);
   const start = useMutation({
     mutationFn: () => startIdentitySession(projectId, identity.id),
     onSuccess: (started) => {
@@ -727,12 +733,13 @@ function ManagerIdentityActions({
   identity: ProjectIdentity;
   onDeleted: () => void;
 }) {
-  const refresh = useRefreshTeam(projectId);
+  const { refresh, cacheIdentity, removeCachedIdentity } = useTeamCache(projectId);
   const [confirming, setConfirming] = useState<"retire" | "delete" | null>(null);
   const [reason, setReason] = useState("");
   const retire = useMutation({
     mutationFn: () => retireIdentity(projectId, identity.id, reason.trim()),
-    onSuccess: async () => {
+    onSuccess: async (next) => {
+      cacheIdentity(next);
       setConfirming(null);
       setReason("");
       await refresh();
@@ -740,13 +747,17 @@ function ManagerIdentityActions({
   });
   const restore = useMutation({
     mutationFn: () => restoreIdentity(projectId, identity.id),
-    onSuccess: () => refresh(),
+    onSuccess: async (next) => {
+      cacheIdentity(next);
+      await refresh();
+    },
   });
   const remove = useMutation({
     mutationFn: () => deleteIdentity(projectId, identity.id),
     onSuccess: async () => {
-      await refresh();
+      removeCachedIdentity(identity.id);
       onDeleted();
+      await refresh();
     },
   });
   const busy = retire.isPending || restore.isPending || remove.isPending;
@@ -845,7 +856,7 @@ function RoutingChoices({
   access: TeamAccess;
   reviewerSupported: boolean;
 }) {
-  const refresh = useRefreshTeam(projectId);
+  const { refresh } = useTeamCache(projectId);
   const router = useMutation({
     mutationFn: (id: string) => setFactoryRouter(projectId, id || null),
     onSuccess: refresh,

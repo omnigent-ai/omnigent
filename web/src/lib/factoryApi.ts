@@ -345,17 +345,26 @@ export async function updateIdentity(
 }
 
 /** Retire a non-Lead role (Manager in person). */
-export function retireIdentity(
+export async function retireIdentity(
   projectId: string,
   identityId: string,
   reason: string,
 ): Promise<ProjectIdentity> {
-  return send(identityPath(projectId, identityId, "/retire"), "POST", { reason });
+  return normalizeIdentity(
+    await send<ProjectIdentity>(identityPath(projectId, identityId, "/retire"), "POST", { reason }),
+  );
 }
 
 /** Restore a retired role (Manager in person). */
-export function restoreIdentity(projectId: string, identityId: string): Promise<ProjectIdentity> {
-  return request(identityPath(projectId, identityId, "/restore"), { method: "POST" });
+export async function restoreIdentity(
+  projectId: string,
+  identityId: string,
+): Promise<ProjectIdentity> {
+  return normalizeIdentity(
+    await request<ProjectIdentity>(identityPath(projectId, identityId, "/restore"), {
+      method: "POST",
+    }),
+  );
 }
 
 /** Delete a non-Lead role (Manager in person); its sessions stay in the project. */
