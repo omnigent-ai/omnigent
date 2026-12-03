@@ -612,6 +612,97 @@ async def test_codex_forwarder_completion_releases_its_rotated_backend(
             orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(key, None)
 
 
+async def test_codex_rotation_conflict_stops_the_old_forwarder_without_posting_to_incumbent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A refused ownership transfer cannot mirror or fail another backend's session."""
+    from omnigent.harnesses.codex_native import forwarder
+    from omnigent.runner import _entry
+    from omnigent.runner.native import orchestration
+    from tests.harnesses.codex_native.session._support import (
+        _FakeCodexAppServerClient,
+        _started_event,
+        _write_forwarder_bridge,
+    )
+
+    old_session, new_session = "rotation_old_owner", "rotation_existing_owner"
+    _write_forwarder_bridge(
+        tmp_path, session_id=old_session, thread_id="thread_old", active_turn_id=None
+    )
+    codex_native_bridge.update_mcp_server_startup(tmp_path, "pending", "starting")
+    client = _FakeCodexAppServerClient(
+        events=[
+            {"method": "thread/started", "params": {"thread": {"id": "thread_new"}}},
+            _started_event("turn_new"),
+        ]
+    )
+    new_session_events: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": old_session, "agent_id": "fixture_agent"})
+        if request.url.path == "/v1/sessions":
+            return httpx.Response(200, json={"id": new_session})
+        if request.url.path == f"/v1/sessions/{new_session}/events":
+            new_session_events.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    supervise = forwarder.supervise_forwarder
+
+    async def use_local_transport(**kwargs: Any) -> None:
+        await supervise(ap_transport=httpx.MockTransport(handler), **kwargs)
+
+    class Backend:
+        closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    backend, incumbent = Backend(), Backend()
+    incumbent_task = asyncio.create_task(asyncio.Event().wait())
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://server.example.test")
+    monkeypatch.setattr(_entry, "_make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(forwarder, "supervise_forwarder", use_local_transport)
+    try:
+        task = asyncio.create_task(
+            orchestration._codex_forward_known_thread(
+                session_id=old_session,
+                bridge_dir=tmp_path,
+                codex_ws_url="ws://127.0.0.1:9876",
+                thread_id="thread_old",
+                client=client,
+                app_server=backend,
+            )
+        )
+        runner_app_mod._register_auto_forwarder_task(old_session, task)
+        runner_app_mod._AUTO_CODEX_APP_SERVERS.update(
+            {old_session: backend, new_session: incumbent}
+        )
+        orchestration._AUTO_CODEX_BRIDGE_DIRS.update(
+            {old_session: tmp_path, new_session: tmp_path / "incumbent"}
+        )
+        runner_app_mod._AUTO_FORWARDER_TASKS[new_session] = incumbent_task
+        with pytest.raises(RuntimeError, match="backend ownership"):
+            await task
+
+        assert client.closed
+        assert backend.closed
+        assert not incumbent.closed
+        assert not incumbent_task.done()
+        assert runner_app_mod._AUTO_CODEX_APP_SERVERS[new_session] is incumbent
+        assert runner_app_mod._AUTO_FORWARDER_TASKS[new_session] is incumbent_task
+        assert old_session not in runner_app_mod._AUTO_CODEX_APP_SERVERS
+        assert new_session_events == []
+        assert codex_native_bridge.read_mcp_startup(tmp_path)["pending"]["status"] == "starting"
+    finally:
+        for key in (old_session, new_session):
+            runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(key, None)
+            runner_app_mod._AUTO_FORWARDER_TASKS.pop(key, None)
+            orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(key, None)
+        incumbent_task.cancel()
+        await asyncio.gather(incumbent_task, return_exceptions=True)
+
+
 @pytest.mark.parametrize("occupied", ["backend", "forwarder", "bridge"])
 async def test_codex_rotation_preserves_an_existing_replacement_owner(
     tmp_path: Path, occupied: str

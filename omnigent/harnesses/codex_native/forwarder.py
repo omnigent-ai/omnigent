@@ -2879,6 +2879,10 @@ async def _sleep(seconds: float) -> None:
 _RETIRED_THREAD_UNSUBSCRIBE_TIMEOUT_S = 10.0
 
 
+class _CodexRotationOwnershipError(RuntimeError):
+    """The replacement session could not take ownership of this forwarder's backend."""
+
+
 async def _unsubscribe_retired_thread(
     client: CodexAppServerClient, thread_id: str, *, session_id: str
 ) -> None:
@@ -2954,6 +2958,7 @@ async def supervise_forwarder(
         awaited once the forwarder has subscribed to it.
     :param on_session_rotated: Move runner-owned backend bookkeeping from the
         previous session to its replacement before releasing the old subscription.
+        A failure stops this forwarder before it can post into another backend's session.
     :returns: None. Runs until cancelled or the app-server connection
         closes.
     """
@@ -3045,11 +3050,10 @@ async def supervise_forwarder(
                         if on_session_rotated is not None:
                             try:
                                 on_session_rotated(superseded_session_id, target.session_id)
-                            except Exception:
-                                _logger.warning(
-                                    "Codex session rotation could not transfer backend ownership",
-                                    exc_info=True,
-                                )
+                            except Exception as exc:
+                                raise _CodexRotationOwnershipError(
+                                    "Codex rotation could not transfer backend ownership"
+                                ) from exc
                         await _clear_superseded_background_work(
                             ap_client, superseded_session_id, forwarder_state
                         )
@@ -3145,6 +3149,8 @@ async def supervise_forwarder(
                         parent_thread_id=target.thread_id,
                     ):
                         await handle()
+                except _CodexRotationOwnershipError:
+                    raise
                 except Exception:  # keep the long-lived mirror alive.
                     _logger.warning("Codex forwarder event handling failed", exc_info=True)
         except BaseException as exc:
@@ -3179,10 +3185,11 @@ async def supervise_forwarder(
                     await close()
                 except BaseException as exc:  # noqa: BLE001 - finish all closers, even on cancellation.
                     cleanup_errors.append(exc)
-            # After the closers, so a cancellation here cannot skip them; the HTTP
-            # client is still open. Skipped when the stream itself was cancelled:
-            # the session is being torn down, not stranded.
-            if not isinstance(stream_error, asyncio.CancelledError):
+            # Normal exits settle pending startup while HTTP remains open. A cancelled
+            # stream or lost ownership must not fail the replacement backend.
+            if not isinstance(
+                stream_error, (asyncio.CancelledError, _CodexRotationOwnershipError)
+            ):
                 try:
                     await _fail_mcp_startup_on_forwarder_exit(
                         ap_client, session_id=target.session_id, bridge_dir=bridge_dir
