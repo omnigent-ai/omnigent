@@ -18,11 +18,11 @@ it("clears effort for Fusion and turns off routing after a successful pick", asy
     routingOn: true,
   });
   expect(setModel).toHaveBeenCalledWith("fusion-a-sidekick-b", { expectConfirmation: false });
-  expect(setEffort).toHaveBeenCalledWith(null);
-  expect(setCostControlMode).toHaveBeenCalledWith("off");
+  expect(setEffort).toHaveBeenCalledWith(null, "one");
+  expect(setCostControlMode).toHaveBeenCalledWith("off", "one");
 });
 
-it("does not clear effort or routing in another session when a model change settles late", async () => {
+it("clears effort and routing in the source session when a model change settles late", async () => {
   let finish!: () => void;
   const setModel = vi.fn(
     () =>
@@ -43,8 +43,9 @@ it("does not clear effort or routing in another session when a model change sett
   useChatStore.setState({ conversationId: "two" });
   finish();
   await expect(pending).resolves.toBeUndefined();
-  expect(setEffort).not.toHaveBeenCalled();
-  expect(setCostControlMode).not.toHaveBeenCalled();
+  // The follow-ups pin the source session, so the switch does not skip them.
+  expect(setEffort).toHaveBeenCalledWith(null, "one");
+  expect(setCostControlMode).toHaveBeenCalledWith("off", "one");
 });
 
 it("clears a codex effort the new model's ladder drops, and skips it for a supplied one", async () => {
@@ -61,7 +62,7 @@ it("clears a codex effort the new model's ladder drops, and skips it for a suppl
     costRoutingEligible: false,
     routingOn: false,
   });
-  expect(setEffort).toHaveBeenCalledWith(null);
+  expect(setEffort).toHaveBeenCalledWith(null, "one");
   await changeSessionModel("big", {
     modelPickerKind: "codex",
     selectedEffort: "high",
@@ -148,7 +149,8 @@ it("reports the effort refusal when the session changes before routing off", asy
   useChatStore.setState({ conversationId: "two" });
   rejectEffort(new Error("Effort refused"));
   await expect(pending).rejects.toThrow(ModelFollowUpError);
-  expect(setCostControlMode).not.toHaveBeenCalled();
+  // Routing still turns off in the source session.
+  expect(setCostControlMode).toHaveBeenCalledWith("off", "one");
 });
 
 it("tries routing off even when the effort reset refuses, reporting both", async () => {
@@ -207,7 +209,7 @@ it.each([
   },
 );
 
-it("does not report landed follow-ups when the session changes before routing turns off", async () => {
+it("turns routing off in the source session when it changes before routing runs", async () => {
   let settleEffort!: () => void;
   const setModel = vi.fn().mockResolvedValue(undefined);
   const setEffort = vi.fn(
@@ -230,5 +232,5 @@ it("does not report landed follow-ups when the session changes before routing tu
   useChatStore.setState({ conversationId: "two" });
   settleEffort();
   await expect(pending).resolves.toBeUndefined();
-  expect(setCostControlMode).not.toHaveBeenCalled();
+  expect(setCostControlMode).toHaveBeenCalledWith("off", "one");
 });

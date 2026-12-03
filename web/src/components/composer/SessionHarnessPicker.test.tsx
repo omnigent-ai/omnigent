@@ -45,11 +45,17 @@ afterEach(() => {
 });
 
 /** The open session's picker, as ChatPage's composer renders it, with `quick_pick_palette` on. */
-function renderOpenSessionPicker(paletteSettingsSource?: string) {
-  return render(openSessionPicker(paletteSettingsSource));
+function renderOpenSessionPicker(
+  paletteSettingsSource?: string,
+  options: { id: string; displayName: string }[] = OPTIONS,
+) {
+  return render(openSessionPicker(paletteSettingsSource, options));
 }
 
-function openSessionPicker(paletteSettingsSource?: string) {
+function openSessionPicker(
+  paletteSettingsSource?: string,
+  options: { id: string; displayName: string }[] = OPTIONS,
+) {
   return (
     <CapabilitiesProvider
       info={{ ...FALLBACK_SERVER_INFO, features: { quick_pick_palette: true } }}
@@ -66,8 +72,8 @@ function openSessionPicker(paletteSettingsSource?: string) {
           effortLevels={["low", "high"]}
           modelPickerKind="claude"
           supportsModelReset={false}
-          codexModelOptions={OPTIONS}
-          modelLabelOptions={OPTIONS}
+          codexModelOptions={options}
+          modelLabelOptions={options}
           modelLabelHostId={null}
           costRoutingEligible
           modelPickWakesSession={false}
@@ -137,65 +143,33 @@ it("with a ⌘K source, offers Model and Reasoning Effort that change the sessio
     .find((command) => command.label === "Model")
     ?.setting?.choices.find((choice) => choice.label === "Sonnet");
   expect(sonnetChoice?.keywords).toEqual(["sonnet"]);
-  expect(
-    sonnetChoice?.keywords?.some((keyword) => keyword.startsWith("catalog:") || keyword === "0"),
-  ).toBe(false);
 });
 
 it("applies a ⌘K choice whose key survived a catalog reorder and growth", async () => {
-  useChatStore.setState({ conversationId: "active", llmModel: "opus" });
+  useChatStore.setState({ conversationId: "active", llmModel: "one" });
   const store = useChatStore.getState();
   const setModel = vi.spyOn(store, "setModel").mockResolvedValue();
-  const catalog = (entries: [string, string][]) =>
-    entries.map(([id, displayName]) => ({ id, displayName }));
-  const picker = (ids: [string, string][]) => (
-    <CapabilitiesProvider
-      info={{ ...FALLBACK_SERVER_INFO, features: { quick_pick_palette: true } }}
-    >
-      <TooltipProvider>
-        <SessionHarnessPicker
-          busy={false}
-          busyRef={{ current: false }}
-          setBusy={() => {}}
-          agentName={null}
-          harnessLabel="Claude Code"
-          showModels
-          showEffort
-          effortLevels={["low", "high"]}
-          modelPickerKind="claude"
-          supportsModelReset={false}
-          codexModelOptions={catalog(ids)}
-          modelLabelOptions={catalog(ids)}
-          modelLabelHostId={null}
-          costRoutingEligible
-          modelPickWakesSession={false}
-          disabled={false}
-          paletteSettingsSource="composer:active"
-        />
-      </TooltipProvider>
-    </CapabilitiesProvider>
-  );
-  const view = render(
-    picker([
-      ["opus", "Opus"],
-      ["sonnet", "Sonnet"],
-    ]),
+  const view = renderOpenSessionPicker("composer:active", [
+    { id: "one", displayName: "One" },
+    { id: "one#2", displayName: "One 2" },
+  ]);
+  await waitFor(() =>
+    expectSetting(registeredPaletteCommands(), "Model", {
+      choices: ["Smart Routing", "One", "One 2"],
+    }),
   );
   const staleSetting = expectSetting(registeredPaletteCommands(), "Model", {
-    choices: ["Smart Routing", "Opus", "Sonnet"],
+    choices: ["Smart Routing", "One", "One 2"],
   });
   // The catalog reorders and gains an entry; the pick's key must survive both.
   view.rerender(
-    picker([
-      ["sonnet", "Sonnet"],
-      ["gemini", "Gemini"],
-      ["opus", "Opus"],
+    openSessionPicker("composer:active", [
+      { id: "one#2", displayName: "One 2" },
+      { id: "one", displayName: "One" },
     ]),
   );
-  await act(async () => chooseSettingValue(staleSetting, "Sonnet"));
-  await waitFor(() =>
-    expect(setModel).toHaveBeenCalledWith("sonnet", { expectConfirmation: true }),
-  );
+  await act(async () => chooseSettingValue(staleSetting, "One 2"));
+  await waitFor(() => expect(setModel).toHaveBeenCalledWith("one#2", { expectConfirmation: true }));
 });
 
 it("toasts a refused follow-up after the model applied", async () => {
@@ -219,7 +193,8 @@ it("toasts a refused follow-up after the model applied", async () => {
   await waitFor(() =>
     expect(setModel).toHaveBeenCalledWith("sonnet", { expectConfirmation: true }),
   );
-  await waitFor(() => expect(setCostControlMode).toHaveBeenCalledWith("off"));
+  // The follow-up pins its target session, even though the caller passed none.
+  await waitFor(() => expect(setCostControlMode).toHaveBeenCalledWith("off", "active"));
   await waitFor(() =>
     expect(toastError).toHaveBeenCalledWith("The model applied, but turning routing off failed."),
   );

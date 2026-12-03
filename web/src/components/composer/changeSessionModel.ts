@@ -41,16 +41,17 @@ export async function changeSessionModel(
     nextEffort?: string;
   },
 ): Promise<void> {
-  const currentConversationId = () => sessionId ?? useChatStore.getState().conversationId;
-  const sourceSessionId = currentConversationId();
+  const sourceSessionId = sessionId ?? useChatStore.getState().conversationId;
   const store = useChatStore.getState();
-  const target: [] | [string] = sessionId === undefined ? [] : [sessionId];
+  // The follow-ups pin the source session even if the user moves on mid-flight.
+  const target: [] | [string] = sourceSessionId === null ? [] : [sourceSessionId];
   await store.setModel(modelId, {
     expectConfirmation:
       (modelPickerKind === "claude" || modelPickerKind === "codex") && !modelsFromLaunchPreview,
     ...(sessionId === undefined ? {} : { sessionId }),
   });
-  if (currentConversationId() !== sourceSessionId) return;
+  // The follow-ups pin their target session, so they run even if the user has
+  // moved on: the source is left with a matching effort and routing.
   let effortFailure: unknown;
   try {
     if (
@@ -68,8 +69,7 @@ export async function changeSessionModel(
     // Routing still turns off; the report says both failed when it does too.
     effortFailure = cause;
   }
-  const sessionMoved = currentConversationId() !== sourceSessionId;
-  if (!sessionMoved && costRoutingEligible && routingOn) {
+  if (costRoutingEligible && routingOn) {
     try {
       await store.setCostControlMode("off", ...target);
     } catch (cause) {

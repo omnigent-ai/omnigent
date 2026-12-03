@@ -62,6 +62,19 @@ describe("model picker row projection", () => {
     });
     expect(new Set(rows.map((row) => row.key)).size).toBe(rows.length);
     expect(rows.find((row) => row.id === "default")?.value).toBe("default");
+    // Duplicate ids get unique keys that never equal a literal model id.
+    const dupes = makeRows({
+      options: [{ id: "one" }, { id: "one" }, { id: "one#2" }],
+      selected: null,
+      summary: null,
+    });
+    expect(dupes.map((row) => row.key)).toEqual([
+      JSON.stringify(["default", "", 1]),
+      JSON.stringify(["catalog", "one", 1]),
+      JSON.stringify(["catalog", "one", 2]),
+      JSON.stringify(["catalog", "one#2", 1]),
+    ]);
+    expect(new Set(dupes.map((row) => row.key)).size).toBe(dupes.length);
     const duplicates = makeRows({ options: [{ id: "same" }, { id: "same", isDefault: true }] });
     expect(new Set(duplicates.map((row) => row.key)).size).toBe(duplicates.length);
     expect(duplicates.map((row) => row.value)).toEqual([null, null]);

@@ -216,8 +216,8 @@ export function SessionHarnessPicker({
   }, [conversationId, cancelCycle]);
   const apply = async (change: () => Promise<unknown>, wakesSession = false) => {
     if (disabled || busyRef.current || pendingModelChange !== null) return;
-    // A tracked flight is scoped to the session it started in; without a
-    // tracker the caller's local busy flag and ref keep the old behavior.
+    // A tracked flight guards its starting session; otherwise the caller's
+    // busy flag and ref guard the apply.
     const endFlight = beginBusy?.();
     if (endFlight === undefined) {
       busyRef.current = true;

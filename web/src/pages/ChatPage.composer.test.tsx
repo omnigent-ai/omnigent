@@ -11073,7 +11073,9 @@ describe("Composer config gear", () => {
 
     // The picked ultra is dropped (back to Default) and no longer offered,
     // while Luna's own max stays.
-    await waitFor(() => expect(useChatStore.getState().setEffort).toHaveBeenCalledWith(null));
+    await waitFor(() =>
+      expect(useChatStore.getState().setEffort).toHaveBeenCalledWith(null, "conv_test"),
+    );
     act(() => useChatStore.setState({ llmModel: "gpt-5.6-luna", sessionReasoningEffort: null }));
     await openSessionEfforts();
     expect(screen.queryByTestId("composer-agent-effort-default")).toBeNull();
@@ -11119,7 +11121,7 @@ describe("Composer config gear", () => {
     await waitFor(() =>
       expect(setModel).toHaveBeenCalledWith("opus", { expectConfirmation: true }),
     );
-    expect(setCostControlMode).toHaveBeenCalledWith("off");
+    expect(setCostControlMode).toHaveBeenCalledWith("off", "conv_test");
   });
 
   it("keeps Claude models in the primary picker alongside Smart Routing", async () => {
@@ -11909,7 +11911,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model two");
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() => expect(setModel).toHaveBeenCalledOnce());
-      await waitFor(() => expect(setCostControlMode).toHaveBeenCalledWith("off"));
+      await waitFor(() => expect(setCostControlMode).toHaveBeenCalledWith("off", "model-session"));
       // The model applied: the refusal is reported, and the draft stays
       // cleared because re-running the pick is not a retry.
       expect(screen.getByText("The model applied, but turning routing off failed.")).toBeVisible();

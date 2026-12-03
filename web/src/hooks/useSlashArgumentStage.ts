@@ -4,7 +4,7 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
 import { slashArgumentStage, type SlashArgumentStage } from "@/lib/slashArgumentStage";
-import { MODEL_RESET_KEYWORDS, tabCompletesRow, type ModelPickerRow } from "@/lib/modelPickerRows";
+import { filterIsResetKeyword, tabCompletesRow, type ModelPickerRow } from "@/lib/modelPickerRows";
 import type { CatalogStatus } from "@/lib/types";
 import {
   holdReadlineStep,
@@ -121,7 +121,7 @@ export function useSlashArgumentStage({
     if (stage.filter === "") {
       const checked = stage.options.findIndex((option) => option.checked && !option.disabled);
       if (checked >= 0) startIndex = checked;
-    } else if (!MODEL_RESET_KEYWORDS.includes(stage.filter.toLowerCase())) {
+    } else if (!filterIsResetKeyword(stage.filter)) {
       const filter = stage.filter.toLowerCase();
       startIndex = stage.options.findIndex(
         (option) =>
@@ -215,11 +215,11 @@ export function useSlashArgumentStage({
       }
     }
     const option = stage.options[index];
-    // Tab fills an id Enter would apply unchanged; with rows listed it
-    // otherwise keeps focus instead of jumping out of the draft.
-    if (event.key === "Tab" && !event.shiftKey) {
+    // With no highlighted row Tab falls through; on one it fills an id Enter
+    // would apply unchanged, and otherwise keeps focus in the draft.
+    if (event.key === "Tab" && !event.shiftKey && option) {
       event.preventDefault();
-      if (option && allowRef.current && tabCompletesRow(option)) complete(stage.command, option.id);
+      if (allowRef.current && tabCompletesRow(option)) complete(stage.command, option.id);
       return true;
     }
     if (!option) return false;

@@ -17,12 +17,10 @@ export function slashArgumentOptionId(listId: string, index: number): string {
 const ERROR_TEXT = "Couldn’t load the choices.";
 const PENDING_TEXT = "Applying a change…";
 
-/** The Retry row's label, naming the failure it would retry. */
 function retryLabel(errorText: string | null | undefined): string {
   return `${errorText ?? ERROR_TEXT} Retry`;
 }
 
-/** The live-region count for *n* choices. */
 function choiceCount(n: number): string {
   return n === 1 ? "1 choice" : `${n} choices`;
 }
