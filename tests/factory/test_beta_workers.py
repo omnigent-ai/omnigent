@@ -1640,24 +1640,25 @@ def test_cross_workspace_queries_never_select_envelope_columns(
     assert scoped_payload_reads, "exercise workspace-bound lease reads as well as global scans"
 
 
-@pytest.mark.parametrize("age", [86_399, 86_400])
+@pytest.mark.parametrize("age,delay", [(86_399, 0), (86_400, 0), (86_402, 86_401)])
 def test_claims_drop_aged_unavailable_items_only(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
     clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
     age: int,
+    delay: int,
 ) -> None:
     with monkeypatch.context() as patch:
         patch.setitem(envelope._ciphers, "factory", _XorCipher())
-        old = store.enqueue("jobs", project, {"v": 1})
-    clock.now += age
+        old = store.enqueue("jobs", project, {"v": 1}, delay_seconds=delay)
+    clock.now += age - 1
     good = store.enqueue("jobs", project, {"v": 1, "ok": True})
     clock.now += 1
     with monkeypatch.context() as patch:
         patch.setitem(envelope._ciphers, "factory", _XorCipher())
         young = store.enqueue("jobs", project, {"v": 1})
-    clock.now -= 1
+    before = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
     claimed = store.claim("jobs")
     remaining = {row.id for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
     if age < 86_400:
@@ -1665,3 +1666,5 @@ def test_claims_drop_aged_unavailable_items_only(
     else:
         assert [item.id for item in claimed] == [good] and old not in remaining
     assert young in remaining
+    after = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
+    assert after[young] == before[young]

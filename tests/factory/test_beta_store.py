@@ -1023,11 +1023,16 @@ def test_encrypted_pages_batch_and_distinguish_damage_from_outage(
                 reads[0]()
 
 
+@pytest.mark.parametrize("encrypted_default", [False, True])
 def test_worker_leases_do_not_use_factory_cipher(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
     monkeypatch: pytest.MonkeyPatch,
+    encrypted_default: bool,
 ) -> None:
+    default_cipher = _BatchCipher()
+    if encrypted_default:
+        monkeypatch.setitem(envelope._ciphers, "default", default_cipher)
     cipher = _BatchCipher()
     monkeypatch.setitem(envelope._ciphers, "factory", cipher)
 
@@ -1044,6 +1049,7 @@ def test_worker_leases_do_not_use_factory_cipher(
         store.release_lease("batch-test", "holder")
         assert store.acquire_lease("batch-test", "next", 60) == {"cursor": 1}
         store.release_lease("batch-test", "next", completed=True)
+    assert default_cipher.calls == ([("encrypt", 0, 1)] * 3 if encrypted_default else [])
     item = store.enqueue("jobs", project, {"v": 1})
     with monkeypatch.context() as patch:
         patch.delitem(envelope._ciphers, "factory")
