@@ -452,6 +452,53 @@ describe("COMPOSER_EDITING_KEYMAP", () => {
   });
 });
 
+describe("CodeMirrorComposerInput find", () => {
+  it("opens the find panel on Mod-F, and Enter in its field does not send", () => {
+    const onKeyDown = vi.fn();
+    const { content, container } = mount({ value: "alpha beta", onKeyDown });
+
+    fireEvent.keyDown(content, { key: "f", code: "KeyF", ctrlKey: true });
+    const field = container.querySelector<HTMLInputElement>(".cm-composer-find-field");
+    expect(field).not.toBeNull();
+    onKeyDown.mockClear();
+
+    fireEvent.keyDown(field!, { key: "Enter", code: "Enter" });
+    expect(onKeyDown).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(content, { key: "Enter", code: "Enter" });
+    expect(onKeyDown).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a find field, previous and next, match case and close, and no replace or regexp", () => {
+    const { content, container } = mount({ value: "alpha beta" });
+    fireEvent.keyDown(content, { key: "f", code: "KeyF", ctrlKey: true });
+
+    const panel = container.querySelector(".cm-composer-find")!;
+    expect(panel.querySelector("input[name=search]")).not.toBeNull();
+    for (const label of ["Previous match", "Next match", "Match case", "Close find"]) {
+      expect(panel.querySelector(`[aria-label="${label}"]`)).not.toBeNull();
+    }
+    expect(container.querySelector("input[name=replace]")).toBeNull();
+    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+  });
+
+  it("toggles match case from its button, and closes on Escape from the field", () => {
+    const { content, container } = mount({ value: "alpha beta" });
+    fireEvent.keyDown(content, { key: "f", code: "KeyF", ctrlKey: true });
+    const caseButton = container.querySelector<HTMLButtonElement>('[aria-label="Match case"]')!;
+    expect(caseButton.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(caseButton);
+    expect(caseButton.getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.keyDown(container.querySelector(".cm-composer-find-field")!, {
+      key: "Escape",
+      code: "Escape",
+    });
+    expect(container.querySelector(".cm-composer-find")).toBeNull();
+  });
+});
+
 describe("CodeMirrorComposerInput readline keys off macOS", () => {
   it("leaves ⌃W unclaimed, so the caret and draft stay put", () => {
     const { content, target } = mount({ value: "git push origin" });
