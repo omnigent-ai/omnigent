@@ -903,9 +903,8 @@ class FactoryRuntime:
     def project_members(self, project: Project, *, limit: int) -> dict[str, int]:
         """The people who can see *project*: its owner, at MANAGE, and up to *limit* grantees.
 
-        Each maps to their level. A grantee Factory is off for is left out, since the
-        gate shows them nothing. Reads at most ``ceil(limit / SHARED_PROJECT_PAGE)``
-        pages of grants.
+        Each maps to their level, regardless of their personal rollout flag.
+        Reads at most ``ceil(limit / SHARED_PROJECT_PAGE)`` pages of grants.
         """
         members: dict[str, int] = {}
         if project.user_id is not None:
@@ -920,9 +919,7 @@ class FactoryRuntime:
             members.update(
                 (grant.user_id, grant.level)
                 for grant in page.items
-                if grant.level in GRANTABLE_LEVELS
-                and grant.user_id != project.user_id
-                and self._enabled_for(grant.user_id)
+                if grant.level in GRANTABLE_LEVELS and grant.user_id != project.user_id
             )
             if (after := page.next_cursor) is None:
                 break

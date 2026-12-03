@@ -521,11 +521,39 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     assert (
         await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
     ).status_code == 200
+    project_url = f"/v1/projects/{project_id}"
+    ticket_url = f"{project_url}/tickets"
+    created = await client.post(ticket_url, json={"title": "Shared work"}, headers=AS_BOB)
+    assert created.status_code == 200, created.text
+    ticket_id = created.json()["id"]
+    for path in (
+        ticket_url,
+        f"{ticket_url}/{ticket_id}",
+        f"{project_url}/read-state",
+        f"{project_url}/agents",
+    ):
+        assert (await client.get(path, headers=AS_BOB)).status_code == 200
+    marked = await client.post(
+        f"{ticket_url}/{ticket_id}/seen", json={"position": 0}, headers=AS_BOB
+    )
+    assert marked.status_code == 200, marked.text
+    promoted = await client.put(f"{url}/{BOB}", json={"level": "manager"}, headers=AS_ALICE)
+    assert promoted.status_code == 200
+    assert (await client.get(url, headers=AS_BOB)).status_code == 200
+    granted = await client.put(
+        f"{url}/carol@example.com", json={"level": "viewer"}, headers=AS_BOB
+    )
+    assert granted.status_code == 200, granted.text
+    assert (await client.delete(f"{url}/carol@example.com", headers=AS_BOB)).status_code == 204
     # Taking the owner off the allowlist hides the factory from the grantee too.
     monkeypatch.setattr(app.state.factory, "_enabled_for", lambda user_id: user_id == BOB)
     assert (
         await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
     ).status_code == 404
+    assert (await client.get(ticket_url, headers=AS_BOB)).status_code == 404
+    monkeypatch.setattr(app.state.factory, "_enabled_for", enabled_for)
+    assert (await client.delete(f"{url}/{BOB}", headers=AS_ALICE)).status_code == 204
+    assert (await client.get(ticket_url, headers=AS_BOB)).status_code == 404
 
 
 @pytest.mark.asyncio

@@ -512,7 +512,7 @@ def test_filing_a_ticket_that_needs_a_person_raises_its_ask(
     assert (created["kind"], asked["kind"], asked["position"]) == ("created", "ask", 1)
 
 
-def test_ask_routing_reads_a_bounded_page_of_people_factory_is_on_for(
+def test_ask_routing_reads_bounded_grants_regardless_of_personal_flags(
     db_uri: str, project: Project, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.factory import runtime
@@ -528,15 +528,28 @@ def test_ask_routing_reads_a_bounded_page_of_people_factory_is_on_for(
     monkeypatch.setattr(shares, "grants", grants)
     monkeypatch.setattr(runtime, "SHARED_PROJECT_PAGE", 2)
     factory = FactoryRuntime(
-        db_uri, enabled_for=lambda user: user != COMMENTER, access_provider=shares
+        db_uri, enabled_for=lambda user: user == OWNER, access_provider=shares
     )
-    assert factory.project_members(project, limit=100) == {
-        OWNER: LEVEL_MANAGE,
-        MANAGER: LEVEL_MANAGE,
-        EDITOR: LEVEL_EDIT,
-    }
+    members = factory.project_members(project, limit=100)
+    assert members == LEVELS
     assert calls == [2, 2]
+    for labels, question, expected in (
+        ([], "@Cal please check", (COMMENTER,)),
+        ([{"key": "risk", "value": "auth"}], None, (OWNER, MANAGER)),
+    ):
+        ask = route_ask(
+            labels,
+            requested_by=EDITOR,
+            owner=OWNER,
+            members=members,
+            asker=None,
+            question=question,
+        )
+        assert ask.responders == expected
     calls.clear()
     # The first grant by user id is the Commenter's, whom Factory is off for.
-    assert factory.project_members(project, limit=1) == {OWNER: LEVEL_MANAGE}
+    assert factory.project_members(project, limit=1) == {
+        OWNER: LEVEL_MANAGE,
+        COMMENTER: LEVEL_EDIT,
+    }
     assert calls == [1]

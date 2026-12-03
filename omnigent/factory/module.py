@@ -211,7 +211,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         grantee = canonical_grantee_id(access.auth_provider, user_id)
         if is_reserved_grantee(grantee):
             raise OmnigentError("Name a person to share with", code=ErrorCode.INVALID_INPUT)
-        factory = factory_for(request, caller.user_id)
+        factory = factory_for(request, caller.project.user_id)
         if caller.user_id is None:
             raise OmnigentError("Sharing needs a signed-in user", code=ErrorCode.FORBIDDEN)
         await asyncio.to_thread(
@@ -234,7 +234,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 
         The owner's access comes from owning the project, so it isn't listed.
         """
-        factory = factory_for(request, caller.user_id)
+        factory = factory_for(request, caller.project.user_id)
 
         def listing() -> dict[str, Any]:
             page = factory.project_grants(caller.project, after=after, limit=limit)
@@ -258,7 +258,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     @router.delete("/projects/{project_id}/factory/shares/{user_id}", status_code=204)
     async def revoke_share(request: Request, user_id: str, caller: manager) -> None:
         """Revoke a share. Only the owner or a Manager can do this, in person."""
-        factory = factory_for(request, caller.user_id)
+        factory = factory_for(request, caller.project.user_id)
         if caller.user_id is None:
             raise OmnigentError("Sharing needs a signed-in user", code=ErrorCode.FORBIDDEN)
         await asyncio.to_thread(

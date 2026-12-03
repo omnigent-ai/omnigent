@@ -111,7 +111,7 @@ def create_project_agent_router(access: FactoryAccess) -> APIRouter:
     agents_path = "/projects/{project_id}/agents"
 
     def runtime(request: Request, caller: FactoryCaller) -> Any:
-        factory = factory_for(request, caller.user_id)
+        factory = factory_for(request, caller.project.user_id)
         if factory.agent_store is None or not factory.agent_store.supports_user_agents:
             raise OmnigentError(
                 "This server doesn't keep project agents", code=ErrorCode.INVALID_INPUT
