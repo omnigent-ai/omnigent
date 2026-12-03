@@ -19,6 +19,8 @@ export interface FactoryStage {
 
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
 export interface FactorySettings {
+  enabled: boolean;
+  mandate: string;
   stages: { stages: FactoryStage[] };
   permission_level: number;
 }
@@ -87,6 +89,7 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
+  identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ticket: (projectId: string, ticketId: string) =>
@@ -233,4 +236,169 @@ export function listSharedFactoryProjects(
   after: string | null,
 ): Promise<Page<{ id: string; name: string }>> {
   return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
+}
+
+/** A project identity: a named role whose sessions do the project's work. */
+export interface ProjectIdentity {
+  /** `orchestrator` for the Lead. */
+  id: string;
+  name: string;
+  is_lead: boolean;
+  /** What this identity does in this project. */
+  instructions: string;
+  agent_id?: string | null;
+  /** A sparse overlay on the project's session defaults. */
+  session_overrides: Record<string, unknown>;
+  /** The session bound to the identity; it may have ended since. */
+  active_session_id: string | null;
+  /** Set when an agent created the identity. */
+  created_by_session_id: string | null;
+  /** Whether it receives the project's routed events. */
+  router: boolean;
+  /** Whether it's the Reviewer the owner chose. */
+  reviewer?: boolean;
+  retired: { retired_at: number; reason: string } | null;
+}
+
+export interface IdentityPage extends Page<ProjectIdentity> {
+  router_identity_id: string | null;
+  reviewer_identity_id?: string | null;
+}
+
+/** A change to an identity; `session_overrides` replaces the whole overlay. */
+export interface IdentityEdit {
+  agent_id?: string | null;
+  name?: string;
+  instructions?: string;
+  session_overrides?: Record<string, unknown>;
+}
+
+/** What the start route answers: the identity's session, and whether it just started. */
+export interface IdentitySessionStart {
+  identity_id: string;
+  session_id: string;
+  created: boolean;
+}
+
+/** The Lead's id in the API. */
+export const LEAD_IDENTITY_ID = "orchestrator";
+/** Most identities a project lists at once; the server caps a project well below it. */
+const IDENTITY_PAGE = 100;
+
+/** Change the project's mandate (Manager or owner, in person). */
+export function updateMandate(projectId: string, mandate: string): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
+}
+
+/** Turn Factory on or off for the project: the owner only, in person. */
+export function setFactoryEnabled(projectId: string, enabled: boolean): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory"), "PUT", { enabled });
+}
+
+function identityPath(projectId: string, identityId: string, rest = ""): string {
+  return projectPath(projectId, `/identities/${encodeURIComponent(identityId)}${rest}`);
+}
+
+/** The project's identities, oldest first; one page holds them all. */
+export async function listIdentities(projectId: string): Promise<IdentityPage> {
+  const page = await request<IdentityPage>(
+    projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
+  );
+  return { ...page, data: page.data.map(normalizeIdentity) };
+}
+
+function normalizeIdentity(identity: ProjectIdentity): ProjectIdentity {
+  if (identity.agent_id !== null && typeof identity.agent_id !== "string") return identity;
+  // New servers resolve the legacy alias; older servers still require it in the overlay.
+  return {
+    ...identity,
+    session_overrides: Object.fromEntries(
+      Object.entries(identity.session_overrides).filter(([key]) => key !== "agent_id"),
+    ),
+  };
+}
+
+/** Add an identity (Manager or owner). */
+export async function createIdentity(
+  projectId: string,
+  identity: {
+    name: string;
+    instructions: string;
+    agent_id?: string | null;
+    session_overrides?: Record<string, unknown>;
+  },
+): Promise<ProjectIdentity> {
+  return normalizeIdentity(
+    await send<ProjectIdentity>(projectPath(projectId, "/identities"), "POST", identity),
+  );
+}
+
+/** Managers edit roles; only the owner changes agent and credential-bearing settings. */
+export async function updateIdentity(
+  projectId: string,
+  identityId: string,
+  edit: IdentityEdit,
+): Promise<ProjectIdentity> {
+  return normalizeIdentity(
+    await send<ProjectIdentity>(identityPath(projectId, identityId), "PATCH", edit),
+  );
+}
+
+/** Retire a non-Lead role (Manager in person). */
+export async function retireIdentity(
+  projectId: string,
+  identityId: string,
+  reason: string,
+): Promise<ProjectIdentity> {
+  return normalizeIdentity(
+    await send<ProjectIdentity>(identityPath(projectId, identityId, "/retire"), "POST", { reason }),
+  );
+}
+
+/** Restore a retired role (Manager in person). */
+export async function restoreIdentity(
+  projectId: string,
+  identityId: string,
+): Promise<ProjectIdentity> {
+  return normalizeIdentity(
+    await request<ProjectIdentity>(identityPath(projectId, identityId, "/restore"), {
+      method: "POST",
+    }),
+  );
+}
+
+/** Delete a non-Lead role (Manager in person); its sessions stay in the project. */
+export function deleteIdentity(
+  projectId: string,
+  identityId: string,
+): Promise<{ id: string; deleted: boolean }> {
+  return request(identityPath(projectId, identityId), { method: "DELETE" });
+}
+
+/**
+ * Open the identity's live session, or start one when it has none (the owner).
+ * The route takes no body: the identity is in the path, and the server applies
+ * only the identity's own settings.
+ */
+export function startIdentitySession(
+  projectId: string,
+  identityId: string,
+): Promise<IdentitySessionStart> {
+  return request(identityPath(projectId, identityId, "/session"), { method: "POST" });
+}
+
+/** Route project events to a role; null restores the server's default. */
+export function setFactoryRouter(
+  projectId: string,
+  identityId: string | null,
+): Promise<{ identity_id: string | null }> {
+  return send(projectPath(projectId, "/factory/router"), "PUT", { identity_id: identityId });
+}
+
+/** Only the owner chooses which role may review changes on their behalf. */
+export function setFactoryReviewer(
+  projectId: string,
+  identityId: string | null,
+): Promise<{ identity_id: string | null }> {
+  return send(projectPath(projectId, "/factory/reviewer"), "PUT", { identity_id: identityId });
 }
