@@ -90,11 +90,18 @@ def test_cleanup_retains_retry_key_after_storage_failure(
     assert files.get(pending.id) is None and not blobs.exists(pending.id)
 
 
-def test_project_drain_waits_for_publication_and_rejects_later_writers(
-    lifecycle: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("cleanup", ["drain", "recover"])
+def test_drain_and_recovery_wait_for_publication_then_recheck_state(
+    lifecycle: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, cleanup: str
 ) -> None:
     service, files, blobs, project = lifecycle
-    pending = _register(service, project)
+    now = file_lifecycle.now_epoch()
+    with monkeypatch.context() as clock:
+        if cleanup == "recover":
+            clock.setattr(
+                file_lifecycle, "now_epoch", lambda: now - file_lifecycle.PENDING_TTL_SECONDS - 1
+            )
+        pending = _register(service, project)
     entered, release, deleting = threading.Event(), threading.Event(), threading.Event()
     original_put = blobs.put
 
@@ -118,6 +125,9 @@ def test_project_drain_waits_for_publication_and_rejects_later_writers(
     def drain() -> bool:
         nonlocal delete_thread
         delete_thread = threading.get_ident()
+        if cleanup == "recover":
+            other.recover(project, blobs)
+            return True
         return other.drain(project, blobs, max_batches=3, batch_size=1)
 
     event.listen(files._engine, "before_cursor_execute", before_sql)
@@ -135,13 +145,17 @@ def test_project_drain_waits_for_publication_and_rejects_later_writers(
             try:
                 assert published.result(timeout=10).id == pending.id
             except OmnigentError as exc:
-                assert "being removed" in str(exc)
+                assert cleanup == "drain" and "being removed" in str(exc)
             assert removed.result(timeout=10)
     finally:
         event.remove(files._engine, "before_cursor_execute", before_sql)
-    assert files.get(pending.id) is None and not blobs.exists(pending.id)
-    with pytest.raises(OmnigentError, match="being removed"):
-        _register(service, project)
+    if cleanup == "recover":
+        assert files.get(pending.id, session_id=scope(project)) is not None
+        assert blobs.get(pending.id) == b"notes"
+    else:
+        assert files.get(pending.id) is None and not blobs.exists(pending.id)
+        with pytest.raises(OmnigentError, match="being removed"):
+            _register(service, project)
 
 
 def test_drain_winning_before_put_cannot_be_followed_by_publication(
@@ -171,6 +185,7 @@ def test_recovery_is_bounded_and_preserves_recent_pending_and_active_files(
             file_lifecycle, "now_epoch", lambda: now - file_lifecycle.PENDING_TTL_SECONDS - 1
         )
         stale = [_register(service, project) for _ in range(3)]
+    stale.sort(key=lambda row: (row.created_at, row.id))
     for row in stale:
         blobs.put(row.id, b"notes")
     recent = _register(service, project)
@@ -179,12 +194,23 @@ def test_recovery_is_bounded_and_preserves_recent_pending_and_active_files(
     deleting = _register(service, project)
     blobs.put(deleting.id, b"notes")
     service.queue_delete(project, deleting.id)
-    monkeypatch.setattr(file_lifecycle, "RECOVERY_BATCH", 1)
-    service.recover(project, blobs)
-    assert sum(files.get(row.id) is not None for row in stale) == 2
-    assert files.get(deleting.id) is None and not blobs.exists(deleting.id)
-    for _ in range(2):
+    original_delete = blobs.delete
+
+    def fail_first(key: str) -> None:
+        if key == stale[0].id:
+            raise OSError("Temporary cleanup failure")
+        original_delete(key)
+
+    monkeypatch.setattr(file_lifecycle, "RECOVERY_BATCH", 2)
+    with monkeypatch.context() as fault:
+        fault.setattr(blobs, "delete", fail_first)
         service.recover(project, blobs)
+    assert files.get(stale[0].id).session_id == scope(project, "deleting")
+    assert blobs.exists(stale[0].id)
+    assert files.get(stale[1].id) is None and not blobs.exists(stale[1].id)
+    assert files.get(stale[2].id).session_id == scope(project, "pending")
+    assert files.get(deleting.id) is None and not blobs.exists(deleting.id)
+    service.recover(project, blobs)
     assert all(files.get(row.id) is None and not blobs.exists(row.id) for row in stale)
     assert files.get(recent.id) is not None
     assert files.get(ready.id) is not None and blobs.get(ready.id) == b"notes"

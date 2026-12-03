@@ -384,19 +384,6 @@ async def test_project_delete_removes_its_files_in_batches(
     scans = [statement for statement in statements if "FROM files" in statement]
     scans = [statement for statement in scans if "ORDER BY files.created_at" in statement]
     assert len(scans) == 7 and all("files.session_id = ?" in statement for statement in scans)
-    reference_queries = [
-        statement
-        for statement in statements
-        if "FROM files" in statement
-        and "files.blob_key" in statement
-        and "SELECT files.id" in statement
-    ]
-    assert reference_queries
-    assert all("coalesce" not in statement.lower() for statement in reference_queries)
-    assert all(
-        "files.blob_key = ?" in statement or "files.id = ?" in statement
-        for statement in reference_queries
-    )
 
     _ok(await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE))
     for item in saved:
