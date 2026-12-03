@@ -87,6 +87,7 @@ import {
   ticketAssignee,
 } from "./TicketAssigneePicker";
 import { TicketCopyLinkButton } from "./TicketCopyLinkButton";
+import { TicketNumberLink } from "./TicketNumber";
 import { TicketOwnerPicker } from "./TicketOwnerPicker";
 import { TicketCostBadge, TicketCostRow } from "./ProjectCost";
 import { PersonaAvatar } from "@/components/PersonaAvatar";
@@ -764,7 +765,13 @@ function TicketDetails({
           <Panel
             title={ticket.title}
             heading={`Ticket · ${stages.find((stage) => stage.id === ticket.stage_id)?.name ?? ticket.stage_id}`}
-            actions={<TicketCopyLinkButton projectId={projectId} ticketId={ticketId} />}
+            actions={
+              <TicketCopyLinkButton
+                projectId={projectId}
+                ticketId={ticketId}
+                number={ticket.number}
+              />
+            }
             onClose={onClose}
             expanded={expanded}
             onExpandedChange={onExpandedChange}
@@ -779,42 +786,52 @@ function TicketDetails({
             }
           >
             <div className="space-y-4">
-              {editing === "title" ? (
-                <TicketEditor
-                  ticket={ticket}
-                  fields="title"
-                  resolveProjectId={async () => projectId}
-                  pending={update.isPending}
-                  error={update.error}
-                  onCancel={() => setEditing(null)}
-                  onSave={(changes) =>
-                    update.mutate({ id: ticketId, changes }, { onSuccess: () => setEditing(null) })
-                  }
+              <div className="flex flex-col gap-1">
+                <TicketNumberLink
+                  number={ticket.number}
+                  expanded={!!expanded}
+                  onOpenPage={onExpandedChange && (() => onExpandedChange(true))}
                 />
-              ) : (
-                <div className="flex items-start gap-2">
-                  <h3 className="min-w-0 flex-1 text-xl leading-snug font-semibold text-pretty wrap-anywhere">
-                    {ticket.title}
-                  </h3>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        className="text-muted-foreground"
-                        aria-label="Edit title"
-                        onClick={() => {
-                          update.reset();
-                          setEditing("title");
-                        }}
-                      >
-                        <PencilIcon aria-hidden />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>Edit title</TooltipContent>
-                  </Tooltip>
-                </div>
-              )}
+                {editing === "title" ? (
+                  <TicketEditor
+                    ticket={ticket}
+                    fields="title"
+                    resolveProjectId={async () => projectId}
+                    pending={update.isPending}
+                    error={update.error}
+                    onCancel={() => setEditing(null)}
+                    onSave={(changes) =>
+                      update.mutate(
+                        { id: ticketId, changes },
+                        { onSuccess: () => setEditing(null) },
+                      )
+                    }
+                  />
+                ) : (
+                  <div className="flex items-start gap-2">
+                    <h3 className="min-w-0 flex-1 text-xl leading-snug font-semibold text-pretty wrap-anywhere">
+                      {ticket.title}
+                    </h3>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          className="text-muted-foreground"
+                          aria-label="Edit title"
+                          onClick={() => {
+                            update.reset();
+                            setEditing("title");
+                          }}
+                        >
+                          <PencilIcon aria-hidden />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>Edit title</TooltipContent>
+                    </Tooltip>
+                  </div>
+                )}
+              </div>
               <TicketShipBlocker projectId={projectId} ticketId={ticketId} variant="panel" />
               {lifecycle && <TicketFollowUps projectId={projectId} ticket={ticket} />}
               <TicketSignOffs

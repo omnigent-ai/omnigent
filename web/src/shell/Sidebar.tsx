@@ -658,6 +658,8 @@ function useActiveNavItem(): {
   const isWorkflowsPage =
     !isExtensionRoute && (leaf === "workflows" || segments.at(-2) === "workflows");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
+  // A ticket's short link, /tickets/T-412, leads to its project; it isn't a new session.
+  const isTicketLink = !isExtensionRoute && segments.at(-2) === "tickets";
   const activeExtensionPageId =
     resolveExtensionPageFromPath(extensions, location.pathname)?.page.id ?? null;
   const projectKanban = useProjectKanbanEnabled();
@@ -672,6 +674,7 @@ function useActiveNavItem(): {
     !isTasksPage &&
     !isWorkflowsPage &&
     !isUsagePage &&
+    !isTicketLink &&
     !isExtensionRoute;
   const searchParams = new URLSearchParams(location.search);
   const requestedProject = isNewSessionRoute ? searchParams.get("project") : null;

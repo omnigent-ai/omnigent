@@ -36,6 +36,7 @@ import {
   PROJECT_TAB_PARAM,
   isLegacyOrchestratorLink,
   projectHomePath,
+  opensTicketPage,
   returnsOnTicketClose,
   ticketPanelSearch,
   ticketSelectionIds,
@@ -230,10 +231,13 @@ function ProjectHomeContent({
     panelTicketId !== null ||
     orchestratorOpen ||
     personaSessionId !== null;
-  const [ticketExpanded, setTicketExpanded] = useState(false);
+  const { state: locationState } = useLocation();
+  // A ticket's short link opens it on its own page; any other ticket opens beside the board.
+  const opensPage = opensTicketPage(locationState);
+  const [ticketExpanded, setTicketExpanded] = useState(opensPage);
   const ticketFillsPage = panelTicketId !== null && ticketExpanded && !isMobile;
   const hideBoard = (isMobile && hasPanel) || ticketFillsPage;
-  useEffect(() => setTicketExpanded(false), [projectName, panelTicketId]);
+  useEffect(() => setTicketExpanded(opensPage), [projectName, panelTicketId, opensPage]);
   const replaceSearchParams = useReplaceSearchParams();
   const { projectId } = useTicketProject(projectName);
   // A Home page that's been removed, or isn't HTML, leaves the board as the front page.
@@ -246,7 +250,6 @@ function ProjectHomeContent({
   const personaName = persona?.name ?? "Team member";
   const isNewTicket = useNewTicketsOnOpen(projectId, panelTicketId);
   useMarkProjectTicketsSeen(projectId, tickets && !hideBoard);
-  const { state: locationState } = useLocation();
   const closePanel = useCallback(() => {
     setTicketExpanded(false);
     // A ticket opened from another page, such as the Inbox, closes back to that page.

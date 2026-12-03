@@ -4846,8 +4846,16 @@ def create_app(
             tags=["projects"],
         )
         if ticket_store is not None:
-            from omnigent.server.routes.project_tickets import create_project_tickets_router
+            from omnigent.server.routes.project_tickets import (
+                create_project_tickets_router,
+                create_ticket_numbers_router,
+            )
 
+            app.include_router(
+                create_ticket_numbers_router(ticket_store, auth_provider=auth_provider),
+                prefix="/v1",
+                tags=["project tickets"],
+            )
             app.include_router(
                 create_project_tickets_router(
                     ticket_store,

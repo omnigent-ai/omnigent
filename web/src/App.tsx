@@ -64,6 +64,10 @@ const ProjectHomePage = withPageView(
   "project_home",
   lazy(() => import("@/pages/ProjectHomePage").then((m) => ({ default: m.ProjectHomePage }))),
 );
+const TicketLinkPage = withPageView(
+  "ticket_link",
+  lazy(() => import("@/pages/TicketLinkPage").then((m) => ({ default: m.TicketLinkPage }))),
+);
 const TasksPage = lazy(() => import("@/pages/TasksPage").then((m) => ({ default: m.TasksPage })));
 const InsightsPage = withPageView(
   "insights",
@@ -230,6 +234,14 @@ function AppRoutes({ basename }: AppProps) {
             element={
               <FeatureGatedPage feature="project_kanban">
                 <ProjectHomeRoute />
+              </FeatureGatedPage>
+            }
+          />
+          <Route
+            path={`${prefix}/tickets/:ticketRef`}
+            element={
+              <FeatureGatedPage feature="project_kanban">
+                <TicketLinkPage />
               </FeatureGatedPage>
             }
           />

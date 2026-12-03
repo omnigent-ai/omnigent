@@ -47,6 +47,26 @@ NOTIFICATION_AWAITING_WORKER = 4
 # A person's comment no worker answered in time; urgent for the orchestrator only.
 NOTIFICATION_ESCALATED = 5
 TICKET_PAGE_MAX = 100
+# A ticket's number as people write it, e.g. "T-412". A bare "#412" would read as a GitHub
+# pull request, which ticket titles often cite.
+TICKET_NUMBER_PREFIX = "T-"
+_TICKET_NUMBER_REF = re.compile(r"(?:t-?|#)?([1-9][0-9]{0,14})", re.IGNORECASE)
+
+
+def ticket_number_ref(number: int) -> str:
+    """How people write ticket *number*: ``T-412``."""
+    return f"{TICKET_NUMBER_PREFIX}{number}"
+
+
+def parse_ticket_number(value: str) -> int | None:
+    """The number in a ticket reference such as ``T-412``, ``t412``, ``#412`` or ``412``.
+
+    None for anything else, including a ticket's hex ID, which is never this short.
+    """
+    match = _TICKET_NUMBER_REF.fullmatch(value.strip())
+    return int(match.group(1)) if match else None
+
+
 # Event positions are 32-bit; reading backwards from this returns the latest page.
 TICKET_EVENT_POSITION_MAX = 2**31 - 1
 STAGE_EDIT_TICKET_MAX = 500

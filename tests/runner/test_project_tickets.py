@@ -186,6 +186,44 @@ async def test_tools_use_only_the_callers_project(name, args, method, suffix, ex
     assert len(requests) == 2
 
 
+async def test_tools_take_a_ticket_number_on_the_callers_board():
+    related = "d" * 32
+    requests = []
+
+    def handler(request):
+        requests.append((request.method, request.url.path))
+        if request.url.path == f"/v1/sessions/{SOURCE}":
+            return httpx.Response(200, json={"project_id": PROJECT})
+        base = f"/v1/projects/{PROJECT}/tickets"
+        numbered = {f"{base}/numbers/412": TICKET, f"{base}/numbers/7": related}
+        if request.url.path in numbered:
+            ticket_id = numbered[request.url.path]
+            return httpx.Response(200, json={"id": ticket_id, "project_id": PROJECT})
+        if request.url.path.endswith("/numbers/9"):
+            return httpx.Response(404, json={"detail": "Ticket not found"})
+        assert request.url.path == f"{base}/{TICKET}/related"
+        assert json.loads(request.content)["related_ticket_id"] == related
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as client:
+        linked = await execute_ticket_tool(
+            "sys_ticket_link", {"ticket_id": "T-412", "related_ticket_id": "#7"}, client, SOURCE
+        )
+        assert json.loads(linked) == {"ok": True}
+        missing = json.loads(
+            await execute_ticket_tool("sys_ticket_get", {"ticket_id": "t9"}, client, SOURCE)
+        )
+    assert "HTTP 404" in missing["error"]
+    # Numbers are looked up on the caller's own board, and only then is the ticket written.
+    assert requests[1:4] == [
+        ("GET", f"/v1/projects/{PROJECT}/tickets/numbers/412"),
+        ("GET", f"/v1/projects/{PROJECT}/tickets/numbers/7"),
+        ("POST", f"/v1/projects/{PROJECT}/tickets/{TICKET}/related"),
+    ]
+
+
 async def test_get_returns_paged_activity_outputs_and_sessions():
     stages = default_ticket_stages()
     stages.stages[0].color = "purple"

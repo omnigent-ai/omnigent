@@ -1527,6 +1527,14 @@ describe("Sidebar session list", () => {
     expect(screen.getByTestId("new-chat-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
   });
 
+  it("leaves New session inactive on a ticket's short link", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/tickets/T-412");
+
+    expect(screen.getByTestId("new-chat-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
+    expect(screen.getByTestId("new-chat-button")).not.toHaveAttribute("aria-current");
+  });
+
   it("leaves New session inactive on a nested-agent composer", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
     renderSidebar(true, "/?sibling=conv_one");

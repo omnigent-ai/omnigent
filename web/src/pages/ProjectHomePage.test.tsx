@@ -13,7 +13,10 @@ import { ProjectHomePage } from "./ProjectHomePage";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { writePanelSizePreference } from "@/lib/panelSizePreferences";
 import { useProjectComposerStore } from "@/projectHome/ProjectHomeHeader";
-import { RETURN_ON_TICKET_CLOSE_STATE } from "@/projectHome/projectHomeNavigation";
+import {
+  OPEN_TICKET_PAGE_STATE,
+  RETURN_ON_TICKET_CLOSE_STATE,
+} from "@/projectHome/projectHomeNavigation";
 import type { ProjectSummary } from "@/hooks/useConversations";
 import type * as ProjectSummaryModule from "@/projectHome/ProjectSummary";
 
@@ -314,6 +317,22 @@ describe("ProjectHomePage tickets", () => {
       expect(draft).toHaveValue("Keep this draft");
     },
   );
+
+  it("opens a ticket from its short link on its own page, and the next beside the board", () => {
+    mocks.ticketsEnabled = true;
+    renderPage([
+      { pathname: "/projects/Payments", search: "?ticket=ticket-1", state: OPEN_TICKET_PAGE_STATE },
+    ]);
+    expect(screen.getByRole("complementary", { name: "Ticket details" })).toHaveStyle({
+      width: "100%",
+    });
+    expect(screen.getByTestId("ticket-board")).not.toBeVisible();
+
+    fireEvent.click(screen.getByRole("link", { name: "Related ticket" }));
+    expect(screen.getByTestId("location")).toHaveTextContent("?ticket=ticket-2");
+    expect(screen.getByTestId("ticket-board")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Expand ticket" })).toBeInTheDocument();
+  });
 
   it("lets nested overlays take Escape before restoring, then closing the ticket", () => {
     mocks.ticketsEnabled = true;

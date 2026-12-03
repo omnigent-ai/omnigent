@@ -38,6 +38,7 @@ from omnigent.entities.project_ticket import (
     TicketStageId,
     UpdateTicket,
     UpdateTicketStages,
+    parse_ticket_number,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -534,6 +535,34 @@ def _spawn_review_routing(
 
 # A ticket update with only these fields is a comment, which a role's side chat may post.
 _TICKET_COMMENT_FIELDS = frozenset({"comment", "audience"})
+
+
+def create_ticket_numbers_router(
+    store: ProjectTicketStore, *, auth_provider: AuthProvider | None = None
+) -> APIRouter:
+    """Short ticket links: find a ticket by its number in any project the caller can read."""
+    router = APIRouter(prefix="/tickets")
+
+    @router.get("/numbers/{ticket_ref}")
+    async def find_any_ticket_by_number(request: Request, ticket_ref: str) -> dict[str, Any]:
+        """Find a ticket by its number, written ``T-412``, ``#412`` or ``412``, for a link.
+
+        Returns ``{"id", "project_id", "number"}``. A 404 covers a number no ticket has and
+        one in a project the caller can't read, so a number reveals nothing about projects
+        the caller can't see. Agents look numbers up on their own project's board instead.
+        """
+        if request_from_agent(request) or ORCHESTRATION_SOURCE_HEADER in request.headers:
+            raise OmnigentError(
+                "Agents look up ticket numbers on their own project's board",
+                code=ErrorCode.FORBIDDEN,
+            )
+        user_id = require_user(request, auth_provider)
+        number = parse_ticket_number(ticket_ref)
+        if number is None:
+            raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
+        return await asyncio.to_thread(store.resolve_number, number, user_id=user_id)
+
+    return router
 
 
 def create_project_tickets_router(
@@ -1558,6 +1587,22 @@ def create_project_tickets_router(
         who = await actor(request, project_id)
         return await asyncio.to_thread(
             store.search, project_id, q, user_id=who.user_id, after=after, limit=limit
+        )
+
+    @router.get("/numbers/{ticket_ref}")
+    async def find_ticket_by_number(
+        request: Request, project_id: str, ticket_ref: str
+    ) -> dict[str, Any]:
+        """Find this board's ticket by its number, written ``T-412``, ``#412`` or ``412``.
+
+        Returns ``{"id", "project_id", "number"}``, or 404 when no ticket on this board has it.
+        """
+        who = await actor(request, project_id)
+        number = parse_ticket_number(ticket_ref)
+        if number is None:
+            raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
+        return await asyncio.to_thread(
+            store.resolve_number, number, user_id=who.user_id, project_id=project_id
         )
 
     @router.get("/summary")

@@ -1,5 +1,6 @@
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentTransformShareLink } from "@/lib/host";
+import { ticketNumberPath } from "@/lib/projectTicketsApi";
 
 function fileShareParams(filePath: string): URLSearchParams {
   return new URLSearchParams({ file: filePath, fullscreen: "1" });
@@ -52,6 +53,14 @@ export function getShareableTicketLink(
     rebasePath(projectPath(projectRef)),
     new URLSearchParams({ ticket: ticketId }),
   );
+}
+
+/** The absolute short URL that opens ticket *number*'s page, such as `…/tickets/T-412`. */
+export function getShareableTicketNumberLink(
+  number: number,
+  rebasePath: (path: string) => string,
+): string {
+  return shareableLink(rebasePath(ticketNumberPath(number)));
 }
 
 /** *projectRef* is the project's ID, or a label-only project's name. */

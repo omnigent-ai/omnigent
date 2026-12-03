@@ -5,6 +5,7 @@ import {
   getShareableProjectLink,
   getShareableSessionLink,
   getShareableTicketLink,
+  getShareableTicketNumberLink,
 } from "./shareLink";
 
 vi.mock("@/lib/host", async (importOriginal) => ({
@@ -152,5 +153,18 @@ describe("getShareableTicketLink", () => {
 
     expect(url.searchParams.get("o")).toBe("42");
     expect(url.hash).toBe("#/ml/omnigent-embed/projects/demo?ticket=tkt_1");
+  });
+});
+
+describe("getShareableTicketNumberLink", () => {
+  it("builds the short ticket link under the deployment base path and an embed's mount", () => {
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+    expect(getShareableTicketNumberLink(412, standalone)).toBe(
+      `${window.location.origin}/proxy/6767/tickets/T-412`,
+    );
+    delete window.__OMNIGENT_BASE_PATH__;
+    expect(getShareableTicketNumberLink(412, embedded)).toBe(
+      `${window.location.origin}/ml/omnigent-embed/tickets/T-412`,
+    );
   });
 });

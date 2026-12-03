@@ -157,6 +157,18 @@ export function returnsOnTicketClose(state: unknown): boolean {
   );
 }
 
+/** Navigation state that opens the linked ticket on its own page, as a short link does. */
+export const OPEN_TICKET_PAGE_STATE = { openTicketPage: true } as const;
+
+/** Whether the current page came from a link carrying `OPEN_TICKET_PAGE_STATE`. */
+export function opensTicketPage(state: unknown): boolean {
+  return (
+    typeof state === "object" &&
+    state !== null &&
+    (state as Record<string, unknown>).openTicketPage === true
+  );
+}
+
 /**
  * The project segment of a board or orchestrator-panel route under any mount path: the
  * project's ID, or a name in older links. Resolve it with `resolveProjectRef`.

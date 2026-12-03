@@ -53,6 +53,7 @@ import { cn } from "@/lib/utils";
 import { shownLoadError, TicketError, TicketLabels, TicketLoadError } from "./TicketControls";
 import { TicketApprovalBadge } from "./TicketApprovals";
 import { TicketShipBlocker } from "./TicketShipBlocker";
+import { TicketNumberLabel } from "./TicketNumber";
 import { TicketStageBadge } from "./TicketStageAppearance";
 import { TicketAgentIcons, TicketAgentIconsSpace } from "./TicketAgentIcons";
 import { OttoDoneMark, TidePoolScene } from "@/components/TidePool";
@@ -1279,9 +1280,10 @@ function TicketCardContent({
   return (
     <>
       <div className="flex items-start gap-2">
-        <h3 className="min-w-0 flex-1 text-ui leading-snug font-medium wrap-anywhere">
-          {ticket.title}
-        </h3>
+        <div className="min-w-0 flex-1">
+          <TicketNumberLabel number={ticket.number} className="mb-0.5" />
+          <h3 className="text-ui leading-snug font-medium wrap-anywhere">{ticket.title}</h3>
+        </div>
         {isNew && (
           <span
             data-testid="ticket-new"

@@ -1075,11 +1075,16 @@ class SqlProjectTicket(OmnigentBase):
     requested_by: Mapped[str | None] = mapped_column(String(256), nullable=True)
     # The person the ticket was handed to; NULL while its requester still owns it.
     owner_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # The short number people use for the ticket, shared by every project in the workspace
+    # and given out in order. NULL on a row an older server still running through the
+    # upgrade created, until its next write.
+    number: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     __table_args__ = (
         Index("ix_project_tickets_created", "workspace_id", "project_id", "created_at", "id"),
+        Index("ux_project_tickets_number", "workspace_id", "number", unique=True),
         Index(
             "ix_project_tickets_status", "workspace_id", "project_id", "status", "created_at", "id"
         ),
@@ -1158,6 +1163,16 @@ class SqlProjectTicketSession(OmnigentBase):
     session_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     involvement: Mapped[str | None] = mapped_column(EnvelopedText(2048), nullable=True)
+
+
+class SqlProjectTicketCounter(OmnigentBase):
+    """The last ticket number a workspace gave out. Numbers are never reused."""
+
+    __tablename__ = "project_ticket_counters"
+
+    # Not auto-incrementing, so MySQL stores workspace 0 as given.
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    last_number: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
 class SqlProjectTicketRead(OmnigentBase):

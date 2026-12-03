@@ -4,7 +4,7 @@ import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useCopyLink } from "@/hooks/useCopyLink";
 import { useRebasePath } from "@/lib/routing";
-import { getShareableTicketLink } from "@/lib/shareLink";
+import { getShareableTicketLink, getShareableTicketNumberLink } from "@/lib/shareLink";
 
 /**
  * The ticket header's Copy URL icon button. A check shows for 2 seconds after
@@ -13,13 +13,19 @@ import { getShareableTicketLink } from "@/lib/shareLink";
 export function TicketCopyLinkButton({
   projectId,
   ticketId,
+  number,
 }: {
   projectId: string;
   ticketId: string;
+  /** The ticket's number, which makes the short link `…/tickets/T-412`. */
+  number?: number | null;
 }) {
   const rebasePath = useRebasePath();
   const { status, copy, reset } = useCopyLink();
-  const url = getShareableTicketLink(projectId, ticketId, rebasePath);
+  const url =
+    number != null
+      ? getShareableTicketNumberLink(number, rebasePath)
+      : getShareableTicketLink(projectId, ticketId, rebasePath);
   const label = status === "copied" ? "Copied" : "Copy URL";
 
   return (

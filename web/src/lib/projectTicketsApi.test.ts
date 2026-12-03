@@ -9,9 +9,12 @@ import {
   getTicketStages,
   labelChanges,
   listTickets,
+  parseTicketNumber,
   setTicketSessionInvolvement,
   isCancelledStage,
   ticketEventStage,
+  ticketNumberLabel,
+  ticketNumberPath,
   ticketResponseSession,
   updateTicket,
   updateTicketStages,
@@ -299,4 +302,21 @@ it("turns a label editor's new list into adds and removes against the old one", 
     add_labels: [],
     remove_labels: [],
   });
+});
+
+it("reads ticket numbers in every written form and writes them as T-412", () => {
+  expect(ticketNumberLabel(412)).toBe("T-412");
+  expect(ticketNumberPath(412)).toBe("/tickets/T-412");
+  for (const written of ["T-412", "t-412", "T412", "#412", "412", " 412 "])
+    expect(parseTicketNumber(written)).toBe(412);
+  // A hex ID, zero, a negative, text and an oversized number aren't ticket numbers.
+  for (const other of [
+    "0123456789abcdef0123456789abcdef",
+    "0",
+    "T-0",
+    "-412",
+    "T-",
+    "1".repeat(16),
+  ])
+    expect(parseTicketNumber(other)).toBeNull();
 });

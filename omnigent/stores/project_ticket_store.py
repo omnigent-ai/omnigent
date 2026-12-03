@@ -14,6 +14,9 @@ from typing import Any, cast
 
 from pydantic import ValidationError
 from sqlalchemy import CursorResult, and_, case, delete, func, or_, select, union_all, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
@@ -24,6 +27,7 @@ from omnigent.db.db_models import (
     SqlProjectCommitLineStats,
     SqlProjectShare,
     SqlProjectTicket,
+    SqlProjectTicketCounter,
     SqlProjectTicketEvent,
     SqlProjectTicketLink,
     SqlProjectTicketRead,
@@ -63,7 +67,9 @@ from omnigent.entities.project_ticket import (
     configured_review_stage,
     default_ticket_stages,
     end_stage_ids,
+    parse_ticket_number,
     review_stage_id,
+    ticket_number_ref,
     with_configured_outcomes,
     working_stage_ids,
 )
@@ -153,9 +159,12 @@ def search_snippet(text: str, term: str) -> str:
 def _own_hit(row: SqlProjectTicket, term: str) -> tuple[str, str] | None:
     """The ticket's own field holding *term*, as ``(field, text)``, or None.
 
-    The ID matches a prefix, so a pasted short ID finds its ticket; labels match on
-    their keys and values.
+    A ticket reference such as ``t-412`` matches the ticket's number. The ID matches a
+    prefix, so a pasted short ID finds its ticket; labels match on their keys and values.
     """
+    number = parse_ticket_number(term)
+    if number is not None and row.number == number:
+        return "number", ticket_number_ref(number)
     labels = " ".join(
         f"{label.get('key', '')} {label.get('value') or ''}"
         for label in row.labels or []
@@ -173,7 +182,8 @@ def _ticket_match(row: SqlProjectTicket, terms: builtins.list[str]) -> dict[str,
     if first is None or any(_own_hit(row, term) is None for term in terms[1:]):
         return None
     name, text = first
-    return {"field": name, "snippet": "" if name == "title" else search_snippet(text, terms[0])}
+    snippet = "" if name in ("title", "number") else search_snippet(text, terms[0])
+    return {"field": name, "snippet": snippet}
 
 
 @dataclass(frozen=True)
@@ -330,6 +340,9 @@ def _ticket(row: SqlProjectTicket) -> dict[str, Any]:
         "requested_by": row.requested_by,
         # Who the ticket belongs to now: the person it was handed to, else its requester.
         "owner_id": row.owner_id or row.requested_by,
+        # NULL only on a row an older server still running through the upgrade created,
+        # until its next write numbers it.
+        "number": row.number,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }
@@ -913,9 +926,85 @@ class ProjectTicketStore:
         )
         ticket.next_event_position += 1
         ticket.updated_at = now_epoch()
+        if ticket.number is None:
+            ticket.number = self._next_ticket_number(session)
         if kind not in ("comment", "execution"):
             # Creates, moves and outputs change the project's Summary numbers.
             invalidate_after_commit(session, project.id, _status_inputs(kind, payload))
+
+    def _next_ticket_number(self, session: Session) -> int:
+        """Give out the workspace's next ticket number, in the caller's write transaction.
+
+        The counter row's lock is held until commit, so concurrent creates in any project
+        queue on it and never share or skip a number. SQLite's immediate transaction
+        already holds the database's write lock.
+        """
+        workspace = current_workspace_id()
+        counter = SqlProjectTicketCounter
+        bump = (
+            update(counter)
+            .where(counter.workspace_id == workspace)
+            .values(last_number=counter.last_number + 1)
+        )
+        for _ in range(2):
+            if self._dialect_name == "mysql":
+                # MySQL has no UPDATE ... RETURNING; the update's row lock keeps the read exact.
+                bumped = cast(CursorResult, session.execute(bump)).rowcount
+                number = (
+                    session.scalar(
+                        select(counter.last_number).where(counter.workspace_id == workspace)
+                    )
+                    if bumped
+                    else None
+                )
+            else:
+                number = session.scalar(bump.returning(counter.last_number))
+            if number is not None:
+                return int(number)
+            # The workspace's first ticket, or the first since the counter was added: start
+            # after any number already given out.
+            given = session.scalar(
+                select(func.max(SqlProjectTicket.number)).where(
+                    SqlProjectTicket.workspace_id == workspace
+                )
+            )
+            values = {"workspace_id": workspace, "last_number": int(given or 0)}
+            if self._dialect_name == "mysql":
+                session.execute(
+                    mysql_insert(counter)
+                    .values(**values)
+                    .on_duplicate_key_update(last_number=counter.last_number)
+                )
+            elif self._dialect_name in ("sqlite", "cloudflare_d1"):
+                session.execute(sqlite_insert(counter).values(**values).on_conflict_do_nothing())
+            else:
+                session.execute(pg_insert(counter).values(**values).on_conflict_do_nothing())
+        raise AssertionError("the ticket number counter row is missing after it was created")
+
+    def resolve_number(
+        self, number: int, *, user_id: str | None, project_id: str | None = None
+    ) -> dict[str, Any]:
+        """Where ticket *number* is: ``{"id", "project_id", "number"}``.
+
+        Raises NOT_FOUND when no ticket has the number, when it's in another project than
+        *project_id*, or when the caller can't read its project, so a number never reveals
+        a project the caller can't see.
+        """
+        with self._session("resolve_ticket_number") as session:
+            stmt = select(SqlProjectTicket.project_id, SqlProjectTicket.id).where(
+                SqlProjectTicket.workspace_id == current_workspace_id(),
+                SqlProjectTicket.number == number,
+            )
+            if project_id is not None:
+                stmt = stmt.where(SqlProjectTicket.project_id == _identifier(project_id))
+            found = session.execute(stmt).first()
+            try:
+                if found is None:
+                    raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
+                self._project(session, found.project_id, user_id)
+            except OmnigentError:
+                raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND) from None
+            return {"id": found.id, "project_id": found.project_id, "number": number}
 
     def require_project(self, project_id: str, *, user_id: str | None) -> None:
         """Raise NOT_FOUND unless ``user_id`` owns the project."""
@@ -1589,6 +1678,7 @@ class ProjectTicketStore:
                 next_event_position=0,
                 requested_by=requester,
                 owner_id=owner,
+                number=self._next_ticket_number(session),
                 created_at=now,
                 updated_at=now,
             )
@@ -1836,7 +1926,9 @@ class ProjectTicketStore:
         says older tickets are left, even when this page matched none of them.
 
         Each match carries ``match``: where the first word hit (``title``,
-        ``description``, ``comment``, ``label`` or ``id``) and a short ``snippet``.
+        ``description``, ``comment``, ``label``, ``number`` or ``id``) and a short
+        ``snippet``. A search for one ticket reference, such as ``T-412``, finds that
+        ticket by its number first, however old it is.
         """
         terms = search_terms(query)
         if not terms:
@@ -1848,10 +1940,27 @@ class ProjectTicketStore:
             cursor = self._row(session, project_id, after) if after is not None else None
             order = (SqlProjectTicket.updated_at, SqlProjectTicket.id)
             matches: builtins.list[dict[str, Any]] = []
+            # The ticket a reference such as T-412 names tops the first page, and only it.
+            number = parse_ticket_number(query)
+            numbered = (
+                session.scalar(
+                    select(SqlProjectTicket).where(
+                        SqlProjectTicket.workspace_id == project.workspace_id,
+                        SqlProjectTicket.project_id == project.id,
+                        SqlProjectTicket.number == number,
+                    )
+                )
+                if number is not None
+                else None
+            )
+            if numbered is not None and after is None:
+                matches.append({**_ticket(numbered), "match": {"field": "number", "snippet": ""}})
+            # The ticket found by its number comes on top of the page's *limit*.
+            pinned = len(matches)
             scanned = 0
             last: SqlProjectTicket | None = cursor
             exhausted = False
-            while len(matches) < limit and scanned < scan_limit:
+            while len(matches) - pinned < limit and scanned < scan_limit:
                 stmt = select(SqlProjectTicket).where(
                     SqlProjectTicket.workspace_id == project.workspace_id,
                     SqlProjectTicket.project_id == project.id,
@@ -1886,9 +1995,9 @@ class ProjectTicketStore:
                 for row in batch:
                     scanned += 1
                     last = row
-                    if row.id in found:
+                    if row.id in found and (numbered is None or row.id != numbered.id):
                         matches.append({**_ticket(row), "match": found[row.id]})
-                        if len(matches) >= limit:
+                        if len(matches) - pinned >= limit:
                             break
                 if len(batch) < size and last is batch[-1]:
                     # A short batch, read to its end, reached the board's oldest ticket.

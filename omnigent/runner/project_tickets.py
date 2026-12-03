@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from omnigent.entities.project_ticket import parse_ticket_number
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.tools.builtins.project_tickets import TICKET_TOOLS
@@ -141,6 +142,13 @@ async def execute_ticket_tool(
     try:
         body = TICKET_TOOLS[name].arguments.model_validate(args).model_dump(exclude_none=True)
         source_id = uuid_to_bytes(source_id).hex()
+        # This board's tickets may be named by number, such as T-412; another board's by ID.
+        numbers: dict[str, int] = {}
+        for key in ("ticket_id", "related_ticket_id"):
+            number = parse_ticket_number(body.get(key) or "")
+            if number is not None and name != "sys_project_board_read":
+                numbers[key] = number
+                del body[key]
         ticket_id = uuid_to_bytes(body.pop("ticket_id")).hex() if "ticket_id" in body else None
         if "after" in body and isinstance(body["after"], str):
             body["after"] = uuid_to_bytes(body["after"]).hex()
@@ -169,6 +177,12 @@ async def execute_ticket_tool(
         if not source.get("project_id"):
             return json.dumps({"error": "File this session into a project before using its board"})
         project_id = uuid_to_bytes(source["project_id"]).hex()
+        for key, number in numbers.items():
+            found = await request("GET", f"/v1/projects/{project_id}/tickets/numbers/{number}")
+            if key == "ticket_id":
+                ticket_id = found["id"]
+            else:
+                body[key] = found["id"]
         if name == "sys_project_artifact_save":
             return await _save_artifact(
                 body, ticket_id, project_id, workspace, request, client, source_id
@@ -349,6 +363,7 @@ async def execute_ticket_tool(
 # Compact list rows keep what a board scan needs; read one ticket for the rest.
 _COMPACT_TICKET_FIELDS = (
     "id",
+    "number",
     "title",
     "stage_id",
     "labels",

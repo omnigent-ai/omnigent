@@ -1,6 +1,6 @@
 """Ticket tools share their validation contracts with the project board API."""
 
-from typing import Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -72,9 +72,13 @@ class ListTickets(BaseModel):
     )
 
 
+# Tools on this project's board take a ticket's ID or its number.
+TicketRef = Annotated[str, Field(description="The ticket's ID, or its number such as T-412.")]
+
+
 class GetTicket(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    ticket_id: str
+    ticket_id: TicketRef
     after: int = Field(default=-1, ge=-1, description="Previous events page's last_position.")
     kind: TicketEventKind | None = None
     sessions_after: str | None = None
@@ -95,7 +99,7 @@ class GetTicket(BaseModel):
 
 
 class EditTicket(UpdateTicket):
-    ticket_id: str
+    ticket_id: TicketRef
 
 
 class EditTicketStage(TicketStageDefinition):
@@ -148,16 +152,17 @@ class EditTicketStages(BaseModel):
 
 
 class AddTicketComment(CommentOnTicket):
-    ticket_id: str
+    ticket_id: TicketRef
 
 
 class LinkSessionTicket(TicketSessionLinkOptions):
-    ticket_id: str
+    ticket_id: TicketRef
     session_id: str | None = Field(default=None, description="Omit to link this session.")
 
 
 class LinkTickets(LinkRelatedTicket):
-    ticket_id: str
+    ticket_id: TicketRef
+    related_ticket_id: TicketRef
 
 
 class ProposeMandateAddition(BaseModel):
@@ -421,7 +426,7 @@ class SysTicketCommentTool(_TicketTool):
 
 
 class LandTicket(LandTicketRequest):
-    ticket_id: str
+    ticket_id: TicketRef
 
 
 class SysTicketLandTool(_TicketTool):
@@ -557,7 +562,7 @@ class SysProjectArtifactListTool(_TicketTool):
 
 
 class RevertDraft(RevertDraftRequest):
-    ticket_id: str
+    ticket_id: TicketRef
 
 
 class SysTicketRevertDraftTool(_TicketTool):

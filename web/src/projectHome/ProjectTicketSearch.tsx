@@ -16,6 +16,7 @@ import {
   type TicketStage,
 } from "@/lib/projectTicketsApi";
 import { ticketPanelSearch } from "./projectHomeNavigation";
+import { TicketNumberLabel } from "./TicketNumber";
 import { TicketStageBadge } from "./TicketStageAppearance";
 
 /** Typing settles this long before a search runs. */
@@ -105,6 +106,7 @@ const FIELD_LABELS: Record<TicketSearchMatch["field"], string> = {
   description: "Description",
   comment: "Comment",
   label: "Label",
+  number: "Number",
   id: "ID",
 };
 
@@ -210,8 +212,11 @@ export function TicketSearchResults({
                 )}
               >
                 <div className="flex min-w-0 items-start gap-2">
-                  <span className="line-clamp-2 min-w-0 flex-1 text-sm font-medium wrap-anywhere text-foreground">
-                    {highlightWords(ticket.title, query)}
+                  <span className="min-w-0 flex-1">
+                    <TicketNumberLabel number={ticket.number} className="mb-0.5" />
+                    <span className="line-clamp-2 text-sm font-medium wrap-anywhere text-foreground">
+                      {highlightWords(ticket.title, query)}
+                    </span>
                   </span>
                   <span
                     className="shrink-0 pt-0.5 text-xs text-muted-foreground tabular-nums"

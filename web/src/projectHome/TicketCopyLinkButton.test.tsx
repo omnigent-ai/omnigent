@@ -32,6 +32,19 @@ describe("TicketCopyLinkButton", () => {
     expect(await screen.findByRole("button", { name: "Copied" })).toBeTruthy();
   });
 
+  it("copies the short link when the ticket has a number", async () => {
+    vi.mocked(copyText).mockResolvedValue();
+    render(
+      <TooltipProvider>
+        <TicketCopyLinkButton projectId="proj_1" ticketId="tkt_1" number={412} />
+      </TooltipProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy URL" }));
+
+    expect(copyText).toHaveBeenCalledWith(`${window.location.origin}/tickets/T-412`);
+  });
+
   it("offers the URL to copy by hand when the clipboard is unavailable", async () => {
     vi.mocked(copyText).mockRejectedValue(new Error("Clipboard API not available"));
     vi.spyOn(console, "warn").mockImplementation(() => {});

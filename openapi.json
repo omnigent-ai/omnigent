@@ -30239,6 +30239,60 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/tickets/numbers/{ticket_ref}": {
+      "get": {
+        "description": "Find this board's ticket by its number, written `T-412`, `#412` or `412`.\n\nReturns `{\"id\", \"project_id\", \"number\"}`, or 404 when no ticket on this board has it.",
+        "operationId": "find_ticket_by_number_v1_projects__project_id__tickets_numbers__ticket_ref__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "ticket_ref",
+            "required": true,
+            "schema": {
+              "title": "Ticket Ref",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Find Ticket By Number V1 Projects  Project Id  Tickets Numbers  Ticket Ref  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Find Ticket By Number",
+        "tags": [
+          "project tickets"
+        ]
+      }
+    },
     "/v1/projects/{project_id}/tickets/push-prefix": {
       "get": {
         "description": "The longest pushable prefix of the landing branch's unpushed commits, by ticket.",
@@ -40448,6 +40502,51 @@
         "summary": "Telemetry Overview",
         "tags": [
           "projects"
+        ]
+      }
+    },
+    "/v1/tickets/numbers/{ticket_ref}": {
+      "get": {
+        "description": "Find a ticket by its number, written `T-412`, `#412` or `412`, for a link.\n\nReturns `{\"id\", \"project_id\", \"number\"}`. A 404 covers a number no ticket has and\none in a project the caller can't read, so a number reveals nothing about projects\nthe caller can't see. Agents look numbers up on their own project's board instead.",
+        "operationId": "find_any_ticket_by_number_v1_tickets_numbers__ticket_ref__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ticket_ref",
+            "required": true,
+            "schema": {
+              "title": "Ticket Ref",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Find Any Ticket By Number V1 Tickets Numbers  Ticket Ref  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Find Any Ticket By Number",
+        "tags": [
+          "project tickets"
         ]
       }
     },

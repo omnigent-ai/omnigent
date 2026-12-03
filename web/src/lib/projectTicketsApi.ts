@@ -116,6 +116,11 @@ export interface ProjectTicket {
   requested_by?: string | null;
   /** Who the ticket belongs to: the person it was handed to, else `requested_by`. */
   owner_id?: string | null;
+  /**
+   * The ticket's short number, shared by every project on the server: 412 is shown
+   * "T-412". Absent on older servers; null on a ticket an older server created.
+   */
+  number?: number | null;
   created_at: number;
   updated_at: number;
   /** The viewer's last-seen activity position; null when never opened. Absent for agents. */
@@ -331,7 +336,7 @@ export function listTickets(
 }
 /** Where a search word hit a ticket, with a short excerpt; empty for a title hit. */
 export interface TicketSearchMatch {
-  field: "title" | "description" | "comment" | "label" | "id";
+  field: "title" | "description" | "comment" | "label" | "number" | "id";
   snippet: string;
 }
 
@@ -357,6 +362,29 @@ export function searchTickets(
 
 export function getTicket(projectId: string, ticketId: string) {
   return request<ProjectTicket>(path(projectId, ticketId)).then(normalizeTicket);
+}
+
+/** How people write a ticket's number: `T-412`. */
+export function ticketNumberLabel(number: number): string {
+  return `T-${number}`;
+}
+
+/** The number in a ticket reference such as `T-412`, `t412`, `#412` or `412`, else null. */
+export function parseTicketNumber(ref: string): number | null {
+  const match = /^(?:t-?|#)?([1-9][0-9]{0,14})$/i.exec(ref.trim());
+  return match ? Number(match[1]) : null;
+}
+
+/** The app path that opens a ticket by its number: `/tickets/T-412`. */
+export function ticketNumberPath(number: number): string {
+  return `/tickets/${ticketNumberLabel(number)}`;
+}
+
+/** Where ticket *number* is, in any project the viewer can read; a 404 otherwise. */
+export function findTicketByNumber(number: number) {
+  return request<{ id: string; project_id: string; number: number }>(
+    `/v1/tickets/numbers/${number}`,
+  );
 }
 
 /**

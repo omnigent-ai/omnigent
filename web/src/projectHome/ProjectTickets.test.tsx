@@ -463,6 +463,31 @@ describe("Project ticket board", () => {
     expect(fetchConversationById).not.toHaveBeenCalled();
   });
 
+  it("shows the ticket's number above its title on the card and in the open ticket", async () => {
+    ticket = { ...ticket, number: 412 };
+    renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
+    const card = await screen.findByRole("link", { name: "Open ticket: Ship the board" });
+    // On the card it's plain text, so the card stays one link.
+    expect(within(card).getByTestId("ticket-number")).toHaveTextContent("T-412");
+    expect(within(card).queryAllByRole("link")).toHaveLength(0);
+    cleanup();
+
+    const onExpandedChange = vi.fn();
+    renderBoard(
+      <ProjectTicketPanel
+        projectName="Shipping"
+        ticketId="ticket"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onExpandedChange={onExpandedChange}
+      />,
+    );
+    const number = await screen.findByRole("link", { name: "Open T-412 on its own page" });
+    expect(number).toHaveAttribute("href", "/tickets/T-412");
+    fireEvent.click(number);
+    expect(onExpandedChange).toHaveBeenCalledWith(true);
+  });
+
   it("shows four phases and human-input labels, without filter controls", async () => {
     renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
     await screen.findByRole("region", { name: "Open" });
