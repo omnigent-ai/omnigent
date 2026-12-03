@@ -52,6 +52,7 @@ describe("Space page", () => {
   it("lists the viewer's spaces and those shared with them, and opens one", async () => {
     renderWithSpaces(<SpaceListPage />, { path: "/space" });
 
+    expect(screen.getByRole("heading", { level: 1, name: "Spaces" })).toBeInTheDocument();
     const yours = await screen.findByTestId("spaces-list");
     expect(within(yours).getByRole("button", { name: "Open Launch board" })).toBeInTheDocument();
     expect(within(yours).getByText("Not published yet")).toBeInTheDocument();
