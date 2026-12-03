@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Project
-from omnigent.factory.ticket_store import ticket_filters_ready
+from omnigent.factory.ticket_store import encode_ticket_filter_readiness, ticket_filters_ready
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
@@ -48,6 +48,8 @@ class TicketFilterBackfill:
         if key in self._keys or len(self._keys) >= PENDING_PROJECTS_MAX:
             return
         if self._retry_after.get(key, 0) > self._monotonic():
+            return
+        if encode_ticket_filter_readiness(project.config) is None:
             return
         self._retry_after.pop(key, None)
         self._keys.add(key)

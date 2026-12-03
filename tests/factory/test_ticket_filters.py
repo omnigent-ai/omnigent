@@ -21,6 +21,7 @@ from omnigent.factory.ticket_store import (
     EventActor,
     SqlAlchemyProjectTicketStore,
     TicketChange,
+    encode_ticket_filter_readiness,
     move_locked_ticket,
     ticket_filters_ready,
 )
@@ -210,6 +211,13 @@ def test_fill_is_bounded_and_marks_only_after_the_last_batch(
         _create(tickets, project, [])
     with tickets._session_immediate("seed_stale_batch") as session:
         session.execute(update(SqlProjectTicket).values(owner_id="stale"))
+    assert _fill(tickets, project) is None
+    assert projects.get(project, user_id=OWNER).config == config
+    with tickets._session("inspect_deferred_batch") as session:
+        assert set(session.scalars(select(SqlProjectTicket.owner_id))) == {"stale"}
+    config["padding"] = ""
+    config["padding"] = "x" * (65536 - len(encode_ticket_filter_readiness(config)))
+    projects.update(project, user_id=OWNER, config=config)
     first = _fill(tickets, project)
     assert first.updated == 100 and not first.ready and first.next_cursor
     with tickets._session("inspect_incomplete_generation") as session:
@@ -232,9 +240,28 @@ def test_fill_is_bounded_and_marks_only_after_the_last_batch(
         "factory": {**config["factory"], "ticket_filters_ready": TICKET_FILTER_GENERATION},
     }
     assert updated.config == expected
+    assert len(encode_config(updated.config)) == 65536
     settings_store.update(project, actor_user_id=OWNER, changes={"mandate": "b"})
     expected["factory"]["mandate"] = "b"
     assert projects.get(project, user_id=OWNER).config == expected
+
+
+@pytest.mark.parametrize("marker", [None, 0, True])
+def test_readiness_encoding_preserves_config_and_total_limit(marker: Any) -> None:
+    import json
+
+    config = {"factory": {"enabled": True}, "padding": ""}
+    if marker is not None:
+        config["factory"]["ticket_filters_ready"] = marker
+    config["padding"] = "x" * (65536 - len(encode_config(config)))
+    before = encode_config(config)
+    completed = encode_ticket_filter_readiness(config)
+    assert encode_config(config) == before
+    if marker is None:
+        assert completed is None
+    else:
+        assert len(completed) <= 65536
+        assert ticket_filters_ready(json.loads(completed))
 
 
 @pytest.mark.parametrize("marker", [True, False, 0, "1", None])
@@ -410,6 +437,45 @@ async def test_worker_deduplicates_and_propagates_workspace(
 
 
 @pytest.mark.asyncio
+async def test_worker_defers_full_config_until_a_fresh_snapshot_has_room(
+    tickets: SqlAlchemyProjectTicketStore, project: str, db_uri: str
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from omnigent.factory.ticket_filter_backfill import TicketFilterBackfill
+
+    projects = SqlAlchemyProjectStore(db_uri)
+    stale_snapshot = projects.get(project, user_id=OWNER)
+    config = {**stale_snapshot.config, "padding": ""}
+    config["padding"] = "x" * (65536 - len(encode_config(config)))
+    full_snapshot = projects.update(project, user_id=OWNER, config=config)
+    ticket = _create(tickets, project, [])
+    with tickets._session_immediate("seed_stale_projection") as session:
+        session.execute(update(SqlProjectTicket).values(owner_id="stale"))
+    worker = TicketFilterBackfill(
+        SimpleNamespace(tickets=tickets, enabled_for=lambda _: True, may_be_enabled=lambda: True)
+    )
+    worker.enqueue(stale_snapshot)
+    assert worker._task is not None
+    await asyncio.wait_for(worker._task, timeout=5)
+    assert not worker._retry_after
+    assert _columns(tickets, project, ticket)[0] == "stale"
+    assert projects.get(project, user_id=OWNER).config == config
+    with recorded_statements(engines=[tickets._engine]) as statements:
+        for _ in range(3):
+            worker.enqueue(full_snapshot)
+        assert worker._task.done() and not worker._keys
+    assert not statements
+    smaller = projects.update(project, user_id=OWNER, config={"padding": ""})
+    worker.enqueue(smaller)
+    await asyncio.wait_for(worker._task, timeout=5)
+    await worker.stop()
+    assert ticket_filters_ready(projects.get(project, user_id=OWNER).config)
+    assert _columns(tickets, project, ticket)[0] == OWNER
+
+
+@pytest.mark.asyncio
 async def test_worker_retries_failed_pass_from_the_beginning() -> None:
     import asyncio
     from types import SimpleNamespace
@@ -434,7 +500,13 @@ async def test_worker_retries_failed_pass_from_the_beginning() -> None:
     )
     now = [0.0]
     worker = TicketFilterBackfill(runtime, monotonic=lambda: now[0])
-    snapshot = Project(id="b" * 32, name="Board", user_id=OWNER, created_at=0)
+    snapshot = Project(
+        id="b" * 32,
+        name="Board",
+        user_id=OWNER,
+        created_at=0,
+        config={"factory": {"enabled": True}},
+    )
     worker.enqueue(snapshot)
     assert worker._task is not None
     await asyncio.wait_for(worker._task, timeout=5)
@@ -519,7 +591,13 @@ async def test_shutdown_joins_the_current_batch_and_stops_before_the_next() -> N
         may_be_enabled=lambda: True,
     )
     worker = TicketFilterBackfill(runtime)
-    snapshot = Project(id="b" * 32, name="Board", user_id=OWNER, created_at=0)
+    snapshot = Project(
+        id="b" * 32,
+        name="Board",
+        user_id=OWNER,
+        created_at=0,
+        config={"factory": {"enabled": True}},
+    )
     worker.enqueue(snapshot)
     try:
         assert await asyncio.to_thread(entered.wait, 5)

@@ -273,28 +273,6 @@ def test_update_rejects_oversized_config(store: SqlAlchemyProjectStore) -> None:
     assert store.get(_uid("p1"), user_id="alice@example.com").config == {"host_id": "keep"}
 
 
-@pytest.mark.parametrize("generation", [0, 1, 2**31 - 1, True, "1", -1, 2**31])
-def test_config_reserves_only_bounded_internal_generation(generation: object) -> None:
-    import json
-
-    from omnigent.stores.project_store.sqlalchemy_store import encode_config
-
-    config = {"factory": {"enabled": True}, "padding": ""}
-    config["padding"] = "x" * (65536 - len(encode_config(config)))
-    config["factory"]["ticket_filters_ready"] = generation
-    before = json.dumps(config)
-    if type(generation) is int and 0 <= generation < 2**31:
-        assert json.loads(encode_config(config)) == config
-        config["padding"] += "x"
-        with pytest.raises(OmnigentError, match="too large"):
-            encode_config(config)
-        config["padding"] = config["padding"][:-1]
-    else:
-        with pytest.raises(OmnigentError, match="too large"):
-            encode_config(config)
-    assert json.dumps(config) == before
-
-
 def test_decode_coerces_non_object_blob_to_empty(store: SqlAlchemyProjectStore) -> None:
     """A stored non-object blob (manual edit / future writer) reads back as {}.
 

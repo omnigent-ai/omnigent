@@ -22,9 +22,6 @@ from omnigent.entities import Project
 #: ``projects.config`` key reserved for the Factory module's per-project settings.
 #: Generic config writes ignore a client-supplied value and keep the stored one.
 FACTORY_CONFIG_KEY = "factory"
-# Internal readiness has a separate, bounded storage allowance.
-FACTORY_TICKET_FILTERS_READY = "ticket_filters_ready"
-FACTORY_GENERATION_MAX = 2**31 - 1
 
 
 class ProjectOrderPreference(TypedDict):

@@ -27,14 +27,12 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.project_store import (
     FACTORY_CONFIG_KEY,
-    FACTORY_GENERATION_MAX,
-    FACTORY_TICKET_FILTERS_READY,
     ProjectOrderPreference,
     ProjectStore,
 )
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
-# Cap user config size because every read echoes it; bounded readiness metadata is exempt.
+# Cap the total config size because every read echoes the stored blob.
 _CONFIG_MAX_SERIALIZED_LEN = 64 * 1024
 _PROJECT_ORDER_KEY = "project_order"
 _PREFERENCE_MAX_STORED_BYTES = 65535
@@ -45,7 +43,6 @@ def encode_config(config: dict[str, Any] | None) -> str | None:
 
     An empty or ``None`` config stores SQL ``NULL`` rather than ``"{}"``, so
     "no defaults" is one canonical representation.
-    The bounded internal readiness generation does not consume the user budget.
 
     :param config: The config object, or ``None``.
     :returns: Compact JSON object string, or ``None`` when empty.
@@ -55,24 +52,9 @@ def encode_config(config: dict[str, Any] | None) -> str | None:
     if not config:
         return None
     blob = json.dumps(config, separators=(",", ":"))
-    measured = blob
     if len(blob) > _CONFIG_MAX_SERIALIZED_LEN:
-        settings = config.get(FACTORY_CONFIG_KEY)
-        if isinstance(settings, dict):
-            generation = settings.get(FACTORY_TICKET_FILTERS_READY)
-            if type(generation) is int and 0 <= generation <= FACTORY_GENERATION_MAX:
-                # A full valid config must still fit after backfill adds its marker.
-                user_settings = {
-                    key: value
-                    for key, value in settings.items()
-                    if key != FACTORY_TICKET_FILTERS_READY
-                }
-                measured = json.dumps(
-                    {**config, FACTORY_CONFIG_KEY: user_settings}, separators=(",", ":")
-                )
-    if len(measured) > _CONFIG_MAX_SERIALIZED_LEN:
         raise OmnigentError(
-            f"project config too large ({len(measured)} bytes; max {_CONFIG_MAX_SERIALIZED_LEN})",
+            f"project config too large ({len(blob)} bytes; max {_CONFIG_MAX_SERIALIZED_LEN})",
             code=ErrorCode.INVALID_INPUT,
         )
     return blob

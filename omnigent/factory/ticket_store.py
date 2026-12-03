@@ -57,10 +57,10 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.entities import Project
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.ticket_kinds import project_kinds
-from omnigent.stores.project_store import FACTORY_TICKET_FILTERS_READY
-from omnigent.stores.project_store.sqlalchemy_store import project_entity
+from omnigent.stores.project_store.sqlalchemy_store import encode_config, project_entity
 from omnigent.util.uuid import parse_uuid as parse_id
 
 #: Stored event kind codes. Codes are stable; add new kinds at the end.
@@ -114,7 +114,7 @@ DELETE_BATCH = 200
 FILTER_BACKFILL_BATCH = 100
 # Bump to force a refill once every deployment writes filter columns through.
 TICKET_FILTER_GENERATION = 1
-TICKET_FILTERS_READY = FACTORY_TICKET_FILTERS_READY
+TICKET_FILTERS_READY = "ticket_filters_ready"
 
 _ItemT = TypeVar("_ItemT")
 _T = TypeVar("_T")
@@ -171,6 +171,23 @@ def ticket_filters_ready(config: dict[str, Any]) -> bool:
     settings = config.get("factory")
     marker = settings.get(TICKET_FILTERS_READY) if isinstance(settings, dict) else None
     return type(marker) is int and marker >= TICKET_FILTER_GENERATION
+
+
+def encode_ticket_filter_readiness(config: dict[str, Any]) -> str | None:
+    """Encode completion without changing config; defer if its marker cannot fit."""
+    settings = config.get("factory")
+    if not isinstance(settings, dict):
+        return None
+    completed = {
+        **config,
+        "factory": {**settings, TICKET_FILTERS_READY: TICKET_FILTER_GENERATION},
+    }
+    try:
+        return encode_config(completed)
+    except OmnigentError as exc:
+        if exc.code != ErrorCode.INVALID_INPUT:
+            raise
+        return None
 
 
 @dataclass(frozen=True)
@@ -882,11 +899,12 @@ class SqlAlchemyProjectTicketStore:
 
         Start at None and follow every returned cursor; never resume an interrupted
         pass. Each batch locks the project before tickets, like stage edits, and only
-        the last marks readiness. A closed deployment gate runs no query.
+        the last marks readiness. Defer if the marker cannot fit in config.
+        A closed deployment gate runs no query.
         """
         from omnigent.db.db_models import SqlProjectIdentity
         from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-        from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
+        from omnigent.stores.project_store.sqlalchemy_store import decode_config
 
         if not enabled():
             return None
@@ -912,6 +930,9 @@ class SqlAlchemyProjectTicketStore:
                 return None
             if ticket_filters_ready(config):
                 return FilterBackfillProgress(0, None, True)
+            completed_config = encode_ticket_filter_readiness(config)
+            if completed_config is None:
+                return None
             stmt = (
                 select(SqlProjectTicket)
                 .where(
@@ -933,8 +954,7 @@ class SqlAlchemyProjectTicketStore:
                 return None
             ready = len(rows) < FILTER_BACKFILL_BATCH
             if ready:
-                settings[TICKET_FILTERS_READY] = TICKET_FILTER_GENERATION
-                project.config = encode_config(config)
+                project.config = completed_config
             return FilterBackfillProgress(len(rows), rows[-1].id if not ready else None, ready)
 
         return run_write_transaction(self._session_immediate, "backfill_ticket_filters", write)
