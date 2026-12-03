@@ -10,6 +10,7 @@
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
   SPACE_HELLO_MESSAGE_TYPE,
+  SPACE_LEAVING_MESSAGE_TYPE,
   SPACE_LIMITS,
   SPACE_METHOD_CAPABILITY,
   SPACE_MUTATING_METHODS,
@@ -1282,6 +1283,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     enumerable: true,
   });
   window.addEventListener('message', onWindowMessage);
+  // Best effort: reports a leave attempt before the document goes, so the host can stop the frame
+  // early. The host also stops the frame when a second document loads, so this is not required.
+  window.addEventListener('beforeunload', function () {
+    window.parent.postMessage({ type: config.leavingType, frameId: config.frameId, nonce: config.nonce }, '*');
+  }, true);
   window.parent.postMessage({ type: config.helloType, frameId: config.frameId, nonce: config.nonce }, '*');
 })`;
 
@@ -1313,6 +1319,7 @@ export function buildOmnigentSdkBootstrapScript({
     nonce,
     protocol: SPACE_PROTOCOL_VERSION,
     helloType: SPACE_HELLO_MESSAGE_TYPE,
+    leavingType: SPACE_LEAVING_MESSAGE_TYPE,
     connectType: SPACE_CONNECT_MESSAGE_TYPE,
     limits: SPACE_LIMITS,
     methodCapability: SPACE_METHOD_CAPABILITY,
