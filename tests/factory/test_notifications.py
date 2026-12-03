@@ -797,7 +797,7 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
                 {key: value for key, value in metadata.items() if key != "workspace"}, ciphertext
             )
 
-    monkeypatch.setattr(envelope, "_cipher", WorkspaceCipher())
+    monkeypatch.setitem(envelope._ciphers, "default", WorkspaceCipher())
     home = board.project()
     home_lead = board.lead(home)
     board.comment(home, board.ticket(home), "Here.")

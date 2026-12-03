@@ -267,7 +267,7 @@ def test_failed_items_back_off_then_become_dead_letters(
         assert store.claim("jobs") == []
         clock.now += 61
     store.retry(last_claim)
-    assert "ValueError" in caplog.text and project in caplog.text
+    assert "EnvelopeDecodeError" in caplog.text and project in caplog.text
     assert stuck in caplog.text and "BetaUnreadableCounterError" in caplog.text
     assert "private damaged counter" not in caplog.text and "queue payload" not in caplog.text
 
@@ -295,7 +295,7 @@ def test_dead_letters_remain_retryable_while_the_cipher_is_unavailable(
         docs = SqlBetaFactoryDoc
         key = DEAD_LETTER_KIND_CODE.to_bytes(2, "big") if failure == "kind-counter" else b"total"
         with monkeypatch.context() as patch:
-            patch.setattr(envelope, "_cipher", cipher)
+            patch.setitem(envelope._ciphers, "default", cipher)
             with store._engine.begin() as connection:
                 connection.execute(
                     sa.update(docs)
@@ -318,7 +318,7 @@ def test_dead_letters_remain_retryable_while_the_cipher_is_unavailable(
         raise EnvelopeCipherUnavailableError("private cipher details")
 
     with monkeypatch.context() as patch:
-        patch.setattr(envelope, "_cipher", cipher if failure == "write" else None)
+        patch.setitem(envelope._ciphers, "default", cipher if failure == "write" else None)
         if failure == "write":
             patch.setattr(cipher, "encrypt", unavailable)
         if via_claim:
@@ -342,7 +342,7 @@ def test_dead_letters_remain_retryable_while_the_cipher_is_unavailable(
         "private queue payload" not in caplog.text and "private cipher details" not in caplog.text
     )
 
-    monkeypatch.setattr(envelope, "_cipher", cipher if failure != "write" else None)
+    monkeypatch.setitem(envelope._ciphers, "default", cipher if failure != "write" else None)
     store.retry(item)
     assert _raw_rows(store, SqlBetaFactoryQueue, project) == []
     letters = _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
@@ -424,7 +424,7 @@ def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
     assert "private" not in caplog.text
     assert all(record.exc_info is None for record in caplog.records)
     if failure == "unreadable":
-        assert pending is None and "ValueError" in caplog.text
+        assert pending is None and "EnvelopeDecodeError" in caplog.text
         return
     assert pending is not None
     assert pending.attempts == (3 if failure == "dead_letter_work" else 1)
@@ -458,7 +458,7 @@ def test_claims_keep_items_while_the_cipher_is_unavailable(
     readable_count: int,
 ) -> None:
     cipher = _XorCipher()
-    monkeypatch.setattr(envelope, "_cipher", cipher)
+    monkeypatch.setitem(envelope._ciphers, "default", cipher)
     queued = []
     for n in range(3):
         queued.append(store.enqueue("jobs", project, {"v": 1, "n": n, "secret": "private"}))
@@ -509,7 +509,7 @@ def test_dead_letters_retry_after_a_counter_cipher_outage(
     readable_count: int,
 ) -> None:
     cipher = _XorCipher()
-    monkeypatch.setattr(envelope, "_cipher", cipher)
+    monkeypatch.setitem(envelope._ciphers, "default", cipher)
     # Seed both counters so dead-letter creation must decrypt them.
     seeded = store.enqueue("jobs", project, {"v": 1})
     for _ in range(3):
@@ -955,7 +955,7 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
                     ).all()
                     == before
                 )
-        assert damaged in caplog.text and "ValueError" in caplog.text
+        assert damaged in caplog.text and "EnvelopeDecodeError" in caplog.text
         assert "private damaged counter" not in caplog.text
 
         while store.delete_project(damaged):
