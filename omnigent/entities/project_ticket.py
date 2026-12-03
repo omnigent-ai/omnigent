@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
@@ -391,6 +391,29 @@ def _hex(value: str) -> str:
     return value.replace("-", "").lower()
 
 
+# Spaces, control characters and invisible zero-width ones, which no shareable link needs.
+_UNSAFE_LINK_CHARACTERS = re.compile(r"[\s\x00-\x1f\x7f\u200b-\u200d\u2060\ufeff]")
+
+
+def external_link_parts(value: str) -> SplitResult:
+    """*value* split as an outside web link, refusing anything a browser shouldn't open.
+
+    Only HTTP and HTTPS links with a host pass, so ``javascript:`` and ``data:`` never do.
+    """
+    url = value.strip()
+    parts = urlsplit(url)
+    if parts.scheme not in ("https", "http") or not parts.hostname:
+        raise ValueError("links must be HTTP or HTTPS")
+    if parts.username or parts.password or _UNSAFE_LINK_CHARACTERS.search(url):
+        raise ValueError("links must not contain credentials, spaces or control characters")
+    return parts._replace(netloc=parts.netloc.lower())
+
+
+def external_link_url(value: str) -> str:
+    """*value* as a checked outside web link, with its host in lower case."""
+    return urlunsplit(external_link_parts(value))
+
+
 class TicketOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -405,15 +428,12 @@ class TicketOutput(BaseModel):
             match = _ARTIFACT_PATH.fullmatch(self.url.strip())
             if match is None:
                 raise ValueError(
-                    "artifact outputs must be a project file path from sys_project_artifact_save"
+                    "artifact outputs must be a project file path from sys_project_artifact_save "
+                    "or sys_project_link_save"
                 )
             self.url = f"/v1/projects/{_hex(match[1])}/files/{_hex(match[2])}/content"
             return self
-        parts = urlsplit(self.url.strip())
-        if parts.scheme not in ("https", "http") or not parts.hostname:
-            raise ValueError("outputs must be HTTP or HTTPS links")
-        if parts.username or parts.password or re.search(r"\s", self.url):
-            raise ValueError("output links must not contain credentials or whitespace")
+        parts = external_link_parts(self.url)
         if self.type == "pull_request":
             match = re.match(
                 r"(.+/(?:pull|pull-requests|merge_requests)/[1-9][0-9]*)(?:/.*)?$", parts.path
@@ -421,7 +441,7 @@ class TicketOutput(BaseModel):
             if match is None:
                 raise ValueError("provide a pull request URL")
             parts = parts._replace(path=match[1], query="", fragment="")
-        self.url = urlunsplit(parts._replace(netloc=parts.netloc.lower()))
+        self.url = urlunsplit(parts)
         return self
 
 

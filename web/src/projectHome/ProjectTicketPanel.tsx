@@ -51,7 +51,6 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useNow } from "@/hooks/useNow";
 import { useViewerId } from "@/hooks/useViewerId";
 import { isCommandEnterSubmitKey } from "@/lib/hotkeys";
-import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { absoluteTime, relativeTime } from "@/lib/relativeTime";
 import { Link, useSearchParams, useReplaceSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
@@ -130,6 +129,7 @@ import {
 } from "./ticketTextDrafts";
 import { useProjectAgentSession } from "./useProjectAgentSession";
 import { useContentWidth } from "./boardLaneLayout";
+import { externalUrl, linkLabel, linkType } from "./externalLinks";
 import {
   useTicket,
   useTicketActions,
@@ -1360,15 +1360,16 @@ function TicketOutputs({ projectId, ticketId }: { projectId: string; ticketId: s
       {(
         [
           ["pull_request", "Pull requests"],
-          ["artifact", "Files"],
-          ["link", "Links"],
+          ["attachment", "Attachments"],
         ] as const
-      ).map(([type, label]) => {
-        const group = outputs.filter((output) => output.type === type);
-        // Activity loads oldest first; files read newest first, like the project Files list.
-        if (type === "artifact") group.reverse();
+      ).map(([kind, label]) => {
+        const group = outputs.filter(
+          (output) => (output.type === "pull_request") === (kind === "pull_request"),
+        );
+        // Activity loads oldest first; files and links read newest first, like the project Files.
+        if (kind === "attachment") group.reverse();
         return group.length > 0 ? (
-          <section key={type} aria-label={label} className="space-y-2">
+          <section key={kind} aria-label={label} className="space-y-2">
             <h3 className="text-[length:calc(var(--text-ui)+2px)] font-bold">{label}</h3>
             <ul className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/60">
               {group.map((output) => (
@@ -1455,6 +1456,7 @@ function TicketArtifactImage({ output, className }: { output: TicketOutput; clas
 /** The activity timeline's icon for an attached project file, by its type. */
 function TicketArtifactEventIcon({ output }: { output: TicketOutput }) {
   const file = useProjectFileInfo(output.url);
+  if (file.data?.kind === "link") return <LinkIcon aria-hidden className="size-3.5" />;
   return file.data ? (
     <WorkspaceFileIcon path={file.data.filename} mimeType={file.data.content_type} />
   ) : (
@@ -1466,6 +1468,22 @@ function TicketArtifactLink({ output, inline }: { output: TicketOutput; inline: 
   const file = useProjectFileInfo(output.url);
   const [error, setError] = useState<string | null>(null);
   const name = file.data?.title ?? file.data?.filename ?? "Project file";
+  const savedLink = file.data?.kind === "link" ? externalUrl(file.data.link_url) : null;
+  if (savedLink && file.data) {
+    return (
+      <TicketExternalLink
+        url={savedLink}
+        name={name}
+        detail={
+          <>
+            {`${linkLabel(savedLink)} · `}
+            <FileUploadTime createdAt={file.data.created_at} />
+          </>
+        }
+        inline={inline}
+      />
+    );
+  }
   return (
     <button
       type="button"
@@ -1519,6 +1537,48 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** A link to something kept elsewhere, such as a shared doc; it always opens in a new tab. */
+function TicketExternalLink({
+  url,
+  name,
+  detail,
+  inline,
+}: {
+  url: URL;
+  name: string;
+  detail: ReactNode;
+  inline: boolean;
+}) {
+  return (
+    <a
+      href={url.href}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={url.href}
+      className={cn(
+        "min-w-0 rounded-sm text-foreground underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        inline
+          ? "wrap-anywhere hover:underline"
+          : "flex items-center gap-3 p-3 transition-colors hover:bg-muted/40 focus-visible:ring-inset",
+      )}
+    >
+      {!inline && <LinkIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />}
+      {inline ? (
+        name
+      ) : (
+        <span className="min-w-0 flex-1">
+          {/* The arrow sits by the name, so it lines up whether or not "Add to Files" follows. */}
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-sm font-medium">{name}</span>
+            <ExternalLinkIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+          </span>
+          <span className="block truncate text-sm text-muted-foreground">{detail}</span>
+        </span>
+      )}
+    </a>
+  );
+}
+
 function TicketOutputLink({
   output,
   inline = false,
@@ -1530,10 +1590,15 @@ function TicketOutputLink({
   pullRequestStatus?: TicketPullRequestStatus;
 }) {
   if (output.type === "artifact") return <TicketArtifactLink output={output} inline={inline} />;
-  const url = parseHttpUrl(output.url);
+  const url = externalUrl(output.url);
   if (!url) return null;
-  const pullRequest =
-    output.type === "pull_request" ? url.pathname.match(/^\/(.+)\/pull\/(\d+)(?:\/|$)/) : null;
+  if (output.type === "link") {
+    const label = `${url.host}${url.pathname === "/" ? "" : url.pathname}${url.search}${url.hash}`;
+    return (
+      <TicketExternalLink url={url} name={label} detail={linkType(url) ?? "Link"} inline={inline} />
+    );
+  }
+  const pullRequest = url.pathname.match(/^\/(.+)\/pull\/(\d+)(?:\/|$)/);
   const label = pullRequest
     ? `${pullRequest[1]} #${pullRequest[2]}`
     : `${url.host}${url.pathname === "/" ? "" : url.pathname}${url.search}${url.hash}`;
@@ -1550,12 +1615,9 @@ function TicketOutputLink({
           : "flex items-center gap-3 p-3 transition-colors hover:bg-muted/40 focus-visible:ring-inset",
       )}
     >
-      {!inline &&
-        (output.type === "pull_request" ? (
-          <GitPullRequestIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-        ) : (
-          <LinkIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-        ))}
+      {!inline && (
+        <GitPullRequestIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+      )}
       <span className={inline ? undefined : "min-w-0 flex-1"}>
         <span className={inline ? undefined : "block truncate text-sm font-medium"}>{label}</span>
         {!inline &&
@@ -1565,8 +1627,7 @@ function TicketOutputLink({
             </span>
           ) : (
             <span className="block text-sm text-muted-foreground">
-              {output.type === "pull_request" ? "Pull request" : "Link"}
-              {pullRequest ? ` on ${url.host}` : ""}
+              Pull request{pullRequest ? ` on ${url.host}` : ""}
             </span>
           ))}
       </span>

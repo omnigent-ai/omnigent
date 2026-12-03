@@ -69,6 +69,8 @@ vi.mock("@/lib/projectTicketsApi", async (importOriginal) => ({
   setTicketSessionInvolvement: vi.fn(),
   setTicketOwner: vi.fn(),
   getTicketStages: vi.fn(),
+  getProjectFile: vi.fn(),
+  listProjectLibrary: vi.fn(),
 }));
 vi.mock("@/lib/projectsApi", () => ({
   getProject: vi.fn(),
@@ -1393,6 +1395,83 @@ describe("Project ticket board", () => {
     expect(api.commentOnTicket).toHaveBeenCalledTimes(1);
   });
 
+  it("lists saved links with the ticket's files, newest first, opening in a new tab", async () => {
+    const fileUrl = `/v1/projects/${"a".repeat(32)}/files/${"b".repeat(32)}/content`;
+    const savedUrl = `/v1/projects/${"a".repeat(32)}/files/${"c".repeat(32)}/content`;
+    const event = (position: number, payload: Record<string, unknown>): TicketEvent => ({
+      id: `event${position}`,
+      ticket_id: ticket.id,
+      position,
+      kind: "output",
+      user_id: null,
+      session_id: null,
+      agent_id: null,
+      payload,
+      created_at: 1000 + position,
+    });
+    vi.mocked(api.listTicketEvents).mockResolvedValue({
+      data: [
+        event(0, { type: "artifact", url: fileUrl }),
+        event(1, { type: "link", url: "https://status.example.com/incidents/481" }),
+        event(2, { type: "artifact", url: savedUrl }),
+      ],
+      has_more: false,
+      last_position: 2,
+    });
+    const projectFile = (url: string, fields: Partial<api.ProjectFile>): api.ProjectFile => ({
+      id: url,
+      filename: "outline.md",
+      title: "Outline",
+      bytes: 38,
+      content_type: "text/markdown",
+      created_at: 1000,
+      kind: "artifact",
+      ticket_id: ticket.id,
+      url,
+      in_project: false,
+      folder: null,
+      ...fields,
+    });
+    vi.mocked(api.getProjectFile).mockImplementation(async (url) =>
+      url === savedUrl
+        ? projectFile(url, {
+            filename: "Guide draft",
+            title: "Guide draft",
+            bytes: 0,
+            content_type: "text/uri-list",
+            kind: "link",
+            link_url: "https://docs.google.com/document/d/abc/edit",
+          })
+        : projectFile(url, {}),
+    );
+    vi.mocked(api.listProjectLibrary).mockResolvedValue({ files: [], folders: [] });
+    renderBoard(
+      <ProjectTicketPanel
+        projectName="Shipping"
+        ticketId="ticket"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+    const attachments = await screen.findByRole("region", { name: "Attachments" });
+    const saved = await within(attachments).findByRole("link", { name: /Guide draft/ });
+    expect(saved).toHaveAttribute("href", "https://docs.google.com/document/d/abc/edit");
+    expect(saved).toHaveAttribute("target", "_blank");
+    expect(saved).toHaveAttribute("rel", "noopener noreferrer");
+    expect(saved).toHaveTextContent(/Google Doc · /);
+    const plain = within(attachments).getByRole("link", { name: /status\.example\.com/ });
+    expect(plain).toHaveAttribute("rel", "noopener noreferrer");
+    await within(attachments).findByRole("button", { name: /Outline/ });
+    // Newest first: the saved link, then the plain link, then the file saved first.
+    const rows = within(attachments).getAllByRole("listitem");
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("Guide draft"),
+      expect.stringContaining("status.example.com"),
+      expect.stringContaining("Outline"),
+    ]);
+    expect(screen.queryByRole("region", { name: "Links" })).toBeNull();
+  });
+
   it.each([false, true])(
     "groups and deduplicates attachments without losing activity (links=%s)",
     async (includeLink) => {
@@ -1436,10 +1515,10 @@ describe("Project ticket board", () => {
       );
       expect(screen.queryByRole("region", { name: "Outputs" })).toBeNull();
       if (includeLink) {
-        const links = screen.getByRole("region", { name: "Links" });
+        const links = screen.getByRole("region", { name: "Attachments" });
         expect(within(links).getAllByRole("link")).toHaveLength(1);
         expect(within(links).getByRole("link")).toHaveAttribute("href", linkUrl);
-      } else expect(screen.queryByRole("region", { name: "Links" })).toBeNull();
+      } else expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
       const activity = await screen.findByRole("region", { name: "Ticket activity" });
       expect(within(activity).getAllByRole("link", { name: "org/repo #42" })).toHaveLength(2);
       expect(screen.queryByLabelText("Output URL")).toBeNull();
@@ -1635,7 +1714,7 @@ describe("Project ticket board", () => {
     expect(screen.getByRole("button", { name: "Add labels" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Labels" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Pull requests" })).toBeNull();
-    expect(screen.queryByRole("heading", { name: "Links" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Attachments" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Sessions" })).toBeNull();
     expect(screen.queryByRole("combobox", { name: "Output type" })).toBeNull();
@@ -2419,7 +2498,7 @@ describe("Project ticket board", () => {
         target: { value: "Comment draft" },
       });
       // The side panel keeps one column, however wide it is.
-      expect(await screen.findByRole("region", { name: "Links" })).toBeInTheDocument();
+      expect(await screen.findByRole("region", { name: "Attachments" })).toBeInTheDocument();
       expect(screen.queryByRole("complementary", { name: "Ticket properties" })).toBeNull();
 
       rerender(<ProjectTicketPanel {...props} expanded />);
@@ -2432,7 +2511,7 @@ describe("Project ticket board", () => {
       expect(
         within(properties).getByRole("list", { name: "Involved team members and sessions" }),
       ).toBeInTheDocument();
-      expect(within(properties).getByRole("region", { name: "Links" })).toBeInTheDocument();
+      expect(within(properties).getByRole("region", { name: "Attachments" })).toBeInTheDocument();
       // Reading and replying stay on the left, with their drafts.
       for (const name of ["Description", "Ticket activity"]) {
         expect(screen.getByRole("region", { name })).toBeInTheDocument();

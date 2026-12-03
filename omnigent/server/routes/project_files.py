@@ -14,6 +14,7 @@ import hashlib
 import json
 from dataclasses import asdict
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Form, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,6 +23,7 @@ from omnigent.db.enum_codecs import COMMENT_STATUS
 from omnigent.db.utils import generate_file_id, now_epoch
 from omnigent.entities import Conversation, StoredFile
 from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.entities.project_ticket import external_link_url
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import AuthProvider
@@ -98,6 +100,10 @@ LIBRARY_LIMIT = 1000
 FOLDER_PAGE_SIZE = 500
 # On a folder being renamed into: the folder it's taking over, so a cut-off rename can resume.
 RENAMED_FROM_KEY = "renamed_from"
+# A link to something kept elsewhere, such as a shared doc: a row with no bytes and its address.
+LINK_KIND = "link"
+LINK_URL_KEY = "link_url"
+LINK_CONTENT_TYPE = "text/uri-list"
 
 
 def in_project_files(metadata: dict[str, Any]) -> bool:
@@ -172,6 +178,7 @@ def _describe(project_id: str, stored: StoredFile) -> dict[str, Any]:
         "source_session_id": metadata.get("source_session_id"),
         "demo": bool(metadata.get("demo")),
         "url": project_file_content_path(project_id, stored.id),
+        "link_url": metadata.get(LINK_URL_KEY) if metadata.get("kind") == LINK_KIND else None,
         "revision": metadata.get("revision", 1),
         "updated_at": metadata.get("updated_at", stored.created_at),
         "in_project": in_project,
@@ -192,6 +199,21 @@ class FileChange(BaseModel):
     )
     title: str | None = Field(default=None, max_length=200)
     filename: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class LinkSave(BaseModel):
+    """A link to keep with the project, or a new address for one saved earlier."""
+
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(min_length=1, max_length=2048, description="An HTTP or HTTPS address.")
+    title: str | None = Field(default=None, max_length=200)
+    ticket_id: str | None = Field(default=None, description="The ticket it was made for.")
+    folder: str | None = Field(
+        default=None, max_length=700, description='Folder to keep it in; "" is the top level.'
+    )
+    replace_id: str | None = Field(
+        default=None, description="A link saved earlier, to point at this address instead."
+    )
 
 
 class FolderCreate(BaseModel):
@@ -453,13 +475,75 @@ def create_project_files_router(
             await asyncio.to_thread(artifact_store.delete, old_key)
         return updated
 
+    @router.post("/links", status_code=201)
+    async def save_project_link(
+        request: Request, response: Response, project_id: str, body: LinkSave
+    ) -> dict[str, Any]:
+        """Keep a link to something made elsewhere, such as a shared doc, as a project file.
+
+        With a ticket and no folder it stays on the ticket; otherwise it goes in Files.
+        """
+        project = await require_project(request, project_id)
+        try:
+            url = external_link_url(body.url)
+        except ValueError as exc:
+            raise OmnigentError(str(exc).capitalize(), code=ErrorCode.INVALID_INPUT) from exc
+        title = (body.title or "").strip()[:200]
+        if body.replace_id:
+            existing = await project_file(project, _hex(body.replace_id, "File"))
+            metadata = dict(existing.source_metadata or {})
+            if metadata.get("kind") != LINK_KIND:
+                raise OmnigentError(
+                    "Only a saved link can get a new address", code=ErrorCode.INVALID_INPUT
+                )
+            refuse_agent_on_person_file(request, metadata)
+            metadata[LINK_URL_KEY] = url
+            if title:
+                metadata["title"] = title
+            metadata["revision"] = int(metadata.get("revision", 1)) + 1
+            metadata["updated_at"] = now_epoch()
+            updated = await asyncio.to_thread(
+                file_store.update_metadata, existing.id, source_metadata=metadata
+            )
+            if updated is None:
+                raise OmnigentError("File not found", code=ErrorCode.NOT_FOUND)
+            response.status_code = 200
+            return _describe(project, updated)
+        metadata: dict[str, Any] = {
+            PROJECT_METADATA_KEY: project,
+            "kind": LINK_KIND,
+            LINK_URL_KEY: url,
+        }
+        if title:
+            metadata["title"] = title
+        if body.ticket_id:
+            metadata["ticket_id"] = _hex(body.ticket_id, "Ticket")
+        source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+        if source:
+            metadata["source_session_id"] = _hex(source, "Session")
+        filename = title or urlsplit(url).hostname or "Link"
+        if body.folder is not None or not body.ticket_id:
+            rows = await library(project)
+            path = _canonical(folder_path(body.folder or ""), folders_of(rows))
+            metadata[LIBRARY_KEY] = True
+            metadata[FOLDER_KEY] = path
+            filename = _unique_filename(filename, taken_names(rows, path))
+        stored = await asyncio.to_thread(
+            file_store.create,
+            filename=filename,
+            bytes=0,
+            content_type=LINK_CONTENT_TYPE,
+            source_metadata=metadata,
+        )
+        return _describe(project, stored)
+
     @router.get("")
     async def list_project_files(
         request: Request,
         project_id: str,
         since: float | None = None,
         ticket_id: str | None = None,
-        kind: Literal["artifact", "demo", "ticket_attachment"] | None = None,
+        kind: Literal["artifact", "link", "demo", "ticket_attachment"] | None = None,
         scope: Literal["project", "ticket"] | None = None,
         folder: str | None = None,
     ) -> dict[str, Any]:
@@ -704,12 +788,24 @@ def create_project_files_router(
     async def project_file_content(request: Request, project_id: str, file_id: str) -> Response:
         project = await require_project(request, project_id)
         stored = await project_file(project, file_id)
-        # A replaced artifact keeps its URL, so caches revalidate against its blob.
-        etag = f'"{stored.blob_key or stored.id}"'
+        metadata = stored.source_metadata or {}
+        link = metadata.get("kind") == LINK_KIND
+        # A replaced artifact keeps its URL, so caches revalidate against its blob, or for a
+        # link, its revision.
+        etag = (
+            f'"{stored.id}.{metadata.get("revision", 1)}"'
+            if link
+            else f'"{stored.blob_key or stored.id}"'
+        )
         if request.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers={"ETag": etag})
-        content = await asyncio.to_thread(artifact_store.get, stored.blob_key or stored.id)
-        media_type = stored.content_type or "application/octet-stream"
+        if link:
+            # A link keeps no bytes here, so its content is its address as plain text.
+            content = f"{metadata.get(LINK_URL_KEY, '')}\n".encode()
+            media_type = "text/plain"
+        else:
+            content = await asyncio.to_thread(artifact_store.get, stored.blob_key or stored.id)
+            media_type = stored.content_type or "application/octet-stream"
         if media_type in _TEXT_TYPES:
             media_type = "text/plain"
         disposition = "inline" if media_type in _INLINE_TYPES else "attachment"
@@ -735,6 +831,8 @@ def create_project_files_router(
         await asyncio.to_thread(file_store.delete, stored.id)
         if comment_store is not None:
             await asyncio.to_thread(comment_store.remove_conversation, stored.id)
+        if (stored.source_metadata or {}).get("kind") == LINK_KIND:
+            return Response(status_code=204)
         blob_key = stored.blob_key or stored.id
         if await asyncio.to_thread(file_store.is_blob_key_orphaned, blob_key):
             await asyncio.to_thread(artifact_store.delete, blob_key)

@@ -111,6 +111,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_project_working_state_propose",
         "sys_project_working_state_resolve",
         "sys_project_artifact_save",
+        "sys_project_link_save",
         "sys_project_artifact_list",
         "sys_project_file_view",
         "sys_project_file_comments",

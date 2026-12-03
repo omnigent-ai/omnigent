@@ -696,9 +696,12 @@ export interface ProjectFile {
   bytes: number;
   content_type: string | null;
   created_at: number;
-  kind: "artifact" | "ticket_attachment";
+  /** `link` is a saved link to something kept elsewhere, such as a shared doc. */
+  kind: "artifact" | "link" | "ticket_attachment";
   ticket_id: string | null;
   url: string;
+  /** A saved link's address; null for files, absent on older servers. */
+  link_url?: string | null;
   /** Unix seconds of the last change; absent on older servers. */
   updated_at?: number;
   /** In the project's Files rather than only on its ticket; absent on older servers. */
@@ -745,6 +748,14 @@ export async function uploadProjectFile(
   });
   if (!response.ok) throw await apiErrorFromResponse(response);
   return (await response.json()) as ProjectFile;
+}
+
+/** Save a link to something kept elsewhere into a folder of the project's Files. */
+export function saveProjectLink(
+  projectId: string,
+  link: { url: string; title?: string; folder?: string; ticket_id?: string },
+): Promise<ProjectFile> {
+  return sendJson(projectFilesPath(projectId, "/links"), "POST", link);
 }
 
 /** Move, rename or retitle a file; `in_project: false` returns a ticket's file to its ticket. */

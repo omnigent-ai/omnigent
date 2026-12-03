@@ -23,6 +23,7 @@ vi.mock("@/lib/projectTicketsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof api>()),
   listProjectLibrary: vi.fn(),
   createProjectFolder: vi.fn(async (_projectId: string, path: string) => path),
+  saveProjectLink: vi.fn(),
   updateProjectFile: vi.fn(),
   uploadProjectFile: vi.fn(),
 }));
@@ -159,7 +160,8 @@ describe("ProjectFilesView", () => {
   it("creates a folder inside the open one", async () => {
     const user = userEvent.setup();
     renderView("/projects/Launch?tab=files&folder=design");
-    await user.click(await screen.findByRole("button", { name: "New folder" }));
+    await user.click(await screen.findByRole("button", { name: "New" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Folder…" }));
     await user.type(screen.getByRole("textbox", { name: "Name" }), "specs");
     await user.click(screen.getByRole("button", { name: "Create" }));
     await waitFor(() => expect(api.createProjectFolder).toHaveBeenCalledWith("p", "design/specs"));
@@ -176,6 +178,53 @@ describe("ProjectFilesView", () => {
     await waitFor(() =>
       expect(api.updateProjectFile).toHaveBeenCalledWith("p", "notes", {
         folder: "design/research",
+      }),
+    );
+  });
+
+  it("opens a saved link in a new tab and offers no download", async () => {
+    vi.mocked(api.listProjectLibrary).mockResolvedValue({
+      files: [
+        file("guide", "", {
+          kind: "link",
+          title: "Onboarding guide",
+          bytes: 0,
+          content_type: "text/uri-list",
+          link_url: "https://docs.google.com/document/d/abc/edit",
+        }),
+        // A link whose address isn't a web link never renders as one.
+        file("unsafe", "", { kind: "link", title: "Unsafe", link_url: "javascript:alert(1)" }),
+      ],
+      folders: [],
+    });
+    renderView();
+    const link = await screen.findByRole("link", { name: /Onboarding guide/ });
+    expect(link).toHaveAttribute("href", "https://docs.google.com/document/d/abc/edit");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(within(link).getByText("Google Doc")).toBeInTheDocument();
+    expect(within(link).queryByText(/\bB$/)).toBeNull();
+    expect(screen.queryByRole("link", { name: /Unsafe/ })).toBeNull();
+  });
+
+  it("adds a link to the open folder", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.saveProjectLink).mockResolvedValue(file("guide", "design", { kind: "link" }));
+    renderView("/projects/Launch?tab=files&folder=design");
+    await user.click(await screen.findByRole("button", { name: "New" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Link…" }));
+    const add = screen.getByRole("button", { name: "Add link" });
+    await user.type(screen.getByRole("textbox", { name: "Link" }), "javascript:alert(1)");
+    expect(add).toBeDisabled();
+    await user.clear(screen.getByRole("textbox", { name: "Link" }));
+    await user.type(screen.getByRole("textbox", { name: "Link" }), "https://wiki.example.com/x");
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "Runbook");
+    await user.click(add);
+    await waitFor(() =>
+      expect(api.saveProjectLink).toHaveBeenCalledWith("p", {
+        url: "https://wiki.example.com/x",
+        title: "Runbook",
+        folder: "design",
       }),
     );
   });

@@ -2,11 +2,14 @@ import { useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeftIcon,
+  ChevronDownIcon,
   ChevronRightIcon,
+  ExternalLinkIcon,
   FolderIcon,
   FolderOpenIcon,
   FolderPlusIcon,
   HouseIcon,
+  LinkIcon,
   MoreHorizontalIcon,
   TicketIcon,
   UploadIcon,
@@ -38,6 +41,7 @@ import {
   listProjectLibrary,
   openProjectFile,
   renameProjectFolder,
+  saveProjectLink,
   updateProjectFile,
   uploadProjectFile,
   type ProjectFile,
@@ -46,6 +50,7 @@ import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { formatBytes } from "@/shell/fileStatusUtils";
 import { WorkspaceFileIcon } from "@/shell/WorkspaceFileIcon";
+import { externalUrl, linkLabel } from "./externalLinks";
 import { FileUploadTime } from "./ProjectFiles";
 import { isHtmlProjectFile, useProjectHomeSetting } from "./projectHomeFile";
 import { PROJECT_FOLDER_PARAM, ticketPanelSearch } from "./projectHomeNavigation";
@@ -159,15 +164,24 @@ export function ProjectFilesView({
           ) : null}
           <Breadcrumbs projectName={projectName} folder={folder} onOpen={openFolder} />
           <div className="ml-auto flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setDialog({ kind: "new-folder" })}
-              title="New folder"
-            >
-              <FolderPlusIcon />
-              <span className="max-sm:sr-only">New folder</span>
-            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="outline" size="sm">
+                  New
+                  <ChevronDownIcon aria-hidden />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={() => setDialog({ kind: "new-folder" })}>
+                  <FolderPlusIcon aria-hidden />
+                  Folder…
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setDialog({ kind: "new-link" })}>
+                  <LinkIcon aria-hidden />
+                  Link…
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
             <Button size="sm" loading={uploading} onClick={() => upload.current?.click()}>
               <UploadIcon />
               Upload
@@ -196,8 +210,8 @@ export function ProjectFilesView({
         ) : subfolders.length === 0 && files.length === 0 ? (
           <p className="px-4 py-8 text-center text-sm text-muted-foreground">
             {folder
-              ? "This folder is empty. Upload a file, or move one here."
-              : "No files yet. Upload a design doc or plan, or ask an agent to save one here. Screenshots and logs saved for a ticket stay on that ticket."}
+              ? "This folder is empty. Upload a file, add a link, or move one here."
+              : "No files yet. Upload a design doc or plan, add a link to one kept elsewhere, or ask an agent to save one here. Screenshots and logs saved for a ticket stay on that ticket."}
           </p>
         ) : (
           <ul className="divide-y divide-border/60">
@@ -414,46 +428,51 @@ function FileRow({
   const [search] = useSearchParams();
   const name = file.title || file.filename;
   const updated = file.updated_at ?? file.created_at;
+  const link = file.kind === "link" ? externalUrl(file.link_url) : null;
   return (
     <li className="flex items-center gap-3 px-4 py-2" data-testid="project-file-row">
-      <button
-        type="button"
-        title={name}
-        onClick={() =>
-          void openProjectFile(file.url, file.filename).catch((error: unknown) =>
-            showToast(errorText(error, "Couldn't open the file")),
-          )
-        }
-        className="flex min-w-0 flex-1 items-center gap-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        <WorkspaceFileIcon path={file.filename} mimeType={file.content_type} className="size-4" />
-        <span className="min-w-0 flex-1">
-          <span className="flex min-w-0 items-center gap-2">
-            <span className="truncate text-sm font-medium hover:underline">{name}</span>
-            {isHome && (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                <HouseIcon aria-hidden className="size-3" />
-                Home page
+      {link ? (
+        <LinkRowTarget url={link} name={name} updated={updated} compact={compact} />
+      ) : (
+        <button
+          type="button"
+          title={name}
+          onClick={() =>
+            void openProjectFile(file.url, file.filename).catch((error: unknown) =>
+              showToast(errorText(error, "Couldn't open the file")),
+            )
+          }
+          className="flex min-w-0 flex-1 items-center gap-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <WorkspaceFileIcon path={file.filename} mimeType={file.content_type} className="size-4" />
+          <span className="min-w-0 flex-1">
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-sm font-medium hover:underline">{name}</span>
+              {isHome && (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                  <HouseIcon aria-hidden className="size-3" />
+                  Home page
+                </span>
+              )}
+            </span>
+            {compact && (
+              <span className="block text-xs text-muted-foreground">
+                {formatBytes(file.bytes)} · <FileUploadTime createdAt={updated} />
               </span>
             )}
           </span>
-          {compact && (
-            <span className="block text-xs text-muted-foreground">
-              {formatBytes(file.bytes)} · <FileUploadTime createdAt={updated} />
-            </span>
+          {!compact && (
+            <>
+              <span className="w-28 shrink-0 text-right text-xs text-muted-foreground">
+                <FileUploadTime createdAt={updated} />
+              </span>
+              <span className="w-16 shrink-0 text-right text-xs text-muted-foreground tabular-nums">
+                {formatBytes(file.bytes)}
+              </span>
+            </>
           )}
-        </span>
-        {!compact && (
-          <>
-            <span className="w-28 shrink-0 text-right text-xs text-muted-foreground">
-              <FileUploadTime createdAt={updated} />
-            </span>
-            <span className="w-16 shrink-0 text-right text-xs text-muted-foreground tabular-nums">
-              {formatBytes(file.bytes)}
-            </span>
-          </>
-        )}
-      </button>
+        </button>
+      )}
       {/* A fixed slot keeps the time and size columns aligned whether or not it's linked. */}
       <span className="flex w-6 shrink-0 justify-center">
         {file.ticket_id && (
@@ -487,8 +506,58 @@ function FileRow({
   );
 }
 
+/** A saved link's row: its name and kind, opening the address in a new tab. */
+function LinkRowTarget({
+  url,
+  name,
+  updated,
+  compact,
+}: {
+  url: URL;
+  name: string;
+  updated: number;
+  compact: boolean;
+}) {
+  const kind = linkLabel(url);
+  return (
+    <a
+      href={url.href}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={url.href}
+      className="flex min-w-0 flex-1 items-center gap-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <LinkIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+      <span className="min-w-0 flex-1">
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate text-sm font-medium hover:underline">{name}</span>
+          {!compact && (
+            <span className="max-w-60 shrink-0 truncate text-xs text-muted-foreground">{kind}</span>
+          )}
+          <ExternalLinkIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+        </span>
+        {compact && (
+          <span className="block truncate text-xs text-muted-foreground">
+            {kind} · <FileUploadTime createdAt={updated} />
+          </span>
+        )}
+      </span>
+      {!compact && (
+        <>
+          <span className="w-28 shrink-0 text-right text-xs text-muted-foreground">
+            <FileUploadTime createdAt={updated} />
+          </span>
+          {/* Links have no size; the empty slot keeps the columns aligned with files. */}
+          <span className="w-16 shrink-0" />
+        </>
+      )}
+    </a>
+  );
+}
+
 type FilesDialog =
   | { kind: "new-folder" }
+  | { kind: "new-link" }
   | { kind: "rename-folder"; path: string }
   | { kind: "delete-folder"; path: string }
   | { kind: "rename-file"; file: ProjectFile }
@@ -532,6 +601,19 @@ function FilesDialogs({
           }}
         />
       );
+    case "new-link":
+      return (
+        <LinkDialog
+          description={
+            folder ? `Saved in ${folderName(folder)}.` : `Saved at the top of ${projectName}.`
+          }
+          onCancel={onCancel}
+          onSubmit={async (url, title) => {
+            await saveProjectLink(projectId, { url, title: title || undefined, folder });
+            onDone();
+          }}
+        />
+      );
     case "rename-folder":
       return (
         <NameDialog
@@ -564,7 +646,7 @@ function FilesDialogs({
     case "rename-file":
       return (
         <NameDialog
-          title="Rename file"
+          title={dialog.file.kind === "link" ? "Rename link" : "Rename file"}
           confirm="Save"
           initial={dialog.file.title || dialog.file.filename}
           onCancel={onCancel}
@@ -688,6 +770,77 @@ function NameDialog({
             </Button>
             <Button type="submit" loading={busy} disabled={!name.trim()}>
               {confirm}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Add a link to something kept elsewhere, such as a shared doc, with an optional name. */
+function LinkDialog({
+  description,
+  onSubmit,
+  onCancel,
+}: {
+  description: string;
+  onSubmit: (url: string, title: string) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [address, setAddress] = useState("");
+  const [name, setName] = useState("");
+  const valid = externalUrl(address.trim()) !== null;
+  const { busy, error, run } = useSubmit(
+    () => onSubmit(address.trim(), name.trim()),
+    "Couldn't add that link",
+  );
+  return (
+    <Dialog open onOpenChange={(open) => !open && onCancel()}>
+      <DialogContent className="sm:max-w-md">
+        <form
+          className="contents"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (valid) void run();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Add a link</DialogTitle>
+            <DialogDescription>{description}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <Input
+              autoFocus
+              aria-label="Link"
+              type="url"
+              inputMode="url"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="https://…"
+              value={address}
+              maxLength={2048}
+              onChange={(event) => setAddress(event.target.value)}
+            />
+            <Input
+              aria-label="Name"
+              placeholder="Name (optional)"
+              value={name}
+              maxLength={200}
+              onChange={(event) => setName(event.target.value)}
+            />
+          </div>
+          {error && (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onCancel}>
+              Cancel
+            </Button>
+            <Button type="submit" loading={busy} disabled={!valid}>
+              Add link
             </Button>
           </DialogFooter>
         </form>

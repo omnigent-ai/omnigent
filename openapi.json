@@ -5315,6 +5315,73 @@
         "title": "LinkRelatedTicket",
         "type": "object"
       },
+      "LinkSave": {
+        "additionalProperties": false,
+        "description": "A link to keep with the project, or a new address for one saved earlier.",
+        "properties": {
+          "folder": {
+            "anyOf": [
+              {
+                "maxLength": 700,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Folder to keep it in; \"\" is the top level.",
+            "title": "Folder"
+          },
+          "replace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A link saved earlier, to point at this address instead.",
+            "title": "Replace Id"
+          },
+          "ticket_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ticket it was made for.",
+            "title": "Ticket Id"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "url": {
+            "description": "An HTTP or HTTPS address.",
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "LinkSave",
+        "type": "object"
+      },
       "LinkTicketSession": {
         "additionalProperties": false,
         "properties": {
@@ -26027,6 +26094,7 @@
                 {
                   "enum": [
                     "artifact",
+                    "link",
                     "demo",
                     "ticket_attachment"
                   ],
@@ -26305,6 +26373,61 @@
           }
         },
         "summary": "Create Project Folder",
+        "tags": [
+          "project files"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/files/links": {
+      "post": {
+        "description": "Keep a link to something made elsewhere, such as a shared doc, as a project file.\n\nWith a ticket and no folder it stays on the ticket; otherwise it goes in Files.",
+        "operationId": "save_project_link_v1_projects__project_id__files_links_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkSave"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Save Project Link V1 Projects  Project Id  Files Links Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Project Link",
         "tags": [
           "project files"
         ]

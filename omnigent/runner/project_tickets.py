@@ -187,6 +187,8 @@ async def execute_ticket_tool(
             return await _save_artifact(
                 body, ticket_id, project_id, workspace, request, client, source_id
             )
+        if name == "sys_project_link_save":
+            return await _save_link(body, ticket_id, project_id, request)
         if name == "sys_project_file_comments":
             return await _file_comments(body, project_id, request)
         if name == "sys_project_file_view":
@@ -894,6 +896,29 @@ async def _save_artifact(
     # A replace updates the file the ticket already links; comment only when asked.
     if ticket_id is not None and (not body.get("replace_id") or body.get("comment")):
         text = body.get("comment") or f"Attached `{artifact['title']}`."
+        result["comment"] = await request(
+            "POST",
+            f"/v1/projects/{project_id}/tickets/{ticket_id}/comments",
+            json={"text": text, "outputs": [{"type": "artifact", "url": artifact["url"]}]},
+        )
+    return json.dumps(result, ensure_ascii=False)
+
+
+async def _save_link(
+    body: dict[str, Any],
+    ticket_id: str | None,
+    project_id: str,
+    request: Callable[..., Awaitable[dict[str, Any]]],
+) -> str:
+    """Save a link to something kept elsewhere as a project artifact, then attach it."""
+    comment = body.pop("comment", None)
+    if ticket_id is not None:
+        body["ticket_id"] = ticket_id
+    artifact = await request("POST", f"/v1/projects/{project_id}/files/links", json=body)
+    result: dict[str, Any] = {"artifact": artifact}
+    # A new address for a saved link shows on the ticket already; comment only when asked.
+    if ticket_id is not None and (not body.get("replace_id") or comment):
+        text = comment or f"Attached `{artifact['title']}`."
         result["comment"] = await request(
             "POST",
             f"/v1/projects/{project_id}/tickets/{ticket_id}/comments",

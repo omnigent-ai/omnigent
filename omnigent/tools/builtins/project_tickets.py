@@ -416,6 +416,8 @@ class SysTicketCommentTool(_TicketTool):
     help_text = (
         "Append a comment or execution summary, optionally with outputs such as "
         "{type: pull_request, url: ...} or a project file as {type: artifact, url: ...}. "
+        "To attach a doc, page or app you made elsewhere, save it with "
+        "sys_project_link_save instead, so it has a title and can be kept in Files. "
         "When progress changes the ticket's stage, use "
         "sys_ticket_update with stage_id and comment together instead. "
         "Worker comments default to terse agent notes that the board folds away; the "
@@ -531,10 +533,10 @@ class ListProjectArtifacts(BaseModel):
         default=None, description="Only files saved at or after this Unix time."
     )
     ticket_id: str | None = Field(default=None, description="Only files attached to this ticket.")
-    kind: Literal["artifact", "demo", "ticket_attachment"] | None = Field(
+    kind: Literal["artifact", "link", "demo", "ticket_attachment"] | None = Field(
         default=None,
-        description="artifact: saved files; demo: demo videos; ticket_attachment: images "
-        "pasted into tickets.",
+        description="artifact: saved files; link: saved links to things kept elsewhere; "
+        "demo: demo videos; ticket_attachment: images pasted into tickets.",
     )
     scope: Literal["project", "ticket"] | None = Field(
         default=None,
@@ -555,8 +557,9 @@ class SysProjectArtifactListTool(_TicketTool):
         "List this project's files, newest first, optionally only those saved since a time, "
         "attached to one ticket, or of one kind (demo for demo videos). Each row has its id, "
         "title, kind, whether it's a demo, ticket_id, size, created_at, url, in_project and "
-        "folder. scope=project lists the project's Files and returns its folders; reuse an "
-        "existing folder's name rather than adding a near-duplicate."
+        "folder; a saved link also has its address as link_url. scope=project lists the "
+        "project's Files and returns its folders; reuse an existing folder's name rather than "
+        "adding a near-duplicate."
     )
     arguments = ListProjectArtifacts
 
@@ -875,6 +878,57 @@ class SysProjectArtifactSaveTool(_TicketTool):
         "external services or reporting local-only paths."
     )
     arguments = SaveProjectArtifact
+
+
+class SaveProjectLink(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(
+        min_length=1,
+        max_length=2048,
+        description="The HTTP or HTTPS address, e.g. a doc, wiki page, dashboard or app.",
+    )
+    title: str | None = Field(
+        default=None,
+        max_length=200,
+        description="What it is, e.g. 'Onboarding guide draft'. Defaults to the site's name.",
+    )
+    ticket_id: str | None = Field(
+        default=None,
+        description="Ticket to attach it to, by ID or number such as T-412, with a comment "
+        "carrying the link.",
+    )
+    comment: str | None = Field(
+        default=None,
+        max_length=2000,
+        description="Comment posted with the link when ticket_id is set.",
+    )
+    folder: str | None = Field(
+        default=None,
+        max_length=700,
+        description=(
+            "Put it in the project's Files under this folder, or '' for the top level. With "
+            "ticket_id and no folder, the link shows only on that ticket."
+        ),
+    )
+    replace_id: str | None = Field(
+        default=None,
+        description=(
+            "ID of a link you saved earlier, to point it at a new address (and title) in "
+            "place instead of saving a second one."
+        ),
+    )
+
+
+class SysProjectLinkSaveTool(_TicketTool):
+    tool_name = "sys_project_link_save"
+    help_text = (
+        "Save a link to something you made outside this project, such as a Google Doc, a "
+        "wiki page, a dashboard or a hosted app, as a project artifact with a title. With "
+        "ticket_id it's kept on that ticket, and a ticket comment carries it. Give folder to "
+        "also keep it in the project's Files; a link saved with no ticket goes there too. "
+        "Only HTTP and HTTPS links are accepted. Returns the artifact's id, url and link_url."
+    )
+    arguments = SaveProjectLink
 
 
 class ViewProjectFile(BaseModel):
@@ -1215,6 +1269,7 @@ TICKET_TOOL_CLASSES = (
     SysProjectWorkingStateProposeTool,
     SysProjectWorkingStateResolveTool,
     SysProjectArtifactSaveTool,
+    SysProjectLinkSaveTool,
     SysProjectArtifactListTool,
     SysProjectFileViewTool,
     SysProjectFileCommentsTool,

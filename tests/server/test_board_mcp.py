@@ -62,6 +62,8 @@ async def test_board_writes_as_the_session_only_with_its_runner_token(multi_user
     names = {tool["name"] for tool in listed["result"]["tools"]}
     assert {"sys_ticket_create", "sys_ticket_comment", "sys_project_identity_session"} <= names
     assert "sys_project_artifact_save" not in names
+    # Saving a link reads no local file, so the board serves it too.
+    assert "sys_project_link_save" in names
 
     called = (
         await client.post(

@@ -68,6 +68,8 @@ PROJECT_TICKET_WORK_INSTRUCTION = (
     "as the deliverable. Do not publish work to external services such as Google Docs, Slack, "
     "Jira or gists unless the user explicitly asks; when they do, keep the project artifact "
     "as the source and share only with the people they name. "
+    "To attach something kept in another system, such as a doc, wiki page or app, save its "
+    "link with sys_project_link_save and the ticket_id. "
     "To see a screenshot or file linked from a ticket, such as a "
     "/v1/projects/<project>/ticket-attachments/<id>/content image in its description, open it "
     "with sys_project_file_view; fetching that path over HTTP has no credentials. "
