@@ -80,6 +80,8 @@ export interface CommentsPanelProps {
   now?: Date;
   /** Closes the panel. Shown in its header on small screens, where the toolbar toggle is out of reach. */
   onClose?: () => void;
+  /** Extra classes for the panel's root, for a caller that sizes it differently. */
+  className?: string;
 }
 
 type Tab = "open" | "addressed";
@@ -104,6 +106,7 @@ export function CommentsPanel({
   onCopyCommentLink,
   now,
   onClose,
+  className,
 }: CommentsPanelProps) {
   const currentTime = now ?? new Date();
   const [body, setBody] = useState("");
@@ -225,7 +228,10 @@ export function CommentsPanel({
       ref={containerRef}
       data-testid="comments-panel"
       style={isDesktop && width != null ? { width } : undefined}
-      className="relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l"
+      className={cn(
+        "relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l",
+        className,
+      )}
     >
       {/* Resize handle — desktop only (mobile stacks the panel full-width below) */}
       {isDesktop && (

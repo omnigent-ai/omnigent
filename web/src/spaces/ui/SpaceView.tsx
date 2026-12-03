@@ -266,7 +266,14 @@ export function SpaceView({
             />
           )}
         </div>
-        {comments.open && <CommentsPanel {...comments.panel} onClose={closeComments} />}
+        {comments.open && (
+          <CommentsPanel
+            {...comments.panel}
+            onClose={closeComments}
+            // Short screens keep part of the space: the panel takes at most 40% of the height.
+            className="max-md:h-[min(16rem,40dvh)]"
+          />
+        )}
       </div>
     </div>
   );

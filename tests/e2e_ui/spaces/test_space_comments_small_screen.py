@@ -33,6 +33,11 @@ _LANDSCAPE_1024 = pytest.mark.browser_context_args(
     is_mobile=False,
     has_touch=True,
 )
+_SHORT_LANDSCAPE_568 = pytest.mark.browser_context_args(
+    viewport={"width": 568, "height": 320},
+    is_mobile=True,
+    has_touch=True,
+)
 _TABLET_768 = pytest.mark.browser_context_args(
     viewport={"width": 768, "height": 1024},
     is_mobile=False,
@@ -101,14 +106,14 @@ def _box(locator: Locator) -> dict[str, float]:
     return box
 
 
-def _assert_space_usable(page: Page, frame: Locator) -> None:
+def _assert_space_usable(page: Page, frame: Locator, min_height: float) -> None:
     viewport = page.viewport_size
     assert viewport is not None
     box = _box(frame)
     assert box["width"] >= 0.9 * viewport["width"], (
         f"the space frame is {box['width']:.0f}px wide in a {viewport['width']}px viewport"
     )
-    assert box["height"] >= 240, f"the space frame is only {box['height']:.0f}px tall"
+    assert box["height"] >= min_height, f"the space frame is only {box['height']:.0f}px tall"
 
 
 def _assert_panel_stacked_below_space(page: Page, frame: Locator) -> None:
@@ -126,15 +131,15 @@ def _assert_panel_stacked_below_space(page: Page, frame: Locator) -> None:
     )
 
 
-def _check_space_and_comments(page: Page, base: str) -> None:
+def _check_space_and_comments(page: Page, base: str, min_frame_height: float = 240) -> None:
     frame = _open_space(page, base)
     comments_button = page.get_by_role("button", name=_COMMENTS_BUTTON)
-    _assert_space_usable(page, frame)
+    _assert_space_usable(page, frame, min_frame_height)
     before_height = _box(frame)["height"]
 
     comments_button.click()
     expect(page.locator(_PANEL)).to_be_visible(timeout=_UI_MS)
-    _assert_space_usable(page, frame)
+    _assert_space_usable(page, frame, min_frame_height)
     _assert_panel_stacked_below_space(page, frame)
     assert _box(frame)["height"] < before_height, "opening comments should take space height"
 
@@ -163,3 +168,10 @@ def test_space_keeps_usable_width_beside_comments_in_landscape(
     page: Page, spaces_server: str
 ) -> None:
     _check_space_and_comments(page, spaces_server)
+
+
+@_SHORT_LANDSCAPE_568
+def test_space_keeps_usable_frame_beside_comments_in_short_landscape(
+    page: Page, spaces_server: str
+) -> None:
+    _check_space_and_comments(page, spaces_server, min_frame_height=100)
