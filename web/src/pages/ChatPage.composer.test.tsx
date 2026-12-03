@@ -2986,7 +2986,7 @@ describe("Composer slash-command submit routing", () => {
     },
   );
 
-  it("prefers a multi-word skill over a built-in matching only its first word", () => {
+  it("prefers a multi-word skill over a built-in matching only its first word", async () => {
     const name = "Help Desk";
     setComposerState({
       conversationId: "conv_test",
@@ -2994,12 +2994,75 @@ describe("Composer slash-command submit routing", () => {
     });
     const onSend = vi.fn();
     const onSendSlashCommand = vi.fn();
-    render(<Composer {...composerProps({ onSend, onSendSlashCommand })} />);
+    const { unmount } = render(<Composer {...composerProps({ onSend, onSendSlashCommand })} />);
     const ta = textarea();
     fireEvent.change(ta, { target: { value: `/${name} summarize` } });
     fireEvent.keyDown(ta, { key: "Enter" });
     expect(onSendSlashCommand).toHaveBeenCalledExactlyOnceWith(name, "summarize");
     expect(onSend).not.toHaveBeenCalled();
+    unmount();
+
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    onTestFinished(() => {
+      cleanup();
+      clearSessionDrafts();
+      resetCodeMirrorComposerLoadForTests();
+    });
+    clearSessionDrafts();
+    const setModel = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({
+      setModel,
+      llmModel: null,
+      sessionModelOverride: null,
+      pendingModelChange: null,
+    });
+    setComposerState({
+      conversationId: "conv_model_skill",
+      sessionHarness: "claude-sdk",
+      skills: [{ name: "model one", description: "Custom model command" }],
+    });
+    onSendSlashCommand.mockClear();
+    const view = renderComposerWith(
+      composerProps({
+        onSend,
+        onSendSlashCommand,
+        showModels: true,
+        modelPickerKind: "configured",
+        codexModelOptions: [{ id: "one" }],
+      }),
+      codeMirrorServerInfo,
+    );
+    const editor = await editorReady();
+    act(() => {
+      composerTargetOf(editor)!.focus();
+      insertComposerText(composerTargetOf(editor)!, "/model one");
+    });
+    expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSendSlashCommand).toHaveBeenCalledExactlyOnceWith("model one", "");
+    expect(setModel).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+
+    view.unmount();
+    renderComposerWith(
+      composerProps({
+        onSend,
+        showModels: true,
+        modelPickerKind: "configured",
+        codexModelOptions: [{ id: "one" }],
+      }),
+      codeMirrorServerInfo,
+    );
+    const withoutSkillDispatch = await editorReady();
+    act(() => {
+      composerTargetOf(withoutSkillDispatch)!.focus();
+      insertComposerText(composerTargetOf(withoutSkillDispatch)!, "/model one");
+    });
+    expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+    fireEvent.keyDown(withoutSkillDispatch, { key: "Enter" });
+    await waitFor(() =>
+      expect(setModel).toHaveBeenCalledWith("one", { expectConfirmation: false }),
+    );
   });
 
   it("routes a known skill whose args carry slashes (paths, URLs)", () => {
@@ -11517,6 +11580,9 @@ describe("Composer with the CodeMirror release flag on", () => {
       "reports a rejected inline model change only in its originating session (switch: %s)",
       async (switchSession) => {
         let reject!: (error: Error) => void;
+        onTestFinished(async () => {
+          if (reject) await act(async () => reject(new Error("Test cleanup")));
+        });
         const setModel = vi
           .fn()
           .mockImplementationOnce(
@@ -11527,7 +11593,7 @@ describe("Composer with the CodeMirror release flag on", () => {
           )
           .mockResolvedValue(undefined);
         useChatStore.setState({ setModel, costControlModeOverride: "on" });
-        const { editor } = await modelComposer({ costRoutingEligible: true });
+        const { editor, props } = await modelComposer({ costRoutingEligible: true });
         type(editor, "/model one");
         fireEvent.keyDown(editor, { key: "Enter" });
         expect(setModel).toHaveBeenCalledOnce();
@@ -11536,10 +11602,28 @@ describe("Composer with the CodeMirror release flag on", () => {
           "aria-disabled",
           "true",
         );
+        const pendingMenu = screen.getByTestId("slash-argument-menu");
+        expect(within(pendingMenu).getByRole("status")).toHaveTextContent("Changing model…");
+        expect(pendingMenu).not.toHaveTextContent("uses “one” as typed");
+        fireEvent.keyDown(editor, { key: "Enter" });
+        fireEvent.submit(editor.closest("form")!);
+        expect(setModel).toHaveBeenCalledOnce();
+        expect(composerTargetOf(editor)!.value).toBe("/model one");
         if (switchSession) {
           act(() => useChatStore.setState({ conversationId: "another-session" }));
           await waitFor(() => expect(composerTargetOf(editor)!.value).toBe(""));
+          type(editor, "Another message");
+          fireEvent.keyDown(editor, { key: "Enter" });
+          expect(props.onSend).toHaveBeenCalledWith("Another message", undefined);
           type(editor, "Another draft");
+          act(() => useChatStore.setState({ conversationId: "model-session" }));
+          await waitFor(() => expect(composerTargetOf(editor)!.value).toBe("/model one"));
+          fireEvent.keyDown(editor, { key: "Enter" });
+          fireEvent.submit(editor.closest("form")!);
+          expect(setModel).toHaveBeenCalledOnce();
+          expect(composerTargetOf(editor)!.value).toBe("/model one");
+          act(() => useChatStore.setState({ conversationId: "another-session" }));
+          await waitFor(() => expect(composerTargetOf(editor)!.value).toBe("Another draft"));
         }
         await act(async () => reject(new Error("Model refused")));
         expect(useChatStore.getState().setCostControlMode).not.toHaveBeenCalled();
@@ -11568,8 +11652,50 @@ describe("Composer with the CodeMirror release flag on", () => {
         await waitFor(() => expect(composerTargetOf(editor)!.value).toBe(""));
       },
     );
+    it("keeps an inline model change single-flight after a composer remount", async () => {
+      let reject!: (error: Error) => void;
+      onTestFinished(async () => {
+        if (reject) await act(async () => reject(new Error("Test cleanup")));
+      });
+      const setModel = vi
+        .fn()
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((_, rejectPromise) => {
+              reject = rejectPromise;
+            }),
+        )
+        .mockResolvedValue(undefined);
+      useChatStore.setState({ setModel });
+      const first = await modelComposer();
+      type(first.editor, "/model one");
+      fireEvent.keyDown(first.editor, { key: "Enter" });
+      expect(setModel).toHaveBeenCalledOnce();
+      first.unmount();
+      const next = await modelComposer();
+      await waitFor(() => expect(composerTargetOf(next.editor)!.value).toBe("/model one"));
+      expect(screen.getByTestId("slash-argument-option-one")).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      fireEvent.keyDown(next.editor, { key: "Enter" });
+      fireEvent.submit(next.editor.closest("form")!);
+      expect(setModel).toHaveBeenCalledOnce();
+      expect(composerTargetOf(next.editor)!.value).toBe("/model one");
+      await act(async () => reject(new Error("Model refused")));
+      expect(composerTargetOf(next.editor)!.value).toBe("/model one");
+      expect(screen.getByTestId("slash-argument-option-one")).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      fireEvent.keyDown(next.editor, { key: "Enter" });
+      await waitFor(() => expect(setModel).toHaveBeenCalledTimes(2));
+    });
     it("keeps a newer edit even if it returns to the selected text before success", async () => {
       let resolve!: () => void;
+      onTestFinished(async () => {
+        if (resolve) await act(async () => resolve());
+      });
       const setModel = vi.fn(
         () =>
           new Promise<void>((resolvePromise) => {
@@ -11581,6 +11707,9 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model one");
       fireEvent.keyDown(editor, { key: "Enter" });
       type(editor, " extra");
+      const pendingMenu = screen.getByTestId("slash-argument-menu");
+      expect(within(pendingMenu).getByRole("status")).toHaveTextContent("Changing model…");
+      expect(pendingMenu).not.toHaveTextContent("Press Enter to use it as typed");
       act(() =>
         insertComposerText(
           composerTargetOf(editor)!,
@@ -11683,7 +11812,9 @@ describe("Composer with the CodeMirror release flag on", () => {
         modelCatalogStatus: "loading",
       });
       type(editor, "/model ");
-      expect(screen.getByTestId("slash-argument-menu")).toHaveTextContent("Loading choices…");
+      const loadingMenu = screen.getByTestId("slash-argument-menu");
+      expect(within(loadingMenu).getByRole("status")).toHaveTextContent("Loading choices…");
+      expect(within(loadingMenu).getByRole("option", { name: "Loading choices…" })).toBeVisible();
       rerender(
         <CapabilitiesProvider info={codeMirrorInfo}>
           <TooltipProvider>
@@ -11692,6 +11823,10 @@ describe("Composer with the CodeMirror release flag on", () => {
         </CapabilitiesProvider>,
       );
       expect(editor).not.toHaveAttribute("aria-activedescendant");
+      const retryRow = screen.getByTestId("slash-argument-retry");
+      expect(
+        within(screen.getByTestId("slash-argument-menu")).getByRole("status"),
+      ).toHaveTextContent(retryRow.textContent ?? "");
       fireEvent.keyDown(editor, { key: "ArrowDown" });
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(retry).toHaveBeenCalledOnce();

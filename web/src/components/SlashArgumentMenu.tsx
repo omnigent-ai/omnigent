@@ -14,11 +14,12 @@ export function slashArgumentOptionId(listId: string, index: number): string {
   return `${listId}-option-${index}`;
 }
 
-function statusLine(stage: SlashArgumentStage): string {
-  if (stage.status === "loading") return "Loading choices…";
-  if (stage.status === "error")
-    return stage.retry ? "Couldn’t load the choices. Retry" : "Couldn’t load the choices.";
-  if (stage.options.length === 0) return emptyLine(stage);
+const RETRY_TEXT = "Couldn’t load the choices. Retry";
+const PENDING_TEXT = "Changing model…";
+
+function statusLine(stage: SlashArgumentStage, pending: boolean): string {
+  if (stage.status === "error" && stage.retry) return RETRY_TEXT;
+  if (stage.status !== "ready" || stage.options.length === 0) return emptyLine(stage, pending);
   return stage.options.length === 1 ? "1 choice" : `${stage.options.length} choices`;
 }
 
@@ -26,9 +27,10 @@ const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-1 text-ui text-for
 const ACTIVE_ROW_CLASS = "bg-muted dark:bg-muted/50";
 
 /** What the list's one row says when there's nothing to choose. */
-function emptyLine(stage: SlashArgumentStage): string {
+function emptyLine(stage: SlashArgumentStage, pending: boolean): string {
   if (stage.status === "loading") return "Loading choices…";
   if (stage.status === "error") return "Couldn’t load the choices.";
+  if (pending) return PENDING_TEXT;
   return stage.filter
     ? `Nothing matches “${stage.filter}”. Press Enter to use it as typed.`
     : `None listed for this session. Type ${stage.command} and a name, then press Enter.`;
@@ -39,6 +41,7 @@ export function SlashArgumentMenu({
   stage,
   title,
   activeIndex,
+  pending,
   onChoose,
 }: {
   listId: string;
@@ -46,6 +49,7 @@ export function SlashArgumentMenu({
   /** What the choice is for, such as "Choose a model for this session". */
   title: string;
   activeIndex: number;
+  pending: boolean;
   onChoose: (option: ModelPickerRow) => void;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
@@ -57,10 +61,13 @@ export function SlashArgumentMenu({
   }, [activeIndex, rowsKey]);
   const { options, status } = stage;
   const showRows = options.length > 0;
-  const typedHint =
-    stage.filter && activeIndex < 0 && showRows
-      ? `↵ uses “${stage.filter}” as typed · ↓ to choose`
-      : null;
+  const showRetryRow = status === "error" && !!stage.retry;
+  const showPlaceholderRow =
+    status === "loading" || (status === "error" && !stage.retry) || (!showRows && !showRetryRow);
+  let hint: string | null = null;
+  if (pending && (status !== "ready" || showRows)) hint = PENDING_TEXT;
+  else if (!pending && stage.filter && activeIndex < 0 && showRows)
+    hint = `↵ uses “${stage.filter}” as typed · ↓ to choose`;
   return (
     <div
       data-testid="slash-argument-menu"
@@ -72,13 +79,13 @@ export function SlashArgumentMenu({
         <span>{title}</span>
         {/* How many choices match, or what the list is doing, for screen readers. */}
         <span role="status" className="sr-only">
-          {statusLine(stage)}
-          {typedHint ? ` ${typedHint}` : ""}
+          {statusLine(stage, pending)}
+          {hint ? ` ${hint}` : ""}
         </span>
       </div>
-      {typedHint && (
+      {hint && (
         <div aria-hidden="true" className="px-2 py-1 text-xs text-muted-foreground">
-          {typedHint}
+          {hint}
         </div>
       )}
       {/* Always shown, so the input's aria-controls names a real popup in every state; when
@@ -88,7 +95,7 @@ export function SlashArgumentMenu({
         id={listId}
         role="listbox"
         aria-label={title}
-        aria-busy={status === "loading" ? true : undefined}
+        aria-busy={status === "loading" || pending ? true : undefined}
         className="max-h-[22rem] min-h-0 overflow-y-auto"
       >
         {options.map((option, index) => (
@@ -121,7 +128,7 @@ export function SlashArgumentMenu({
             )}
           </div>
         ))}
-        {status === "error" && stage.retry && (
+        {showRetryRow && (
           <div
             id={slashArgumentOptionId(listId, options.length)}
             role="option"
@@ -136,12 +143,10 @@ export function SlashArgumentMenu({
             onClick={stage.retry}
           >
             <RotateCwIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-            <span>Couldn’t load the choices. Retry</span>
+            <span>{RETRY_TEXT}</span>
           </div>
         )}
-        {(status === "loading" ||
-          (status === "error" && !stage.retry) ||
-          (!showRows && !(status === "error" && stage.retry))) && (
+        {showPlaceholderRow && (
           <div
             role="option"
             aria-disabled="true"
@@ -151,7 +156,7 @@ export function SlashArgumentMenu({
             {status === "loading" && (
               <LoaderCircleIcon aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />
             )}
-            <span>{emptyLine(stage)}</span>
+            <span>{emptyLine(stage, pending)}</span>
           </div>
         )}
       </div>

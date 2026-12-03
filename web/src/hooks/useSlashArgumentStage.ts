@@ -128,17 +128,14 @@ export function useSlashArgumentStage({
       );
     }
   }
-  const index =
-    count === 0
-      ? -1
-      : highlight.key === rowsKey && highlight.index < count
-        ? highlight.index
-        : startIndex;
-  const move = (by: number) =>
-    setHighlight({
-      key: rowsKey,
-      index: index < 0 ? (by > 0 ? 0 : count - 1) : (index + by + count) % count,
-    });
+  let index = startIndex;
+  if (count === 0) index = -1;
+  else if (highlight.key === rowsKey && highlight.index < count) index = highlight.index;
+  const move = (by: number) => {
+    let nextIndex = (index + by + count) % count;
+    if (index < 0) nextIndex = by > 0 ? 0 : count - 1;
+    setHighlight({ key: rowsKey, index: nextIndex });
+  };
 
   // A row clicked, or a key pressed, after the draft locked does nothing.
   const choose = (option: ModelPickerRow) => {

@@ -2534,6 +2534,17 @@ export { isComposerReadOnly };
 
 // Requests outlive a Composer when the user switches to the terminal view.
 const pendingLoopCommands = new Map<string, symbol>();
+const usePendingInlineModels = create<ReadonlySet<string | null>>(() => new Set());
+
+function setPendingInlineModel(sessionId: string | null, pending: boolean): void {
+  usePendingInlineModels.setState((previous) => {
+    const next = new Set(previous);
+    if (pending) next.add(sessionId);
+    else next.delete(sessionId);
+    return next;
+  }, true);
+}
+
 interface LoopCommandFeedback {
   hint: string;
   restoreDraft?: string;
@@ -4240,6 +4251,7 @@ function ComposerImpl(
   const pendingModelChange = useChatStore((state) => state.pendingModelChange);
   const costControlModeOverride = useChatStore((state) => state.costControlModeOverride);
   const routingOn = costRoutingEligible && costControlModeOverride === "on";
+  const inlineModelPending = usePendingInlineModels((sessions) => sessions.has(conversationId));
   const modelRows = modelPickerRows({
     options: modelOptions,
     selected: pickerSelectedModel,
@@ -4247,8 +4259,14 @@ function ComposerImpl(
     supportsModelReset,
     inferenceConfigured,
     routingOn,
-    disabled: configBusy || pendingModelChange !== null || !!inferenceError,
+    disabled: configBusy || inlineModelPending || pendingModelChange !== null || !!inferenceError,
   });
+  const matchingModelSkill =
+    onSendSlashCommand && /^\/model /i.test(value)
+      ? matchSlashCommandInvocation(fullText.trim(), slashCommandNames)
+      : null;
+  const longerModelSkill =
+    matchingModelSkill !== null && matchingModelSkill.command !== fullText.trim().split(/\s+/)[0];
   const canOfferModelChoices =
     showModel &&
     tailTextareaNode !== null &&
@@ -4261,6 +4279,7 @@ function ComposerImpl(
     !hasPendingElicitation &&
     !mentionOpen &&
     !mentionListingPending &&
+    !longerModelSkill &&
     !carriesMessageContext(draft, files, sendContext);
   const argumentStage = useSlashArgumentStage({
     text: value,
@@ -4274,11 +4293,13 @@ function ComposerImpl(
       if (
         !canOfferModelChoices ||
         row.disabled ||
+        usePendingInlineModels.getState().has(conversationId) ||
         configBusyRef.current ||
         useChatStore.getState().pendingModelChange !== null
       )
         return;
       configBusyRef.current = true;
+      setPendingInlineModel(conversationId, true);
       setConfigBusy(true);
       setCommandError(null);
       const sourceSessionId = conversationId;
@@ -4314,6 +4335,7 @@ function ComposerImpl(
           }
         })
         .finally(() => {
+          setPendingInlineModel(sourceSessionId, false);
           configBusyRef.current = false;
           setConfigBusy(false);
         });
@@ -4338,7 +4360,11 @@ function ComposerImpl(
     mobileEnterCompletes: false,
     escapeClearsOnlyWithContent: true,
     allowOpen:
-      inputFocused && draft.quotes.length === 0 && files.length === 0 && !argumentStage.active,
+      inputFocused &&
+      draft.quotes.length === 0 &&
+      files.length === 0 &&
+      !argumentStage.active &&
+      !longerModelSkill,
     onSelect: applyMenuSelection,
     onTabComplete: completeMenuSelection,
     clearText: () => setValue(""),
@@ -4573,6 +4599,13 @@ function ComposerImpl(
       : null;
     const parts = trimmed.split(/\s+/);
     const cmd = parts[0].toLowerCase();
+    if (
+      usePendingInlineModels.getState().has(conversationId) &&
+      cmd === "/model" &&
+      (skill === null || skill.command === parts[0]) &&
+      !carriesMessageContext(draft, files, sendContext)
+    )
+      return;
     const opensGenericSideChat =
       cmd === "/side" &&
       !usesNativeSideChatFork(sessionHarness) &&
@@ -5286,6 +5319,7 @@ function ComposerImpl(
                   stage={argumentStage.stage}
                   title="Choose a model for this session"
                   activeIndex={argumentStage.index}
+                  pending={inlineModelPending}
                   onChoose={argumentStage.choose}
                 />
               )}

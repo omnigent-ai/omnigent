@@ -9,6 +9,15 @@ export interface SlashArgumentStage {
   retry?: () => void;
 }
 
+function tierOf(id: string, label: string, needle: string): number {
+  if (id === needle) return 0;
+  if (label === needle) return 1;
+  if (id.startsWith(needle)) return 2;
+  if (label.startsWith(needle)) return 3;
+  if (id.includes(needle) || label.includes(needle)) return 4;
+  return -1;
+}
+
 export function rankModelRows(rows: readonly ModelPickerRow[], filter: string): ModelPickerRow[] {
   const needle = filter.toLowerCase();
   if (!needle) return [...rows];
@@ -16,18 +25,7 @@ export function rankModelRows(rows: readonly ModelPickerRow[], filter: string): 
   for (const row of rows) {
     const id = row.id?.toLowerCase() ?? "";
     const label = row.label.toLowerCase();
-    const tier =
-      id === needle
-        ? 0
-        : label === needle
-          ? 1
-          : id.startsWith(needle)
-            ? 2
-            : label.startsWith(needle)
-              ? 3
-              : id.includes(needle) || label.includes(needle)
-                ? 4
-                : -1;
+    const tier = tierOf(id, label, needle);
     if (tier >= 0) tiers[tier].push(row);
   }
   return tiers.flat();

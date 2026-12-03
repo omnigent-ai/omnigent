@@ -460,8 +460,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   it to the new selection and adds a quote card. It is the session page's
   composer shown through a portal, so draft, sending, queueing and recovery are
   the session's. Its host, permission and harness controls show in the Open
-  session menu (in the sheet itself on a phone); `/model`, `/permissions` and
-  Ctrl+Shift+M open that menu with the picker. A tall draft's quotes and
+  session menu (in the sheet itself on a phone); `/permissions` and Ctrl+Shift+M
+  open that menu with the picker. Eligible CodeMirror drafts open inline choices
+  for bare `/model`; the textarea opens the session menu. A tall draft's quotes and
   attachments scroll within the room the popover has, so Send stays in view.
   Escape, a click elsewhere or going back into the space closes it, a `Draft ·
   N quotes` badge on the Open session button (in the space's header on a
