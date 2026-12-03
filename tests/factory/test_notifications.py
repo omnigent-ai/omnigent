@@ -309,7 +309,10 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
 
 
 @pytest.mark.asyncio
-async def test_mentions_go_to_each_named_role_or_else_the_router(board: _Board) -> None:
+@pytest.mark.parametrize("retry_after_retirement", [False, True])
+async def test_mentions_go_to_each_named_role_or_else_the_router(
+    board: _Board, retry_after_retirement: bool
+) -> None:
     project = board.project()
     lead = board.lead(project)
     builder = board.role(project, "Builder")
@@ -319,6 +322,28 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(board: _Board) 
     ticket = board.ticket(project, worker)
     board.comment(project, ticket, "@builder and @Tester, see `@Lead` above.")
     board.comment(project, ticket, "@Designer can you look?")
+    if retry_after_retirement:
+
+        async def partial(session: Any, text: str, **options: Any) -> bool | None:
+            if session.id == tester.active_session_id:
+                return None
+            return await board.sent(session, text, **options)
+
+        board.worker = FactoryNotifications(board.factory, partial)
+        await board.worker.run_pass()
+        assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING, NOTIFICATION_QUEUED]
+        reply = board.comment(project, ticket, "My part is done.", by=builder.active_session_id)
+        assert reply["payload"]["audience"] == "human"
+        board.factory.settings.set_retired(
+            project.id,
+            tester.id,
+            actor_user_id=OWNER,
+            retirement={"retired_at": 1, "reason": "Done"},
+        )
+        await board.worker.run_pass()
+        assert board.states(project, ticket)[0] == NOTIFICATION_QUEUED
+        assert not board.factory.tickets.awaiting_worker(project.id, ticket)
+        return
     await board.worker.run_pass()
     assert board.sent.to() == [builder.active_session_id, tester.active_session_id, lead]
     assert all(MENTIONED in turn.text for turn in board.sent.turns[:2])
