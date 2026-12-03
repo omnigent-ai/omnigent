@@ -292,9 +292,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     document.addEventListener(
       'keydown',
       function (event) {
-        // Shift with a navigation key extends a selection; Shift+Space still scrolls.
+        // Shift with a navigation key extends a selection, so earlier scroll input no longer applies.
         var extendsSelection = event.shiftKey && event.key !== ' ';
-        if (!extendsSelection && VIEWER_SCROLL_KEYS.indexOf(event.key) !== -1) noteViewerScroll();
+        if (extendsSelection) {
+          viewerScrolledAt = -Infinity;
+        } else if (VIEWER_SCROLL_KEYS.indexOf(event.key) !== -1) {
+          noteViewerScroll();
+        }
       },
       true
     );

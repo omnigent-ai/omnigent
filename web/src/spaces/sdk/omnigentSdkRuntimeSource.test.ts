@@ -1390,6 +1390,7 @@ describe("omnigent SDK selection reports", () => {
   function selectionOf() {
     let range: Range | null = null;
     return {
+      rect: { left: 0, top: 0, width: 0, height: 0 },
       get rangeCount() {
         return range ? 1 : 0;
       },
@@ -1435,8 +1436,17 @@ describe("omnigent SDK selection reports", () => {
     const start = (node.textContent ?? "").indexOf(text);
     range.setStart(node, start);
     range.setEnd(node, start + text.length);
+    Object.assign(range, { getBoundingClientRect: () => ({ ...selection.rect }) });
     selection.removeAllRanges();
     selection.addRange(range);
+  }
+
+  function lastSelectionRect(hostPort: FakePort): unknown {
+    const reports = (hostPort.peer?.posted ?? []).filter(
+      (message) => (message as { method?: string }).method === "ui.v1.selection",
+    );
+    const last = reports.at(-1) as { params: { selection: { rect: unknown } | null } } | undefined;
+    return last?.params.selection?.rect;
   }
 
   function selectionReports(hostPort: FakePort): string[] {
@@ -1587,23 +1597,30 @@ describe("omnigent SDK selection reports", () => {
     expect(selectionReports(hostPort)).toEqual([""]);
   });
 
-  it("keeps a pending selection through a scroll the viewer did not cause", async () => {
+  it("keeps a pending selection through a scroll the viewer did not cause, and reports it where it moved", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
 
+    selection.rect = { left: 10, top: 20, width: 80, height: 16 };
     selectText(doc, selection, "signups climbed");
     doc.dispatchEvent(new Event("selectionchange"));
     await vi.advanceTimersByTimeAsync(100);
+    // The scroll moves the selection's rectangle before its pause ends.
+    selection.rect = { left: 10, top: 140, width: 80, height: 16 };
     doc.dispatchEvent(new Event("scroll"));
     await vi.advanceTimersByTimeAsync(400);
 
     expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+    expect(lastSelectionRect(hostPort)).toEqual({ x: 10, y: 140, width: 80, height: 16 });
   });
 
   it("keeps a pending selection when a Shift+arrow key scrolls, as selection-extending keys do", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
 
+    // Recent scroll input, then a selection extended with Shift+ArrowDown that reveals by scrolling.
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    await vi.advanceTimersByTimeAsync(100);
     doc.dispatchEvent(
       new KeyboardEvent("keydown", { key: "ArrowDown", shiftKey: true, bubbles: true }),
     );
@@ -1611,7 +1628,8 @@ describe("omnigent SDK selection reports", () => {
     doc.dispatchEvent(new Event("selectionchange"));
     await vi.advanceTimersByTimeAsync(100);
     doc.dispatchEvent(new Event("scroll"));
-    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", shiftKey: false, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
   });
