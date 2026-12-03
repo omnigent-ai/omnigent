@@ -79,6 +79,11 @@ def _refused() -> OmnigentError:
     )
 
 
+def _has_level_cap(source: Conversation) -> bool:
+    # Use session_level_cap.has_level_cap once the shared cap helper is available.
+    return "omnigent.turn_level_cap" in (source.labels or {})
+
+
 def _authorize(
     factory: FactoryRuntime, source: Conversation, actor: dict[str, str] | None, target_id: str
 ) -> tuple[Project, Project, str | None]:
@@ -89,7 +94,7 @@ def _authorize(
     if current is None or current.project_id != own.id or current.archived:
         raise _refused()
     user_id = (actor or {}).get("run_as") or None
-    if (actor or {}).get("level_cap") is not None:
+    if _has_level_cap(current) or (actor or {}).get("level_cap") is not None:
         raise _refused()
     for project in (own, target):
         if not factory.project_active(project):

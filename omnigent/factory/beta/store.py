@@ -16,7 +16,7 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
   rows updated in the write's transaction.
 - **Totals:** ``add_to_totals`` adds integers to documents in place, under row
   locks, and never writes over a total it can't read.
-- **Event limits:** lossy. Each pod keeps a token bucket and a day count per
+- **Event limits:** ``append_events`` is lossy. Each pod keeps a token bucket and a day count per
   (project, stream), and drops the excess. Counts are per pod and reset on restart,
   so with N pods a day can reach N times its cap.
 - **Queue:** claims lease due items through ``FOR UPDATE SKIP LOCKED``; items that

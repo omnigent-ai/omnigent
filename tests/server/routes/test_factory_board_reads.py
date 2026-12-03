@@ -19,7 +19,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.factory.tools import FactoryTools
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
-from omnigent.server.auth import LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.stores.conversation_store import (
@@ -181,11 +181,12 @@ async def test_actor_target_read_matrix(
     if actor == "capped":
         conversation = SqlAlchemyConversationStore(db_uri).get_conversation(board.session_id)
         assert conversation is not None
+        turn_actor: Any = {"run_as": ALICE, "level_cap": LEVEL_READ}
         result = await FactoryTools(board.factory).call(
             conversation,
             "project_board_read",
             {"project_id": target_id, "action": action, "ticket_id": board.ticket},
-            {"run_as": ALICE, "level_cap": str(LEVEL_READ)},
+            turn_actor,
         )
         assert result["isError"]
         return
@@ -525,3 +526,22 @@ async def test_explicit_ids_and_strict_tool_arguments(board: Board) -> None:
         source_project_id=board.source,
     )
     assert failed and "Invalid arguments" in problem, problem
+
+
+@pytest.mark.parametrize("transport", ["http", "mcp"])
+@pytest.mark.parametrize("value", ["", str(LEVEL_EDIT), "malformed"])
+async def test_a_present_source_cap_label_refuses_foreign_reads(
+    board: Board, db_uri: str, transport: str, value: str
+) -> None:
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        board.session_id, {"omnigent.turn_level_cap": value}
+    )
+    if transport == "http":
+        response = await board.client.get(board.url("get"), headers=board.agent)
+        assert response.status_code == 403, response.text
+    else:
+        failed, problem = await _call(
+            board.client, board.agent, "project_board_read", project_id=board.target
+        )
+        assert failed and "active Lead" in problem, problem
+    assert "beta" not in board.factory._stores

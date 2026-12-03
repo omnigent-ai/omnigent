@@ -5,9 +5,10 @@
 as ``mcp__omnigent__omnigent_factory__<name>``. The gateway offers them only to a
 Factory session, asks its runner for every call, and passes the turn's actor.
 
-Each call works on the calling session's project, as the turn's user (``run_as``)
-acting through an agent: the calling session is its one verified source, recorded on
-any activity it causes. Tools call the same service functions as the board's routes,
+Calls act as the turn's user (``run_as``) through the calling session, their one
+verified source, recorded on any activity they cause. Ticket and identity tools
+work on that session's project. Foreign board reads also check the target project's
+grant and board readers. Tools call the same service functions as the board's routes,
 in process, so every level and rule is the service's own. A side chat of a role's
 session (the Lead or an identity) keeps the role's persona but not its authority, so
 it reads and comments but makes no coordination writes.
