@@ -239,6 +239,7 @@ import { useWarmSharedDiffWorkers } from "@/components/diff-review/sharedDiffWor
 import { usePullRequestStackRead } from "@/pullRequestPage/usePullRequestStack";
 import { PullRequestStackScope } from "@/pullRequestPage/PullRequestStack";
 import { changedFilesTabCount } from "@/pullRequestPage/pullRequestSections";
+import { useShownChangesPair } from "@/pullRequestPage/useShownChangesPair";
 import { DiffReviewBaseMenu } from "@/components/diff-review/DiffReviewBaseMenu";
 import { useBaseMenuFocusHandoff } from "@/components/diff-review/useBaseMenuFocusHandoff";
 import {
@@ -2959,6 +2960,12 @@ export function PullRequestPanelDetails({
   const prDiff = usePullRequestDiff(conversationId, hasPr, prUrl, revision);
   // Pull Requests v2 shows the Changes tab on the shared review; Classic keeps the stacked view.
   const sharedReview = usePullRequestsV2();
+  // After a push, the shared review keeps the previous push's files and patch, marked Outdated,
+  // until both new ones are read; Classic has no such mark, so it shows its loading state. Only
+  // what the review draws takes the kept pair: everything else reads the live `changes`/`prDiff`.
+  const shownPair = useShownChangesPair(fileReadSession, prUrl, revision, changes, prDiff, {
+    keepPrevious: sharedReview,
+  });
   // The new page's Try Again on a failed Changes read asks both reads again.
   const retryChanges = useCallback(() => {
     void changes.refetch();
@@ -3144,14 +3151,6 @@ export function PullRequestPanelDetails({
   }, []);
 
   const files = useMemo<PullRequestChangedFile[]>(() => changes.data?.data ?? [], [changes.data]);
-  const ownedChangedFiles = useMemo(
-    () =>
-      ownedChangedPaths(
-        files.map((file) => file.path),
-        ownedPaths,
-      ),
-    [files, ownedPaths],
-  );
   // The sidebar groups the flat file list into a compacted folder tree (the
   // diff scroll below stays linear, in file order).
   const fileTree = useMemo(() => buildSidebarTree(files), [files]);
@@ -3196,21 +3195,32 @@ export function PullRequestPanelDetails({
   }, [files]);
 
   // Parse the one whole-PR patch into per-file diffs, keyed by path.
-  const { filesByPath, parseError } = useMemo(() => {
-    const map = new Map<string, FileDiffMetadata>();
-    const patch = prDiff.data?.patch;
-    if (patch) {
-      try {
-        for (const file of patchFileDiffs(patch)) map.set(file.name, file);
-      } catch {
-        return {
-          filesByPath: map,
-          parseError: "Couldn’t read the PR diff. Refresh or open the PR on its provider.",
-        };
-      }
-    }
-    return { filesByPath: map, parseError: undefined };
-  }, [prDiff.data]);
+  const { filesByPath, parseError } = useMemo(
+    () => parsePatchFiles(prDiff.data?.patch),
+    [prDiff.data],
+  );
+
+  // What the shared review draws: the kept previous push's files and patch while it's outdated,
+  // otherwise the live ones.
+  const reviewChanges = shownPair.changes;
+  const reviewPrDiff = shownPair.prDiff;
+  const reviewFiles = useMemo<PullRequestChangedFile[]>(
+    () => (shownPair.outdated ? (reviewChanges.data?.data ?? []) : files),
+    [shownPair.outdated, reviewChanges.data, files],
+  );
+  const { filesByPath: reviewFilesByPath, parseError: reviewParseError } = useMemo(
+    () =>
+      shownPair.outdated ? parsePatchFiles(reviewPrDiff.data?.patch) : { filesByPath, parseError },
+    [shownPair.outdated, reviewPrDiff.data, filesByPath, parseError],
+  );
+  const ownedChangedFiles = useMemo(
+    () =>
+      ownedChangedPaths(
+        reviewFiles.map((file) => file.path),
+        ownedPaths,
+      ),
+    [reviewFiles, ownedPaths],
+  );
 
   // Expand-context loader: fetch a file's full old/new content on demand when
   // the reader expands unchanged regions.
@@ -3219,7 +3229,8 @@ export function PullRequestPanelDetails({
   const shownPage = useThreadsWithPendingDrafts(reviews.page, pendingReview.state);
   const shownReviews = { ...reviews, page: shownPage };
   const threads = shownPage?.data ?? NO_REVIEW_THREADS;
-  const threadGroups = useReviewThreadGroups(threads, files, filesByPath);
+  // Threads are placed on the files the review draws.
+  const threadGroups = useReviewThreadGroups(threads, reviewFiles, reviewFilesByPath);
   const notPlacedDrafts = draftsNotPlaced(reviews.page, pendingReview.state);
   const loadDiffFiles = useCallback(
     async (fd: FileDiffMetadata) => {
@@ -3876,8 +3887,13 @@ export function PullRequestPanelDetails({
   // repository its commits live in. "head_repository_url" stays absent from older hosts.
   const sourceRepository =
     "head_repository_url" in pr ? { headRepositoryUrl: pr.head_repository_url } : {};
+  // The review's file links open its files' push: a kept previous push's, whose patch an older
+  // host may leave without a head, is named by the kept revision instead of the live PR.
+  const reviewHead = shownPair.outdated
+    ? shownPair.revision.split(":")[1] || undefined
+    : pr.head_sha;
   const fileRevision: PullRequestChangesReviewProps["fileRevision"] = {
-    sha: prDiff.data?.head_sha ?? pr.head_sha,
+    sha: reviewPrDiff.data?.head_sha ?? reviewHead,
     ...sourceRepository,
   };
   const threadContext: ReviewThreadContext = {
@@ -3886,9 +3902,12 @@ export function PullRequestPanelDetails({
     account: commentControls.account,
     canReply: !!(canEdit && commentControls.reply),
     canComment: canPostComment,
+    // Never on a kept previous push's lines, even once the latest patch has answered before its
+    // file list: a draft keeps its text but waits for the latest push.
     canCreate: !!(
       canEdit &&
       commentControls.createThread &&
+      !shownPair.outdated &&
       pr.state === "OPEN" &&
       pr.head_sha &&
       pr.base_sha &&
@@ -3896,6 +3915,7 @@ export function PullRequestPanelDetails({
       pr.base_sha === prDiff.data?.base_sha &&
       reviews.page
     ),
+    waitingForLatestPush: shownPair.outdated,
     headSha: pr.head_sha,
     baseSha: pr.base_sha,
     provider: data.provider,
@@ -3907,10 +3927,11 @@ export function PullRequestPanelDetails({
     ...(pr.comments ?? []).flatMap((comment) => (comment.id ? [comment.id] : [])),
     ...threads.flatMap((thread) => thread.comments.data.map((comment) => comment.id)),
   ]);
+  // Whether the conversations were read at the push the review draws.
   const matchingRevision =
     !!reviews.page &&
-    reviews.page.head_sha === prDiff.data?.head_sha &&
-    reviews.page.base_sha === prDiff.data?.base_sha;
+    reviews.page.head_sha === reviewPrDiff.data?.head_sha &&
+    reviews.page.base_sha === reviewPrDiff.data?.base_sha;
   // An error with nothing loaded replaces the changes; one behind loaded changes leaves them showing.
   // The shared review lists the files even when the patch failed, each saying why, so a patch
   // error replaces only Monaco's view.
@@ -3926,18 +3947,19 @@ export function PullRequestPanelDetails({
     </p>
   );
   // The shared review shows the files as soon as they're listed; Monaco's view waits for the patch.
+  // A kept previous push's pair counts as listed, so the review stays up while the latest loads.
   const canShowFiles =
     !changesError &&
-    !parseError &&
-    !prDiff.data?.unavailable_reason &&
-    files.length > 0 &&
+    !reviewParseError &&
+    !reviewPrDiff.data?.unavailable_reason &&
+    reviewFiles.length > 0 &&
     (sharedReview || !prDiff.isLoading);
   const { byFile: threadsByFile, elsewhere: earlierThreads } = canShowFiles
     ? threadGroups
     : { byFile: NO_THREADS_BY_FILE, elsewhere: threads };
   // The new page's Changes states, in the reference's shapes; the classic page draws its own.
   const changesPageState =
-    layout === undefined || canShowFiles ? null : changesError || parseError ? (
+    layout === undefined || canShowFiles ? null : changesError || reviewParseError ? (
       <PanelStateMessage
         variant="failure"
         title="Changes Unavailable"
@@ -3947,7 +3969,7 @@ export function PullRequestPanelDetails({
           </Button>
         }
       >
-        {parseError || (changesError as Error).message}
+        {reviewParseError || (changesError as Error).message}
       </PanelStateMessage>
     ) : prDiff.data?.unavailable_reason ? (
       <PanelStateMessage variant="failure" title="Changes Unavailable">
@@ -4190,6 +4212,7 @@ export function PullRequestPanelDetails({
     headChecks: pr.checks,
     heading: showHeading ? <PanelTitle /> : undefined,
     refreshButton,
+    updatingToLatestPush: shownPair.outdated,
     // The oldest data kept on this device that the page shows, until GitHub answers again.
     freshness: pullRequestFreshness([
       {
@@ -4560,12 +4583,12 @@ export function PullRequestPanelDetails({
                   )}
                 </div>
               )}
-            {(changes.data?.has_more || changes.data?.warning) && (
+            {(reviewChanges.data?.has_more || reviewChanges.data?.warning) && (
               <p
                 role="status"
                 className="shrink-0 border-b border-border p-2 text-ui text-muted-foreground"
               >
-                {changes.data.warning || "The changed-file list is incomplete."}
+                {reviewChanges.data.warning || "The changed-file list is incomplete."}
               </p>
             )}
             {requestedMissing && (
@@ -4625,19 +4648,22 @@ export function PullRequestPanelDetails({
                 {changesUpdateNotice}
                 <PullRequestChangesReview
                   revealPath={requestedMissing ? null : (requestedPath ?? null)}
-                  files={files}
-                  filesByPath={filesByPath}
-                  patch={patchState}
+                  files={reviewFiles}
+                  filesByPath={reviewFilesByPath}
+                  patch={shownPair.outdated ? READY_PATCH : patchState}
                   onRetryPatch={retryPatch}
                   threadsByFile={threadsByFile}
                   elsewhereThreads={earlierThreads}
                   context={threadContext}
                   fileRevision={fileRevision}
                   matchingRevision={matchingRevision}
-                  revision={revision}
+                  revision={shownPair.revision}
+                  outdated={shownPair.outdated}
                   layout={diffStyle}
                   onLayoutChange={changeDiffStyle}
-                  loadDiffFiles={loadDiffFiles}
+                  // The host reads a file only at the PR's current head, so a previous push's
+                  // hunks can't expand until the latest push's patch replaces them.
+                  loadDiffFiles={shownPair.outdated ? undefined : loadDiffFiles}
                   focusedThread={focusedThread}
                   unresolvedCount={unresolved.length}
                   onNavigateUnresolved={navigateThread}
@@ -4835,6 +4861,28 @@ export function PullRequestPanelDetails({
 }
 
 /** Why the PR's diff can't show, as the host or the reader explained it. */
+/** A kept previous push's patch is read in full, whatever the latest push's read is doing. */
+const READY_PATCH: PullRequestPatchState = { status: "ready" };
+
+/** The whole-PR `patch` as per-file diffs keyed by path, or why it can't be read. */
+function parsePatchFiles(patch: string | undefined): {
+  filesByPath: Map<string, FileDiffMetadata>;
+  parseError: string | undefined;
+} {
+  const map = new Map<string, FileDiffMetadata>();
+  if (patch) {
+    try {
+      for (const file of patchFileDiffs(patch)) map.set(file.name, file);
+    } catch {
+      return {
+        filesByPath: map,
+        parseError: "Couldn’t read the PR diff. Refresh or open the PR on its provider.",
+      };
+    }
+  }
+  return { filesByPath: map, parseError: undefined };
+}
+
 function diffUnavailableMessage(diff: {
   message?: string | null;
   unavailable_reason?: string | null;
