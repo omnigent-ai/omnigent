@@ -38,16 +38,30 @@ from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, cast
 
 import zstandard
-from sqlalchemy import LargeBinary, case, delete, or_, select, tuple_, type_coerce, update
+from sqlalchemy import (
+    LargeBinary,
+    Table,
+    bindparam,
+    case,
+    delete,
+    or_,
+    select,
+    tuple_,
+    type_coerce,
+    update,
+)
 from sqlalchemy.exc import IntegrityError, OperationalError, StatementError, TimeoutError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.beta_factory_models import (
     BETA_FACTORY_DOC_KEY_MAX_BYTES,
+    BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
+    BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES,
+    BETA_FACTORY_QUEUE_PAYLOAD_MAX_STORED_BYTES,
     SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
@@ -58,7 +72,16 @@ from omnigent.db.db_models import (
     SqlProject,
     current_workspace_id,
 )
-from omnigent.db.envelope import EnvelopeCipherUnavailableError, open_envelope
+from omnigent.db.envelope import (
+    DEFAULT_ENVELOPE_DOMAIN,
+    FACTORY_ENVELOPE_DOMAIN,
+    EnvelopeCipherUnavailableError,
+    EnvelopeDecodeError,
+    EnvelopeSizeError,
+    open_envelope,
+    open_json_envelope_page,
+    seal_envelopes,
+)
 from omnigent.db.keyset import keyset_after
 from omnigent.db.preference_rows import (
     insert_preference_row_if_missing,
@@ -131,11 +154,11 @@ _TOTAL_KEY = b"total"
 _USER_SCOPE_KEY = "factory_user_scope"
 _USER_SCOPE_TTL_DAYS = 30
 _DAY_SECONDS = 86_400
-# Workers leave rows untouched on EnvelopeCipherUnavailableError so a later run can retry.
-#: What reading an unreadable row raises: ValueError for a bad envelope, JSON or UTF-8,
-#: ZstdError for a corrupt compression frame, EnvelopeCipherUnavailableError for encrypted
-#: data, and RecursionError for JSON nested too deeply to parse.
-_UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError, EnvelopeCipherUnavailableError)
+# Damage is permanent; outages propagate or retry within the queue retention bound.
+_UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError)
+_NOT_DECODED = object()
+QUEUE_UNAVAILABLE_MAX_AGE_SECONDS = 86_400
+
 
 # Keyed by the item's queue code, then its id.
 _DEAD_LETTERS = DocKind(
@@ -404,17 +427,17 @@ def _require_version(payload: dict[str, Any]) -> None:
         raise BetaStoreError('a payload is a dict with an integer "v"')
 
 
-def _payload(stored: bytes) -> dict[str, Any]:
+def _payload(stored: bytes, *, domain: str = FACTORY_ENVELOPE_DOMAIN) -> dict[str, Any]:
     """The versioned payload in *stored*; raises one of :data:`_UNREADABLE` if it has none."""
-    payload = open_envelope(stored)
+    payload = open_envelope(stored, domain=domain)
     _require_version(payload)
     return payload
 
 
-def _opened(stored: bytes) -> dict[str, Any] | None:
+def _opened(stored: bytes, *, domain: str = FACTORY_ENVELOPE_DOMAIN) -> dict[str, Any] | None:
     """The stored payload, or ``None`` when it isn't a readable versioned payload."""
     try:
-        return _payload(stored)
+        return _payload(stored, domain=domain)
     except _UNREADABLE:
         return None
 
@@ -446,7 +469,7 @@ def _counter_value(stored: bytes | None, workspace: int, project: str, key: byte
     try:
         payload = _payload(stored) if stored is not None else {"v": 1, "n": 0}
         return max(0, int(payload.get("n", 0)))
-    except (*_UNREADABLE, TypeError, OverflowError) as error:
+    except (*_UNREADABLE, EnvelopeCipherUnavailableError, TypeError, OverflowError) as error:
         _logger.warning(
             "Skipped an unreadable beta counter in workspace %d, project %s: %s (%s)",
             workspace,
@@ -458,7 +481,7 @@ def _counter_value(stored: bytes | None, workspace: int, project: str, key: byte
 
 
 def _opened_lease(stored: bytes) -> dict[str, Any] | None:
-    lease = _opened(stored)
+    lease = _opened(stored, domain=DEFAULT_ENVELOPE_DOMAIN)
     if (
         lease is None
         or lease["v"] != 1
@@ -627,7 +650,10 @@ class SqlAlchemyBetaFactoryStore:
         return True
 
     def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
-        """The document, or ``None`` when missing, unreadable or gated off."""
+        """The document, or ``None`` when missing, permanently damaged or gated off.
+
+        :raises EnvelopeCipherUnavailableError: A temporary cipher outage prevents the read.
+        """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         raw_key = _key(spec, key)
@@ -678,7 +704,17 @@ class SqlAlchemyBetaFactoryStore:
         with self._session("list_docs") as session:
             rows = list(session.execute(stmt.order_by(key).limit(limit + 1)))
         page = rows[:limit]
-        docs = [doc for row in page if (doc := self._doc(project, kind, row)) is not None]
+        payloads = open_json_envelope_page(
+            current_workspace_id(),
+            [row[1] for row in page],
+            max_stored_bytes=BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
+            domain=FACTORY_ENVELOPE_DOMAIN,
+        )
+        docs = [
+            doc
+            for row, payload in zip(page, payloads, strict=True)
+            if (doc := self._doc(project, kind, row, payload)) is not None
+        ]
         return Page(docs, page[-1].doc_key.hex() if len(rows) > limit else None)
 
     def delete_doc(self, project_id: str, kind: str, key: str) -> bool:
@@ -743,18 +779,29 @@ class SqlAlchemyBetaFactoryStore:
         kept = payloads[:granted]
 
         def write(session: Session) -> None:
-            session.add_all(
-                SqlBetaFactoryEvent(
-                    workspace_id=workspace,
-                    project_id=project,
-                    stream=spec.code,
-                    day=day,
-                    # Time-ordered: milliseconds, then 80 random bits.
-                    id=f"{int(now * 1000):012x}{os.urandom(10).hex()}",
-                    payload=payload,
-                    created_at=int(now),
-                )
-                for payload in kept
+            sealed = seal_envelopes(
+                workspace,
+                kept,
+                max_stored_bytes=BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES,
+                domain=FACTORY_ENVELOPE_DOMAIN,
+            )
+            session.execute(
+                cast(Table, SqlBetaFactoryEvent.__table__)
+                .insert()
+                .values(payload=bindparam("payload", type_=LargeBinary)),
+                [
+                    {
+                        "workspace_id": workspace,
+                        "project_id": project,
+                        "stream": spec.code,
+                        "day": day,
+                        # Time-ordered: milliseconds, then 80 random bits.
+                        "id": f"{int(now * 1000):012x}{os.urandom(10).hex()}",
+                        "payload": payload,
+                        "created_at": int(now),
+                    }
+                    for payload in sealed
+                ],
             )
 
         if kept:
@@ -801,8 +848,16 @@ class SqlAlchemyBetaFactoryStore:
         with self._session("read_events") as session:
             rows = list(session.execute(stmt.order_by(*columns).limit(limit + 1)))
         page = rows[:limit]
+        payloads = open_json_envelope_page(
+            current_workspace_id(),
+            [row[2] for row in page],
+            max_stored_bytes=BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES,
+            domain=FACTORY_ENVELOPE_DOMAIN,
+        )
         events = [
-            event for row in page if (event := self._event(project, stream, row)) is not None
+            event
+            for row, payload in zip(page, payloads, strict=True)
+            if (event := self._event(project, stream, row, payload)) is not None
         ]
         next_cursor = f"{page[-1].day}:{page[-1].id}" if len(rows) > limit else None
         return Page(events, next_cursor)
@@ -919,7 +974,8 @@ class SqlAlchemyBetaFactoryStore:
         if it isn't acked or retried in time. Claims run per workspace, through the due
         index. Items for projects whose gate is closed, or whose payload is corrupt,
         are dropped; items past their attempts become dead letters. If the cipher is
-        unavailable, the item stays unchanged and the claim stops there.
+        unavailable, items younger than 24 hours stay unchanged and stop the claim.
+        Older unavailable items are dropped under the queue retention policy.
         """
         spec, workspace, now = _queue(queue), current_workspace_id(), int(self._clock())
         table, until = SqlBetaFactoryQueue, now + spec.lease_seconds
@@ -944,8 +1000,18 @@ class SqlAlchemyBetaFactoryStore:
                 try:
                     payload = _payload(row[3])
                 except EnvelopeCipherUnavailableError as error:
-                    _log_cipher_unavailable(error, row.project_id, f"{queue} queue item {row.id}")
-                    break
+                    if now - row.created_at < QUEUE_UNAVAILABLE_MAX_AGE_SECONDS:
+                        _log_cipher_unavailable(
+                            error, row.project_id, f"{queue} queue item {row.id}"
+                        )
+                        break
+                    _logger.warning(
+                        "Expiring unavailable beta queue item %s in workspace %d, project %s",
+                        row.id,
+                        workspace,
+                        row.project_id,
+                    )
+                    payload = None
                 except _UNREADABLE as error:
                     _log_skipped(error, row.project_id, f"{queue} queue item {row.id}")
                     payload = None
@@ -1062,7 +1128,9 @@ class SqlAlchemyBetaFactoryStore:
                 .where(*pk)
                 .with_for_update()
             ).first()
-            lease = _opened(found[1]) if found is not None else None
+            lease = (
+                _opened(found[1], domain=DEFAULT_ENVELOPE_DOMAIN) if found is not None else None
+            )
             reason = None
             if not isinstance(lease, dict):
                 reason = "payload is not a readable object"
@@ -1081,7 +1149,13 @@ class SqlAlchemyBetaFactoryStore:
             saved = lease["state"] if reason is None and lease is not None else {}
             if state is not None:
                 saved = state
-            payload = {"v": 1, "holder": holder, "state": saved}
+            [sealed] = seal_envelopes(
+                current_workspace_id(),
+                [{"v": 1, "holder": holder, "state": saved}],
+                max_stored_bytes=BETA_FACTORY_QUEUE_PAYLOAD_MAX_STORED_BYTES,
+                domain=DEFAULT_ENVELOPE_DOMAIN,
+            )
+            payload = type_coerce(sealed, LargeBinary)
             if found is not None:
                 session.execute(
                     update(SqlBetaFactoryQueue).where(*pk).values(payload=payload, **values)
@@ -1386,17 +1460,28 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Internals ───────────────────────────────────────────────────────────
 
-    def _doc(self, project: str, kind: str, row: Any) -> Doc | None:
+    def _doc(self, project: str, kind: str, row: Any, payload: Any = _NOT_DECODED) -> Doc | None:
         try:
-            key, payload = row.doc_key.decode(), _payload(row[1])
+            key = row.doc_key.decode()
+            if payload is _NOT_DECODED:
+                payload = _payload(row[1])
+            if isinstance(payload, EnvelopeDecodeError):
+                raise payload
+            _require_version(payload)
         except _UNREADABLE as error:
             _log_skipped(error, project, f"{kind} document with hex key {row.doc_key.hex()}")
             return None
         return Doc(project, kind, key, payload, row.updated_at, row.expires_day)
 
-    def _event(self, project: str, stream: str, row: Any) -> Event | None:
+    def _event(
+        self, project: str, stream: str, row: Any, payload: Any = _NOT_DECODED
+    ) -> Event | None:
         try:
-            payload = _payload(row[2])
+            if payload is _NOT_DECODED:
+                payload = _payload(row[2])
+            if isinstance(payload, EnvelopeDecodeError):
+                raise payload
+            _require_version(payload)
         except _UNREADABLE as error:
             _log_skipped(error, project, f"{stream} event {row.day}:{row.id}")
             return None
@@ -1582,6 +1667,8 @@ class SqlAlchemyBetaFactoryStore:
             except IntegrityError:
                 if attempt:
                     raise
+            except EnvelopeSizeError as exc:
+                raise BetaValueTooLargeError(str(exc)) from exc
             except StatementError as exc:
                 if isinstance(exc.orig, ValueError):
                     raise BetaValueTooLargeError(str(exc.orig)) from exc

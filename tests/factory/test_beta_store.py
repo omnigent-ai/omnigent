@@ -20,6 +20,7 @@ import sqlalchemy as sa
 import zstandard
 
 import omnigent
+from omnigent.db import envelope
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.beta_factory_models import (
     SqlBetaFactoryDoc,
@@ -32,7 +33,7 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
-from omnigent.db.envelope import ENVELOPE_FORMAT
+from omnigent.db.envelope import ENVELOPE_FORMAT, EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import kinds
@@ -52,6 +53,7 @@ from omnigent.factory.beta.store import (
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from tests._helpers.statements import recorded_statements
+from tests.db.test_envelope import _BatchCipher
 from tests.db.test_migration_beta_factory_tables import _imported_modules
 from tests.factory._beta_helpers import FakeClock, _docs
 from tests.factory.conftest import TEST_KEY
@@ -607,12 +609,10 @@ def test_events_past_the_pod_rate_or_day_count_are_dropped(
 def _unreadable_payloads() -> list[Any]:
     """Stored payloads no reader can open, each broken in a different way."""
     plaintext = bytes((ENVELOPE_FORMAT, 0x00))
-    metadata = b'{"key_id":"k1"}'
     nested = zstandard.ZstdCompressor().compress(b"[" * 100_000 + b"]" * 100_000)
     broken = (
-        b"\x00not an envelope",
+        b"\x00secret: not an envelope",
         plaintext + b"\x00\x01not a zstd frame",
-        bytes((ENVELOPE_FORMAT, 0x01)) + len(metadata).to_bytes(2, "big") + metadata + b"secret",
         plaintext + b"\x00\x01" + nested,
     )
     # The column type seals the dict, so only its missing "v" is wrong.
@@ -686,7 +686,6 @@ def test_reads_skip_payloads_they_cannot_open(
     for error in (
         "BetaStoreError",
         "EnvelopeDecodeError",
-        "EnvelopeCipherUnavailableError",
         "UnicodeDecodeError",
     ):
         assert f"({error})" in logged
@@ -976,3 +975,86 @@ def test_queue_delays_cannot_exceed_seven_days(
     assert store.claim("jobs") == []
     clock.now += 1
     assert [claimed.id for claimed in store.claim("jobs")] == [item]
+
+
+@pytest.mark.parametrize("workspace", [0, 27])
+def test_encrypted_pages_batch_and_distinguish_damage_from_outage(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    workspace: int,
+) -> None:
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    with workspace_scope(workspace):
+        for key in ("a", "b", "c"):
+            store.put_doc(project, "note", key, {"v": 1, "key": key})
+        cipher.calls.clear()
+        with recorded_statements(engines=[store._engine]) as statements:
+            assert store.append_events(project, "usage", [{"v": 1, "n": n} for n in range(3)]) == 3
+        assert len([query for query in statements if query.startswith("INSERT")]) == 1
+        assert cipher.calls == [("encrypt", workspace, 3)]
+        day = day_of(clock.now)
+        reads = [
+            lambda: store.list_docs(project, "note"),
+            lambda: store.read_events(project, "usage", first_day=day, last_day=day),
+        ]
+        for index, read in enumerate(reads):
+            cipher.calls.clear()
+            expected = read().items
+            assert len(expected) == 3 and cipher.calls == [("decrypt", workspace, 3)]
+            if index == 0:
+                assert {doc.key: doc.payload for doc in expected} == {
+                    key: {"v": 1, "key": key} for key in ("a", "b", "c")
+                }
+            else:
+                assert sorted(event.payload["n"] for event in expected) == [0, 1, 2]
+            cipher.damage = 1
+            assert read().items == [expected[0], expected[2]]
+            cipher.damage = None
+            cipher.failure = "decrypt"
+            with pytest.raises(EnvelopeCipherUnavailableError):
+                read()
+            cipher.failure = None
+            assert read().items == expected
+        cipher.failure = "encrypt"
+        with pytest.raises(EnvelopeCipherUnavailableError):
+            store.append_events(project, "usage", [{"v": 1, "n": 99}])
+        cipher.failure = None
+        assert len(reads[1]().items) == 3
+        with monkeypatch.context() as patch:
+            patch.delitem(envelope._ciphers, "factory")
+            with pytest.raises(EnvelopeCipherUnavailableError):
+                store.get_doc(project, "note", "a")
+            with pytest.raises(EnvelopeCipherUnavailableError):
+                reads[0]()
+
+
+@pytest.mark.parametrize("encrypted_default", [False, True])
+def test_worker_leases_do_not_use_factory_cipher(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    encrypted_default: bool,
+) -> None:
+    default_cipher = _BatchCipher()
+    if encrypted_default:
+        monkeypatch.setitem(envelope._ciphers, "default", default_cipher)
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("worker lease called the Factory cipher")
+
+    with monkeypatch.context() as patch:
+        for method in ("encrypt", "decrypt", "encrypt_many", "decrypt_many"):
+            patch.setattr(cipher, method, refuse)
+        assert store.acquire_lease("batch-test", "holder", 60) == {}
+        assert store.acquire_lease("batch-test", "holder", 60, state={"cursor": 1}) == {
+            "cursor": 1
+        }
+        store.release_lease("batch-test", "holder")
+        assert store.acquire_lease("batch-test", "next", 60) == {"cursor": 1}
+        store.release_lease("batch-test", "next", completed=True)
+    assert default_cipher.calls == ([("encrypt", 0, 1)] * 3 if encrypted_default else [])

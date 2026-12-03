@@ -295,7 +295,7 @@ def test_dead_letters_remain_retryable_while_the_cipher_is_unavailable(
         docs = SqlBetaFactoryDoc
         key = DEAD_LETTER_KIND_CODE.to_bytes(2, "big") if failure == "kind-counter" else b"total"
         with monkeypatch.context() as patch:
-            patch.setitem(envelope._ciphers, "default", cipher)
+            patch.setitem(envelope._ciphers, "factory", cipher)
             with store._engine.begin() as connection:
                 connection.execute(
                     sa.update(docs)
@@ -318,7 +318,7 @@ def test_dead_letters_remain_retryable_while_the_cipher_is_unavailable(
         raise EnvelopeCipherUnavailableError("private cipher details")
 
     with monkeypatch.context() as patch:
-        patch.setitem(envelope._ciphers, "default", cipher if failure == "write" else None)
+        patch.setitem(envelope._ciphers, "factory", cipher if failure == "write" else None)
         if failure == "write":
             patch.setattr(cipher, "encrypt", unavailable)
         if via_claim:
@@ -342,7 +342,7 @@ def test_dead_letters_remain_retryable_while_the_cipher_is_unavailable(
         "private queue payload" not in caplog.text and "private cipher details" not in caplog.text
     )
 
-    monkeypatch.setitem(envelope._ciphers, "default", cipher if failure != "write" else None)
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher if failure != "write" else None)
     store.retry(item)
     assert _raw_rows(store, SqlBetaFactoryQueue, project) == []
     letters = _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
@@ -458,7 +458,7 @@ def test_claims_keep_items_while_the_cipher_is_unavailable(
     readable_count: int,
 ) -> None:
     cipher = _XorCipher()
-    monkeypatch.setitem(envelope._ciphers, "default", cipher)
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     queued = []
     for n in range(3):
         queued.append(store.enqueue("jobs", project, {"v": 1, "n": n, "secret": "private"}))
@@ -509,7 +509,7 @@ def test_dead_letters_retry_after_a_counter_cipher_outage(
     readable_count: int,
 ) -> None:
     cipher = _XorCipher()
-    monkeypatch.setitem(envelope._ciphers, "default", cipher)
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     # Seed both counters so dead-letter creation must decrypt them.
     seeded = store.enqueue("jobs", project, {"v": 1})
     for _ in range(3):
@@ -1638,3 +1638,33 @@ def test_cross_workspace_queries_never_select_envelope_columns(
                 assert re.search(rf"\b{table}\.workspace_id\s*=", remainder), statement
                 scoped_payload_reads.append(statement)
     assert scoped_payload_reads, "exercise workspace-bound lease reads as well as global scans"
+
+
+@pytest.mark.parametrize("age,delay", [(86_399, 0), (86_400, 0), (86_402, 86_401)])
+def test_claims_drop_aged_unavailable_items_only(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    age: int,
+    delay: int,
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.setitem(envelope._ciphers, "factory", _XorCipher())
+        old = store.enqueue("jobs", project, {"v": 1}, delay_seconds=delay)
+    clock.now += age - 1
+    good = store.enqueue("jobs", project, {"v": 1, "ok": True})
+    clock.now += 1
+    with monkeypatch.context() as patch:
+        patch.setitem(envelope._ciphers, "factory", _XorCipher())
+        young = store.enqueue("jobs", project, {"v": 1})
+    before = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
+    claimed = store.claim("jobs")
+    remaining = {row.id for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
+    if age < 86_400:
+        assert claimed == [] and old in remaining
+    else:
+        assert [item.id for item in claimed] == [good] and old not in remaining
+    assert young in remaining
+    after = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
+    assert after[young] == before[young]
