@@ -176,4 +176,20 @@ describe("askToOpenLocalFile", () => {
     mock.method(electronStub.dialog, "showMessageBox", async () => ({ response: 1 }));
     assert.equal(await askToOpenLocalFile(grant), true);
   });
+
+  it("parents the prompt to a live window, and falls back to an unparented one", async () => {
+    const calls = [];
+    mock.method(electronStub.dialog, "showMessageBox", async (...args) => {
+      calls.push(args);
+      return { response: 1 };
+    });
+    const parentWindow = { isDestroyed: () => false };
+    assert.equal(await askToOpenLocalFile({ ...grant, parentWindow }), true);
+    assert.equal(calls[0][0], parentWindow);
+    assert.equal(calls[0][1].defaultId, 0);
+    const goneWindow = { isDestroyed: () => true };
+    assert.equal(await askToOpenLocalFile({ ...grant, parentWindow: goneWindow }), true);
+    assert.equal(calls[1].length, 1, "the unparented overload takes only the options");
+    assert.equal(calls[1][0].defaultId, 0);
+  });
 });

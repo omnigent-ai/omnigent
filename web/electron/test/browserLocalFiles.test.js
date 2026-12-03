@@ -244,13 +244,17 @@ describe("browserLocalFiles — serving a grant", () => {
       ok: false,
       status: 400,
     });
-    // An encoded separator names another path once decoded, so it is a bad request even in scope.
-    const encoded = ["css%2Fstyle.css", "css%5Cstyle.css"];
+    // An encoded slash names another path once decoded, so it is refused even in scope. An
+    // encoded backslash is refused only where it is a separator; elsewhere it's a missing file.
+    const encoded = [
+      ["css%2Fstyle.css", 400],
+      ["css%5Cstyle.css", path.sep === "\\" ? 400 : 404],
+    ];
     const encodedResults = await Promise.all(
-      encoded.map((name) => local.resolveRequest("p1", at(name))),
+      encoded.map(([name]) => local.resolveRequest("p1", at(name))),
     );
     encodedResults.forEach((result, index) =>
-      assert.deepEqual(result, { ok: false, status: 400 }, encoded[index]),
+      assert.deepEqual(result, { ok: false, status: encoded[index][1] }, encoded[index][0]),
     );
     // Ordinary escapes still name the file they encode.
     write("site/50% off.html", "<p>percent</p>");
@@ -260,6 +264,26 @@ describe("browserLocalFiles — serving a grant", () => {
       (await local.resolveRequest("p1", "omnigent-local://unknown/index.html")).ok,
       false,
     );
+  });
+
+  it("round-trips a file whose name has a backslash, where it is a filename character", async (t) => {
+    if (process.platform === "win32") return t.skip("a backslash is a separator on Windows");
+    const filePath = write("backslash/a\\b.html", "<p>backslash</p>");
+    const local = grants();
+    const inspected = await local.inspect(pathToFileURL(filePath).href);
+    assert.equal(inspected.ok, true);
+    const grant = local.add("p1", inspected);
+    const url = local.pageUrl(grant, filePath);
+    assert.equal(url, `omnigent-local://${grant.id}/a%5Cb.html`);
+    assert.deepEqual(await local.resolveRequest("p1", url), { ok: true, filePath });
+    assert.equal(local.displayUrl("p1", url), pathToFileURL(filePath).href);
+    const handle = createLocalFileHandler({
+      resolveRequest: (requested) => local.resolveRequest("p1", requested),
+      fetchFile: async () => new Response(fs.readFileSync(filePath)),
+    });
+    const response = await handle(new Request(url));
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "<p>backslash</p>");
   });
 
   it("serves only the approved file for a file-scoped grant", async () => {

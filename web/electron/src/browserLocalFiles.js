@@ -227,8 +227,9 @@ function createLocalFileGrants({
     let relative;
     try {
       const { pathname } = new URL(url);
-      // An encoded separator names a different path once decoded, so it is refused before that.
-      if (/%(2f|5c)/i.test(pathname)) return null;
+      // An encoded slash names a different path once decoded. A backslash is left to the
+      // check below, which refuses it only where it is a separator.
+      if (/%2f/i.test(pathname)) return null;
       relative = decodeURIComponent(pathname).replace(/^\/+/, "");
     } catch {
       return null;
