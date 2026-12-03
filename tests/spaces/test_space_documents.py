@@ -213,6 +213,9 @@ def test_a_write_to_a_missing_record_is_not_found_whatever_token_it_sent(env: En
         env.docs.replace("cards", "ghost", {"n": 2}, "not-a-token", "op-ghost-2", ACTOR)
     with pytest.raises(NotFound):
         env.docs.delete("cards", "ghost", "not-a-token", "op-ghost-3", ACTOR)
+    # The constraint check asks the same question without writing.
+    with pytest.raises(NotFound):
+        env.docs.answer("replace", "cards", "ghost", {"n": 2}, "not-a-token", "op-ghost-4", ACTOR)
 
 
 def test_a_deleted_record_refuses_a_bad_token_but_still_answers_a_retried_delete(env: Env) -> None:
@@ -226,6 +229,14 @@ def test_a_deleted_record_refuses_a_bad_token_but_still_answers_a_retried_delete
         env.docs.delete("cards", "c1", other.version, "op-late-2", ACTOR)
     # A retry with the valid token gets the first delete's receipt.
     assert env.docs.delete("cards", "c1", created.version, "op-del", ACTOR) == removed
+    # Answering the same delete again, with its valid token, gives the original receipt.
+    assert (
+        env.docs.answer("delete", "cards", "c1", None, created.version, "op-del", ACTOR) == removed
+    )
+    with pytest.raises(NotFound):
+        env.docs.answer("replace", "cards", "c1", {"n": 2}, "not-a-token", "op-late-3", ACTOR)
+    with pytest.raises(NotFound):
+        env.docs.answer("delete", "cards", "c1", None, other.version, "op-late-4", ACTOR)
 
 
 def test_a_malformed_version_token_says_where_to_read_one(env: Env) -> None:

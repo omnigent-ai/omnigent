@@ -115,10 +115,13 @@ const deliverRecent = (items) => {
   const watch = watches.find((item) => !item.options && !item.disposed);
   if (watch) watch.listener(snapshot(items));
 };
-// The watch on one requested action: the newest one still running.
-const deliverFollowed = (items) => {
-  const watch = watches.filter((item) => item.options?.actionIds && !item.disposed).at(-1);
-  if (watch) watch.listener(snapshot(items));
+// The watch on one requested action; throws unless a live watch names exactly that action.
+const deliverFollowed = (actionId, items) => {
+  const watch = watches.find((item) =>
+    !item.disposed && item.options?.actionIds?.length === 1
+    && item.options.actionIds[0] === actionId);
+  if (!watch) throw new Error("no live watch on action " + actionId);
+  watch.listener(snapshot(items));
 };
 const action = (id, status, requestedAt, summary = null) => ({
   id, status, action: "summarize", requestedAt, summary, reason: null, params: null,
@@ -137,13 +140,13 @@ const action = (id, status, requestedAt, summary = null) => ({
   record("recent snapshot while requesting");
   requests[0].resolve({ actionId: "a2" });
   await flush();
-  deliverFollowed([]);
+  deliverFollowed("a2", []);
   record("requested action not listed yet");
-  deliverFollowed([action("a2", "running", "2026-01-02T00:00:00Z")]);
+  deliverFollowed("a2", [action("a2", "running", "2026-01-02T00:00:00Z")]);
   record("requested action running");
   // Another tab requests B; A leaves the recent actions. Following A still shows its end.
   deliverRecent([old, action("b1", "queued", "2026-01-03T00:00:00Z")]);
-  deliverFollowed([action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
+  deliverFollowed("a2", [action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
   record("requested action done after leaving the recent list");
   deliverRecent([old]);
   record("recent snapshot after the request ended");
@@ -152,7 +155,7 @@ const action = (id, status, requestedAt, summary = null) => ({
   requests[1].reject(new Error("boom"));
   await flush();
   record("request rejected");
-  deliverFollowed([action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
+  deliverRecent([old, action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
   record("snapshot after a rejected request");
   console.log(JSON.stringify(observed));
 })().catch((error) => { console.error(error); process.exit(1); });

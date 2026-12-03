@@ -3827,6 +3827,10 @@ def test_each_viewer_keeps_their_own_space_session(spaces: Fixture) -> None:
         ([{"name": "run_card"}], "Action run_card needs a description"),
         ([{**RUN_CARD_ACTION, "handler": "x"}], "Each action has a name, a description"),
         ([{**RUN_CARD_ACTION, "params": {"$ref": "https://example.com/schema"}}], None),
+        (
+            [{"name": "Suggest Next!", "description": "Synthetic"}],
+            "is not allowed: use up to 64 lowercase letters",
+        ),
     ],
 )
 def test_declared_actions_are_checked_at_upload(
@@ -4310,22 +4314,6 @@ def test_an_undeclared_collection_names_the_declared_ones(spaces: Fixture) -> No
     with pytest.raises(InvalidInput, match="Collection missing is not declared") as refused:
         rpc(service, app, "list", collection="missing")
     assert str(refused.value).endswith("its collections are: cards")
-
-
-def test_an_invalid_action_name_states_the_rule(spaces: Fixture) -> None:
-    service = spaces.service()
-    app = service.create("Synthetic action board")
-    with pytest.raises(InvalidInput, match="is not allowed: use up to 64 lowercase letters"):
-        service.create_revision(
-            app["id"],
-            {
-                "html": "<main>Synthetic</main>",
-                "sdk_version": 1,
-                "capabilities": [],
-                "collections": CARDS,
-                "actions": [{"name": "Suggest Next!", "description": "Synthetic"}],
-            },
-        )
 
 
 def test_updating_a_missing_action_is_not_found_whatever_version_it_sent(spaces: Fixture) -> None:
