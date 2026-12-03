@@ -846,3 +846,28 @@ def test_identity_text_is_scanned_only_for_agent_writes(
                 )
             assert store.get_identity(project, created.id) == updated
             assert not any("Stored redacted" in record.getMessage() for record in caplog.records)
+
+
+def test_identity_pages_batch_their_names_and_instructions(
+    store: SqlAlchemyProjectIdentityStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    roles = [
+        store.create_identity(
+            project, name=f"Role {index}", instructions="Instructions", actor_user_id=OWNER
+        )
+        for index in range(3)
+    ]
+    cipher.calls.clear()
+    listed = store.list_identities(project)
+    assert {role.id for role in listed.items} == {role.id for role in roles}
+    assert cipher.calls == [("decrypt", 0, 6)]
+    cipher.failure = "encrypt"
+    with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+        store.create_identity(project, name="Not committed", actor_user_id=OWNER)
+    cipher.failure = None
+    assert len(store.list_identities(project).items) == 3

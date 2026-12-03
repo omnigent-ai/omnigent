@@ -1078,3 +1078,45 @@ def test_every_listing_query_is_limited(store: SqlAlchemyProjectTicketStore, pro
 def _default_workspace() -> Iterator[None]:
     with workspace_scope(0):
         yield
+
+
+def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
+    store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    created = [_create(store, project, f"Ticket {index}") for index in range(3)]
+    assert cipher.calls == [("encrypt", 0, 5)] * 3
+    cipher.calls.clear()
+    page = store.list_tickets(project, limit=2)
+    assert len(page.items) == 2 and page.next_cursor is not None
+    assert cipher.calls == [("decrypt", 0, 12)]
+    cipher.calls.clear()
+    ticket = store.get_ticket(project, created[0].id)
+    assert ticket is not None and ticket.title == "Ticket 0"
+    assert cipher.calls == [("decrypt", 0, 4)]
+    cipher.calls.clear()
+    edited = store.update_ticket(
+        project, ticket.id, actor=PERSON, title="Renamed", description="New text"
+    )
+    assert edited is not None and edited.title == "Renamed"
+    assert cipher.calls == [("decrypt", 0, 4), ("encrypt", 0, 3)]
+    cipher.failure = "encrypt"
+    with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+        _create(store, project, "Not committed")
+    cipher.failure = None
+    assert len(store.list_tickets(project).items) == 3
+    cipher.calls.clear()
+    events = store.list_events(project, ticket.id)
+    assert len(events.items) == 2
+    assert cipher.calls == [("decrypt", 0, 2)]
+    cipher.damage = 0
+    with pytest.raises(envelope.EnvelopeDecodeError):
+        store.list_tickets(project)
+    cipher.damage = None
+    cipher.failure = "decrypt"
+    with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+        store.list_tickets(project)
