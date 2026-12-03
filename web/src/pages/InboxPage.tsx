@@ -46,8 +46,6 @@ import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import type { Query } from "@tanstack/react-query";
-import type { Session } from "@/lib/types";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
@@ -65,7 +63,11 @@ import {
   ChevronDownIcon,
   type LucideIcon,
 } from "lucide-react";
-import { ApprovalCard, type SubmitApprovalFn } from "@/components/blocks/ApprovalCard";
+import {
+  PendingApprovalCard,
+  useApprovalVerdicts,
+  usePendingApprovalItems,
+} from "@/components/approvals/pendingApprovals";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
 import {
   DropdownMenu,
@@ -85,6 +87,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { showToast } from "@/components/ui/toast";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useSidebarData } from "@/hooks/useSidebarData";
 import {
   clearUnreadOverride,
@@ -93,21 +96,19 @@ import {
   useUnseenTick,
 } from "@/hooks/useUnseenConversations";
 import {
-  collectInboxItems,
   collectUnreadInboxItems,
   groupInboxEntries,
   type CommentInboxItem,
   type InboxItem,
-  type InboxSource,
   type UnreadInboxItem,
 } from "@/lib/inbox";
+import { useMutedProjects } from "@/lib/sessionMute";
 import {
   isInboxFilter,
   readInboxFilter,
   writeInboxFilter,
   type InboxFilter,
 } from "@/lib/inboxFilterPreferences";
-import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import {
   isComposerAltNewlineKey,
   isComposerSendKey,
@@ -119,15 +120,10 @@ import { latestOutput } from "@/lib/lastAssistantText";
 import { isEditorLevel } from "@/lib/permissionsApi";
 import { randomUUID } from "@/lib/randomUUID";
 import { describeSendFailure } from "@/lib/sendFailure";
-import {
-  acknowledgeLocalElicitationResolution,
-  affectedSessionIds,
-  beginLocalElicitationResolution,
-  cancelLocalElicitationResolution,
-} from "@/lib/localElicitationResolutions";
 import { newSessionLocation } from "@/lib/newSessionHandoff";
 import {
   DISMISS_REASONS,
+  listSuggestions,
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_AGENT_DISPLAY_NAME,
   suggestionKindLabel,
@@ -140,30 +136,13 @@ import {
 import { relativeTime } from "@/lib/relativeTime";
 import { Link, useNavigate } from "@/lib/routing";
 import { useOmnigentAnalytics } from "@/lib/analytics";
-import {
-  ApiError,
-  HOST_OFFLINE_CODE,
-  approve,
-  fetchSessionItemsPage,
-  getSession,
-  postEvent,
-} from "@/lib/sessionsApi";
+import { ApiError, HOST_OFFLINE_CODE, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { Conversation } from "@/hooks/useConversations";
 import { conversationDisplayLabel, getConversationAgentType } from "@/shell/sidebarNav";
-
-/** Optimistic verdicts keyed by elicitation id, mirroring the chat store's flip. */
-type RespondedMap = Record<
-  string,
-  {
-    action: "accept" | "decline" | "cancel";
-    content?: Record<string, unknown>;
-    _meta?: Record<string, unknown>;
-    attempt?: string;
-  }
->;
+import { InboxPaletteCommands } from "./inboxPaletteCommands";
 
 /**
  * Per-session reply state; absent means idle. `retryStableId` names the failed
@@ -212,10 +191,16 @@ const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
 // Enough trailing items to step past a tool call or two after the final reply.
 const PREVIEW_SCAN_ITEMS = 12;
 const UNREAD_ONLY = ["unread"] as const;
+// "Mark all as read" lists at most this many pages of unread suggestions per click.
+const MARK_ALL_SUGGESTION_PAGES = 20;
+// A capped run, on either path; on the advisor tab it may have passed only other
+// agents' items, so it says where it stopped rather than what is still unread.
+const MARK_ALL_STOPPED_PARTWAY =
+  "Stopped partway through your suggestions. Click Mark all as read again to continue.";
 const PREVIEW_MAX_CHARS = 280;
 
 /** One inbox card, tagged by kind, with the epoch-seconds time it sorts and groups by. */
-type InboxEntry =
+export type InboxEntry =
   | { kind: "approval"; key: string; at: number; item: InboxItem }
   | { kind: "comment"; key: string; at: number; item: CommentInboxItem }
   | { kind: "unread"; key: string; at: number; item: UnreadInboxItem }
@@ -250,7 +235,8 @@ export function InboxPage() {
     identityReady,
   } = useSidebarData();
   const navigate = useNavigate();
-  const taskDetailsEnabled = isFeatureEnabled(useServerInfo(), "automations_v2");
+  const serverInfo = useServerInfo();
+  const taskDetailsEnabled = isFeatureEnabled(serverInfo, "automations_v2");
   const [storedFilter, setFilter] = useState<InboxFilter>(readInboxFilter);
   const {
     available: advisorAvailable,
@@ -287,8 +273,8 @@ export function InboxPage() {
   useEffect(() => {
     if (!proactiveInbox.enabled) setPinnedSuggestions({});
   }, [proactiveInbox.enabled]);
-  const [responded, setResponded] = useState<RespondedMap>({});
-  const pendingSubmissions = useRef(new Map<string, RespondedMap[string]>());
+  // True while "Mark all as read" is still listing or marking suggestions.
+  const [markingAll, setMarkingAll] = useState(false);
   // Manual expand/collapse toggles keyed by entry key. Anything not in
   // the map falls back to the default: expanded only for the newest
   // approval. Keying by id (not index) keeps a user's explicit toggles
@@ -298,46 +284,21 @@ export function InboxPage() {
   // and the draft must survive the toggle.
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [replyStatuses, setReplyStatuses] = useState<Record<string, ReplyStatus>>({});
+  // ⌘K's Reply asks this session's reply field for focus once its card is expanded.
+  const [replyFocus, setReplyFocus] = useState<{ sessionId: string; request: number } | null>(null);
   const [submitWithModEnter] = useState(readSubmitWithModEnter);
   const isMobileViewport = useIsMobileViewport();
   const preventsKeyboardSubmit = isMobileViewport;
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = conversationsQuery;
-  const rows = allRows.filter((c) => (c.pending_elicitations_count ?? 0) > 0);
-
-  // One snapshot fetch per session that reports pending prompts. The
-  // count rides in the query key, so the WS count patch (new prompt,
-  // resolved-elsewhere prompt) naturally triggers a refetch; a row
-  // dropping to zero falls out of `rows` and its query is dropped.
-  // `retry: 1` absorbs a transient blip without hammering a down
-  // server; persistent failures surface in the error banner below.
-  const snapshotQueries = useQueries({
-    queries: rows.map((row) => ({
-      queryKey: ["inbox-elicitations", row.id, row.pending_elicitations_count, row.updated_at],
-      queryFn: () => getSession(row.id),
-      retry: 1,
-      // The count and snapshot can disagree briefly while a native request re-parks.
-      refetchInterval: (query: Query<Session>) =>
-        query.state.data?.pendingElicitations?.length === 0 ||
-        query.state.data?.pendingElicitations?.some((event) => {
-          const params = event.params as Record<string, unknown> | undefined;
-          return params?.native_delivery !== undefined;
-        })
-          ? 1000
-          : false,
-    })),
-  });
-
-  const sources: InboxSource[] = [];
-  rows.forEach((row, i) => {
-    const snapshot = snapshotQueries[i]?.data;
-    if (snapshot) sources.push({ row, pendingElicitations: snapshot.pendingElicitations ?? [] });
-  });
-  const items = collectInboxItems(sources);
+  // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
+  // persistent failures surface in the error banner below.
+  const { items, snapshotQueries } = usePendingApprovalItems(allRows);
 
   // Subscribed to the read-state mirror so "Mark as read" (here or in the
   // sidebar) drops the row immediately instead of on the next list poll.
   useUnseenTick();
+  useMutedProjects();
   const unreadItems = collectUnreadInboxItems(allRows, isConversationUnseen);
   const showApprovals = filter === "all" || filter === "awaiting";
   // Unread sessions, file comments, and automation results.
@@ -442,6 +403,96 @@ export function InboxPage() {
     .join(" · ");
   const emptyState = EMPTY_STATES[filter];
 
+  // "Mark all as read" covers what the current tab lists as unread; approvals
+  // stay, since only an answer clears them. A session whose reply is still
+  // sending stays too: its pending POST may hand the draft back.
+  const unreadSuggestions = visibleSuggestions.filter((item) => item.status === "unread");
+  const unreadSessionsToClear = visibleUnread.filter(
+    ({ row }) => replyStatuses[row.id]?.state !== "sending",
+  );
+  // Outside the advisor tab the server's unread total covers what the tab
+  // lists, so it also counts unread suggestions past the loaded pages.
+  const unloadedUnreadSuggestions =
+    showSuggestions && proactiveInbox.hasNextPage && !advisorOnly
+      ? Math.max(0, proactiveInbox.unreadCount - unreadSuggestions.length)
+      : 0;
+  const markAllReadCount =
+    visibleComments.length +
+    unreadSessionsToClear.length +
+    visibleAutomations.length +
+    unreadSuggestions.length +
+    unloadedUnreadSuggestions;
+  // Tabs stay switchable while a click is still marking, but Awaiting response
+  // lists only approvals, so it never offers the action.
+  const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
+  const markSuggestionsRead = async () => {
+    // The server marks across every page; on the advisor tab, only that agent's items.
+    if (proactiveInbox.canMarkAllRead) {
+      if (advisorOnly && advisorSettings === undefined) return;
+      const outcome = await proactiveInbox.markAllRead(
+        advisorOnly && advisorSettings ? advisorSettings.agent_id : null,
+      );
+      if (outcome === "failed") showToast("Couldn’t mark every suggestion as read. Try again.");
+      else if (outcome === "partial") {
+        showToast(MARK_ALL_STOPPED_PARTWAY);
+      }
+      return;
+    }
+    // Older servers mark one suggestion at a time, so list those past the loaded pages.
+    const targets = new Set(unreadSuggestions.map((item) => item.id));
+    let listingFailed = false;
+    let listingCapped = false;
+    if (showSuggestions && proactiveInbox.hasNextPage) {
+      try {
+        let cursor: string | null = null;
+        for (let pages = 0; pages < MARK_ALL_SUGGESTION_PAGES; pages += 1) {
+          // oxlint-disable-next-line no-await-in-loop -- Each page's cursor comes from the one before.
+          const page = await listSuggestions(cursor, UNREAD_ONLY);
+          for (const item of page.data) {
+            if (!advisorOnly || isAdvisorItem(item)) targets.add(item.id);
+          }
+          cursor = page.nextCursor;
+          if (cursor === null) break;
+        }
+        listingCapped = cursor !== null;
+      } catch {
+        listingFailed = true;
+      }
+    }
+    let failures = 0;
+    const onError = () => {
+      failures += 1;
+    };
+    await Promise.all(
+      [...targets].map((id) => proactiveInbox.update(id, { status: "read" }, { onError })),
+    );
+    if (failures > 0) {
+      showToast(
+        `Couldn’t mark ${failures === 1 ? "1 suggestion" : `${failures} suggestions`} as read. Try again.`,
+      );
+    } else if (listingFailed) {
+      showToast("Couldn’t load every unread suggestion, so some are still unread. Try again.");
+    } else if (listingCapped) {
+      showToast(MARK_ALL_STOPPED_PARTWAY);
+    }
+  };
+  const markAllRead = () => {
+    const clearedKeys = new Set(unreadSessionsToClear.map(({ row }) => `unread:${row.id}`));
+    const clearedSessions = new Set(unreadSessionsToClear.map(({ row }) => row.id));
+    const keep = <T,>(state: Record<string, T>, cleared: Set<string>) =>
+      Object.fromEntries(Object.entries(state).filter(([key]) => !cleared.has(key)));
+    setExpandedOverrides((prev) => keep(prev, clearedKeys));
+    setReplyDrafts((prev) => keep(prev, clearedSessions));
+    setReplyStatuses((prev) => keep(prev, clearedSessions));
+    for (const { row } of unreadSessionsToClear) markConversationRead(row.id, row.updated_at);
+    markCommentsSeen(visibleComments.map(({ comment }) => comment.id));
+    for (const item of visibleAutomations) automationInbox.markRead(item.runId);
+    if (unreadSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)) {
+      setMarkingAll(true);
+      void markSuggestionsRead().finally(() => setMarkingAll(false));
+    }
+  };
+
   const groups = groupInboxEntries<InboxEntry>([
     ...visibleSuggestions.map((item) => ({
       kind: "suggestion" as const,
@@ -476,34 +527,8 @@ export function InboxPage() {
   ]);
   const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
 
-  // A newer delivery attempt supersedes optimistic sending, even if the
-  // old POST is still in flight. Other prompts retain their refresh behavior.
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
-  const isFirstRender = useRef(true);
-  useEffect(() => {
-    // Skip the first render — there are no stale verdicts yet.
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      return;
-    }
-    setResponded((prev) => {
-      if (Object.keys(prev).length === 0) return prev;
-      const stale = items
-        .filter(({ elicitation }) => {
-          const verdict = prev[elicitation.elicitationId];
-          return (
-            verdict &&
-            (elicitation.nativeDelivery
-              ? verdict.attempt !== elicitation.nativeDelivery.attempt
-              : !pendingSubmissions.current.has(elicitation.elicitationId))
-          );
-        })
-        .map(({ elicitation }) => elicitation.elicitationId);
-      if (stale.length === 0) return prev;
-      return Object.fromEntries(Object.entries(prev).filter(([id]) => !stale.includes(id)));
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [snapshotVersionKey]);
+  const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
 
   // "Settled" gating for the empty state: while the session list is
   // still paging or ANY snapshot is in flight, an empty `items` only
@@ -525,66 +550,36 @@ export function InboxPage() {
       commentInbox.failedCount +
       Number(Boolean(conversationsQuery.isError));
 
-  // Mirrors `chatStore.submitApproval`: optimistic flip → resolve POST →
-  // rollback on error. Success invalidates the session list so the row's
-  // count (and the sidebar badge) drop without waiting for the socket.
-  const makeSubmit = (item: InboxItem): SubmitApprovalFn => {
-    return (elicitationId, action, content, meta) => {
-      const attempt = item.elicitation.nativeDelivery?.attempt;
-      const previous = pendingSubmissions.current.get(elicitationId);
-      if (previous && previous.attempt === attempt) return;
-      const verdict = {
-        action,
-        attempt,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      };
-      pendingSubmissions.current.set(elicitationId, verdict);
-      setResponded((prev) => ({ ...prev, [elicitationId]: verdict }));
-      const holdToken = beginLocalElicitationResolution(
-        elicitationId,
-        affectedSessionIds(
-          [item.row.id, item.resolveSessionId],
-          (knownSessionId) =>
-            queryClient.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
-        ),
-        { nativeDelivery: Boolean(item.elicitation.nativeDelivery) },
-      );
-      void approve(item.resolveSessionId, elicitationId, {
-        action,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      }).then(
-        () => {
-          if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
-          pendingSubmissions.current.delete(elicitationId);
-          acknowledgeLocalElicitationResolution(elicitationId, holdToken);
-          clearAskUserQuestionDraft(elicitationId);
-          void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-          if (item.elicitation.nativeDelivery) {
-            const queryKey = ["inbox-elicitations", item.row.id];
-            void queryClient
-              .cancelQueries({ queryKey })
-              .then(() => queryClient.invalidateQueries({ queryKey }));
-          }
-        },
-        () => {
-          if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
-          pendingSubmissions.current.delete(elicitationId);
-          cancelLocalElicitationResolution(elicitationId, holdToken);
-          // Roll back to pending so the buttons reappear and the user
-          // can retry — same recovery the chat store uses.
-          setResponded((prev) => {
-            if (prev[elicitationId] !== verdict) return prev;
-            const { [elicitationId]: _respondedVerdict, ...pendingVerdicts } = prev;
-            return pendingVerdicts;
-          });
-        },
-      );
-    };
+  const chooseFilter = (value: InboxFilter) => {
+    setFilter(value);
+    writeInboxFilter(value);
+  };
+  const markUnreadRead = (entry: Extract<InboxEntry, { kind: "unread" }>) => {
+    const sessionId = entry.item.row.id;
+    // Drop the toggle so a later reply re-surfaces the row collapsed, and
+    // the reply state so it can't come back stale with the row.
+    setExpandedOverrides(({ [entry.key]: _cleared, ...rest }) => rest);
+    setReplyDrafts(({ [sessionId]: _draft, ...rest }) => rest);
+    setReplyStatuses(({ [sessionId]: _status, ...rest }) => rest);
+    markConversationRead(sessionId, entry.item.row.updated_at);
+  };
+  const replyTo = (entry: Extract<InboxEntry, { kind: "unread" }>) => {
+    setExpandedOverrides((prev) => ({ ...prev, [entry.key]: true }));
+    setReplyFocus((prev) => ({ sessionId: entry.item.row.id, request: (prev?.request ?? 0) + 1 }));
   };
 
   const rowsById = new Map(allRows.map((row) => [row.id, row]));
+  /** A sent reply whose answer hasn't arrived yet, which the card shows instead of its field. */
+  const replyAwaitsAnswer = (sessionId: string) =>
+    replyStatuses[sessionId]?.state === "sent" && !settledReplyIds.includes(sessionId);
+  /** Whether an unread card shows its reply field: the card body and ⌘K's Reply both ask. */
+  const showsReplyField = (sessionId: string, permissionLevel: number | null) =>
+    // The server refuses user messages below edit access.
+    isEditorLevel(permissionLevel) && !replyAwaitsAnswer(sessionId);
+  const canReplyTo = (sessionId: string) => {
+    const row = rowsById.get(sessionId);
+    return row !== undefined && showsReplyField(sessionId, row.permission_level);
+  };
   const renderEntry = (entry: InboxEntry) => {
     const expanded = expandedOverrides[entry.key] ?? entry.key === defaultExpandedKey;
     const onToggle = () => {
@@ -737,10 +732,7 @@ export function InboxPage() {
 
     if (entry.kind === "approval") {
       const { item } = entry;
-      const elicitationId = item.elicitation.elicitationId;
-      const optimistic = responded[elicitationId];
-      const verdict =
-        optimistic?.attempt === item.elicitation.nativeDelivery?.attempt ? optimistic : undefined;
+      const verdict = verdictFor(item);
       // Same display mapping the sidebar uses: native-wrapper sessions read
       // "Claude Code" / "Codex", never the internal agent name. Hidden when
       // it would just repeat the title (untitled native sessions).
@@ -763,41 +755,10 @@ export function InboxPage() {
           onToggle={onToggle}
         >
           <SessionLine title={title} detail={agentLabel !== title ? agentLabel : undefined} />
-          <ApprovalCard
-            elicitationId={elicitationId}
-            message={item.elicitation.message}
-            phase={item.elicitation.phase}
-            policyName={item.elicitation.policyName}
-            contentPreview={item.elicitation.contentPreview}
-            requestedSchema={item.elicitation.requestedSchema}
-            url={item.elicitation.url}
-            nativeDelivery={
-              verdict && item.elicitation.nativeDelivery
-                ? {
-                    ...item.elicitation.nativeDelivery,
-                    state: "sending",
-                    action: verdict.action,
-                  }
-                : item.elicitation.nativeDelivery
-            }
-            status={verdict && !item.elicitation.nativeDelivery ? "responded" : "pending"}
-            response={verdict ?? null}
-            askUserQuestion={item.elicitation.askUserQuestion}
-            exitPlanMode={item.elicitation.exitPlanMode}
-            fileEdit={item.elicitation.fileEdit}
-            codexCommand={item.elicitation.codexCommand}
-            allowAllEdits={item.elicitation.allowAllEdits}
-            allowAutoMode={item.elicitation.allowAutoMode}
-            permissionDirectories={item.elicitation.permissionDirectories}
-            rememberScope={item.elicitation.rememberScope}
-            codexPersistModes={item.elicitation.codexPersistModes}
-            agyPermission={item.elicitation.agyPermission}
+          <PendingApprovalCard
+            item={item}
+            verdict={verdict}
             onSubmit={makeSubmit(item)}
-            requester={
-              item.resolveSessionId !== item.row.id
-                ? { sessionId: item.resolveSessionId, ancestorSessionId: item.row.id }
-                : null
-            }
             className="border-0 bg-transparent p-0"
           />
           <InboxActions>
@@ -883,25 +844,15 @@ export function InboxPage() {
     const previewQuery = previewBySession.get(sessionId);
     const output = previewQuery?.data ?? undefined;
     const preview = output?.preview;
-    const markRead = () => {
-      // Drop the toggle so a later reply re-surfaces the row collapsed, and
-      // the reply state so it can't come back stale with the row.
-      setExpandedOverrides(({ [entry.key]: _cleared, ...rest }) => rest);
-      setReplyDrafts(({ [sessionId]: _draft, ...rest }) => rest);
-      setReplyStatuses(({ [sessionId]: _status, ...rest }) => rest);
-      markConversationRead(sessionId, item.row.updated_at);
-    };
-    // The server refuses user messages below edit access.
-    const canReply = isEditorLevel(item.row.permission_level);
+    const markRead = () => markUnreadRead(entry);
     const replyDraft = replyDrafts[sessionId] ?? "";
     const replyStatus = replyStatuses[sessionId];
     const replySending = replyStatus?.state === "sending";
-    const replyAwaitingAnswer =
-      replyStatus?.state === "sent" && !settledReplyIds.includes(sessionId);
+    const replyAwaitingAnswer = replyAwaitsAnswer(sessionId);
     // A send records the current output to tell the agent's answer from it, so
     // only a loaded preview will do; a failed fetch leaves no baseline.
     const previewReady = previewQuery?.isSuccess === true;
-    const showReplyField = canReply && !replyAwaitingAnswer;
+    const showReplyField = showsReplyField(sessionId, item.row.permission_level);
     const sendIsPrimary = showReplyField && replyDraft.trim() !== "";
     const sendReply = () => {
       if (!replyDraft.trim() || replySending || !previewReady) return;
@@ -1012,6 +963,8 @@ export function InboxPage() {
             error={replyStatus?.state === "failed" ? replyStatus.message : undefined}
             submitWithModEnter={submitWithModEnter}
             preventsKeyboardSubmit={preventsKeyboardSubmit}
+            focusRequest={replyFocus?.sessionId === sessionId ? replyFocus.request : undefined}
+            onFocusHandled={() => setReplyFocus(null)}
           />
         )}
         {showReplyField && previewQuery?.isError && (
@@ -1093,14 +1046,25 @@ export function InboxPage() {
             <span className="sr-only">{summary}</span>
           </span>
         )}
+        {showMarkAllRead && (
+          <Button
+            variant="outline"
+            size="xs"
+            className={`ml-auto ${OUTLINE_ACTION}`}
+            disabled={markingAll}
+            onClick={markAllRead}
+            componentId="inbox.mark_all_read"
+            data-testid="inbox-mark-all-read"
+          >
+            <CheckIcon className="size-3.5" /> Mark all as read
+          </Button>
+        )}
       </div>
 
       <Tabs
         value={filter}
         onValueChange={(value) => {
-          if (!isInboxFilter(value)) return;
-          setFilter(value);
-          writeInboxFilter(value);
+          if (isInboxFilter(value)) chooseFilter(value);
         }}
         componentId="inbox.filter"
         className="mb-4"
@@ -1263,6 +1227,23 @@ export function InboxPage() {
         >
           {automationInbox.isFetchingNextPage ? "Loading…" : "Check more automations"}
         </Button>
+      )}
+      {isFeatureEnabled(serverInfo, "quick_pick_palette") && (
+        <InboxPaletteCommands
+          filter={filter}
+          tabs={INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab)}
+          entries={groups.flatMap((group) => group.entries)}
+          taskDetailsEnabled={taskDetailsEnabled}
+          replySending={(sessionId) => replyStatuses[sessionId]?.state === "sending"}
+          canReply={canReplyTo}
+          handlers={{
+            chooseFilter,
+            navigate,
+            markUnreadRead,
+            markAutomationRead: automationInbox.markRead,
+            replyTo,
+          }}
+        />
       )}
     </PageScroll>
   );
@@ -1496,6 +1477,8 @@ function InboxReplyField({
   error,
   submitWithModEnter,
   preventsKeyboardSubmit,
+  focusRequest,
+  onFocusHandled,
 }: {
   label: string;
   value: string;
@@ -1505,13 +1488,27 @@ function InboxReplyField({
   error?: string;
   submitWithModEnter: boolean;
   preventsKeyboardSubmit: boolean;
+  /** A new value focuses the field, with the caret after the draft. */
+  focusRequest?: number;
+  onFocusHandled?: () => void;
 }) {
   const errorId = useId();
+  const fieldRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (focusRequest === undefined) return;
+    const textarea = fieldRef.current?.querySelector("textarea");
+    if (!textarea) return;
+    textarea.focus();
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    onFocusHandled?.();
+    // Only a new request moves focus; the callback's identity changes every render.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusRequest]);
   // Safari confirms an IME candidate with an Enter that isn't flagged as
   // composing, so track composition like the chat composer does.
   const isComposingRef = useRef(false);
   return (
-    <div className="flex flex-col gap-1.5">
+    <div ref={fieldRef} className="flex flex-col gap-1.5">
       <Textarea
         aria-label={label}
         aria-invalid={error !== undefined}

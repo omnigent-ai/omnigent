@@ -393,6 +393,28 @@ describe("useConversationReadState", () => {
 
     expect(result.current).toEqual({ unseen: false, explicitlyUnread: true });
   });
+
+  it("re-renders a stable row's unread dot when the background-work hold changes", async () => {
+    const mod = await loadFresh();
+    const { showsUnreadFor } = await import("@/lib/sessionMute");
+    const { writeHoldNotificationsForBackgroundWork } =
+      await import("@/lib/backgroundWorkNotifications");
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000 }]);
+    const row = { id: "conv-1", labels: {}, status: "idle", background_work_running: true };
+    const { result } = renderHook(() =>
+      showsUnreadFor(row, mod.useConversationReadState(row.id, 2_000, row.status).unseen),
+    );
+    expect(result.current).toBe(true);
+
+    act(() => {
+      writeHoldNotificationsForBackgroundWork(true);
+    });
+    expect(result.current).toBe(false);
+    act(() => {
+      writeHoldNotificationsForBackgroundWork(false);
+    });
+    expect(result.current).toBe(true);
+  });
 });
 
 describe("useMarkConversationSeen", () => {

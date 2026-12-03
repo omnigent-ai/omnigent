@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { authenticatedFetch } from "../lib/identity";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+import { isPageHiding } from "@/lib/pageLifecycle";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { randomUUID } from "@/lib/randomUUID";
 import {
@@ -448,6 +449,8 @@ export function useCreateTerminal(conversationId: string) {
       })
       .catch((error: unknown) => {
         clearClosedDuringLaunch(predicted.id);
+        // A page going away cuts the create off, but the shell may exist; leave its tab saved.
+        if (isPageHiding()) return;
         removeFromCache(predicted.id);
         callbacks.onError?.(error instanceof Error ? error : new Error(String(error)), predicted);
       })
@@ -490,9 +493,14 @@ export async function deleteTerminal(conversationId: string, terminalId: string)
  * dedupes as a no-op).
  *
  * :param conversationId: Session/conversation identifier.
+ * :param options: ``reportsFailure: false`` leaves a failed close for the caller to report,
+ *   such as a surface that names the shells one close couldn't end in a single message.
  * :returns: TanStack mutation taking the terminal resource id.
  */
-export function useDeleteTerminal(conversationId: string) {
+export function useDeleteTerminal(
+  conversationId: string,
+  { reportsFailure = true }: { reportsFailure?: boolean } = {},
+) {
   const queryClient = useQueryClient();
   return useMutation({
     // A shell still being created has nothing to DELETE yet: its launch
@@ -513,7 +521,9 @@ export function useDeleteTerminal(conversationId: string) {
     // a non-editor, 500). Surface it — otherwise the tab silently reappears
     // once ``isPending`` clears and the user has no idea the shell survived.
     onError: () => {
-      showToast("Couldn't close the shell — it's still running.", { duration: 0 });
+      if (reportsFailure) {
+        showToast("Couldn't close the shell — it's still running.", { duration: 0 });
+      }
     },
   });
 }

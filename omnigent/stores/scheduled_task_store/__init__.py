@@ -149,9 +149,13 @@ class ScheduledTaskStore(ABC):
         permission_mode: str | None = None,
         mcp_services: tuple[str, ...] = (),
         max_cost_usd: float | None = None,
+        notifications: bool = True,
+        max_retries: int = 0,
+        overlap_mode: str = "allow",
         session_mode: str = "new",
         session_id: str | None = None,
         source_session_id: str | None = None,
+        workflow_id: str | None = None,
         workspace: str | None = None,
         base_branch: str | None = None,
         host_id: str | None = None,
@@ -182,12 +186,21 @@ class ScheduledTaskStore(ABC):
             (Claude Code), e.g. ``"acceptEdits"``.
         :param mcp_services: MCP service names every fired session starts with.
         :param max_cost_usd: Optional per-firing cost budget in USD.
+        :param notifications: Whether the sessions the task's runs start notify
+            ``user_id``; ``False`` starts them muted.
+        :param max_retries: How many times a run whose startup failed before
+            its prompt reached the agent is started again; ``0`` never retries.
+        :param overlap_mode: What a due occurrence does while the previous run
+            is still going: ``"allow"`` starts it anyway, ``"skip"`` skips it, and
+            ``"queue"`` starts it once the previous run finishes (at most one waits).
         :param session_mode: ``"new"`` (default) starts a new session per
             firing; ``"continue"`` sends each firing's prompt into one session.
         :param session_id: The existing session a ``"continue"`` task sends
             its prompt to; ``None`` lets its first firing create one.
         :param source_session_id: The session each firing's new session starts
             as a copy of, or ``None`` for runs that start empty.
+        :param workflow_id: The saved workflow every run starts as a run of, or
+            ``None`` for a task saved without one.
         :param workspace: Runner start path (source repo / working dir).
         :param host_id: The connected host to pin the run to.
         :param project_id: First-class project each fired session is filed
@@ -333,8 +346,12 @@ class ScheduledTaskStore(ABC):
         permission_mode: str | None = _UNSET,
         mcp_services: tuple[str, ...] | None = None,
         max_cost_usd: float | None = _UNSET,
+        notifications: bool | None = None,
+        max_retries: int | None = None,
+        overlap_mode: str | None = None,
         session_mode: str | None = None,
         session_id: str | None = _UNSET,
+        workflow_id: str | None = _UNSET,
         workspace: str | None = _UNSET,
         base_branch: str | None = _UNSET,
         host_id: str | None = _UNSET,
@@ -349,14 +366,13 @@ class ScheduledTaskStore(ABC):
         """
         Update mutable fields of a task.
 
-        Most parameters use ``None`` to mean "leave unchanged". For the per-task
-        overrides (``model_override``, ``reasoning_effort``,
-        ``permission_mode``), ``base_branch``, ``host_id``, ``project_id``, ``max_cost_usd``,
-        ``session_id``, and ``last_run_conversation_id``, the sentinel default means
-        "not provided / leave unchanged"; passing ``None`` explicitly sets the column to NULL —
-        so resetting an override to the agent default actually clears it (e.g.
-        turning a set ``bypassPermissions`` back off), and clearing a host
-        binding or nulling out a deleted last-run conversation.
+        Most parameters use ``None`` to mean "leave unchanged". For the per-task overrides
+        (``model_override``, ``reasoning_effort``, ``permission_mode``), ``base_branch``,
+        ``host_id``, ``project_id``, ``max_cost_usd``, ``session_id``, ``workflow_id``, and
+        ``last_run_conversation_id``, the sentinel default means "not provided / leave unchanged";
+        passing ``None`` explicitly sets the column to NULL — so resetting an override to the agent
+        default actually clears it (e.g. turning a set ``bypassPermissions`` back off), and
+        clearing a host binding or nulling out a deleted last-run conversation.
 
         Passing ``rrule`` updates the recurring trigger; ``None``
         leaves it unchanged. ``mcp_services`` replaces the task's MCP services
@@ -375,6 +391,11 @@ class ScheduledTaskStore(ABC):
         ``guard`` is called with the task as locked for this update, before any
         change. Whatever it raises aborts the update with nothing saved. It runs
         while the task row is locked, so it should do bounded work.
+
+        Pausing the task, or setting ``max_retries`` below the attempt of a retry
+        that is waiting to start, records that retry as ``skipped`` in the same write.
+        Pausing also skips an occurrence queued behind the task's previous run, and
+        so does changing ``overlap_mode`` from ``queue`` to ``skip``.
 
         Returns ``None`` if the task does not exist.
 
@@ -428,7 +449,12 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
-    def delete(self, scheduled_task_id: str) -> bool:
+    def delete(
+        self,
+        scheduled_task_id: str,
+        *,
+        guard: Callable[[ScheduledTask], None] | None = None,
+    ) -> bool:
         """
         Delete a scheduled task. Idempotent.
 
@@ -436,6 +462,8 @@ class ScheduledTaskStore(ABC):
         cleanup or completion finishes. Such tasks cannot be edited or fired.
 
         :param scheduled_task_id: Opaque task identifier.
+        :param guard: Validate the current task under its row lock before deletion.
+            Raising leaves the task and history unchanged.
         :returns: ``True`` if newly deleted; ``False`` if missing or already deleted.
         """
         ...
@@ -521,6 +549,30 @@ class ScheduledTaskStore(ABC):
         :returns: ``(runs, next_cursor)``.
         """
         ...
+
+    def list_run_statuses(
+        self,
+        scheduled_task_id: str,
+        *,
+        since: int,
+        until: int,
+        limit: int,
+    ) -> builtins.list[tuple[int, str]]:
+        """
+        Return the time and status of a task's newest runs scheduled in ``[since, until)``.
+
+        Powers the run history chart. The read must stop at *limit* runs,
+        however many the range or the task's history holds.
+
+        :param scheduled_task_id: The task whose runs to read.
+        :param since: Epoch seconds the range starts at (inclusive).
+        :param until: Epoch seconds the range ends at (exclusive).
+        :param limit: The most runs to return.
+        :returns: ``(scheduled_at, status)`` of up to *limit* runs, the ones
+            scheduled latest in the range, newest first.
+        :raises NotImplementedError: If this store does not serve the chart.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def clear_project_id(self, scheduled_task_id: str, project_id: str) -> bool:
@@ -666,7 +718,9 @@ class ScheduledTaskStore(ABC):
         new run with a ``scheduled_at`` at/after the last scheduled fire) becomes
         the reported status as soon as it is recorded. Callers should force-fail
         stale ``running`` runs BEFORE calling this so a dead orphan reports
-        ``failed`` rather than a stuck ``running``.
+        ``failed`` rather than a stuck ``running``. A retry that never started
+        (``skipped``) is passed over, however many there are: the task reports its
+        newest run that is not one.
 
         Workspace-scoped (filters on ``current_workspace_id()``) like every other
         read; an empty id list returns an empty map without a query.

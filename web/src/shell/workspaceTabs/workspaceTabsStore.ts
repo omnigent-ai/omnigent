@@ -5,10 +5,18 @@
 
 import { randomUUID } from "@/lib/randomUUID";
 import { newPendingSideChatId } from "@/lib/sideChat";
+import type { DefaultWorkspaceTab } from "@/lib/workspaceTabPreferences";
 
 import { isPinnedTab, withPinnedFirst } from "./pinnedTabs";
 import { createShellWaits } from "./shellWaits";
 import { type HistoryMoveOptions, WorkspaceHistory } from "./workspaceHistory";
+import {
+  type AppliedTabSettings,
+  sameAppliedTabSettings,
+  settingsPagePlace,
+  tabSettingsChange,
+  type WorkspaceTabSettings,
+} from "./workspaceTabSettings";
 import {
   bindingForPlace,
   canShow,
@@ -49,6 +57,8 @@ export interface Refusal {
   ok: false;
   reason: string;
 }
+const STALE_RESULT = { ok: false, stale: true } as const;
+
 export type GuardedResult =
   { ok: true } | Refusal | { ok: false; cancelled: true } | { ok: false; stale: true };
 export type OpenResult =
@@ -79,7 +89,13 @@ export interface RecentPlace {
 
 /** How many recent places the new-tab page lists. */
 export const MAX_RECENT_PLACES = 5;
+export const ALREADY_CLOSING_REASON = "Those shells are already closing.";
 export const LAST_NEW_TAB_REASON = "This is the last tab. To hide the sidebar, use its toggle.";
+
+/** Whether a batch close takes `tab`: pinned tabs and shells stay, as each closes on its own. */
+export function isBatchClosable(tab: WorkspaceTabRecord): boolean {
+  return !isPinnedTab(tab) && (isUnknownTab(tab) || tab.binding?.kind !== "terminal");
+}
 
 /**
  * The strip holds only an empty New tab, the sidebar's resting state: it can't close,
@@ -131,6 +147,11 @@ export type WorkspaceTabsResting = "new-tab" | "empty";
 export interface WorkspaceTabsStoreOptions {
   /** Whose tabs these are: a session's ID, or a page's own key for a sidebar without one. */
   scopeId: string;
+  /**
+   * A New tab became another tab: an open one it selected, or a new one taking its slot. What
+   * held the New tab elsewhere, such as a pane, follows it to `to`.
+   */
+  onTabReplaced?: (from: TabId, to: TabId) => void;
   /** Defaults to "new-tab". */
   resting?: WorkspaceTabsResting;
   initial: WorkspaceTabsSessionState;
@@ -149,6 +170,10 @@ export interface WorkspaceTabsStoreOptions {
   newDraftKey?: () => string;
   /** How many comparisons the person has chosen for the session, stamped on each landing. */
   choiceCount?: () => number;
+  /** Told the file's path each time an open or a navigation lands a tab on a file. */
+  onFileOpened?: (path: string) => void;
+  /** How many times the session's folder has moved, stamped on each landing. */
+  folderCount?: () => number;
 }
 
 /** A line, column or comment move inside the same file, which history records in place. */
@@ -189,11 +214,14 @@ export interface TabLanding {
   settled: boolean;
   /** The session's choice count as it landed; a pick since is newer than the visit. */
   choices: number;
+  /** The session's folder moves as it landed; a folder chosen since is newer than the visit. */
+  folders: number;
 }
 
 export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   const {
     scopeId,
+    onTabReplaced,
     resting = "new-tab",
     save,
     requestLeave,
@@ -205,14 +233,18 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     newViewKey = () => randomUUID(),
     newDraftKey = newPendingSideChatId,
     choiceCount = () => 0,
+    onFileOpened,
+    folderCount = () => 0,
   } = options;
 
   let tabs: WorkspaceTabRecord[] = withPinnedFirst([...options.initial.tabs]);
   // Each tab's latest landing on a visit by a step, a link or an open, which its view settles once.
   const landings = new Map<TabId, TabLanding>();
-  const land = (tabId: TabId) => landings.set(tabId, { settled: false, choices: choiceCount() });
+  const land = (tabId: TabId) =>
+    landings.set(tabId, { settled: false, choices: choiceCount(), folders: folderCount() });
   let selectedTabId: TabId | null = options.initial.selectedTabId;
   let closed: ClosedTab[] = [...options.initial.closed];
+  let tabSettings: AppliedTabSettings | undefined = options.initial.tabSettings;
   let revision = 0;
   // Dirty-state changes bump the revision too. One made by answering the very
   // question being asked (discarding the edits) is excused, so it isn't "newer".
@@ -232,11 +264,17 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   );
   const endedTerminals = new Set<string>();
   // Shells a group close is ending: the list catching up on them isn't a newer change.
+  const closingTerminals = new Set<string>();
   // Side-chat and sub-agent sessions, as their last lookup said.
   const sessionStates = new Map<string, ResourceState>();
   // Most recently selected first, for "the most recently selected tab showing that file".
   let recentlySelected: TabId[] = selectedTabId === null ? [] : [selectedTabId];
   const listeners = new Set<() => void>();
+  // Tabs hosts show elsewhere, such as panes beside the chat, one check per host: the sidebar's
+  // own placeholder rules count only the others.
+  const shownElsewhere = new Set<(tabId: TabId) => boolean>();
+  const isShownElsewhere = (tabId: TabId) => [...shownElsewhere].some((shown) => shown(tabId));
+  const sidebarTabs = () => tabs.filter((tab) => !isShownElsewhere(tab.id));
   // Inside a transaction, commits wait for its end, so a step and its landing publish once.
   let transactionDepth = 0;
   let commitPending = false;
@@ -246,6 +284,15 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   );
   // A session saved or migrated with no tabs shows a New tab, as closing the last one does.
   if (tabs.length === 0 && resting === "new-tab") addEmptyNewTab();
+  // A page load lands on the saved Diffs tab's visit, so its folder and comparison come back.
+  const restoredSelected = options.initial.tabs.find((tab) => tab.id === selectedTabId);
+  if (
+    restoredSelected &&
+    !isUnknownTab(restoredSelected) &&
+    restoredSelected.place.kind === "changes"
+  ) {
+    land(restoredSelected.id);
+  }
 
   const knownTabs = (): WorkspaceTab[] =>
     tabs.filter((tab): tab is WorkspaceTab => !isUnknownTab(tab));
@@ -263,7 +310,14 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
 
   function serialize(): WorkspaceTabsSessionState {
     const { visits, cursor } = history.serialize();
-    return { tabs, selectedTabId, timeline: visits, cursor, closed };
+    return {
+      tabs,
+      selectedTabId,
+      timeline: visits,
+      cursor,
+      closed,
+      ...(tabSettings ? { tabSettings } : {}),
+    };
   }
 
   function commit() {
@@ -303,9 +357,10 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
    * no history is left. With nothing selected, the commit shows the tab that arrived.
    */
   function takeEmptyNewTabsPlace() {
-    if (!isOnlyEmptyNewTab(tabs)) return;
-    const [placeholder] = tabs;
-    tabs = [];
+    const shown = sidebarTabs();
+    if (!isOnlyEmptyNewTab(shown)) return;
+    const [placeholder] = shown;
+    tabs = tabs.filter((tab) => tab.id !== placeholder.id);
     recentlySelected = recentlySelected.filter((id) => id !== placeholder.id);
     history.removeTab(placeholder.id);
     if (selectedTabId === placeholder.id) selectedTabId = null;
@@ -508,6 +563,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         commit();
         return applied;
       });
+      noteFileOpened(result.tabId);
       // A tab opened into an empty sidebar is selected even when the plan didn't ask.
       return { ok: true as const, ...result, selected: selectedTabId === result.tabId };
     };
@@ -549,6 +605,12 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     return tab.id;
   }
 
+  /** Tell `onFileOpened` about the file `tabId` now shows, if it shows one. */
+  function noteFileOpened(tabId: TabId | null) {
+    const tab = tabId === null ? undefined : findTab(tabId);
+    if (tab?.place.kind === "files" && tab.place.path !== undefined) onFileOpened?.(tab.place.path);
+  }
+
   /** Show `place` in `tabId` in place: a step when the tab is selected (or a replacement). */
   async function navigate(
     tabId: TabId,
@@ -575,6 +637,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
           }
         }
         commit();
+        noteFileOpened(tabId);
         return { ok: true as const };
       }),
     );
@@ -628,6 +691,28 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       if (tab.unseen) replaceTab(withoutUnseen(tab));
       history.recordStep(visitOf(tab));
     }
+    commit();
+    return true;
+  }
+
+  /**
+   * Move the selection between tabs shown together, such as a split's shells as focus moves
+   * between their panes, in place of the current step. Changes nothing and returns false once
+   * the selected tab isn't one of `together`, so a selection made meanwhile stands.
+   */
+  function selectAmong(tabId: TabId, together: readonly TabId[]): boolean {
+    if (tabId === selectedTabId) return true;
+    if (selectedTabId === null || !together.includes(selectedTabId) || !together.includes(tabId))
+      return false;
+    const tab = findTab(tabId);
+    if (!tab) return false;
+    const onSelected = history.state.visits[history.state.cursor]?.tabId === selectedTabId;
+    markSelected(tabId);
+    const shown = tab.unseen ? withoutUnseen(tab) : tab;
+    if (shown !== tab) replaceTab(shown);
+    // The cursor is on the tab it leaves unless history lost it; then this is a step after all.
+    if (onSelected) history.swapCurrent(visitOf(shown));
+    else history.recordStep(visitOf(shown));
     commit();
     return true;
   }
@@ -694,7 +779,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     } = {},
   ): Promise<GuardedResult> {
     if (!tabs.some((tab) => tab.id === tabId)) return { ok: false, reason: MISSING_TAB_REASON };
-    if (isOnlyEmptyNewTab(tabs, tabId)) return { ok: false, reason: LAST_NEW_TAB_REASON };
+    if (isOnlyEmptyNewTab(sidebarTabs(), tabId)) return { ok: false, reason: LAST_NEW_TAB_REASON };
     const planned = stamp();
     const guarded = await guardThen([tabId], "close", () => ({ ok: true as const }));
     if (!guarded.ok) return guarded;
@@ -717,6 +802,77 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     return { ok: true };
   }
 
+  /**
+   * Close a split's shells and every tab of them as one action: one confirm, then each shell
+   * ends in turn, and only once it has do its tabs go. A shell that fails to end keeps its tabs
+   * and is named in `failed`; anything else changing meanwhile stops the close as stale.
+   */
+  async function closeTerminalGroup(
+    tabIds: readonly TabId[],
+    {
+      terminalKeys = [],
+      confirm,
+      teardownFor,
+    }: {
+      /** Every shell the split names, ended too though it has no tab here. */
+      terminalKeys?: readonly string[];
+      confirm?: () => Promise<boolean>;
+      /** Ends one shell; false when it couldn't. */
+      teardownFor: (terminalKey: string) => Promise<boolean>;
+    },
+  ): Promise<GuardedResult | { ok: false; failed: string[]; stale?: true }> {
+    const keyOf = (tabId: TabId) => {
+      const binding = findTab(tabId)?.binding;
+      return binding?.kind === "terminal" ? binding.key : null;
+    };
+    const present = tabIds.filter((tabId) => keyOf(tabId) !== null);
+    if (present.length === 0) return { ok: false, reason: MISSING_TAB_REASON };
+    const keys = [...new Set([...present.map(keyOf), ...terminalKeys])].filter(
+      (key): key is string => key !== null,
+    );
+    if (keys.some((key) => closingTerminals.has(key))) {
+      return { ok: false, reason: ALREADY_CLOSING_REASON };
+    }
+    // Reserved before asking, so a second close of the same shells meanwhile is refused.
+    for (const key of keys) closingTerminals.add(key);
+    const failed: string[] = [];
+    // Stopped as stale, the shells that failed to end are still named: they're still running.
+    const stale = () =>
+      failed.length > 0 ? { ok: false as const, stale: true as const, failed } : STALE_RESULT;
+    try {
+      let planned = stamp();
+      const guarded = await guardThen(present, "close", () => ({ ok: true as const }));
+      if (!guarded.ok) return guarded;
+      if (confirm && !(await confirm())) return { ok: false, cancelled: true };
+      for (const key of keys) {
+        if (stamp() !== planned) return stale();
+        // oxlint-disable-next-line no-await-in-loop -- one shell at a time, each checked after
+        const ended = await teardownFor(key);
+        const changedMeanwhile = stamp() !== planned;
+        if (!ended) {
+          failed.push(key);
+          if (changedMeanwhile) return stale();
+          continue;
+        }
+        // The shell is gone now, so its tabs go even if something else moved meanwhile.
+        const closing = tabs.filter(
+          (tab) =>
+            !isUnknownTab(tab) && tab.binding?.kind === "terminal" && tab.binding.key === key,
+        );
+        if (closing.length > 0)
+          transact(() => {
+            for (const tab of closing) removeTab(tab.id, false);
+            commit();
+          });
+        if (changedMeanwhile) return stale();
+        planned = stamp();
+      }
+    } finally {
+      for (const key of keys) closingTerminals.delete(key);
+    }
+    return failed.length > 0 ? { ok: false, failed } : { ok: true };
+  }
+
   /** Tear down a closed tab's resource without holding the store; a failure is only logged. */
   function releaseDetached(release: (() => Promise<boolean>) | undefined, tabId: TabId) {
     if (!release) return;
@@ -731,28 +887,15 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   }
 
   /**
-   * Close every tab but `keepTabId` and shells, as one action: ask about all their
-   * unsaved edits first, and Keep editing closes nothing. Then every tab goes in one
-   * commit, with history and selection landing there too, so nothing half-closed is
-   * ever on screen. Their resources (browser views) are released afterwards, without
-   * holding the store; a failed release never brings a tab back.
+   * Remove `targetIds` in one commit, with history and selection landing there too, so nothing
+   * half-closed is ever on screen; `after` runs inside it. Their resources (browser views) are
+   * released afterwards, without holding the store; a failed release never brings a tab back.
    */
-  async function closeOthers(
-    keepTabId: TabId,
+  function removeBatch(
+    targetIds: readonly TabId[],
     releaseFor: (tab: WorkspaceTab) => (() => Promise<boolean>) | undefined,
-  ): Promise<GuardedResult> {
-    if (!tabs.some((tab) => tab.id === keepTabId)) return { ok: false, reason: MISSING_TAB_REASON };
-    const targetIds = tabs
-      .filter(
-        (tab) =>
-          tab.id !== keepTabId &&
-          !isPinnedTab(tab) &&
-          (isUnknownTab(tab) || tab.binding?.kind !== "terminal"),
-      )
-      .map((tab) => tab.id);
-    const guarded = await guardThen(targetIds, "close", () => ({ ok: true as const }));
-    if (!guarded.ok) return guarded;
-    if (!tabs.some((tab) => tab.id === keepTabId)) return { ok: false, stale: true };
+    after?: () => void,
+  ) {
     const releases: { tabId: TabId; release: (() => Promise<boolean>) | undefined }[] = [];
     transact(() => {
       for (const tabId of targetIds) {
@@ -761,14 +904,53 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         releases.push({ tabId, release: tab ? releaseFor(tab) : undefined });
         removeTab(tabId, true);
       }
+      after?.();
+      commit();
+    });
+    for (const { tabId, release } of releases) releaseDetached(release, tabId);
+  }
+
+  /**
+   * Close `tabIds` as one action, such as a group in the tab list: ask about all their unsaved
+   * edits first, and Keep editing closes nothing. Pinned tabs and shells stay open; Reopen
+   * closed tab brings the others back one at a time.
+   */
+  async function closeMany(
+    tabIds: readonly TabId[],
+    releaseFor: (tab: WorkspaceTab) => (() => Promise<boolean>) | undefined,
+  ): Promise<GuardedResult> {
+    const wanted = new Set(tabIds);
+    const targetIds = tabs
+      .filter((tab) => wanted.has(tab.id) && isBatchClosable(tab))
+      .map((tab) => tab.id);
+    if (targetIds.length === 0) return { ok: true };
+    const guarded = await guardThen(targetIds, "close", () => ({ ok: true as const }));
+    if (!guarded.ok) return guarded;
+    removeBatch(targetIds, releaseFor);
+    return { ok: true };
+  }
+
+  /** Close every tab but `keepTabId`, pinned tabs and shells, as one action, then select it. */
+  async function closeOthers(
+    keepTabId: TabId,
+    releaseFor: (tab: WorkspaceTab) => (() => Promise<boolean>) | undefined,
+    /** Tabs the caller doesn't show, such as one shown as a pane, which stay open. */
+    spare: (tabId: TabId) => boolean = () => false,
+  ): Promise<GuardedResult> {
+    if (!tabs.some((tab) => tab.id === keepTabId)) return { ok: false, reason: MISSING_TAB_REASON };
+    const targetIds = tabs
+      .filter((tab) => tab.id !== keepTabId && !spare(tab.id) && isBatchClosable(tab))
+      .map((tab) => tab.id);
+    const guarded = await guardThen(targetIds, "close", () => ({ ok: true as const }));
+    if (!guarded.ok) return guarded;
+    if (!tabs.some((tab) => tab.id === keepTabId)) return { ok: false, stale: true };
+    removeBatch(targetIds, releaseFor, () => {
       if (selectedTabId !== keepTabId) {
         markSelected(keepTabId);
         const kept = findTab(keepTabId);
         if (kept) history.recordStep(visitOf(kept));
       }
-      commit();
     });
-    for (const { tabId, release } of releases) releaseDetached(release, tabId);
     return { ok: true };
   }
 
@@ -887,7 +1069,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       (entry) => placeIdentity(entry.tab.place) === identity,
     );
     if (openTab) {
-      return transact(() => {
+      const shown = transact(() => {
         // Selected as any tab is (marked seen, a history step) before the page goes, so the
         // page isn't selected when it's removed and nothing else lands.
         if (!select(openTab.id)) return { ok: false as const, reason: MISSING_TAB_REASON };
@@ -897,17 +1079,22 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         commit();
         return { ok: true as const, tabId: openTab.id };
       });
+      // What held the page elsewhere, such as a pane, follows it to the tab it became.
+      if (shown.ok) onTabReplaced?.(pageTabId, shown.tabId);
+      return shown;
     }
     if (closedIndex === -1) return { ok: false, reason: RECENT_GONE_REASON };
     const refusal = closedEntryRefusal(closed[closedIndex]);
     if (refusal !== null) return { ok: false, reason: refusal };
     // No tab limit to check: the new-tab page gives way, so the count never grows.
-    return transact(() => {
+    const reopened = transact(() => {
       const tabId = reopenClosedEntry(closedIndex);
       removeTab(pageTabId, false);
       commit();
       return { ok: true as const, tabId };
     });
+    onTabReplaced?.(pageTabId, reopened.tabId);
+    return reopened;
   }
 
   function move(tabId: TabId, index: number) {
@@ -921,6 +1108,88 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (sameOrder(withPinnedFirst(next), tabs)) return;
     tabs = next;
     commit();
+  }
+
+  /** The open tab that shows a settings page: the Files tab for Files, else the page itself. */
+  function settingsPageTab(page: DefaultWorkspaceTab): WorkspaceTab | undefined {
+    if (page === "files") return knownTabs().find((tab) => tab.role === "files");
+    const identity = placeIdentity(settingsPagePlace(page));
+    return knownTabs().find((tab) => !tab.binding && placeIdentity(tab.place) === identity);
+  }
+
+  function addSettingsPageTab(page: DefaultWorkspaceTab, pinned: boolean): WorkspaceTab {
+    const tab: WorkspaceTab = {
+      id: newTabId(),
+      place: settingsPagePlace(page),
+      openedBy: "restore",
+      ...(page === "files" ? { role: "files" as const } : {}),
+      ...(pinned ? { pinned: true as const } : {}),
+    };
+    tabs = [...tabs, tab];
+    return tab;
+  }
+
+  /**
+   * Follow the Workspace settings' pinned pages and first page, as far as this session can
+   * show them (`canShowPage`). A strip takes them all once, then only what a setting changed.
+   */
+  function applyTabSettings(
+    settings: WorkspaceTabSettings,
+    canShowPage: (page: DefaultWorkspaceTab) => boolean,
+  ): boolean {
+    // Only pages the strip will add take room under the cap, in Settings order: not ones
+    // already open, already taken (a closed pin stays closed), or the session can't show.
+    const empty = isOnlyEmptyNewTab(tabs);
+    // Only a strip opening on the settings gives its New tab's place to the pins. A pin that
+    // arrives later, as the session can show it or a setting changes, joins the strip as is.
+    const opening = tabSettings === undefined;
+    let room = MAX_WORKSPACE_TABS - (empty && opening ? 0 : tabs.length);
+    const taken = tabSettings?.pinned ?? [];
+    const openable = new Set<DefaultWorkspaceTab>();
+    for (const page of settings.pinned) {
+      if (settingsPageTab(page)) openable.add(page);
+      else if (!taken.includes(page) && canShowPage(page) && room > 0) {
+        openable.add(page);
+        room -= 1;
+      }
+    }
+    const change = tabSettingsChange(settings, tabSettings, {
+      canShow: canShowPage,
+      // The first page, unpinned, opens after the pins when there is room for it too.
+      canOpen: (page) => openable.has(page) || settingsPageTab(page) !== undefined || room > 0,
+      untouched: empty,
+    });
+    const nothingToDo =
+      change.pin.length === 0 && change.unpin.length === 0 && change.select === null;
+    if (nothingToDo && sameAppliedTabSettings(tabSettings, change.applied)) return false;
+    tabSettings = change.applied;
+    if ((opening && change.pin.length > 0) || change.select !== null) takeEmptyNewTabsPlace();
+    const unpinned = new Set(change.unpin.map(settingsPageTab).map((tab) => tab?.id));
+    const pinned = new Set<TabId>();
+    for (const page of change.pin) {
+      const tab = settingsPageTab(page);
+      if (tab) pinned.add(tab.id);
+      else addSettingsPageTab(page, true);
+    }
+    tabs = tabs.map((tab) => {
+      if (isUnknownTab(tab)) return tab;
+      if (pinned.has(tab.id)) return { ...tab, pinned: true as const };
+      if (!unpinned.has(tab.id) || !isPinnedTab(tab)) return tab;
+      const { pinned: _pinned, ...rest } = tab;
+      return rest;
+    });
+    if (change.select !== null) {
+      // A pinned page the user closed comes back pinned, as Settings still shows it.
+      const tab =
+        settingsPageTab(change.select) ??
+        addSettingsPageTab(change.select, settings.pinned.includes(change.select));
+      if (tab.id !== selectedTabId) {
+        markSelected(tab.id);
+        history.recordStep(visitOf(tab));
+      }
+    }
+    commit();
+    return true;
   }
 
   /** Pin `tabIds` to the strip's start, after the pinned tabs, or unpin them to just after. */
@@ -995,12 +1264,15 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   function setTerminalInventory(inventory: TerminalInventory) {
     // Only a change a shell tab shows counts as a revision, so an unrelated list
     // doesn't overturn an action the user is confirming.
-    const shellStates = () =>
+    const shellStates = (except: ReadonlySet<string> = new Set()) =>
       knownTabs()
+        .filter((tab) => !(tab.binding?.kind === "terminal" && except.has(tab.binding.key)))
         .map((tab) => (tab.binding?.kind === "terminal" ? resourceState(tab.id) : ""))
         .join();
     const before = shellStates();
+    const othersBefore = shellStates(closingTerminals);
     let removed = false;
+    let removedOther = false;
     terminalInventory = inventory;
     if (inventory.status === "loaded") {
       for (const key of inventory.keys) {
@@ -1014,10 +1286,17 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
           endedTerminals.add(binding.key);
           removeTab(tab.id, false);
           removed = true;
+          if (!closingTerminals.has(binding.key)) removedOther = true;
         }
       }
     }
-    if (removed || shellStates() !== before) commit();
+    if (!removed && shellStates() === before) return;
+    commit();
+    // Only the shells a group close is ending went, and nothing else changed: that close stays
+    // current.
+    const othersChanged = shellStates(closingTerminals) !== othersBefore;
+    if (removed && !removedOther && !othersChanged && closingTerminals.size > 0)
+      excusedChanges += 1;
   }
 
   /** The first send created the side chat: fill in its ID, once. */
@@ -1090,13 +1369,15 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         : placeIdentity(candidate.place) === identity;
     });
     if (existing) {
-      return transact(() => {
+      const shown = transact(() => {
         // Selected first, as openRecent does, so removing the New tab lands nowhere else.
         if (!select(existing.id)) return null;
         removeTab(tabId, false);
         commit();
         return existing.id;
       });
+      if (shown !== null) onTabReplaced?.(tabId, shown);
+      return shown;
     }
     const filesTab = knownTabs().some((candidate) => candidate.role === "files");
     const next: WorkspaceTab = {
@@ -1115,6 +1396,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     recentlySelected = recentlySelected.filter((id) => id !== tabId || next.id === tabId);
     history.replaceNewTab(tabId, { tabId: next.id, place });
     commit();
+    noteFileOpened(next.id);
+    if (next.id !== tabId) onTabReplaced?.(tabId, next.id);
     return next.id;
   }
 
@@ -1142,11 +1425,29 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     navigate,
     /** Whether `tabId` is selected right now, even inside a transition not yet published. */
     isSelected: (tabId: TabId) => selectedTabId === tabId,
+    /** Whether the sidebar shows only an empty New tab, leaving out tabs shown elsewhere. */
+    showsOnlyEmptyNewTab: () => isOnlyEmptyNewTab(sidebarTabs()),
+    /**
+     * Name the tabs a host shows elsewhere, such as panes beside the chat, until the returned
+     * call. A New tab beside only those is the sidebar's placeholder: the next tab takes its place.
+     */
+    setShownElsewhere(predicate: (tabId: TabId) => boolean): () => void {
+      // Its own check, so hosts that come and go in any order keep each other's.
+      const check = (tabId: TabId) => predicate(tabId);
+      shownElsewhere.add(check);
+      return () => {
+        shownElsewhere.delete(check);
+      };
+    },
     select,
+    selectAmong,
     go,
     close,
+    closeTerminalGroup,
     closeOthers,
+    closeMany,
     setPinned,
+    applyTabSettings,
     invalidate,
     noteDirtyChange,
     askToLeave,

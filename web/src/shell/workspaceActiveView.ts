@@ -6,6 +6,7 @@ import type { RightRailTab } from "./railTabs";
 
 /** The page beneath any open shell or file. */
 export type WorkspaceScopeView =
+  | "space"
   | "sidechat"
   | "browser"
   | "chrome-browser"
@@ -24,6 +25,8 @@ export interface WorkspaceSelection {
   selectedSideChatId: string | null;
   /** Whether the Chrome browser tab is open; absent reads as closed. */
   chromeBrowserOpen?: boolean;
+  /** The selected space tab, while it is still shown beside the session. */
+  selectedSpaceKey?: string | null;
 }
 
 export interface WorkspaceViewAvailability {
@@ -52,6 +55,7 @@ export interface WorkspaceActiveView {
   sideChatSelected: boolean;
   browserSelected: boolean;
   chromeBrowserSelected: boolean;
+  spaceSelected: boolean;
 }
 
 export function resolveWorkspaceActiveView(
@@ -74,8 +78,11 @@ export function resolveWorkspaceActiveView(
     nothingInFront &&
     selection.chromeBrowserOpen === true &&
     availability.showChromeBrowser === true;
-  const scope: WorkspaceScopeView =
-    sideChatSelected && !availability.mobile
+  const spaceSelected =
+    rightRailTab === "space" && nothingInFront && selection.selectedSpaceKey != null;
+  const scope: WorkspaceScopeView = spaceSelected
+    ? "space"
+    : sideChatSelected && !availability.mobile
       ? "sidechat"
       : browserSelected && availability.showBrowserTab
         ? "browser"
@@ -100,5 +107,6 @@ export function resolveWorkspaceActiveView(
     sideChatSelected,
     browserSelected,
     chromeBrowserSelected,
+    spaceSelected,
   };
 }

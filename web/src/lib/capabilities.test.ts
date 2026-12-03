@@ -291,6 +291,7 @@ describe.each([
   "scheduled_task_harness_settings",
   "scheduled_task_approval_skipping_modes",
   "scheduled_task_subhour",
+  "scheduled_task_subhour_new_sandbox",
   "scheduled_task_trigger_headers",
   "scheduled_task_sandbox_workspaces",
   "scheduled_task_inbox",
@@ -299,7 +300,12 @@ describe.each([
   "scheduled_task_run_pull_requests",
   "proactive_agent_available",
   "session_create_workflow_id",
+  "scheduled_task_workflow_id",
   "workflow_sharing",
+  "space_sharing",
+  "space_copy",
+  "space_templates",
+  "space_template_links",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],
@@ -411,21 +417,24 @@ describe("resolveServerInfo session_fork_workspaces", () => {
   });
 });
 
-describe.each(["session_claude_sdk_clear", "session_rewind"] as const)(
-  "resolveServerInfo %s",
-  (capability) => {
-    it.each([
-      [true, true],
-      [false, false],
-      [undefined, false],
-      ["true", false],
-      [1, false],
-    ])("parses %s strictly as %s", async (advertised, expected) => {
-      const parsed = await probe({ [capability]: advertised });
-      expect(parsed[capability]).toBe(expected);
-    });
-  },
-);
+describe.each([
+  "session_claude_sdk_clear",
+  "session_rewind",
+  "session_timers",
+  "session_loops",
+  "session_loop_creation",
+] as const)("resolveServerInfo %s", (capability) => {
+  it.each([
+    [true, true],
+    [false, false],
+    [undefined, false],
+    ["true", false],
+    [1, false],
+  ])("parses %s strictly as %s", async (advertised, expected) => {
+    const parsed = await probe({ [capability]: advertised });
+    expect(parsed[capability]).toBe(expected);
+  });
+});
 
 describe("resolveServerInfo session_event_types", () => {
   it.each([
@@ -614,14 +623,15 @@ describe("picker curation", () => {
   });
 });
 
-describe("resolveServerInfo scheduled_task_worktrees", () => {
-  it.each([
-    [true, true],
-    [undefined, false],
-    ["true", false],
-  ])("requires explicit support (%s)", async (advertised, expected) => {
-    expect((await probe({ scheduled_task_worktrees: advertised })).scheduled_task_worktrees).toBe(
-      expected,
-    );
-  });
-});
+describe.each(["scheduled_task_worktrees", "scheduled_task_notifications"] as const)(
+  "resolveServerInfo %s",
+  (flag) => {
+    it.each([
+      [true, true],
+      [undefined, false],
+      ["true", false],
+    ])("requires explicit support (%s)", async (advertised, expected) => {
+      expect((await probe({ [flag]: advertised }))[flag]).toBe(expected);
+    });
+  },
+);
