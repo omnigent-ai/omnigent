@@ -98,6 +98,8 @@ const FLOATING_COMPOSER_READY_FALLBACK_MS = 1000;
 const FLOATING_COMPOSER_PRELOAD_DELAY_MS = 3000;
 /** The panel's opacity while another app has the focus, so it reads as not in use. */
 const FLOATING_COMPOSER_UNFOCUSED_OPACITY = 0.92;
+/** How often a visible panel checks whether it still has the focus. */
+const FLOATING_COMPOSER_FOCUS_POLL_MS = 250;
 /** Each panel's current fade, so reopening mid-fade stops the one before. */
 const fades = new WeakMap();
 
@@ -185,8 +187,10 @@ function floatingComposerWindowOptions() {
  *   quitting: () => boolean,
  *   present?: (panel: import("electron").BrowserWindow, show: () => void) => void,
  *   readyFallbackMs?: number,
+ *   getFocusedWindow: () => import("electron").BrowserWindow | null,
  * }} deps `isCurrent` says whether a panel still shows its server's panel page; `present`
- *   puts a hidden panel on screen, such as with a fade, by calling `show`.
+ *   puts a hidden panel on screen, such as with a fade, by calling `show`; `getFocusedWindow`
+ *   is the app's focused window, polled while a panel is visible.
  */
 function createFloatingComposerController(deps) {
   /** @type {Map<string, import("electron").BrowserWindow>} */
@@ -254,6 +258,45 @@ function createFloatingComposerController(deps) {
     );
   }
 
+  /** Each visible panel's focus as the last poll saw it; a change is what the poll acts on. */
+  const polledFocus = new Map();
+  /** The timer checking the focus while a panel is visible, or null. */
+  let focusPoll = null;
+
+  function visiblePanels() {
+    return [...panels.values()].filter((panel) => !panel.isDestroyed() && panel.isVisible());
+  }
+
+  /**
+   * Runs the focus poll while any panel is visible and stops it when none is. Electron reports
+   * no blur for a panel that keeps the key window through an app switch, so the poll is the
+   * signal for that.
+   */
+  function syncFocusPoll() {
+    if (visiblePanels().length === 0) {
+      if (focusPoll !== null) clearInterval(focusPoll);
+      focusPoll = null;
+      return;
+    }
+    if (focusPoll !== null) return;
+    focusPoll = setInterval(pollFocus, FLOATING_COMPOSER_FOCUS_POLL_MS);
+    focusPoll.unref?.();
+  }
+
+  function pollFocus() {
+    const focusedWindow = deps.getFocusedWindow();
+    for (const panel of visiblePanels()) {
+      const focused = focusedWindow === panel;
+      if (polledFocus.get(panel) === focused) continue;
+      polledFocus.set(panel, focused);
+      // A fade still running sets its own resting opacity when it ends.
+      if (!fades.has(panel)) {
+        panel.setOpacity(focused ? 1 : FLOATING_COMPOSER_UNFOCUSED_OPACITY);
+      }
+    }
+    syncFocusPoll();
+  }
+
   function discard(serverUrl, panel) {
     cancelSave(panel);
     cancelReveal(panel);
@@ -262,7 +305,9 @@ function createFloatingComposerController(deps) {
     unshown.delete(panel);
     open.delete(panel);
     if (panels.get(serverUrl) === panel) panels.delete(serverUrl);
+    polledFocus.delete(panel);
     if (!panel.isDestroyed()) panel.destroy();
+    syncFocusPoll();
   }
 
   function hide(panel, { resetFrame = false } = {}) {
@@ -273,6 +318,7 @@ function createFloatingComposerController(deps) {
       // A picker its page never reported closed must not keep it up on a later open.
       pickerOpen.delete(panel);
       panel.hide();
+      syncFocusPoll();
       if (resetFrame) forgetFrame(serverUrl, panel);
       else rememberFrame(serverUrl, panel);
       return true;
@@ -380,6 +426,8 @@ function createFloatingComposerController(deps) {
       ready.delete(panel);
       unshown.delete(panel);
       open.delete(panel);
+      polledFocus.delete(panel);
+      syncFocusPoll();
     });
     panels.set(serverUrl, panel);
     return panel;
@@ -391,9 +439,11 @@ function createFloatingComposerController(deps) {
     // A document that has been on screen reopens at once, even one that never says it's ready.
     ready.add(panel);
     panel.setBounds(targetFrame(serverUrl));
+    polledFocus.delete(panel);
     if (deps.present) deps.present(panel, () => panel.showInactive());
     else panel.showInactive();
     takeKeyboard(panel);
+    syncFocusPoll();
   }
 
   function targetFrame(serverUrl) {
@@ -433,6 +483,7 @@ function createFloatingComposerController(deps) {
       open.add(panel);
       if (panel.isVisible()) {
         takeKeyboard(panel);
+        syncFocusPoll();
         return "focused";
       }
       // A page still loading shows once it's ready, or after a moment if it never says so.
@@ -511,18 +562,6 @@ function createFloatingComposerController(deps) {
       }
     },
 
-    /**
-     * Another app took the focus. A panel can stay the key window through that switch, so no
-     * blur comes for it: fade every visible panel here instead.
-     */
-    appResigned() {
-      console.log(`[floating-debug] appResigned panels=${panels.size}`);
-      for (const panel of panels.values()) {
-        if (panel.isDestroyed() || !panel.isVisible() || fades.has(panel)) continue;
-        panel.setOpacity(FLOATING_COMPOSER_UNFOCUSED_OPACITY);
-      }
-    },
-
     /** One of Omnigent's own windows took focus: visible panels hide, like a click-away. */
     mainWindowFocused() {
       // An open still waiting on its page is dropped too: the user moved on.
@@ -537,6 +576,7 @@ function createFloatingComposerController(deps) {
         panel.hide();
         rememberFrame(serverUrl, panel);
       }
+      syncFocusPoll();
     },
 
     filePickerOpened(panel) {
@@ -587,6 +627,7 @@ function createFloatingComposerPreloader(deps) {
 
 module.exports = {
   FLOATING_COMPOSER_FADE_MS,
+  FLOATING_COMPOSER_FOCUS_POLL_MS,
   FLOATING_COMPOSER_PRELOAD_DELAY_MS,
   FLOATING_COMPOSER_READY_FALLBACK_MS,
   FLOATING_COMPOSER_UNFOCUSED_OPACITY,

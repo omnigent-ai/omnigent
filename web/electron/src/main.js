@@ -1974,6 +1974,7 @@ let appQuitting = false;
 /** The floating panels' controller, built on first use. */
 function floatingComposer() {
   floatingComposerController ??= createFloatingComposerController({
+    getFocusedWindow: () => BrowserWindow.getFocusedWindow(),
     createPanel: (serverUrl) => {
       const panel = createWindow(undefined, {
         role: "panel",
@@ -7312,10 +7313,6 @@ if (!gotLock) {
       }
       buildMenu();
     });
-    // macOS: another app took the focus, so the floating panel fades even if it kept the key window.
-    // TEMP DEBUG (remove before merge): log the macOS app switch.
-    app.on("did-resign-active", () => console.log("[floating-debug] did-resign-active"));
-    app.on("did-resign-active", () => floatingComposerController?.appResigned());
 
     app.on("activate", () => {
       // macOS: re-create the window when the dock icon is clicked and none
