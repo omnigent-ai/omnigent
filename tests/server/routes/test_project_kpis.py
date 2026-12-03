@@ -450,7 +450,11 @@ def test_a_cancelled_end_stage_finishes_tickets_without_delivering_them() -> Non
     assert [item.key for item in landed_items(histories, stages, {}, labels)[0]] == ["merged"]
     times = ticket_times(histories, stages, {})
     assert times["dropped"] == {"completed_at": created + HOUR, "landed_at": None}
-    assert times["merged-then-cancelled"] == {"completed_at": recent, "landed_at": None}
+    # Moving from Merged to Cancelled keeps the completion date.
+    assert times["merged-then-cancelled"] == {
+        "completed_at": created + 2 * HOUR,
+        "landed_at": None,
+    }
     assert times["revived"] == {
         "completed_at": created + 4 * HOUR,
         "landed_at": created + 3 * HOUR,

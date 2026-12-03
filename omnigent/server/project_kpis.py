@@ -508,23 +508,36 @@ def landed_crossings(
     ]
 
 
+def completed_at(history: list[dict[str, Any]]) -> int | None:
+    """When the ticket entered the end stages it's in now, or ``None`` if it isn't in one.
+
+    Moving between end stages, such as from Merged to Cancelled, keeps the date. A ticket
+    created in an end stage and never moved into one has none.
+    """
+    since = None
+    for entry in reversed(history):
+        if not entry["is_complete"]:
+            break
+        if not entry.get("created"):
+            since = entry["at"]
+    return since
+
+
 def ticket_times(
     histories: StageHistories, stages: list[dict[str, Any]], config: dict[str, Any]
 ) -> dict[str, dict[str, int | None]]:
     """Each ticket's ``completed_at`` and ``landed_at`` from its stage history.
 
-    ``completed_at`` is its latest move into an end stage, done or cancelled, while it's
-    still in one. ``landed_at`` is its latest move from before the landed stage to it or
-    later, while it's still at or past it; cancelled stages don't count as landed. Either
-    is ``None`` otherwise.
+    ``completed_at`` is when it entered the end stages it's in now (see
+    :func:`completed_at`). ``landed_at`` is its latest move from before the landed stage to
+    it or later, while it's still at or past it; cancelled stages don't count as landed.
+    Either is ``None`` otherwise.
     """
     landed_ids = landed_stage_ids(config, stages)
     times: dict[str, dict[str, int | None]] = {}
     for ticket_id, history in histories.items():
         last = history[-1] if history else None
-        completed = (
-            last["at"] if last and last["is_complete"] and not last.get("created") else None
-        )
+        completed = completed_at(history)
         landed = None
         if last and last["stage_id"] in landed_ids:
             crossings = landed_crossings(history, landed_ids)
