@@ -866,6 +866,9 @@ def test_identity_pages_batch_their_names_and_instructions(
     listed = store.list_identities(project)
     assert {role.id for role in listed.items} == {role.id for role in roles}
     assert cipher.calls == [("decrypt", 0, 6)]
+    assert {(role.name, role.instructions) for role in listed.items} == {
+        (f"Role {index}", "Instructions") for index in range(3)
+    }
     cipher.failure = "encrypt"
     with pytest.raises(envelope.EnvelopeCipherUnavailableError):
         store.create_identity(project, name="Not committed", actor_user_id=OWNER)

@@ -1115,6 +1115,18 @@ def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
     )
     assert edited is not None and edited.title == "Renamed"
     assert cipher.calls == [("decrypt", 0, 4), ("encrypt", 0, 3)]
+    persisted = store.get_ticket(project, ticket.id)
+    assert persisted is not None
+    assert (persisted.title, persisted.description) == ("Renamed", "New text")
+    previous_events = store.list_events(project, ticket.id)
+    cipher.failure = "encrypt"
+    with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+        store.update_ticket(
+            project, ticket.id, actor=PERSON, title="Not saved", description="Not saved"
+        )
+    cipher.failure = None
+    assert store.get_ticket(project, ticket.id) == persisted
+    assert store.list_events(project, ticket.id) == previous_events
     cipher.failure = "encrypt"
     with pytest.raises(envelope.EnvelopeCipherUnavailableError):
         _create(store, project, "Not committed")

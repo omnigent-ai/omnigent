@@ -27,12 +27,11 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
-    PROJECT_IDENTITY_NAME_MAX_STORED_BYTES,
     SqlProject,
     SqlProjectIdentity,
     current_workspace_id,
 )
-from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopeSizeError, open_text_envelopes
+from omnigent.db.envelope import EnvelopedText, EnvelopeSizeError, open_text_envelopes
 from omnigent.db.envelope_rows import (
     flush_envelope_rows,
     get_envelope_row,
@@ -585,11 +584,13 @@ class SqlAlchemyProjectIdentityStore:
             .limit(IDENTITY_MAX_COUNT + 1)
         )
         rows = list(session.execute(stmt.order_by(SqlProjectIdentity.id)))
+        column_type = SqlProjectIdentity.__table__.c.name.type
+        assert isinstance(column_type, EnvelopedText)
         names = open_text_envelopes(
             current_workspace_id(),
             [row[1] for row in rows],
-            max_stored_bytes=PROJECT_IDENTITY_NAME_MAX_STORED_BYTES,
-            domain=FACTORY_ENVELOPE_DOMAIN,
+            max_stored_bytes=column_type.max_stored_bytes,
+            domain=column_type.domain,
         )
         return {
             name.casefold() for row, name in zip(rows, names, strict=True) if row[0] != exclude_id
