@@ -998,10 +998,16 @@ def test_encrypted_pages_batch_and_distinguish_damage_from_outage(
             lambda: store.list_docs(project, "note"),
             lambda: store.read_events(project, "usage", first_day=day, last_day=day),
         ]
-        for read in reads:
+        for index, read in enumerate(reads):
             cipher.calls.clear()
             expected = read().items
             assert len(expected) == 3 and cipher.calls == [("decrypt", workspace, 3)]
+            if index == 0:
+                assert {doc.key: doc.payload for doc in expected} == {
+                    key: {"v": 1, "key": key} for key in ("a", "b", "c")
+                }
+            else:
+                assert sorted(event.payload["n"] for event in expected) == [0, 1, 2]
             cipher.damage = 1
             assert read().items == [expected[0], expected[2]]
             cipher.damage = None
