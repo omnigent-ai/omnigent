@@ -47,6 +47,85 @@ it("does not clear effort or routing in another session when a model change sett
   expect(setCostControlMode).not.toHaveBeenCalled();
 });
 
+it("clears a codex effort the new model's ladder drops, and skips it for a supplied one", async () => {
+  const setModel = vi.fn().mockResolvedValue(undefined);
+  const setEffort = vi.fn().mockResolvedValue(undefined);
+  useChatStore.setState({ conversationId: "one", setModel, setEffort });
+  const codexModelOptions = [
+    { id: "big", supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }] },
+  ];
+  await changeSessionModel("big", {
+    modelPickerKind: "codex",
+    selectedEffort: "high",
+    codexModelOptions,
+    costRoutingEligible: false,
+    routingOn: false,
+  });
+  expect(setEffort).toHaveBeenCalledWith(null);
+  await changeSessionModel("big", {
+    modelPickerKind: "codex",
+    selectedEffort: "high",
+    codexModelOptions,
+    costRoutingEligible: false,
+    routingOn: false,
+    nextEffort: "xhigh",
+  });
+  expect(setEffort).toHaveBeenCalledTimes(1);
+});
+
+it("scopes a targeted pick to its session", async () => {
+  const setModel = vi.fn().mockResolvedValue(undefined);
+  const setEffort = vi.fn().mockResolvedValue(undefined);
+  const setCostControlMode = vi.fn().mockResolvedValue(undefined);
+  useChatStore.setState({ conversationId: "one", setModel, setEffort, setCostControlMode });
+  await changeSessionModel("big", {
+    sessionId: "cell",
+    modelPickerKind: "claude",
+    selectedEffort: null,
+    codexModelOptions: [],
+    costRoutingEligible: true,
+    routingOn: true,
+  });
+  // The claude family confirms through the runner, and the follow-ups stay
+  // scoped to the targeted session.
+  expect(setModel).toHaveBeenCalledWith("big", {
+    expectConfirmation: true,
+    sessionId: "cell",
+  });
+  expect(setCostControlMode).toHaveBeenCalledWith("off", "cell");
+  expect(setEffort).not.toHaveBeenCalled();
+});
+
+it.each(["claude", "codex"] as const)(
+  "asks the %s runner to confirm the pick",
+  async (modelPickerKind) => {
+    const setModel = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ conversationId: "one", setModel });
+    await changeSessionModel("m", {
+      modelPickerKind,
+      selectedEffort: null,
+      codexModelOptions: [],
+      costRoutingEligible: false,
+      routingOn: false,
+    });
+    expect(setModel).toHaveBeenCalledWith("m", { expectConfirmation: true });
+  },
+);
+
+it("skips the runner confirmation for a launch preview's pick", async () => {
+  const setModel = vi.fn().mockResolvedValue(undefined);
+  useChatStore.setState({ conversationId: "one", setModel });
+  await changeSessionModel("m", {
+    modelPickerKind: "claude",
+    selectedEffort: null,
+    codexModelOptions: [],
+    costRoutingEligible: false,
+    routingOn: false,
+    modelsFromLaunchPreview: true,
+  });
+  expect(setModel).toHaveBeenCalledWith("m", { expectConfirmation: false });
+});
+
 it("reports a refused follow-up without losing the applied model", async () => {
   const setModel = vi.fn().mockResolvedValue(undefined);
   const setEffort = vi.fn().mockRejectedValue(new Error("Effort refused"));

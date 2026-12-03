@@ -5,6 +5,7 @@ import {
 } from "@/components/composer/HarnessPicker";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { WandSparklesIcon } from "lucide-react";
+import { toast } from "sonner";
 import { CompactShortcutKeys } from "@/components/KeyboardShortcut";
 import { ComposerConfigTooltipRows } from "@/components/composer/ComposerControls";
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
@@ -32,7 +33,7 @@ import { compactModelTriggerLabel, formatStatusEffortLabel } from "@/lib/compose
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { selectedModelForPicker, type NativeModelPickerKind } from "@/lib/composerCapabilities";
 import { modelPickerRows, type ModelPickerRow } from "@/lib/modelPickerRows";
-import { changeSessionModel } from "@/components/composer/changeSessionModel";
+import { ModelFollowUpError, changeSessionModel } from "@/components/composer/changeSessionModel";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useSessionField } from "@/components/composer/sessionPickerInputs";
 
@@ -213,8 +214,11 @@ export function SessionHarnessPicker({
     setStartingSession(wakesSession);
     try {
       await change();
-    } catch {
-      // The store rolls back a refused change, so the pill shows what applied.
+    } catch (error) {
+      // The store rolls back a refused change, so the pill shows what applied;
+      // a refused follow-up left the model applied with a stale setting, which
+      // the user should hear about.
+      if (error instanceof ModelFollowUpError) toast.error(error.message);
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -391,18 +395,18 @@ export function SessionHarnessPicker({
       onSelect: choice.onSelect ? () => stageModel(choice.key) : undefined,
     })),
   };
+  const fusionRowKey = composerFusionOption
+    ? modelRows.find((row) => row.id === composerFusionOption.id)?.key
+    : undefined;
   const cycleEffortSection: ComposerConfigSection | undefined =
     composerFusion !== undefined && isFusionModelUid(cycleModel) && !cycleRoutingOn
       ? buildFusionSections({
           descriptor: composerFusion,
           modelUid: cycleModel ?? composerFusion.default,
           testIdPrefix: "composer-agent",
-          onChange: (modelUid) =>
-            stageModel(
-              modelRows.find((row) => row.id === composerFusionOption?.id)?.key ??
-                composerFusionOption!.id,
-              modelUid,
-            ),
+          onChange: (modelUid) => {
+            if (fusionRowKey !== undefined) stageModel(fusionRowKey, modelUid);
+          },
           disabled: busy || pendingModelChange !== null,
         })[1]
       : (showEffort || modelPickerKind === "codex" || modelPickerKind === "devin") &&

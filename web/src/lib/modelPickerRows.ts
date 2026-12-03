@@ -82,15 +82,18 @@ export function modelPickerRows({
     });
   }
   for (const [index, model] of options.entries()) {
-    const first = options.find((option) => option.id === model.id);
     const descriptor = fusion?.fusion;
     const isFusionRow = descriptor !== undefined && model.id === fusion?.id;
     let value: string | null = model.id;
     if (isFusionRow) value = descriptor.default;
-    else if (supportsModelReset && first?.isDefault) value = null;
+    else if (
+      supportsModelReset &&
+      options.some((option) => option.id === model.id && option.isDefault)
+    )
+      value = null;
     let checked: boolean;
     if (isFusionRow) checked = !routingOn && isFusionModelUid(selected);
-    else checked = !routingOn && model.id === selected;
+    else checked = !routingOn && (model.id === selected || (value === null && selected === null));
     rows.push({
       key: `catalog:${index}:${model.id}`,
       kind: "catalog",
@@ -103,12 +106,16 @@ export function modelPickerRows({
       option: model,
     });
   }
-  if (selected && !isFusionModelUid(selected) && !options.some((model) => model.id === selected)) {
+  if (
+    selected &&
+    !(fusion !== undefined && isFusionModelUid(selected)) &&
+    !options.some((model) => model.id === selected)
+  ) {
     rows.push({
       key: "current",
       kind: "current",
       id: selected,
-      label: `${summary ?? "Default"} (current)`,
+      label: `${summary ?? selected} (current)`,
       value: selected,
       checked: !routingOn,
       disabled: true,

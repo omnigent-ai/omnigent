@@ -3248,6 +3248,45 @@ describe("Composer slash-command submit routing", () => {
     expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
   });
 
+  it("holds /model <name> while a change is in flight on the textarea engine", async () => {
+    const flight = deferred<void>();
+    const setModel = vi.fn(() => flight.promise);
+    useChatStore.setState({
+      setModel,
+      llmModel: "sonnet",
+      sessionModelOverride: null,
+      pendingModelChange: null,
+    });
+    const onSend = vi.fn();
+    render(
+      <Composer
+        {...composerProps({
+          onSend,
+          showModels: true,
+          modelPickerKind: "claude",
+          codexModelOptions: CLAUDE_MODEL_OPTIONS,
+        })}
+      />,
+    );
+    await openSessionModels();
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Fable" }));
+    await waitFor(() =>
+      expect(setModel).toHaveBeenCalledWith("fable", { expectConfirmation: true }),
+    );
+    // The picker's change is still in flight: a typed command waits instead of
+    // racing it, and the draft stays for a retry.
+    const ta = textarea();
+    fireEvent.change(ta, { target: { value: "/model opus" } });
+    fireEvent.keyDown(ta, { key: "Enter" });
+    expect(setModel).toHaveBeenCalledOnce();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(
+      screen.getByText("A session change is still applying. Try again in a moment."),
+    ).toBeVisible();
+    expect(ta.value).toBe("/model opus");
+    await act(async () => flight.resolve());
+  });
+
   it("shows one merged tooltip on the pill, carrying the model connection", async () => {
     useChatStore.setState({ llmModel: "sonnet" });
     const options = CLAUDE_MODEL_OPTIONS.map((option) => ({
@@ -10578,11 +10617,16 @@ describe("Composer config gear", () => {
       />,
     );
 
+    const resetsToDefault =
+      modelPickerKind === "opencode" ||
+      modelPickerKind === "acp" ||
+      modelPickerKind === "configured";
     await openSessionModels();
-    // A catalog default alone is not evidence of the session's current model.
+    // With nothing selected the session sits on the reset row of a resettable
+    // catalog; a non-reset catalog's default row is just another model.
     expect(screen.getByRole("menuitemcheckbox", { name: "Primary" })).toHaveAttribute(
       "aria-checked",
-      "false",
+      String(resetsToDefault),
     );
     expect(screen.queryByRole("menuitemcheckbox", { name: "Default" })).toBeNull();
     fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Alternate" }));
@@ -10591,10 +10635,6 @@ describe("Composer config gear", () => {
 
     await openSessionModels();
     fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Primary" }));
-    const resetsToDefault =
-      modelPickerKind === "opencode" ||
-      modelPickerKind === "acp" ||
-      modelPickerKind === "configured";
     await waitFor(() =>
       expect(setModel).toHaveBeenLastCalledWith(resetsToDefault ? null : "primary", {
         expectConfirmation: modelPickerKind === "claude" || modelPickerKind === "codex",
@@ -11264,9 +11304,10 @@ describe("saved sandbox inference policy", () => {
       );
       await openSessionModels();
       expect(screen.queryByTestId("composer-agent-model-default")).toBeNull();
+      // A null selection sits on the catalog's marked default row.
       expect(screen.getByRole("menuitemcheckbox", { name: "Primary" })).toHaveAttribute(
         "aria-checked",
-        String(llmModel === "private/default"),
+        String(llmModel === null || llmModel === "private/default"),
       );
       expect(screen.getByRole("menuitemcheckbox", { name: "Fast" })).toHaveAttribute(
         "aria-checked",
@@ -11433,20 +11474,23 @@ describe("Composer with the CodeMirror release flag on", () => {
       };
     }
 
-    it("opens while typing and applies an exact-id row directly", async () => {
+    it.each([
+      { name: "a noncurrent id", id: "two" },
+      { name: "the current id", id: "one" },
+    ])("opens while typing and applies $name directly", async ({ id }) => {
       const { editor } = await modelComposer();
-      type(editor, "/model two");
+      type(editor, `/model ${id}`);
       expect(editor).toHaveAttribute("role", "combobox");
       const controlsId = editor.getAttribute("aria-controls");
       expect(controlsId).toBeTruthy();
       expect(document.getElementById(controlsId ?? "")).toHaveAttribute("role", "listbox");
       expect(editor).toHaveAttribute(
         "aria-activedescendant",
-        screen.getByTestId("slash-argument-option-two").id,
+        screen.getByTestId(`slash-argument-option-${id}`).id,
       );
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() =>
-        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("two", {
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith(id, {
           expectConfirmation: true,
         }),
       );
@@ -11456,20 +11500,6 @@ describe("Composer with the CodeMirror release flag on", () => {
       fireEvent.keyDown(editor, { key: "Enter" });
       submitComposerForm(editor);
       expect(useChatStore.getState().setModel).toHaveBeenCalledOnce();
-    });
-    it("applies the checked row when its exact id was typed", async () => {
-      const { editor } = await modelComposer();
-      type(editor, "/model one");
-      expect(editor).toHaveAttribute(
-        "aria-activedescendant",
-        screen.getByTestId("slash-argument-option-one").id,
-      );
-      fireEvent.keyDown(editor, { key: "Enter" });
-      await waitFor(() =>
-        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("one", {
-          expectConfirmation: true,
-        }),
-      );
     });
     it("applies nothing when Enter confirms the already-checked Fusion row", async () => {
       const setEffort = vi.fn().mockResolvedValue(undefined);
@@ -11575,6 +11605,28 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(
         screen.getByText("A session change is still applying. Try again in a moment."),
       ).toBeVisible();
+      await settle();
+    });
+    it("keeps another session's composer unlocked while a change is in flight", async () => {
+      const { setModel, settle } = pendingSetModel();
+      setComposerState({ setModel });
+      const { editor } = await modelComposer();
+      type(editor, "/model two");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(setModel).toHaveBeenCalledOnce();
+      act(() => useChatStore.setState({ conversationId: "another-session" }));
+      // The other session's rows are enabled and its "/model <name>" send is
+      // not held by the first session's in-flight change.
+      type(editor, "/model tw");
+      const menu = screen.getByTestId("slash-argument-menu");
+      expect(within(menu).getByTestId("slash-argument-option-two")).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(setModel).toHaveBeenCalledWith("tw", { expectConfirmation: true }),
+      );
       await settle();
     });
     it("leaves modified arrows to the editor without recalling history while the list is open", async () => {
@@ -11737,9 +11789,10 @@ describe("Composer with the CodeMirror release flag on", () => {
       await waitFor(() => expect(targetOf(editor).value).toBe(""));
       await refuse();
       expect(toastError).toHaveBeenCalledWith("Model refused");
-      // An empty source draft is restored on return.
+      // The toast already reported the failure, so returning shows no inline hint.
       act(() => useChatStore.setState({ conversationId: "model-session" }));
       await waitFor(() => expect(targetOf(editor).value).toBe("/model two"));
+      expect(screen.queryByText("Model refused")).toBeNull();
       // A newer draft in the source session outlives the next stale failure.
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() => expect(setModel).toHaveBeenCalledTimes(2));

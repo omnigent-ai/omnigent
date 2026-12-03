@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import type { ComponentProps } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { toast } from "sonner";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { useChatStore } from "@/store/chatStore";
@@ -130,6 +131,31 @@ it("with a ⌘K source, offers Model and Reasoning Effort that change the sessio
   });
   await act(async () => chooseSettingValue(effort, "High"));
   await waitFor(() => expect(setEffort).toHaveBeenCalledWith("high"));
+});
+
+it("toasts a refused follow-up after the model applied", async () => {
+  useChatStore.setState({
+    conversationId: "active",
+    llmModel: "opus",
+    costControlModeOverride: "on",
+  });
+  const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+  const store = useChatStore.getState();
+  const setModel = vi.spyOn(store, "setModel").mockResolvedValue();
+  const setCostControlMode = vi
+    .spyOn(store, "setCostControlMode")
+    .mockRejectedValue(new Error("Routing refused"));
+  renderOpenSessionPicker("composer:active");
+  // With routing on the pill reads Smart Routing; the pick turns it back off.
+  const model = expectSetting(registeredPaletteCommands(), "Model", {
+    choices: ["Smart Routing", "Opus", "Sonnet"],
+  });
+  await act(async () => chooseSettingValue(model, "Sonnet"));
+  await waitFor(() =>
+    expect(setModel).toHaveBeenCalledWith("sonnet", { expectConfirmation: true }),
+  );
+  await waitFor(() => expect(setCostControlMode).toHaveBeenCalledWith("off"));
+  expect(toastError).toHaveBeenCalledWith("The model applied, but turning routing off failed.");
 });
 
 it("shows and changes the given session, not the active conversation", async () => {

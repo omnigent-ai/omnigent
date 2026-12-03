@@ -21,11 +21,10 @@ describe("model picker row projection", () => {
     expect(makeRows({ inferenceConfigured: true }).map((row) => row.kind)).toEqual(["catalog"]);
     expect(makeRows({ supportsModelReset: false }).map((row) => row.kind)).toEqual(["catalog"]);
     expect(
-      makeRows({ options: [{ id: "primary", isDefault: true }] }).map(({ kind, value }) => [
-        kind,
-        value,
-      ]),
-    ).toEqual([["catalog", null]]);
+      makeRows({ options: [{ id: "primary", isDefault: true }] }).map(
+        ({ kind, value, checked }) => [kind, value, checked],
+      ),
+    ).toEqual([["catalog", null, true]]);
     expect(
       makeRows({ options: [{ id: "primary", isDefault: true }], supportsModelReset: false })[0]
         .value,
@@ -65,8 +64,16 @@ describe("model picker row projection", () => {
     expect(rows.find((row) => row.id === "default")?.value).toBe("default");
     const duplicates = makeRows({ options: [{ id: "same" }, { id: "same", isDefault: true }] });
     expect(new Set(duplicates.map((row) => row.key)).size).toBe(duplicates.length);
-    expect(duplicates.map((row) => row.value)).toEqual(["same", "same"]);
+    expect(duplicates.map((row) => row.value)).toEqual([null, null]);
     expect(makeRows({ selected: "retired", routingOn: true }).at(-1)?.checked).toBe(false);
+  });
+  it("keeps a Fusion-shaped unlisted selection when the catalog has no Fusion row", () => {
+    const rows = makeRows({ options: [{ id: "one" }], selected: "fusion-a-b", summary: null });
+    expect(rows.at(-1)).toMatchObject({
+      kind: "current",
+      id: "fusion-a-b",
+      label: "fusion-a-b (current)",
+    });
   });
   it("propagates disabled status and detail without changing catalog application ids", () => {
     const rows = makeRows({

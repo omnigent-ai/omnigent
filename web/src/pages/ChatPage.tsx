@@ -2541,7 +2541,8 @@ export { isComposerReadOnly };
 // Requests outlive a Composer when the user switches to the terminal view.
 const pendingLoopCommands = new Map<string, symbol>();
 interface LoopCommandFeedback {
-  hint: string;
+  /** Absent when the failure was already reported somewhere the user saw. */
+  hint?: string;
   restoreDraft?: string;
 }
 const useLoopCommandFeedback = create<ReadonlyMap<string, LoopCommandFeedback>>(() => new Map());
@@ -2939,8 +2940,29 @@ function ComposerImpl(
   const composerBranch = useChatStore((s) => s.gitBranch);
   const claudePermissionMode = useChatStore((s) => s.claudePermissionMode);
   const codexApprovalMode = useChatStore((s) => s.codexApprovalMode);
-  const [configBusy, setConfigBusy] = useState(false);
-  const configBusyRef = useRef(false);
+  // A config change (model pick, permission mode) is busy only for the session
+  // it started in, so another session's composer stays unlocked meanwhile.
+  const [configBusyChange, setConfigBusyChange] = useState<{ session: string | null } | null>(null);
+  const configBusyChangeRef = useRef<{ session: string | null } | null>(null);
+  const setConfigBusy = (busy: boolean) => {
+    const session = useChatStore.getState().conversationId;
+    configBusyChangeRef.current = busy ? { session } : null;
+    setConfigBusyChange(busy ? { session } : null);
+  };
+  const configBusy = configBusyChange !== null && configBusyChange.session === conversationId;
+  const configBusyRef = useMemo(
+    () => ({
+      get current() {
+        const flight = configBusyChangeRef.current;
+        return flight !== null && flight.session === useChatStore.getState().conversationId;
+      },
+      // The picker writes the flag directly; route it through the same scoping.
+      set current(busy: boolean) {
+        setConfigBusy(busy);
+      },
+    }),
+    [],
+  );
   // The active conversation's picker props; ChatPage's fallbacks arrive through the inputs.
   const sessionHarnessPicker = useSessionHarnessPickerProps({
     sessionId: undefined,
@@ -3331,7 +3353,7 @@ function ComposerImpl(
       return;
     if (useLoopCommandFeedback.getState().get(composerSessionId) !== loopFeedback) return;
     setLoopCommandFeedback(composerSessionId);
-    setCommandError(loopFeedback.hint);
+    setCommandError(loopFeedback.hint ?? null);
     if (
       loopFeedback.restoreDraft !== undefined &&
       valueRef.current === "" &&
@@ -4311,12 +4333,16 @@ function ComposerImpl(
             if (stored === undefined || (stored.text === "" && stored.files.length === 0))
               setSessionDraft(sourceSessionId, { text: sourceText, files: [] });
           }
-          const feedback =
-            followUp || sourceSessionId === null
-              ? { hint: message }
-              : { hint: message, restoreDraft: sourceText };
-          if (sourceSessionId !== null) setLoopCommandFeedback(sourceSessionId, feedback);
-          if (useChatStore.getState().conversationId !== sourceSessionId) toast.error(message);
+          // A switch has already reported through the toast, so its feedback
+          // carries only the draft and returning does not repeat the error.
+          const switched = useChatStore.getState().conversationId !== sourceSessionId;
+          if (sourceSessionId !== null && (!switched || !followUp)) {
+            const feedback: { hint?: string; restoreDraft?: string } = {};
+            if (!switched) feedback.hint = message;
+            if (!followUp) feedback.restoreDraft = sourceText;
+            setLoopCommandFeedback(sourceSessionId, feedback);
+          }
+          if (switched) toast.error(message);
         })
         .finally(() => {
           configBusyRef.current = false;

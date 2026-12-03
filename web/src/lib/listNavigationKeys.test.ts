@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   holdReadlineStep,
+  isListEventBlocked,
   isPickListTarget,
   pickListInputProps,
   pickListOwnsKey,
@@ -26,6 +27,18 @@ function mount(html: string): HTMLElement {
 
 afterEach(() => {
   document.body.replaceChildren();
+});
+
+describe("isListEventBlocked", () => {
+  const blocked = (extra: Record<string, unknown>) =>
+    isListEventBlocked({ key: "Enter", ...extra });
+  it("blocks IME compositions and already-handled events, at either level", () => {
+    expect(blocked({ isComposing: true })).toBe(true);
+    expect(blocked({ keyCode: 229 })).toBe(true);
+    expect(blocked({ nativeEvent: { isComposing: true } })).toBe(true);
+    expect(blocked({ defaultPrevented: true })).toBe(true);
+    expect(blocked({})).toBe(false);
+  });
 });
 
 describe("readlineListStep", () => {

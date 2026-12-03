@@ -83,25 +83,45 @@ it("stays closed while the input's selection spans a range", () => {
   act(() => view.result.current.onSelectionChange(target(10, 10)));
   expect(view.result.current.open).toBe(true);
 });
-it("disabled and absent selections let Enter submit; Retry runs only after navigation", () => {
-  const retry = vi.fn();
-  const choose = vi.fn();
+it("a disabled checked selection lets Enter submit", () => {
+  const onChoose = vi.fn();
   const view = stage({
     rows: [row("old", { checked: true, disabled: true })],
-    status: "error",
-    retry,
-    onChoose: choose,
+    onChoose,
   });
   expect(view.result.current.handleKey(key("Enter"), intent)).toBe(false);
   act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
   expect(view.result.current.handleKey(key("Enter"), intent)).toBe(false);
+  expect(onChoose).not.toHaveBeenCalled();
+});
+it("Retry runs only after an explicit move onto its row", () => {
+  const retry = vi.fn();
+  const onChoose = vi.fn();
+  const view = stage({ rows: [], status: "error", retry, onChoose });
   act(() => void view.result.current.handleKey(key("Tab"), intent));
+  expect(retry).not.toHaveBeenCalled();
   act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
   expect(view.result.current.handleKey(key("Tab"), intent)).toBe(true);
   expect(retry).not.toHaveBeenCalled();
   act(() => void view.result.current.handleKey(key("Enter"), intent));
   expect(retry).toHaveBeenCalledOnce();
-  expect(choose).not.toHaveBeenCalled();
+  expect(onChoose).not.toHaveBeenCalled();
+});
+it("a locked stage ignores choose and retry", () => {
+  const retry = vi.fn();
+  const onChoose = vi.fn();
+  const view = stage({
+    rows: [row("old")],
+    status: "error",
+    retry,
+    onChoose,
+    allowOpen: false,
+  });
+  expect(view.result.current.open).toBe(false);
+  view.result.current.choose(row("old"));
+  view.result.current.retry();
+  expect(retry).not.toHaveBeenCalled();
+  expect(onChoose).not.toHaveBeenCalled();
 });
 it("only plain arrows and Ctrl-N/P navigate; send chord bypasses selection", () => {
   const view = stage();

@@ -63,6 +63,9 @@ export function normalizeListEvent(event: Omit<LooseKeyEvent, "preventDefault">)
     altKey: event.altKey === true,
     shiftKey: event.shiftKey === true,
     defaultPrevented: event.defaultPrevented === true,
+    // A native DOM event carries composition at the top level, not on nativeEvent.
+    isComposing: event.isComposing === true ? true : undefined,
+    keyCode: event.keyCode,
     nativeEvent: event.nativeEvent,
   };
 }
@@ -174,6 +177,9 @@ interface LooseKeyEvent {
   altKey?: boolean;
   shiftKey?: boolean;
   defaultPrevented?: boolean;
+  /** A native DOM KeyboardEvent carries composition at the top level. */
+  isComposing?: boolean;
+  keyCode?: number;
   nativeEvent?: { isComposing?: boolean; keyCode?: number };
   preventDefault: () => void;
 }
