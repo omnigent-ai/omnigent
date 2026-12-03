@@ -6,6 +6,7 @@ const {
   FLOATING_COMPOSER_PRELOAD_DELAY_MS,
   FLOATING_COMPOSER_READY_FALLBACK_MS,
   FLOATING_COMPOSER_SHOWN_CHANNEL,
+  FLOATING_COMPOSER_UNFOCUSED_OPACITY,
   createFloatingComposerController,
   createFloatingComposerPreloader,
   fadeInFloatingComposer,
@@ -62,6 +63,9 @@ class FakePanel extends EventEmitter {
   }
   moveTop() {
     this.calls.push("moveTop");
+  }
+  setOpacity(value) {
+    this.calls.push(`setOpacity:${value}`);
   }
   focus() {
     this.calls.push("focus");
@@ -167,6 +171,18 @@ test("a hidden panel comes on screen through present; showing a visible one focu
   assert.deepEqual(panel.calls, ["webContents.focus", `send:${FLOATING_COMPOSER_SHOWN_CHANNEL}`]);
   assert.equal(presented.length, 1);
   assert.equal(panel.visible, true, "a second press never closes the panel");
+});
+
+test("the panel fades while another app has the focus and is solid again on regaining it", () => {
+  const { controller, created } = setup();
+  controller.show("https://a.example");
+  const [panel] = created;
+  panel.calls.length = 0;
+  panel.emit("blur");
+  assert.deepEqual(panel.calls, [`setOpacity:${FLOATING_COMPOSER_UNFOCUSED_OPACITY}`]);
+  panel.calls.length = 0;
+  panel.emit("focus");
+  assert.deepEqual(panel.calls, ["setOpacity:1"]);
 });
 
 test("keeps one panel per server identity", () => {

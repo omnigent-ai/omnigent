@@ -96,6 +96,8 @@ const FLOATING_COMPOSER_FADE_MS = 120;
 const FLOATING_COMPOSER_READY_FALLBACK_MS = 1000;
 /** How long the app stays quiet after a page can render the panel before it's built hidden. */
 const FLOATING_COMPOSER_PRELOAD_DELAY_MS = 3000;
+/** The panel's opacity while another app has the focus, so it reads as not in use. */
+const FLOATING_COMPOSER_UNFOCUSED_OPACITY = 0.92;
 /** Each panel's current fade, so reopening mid-fade stops the one before. */
 const fades = new WeakMap();
 
@@ -313,6 +315,8 @@ function createFloatingComposerController(deps) {
     };
     panel.on("moved", scheduleSave);
     panel.on("resized", scheduleSave);
+    panel.on("blur", () => panel.setOpacity(FLOATING_COMPOSER_UNFOCUSED_OPACITY));
+    panel.on("focus", () => panel.setOpacity(1));
     // A new document, or a renderer that went away, can't still have the picker open or be ready.
     const endDocument = () => {
       pickerOpen.delete(panel);
@@ -531,6 +535,7 @@ module.exports = {
   FLOATING_COMPOSER_FADE_MS,
   FLOATING_COMPOSER_PRELOAD_DELAY_MS,
   FLOATING_COMPOSER_READY_FALLBACK_MS,
+  FLOATING_COMPOSER_UNFOCUSED_OPACITY,
   FLOATING_COMPOSER_PATH,
   FLOATING_COMPOSER_SHOWN_CHANNEL,
   FRAME_SETTINGS_KEY,
