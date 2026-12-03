@@ -1103,8 +1103,7 @@ const PAGE_SCRIPT = `
     return run("reset", async () => {
       const cur = await cols.climbs.get(c.id);
       if (cur) {
-        if (!["new", "planned", "not_feasible", "evaluating"].includes(cur.value.stage)) throw new Error("This climb has already started; it cannot be discarded.");
-        if (cur.value.stage === "evaluating" && !evaluationStopped(c)) throw new Error("The evaluation is still running, or its status is not known yet.");
+        if (!["new", "planned", "not_feasible"].includes(cur.value.stage)) throw new Error("This climb has already started or is being evaluated; it cannot be discarded.");
         status = cur.value.stage === "not_feasible" ? "not_feasible" : "saved";
         attempted = true;
         await cols.climbs.delete(c.id, { ifVersion: cur.version });
@@ -1132,11 +1131,10 @@ const PAGE_SCRIPT = `
     const again = () => act("eval", "evaluate_climb", (drafts[ctxId] || "").trim() ? { climb_id: c.id, context: drafts[ctxId].trim() } : { climb_id: c.id }, undefined, undefined, false, preStartBinding("eval", c));
     return h("div", { class: "card stack attn-soft" },
       h("h3", {}, "The evaluation did not finish"),
-      h("p", { class: "sub small-text" }, "No check is running, and this target has no verdict yet. Evaluate again, with anything the agent missed, or pick a different target."),
+      h("p", { class: "sub small-text" }, "No check is running, and this target has no verdict yet. Evaluate again, with anything the agent missed."),
       field(ctxId, { multiline: true, rows: 2, placeholder: "Anything it should know? Dashboards, commands, constraints (optional)", "data-omnigent-requires": "action" }),
       h("div", { class: "row" },
-        h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: again }, busy.has("eval") ? "Requesting…" : "Evaluate again"),
-        changeTargetControl(c)),
+        h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: again }, busy.has("eval") ? "Requesting…" : "Evaluate again")),
       errLine("reset"));
   }
   function renderPre(c) {

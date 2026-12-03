@@ -973,7 +973,7 @@ describe("bug burndown page", () => {
 describe("bug burndown failed checks", () => {
   const CHECKING = { ...planned, stage: "evaluating" };
 
-  it("offers Check again and a different queue when a check stopped before a verdict", async () => {
+  it("offers Check again, and no discard, when a check stopped before a verdict", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));
     await page.load({ queues: { q1: CHECKING } });
@@ -989,7 +989,7 @@ describe("bug burndown failed checks", () => {
     );
     expect(document.body.textContent).toContain("Check queue ended: failed");
     expect(button("Check again")).toBeDefined();
-    expect(button("Pick a different queue")).toBeDefined();
+    expect(button("Pick a different queue")).toBeUndefined();
     expect(button("Go: start the burndown")).toBeUndefined();
   });
 
@@ -999,6 +999,7 @@ describe("bug burndown failed checks", () => {
     await page.load({ queues: { q1: CHECKING } });
     await waitFor(() => expect(document.body.textContent).toContain("The check is still running"));
     expect(button("Check again")).toBeUndefined();
+    expect(button("Pick a different queue")).toBeUndefined();
     expect(page.requests).toHaveLength(0);
   });
 

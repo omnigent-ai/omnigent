@@ -1295,6 +1295,9 @@ describe("where was I tasks", () => {
     ).not.toBeNull();
     (byId("card-client").querySelector("button.answer") as HTMLButtonElement).click();
     expect(shown.map((entry) => entry.sessionId)).toEqual(["s2"]);
+    (byId("others-list").querySelector("button.answer") as HTMLButtonElement).click();
+    expect(shown.map((entry) => entry.sessionId)).toEqual(["s2", "s3"]);
+    expect(shown[1].anchor.classList.contains("answer")).toBe(true);
   });
 
   it("takes Answer from Omnigent's report and the status from the space's own polls", async () => {

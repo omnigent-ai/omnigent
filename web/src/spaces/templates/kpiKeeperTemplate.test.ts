@@ -970,7 +970,7 @@ describe("kpi keeper failed checks", () => {
     params: { watch_id: "w1" },
   };
 
-  it("shows a failed check and offers Check again and a different KPI when the page did not send it", async () => {
+  it("shows a failed check and offers Check again, not discard, when the page did not send it", async () => {
     const page = startKeeper();
     await waitFor(() => expect(page.ready()).toBe(true));
     await page.load({ watches: { w1: CHECKING } });
@@ -981,7 +981,7 @@ describe("kpi keeper failed checks", () => {
     expect(document.body.textContent).toContain("Ended: failed");
     expect(document.body.textContent).not.toContain("The agent is checking");
     expect(button("Check again")).toBeDefined();
-    expect(button("Pick a different KPI")).toBeDefined();
+    expect(button("Pick a different KPI")).toBeUndefined();
     expect(page.requests).toHaveLength(0);
   });
 

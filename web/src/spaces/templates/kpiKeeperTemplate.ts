@@ -1098,8 +1098,7 @@ const PAGE_SCRIPT = `
     return run("reset", async () => {
       const cur = await cols.watches.get(w.id);
       if (cur) {
-        if (!["new", "planned", "not_feasible", "evaluating"].includes(cur.value.stage)) throw new Error("This watch has already started; it cannot be discarded.");
-        if (cur.value.stage === "evaluating" && !checkStopped(w)) throw new Error("The check is still running, or its status is not known yet.");
+        if (!["new", "planned", "not_feasible"].includes(cur.value.stage)) throw new Error("This watch has already started or is being evaluated; it cannot be discarded.");
         attempted = true;
         await cols.watches.delete(w.id, { ifVersion: cur.version });
       } else if (!attempted) throw new Error("This KPI was already deleted.");
@@ -1126,11 +1125,10 @@ const PAGE_SCRIPT = `
     const again = () => act("eval", "evaluate_watch", (drafts[ctxId] || "").trim() ? { watch_id: w.id, context: drafts[ctxId].trim() } : { watch_id: w.id }, undefined, undefined, false, preStartBinding("eval", w));
     return h("div", { class: "card stack attn-soft" },
       h("h3", {}, "The check did not finish"),
-      h("p", { class: "sub small-text" }, "No check is running, and this KPI has no verdict yet. Check again, with anything the agent missed, or pick a different KPI."),
+      h("p", { class: "sub small-text" }, "No check is running, and this KPI has no verdict yet. Check again, with anything the agent missed."),
       field(ctxId, { multiline: true, rows: 2, placeholder: "Anything it should know? Dashboards, queries, connections (optional)", "data-omnigent-requires": "action" }),
       h("div", { class: "row" },
-        h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: again }, busy.has("eval") ? "Requesting…" : "Check again"),
-        changeTargetControl(w)),
+        h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: again }, busy.has("eval") ? "Requesting…" : "Check again")),
       errLine("reset"));
   }
   function renderPre(w) {

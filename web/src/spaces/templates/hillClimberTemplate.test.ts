@@ -2062,7 +2062,7 @@ describe("hill climber failed actions", () => {
     requestedAt: "2026-12-02T10:00:00Z",
   };
 
-  it("shows a failed evaluation and offers Evaluate again and a different target when the page did not send it", async () => {
+  it("shows a failed evaluation and offers Evaluate again, not discard, when the page did not send it", async () => {
     const page = startClimber();
     await waitFor(() => expect(page.ready()).toBe(true));
     await page.load({ climbs: { c1: EVALUATING } });
@@ -2073,7 +2073,8 @@ describe("hill climber failed actions", () => {
     expect(document.body.textContent).toContain("Ended: failed");
     expect(document.body.textContent).not.toContain("The agent is evaluating");
     expect(button("Evaluate again")).toBeDefined();
-    expect(button("Pick a different target")).toBeDefined();
+    // Another editor may be evaluating the same target: the page does not offer deletion here.
+    expect(button("Pick a different target")).toBeUndefined();
     expect(page.requests).toHaveLength(0);
   });
 
@@ -2107,16 +2108,14 @@ describe("hill climber failed actions", () => {
     expect(page.requests).toHaveLength(0);
   });
 
-  it("lets the person discard a target whose evaluation stopped before a verdict", async () => {
+  it("does not let the person discard a target while its evaluation may still be running", async () => {
     const page = startClimber();
     await waitFor(() => expect(page.ready()).toBe(true));
     await page.load({ climbs: { c1: EVALUATING } });
     page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
-    await waitFor(() => expect(button("Pick a different target")).toBeDefined());
-    button("Pick a different target")?.click();
-    await waitFor(() => expect(button("Discard")).toBeDefined());
-    button("Discard")?.click();
-    await waitFor(() => expect(page.deletions).toEqual([{ collection: "climbs", id: "c1" }]));
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined());
+    expect(button("Pick a different target")).toBeUndefined();
+    expect(page.deletions).toEqual([]);
   });
 
   it("shows a failed revision on the plan after a reload, and the plan stays ready for Go", async () => {
@@ -2161,6 +2160,34 @@ describe("hill climber failed actions", () => {
       expect(document.body.textContent).toContain("Pausing failed: the loop did not stop."),
     );
     expect(button("Pause")?.disabled).toBe(false);
+  });
+
+  it("drops a failed pause once a later request succeeds", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: CLIMBING } });
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          id: "a-ctl",
+          action: "control_climb",
+          status: "failed",
+          summary: "Pausing failed: the loop did not stop.",
+          params: { command: "pause" },
+          requestedAt: "2026-12-03T10:01:00Z",
+        },
+        {
+          id: "a-ctl-2",
+          action: "control_climb",
+          status: "done",
+          summary: "Paused.",
+          params: { command: "pause" },
+          requestedAt: "2026-12-03T10:02:00Z",
+        },
+      ],
+    } as never);
+    await waitFor(() => expect(document.body.textContent).not.toContain("Pausing failed"));
   });
 
   it("tells the agent what to leave behind when an evaluation, revision or start fails", () => {
