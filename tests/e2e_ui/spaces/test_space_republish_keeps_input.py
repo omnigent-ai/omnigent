@@ -72,4 +72,5 @@ def test_publishing_a_newer_version_keeps_the_draft_until_the_viewer_reloads(
     expect(frame.locator("#version")).to_have_text("version one")
 
     page.get_by_role("button", name="Reload").click()
+    expect(_space_frame(page).locator("#version")).to_have_text("version two", timeout=_UI_MS)
     expect(_space_frame(page).get_by_label("Draft")).to_have_value("")
