@@ -92,10 +92,9 @@ import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource
 
 /**
  * Policy for the uploaded document. Inline script and style only (the space is one
- * self-contained HTML file); no network requests, nested frames, forms, plugins, or workers.
- * Nested frames are refused in the markup (`buildSpaceFrameDocument`) and by the frame runtime
- * (`omnigentSdkRuntimeSource.ts`); the app's own `frame-src 'none'` policy (web/index.html)
- * stops the frame navigating away. See designs/SPACES.md, "What space code can send out".
+ * self-contained HTML file); no network requests, forms, plugins, or workers. Its own
+ * navigation is limited by the host document `buildSpaceHostDocument` builds around it.
+ * See designs/SPACES.md, "What space code can send out".
  */
 export const SPACE_CONTENT_SECURITY_POLICY = [
   "default-src 'none'",
@@ -119,11 +118,6 @@ export const SPACE_FRAME_SANDBOX = "allow-scripts";
 
 const LEADING_DOCTYPE = /^\s*<!doctype[^>]*>/i;
 
-// Opening or closing tags of elements that make a nested browsing context. Escaping the `<`
-// shows them as text instead of creating a frame.
-const NESTED_CONTEXT_TAG =
-  /<(?=\/?(?:iframe|frame|frameset|object|embed|portal|fencedframe)(?![a-z0-9_-]))/gi;
-
 /**
  * The frame's document: the CSP and SDK bootstrap precede the space's content (after its
  * doctype, for standards mode), and DNS prefetching is off. A later frame navigation closes the
@@ -131,9 +125,64 @@ const NESTED_CONTEXT_TAG =
  */
 export function buildSpaceFrameDocument(html: string, bootstrapScript: string): string {
   const doctype = LEADING_DOCTYPE.exec(html)?.[0].trim() ?? "<!DOCTYPE html>";
-  const body = html.replace(LEADING_DOCTYPE, "").replace(NESTED_CONTEXT_TAG, "&lt;");
+  const body = html.replace(LEADING_DOCTYPE, "");
   const policy = SPACE_CONTENT_SECURITY_POLICY.replace(/"/g, "&quot;");
   return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><script>${bootstrapScript}</script>\n${body}`;
+}
+
+/** Sizes the host document so the space frame fills it, with no gap around it. */
+const SPACE_HOST_DOCUMENT_STYLE =
+  "html,body{margin:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}";
+
+/** Relays messages between the app and the space frame, and reports a second load of the frame. */
+const SPACE_RELAY_SCRIPT = `(function () {
+  var space = document.getElementById('space');
+  var frameId = document.body.getAttribute('data-frame-id');
+  var nonce = document.body.getAttribute('data-nonce');
+  var loads = 0;
+  window.addEventListener('message', function (event) {
+    if (event.source === window.parent) {
+      space.contentWindow.postMessage(event.data, '*', event.ports);
+    } else if (event.source === space.contentWindow) {
+      window.parent.postMessage(event.data, '*');
+    }
+  });
+  space.addEventListener('load', function () {
+    loads += 1;
+    if (loads > 1) {
+      window.parent.postMessage({ type: '${SPACE_LEAVING_MESSAGE_TYPE}', frameId: frameId, nonce: nonce }, '*');
+    }
+  });
+})();`;
+
+function escapeAttribute(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/**
+ * The document the app embeds for a space. The space frame is its child, so its
+ * `frame-src 'none'` policy limits the space's own navigation. Only this document is affected:
+ * the app's other frames keep their own policy. Messages between the app and the space frame go
+ * through its relay.
+ */
+export function buildSpaceHostDocument(
+  spaceDocument: string,
+  mount: { frameId: string; nonce: string },
+): string {
+  return (
+    `<!DOCTYPE html><html><head><meta charset="utf-8">` +
+    `<meta http-equiv="Content-Security-Policy" content="frame-src 'none'">` +
+    `<style>${SPACE_HOST_DOCUMENT_STYLE}</style></head>` +
+    `<body data-frame-id="${escapeAttribute(mount.frameId)}" data-nonce="${escapeAttribute(mount.nonce)}">` +
+    `<iframe id="space" sandbox="${SPACE_FRAME_SANDBOX}" allow="" referrerpolicy="no-referrer" ` +
+    `srcdoc="${escapeAttribute(spaceDocument)}"></iframe>` +
+    `<script>${SPACE_RELAY_SCRIPT}</script></body></html>`
+  );
 }
 
 const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set<SpaceCapability>([
@@ -349,6 +398,10 @@ export function SpaceFrame({
   const htmlContent = useMemo(
     () => buildSpaceFrameDocument(content.html, buildOmnigentSdkBootstrapScript(mount)),
     [content.html, mount],
+  );
+  const hostDocument = useMemo(
+    () => buildSpaceHostDocument(htmlContent, mount),
+    [htmlContent, mount],
   );
 
   // Actions and navigation need a gesture inside the space (see `spaceGestureGate`).
@@ -985,7 +1038,7 @@ export function SpaceFrame({
               sandbox={SPACE_FRAME_SANDBOX}
               allow=""
               referrerPolicy="no-referrer"
-              srcDoc={htmlContent}
+              srcDoc={hostDocument}
               onLoad={(event) => {
                 const frameWindow = event.currentTarget.contentWindow;
                 if (frameWindow) {

@@ -216,16 +216,20 @@ The frame's write and action controls follow these: the SDK disables controls ma
 
 ## What space code can send out
 
-The frame's CSP is set to block every network request a page can make on its own: `fetch`,
-XHR, WebSockets, scripts, styles, fonts, images, and forms. Nested frames are refused, both in
-the space's markup and by the frame runtime, which wraps the APIs that create them. The app's
-own policy (`frame-src 'none'` in `web/index.html`) stops the frame's document from navigating to
-another page. If a frame starts to leave its page anyway, it reports that before its document
-goes, and the host stops it and says so. The frame's window has no peer connection constructor,
-and the policy sets no `webrtc` directive, since browsers that support one don't enforce it
-everywhere. The tests check the policy the web app sets, not a browser enforcing it, so this
-rests on the browser's CSP and sandbox support. So treat space code as able to send out anything
-it can read:
+The frame's CSP blocks every network request a page makes on its own: `fetch`, XHR,
+WebSockets, scripts, styles, fonts, images, and forms. The tests check the policy the web app
+sets, not a browser enforcing it, so this rests on the browser's CSP and sandbox support.
+
+The host document that embeds a space's frame (`buildSpaceHostDocument`) sets `frame-src 'none'`,
+so the frame cannot navigate itself to another page. That policy covers space frames only; the
+app's other frames are unchanged. If a frame starts to leave its page anyway, it reports that
+before its document goes, and the host stops the frame and says so.
+
+Two things are not enforced. A frame's script can create a nested document, which runs with its
+own window where the frame's removals of browser APIs do not apply. Browsers offer no policy that
+closes that path in every case, and the policy sets no `webrtc` directive, since browsers that
+support one don't enforce it everywhere. So treat space code as able to send out anything it can
+read:
 
 - the space's own records and comments, which everyone the space is shared with can read
   anyway;

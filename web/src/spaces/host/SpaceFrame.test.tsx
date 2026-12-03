@@ -14,6 +14,7 @@ import {
   SPACE_CONTENT_SECURITY_POLICY,
   SpaceFrame,
   buildSpaceFrameDocument,
+  buildSpaceHostDocument,
   selectionPopupPosition,
 } from "./SpaceFrame";
 import type { Space, SpaceContent } from "../api/spaceApi";
@@ -107,11 +108,11 @@ function renderFrame(info: ServerInfo | "loading" = "loading") {
   return { ...view, frame };
 }
 
-/** The frame ID and nonce the bootstrap script in the frame's document carries. */
+/** The frame ID and nonce the app's host document for the space carries. */
 function mountOf(frame: HTMLIFrameElement): { frameId: string; nonce: string } {
   const srcDoc = frame.getAttribute("srcdoc") ?? "";
-  const frameId = /"frameId":"([^"]+)"/.exec(srcDoc)?.[1] ?? "";
-  const nonce = /"nonce":"([^"]+)"/.exec(srcDoc)?.[1] ?? "";
+  const frameId = /data-frame-id="([^"]+)"/.exec(srcDoc)?.[1] ?? "";
+  const nonce = /data-nonce="([^"]+)"/.exec(srcDoc)?.[1] ?? "";
   return { frameId, nonce };
 }
 
@@ -131,6 +132,18 @@ afterEach(() => {
   resetSpaceRailRequests();
 });
 
+describe("buildSpaceHostDocument", () => {
+  it("embeds the space document in a sandboxed frame under a frame-src policy", () => {
+    const hostDocument = buildSpaceHostDocument("<p>Hi</p>", { frameId: "frame-1", nonce: "n-1" });
+
+    expect(hostDocument).toContain(`content="frame-src 'none'"`);
+    expect(hostDocument).toContain('data-frame-id="frame-1"');
+    expect(hostDocument).toContain('data-nonce="n-1"');
+    expect(hostDocument).toContain('sandbox="allow-scripts"');
+    expect(hostDocument).toContain('srcdoc="&lt;p&gt;Hi&lt;/p&gt;"');
+  });
+});
+
 describe("buildSpaceFrameDocument", () => {
   it("puts the CSP and the bootstrap first, after the doctype", () => {
     const document = buildSpaceFrameDocument(CONTENT.html, "window.boot = 1;");
@@ -143,18 +156,6 @@ describe("buildSpaceFrameDocument", () => {
 
   it("adds a doctype to HTML without one", () => {
     expect(buildSpaceFrameDocument("<p>Hi</p>", "").startsWith("<!DOCTYPE html><meta")).toBe(true);
-  });
-
-  it("shows markup for nested frames as text rather than creating them", () => {
-    const document = buildSpaceFrameDocument(
-      '<p>Hi</p><iframe srcdoc="<b>x</b>"></iframe><FRAME src="a"><object data="b"></object>',
-      "",
-    );
-
-    expect(document).toContain('&lt;iframe srcdoc="<b>x</b>"');
-    expect(document).toContain('&lt;FRAME src="a"');
-    expect(document).toContain("&lt;object data");
-    expect(document).toContain("<p>Hi</p>");
   });
 
   it("sets a content security policy that lists no network sources", () => {
