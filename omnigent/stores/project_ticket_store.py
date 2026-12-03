@@ -53,6 +53,7 @@ from omnigent.entities.project_ticket import (
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
+    NOTIFICATION_UNDELIVERABLE,
     REVIEW_CONFIG_KEY,
     STAGE_EDIT_TICKET_MAX,
     TICKET_OUTCOMES_CONFIG_KEY,
@@ -4423,6 +4424,54 @@ class ProjectTicketStore:
                 .values(notification_state=NOTIFICATION_ESCALATED)
             )
             return int(cast(CursorResult, result).rowcount or 0)
+
+    def give_up_stale_notifications(
+        self, *, before: int, limit: int = 500
+    ) -> builtins.list[dict[str, Any]]:
+        """Privileged delivery worker: stop retrying events still undelivered since *before*.
+
+        Marks up to *limit* of them undeliverable, oldest first, in one transaction.
+
+        :returns: Each given-up event's workspace, project, ticket, ID and creation time.
+        """
+        with self._write("give_up_stale_ticket_notifications") as session:
+            rows = session.execute(
+                select(
+                    SqlProjectTicketEvent.workspace_id,
+                    SqlProjectTicketEvent.project_id,
+                    SqlProjectTicketEvent.ticket_id,
+                    SqlProjectTicketEvent.id,
+                    SqlProjectTicketEvent.created_at,
+                )
+                .where(
+                    SqlProjectTicketEvent.notification_state.in_(_UNDELIVERED),
+                    SqlProjectTicketEvent.created_at <= before,
+                )
+                .order_by(SqlProjectTicketEvent.created_at)
+                .limit(limit)
+            ).all()
+            for workspace_id, project_id, ticket_id, event_id, _ in rows:
+                session.execute(
+                    update(SqlProjectTicketEvent)
+                    .where(
+                        SqlProjectTicketEvent.workspace_id == workspace_id,
+                        SqlProjectTicketEvent.project_id == project_id,
+                        SqlProjectTicketEvent.ticket_id == ticket_id,
+                        SqlProjectTicketEvent.id == event_id,
+                        SqlProjectTicketEvent.notification_state.in_(_UNDELIVERED),
+                    )
+                    .values(notification_state=NOTIFICATION_UNDELIVERABLE)
+                )
+            return [
+                {
+                    "workspace_id": workspace_id,
+                    "project_id": project_id,
+                    "ticket_id": ticket_id,
+                    "event_id": event_id,
+                    "created_at": created_at,
+                }
+                for workspace_id, project_id, ticket_id, event_id, created_at in rows
+            ]
 
     def mark_notified_many(self, project_id: str, events: builtins.list[tuple[str, str]]) -> None:
         """Retire a delivered batch of ``(ticket_id, event_id)`` pairs in one transaction."""

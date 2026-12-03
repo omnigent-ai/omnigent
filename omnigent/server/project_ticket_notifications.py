@@ -11,11 +11,13 @@ import contextlib
 import hashlib
 import logging
 import os
+import random
 import time
-from typing import Any
+from collections import Counter
+from typing import Any, Literal
 
 from omnigent.db.db_models import workspace_scope
-from omnigent.entities.project import Project
+from omnigent.entities.project import Project, ProjectIdentity
 from omnigent.server.project_orchestrator import (
     ticket_batch_message,
     ticket_comment_for_worker_message,
@@ -54,6 +56,18 @@ DEFAULT_WORKER_REPLY_SECONDS = 600.0
 # a quiet spell goes at once, and the rest of a burst follows together.
 PERSON_EDIT_SECONDS_ENV = "OMNIGENT_TICKET_PERSON_EDIT_SECONDS"
 DEFAULT_PERSON_EDIT_SECONDS = 15.0
+# A project whose updates couldn't be delivered waits before the next try: 5 s, doubling
+# to 5 min, each shortened by up to a fifth so many projects don't retry in step.
+RETRY_BASE_SECONDS = 5.0
+RETRY_MAX_SECONDS = 300.0
+RETRY_JITTER = 0.2
+# Updates still undelivered after this long are given up: marked undeliverable and logged.
+GIVE_UP_SECONDS_ENV = "OMNIGENT_TICKET_NOTIFICATION_GIVE_UP_SECONDS"
+DEFAULT_GIVE_UP_SECONDS = 24 * 3600.0
+# How often the give-up sweep runs; it reads every overdue update in one query.
+GIVE_UP_SWEEP_SECONDS = 60.0
+
+DeliveryOutcome = Literal["delivered", "idle", "failed"]
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -113,6 +127,8 @@ class ProjectTicketNotifications:
         digest_seconds: float | None = None,
         worker_reply_seconds: float | None = None,
         person_edit_seconds: float | None = None,
+        give_up_seconds: float | None = None,
+        rng: random.Random | None = None,
     ) -> None:
         self.tickets = tickets
         self.projects = projects
@@ -132,9 +148,19 @@ class ProjectTicketNotifications:
             if person_edit_seconds is None
             else person_edit_seconds
         )
+        self.give_up_seconds = (
+            _env_seconds(GIVE_UP_SECONDS_ENV, DEFAULT_GIVE_UP_SECONDS)
+            if give_up_seconds is None
+            else give_up_seconds
+        )
         # When each project last delivered a person's edits; in memory, so a restart
         # only delivers the next one at once.
         self._person_delivered_at: dict[tuple[str, str], float] = {}
+        # Each failing project's consecutive failures and next try; in memory, so a restart
+        # retries at once, and the give-up sweep still bounds how long anything waits.
+        self._retry: dict[tuple[str, str], tuple[int, float]] = {}
+        self._swept_at = 0.0
+        self._random = rng or random.Random()
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
@@ -161,28 +187,94 @@ class ProjectTicketNotifications:
                 await self._task
 
     async def flush_page(self, app: Any, *, force_digest: bool = False) -> None:
-        """Deliver projects with an urgent event, or whose oldest batched event is due."""
+        """Deliver projects with an urgent event, or whose oldest batched event is due.
+
+        A project whose delivery failed waits out its backoff first, unless *force_digest*
+        flushes everything now; updates nobody could take within :attr:`give_up_seconds`
+        are given up.
+        """
         now = time.time()
         await asyncio.to_thread(
             self.tickets.escalate_unanswered, before=int(now - self.worker_reply_seconds)
         )
+        if now - self._swept_at >= GIVE_UP_SWEEP_SECONDS:
+            self._swept_at = now
+            await self._give_up_stale(now)
         pending = await asyncio.to_thread(self.tickets.pending_notification_projects)
+        waiting = {(project["workspace_id"], project["project_id"]) for project in pending}
+        for key in [key for key in self._retry if key not in waiting]:
+            del self._retry[key]
         due_before = now - self.digest_seconds
         for project in pending:
+            key = (project["workspace_id"], project["project_id"])
             person_due = self._person_edits_due(project, now)
             digest_due = force_digest or project["oldest_at"] <= due_before or person_due
             if not (project["urgent"] or digest_due):
                 continue
+            retry = self._retry.get(key)
+            if retry is not None and now < retry[1] and not force_digest:
+                continue
             if project.get("person_edits"):
-                self._person_delivered_at[project["workspace_id"], project["project_id"]] = now
+                self._person_delivered_at[key] = now
             with workspace_scope(project["workspace_id"]):
                 try:
-                    await self._deliver_project(app, project["project_id"], digest_due=digest_due)
+                    outcome = await self._deliver_project(
+                        app, project["project_id"], digest_due=digest_due
+                    )
                 except Exception:
                     # Undelivered events stay pending; a failed session uses its normal UI.
                     _logger.exception(
                         "Could not deliver ticket events for project %s", project["project_id"]
                     )
+                    outcome = "failed"
+            self._record_outcome(key, outcome, now)
+
+    def retry_delay(self, failures: int) -> float:
+        """Seconds to wait after *failures* consecutive failed deliveries, jittered down."""
+        delay = min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** max(0, failures - 1))
+        return delay * self._random.uniform(1 - RETRY_JITTER, 1)
+
+    def _record_outcome(self, key: tuple[str, str], outcome: DeliveryOutcome, now: float) -> None:
+        if outcome != "failed":
+            self._retry.pop(key, None)
+            return
+        failures = self._retry.get(key, (0, now))[0] + 1
+        delay = self.retry_delay(failures)
+        self._retry[key] = (failures, now + delay)
+        _logger.debug(
+            "Ticket updates for project %s not delivered (%d in a row); next try in %.0f s",
+            key[1],
+            failures,
+            delay,
+        )
+
+    async def _give_up_stale(self, now: float) -> None:
+        """Mark updates nobody could take within the cap undeliverable, logged per project."""
+        try:
+            given_up = await asyncio.to_thread(
+                self.tickets.give_up_stale_notifications, before=int(now - self.give_up_seconds)
+            )
+        except Exception:
+            _logger.exception("Could not give up stale ticket updates")
+            return
+        by_project = Counter((event["workspace_id"], event["project_id"]) for event in given_up)
+        for (workspace_id, project_id), count in by_project.items():
+            events = [
+                event
+                for event in given_up
+                if (event["workspace_id"], event["project_id"]) == (workspace_id, project_id)
+            ]
+            tickets = sorted({event["ticket_id"] for event in events})
+            _logger.warning(
+                "Gave up on %d ticket update(s) for project %s (workspace %s), tickets %s: "
+                "the project's router couldn't take them within %.0f h (oldest from %d)",
+                count,
+                project_id,
+                workspace_id,
+                ", ".join(tickets[:10]) + (" …" if len(tickets) > 10 else ""),
+                self.give_up_seconds / 3600,
+                min(event["created_at"] for event in events),
+            )
 
     def _person_edits_due(self, project: dict[str, Any], now: float) -> bool:
         """Whether a person's pending routine edits should reach the router now."""
@@ -222,16 +314,24 @@ class ProjectTicketNotifications:
             automatic=automatic,
         )
 
-    async def _route_to_workers(self, app: Any, project: Project, event: dict[str, Any]) -> bool:
+    async def _route_to_workers(
+        self,
+        app: Any,
+        project: Project,
+        event: dict[str, Any],
+        identities: list[ProjectIdentity] | None = None,
+    ) -> bool:
         """Hand a person's comment to the one agent it is most likely meant for.
 
         ``@Name`` mentions are delivered by the comment route; a comment that names the
         router is left for the router. Otherwise the first candidate from
         :func:`responder_order` that is live gets it, and the rest aren't woken.
 
+        :param identities: The project's roles, when the caller already read them.
         :returns: ``True`` when a non-router session will answer it.
         """
-        identities = await project_identities(app, project)
+        if identities is None:
+            identities = await project_identities(app, project)
         mentioned = {
             entry.get("id")
             for entry in event["payload"].get("mentions") or []
@@ -376,25 +476,40 @@ class ProjectTicketNotifications:
             ),
         )
 
-    async def _deliver_project(self, app: Any, project_id: str, *, digest_due: bool) -> None:
+    async def _deliver_project(
+        self, app: Any, project_id: str, *, digest_due: bool
+    ) -> DeliveryOutcome:
+        """Deliver a project's pending updates; ``failed`` when nothing could take them.
+
+        A router that is missing, archived or can't run now counts as failed rather than
+        given up at once: the Lead's heal can replace it under a new session.
+        """
         events = await asyncio.to_thread(self.tickets.project_pending_notifications, project_id)
         if not events:
-            return
+            return "idle"
         project = None
         for user_id in dict.fromkeys(event["user_id"] for event in events):
             project = await asyncio.to_thread(self.projects.get, project_id, user_id=user_id)
             if project is not None:
                 break
         if project is None:
-            return
+            return "failed"
         for event in events:
             # Lets the turn name a shared member who acted, as distinct from the owner.
             event["project_owner"] = project.user_id
+        # The roles are read once per delivery, not once per person's comment.
+        identities = (
+            await project_identities(app, project)
+            if any(_routes_to_workers(event) for event in events)
+            else None
+        )
         remaining = []
         for event in events:
             if _routes_to_workers(event):
                 await self._tell_merger(app, project, event)
-            if _routes_to_workers(event) and await self._route_to_workers(app, project, event):
+            if _routes_to_workers(event) and await self._route_to_workers(
+                app, project, event, identities
+            ):
                 # The orchestrator hears about it in a digest once a worker replies,
                 # or urgently if none replies in time.
                 await asyncio.to_thread(
@@ -403,12 +518,12 @@ class ProjectTicketNotifications:
                 continue
             remaining.append(event)
         if not remaining:
-            return
+            return "delivered"
         if not digest_due and not any(event["urgent"] for event in remaining):
-            return
+            return "idle"
         router_session = await router_session_id(app, project)
         if router_session is None:
-            return
+            return "failed"
         # A stable input ID derived from the batch means a crash after enqueue but
         # before marking cannot duplicate an agent turn.
         if await self.deliver_to_session(
@@ -427,3 +542,5 @@ class ProjectTicketNotifications:
                 project.id,
                 [(event["ticket_id"], event["id"]) for event in remaining],
             )
+            return "delivered"
+        return "failed"

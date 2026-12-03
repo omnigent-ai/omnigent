@@ -46,6 +46,8 @@ NOTIFICATION_DIGEST = 3
 NOTIFICATION_AWAITING_WORKER = 4
 # A person's comment no worker answered in time; urgent for the orchestrator only.
 NOTIFICATION_ESCALATED = 5
+# Given up: not delivered within the age cap, so it's no longer retried.
+NOTIFICATION_UNDELIVERABLE = 6
 TICKET_PAGE_MAX = 100
 # A ticket's number as people write it, e.g. "T-412". A bare "#412" would read as a GitHub
 # pull request, which ticket titles often cite.

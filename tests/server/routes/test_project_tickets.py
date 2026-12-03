@@ -1,6 +1,9 @@
 import asyncio
 import json
+import logging
+import random
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -25,6 +28,7 @@ from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.project_ticket_instructions import PROJECT_TICKET_WORK_INSTRUCTION
+from omnigent.server import project_ticket_notifications as notifications_module
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.project_ticket_notifications import ProjectTicketNotifications
@@ -1508,6 +1512,116 @@ async def test_notification_enqueue_survives_crash_without_duplicate_message(
     assert service.tickets.pending_notifications() == []
 
 
+def test_a_failing_project_backs_off_exponentially_with_jitter():
+    """5 s doubling to a 5 min ceiling, each shortened by at most a fifth."""
+
+    class TopOfRange(random.Random):
+        def uniform(self, a: float, b: float) -> float:
+            return b
+
+    exact = ProjectTicketNotifications(None, None, None, rng=TopOfRange())  # type: ignore[arg-type]
+    assert [exact.retry_delay(n) for n in range(1, 10)] == [5, 10, 20, 40, 80, 160, 300, 300, 300]
+    jittered = ProjectTicketNotifications(None, None, None, rng=random.Random(7))  # type: ignore[arg-type]
+    for failures in range(1, 10):
+        ceiling = exact.retry_delay(failures)
+        assert 0.8 * ceiling <= jittered.retry_delay(failures) <= ceiling
+
+
+async def _project_with_comment(client, name: str) -> tuple[dict, dict]:
+    project = (await client.post("/v1/projects", json={"name": name})).json()
+    base = f"/v1/projects/{project['id']}/tickets"
+    ticket = (await client.post(base, json={"title": f"{name} task"})).json()
+    await client.post(f"{base}/{ticket['id']}/comments", json={"text": "Please look"})
+    return project, ticket
+
+
+def _tracked(service, monkeypatch) -> tuple[list[float], list[str]]:
+    """A clock the notifier reads, and the projects each flush tries to deliver."""
+    clock, attempts = [time.time()], []
+    monkeypatch.setattr(notifications_module, "time", SimpleNamespace(time=lambda: clock[0]))
+    deliver = service._deliver_project
+
+    async def counted(app, project_id, *, digest_due):
+        attempts.append(project_id)
+        return await deliver(app, project_id, digest_due=digest_due)
+
+    monkeypatch.setattr(service, "_deliver_project", counted)
+    return clock, attempts
+
+
+async def test_undeliverable_updates_back_off_and_are_given_up_while_others_arrive(
+    project_client, project_app, db_uri, monkeypatch, caplog
+):
+    """A Lead that can't take a turn backs off and is given up loudly after the cap; a
+    healthy project in the same sweep is delivered at once."""
+    store = SqlAlchemyConversationStore(db_uri)
+    stuck, stuck_ticket = await _project_with_comment(project_client, "Stuck")
+    healthy, _ = await _project_with_comment(project_client, "Healthy")
+    store.set_host_id(healthy["main_session_id"], uuid4().hex, "/tmp/project")
+    service = project_app.state.project_ticket_notifications
+    service._random = random.Random(3)
+    clock, attempts = _tracked(service, monkeypatch)
+
+    def pending(project: dict) -> list[dict]:
+        return [
+            event
+            for event in service.tickets.pending_notifications()
+            if event["project_id"] == project["id"]
+        ]
+
+    await service.flush_page(project_app)
+    assert sorted(attempts) == sorted([stuck["id"], healthy["id"]])
+    assert pending(healthy) == [] and pending(stuck)
+    # Backing off: not retried at once, retried after the first delay, then later still.
+    await service.flush_page(project_app)
+    assert attempts.count(stuck["id"]) == 1
+    for advance, tries in ((5.1, 2), (5.1, 2), (5.1, 3)):
+        clock[0] += advance
+        await service.flush_page(project_app)
+        assert attempts.count(stuck["id"]) == tries, advance
+
+    service.give_up_seconds = 60
+    clock[0] += 120
+    with caplog.at_level(logging.WARNING, logger=notifications_module.__name__):
+        await service.flush_page(project_app)
+    assert pending(stuck) == []
+    [warning] = [r for r in caplog.records if "Gave up on" in r.getMessage()]
+    assert stuck["id"] in warning.getMessage() and stuck_ticket["id"] in warning.getMessage()
+    events = service.tickets.events(stuck["id"], stuck_ticket["id"], user_id=None)["data"]
+    assert not any(event["notification_pending"] for event in events)
+
+
+async def test_an_archived_lead_backs_off_until_heal_replaces_it(
+    project_client, project_app, db_uri, monkeypatch
+):
+    """A router that's gone is retried, not given up: heal installs a new Lead under a new
+    session, and the next try reaches it."""
+    store = SqlAlchemyConversationStore(db_uri)
+    project, _ = await _project_with_comment(project_client, "Healing")
+    store.update_conversation(project["main_session_id"], archived=True)
+    service = project_app.state.project_ticket_notifications
+    clock, attempts = _tracked(service, monkeypatch)
+
+    await service.flush_page(project_app)
+    await service.flush_page(project_app)
+    assert attempts == [project["id"]]
+    assert service.tickets.pending_notifications()
+
+    replacement = store.create_conversation(project_id=project["id"])
+    store.set_host_id(replacement.id, uuid4().hex, "/tmp/project")
+    service.projects.set_main_session(
+        project["id"],
+        replacement.id,
+        user_id=None,
+        expected_main_session_id=project["main_session_id"],
+    )
+    clock[0] += 5.1
+    await service.flush_page(project_app)
+    assert attempts == [project["id"], project["id"]]
+    assert service.tickets.pending_notifications() == []
+    assert len(store.list_pending_inputs(replacement.id)) == 1
+
+
 async def test_a_persons_burst_of_ticket_edits_reaches_the_lead_in_one_turn(
     project_client, project_app, db_uri
 ):
@@ -1840,7 +1954,9 @@ async def test_notifications_drain_through_normal_dispatch_after_reconnect(
             )
             inputs.host_changed(project_app, host_id)
         else:
-            await service.flush_page(project_app)
+            # The first flush found nothing to drain it, so the project is backing off;
+            # a forced flush stands in for the next try once the backoff expires.
+            await service.flush_page(project_app, force_digest=True)
         echoes = asyncio.create_task(echo_native_receipts())
         try:
             await poll_until_async(
