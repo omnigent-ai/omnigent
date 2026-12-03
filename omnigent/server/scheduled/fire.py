@@ -1533,7 +1533,12 @@ def session_approval_skipping_mode(conv: Conversation) -> str | None:
         return claude_mode if claude_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
         return "bypass"
-    launch_args = list(getattr(conv, "terminal_launch_args", None) or [])
+    # The CLIs read ``--option=value`` the same as ``--option value``.
+    launch_args = [
+        part
+        for arg in getattr(conv, "terminal_launch_args", None) or []
+        for part in (arg.split("=", 1) if arg.startswith("--") else [arg])
+    ]
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(launch_args, needle):
             return " ".join(needle)

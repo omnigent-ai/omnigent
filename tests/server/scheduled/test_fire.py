@@ -3329,6 +3329,20 @@ async def test_new_session_mode_never_keeps_the_session() -> None:
             {"permission_mode": "auto"},
             "permission_mode_not_allowed",
         ),
+        # Launch flags that skip approval, as separate items and as ``--option=value``.
+        *(
+            (
+                _continued_session(terminal_launch_args=launch_args),
+                {"permission_mode": "auto"},
+                "permission_mode_not_allowed",
+            )
+            for launch_args in (
+                ["--permission-mode", "bypassPermissions"],
+                ["--permission-mode=bypassPermissions"],
+                ["--ask-for-approval", "never"],
+                ["--ask-for-approval=never"],
+            )
+        ),
         (
             _continued_session(
                 git_branch="main",
@@ -3467,6 +3481,7 @@ async def test_continue_never_replaces_an_unusable_session(
                 terminal_launch_args=["--dangerously-bypass-approvals-and-sandbox"]
             ),
         ),
+        (None, _continued_session(terminal_launch_args=["--permission-mode=bypassPermissions"])),
     ],
 )
 async def test_continue_accepts_a_session_whose_mode_skips_approval(
@@ -4795,6 +4810,21 @@ async def test_sdk_agent_default_mode_gates_a_continued_session(
         ),
         ({}, ["--sandbox", "read-only", "--ask-for-approval", "on-request"], None),
         ({CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, None, "bypass"),
+        # The ``--option=value`` spelling launches the same mode.
+        ({}, ["--permission-mode=bypassPermissions"], "--permission-mode bypassPermissions"),
+        ({}, ["--permission-mode=dontAsk"], "--permission-mode dontAsk"),
+        (
+            {},
+            ["--sandbox=read-only", "--ask-for-approval=never"],
+            "--ask-for-approval never",
+        ),
+        ({}, ["--permission-mode=auto"], None),
+        ({}, ["--sandbox=read-only", "--ask-for-approval=on-request"], None),
+        (
+            {"omnigent.claude_native.permission_mode": "auto"},
+            ["--permission-mode=bypassPermissions"],
+            None,
+        ),
     ],
 )
 def test_session_approval_skipping_mode(
