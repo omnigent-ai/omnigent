@@ -953,6 +953,64 @@ describe("SpaceFrame", () => {
       );
     });
 
+    it("keeps a mirrored child's card while its answer is in flight, and back after it fails", async () => {
+      let rejectAnswer: (error: Error) => void = () => undefined;
+      vi.mocked(sessionsApi.approve).mockReturnValue(
+        new Promise((_resolve, reject) => {
+          rejectAnswer = reject;
+        }),
+      );
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+      });
+      await allow("p1");
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          result: {
+            items: expect.arrayContaining([expect.objectContaining({ sessionId: "child" })]),
+          },
+        }),
+      );
+      await show("s1", "child");
+      const popover = await screen.findByTestId("space-pending-input-popover");
+      await waitFor(() =>
+        expect(within(popover).getByTestId("space-pending-input-cards")).toHaveAttribute(
+          "data-armed",
+        ),
+      );
+      fireEvent.click(
+        await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
+      );
+      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
+      // The answer in flight drops the parent's local count; the server still counts it.
+      setCounts({ local: { parent: 0 }, server: { parent: 1 } });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+
+      await act(async () => {
+        rejectAnswer(new Error("offline"));
+        await Promise.resolve();
+      });
+      setCounts({ local: { parent: 1 }, server: { parent: 1 } });
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId("space-pending-input-popover")).getByRole("button", {
+            name: /^(Accept|Approve|Allow)/,
+          }),
+        ).toBeEnabled(),
+      );
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+    });
+
     it("keeps a mirrored child's card open while its parent's snapshot reloads or fails", async () => {
       const mirrored = { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } };
       vi.mocked(sessionsApi.getSession).mockResolvedValue({

@@ -519,10 +519,11 @@ export function SpaceFrame({
   const [pendingApprovals, setPendingApprovals] =
     useState<PendingApprovalsState>(NO_PENDING_APPROVALS);
   const pendingRows = sidebar?.inboxRows ?? NO_ROWS;
-  // A row's prompts stay while its snapshot reloads or fails, so its children stay listed.
+  // A row's prompts stay while its snapshot reloads or fails, so its children stay listed. They
+  // follow the server's counts: an answer in flight doesn't erase what the server still mirrors.
   const retainedItemsRef = useRef<Record<string, readonly InboxItem[]>>({});
   const retainedItems = retainedItemsBySession(
-    pendingRows,
+    sidebar?.serverInboxRows ?? NO_ROWS,
     pendingApprovals.bySession,
     retainedItemsRef.current,
   );
