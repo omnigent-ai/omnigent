@@ -612,6 +612,19 @@ interface SidebarProps {
  * Conversation ids are `conv_…`-prefixed, so a chat route's leaf can never
  * collide with "inbox" or "tasks".
  */
+/** No nav button or project row selected: a clicked session row's page is opening. */
+const NO_ROUTE_HIGHLIGHT: ReturnType<typeof useActiveNavItem> = {
+  isNewChatPage: false,
+  isInboxPage: false,
+  isCanvasPage: false,
+  isTasksPage: false,
+  isWorkflowsPage: false,
+  isUsagePage: false,
+  activeExtensionPageId: null,
+  newSessionProjectName: null,
+  projectHomeRef: null,
+};
+
 function useActiveNavItem(): {
   isNewChatPage: boolean;
   isInboxPage: boolean;
@@ -974,7 +987,16 @@ function SidebarImpl({
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
   });
 
+  // A clicked session row shows as selected at once, before its page renders.
+  // Until that page renders, the route still describes the page being left, so
+  // its project row or nav button would show as selected as well. Keep the
+  // clicked row until the next navigation, and drop the route's own highlights
+  // while it waits, so only one row is selected at a time.
+  const [pendingRowId, setPendingRowId] = useState<string | null>(null);
+  const { key: locationKey } = useLocation();
+  useEffect(() => setPendingRowId(null), [locationKey]);
   // Which top-level nav button to highlight for the current route.
+  const routeNav = useActiveNavItem();
   const {
     isNewChatPage,
     isInboxPage,
@@ -985,7 +1007,7 @@ function SidebarImpl({
     activeExtensionPageId,
     newSessionProjectName,
     projectHomeRef,
-  } = useActiveNavItem();
+  } = pendingRowId === null ? routeNav : NO_ROUTE_HIGHLIGHT;
   const navigate = useNavigate();
   const projectKanban = useProjectKanbanEnabled();
   const openProjectHome = useStableCallback((projectRef: string) => {
@@ -1678,6 +1700,8 @@ function SidebarImpl({
                     onDeselectAll={deselectAll}
                     onExitSelectionMode={exitSelectionMode}
                     getVisibleIdsRef={getVisibleIdsRef}
+                    pendingRowId={pendingRowId}
+                    onPendingRow={setPendingRowId}
                   />
                 ) : (
                   <p role="status" className="px-2 py-1 text-muted-foreground text-sm">
@@ -2333,6 +2357,9 @@ interface ConversationListProps {
   onDeselectAll: () => void;
   onExitSelectionMode: () => void;
   getVisibleIdsRef: RefObject<() => string[]>;
+  /** The session row just clicked, shown as selected until its page opens. */
+  pendingRowId: string | null;
+  onPendingRow: (conversationId: string) => void;
 }
 
 const ignoreChatStore = () => () => {};
@@ -2373,6 +2400,8 @@ function ConversationList({
   onDeselectAll,
   onExitSelectionMode,
   getVisibleIdsRef,
+  pendingRowId,
+  onPendingRow,
 }: ConversationListProps) {
   const grids = useGridSessions();
   const nestedDrafts = useNestedSessionDrafts();
@@ -2612,14 +2641,15 @@ function ConversationList({
     return map;
   }, [projects]);
 
-  const [optimisticActiveId, setOptimisticActiveId] = useState<string | null>(null);
-  useEffect(() => setOptimisticActiveId(null), [activeId]);
-  const activateRow = useCallback((id: string, event: MouseEvent<HTMLAnchorElement>) => {
-    if (event.defaultPrevented || event.button !== 0) return;
-    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    setOptimisticActiveId(id);
-  }, []);
-  const displayedActiveId = optimisticActiveId ?? resolvedActiveId;
+  const activateRow = useCallback(
+    (id: string, event: MouseEvent<HTMLAnchorElement>) => {
+      if (event.defaultPrevented || event.button !== 0) return;
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      onPendingRow(id);
+    },
+    [onPendingRow],
+  );
+  const displayedActiveId = pendingRowId ?? resolvedActiveId;
   // Freeze the open chat's sort key until you navigate away, so sending doesn't reorder it.
   const [activeOverride, setActiveOverride] = useState<ActiveChatOverride | null>(null);
   useEffect(() => {

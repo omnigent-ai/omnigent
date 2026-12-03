@@ -392,8 +392,8 @@ describe("Sidebar shift-click selection", () => {
       EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
       JSON.stringify(["Alpha", "Beta", "Gamma"]),
     );
-    renderSidebar();
-    fireEvent.click(await screen.findByRole("link", { name: "b1" }));
+    renderSidebar({ route: "/c/b1", path: "/c/:conversationId" });
+    await screen.findByRole("link", { name: "b1" });
     fireEvent.click(screen.getByRole("button", { name: "Beta" }));
     expect(screen.queryByRole("link", { name: "b0" })).toBeNull();
 
