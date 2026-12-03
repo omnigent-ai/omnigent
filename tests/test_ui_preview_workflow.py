@@ -207,14 +207,15 @@ def test_provision_starts_stopped_deployed_app(tmp_path: Path) -> None:
     ]
 
 
-def test_provision_waits_for_starting_deployed_app(tmp_path: Path) -> None:
+@pytest.mark.parametrize("state", ["STARTING", "UPDATING"])
+def test_provision_waits_for_transient_deployed_app(tmp_path: Path, state: str) -> None:
     deployed = {"active_deployment": {"deployment_id": "deployed"}}
     result, commands, output = _run_provision(
         tmp_path,
         [
-            _reply("list", [_app("STARTING", **deployed)]),
-            _reply("get", _app("STARTING", **deployed)),
-            _reply("get", _app("STARTING", **deployed)),
+            _reply("list", [_app(state, **deployed)]),
+            _reply("get", _app(state, **deployed)),
+            _reply("get", _app(state, **deployed)),
             _reply("get", _app("ACTIVE", **deployed)),
         ],
     )
@@ -311,6 +312,18 @@ def test_provision_rechecks_deployed_app_readiness_after_last_poll(tmp_path: Pat
             "Existing deployed app compute did not become ACTIVE",
         ),
         (
+            "stopping-timeout",
+            [
+                _reply(
+                    "list", [_app("STOPPING", active_deployment={"deployment_id": "deployed"})]
+                ),
+                _reply("get", _app("STOPPING", active_deployment={"deployment_id": "deployed"})),
+                *[_reply("get", _app("STOPPING", active_deployment={"deployment_id": "deployed"}))]
+                * 41,
+            ],
+            "Existing deployed app compute did not become ACTIVE",
+        ),
+        (
             "identity-changed",
             [
                 _reply("list", [_app("STOPPED", active_deployment={"deployment_id": "deployed"})]),
@@ -331,11 +344,13 @@ def test_provision_rechecks_deployed_app_readiness_after_last_poll(tmp_path: Pat
 def test_provision_fails_without_recreating_unhealthy_deployed_app(
     tmp_path: Path, scenario: str, replies: list[Reply], expected_message: str
 ) -> None:
-    _ = scenario
     result, commands, output = _run_provision(tmp_path, replies)
     assert result.returncode != 0
     assert expected_message in (result.stdout + result.stderr)
+    assert len(commands) == len(replies)
     assert not any(command.startswith(("apps delete", "apps create")) for command in commands)
+    if scenario == "stopping-timeout":
+        assert not any(command.startswith("apps start") for command in commands)
     assert output == ""
 
 

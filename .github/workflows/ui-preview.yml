@@ -390,15 +390,15 @@ jobs:
                 databricks apps start "$APP_NAME" --no-wait
                 APP_STATE="STARTING"
               fi
-              if [ "$APP_STATE" = "STARTING" ]; then
+              if [ "$APP_STATE" = "STARTING" ] || [ "$APP_STATE" = "UPDATING" ]; then
                 for poll in $(seq 1 40); do
                   refresh_app
-                  if [ "$APP_STATE" = "ACTIVE" ] || [ "$APP_STATE" = "ERROR" ]; then
+                  if [ "$APP_STATE" = "ACTIVE" ] || [ "$APP_STATE" = "ERROR" ] || [ "$APP_STATE" = "DELETING" ]; then
                     break
                   fi
                   sleep 15
                 done
-                if [ "$APP_STATE" != "ACTIVE" ] && [ "$APP_STATE" != "ERROR" ]; then
+                if [ "$APP_STATE" != "ACTIVE" ] && [ "$APP_STATE" != "ERROR" ] && [ "$APP_STATE" != "DELETING" ]; then
                   refresh_app
                 fi
               fi
