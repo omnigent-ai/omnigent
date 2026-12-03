@@ -11,10 +11,16 @@ A write that sets a stage, or posts a final update, locks the project row before
 the ticket, the order a stage edit locks in, and checks the stage against the
 project's stages under that lock, so a ticket never lands in a stage the edit
 removes.
+
+Text an agent's session writes on a ticket (its title, description, label values
+and comments) is stored with any secret redacted. The activity entry that records
+the write lists each field and rule that matched under ``redacted``, never the
+secret. People's own writes are stored as written.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -73,7 +79,10 @@ from omnigent.factory.ticket_store import (
     parse_id,
     ticket_cursor,
 )
+from omnigent.process_logging import redact_log_text_with_hits
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+
+logger = logging.getLogger(__name__)
 
 TITLE_MAX_CHARS = 160
 DESCRIPTION_MAX_CHARS = 3_000
@@ -99,6 +108,9 @@ SEARCH_SNIPPET_CHARS = 160
 _CODE_OR_LINK = re.compile(r"`[^`]*`|https?://\S+|\S*/\S+")
 _IDENTIFIER = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,}\b", re.IGNORECASE)
 _PROSE_WORD = re.compile(r"[A-Za-z][A-Za-z'’-]+")
+#: What an agent's text becomes when the secret scan fails, and the rule its audit names.
+_REDACTED_ALL = "[REDACTED]"
+SCAN_FAILED_RULE = "scan_failed"
 
 
 def _invalid(message: str) -> OmnigentError:
@@ -209,6 +221,62 @@ def _related(ticket_id: str | None, related_ids: Sequence[str]) -> list[str]:
     return list(dict.fromkeys(value for value in parsed if value is not None))
 
 
+def _scanned(
+    caller: FactoryCaller, field: str, text: str, max_chars: int, found: list[dict[str, Any]]
+) -> str:
+    """*text* as stored. An agent's text has its secrets redacted, is cut back to
+    *max_chars* if redacting made it longer, and each hit is recorded in *found* with
+    its field and rule names. If the scan fails, all of the agent's text is redacted.
+    A person's text is stored as written.
+    """
+    session_id = caller.actor.session_id
+    if session_id is None or not text:
+        return text
+    try:
+        stored, rules = redact_log_text_with_hits(text)
+    except Exception as exc:  # noqa: BLE001 — a broken scan must not store the text as written
+        logger.warning(
+            "The secret scan failed on an agent's ticket %s: %s", field, type(exc).__name__
+        )
+        stored, rules = _REDACTED_ALL, (SCAN_FAILED_RULE,)
+    if not rules:
+        return text
+    found.append({"field": field, "rules": list(rules)})
+    logger.info(
+        "Redacted a secret from the %s an agent wrote on a ticket in project %s, session %s: %s",
+        field,
+        caller.project.id,
+        session_id,
+        ", ".join(rules),
+    )
+    return stored[:max_chars]
+
+
+def _scanned_labels(
+    caller: FactoryCaller, labels: list[dict[str, str]], found: list[dict[str, Any]]
+) -> list[dict[str, str]]:
+    return [
+        {
+            **label,
+            "value": _scanned(
+                caller, f"label:{label['key']}", label["value"], LABEL_VALUE_MAX_CHARS, found
+            ),
+        }
+        for label in labels
+    ]
+
+
+def _redacted_writes(
+    found: list[dict[str, Any]], changes: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """The hits in *found* on fields that *changes* writes."""
+    return [
+        entry
+        for entry in found
+        if ("labels" if entry["field"].startswith("label:") else entry["field"]) in changes
+    ]
+
+
 def _audience(caller: FactoryCaller, requested: str | None, *, final: bool) -> str:
     """People write for the human by default and agent sessions for agents; a final
     update is always for the human."""
@@ -299,13 +367,21 @@ def _agent_default(
 def _comment(
     caller: FactoryCaller, text: str, audience: str | None, final: bool
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "text": text,
-        "audience": _audience(caller, audience, final=final),
-    }
+    shown_to = _audience(caller, audience, final=final)
+    found: list[dict[str, Any]] = []
+    field = "final_update" if final else "comment"
+    stored = _scanned(caller, field, text, COMMENT_MAX_CHARS, found)
+    payload: dict[str, Any] = {"text": stored, "audience": shown_to}
     if final:
-        _require_final_prose(text)
+        _require_final_prose(stored)
         payload["final"] = True
+    if found:
+        # A comment for the human also sets the card's summary, cut from its start.
+        if shown_to == "human" and (
+            stored[:LATEST_UPDATE_MAX_CHARS] != text[:LATEST_UPDATE_MAX_CHARS]
+        ):
+            found.append({"field": "latest_update", "rules": found[0]["rules"]})
+        payload["redacted"] = found
     return payload
 
 
@@ -566,9 +642,17 @@ def create_ticket(
     """
     require_level(caller, LEVEL_EDIT)
     factory.require_coordination(caller.source_session_id, "Filing tickets")
-    title = _text(title, "title", TITLE_MAX_CHARS)
-    description = _description(description)
-    stored = _labels(factory, caller.project, labels)
+    found: list[dict[str, Any]] = []
+    title = _scanned(
+        caller, "title", _text(title, "title", TITLE_MAX_CHARS), TITLE_MAX_CHARS, found
+    )
+    description = _scanned(
+        caller, "description", _description(description), DESCRIPTION_MAX_CHARS, found
+    )
+    stored = _scanned_labels(caller, _labels(factory, caller.project, labels), found)
+    created: dict[str, Any] = {"title": title, "description": description, "labels": stored}
+    if found:
+        created["redacted"] = found
     related = _related(None, related_ids)
     settled = _settle(
         caller,
@@ -598,7 +682,7 @@ def create_ticket(
             labels=stored,
             related_ids=related,
             requested_by=caller.user_id,
-            payload={"title": title, "description": description, "labels": stored},
+            payload=created,
             events=_ask_events(settled),
         )
     factory.ticket_events_written()
@@ -636,9 +720,18 @@ def update_ticket(
         raise _ticket_not_found()
     if final and comment is None:
         raise _invalid("A final update needs its comment")
-    new_title = _text(title, "title", TITLE_MAX_CHARS) if title is not None else None
-    new_description = _description(description) if description is not None else None
-    added = _labels(factory, caller.project, add_labels)
+    found: list[dict[str, Any]] = []
+    new_title = (
+        _scanned(caller, "title", _text(title, "title", TITLE_MAX_CHARS), TITLE_MAX_CHARS, found)
+        if title is not None
+        else None
+    )
+    new_description = (
+        _scanned(caller, "description", _description(description), DESCRIPTION_MAX_CHARS, found)
+        if description is not None
+        else None
+    )
+    added = _scanned_labels(caller, _labels(factory, caller.project, add_labels), found)
     removed = {key.strip() for key in remove_labels}
     if removed & {label["key"] for label in added}:
         raise _invalid("A label key can't be both added and removed")
@@ -692,6 +785,8 @@ def update_ticket(
         payload: dict[str, Any] = {"changes": changes}
         if settled.cleared_by is not None:
             payload["cleared_by"] = settled.cleared_by
+        if redacted := _redacted_writes(found, changes):
+            payload["redacted"] = redacted
         if moved_to is not None:
             changes["stage_id"] = moved_to.id
             payload["stage"] = moved_to.snapshot()
@@ -832,6 +927,9 @@ def link_session(
     factory.require_coordination(caller.source_session_id, "Linking sessions to tickets")
     if involvement is not None and len(involvement) > INVOLVEMENT_MAX_CHARS:
         raise _invalid(f"involvement can be at most {INVOLVEMENT_MAX_CHARS} characters")
+    if involvement is not None:
+        # A link records no activity entry, so the scan's log line is its audit.
+        involvement = _scanned(caller, "involvement", involvement, INVOLVEMENT_MAX_CHARS, [])
     with _store_errors():
         link = factory.tickets.link_session(
             caller.project.id, ticket_id, session_id, involvement=involvement

@@ -35,7 +35,10 @@ FINAL = (
 @pytest.fixture
 def factory(db_uri: str) -> FactoryRuntime:
     return FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
+        db_uri,
+        enabled_for=lambda _owner: True,
+        access_provider=DefaultProjectAccessProvider(),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
     )
 
 
@@ -598,3 +601,259 @@ def test_a_retired_role_keeps_its_tickets_but_takes_no_new_ones(
     assert restored is not None
     again = tickets.create_ticket(factory, _as(restored), title="y", labels=assigned)
     assert again["labels"] == [shown]
+
+
+# ── Secrets in what agents write ────────────────────────────────────────────
+
+
+@pytest.fixture
+def writer(db_uri: str, project: Project) -> FactoryCaller:
+    agent = _as(project, agent=True)
+    SqlAlchemyConversationStore(db_uri).create_conversation(
+        conversation_id=agent.source_session_id, project_id=project.id
+    )
+    return agent
+
+
+#: Built from parts so the source holds no token-shaped text.
+SECRET = "gh" + "p_" + "Example0123456789abcdef"
+
+
+def _audit(*fields: str, rule: str = "github_token") -> list[dict[str, Any]]:
+    return [{"field": field, "rules": [rule]} for field in fields]
+
+
+def _events(factory: FactoryRuntime, project: Project, ticket: str) -> list[dict[str, Any]]:
+    return tickets.list_events(factory, _as(project), ticket)["data"]
+
+
+def _stored(factory: FactoryRuntime, project: Project, ticket: str) -> str:
+    """Everything stored about *ticket*, as text."""
+    return repr(
+        (factory.tickets.get_ticket(project.id, ticket), _events(factory, project, ticket))
+    )
+
+
+def test_an_agents_comment_is_stored_redacted_and_audited(
+    writer: FactoryCaller,
+    factory: FactoryRuntime,
+    project: Project,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger=tickets.__name__)
+    agent, ticket = writer, _file(factory, project)
+    posted = tickets.comment_on_ticket(factory, agent, ticket, text=f"Deploy with {SECRET} now")
+    assert posted["comment"]["payload"] == {
+        "text": "Deploy with [REDACTED] now",
+        "audience": "agents",
+        "redacted": _audit("comment"),
+    }
+    tickets.update_ticket(factory, agent, ticket, comment=f"Also {SECRET}")
+    assert _events(factory, project, ticket)[-1]["payload"]["redacted"] == _audit("comment")
+    assert SECRET not in _stored(factory, project, ticket)
+    assert "github_token" in caplog.text and SECRET not in caplog.text
+
+
+def test_an_agents_card_summary_is_stored_redacted_and_audited(
+    writer: FactoryCaller, factory: FactoryRuntime, project: Project
+) -> None:
+    agent, ticket = writer, _file(factory, project)
+    asked = tickets.comment_on_ticket(
+        factory, agent, ticket, text=f"Is {SECRET} the right key?", audience="human"
+    )
+    assert asked["ticket"]["latest_update"] == "Is [REDACTED] the right key?"
+    assert asked["comment"]["payload"]["redacted"] == _audit("comment", "latest_update")
+    # A secret past the summary's cut doesn't reach the card, so only the comment has it.
+    words = "Plain words. " * 25
+    late = tickets.comment_on_ticket(
+        factory, agent, ticket, text=f"{words}{SECRET}", audience="human"
+    )
+    assert late["ticket"]["latest_update"] == words[: tickets.LATEST_UPDATE_MAX_CHARS]
+    assert late["comment"]["payload"]["redacted"] == _audit("comment")
+    assert SECRET not in _stored(factory, project, ticket)
+
+
+def test_an_agents_final_update_is_stored_redacted_and_audited(
+    writer: FactoryCaller, factory: FactoryRuntime, project: Project
+) -> None:
+    ticket = _file(factory, project)
+    text = f"The deploy key {SECRET} was rotated. {FINAL}"
+    redacted = text.replace(SECRET, "[REDACTED]")
+    done = tickets.update_ticket(
+        factory, writer, ticket, stage_id="done", comment=text, final=True
+    )
+    assert done["latest_update"] == redacted[: tickets.LATEST_UPDATE_MAX_CHARS]
+    assert _events(factory, project, ticket)[-1]["payload"] == {
+        "text": redacted,
+        "audience": "human",
+        "final": True,
+        "redacted": _audit("final_update", "latest_update"),
+    }
+    assert SECRET not in _stored(factory, project, ticket)
+
+
+def test_an_agents_title_is_stored_redacted_and_audited(
+    writer: FactoryCaller, factory: FactoryRuntime, project: Project
+) -> None:
+    agent = writer
+    filed = tickets.create_ticket(factory, agent, title=f"Rotate {SECRET}")
+    assert filed["title"] == "Rotate [REDACTED]"
+    [created] = _events(factory, project, filed["id"])
+    assert created["payload"]["redacted"] == _audit("title")
+    tickets.update_ticket(factory, agent, filed["id"], title=f"Rotated {SECRET}")
+    assert _events(factory, project, filed["id"])[-1]["payload"] == {
+        "changes": {"title": "Rotated [REDACTED]"},
+        "redacted": _audit("title"),
+    }
+    # A title that redacts to what's stored isn't written, so its hit isn't audited.
+    tickets.update_ticket(
+        factory,
+        agent,
+        filed["id"],
+        title=f"Rotated {SECRET}",
+        add_labels=[{"key": "area", "value": "login"}],
+    )
+    assert "redacted" not in _events(factory, project, filed["id"])[-1]["payload"]
+    # Redacting can make text longer, but the stored title still fits its limit.
+    longer = tickets.update_ticket(factory, agent, filed["id"], title="token=x " * 20)
+    assert longer["title"] == ("token=[REDACTED] " * 20)[: tickets.TITLE_MAX_CHARS]
+    last = _events(factory, project, filed["id"])[-1]["payload"]
+    assert last["redacted"] == _audit("title", rule="labeled_secret")
+    assert SECRET not in _stored(factory, project, filed["id"])
+
+
+def test_an_agents_description_is_stored_redacted_and_audited(
+    writer: FactoryCaller, factory: FactoryRuntime, project: Project
+) -> None:
+    agent = writer
+    filed = tickets.create_ticket(factory, agent, title="Leak", description=f"Key: {SECRET}")
+    assert filed["description"] == "Key: [REDACTED]"
+    [created] = _events(factory, project, filed["id"])
+    assert created["payload"]["redacted"] == _audit("description")
+    tickets.update_ticket(factory, agent, filed["id"], description=f"Still {SECRET}")
+    assert _events(factory, project, filed["id"])[-1]["payload"] == {
+        "changes": {"description": "Still [REDACTED]"},
+        "redacted": _audit("description"),
+    }
+    assert SECRET not in _stored(factory, project, filed["id"])
+
+
+def test_an_agents_label_values_are_stored_redacted_and_audited(
+    writer: FactoryCaller, factory: FactoryRuntime, project: Project
+) -> None:
+    agent = writer
+    reviewer = factory.identities.create_identity(project.id, actor_user_id=OWNER, name="Reviewer")
+    filed = tickets.create_ticket(
+        factory,
+        agent,
+        title="Needs a decision",
+        labels=[
+            {"key": "needs-human", "value": f"Is {SECRET} still valid?"},
+            {"key": "assignee", "value": "Reviewer"},
+        ],
+    )
+    question, assignee = filed["labels"]
+    assert question == {"key": "needs-human", "value": "Is [REDACTED] still valid?"}
+    assert assignee["identity_id"] == reviewer.id
+    [created] = [
+        event for event in _events(factory, project, filed["id"]) if event["kind"] == "created"
+    ]
+    assert created["payload"]["redacted"] == _audit("label:needs-human")
+    tickets.update_ticket(
+        factory, agent, filed["id"], add_labels=[{"key": "needs-human", "value": f"{SECRET}?"}]
+    )
+    last = next(
+        event["payload"]
+        for event in reversed(_events(factory, project, filed["id"]))
+        if event["kind"] == "updated"
+    )
+    assert last["redacted"] == _audit("label:needs-human")
+    assert SECRET not in _stored(factory, project, filed["id"])
+
+
+def test_an_agents_session_involvement_is_stored_redacted_and_logged(
+    writer: FactoryCaller,
+    factory: FactoryRuntime,
+    project: Project,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger=tickets.__name__)
+    ticket, agent_session, person_session = (
+        _file(factory, project),
+        uuid.uuid4().hex,
+        uuid.uuid4().hex,
+    )
+    tickets.link_session(factory, writer, ticket, agent_session, involvement=f"Used {SECRET}")
+    # Linking records no activity entry, so the log line is the audit.
+    [logged] = [record.getMessage() for record in caplog.records]
+    assert "involvement" in logged and "github_token" in logged and SECRET not in logged
+    caplog.clear()
+    tickets.link_session(
+        factory, _as(project), ticket, person_session, involvement=f"Used {SECRET}"
+    )
+    assert caplog.records == []
+    links = tickets.list_sessions(factory, _as(project), ticket)["data"]
+    stored = {link["session_id"]: link["involvement"] for link in links}
+    assert stored == {agent_session: "Used [REDACTED]", person_session: f"Used {SECRET}"}
+
+
+def test_an_agents_clean_writes_are_stored_as_written(
+    writer: FactoryCaller, factory: FactoryRuntime, project: Project
+) -> None:
+    agent = writer
+    question = {"key": "needs-human", "value": "Which browser?"}
+    filed = tickets.create_ticket(
+        factory, agent, title="Fix the login", description="It times out.", labels=[question]
+    )
+    tickets.update_ticket(factory, agent, filed["id"], title="Fix login", comment="Looking")
+    tickets.comment_on_ticket(factory, agent, filed["id"], text="Found it", audience="human")
+    ticket = tickets.get_ticket(factory, agent, filed["id"])
+    assert (ticket["title"], ticket["description"]) == ("Fix login", "It times out.")
+    assert (ticket["labels"], ticket["latest_update"]) == ([question], "Found it")
+    events = _events(factory, project, filed["id"])
+    assert [event["payload"]["text"] for event in events if "text" in event["payload"]] == [
+        "Looking",
+        "Found it",
+    ]
+    assert all("redacted" not in event["payload"] for event in events)
+
+
+def test_a_persons_writes_are_not_scanned(factory: FactoryRuntime, project: Project) -> None:
+    owner = _as(project)
+    question = {"key": "needs-human", "value": SECRET}
+    filed = tickets.create_ticket(
+        factory, owner, title=f"Rotate {SECRET}", description=SECRET, labels=[question]
+    )
+    assert (filed["title"], filed["description"]) == (f"Rotate {SECRET}", SECRET)
+    assert filed["labels"] == [question]
+    posted = tickets.comment_on_ticket(factory, owner, filed["id"], text=f"Key {SECRET}")
+    assert posted["comment"]["payload"] == {"text": f"Key {SECRET}", "audience": "human"}
+    assert posted["ticket"]["latest_update"] == f"Key {SECRET}"
+    assert all(
+        "redacted" not in event["payload"] for event in _events(factory, project, filed["id"])
+    )
+
+
+def test_a_failed_scan_redacts_all_of_an_agents_text(
+    writer: FactoryCaller,
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken_scan(_text: str) -> tuple[str, tuple[str, ...]]:
+        raise RuntimeError("scanner unavailable")
+
+    monkeypatch.setattr(tickets, "redact_log_text_with_hits", broken_scan)
+    ticket = _file(factory, project)
+    posted = tickets.comment_on_ticket(
+        factory, writer, ticket, text="Deploy notes", audience="human"
+    )
+    failed = tickets.SCAN_FAILED_RULE
+    assert posted["comment"]["payload"] == {
+        "text": "[REDACTED]",
+        "audience": "human",
+        "redacted": _audit("comment", "latest_update", rule=failed),
+    }
+    # People's writes don't use the scan, so they're stored as written.
+    person = tickets.comment_on_ticket(factory, _as(project), ticket, text="Thanks")
+    assert person["comment"]["payload"]["text"] == "Thanks"

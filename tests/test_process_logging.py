@@ -42,6 +42,7 @@ from omnigent.process_logging import (
     process_log_dir_reference,
     process_log_reference,
     redact_log_text,
+    redact_log_text_with_hits,
     terminal_stream_handler,
     terminal_supports_color,
 )
@@ -712,6 +713,67 @@ def test_default_app_logs_skip_whitespace_credential_matching(message: str) -> N
     assert row["message"] == expected
     assert row["stack_trace"] == f"ValueError: {expected}"
     assert row["attributes"] == {"detail": expected}
+
+
+_JWT = ".".join(("eyJ" + "HeaderA1" * 2, "PayloadB2" * 2, "SignatureC3" * 2))
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "rules"),
+    [
+        (
+            "Authorization: Bearer " + "lowercase123" * 4,
+            "Authorization: [REDACTED]",
+            ("authorization_header",),
+        ),
+        (
+            'password=;supersecret and token: "x y"',
+            'password=[REDACTED] and token: "[REDACTED]"',
+            ("labeled_secret",),
+        ),
+        ("bearer abc:def", "bearer [REDACTED]", ("bearer_token",)),
+        ("see https://u:p@h.example/x", "see https://[REDACTED]@h.example/x", ("url_userinfo",)),
+        (
+            "key sk-" + "TestKey123" * 2 + " and dapi" + "Test1234567890",
+            "key [REDACTED] and [REDACTED]",
+            ("sk_api_key", "databricks_token"),
+        ),
+        (
+            "gh" + "p_" + "A" * 20 + " xo" + "xb-" + "1234567890-abc",
+            "[REDACTED] [REDACTED]",
+            ("github_token", "slack_token"),
+        ),
+        ("AI" + "za" + "B" * 24, "[REDACTED]", ("google_api_key",)),
+        ("session credential " + _JWT, "session credential [REDACTED]", ("jwt",)),
+        (
+            "response contained aB3" + "xY7" * 12,
+            "response contained [REDACTED]",
+            ("long_mixed_string",),
+        ),
+        # A match that only finds an earlier redaction changes nothing, so isn't named.
+        (
+            "Bearer token=abc and Authorization: [REDACTED] already",
+            "Bearer [REDACTED] and Authorization: [REDACTED] already",
+            ("labeled_secret", "bearer_token"),
+        ),
+        ("refresh token rotation failed", "refresh token rotation failed", ()),
+    ],
+)
+def test_redact_log_text_with_hits_names_the_rules_and_keeps_the_output(
+    text: str, expected: str, rules: tuple[str, ...]
+) -> None:
+    """Each expected text is what redact_log_text returned before it named its rules."""
+    assert redact_log_text_with_hits(text) == (expected, rules)
+    assert redact_log_text(text) == expected
+
+
+def test_redact_log_text_with_hits_names_the_whitespace_rule_only_when_asked() -> None:
+    text = "DATABASE_PASSWORD synthetic-value"
+    assert redact_log_text_with_hits(text) == (text, ())
+    assert redact_log_text_with_hits(text, include_whitespace_credentials=True) == (
+        "DATABASE_PASSWORD [REDACTED]",
+        ("spaced_labeled_secret",),
+    )
 
 
 @pytest.mark.parametrize(

@@ -131,30 +131,34 @@ _WHITESPACE_SECRET_PATTERN = re.compile(
     r"|has[ \t]+expired|(?:authentication|validation|refresh)[ \t]+failed)\b)"
     rf"(?![:=])({_AUTHORIZATION_VALUE})"
 )
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+#: Secret shapes found without a label, each with the rule name a scan reports.
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # Keep the broad standalone-bearer behavior: short or punctuation-heavy
     # credentials are still secrets.
-    re.compile(r"(?i)(\bbearer\s+)\S+"),
+    ("bearer_token", re.compile(r"(?i)(\bbearer\s+)\S+")),
     # URL userinfo (``scheme://user:pass@host``): keep the "@" and the host.
-    re.compile(r"(://)[^\s/?#@]+(?=@)"),
+    ("url_userinfo", re.compile(r"(://)[^\s/?#@]+(?=@)")),
     # Common provider-specific token shapes.
-    re.compile(r"\bsk-[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"\bdapi[A-Za-z0-9]{10,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-    re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"),
+    ("sk_api_key", re.compile(r"\bsk-[A-Za-z0-9_-]{10,}\b")),
+    ("databricks_token", re.compile(r"\bdapi[A-Za-z0-9]{10,}\b")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b")),
     # JWTs and long mixed-case opaque values are token-like even without a
     # nearby label. Requiring lower, upper, and numeric characters avoids
     # treating UUIDs, hashes, and normal lower-case identifiers as secrets.
-    re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b"),
-    re.compile(
-        r"(?<![A-Za-z0-9_])"
-        r"(?=[A-Za-z0-9_]{32,}(?![A-Za-z0-9_]))"
-        r"(?=[A-Za-z0-9_]*[a-z])"
-        r"(?=[A-Za-z0-9_]*[A-Z])"
-        r"(?=[A-Za-z0-9_]*[0-9])"
-        r"[A-Za-z0-9_]{32,}"
-        r"(?![A-Za-z0-9_])"
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b")),
+    (
+        "long_mixed_string",
+        re.compile(
+            r"(?<![A-Za-z0-9_])"
+            r"(?=[A-Za-z0-9_]{32,}(?![A-Za-z0-9_]))"
+            r"(?=[A-Za-z0-9_]*[a-z])"
+            r"(?=[A-Za-z0-9_]*[A-Z])"
+            r"(?=[A-Za-z0-9_]*[0-9])"
+            r"[A-Za-z0-9_]{32,}"
+            r"(?![A-Za-z0-9_])"
+        ),
     ),
 )
 
@@ -168,18 +172,40 @@ def _replace_named_secret(match: re.Match[str]) -> str:
     return match.group(1) + replacement
 
 
+def _replace_secret(match: re.Match[str]) -> str:
+    return match.group(1) + _REDACTED if match.lastindex else _REDACTED
+
+
 def redact_log_text(text: str, *, include_whitespace_credentials: bool = False) -> str:
     """Redact secrets, optionally including ambiguous whitespace labels in diagnostics."""
-    text = _AUTHORIZATION_PATTERN.sub(_replace_named_secret, text)
-    text = _NAMED_SECRET_PATTERN.sub(_replace_named_secret, text)
+    return redact_log_text_with_hits(
+        text, include_whitespace_credentials=include_whitespace_credentials
+    )[0]
+
+
+def redact_log_text_with_hits(
+    text: str, *, include_whitespace_credentials: bool = False
+) -> tuple[str, tuple[str, ...]]:
+    """Redact secrets as :func:`redact_log_text` does, and name the rules that did it.
+
+    :returns: The redacted text, and the names of the rules that changed it, in the
+        order they ran. A rule whose matches leave the text unchanged, such as one that
+        finds only an earlier redaction, isn't named.
+    """
+    rules: list[tuple[str, re.Pattern[str], Callable[[re.Match[str]], str]]] = [
+        ("authorization_header", _AUTHORIZATION_PATTERN, _replace_named_secret),
+        ("labeled_secret", _NAMED_SECRET_PATTERN, _replace_named_secret),
+    ]
     if include_whitespace_credentials:
-        text = _WHITESPACE_SECRET_PATTERN.sub(_replace_named_secret, text)
-    for pattern in _SECRET_PATTERNS:
-        text = pattern.sub(
-            lambda match: match.group(1) + _REDACTED if match.lastindex else _REDACTED,
-            text,
-        )
-    return text
+        rules.append(("spaced_labeled_secret", _WHITESPACE_SECRET_PATTERN, _replace_named_secret))
+    rules += [(name, pattern, _replace_secret) for name, pattern in _SECRET_PATTERNS]
+    hits: list[str] = []
+    for name, pattern, replace in rules:
+        redacted = pattern.sub(replace, text)
+        if redacted != text:
+            hits.append(name)
+            text = redacted
+    return text, tuple(hits)
 
 
 def format_log_level_name(levelno: int, levelname: str, *, use_colors: bool) -> str:
