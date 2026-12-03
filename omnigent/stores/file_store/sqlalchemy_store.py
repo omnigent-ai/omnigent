@@ -6,10 +6,11 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import and_, asc, desc, func, or_, select
+from sqlalchemy import asc, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
+from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     generate_file_id,
@@ -238,30 +239,20 @@ class SqlAlchemyFileStore(FileStore):
                 )
             else:
                 stmt = stmt.where(SqlFile.session_id == session_id)
-            if after:
-                sub = (
-                    select(SqlFile.created_at)
-                    .where(
-                        SqlFile.workspace_id == current_workspace_id(),
-                        SqlFile.id == after,
+            for cursor_id, descending in ((after, is_desc), (before, not is_desc)):
+                if not cursor_id:
+                    continue
+                cursor = session.get(SqlFile, (current_workspace_id(), cursor_id))
+                if cursor is None:
+                    return PagedList(data=[], first_id=None, last_id=None, has_more=False)
+                stmt = stmt.where(
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlFile.created_at, SqlFile.id),
+                        (cursor.created_at, cursor.id),
+                        descending=descending,
                     )
-                    .scalar_subquery()
                 )
-                ts_cmp = SqlFile.created_at < sub if is_desc else SqlFile.created_at > sub
-                id_cmp = SqlFile.id < after if is_desc else SqlFile.id > after
-                stmt = stmt.where(or_(ts_cmp, and_(SqlFile.created_at == sub, id_cmp)))
-            if before:
-                sub = (
-                    select(SqlFile.created_at)
-                    .where(
-                        SqlFile.workspace_id == current_workspace_id(),
-                        SqlFile.id == before,
-                    )
-                    .scalar_subquery()
-                )
-                ts_cmp = SqlFile.created_at > sub if is_desc else SqlFile.created_at < sub
-                id_cmp = SqlFile.id > before if is_desc else SqlFile.id < before
-                stmt = stmt.where(or_(ts_cmp, and_(SqlFile.created_at == sub, id_cmp)))
             stmt = stmt.order_by(
                 sort_fn(SqlFile.created_at),
                 sort_fn(SqlFile.id),

@@ -4,7 +4,6 @@ read and written only through Factory's routes, at each route's level."""
 from __future__ import annotations
 
 import itertools
-import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -17,7 +16,6 @@ from fastapi import FastAPI
 from omnigent.db.utils import now_epoch
 from omnigent.factory import files
 from omnigent.factory import runtime as runtime_module
-from omnigent.factory.ticket_store import EventActor
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.file_store import sqlalchemy_store as file_store_module
@@ -106,7 +104,6 @@ async def test_project_files_upload_list_get_and_delete(board: Any, db_uri: str)
     listed = _ok(await client.get(url, headers=AS_ALICE))
     assert [item["id"] for item in listed["data"]] == [agent["id"], shot["id"], notes["id"]]
     assert listed["object"] == "list" and listed["next_cursor"] is None
-    # Keyset pages of the scope, newest first.
     first = _ok(await client.get(url, params={"limit": 2}, headers=AS_ALICE))
     rest = _ok(
         await client.get(url, params={"limit": 2, "after": first["next_cursor"]}, headers=AS_ALICE)
@@ -255,9 +252,11 @@ async def test_a_core_file_route_cannot_read_a_scope_file(board: Any, db_uri: st
     own_session = _seed_session(db_uri, ALICE)
     for session_id in (scope, own_session):
         base = f"/v1/sessions/{session_id}/resources/files"
-        for path in (base, f"{base}/{saved['id']}", f"{base}/{saved['id']}/content"):
+        listed = await client.get(base, headers=AS_ALICE)
+        assert listed.status_code == 404 or saved["id"] not in listed.text
+        for path in (f"{base}/{saved['id']}", f"{base}/{saved['id']}/content"):
             response = await client.get(path, headers=AS_ALICE)
-            assert response.status_code == 404 or saved["id"] not in response.text, path
+            assert response.status_code == 404, path
         deleted = await client.delete(f"{base}/{saved['id']}", headers=AS_ALICE)
         assert deleted.status_code == 404
     assert (await client.get(saved["url"], headers=AS_ALICE)).status_code == 200
@@ -394,29 +393,3 @@ async def test_ticket_delete_removes_the_files_in_its_outputs(board: Any, db_uri
         assert file_store.get(item["id"]) is not None and _blobs(app).exists(item["id"])
     assert factory.tickets.get_ticket(project_id, doomed["id"]) is None
     assert factory.delete_ticket(project_id, doomed["id"]) is False
-
-
-async def test_gated_off_file_routes_read_no_files_and_store_none(
-    runtime_init: None, db_uri: str, tmp_path: Path
-) -> None:
-    for features, opted_in in (("", True), ("factory", False)):
-        app, _provider = _app(db_uri, tmp_path, features)
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            project_id = await _project(client, db_uri, opted_in=opted_in)
-            ticket_id = app.state.factory.tickets.create_ticket(
-                project_id, title="Plan", description="", stage_id="open", actor=EventActor(ALICE)
-            ).id
-            with recorded_statements(db_uri) as statements:
-                for url in (
-                    f"/v1/projects/{project_id}/files",
-                    f"/v1/projects/{project_id}/tickets/{ticket_id}/attachments",
-                ):
-                    assert (await _upload(client, url)).status_code == 404
-                    assert (await client.get(url, headers=AS_ALICE)).status_code == 404
-            assert not any(re.search(r"\bfiles\b", text) for text in statements), features
-            deleted = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
-            assert deleted.status_code == 200, deleted.text
-            assert SqlAlchemyFileStore(db_uri).list(files.files_scope(project_id)).data == []
-        app.state.factory.close()

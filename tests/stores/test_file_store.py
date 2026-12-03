@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
+from sqlalchemy import event
 
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 
@@ -88,17 +91,44 @@ def test_delete(file_store: SqlAlchemyFileStore) -> None:
     assert file_store.delete(f.id) is False
 
 
-def test_list_pagination(file_store: SqlAlchemyFileStore) -> None:
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_pagination(
+    file_store: SqlAlchemyFileStore, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    monkeypatch.setattr("omnigent.stores.file_store.sqlalchemy_store.now_epoch", lambda: 1_000)
     for i in range(4):
         file_store.create(filename=f"f{i}.txt", bytes=i, session_id=_SID)
 
-    page1 = file_store.list(session_id=_SID, limit=2)
+    page1 = file_store.list(session_id=_SID, limit=2, order=order)
     assert len(page1.data) == 2
     assert page1.has_more is True
 
-    page2 = file_store.list(session_id=_SID, limit=2, after=page1.last_id)
+    statements: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, params: Any, *_args: Any) -> None:
+        if statement.startswith("SELECT files.") and "LIMIT" in statement:
+            statements.append((statement, params))
+
+    event.listen(file_store._engine, "before_cursor_execute", capture)
+    try:
+        page2 = file_store.list(session_id=_SID, limit=2, after=page1.last_id, order=order)
+        previous = file_store.list(session_id=_SID, limit=2, before=page2.first_id, order=order)
+    finally:
+        event.remove(file_store._engine, "before_cursor_execute", capture)
     assert len(page2.data) == 2
     assert page2.has_more is False
+    assert [item.id for item in previous.data] == [item.id for item in page1.data]
+    assert len({item.id for item in page1.data + page2.data}) == 4
+    for boundary in ("before", "after"):
+        assert file_store.list(session_id=_SID, **{boundary: "0" * 32}).data == []
+    if file_store._engine.dialect.name == "sqlite":
+        assert len(statements) == 2
+        with file_store._engine.connect() as connection:
+            for statement, params in statements:
+                plan = str(
+                    connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params).all()
+                )
+                assert "ix_files_session_id_created_at" in plan and "(created_at,id)" in plan, plan
 
 
 def test_list_order_asc(file_store: SqlAlchemyFileStore) -> None:

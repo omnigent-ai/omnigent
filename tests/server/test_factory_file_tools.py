@@ -146,6 +146,7 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
     assert not failed, saved
     failed, first = await _call(client, agent, "file_view", file_id=saved["id"])
     assert not failed and f'"next_offset": {FILE_VIEW_MAX_CHARS}' in first, first[:300]
+    assert _fenced(first).split("\n\n", 1)[1] == "a" * FILE_VIEW_MAX_CHARS
     failed, rest = await _call(
         client, agent, "file_view", file_id=saved["id"], offset=FILE_VIEW_MAX_CHARS
     )
