@@ -123,9 +123,14 @@ export function useResizableSidebar({ onCollapse }: { onCollapse?: () => void } 
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  // Removes the drag's document listeners; set while a drag is live.
+  const stopFollowing = useRef<(() => void) | null>(null);
+
   const endDrag = useCallback((released: boolean) => {
     if (activePointerId.current === null) return;
     activePointerId.current = null;
+    stopFollowing.current?.();
+    stopFollowing.current = null;
     setResizing(false);
     const collapseAt = collapsingWidthRef.current;
     collapsingWidthRef.current = null;
@@ -141,46 +146,64 @@ export function useResizableSidebar({ onCollapse }: { onCollapse?: () => void } 
     document.body.style.userSelect = "";
   }, []);
 
-  const onPointerDown = useCallback((e: React.PointerEvent<HTMLElement>) => {
-    if (activePointerId.current !== null || e.button !== 0) return;
-    e.preventDefault();
-    // Capture routes the rest of the drag to the handle even when the finger or
-    // cursor leaves its thin strip. It throws for a pointer the browser no longer
-    // tracks; the drag still works while the pointer stays on the handle.
-    try {
-      e.currentTarget.setPointerCapture?.(e.pointerId);
-    } catch {
-      // Keep dragging without capture.
-    }
-    activePointerId.current = e.pointerId;
-    dragStartWidth.current = storedWidth ?? DEFAULT_WIDTH_PX;
-    setResizing(true);
-    document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
-  }, []);
-
-  const onPointerMove = useCallback((e: React.PointerEvent<HTMLElement>) => {
-    if (e.pointerId !== activePointerId.current) return;
+  const moveTo = useCallback((clientX: number) => {
     // Left panel: width is the pointer's distance from the viewport's left edge.
-    setStoredWidth(clamp(e.clientX));
-    const below = onCollapseRef.current && e.clientX < MIN_WIDTH_PX ? Math.max(0, e.clientX) : null;
+    setStoredWidth(clamp(clientX));
+    const below = onCollapseRef.current && clientX < MIN_WIDTH_PX ? Math.max(0, clientX) : null;
     collapsingWidthRef.current = below;
     setCollapsingWidth(below);
   }, []);
 
-  const onPointerUp = useCallback(
+  const onPointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
-      if (e.pointerId === activePointerId.current) endDrag(true);
-    },
-    [endDrag],
-  );
+      if (activePointerId.current !== null || e.button !== 0) return;
+      e.preventDefault();
+      const pointerId = e.pointerId;
+      // Capture keeps the resize cursor while the pointer leaves the thin strip;
+      // it throws for a pointer the browser no longer tracks.
+      try {
+        e.currentTarget.setPointerCapture?.(pointerId);
+      } catch {
+        // The document listeners below still follow the drag.
+      }
+      activePointerId.current = pointerId;
+      dragStartWidth.current = storedWidth ?? DEFAULT_WIDTH_PX;
+      setResizing(true);
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
 
-  // A cancelled or stolen pointer never collapses the sidebar.
-  const onPointerCancel = useCallback(
-    (e: React.PointerEvent<HTMLElement>) => {
-      if (e.pointerId === activePointerId.current) endDrag(false);
+      // The drag follows the document from press to release, so it still ends
+      // when the handle unmounts mid-drag, as when the sidebar closes under it.
+      const ours = (event: PointerEvent) => event.pointerId === pointerId;
+      const onMove = (event: PointerEvent) => {
+        if (!ours(event)) return;
+        // A mouse released where no pointerup reaches the page ends the drag.
+        if ((event.buttons & 1) === 0) endDrag(true);
+        else moveTo(event.clientX);
+      };
+      const onUp = (event: PointerEvent) => {
+        if (ours(event)) endDrag(true);
+      };
+      // A cancelled pointer, lost capture (the handle went away) or a blurred
+      // window never collapses the sidebar.
+      const onLost = (event: PointerEvent) => {
+        if (ours(event)) endDrag(false);
+      };
+      const onBlur = () => endDrag(false);
+      document.addEventListener("pointermove", onMove, true);
+      document.addEventListener("pointerup", onUp, true);
+      document.addEventListener("pointercancel", onLost, true);
+      document.addEventListener("lostpointercapture", onLost, true);
+      window.addEventListener("blur", onBlur);
+      stopFollowing.current = () => {
+        document.removeEventListener("pointermove", onMove, true);
+        document.removeEventListener("pointerup", onUp, true);
+        document.removeEventListener("pointercancel", onLost, true);
+        document.removeEventListener("lostpointercapture", onLost, true);
+        window.removeEventListener("blur", onBlur);
+      };
     },
-    [endDrag],
+    [endDrag, moveTo],
   );
 
   const onKeyDown = useCallback(
@@ -207,10 +230,6 @@ export function useResizableSidebar({ onCollapse }: { onCollapse?: () => void } 
     resizing,
     handleProps: {
       onPointerDown,
-      onPointerMove,
-      onPointerUp,
-      onPointerCancel,
-      onLostPointerCapture: onPointerCancel,
       onKeyDown,
       role: "separator" as const,
       "aria-orientation": "vertical" as const,

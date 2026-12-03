@@ -458,8 +458,6 @@ function isDotMarker(state: SessionState | null): boolean {
   return state === null || state.kind !== "awaiting";
 }
 const SESSION_STATE_DOT_SLOT_CLASS = "w-6 justify-center";
-/** How far the docked sidebar's touch gutter reaches back over the sidebar, short of its buttons. */
-const SIDEBAR_GUTTER_INSET_PX = 16;
 
 // Per trailing slot: the title's right reserve, and with the w-6 shared icon,
 // a wider reserve plus the icon offset that sits it just left of the slot.
@@ -1466,22 +1464,19 @@ function SidebarImpl({
           style={dragging ? { opacity: liveDragProgress, transition: "none" } : undefined}
         />
       )}
-      {/* Docked beside the chat, fingers aim at or just inside the divider, so
-        this pointer-only band straddles it, reaching over the sidebar up to its
-        buttons. The separator inside the aside stays the keyboard and
-        screen-reader handle. */}
+      {/* Docked beside the chat, a pointer-only band runs along the divider over
+        the chat. Fingers aim at or just inside the divider, so for touch it also
+        reaches 16px back over the sidebar, short of its buttons; a mouse keeps
+        the session list's scrollbar there. The separator inside the aside stays
+        the keyboard and screen-reader handle. */}
       {sideBySide && effectiveOpen && (
         <div
           aria-hidden
           data-sidebar-resize-handle=""
           data-testid="sidebar-resize-gutter"
           onPointerDown={resizeHandleProps.onPointerDown}
-          onPointerMove={resizeHandleProps.onPointerMove}
-          onPointerUp={resizeHandleProps.onPointerUp}
-          onPointerCancel={resizeHandleProps.onPointerCancel}
-          onLostPointerCapture={resizeHandleProps.onLostPointerCapture}
-          className="absolute inset-y-0 z-40 w-[34px] cursor-col-resize touch-none md:hidden"
-          style={{ left: sidebarWidth - SIDEBAR_GUTTER_INSET_PX }}
+          className="absolute inset-y-0 z-40 w-[18px] cursor-col-resize touch-none md:hidden pointer-coarse:-ml-4 pointer-coarse:w-[34px]"
+          style={{ left: sidebarWidth }}
         />
       )}
       <aside
