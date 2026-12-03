@@ -274,6 +274,36 @@ async function answerPeriodicChecks(
   return answerPeriodicChecks(hostPort, count - 1, stepMs);
 }
 
+/** Answers the newest request of a method; a request already answered is left alone. */
+function answerLatest(
+  hostPort: FakePort,
+  method: string,
+  outcome: { ok: true; result: unknown } | { ok: false; error: { code: string; message: string } },
+): void {
+  const latest = requestsWithMethod(hostPort, method).at(-1);
+  if (latest) {
+    respond(hostPort, { id: latest.id, ...outcome });
+  }
+}
+
+/** Advances in 1 s ticks: the feed answers no change, and every list read fails as UNAVAILABLE. */
+async function failReadsWhileFeedIsHealthy(hostPort: FakePort, ticks: number): Promise<void> {
+  if (ticks === 0) {
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(1_000);
+  answerLatest(hostPort, "data.v1.changes", {
+    ok: true,
+    result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+  });
+  answerLatest(hostPort, "data.v1.list", {
+    ok: false,
+    error: { code: "UNAVAILABLE", message: "down" },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  return failReadsWhileFeedIsHealthy(hostPort, ticks - 1);
+}
+
 /** Answers every list read the frame has sent so far with an empty page. */
 async function answerListReads(hostPort: FakePort) {
   for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
@@ -1095,6 +1125,18 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
         await answerListReads(hostPort);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
+      });
+
+      it("keeps a failing watch's retry backoff while change checks answer healthily", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort); // last read at 0; the safety read is due at 60 s
+
+        // 60 s: the safety read fails, then retries back off (2 s, 4 s, ...), though checks stay healthy.
+        await failReadsWhileFeedIsHealthy(hostPort, 70);
+
+        // Fixed: reads at 0, 60, then backed-off retries; an unchanged check must not add reads.
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(4);
       });
 
       it("stops a watch refused for good while a change for it is pending, even after a resync", async () => {

@@ -768,14 +768,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           },
           // The watch's own interval, counted from its last read, once the feed stops answering.
           rearm: function () {
-            if (record.deferred) {
+            // A watch whose own reads are failing keeps its retry backoff.
+            if (record.deferred || failures > 0) {
               return;
             }
             armAtOrEarlier((lastReadAt === null ? Date.now() : lastReadAt) + intervalMs);
           },
           // The safety deadline, counted from the last read, once the feed answers again.
           safetyDue: function () {
-            if (record.deferred || lastReadAt === null) {
+            if (record.deferred || lastReadAt === null || failures > 0) {
               return;
             }
             armAtOrEarlier(lastReadAt + CHANGE_SAFETY_MS);
