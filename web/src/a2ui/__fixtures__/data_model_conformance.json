@@ -1,0 +1,152 @@
+{
+  "description": "updateDataModel cases the server and the @a2ui/web_core renderer must agree on. Each case starts from `model` as the whole data model, applies one updateDataModel with `path` and `value` (a null value removes), and expects either the resulting `model`, compared as JSON (an array element the renderer leaves undefined is null), or a rejection (`error: true`).",
+  "cases": [
+    {
+      "name": "append with - is rejected",
+      "model": { "items": ["a"] },
+      "path": "/items/-",
+      "value": "b",
+      "expected": { "error": true }
+    },
+    {
+      "name": "null deletes in place and keeps the length",
+      "model": { "items": ["a", "b", "c"] },
+      "path": "/items/1",
+      "value": null,
+      "expected": { "model": { "items": ["a", null, "c"] } }
+    },
+    {
+      "name": "null past the end of an array is a no-op",
+      "model": { "items": ["a"] },
+      "path": "/items/5",
+      "value": null,
+      "expected": { "model": { "items": ["a"] } }
+    },
+    {
+      "name": "null under a missing key is a no-op",
+      "model": {},
+      "path": "/a/b",
+      "value": null,
+      "expected": { "model": {} }
+    },
+    {
+      "name": "null removes an object key",
+      "model": { "a": 1, "b": 2 },
+      "path": "/a",
+      "value": null,
+      "expected": { "model": { "b": 2 } }
+    },
+    {
+      "name": "a numeric segment creates an array",
+      "model": {},
+      "path": "/rows/0/name",
+      "value": "x",
+      "expected": { "model": { "rows": [{ "name": "x" }] } }
+    },
+    {
+      "name": "consecutive numeric segments create nested arrays",
+      "model": {},
+      "path": "/grid/0/0",
+      "value": 1,
+      "expected": { "model": { "grid": [[1]] } }
+    },
+    {
+      "name": "a name segment creates an object",
+      "model": {},
+      "path": "/a/b",
+      "value": 1,
+      "expected": { "model": { "a": { "b": 1 } } }
+    },
+    {
+      "name": "a numeric segment under an existing object is a key",
+      "model": { "a": {} },
+      "path": "/a/0",
+      "value": "x",
+      "expected": { "model": { "a": { "0": "x" } } }
+    },
+    {
+      "name": "a null intermediate is replaced with a container",
+      "model": { "a": null },
+      "path": "/a/0",
+      "value": "x",
+      "expected": { "model": { "a": ["x"] } }
+    },
+    {
+      "name": "an index equal to the length appends",
+      "model": { "items": ["a"] },
+      "path": "/items/1",
+      "value": "b",
+      "expected": { "model": { "items": ["a", "b"] } }
+    },
+    {
+      "name": "an index past the length leaves null holes",
+      "model": { "items": ["a"] },
+      "path": "/items/3",
+      "value": "d",
+      "expected": { "model": { "items": ["a", null, null, "d"] } }
+    },
+    {
+      "name": "an existing index is replaced",
+      "model": { "items": ["a", "b"] },
+      "path": "/items/0",
+      "value": "z",
+      "expected": { "model": { "items": ["z", "b"] } }
+    },
+    {
+      "name": "a name segment on an array is rejected",
+      "model": { "items": ["a"] },
+      "path": "/items/x",
+      "value": 1,
+      "expected": { "error": true }
+    },
+    {
+      "name": "an index with a leading zero is rejected",
+      "model": { "items": ["a", "b"] },
+      "path": "/items/01",
+      "value": "z",
+      "expected": { "error": true }
+    },
+    {
+      "name": "an index past 10000 is rejected",
+      "model": { "items": [] },
+      "path": "/items/10001",
+      "value": 1,
+      "expected": { "error": true }
+    },
+    {
+      "name": "writing through a primitive is rejected",
+      "model": { "a": 1 },
+      "path": "/a/b",
+      "value": 2,
+      "expected": { "error": true }
+    },
+    {
+      "name": "empty segments are skipped",
+      "model": {},
+      "path": "/a//b",
+      "value": 1,
+      "expected": { "model": { "a": { "b": 1 } } }
+    },
+    {
+      "name": "escapes decode to / and ~",
+      "model": {},
+      "path": "/a~1b/c~0d",
+      "value": 1,
+      "expected": { "model": { "a/b": { "c~d": 1 } } }
+    },
+    {
+      "name": "a forbidden segment is rejected",
+      "model": {},
+      "path": "/__proto__/x",
+      "value": 1,
+      "expected": { "error": true }
+    },
+    {
+      "name": "a root null resets the model",
+      "model": { "a": 1 },
+      "path": "/",
+      "value": null,
+      "expected": { "model": {} }
+    }
+  ]
+}
