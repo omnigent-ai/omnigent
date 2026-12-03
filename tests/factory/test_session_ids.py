@@ -61,6 +61,8 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri
     assert created.actor.session_id == "42"
     appended = tickets.append_event(project_id, ticket.id, kind="comment", payload={}, actor=agent)
     assert appended is not None and appended.actor.session_id == "42"
+    [filtered] = tickets.list_events_of_kind(project_id, ticket.id, "comment").items
+    assert filtered.id == appended.id and filtered.actor.session_id == "42"
 
     # Links page in stored order with decimal cursors, and unlink by decimal id.
     for session_id in ("17", "3", "123456789012345678901234567890"):

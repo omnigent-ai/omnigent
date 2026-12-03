@@ -984,7 +984,7 @@ class SqlAlchemyProjectTicketStore:
             rows = list(session.execute(stmt).scalars())
         page = rows[:limit]
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
-        return Page([_event(row) for row in page], next_cursor)
+        return Page([_event(row, self._session_ids) for row in page], next_cursor)
 
     def latest_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
         """The ticket's latest event of *kind*, served by ``ix_project_ticket_events_kind``."""
