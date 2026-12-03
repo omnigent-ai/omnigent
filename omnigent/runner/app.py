@@ -283,6 +283,19 @@ class _SignInHold:
     resent: bool = False
 
 
+@dataclasses.dataclass
+class _NativeControlHold:
+    """
+    A Claude turn whose end waits for the result of a native interrupt or stop.
+
+    :param turn: The runner Task delivering the turn when the control began.
+    :param turn_end: The turn's deferred end-of-turn handling, once the turn ended.
+    """
+
+    turn: asyncio.Task[None]
+    turn_end: Callable[[], None] | None = None
+
+
 def _sign_in_hold_deadline(body: Mapping[str, Any]) -> float:
     """
     Return when a sign-in wait for the refused message *body* gives up.
@@ -1724,6 +1737,7 @@ def create_runner_app(
     _turn_pending_ids: dict[str, set[str]] = {}
     _interrupted_sessions: set[str] = set()
     app.state.interrupted_sessions = _interrupted_sessions
+    _native_control_holds: dict[str, _NativeControlHold] = {}
     # Desynced conversations; cleared when a fresh turn binds.
     _desynced_sessions: set[str] = set()
     app.state.desynced_sessions = _desynced_sessions
@@ -4915,6 +4929,20 @@ def create_runner_app(
                 extra={"session_id": conv_id},
             )
             return
+        hold = _native_control_holds.get(conv_id)
+        if hold is not None and _active_turns.get(conv_id) is hold.turn:
+            if hold.turn_end is None:
+                hold.turn_end = functools.partial(
+                    _on_proxy_stream_end,
+                    conv_id,
+                    error=error,
+                    owner_response_id=owner_response_id,
+                    sign_in_hold=sign_in_hold,
+                    cancelled=cancelled,
+                    native_acceptance=native_acceptance,
+                    acceptance_request=acceptance_request,
+                )
+            return
 
         _active_turns.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
@@ -5127,7 +5155,12 @@ def create_runner_app(
                 extra={"session_id": conv_id},
             )
 
-    async def _cancel_inprocess_turn(conv_id: str, *, settle_grace_s: float = 0.0) -> None:
+    async def _cancel_inprocess_turn(
+        conv_id: str,
+        *,
+        settle_grace_s: float = 0.0,
+        expected_task: asyncio.Task[None] | None = None,
+    ) -> None:
         # Distinguish "no live turn" (absent) from a stream-mode turn (present as
         # the None sentinel — driven by the AP request's consumption of
         # proxy_stream, so the runner owns no cancellable Task). Both a live Task
@@ -5136,6 +5169,8 @@ def create_runner_app(
         if conv_id not in _active_turns:
             return
         target = _active_turns.get(conv_id)
+        if expected_task is not None and target is not expected_task:
+            return
         turn_epoch = _turn_bind_epoch.get(conv_id, 0)
         if isinstance(target, asyncio.Task) and target.done():
             # A done Task is a corpse, not a live turn. Leaving it wedges every
@@ -5159,28 +5194,39 @@ def create_runner_app(
         harness: str | None,
         control: Callable[[str | None, str], Awaitable[Response | None]],
     ) -> Response | None:
-        """Run a native interrupt or stop, then cancel a Claude turn still delivering.
+        """Run a native interrupt or stop, then cancel the Claude turn it found delivering.
 
         A live claude-native runner Task is still delivering its message (a routed
         ``/model`` switch, then the prompt): Escape does not stop it, and killing
-        the pane fails it, so it is marked interrupted first and cancelled on 204.
+        the pane fails it. Its end waits for the control's result, so only a
+        successful control ends it interrupted, and a later message keeps its turn.
 
         :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
         :param harness: The session's harness name, e.g. ``"claude-native"``.
         :param control: ``NativeInterruptRunner.interrupt`` or ``NativeInterruptRunner.stop``.
         :returns: The control's response, or ``None`` when no native control owns it.
         """
-        cancels_turn = harness == "claude-native" and isinstance(
-            _active_turns.get(conv_id), asyncio.Task
-        )
-        if cancels_turn:
-            _interrupted_sessions.add(conv_id)
-        response = await control(harness, conv_id)
-        if response is not None and cancels_turn:
-            if response.status_code == 204:
-                await _cancel_inprocess_turn(conv_id)
-            else:
-                _interrupted_sessions.discard(conv_id)
+        turn = _active_turns.get(conv_id)
+        if (
+            harness != "claude-native"
+            or not isinstance(turn, asyncio.Task)
+            or conv_id in _native_control_holds
+        ):
+            return await control(harness, conv_id)
+        hold = _NativeControlHold(turn)
+        _native_control_holds[conv_id] = hold
+        succeeded = False
+        try:
+            response = await control(harness, conv_id)
+            succeeded = response is not None and response.status_code == 204
+        finally:
+            _native_control_holds.pop(conv_id, None)
+            if hold.turn_end is not None and _active_turns.get(conv_id) is turn:
+                if succeeded:
+                    _interrupted_sessions.add(conv_id)
+                hold.turn_end()
+        if succeeded:
+            await _cancel_inprocess_turn(conv_id, expected_task=turn)
         return response
 
     async def _resync_turn_state(

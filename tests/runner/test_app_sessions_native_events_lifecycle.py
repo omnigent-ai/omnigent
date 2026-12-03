@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -6302,15 +6303,20 @@ async def test_events_interrupt_during_routed_claude_delivery_cancels_the_turn(
 
     A routed turn types ``/model`` before the message, so the runner's turn is
     still delivering when the person interrupts after seeing the routing card.
-    A failed Escape returns 503 and, like a failed Stop, leaves that turn unmarked.
+    A failed Escape returns 503 and leaves the turn unmarked, even when its
+    delivery finished while Escape was pending.
     """
     from omnigent.runner.app import _session_event_queues_ref
     from tests.runner.conftest import _BlockingHarnessClient, _sse
 
     session_id = "3b8e5f1a7c2d4e9b8a6f0c1d2e3f4a5b"
+    loop = asyncio.get_running_loop()
+    delivery_finished = threading.Event()
 
     def _escape(*_args: Any, **_kwargs: Any) -> None:
         if escape_fails:
+            loop.call_soon_threadsafe(delivery_released.set)
+            delivery_finished.wait(timeout=budget(5))
             raise RuntimeError("tmux target is not advertised")
 
     monkeypatch.setattr(claude_native_bridge, "inject_interrupt", _escape)
@@ -6323,10 +6329,11 @@ async def test_events_interrupt_during_routed_claude_delivery_cancels_the_turn(
                 delivery_released.set()
             return response
 
+    delivery_end = "response.completed" if escape_fails else "response.cancelled"
     harness = _HarnessEndingOnInterrupt(
         [
             _sse({"type": "response.created", "response": {"id": "resp_routed"}}),
-            _sse({"type": "response.cancelled", "response": {"id": "resp_routed"}}),
+            _sse({"type": delivery_end, "response": {"id": "resp_routed"}}),
         ],
         delivery_released,
     )
@@ -6336,10 +6343,11 @@ async def test_events_interrupt_during_routed_claude_delivery_cancels_the_turn(
         del agent_id, session_id
         return spec
 
+    server_client = _EventRecordingServerClient()
     app = create_runner_app(
         process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
         spec_resolver=_resolver,
-        server_client=NullServerClient(),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
     )
 
     async with _runner_client(app) as client:
@@ -6361,6 +6369,7 @@ async def test_events_interrupt_during_routed_claude_delivery_cancels_the_turn(
         assert sent.status_code == 202, sent.text
         await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
         turn = app.state.active_turns[session_id]
+        turn.add_done_callback(lambda _turn: delivery_finished.set())
         _drain_session_event_queue(queue)
         try:
             interrupted = await client.post(
@@ -6368,8 +6377,7 @@ async def test_events_interrupt_during_routed_claude_delivery_cancels_the_turn(
             )
             if escape_fails:
                 assert interrupted.status_code == 503, interrupted.text
-                assert not turn.done()
-                assert session_id not in app.state.interrupted_sessions
+                assert turn.done()
             else:
                 assert interrupted.status_code == 204, interrupted.text
                 await asyncio.wait({turn}, timeout=budget(5))
@@ -6385,4 +6393,114 @@ async def test_events_interrupt_during_routed_claude_delivery_cancels_the_turn(
     statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
     assert "failed" not in statuses, events
     assert session_id not in app.state.interrupted_sessions
+    marker_texts = [
+        block.get("text") or ""
+        for data in server_client.posted_items
+        for block in (data.get("item_data") or {}).get("content", [])
+        if isinstance(block, dict)
+    ]
+    assert any("interrupted" in text.lower() for text in marker_texts) is not escape_fails, (
+        marker_texts
+    )
     assert harness.posted_bodies[0]["model_override"] == "claude-opus-4-8"
+
+
+@pytest.mark.asyncio
+async def test_events_interrupt_during_claude_delivery_keeps_a_message_sent_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message sent while an Interrupt's Escape is pending is delivered, not cancelled.
+
+    The interrupted delivery finishes before Escape succeeds, so the runner may
+    already hold the next message; that turn is not the one the person interrupted.
+    """
+    from omnigent.runner.app import _session_event_queues_ref
+    from tests.runner.conftest import _BlockingHarnessClient, _ordered_user_texts, _sse
+
+    session_id = "8c4d2a6e1f3b4c5d9e7a0b2c4d6e8f1a"
+    loop = asyncio.get_running_loop()
+    escape_sent = asyncio.Event()
+    escape_released = threading.Event()
+
+    def _escape(*_args: Any, **_kwargs: Any) -> None:
+        loop.call_soon_threadsafe(escape_sent.set)
+        escape_released.wait(timeout=budget(10))
+
+    monkeypatch.setattr(claude_native_bridge, "inject_interrupt", _escape)
+    delivery_gates = [asyncio.Event(), asyncio.Event()]
+    delivered_texts: list[str] = []
+
+    class _HarnessGatingEachDelivery(_BlockingHarnessClient):
+        def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+            delivery = len(self.posted_bodies)
+            delivered_texts.append(_ordered_user_texts(json)[-1])
+            self._gate = delivery_gates[delivery]
+            self._sse_frames = [
+                _sse({"type": "response.created", "response": {"id": f"resp_{delivery}"}}),
+                _sse({"type": "response.completed", "response": {"id": f"resp_{delivery}"}}),
+            ]
+            return super().stream(method, url, json=json, timeout=timeout)
+
+    harness = _HarnessGatingEachDelivery([], delivery_gates[0])
+    spec = _harness_spec("claude-native")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    def _message(text: str) -> dict[str, Any]:
+        return {
+            "type": "message",
+            "role": "user",
+            "agent_id": "ag_meanwhile",
+            "content": [{"type": "input_text", "text": text}],
+        }
+
+    async with _runner_client(app) as client:
+        create = await client.post(
+            "/v1/sessions", json={"session_id": session_id, "agent_id": "ag_meanwhile"}
+        )
+        assert create.status_code == 201, create.text
+        queue = _session_event_queues_ref.get(session_id)
+        sent = await client.post(f"/v1/sessions/{session_id}/events", json=_message("first"))
+        assert sent.status_code == 202, sent.text
+        await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+        harness.post_seen.clear()
+        interrupted_turn = app.state.active_turns[session_id]
+        _drain_session_event_queue(queue)
+        interrupt = asyncio.create_task(
+            client.post(f"/v1/sessions/{session_id}/events", json={"type": "interrupt"})
+        )
+        try:
+            await asyncio.wait_for(escape_sent.wait(), timeout=5)
+            sent = await client.post(f"/v1/sessions/{session_id}/events", json=_message("second"))
+            assert sent.status_code == 202, sent.text
+            delivery_gates[0].set()
+            await asyncio.wait({interrupted_turn}, timeout=budget(5))
+            assert interrupted_turn.done()
+            # Room for a continuation to start the second delivery before Escape returns.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(harness.post_seen.wait(), timeout=1.0)
+        finally:
+            escape_released.set()
+        interrupted = await interrupt
+        assert interrupted.status_code == 204, interrupted.text
+        assert {"type": "interrupt"} not in harness.patched_events, (
+            "Interrupt cancelled the message sent while Escape was pending"
+        )
+        await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+        next_turn = app.state.active_turns[session_id]
+        delivery_gates[1].set()
+        await asyncio.wait({next_turn}, timeout=budget(5))
+        events = _drain_session_event_queue(queue)
+
+    assert next_turn.done() and not next_turn.cancelled()
+    statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
+    assert "failed" not in statuses, events
+    assert delivered_texts == ["first", "second"]
