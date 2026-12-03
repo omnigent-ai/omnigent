@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -976,8 +977,8 @@ async def test_recovery_waits_until_stop_removes_its_queued_inputs(
                 await asyncio.gather(task, return_exceptions=True)
 
 
-@pytest.mark.parametrize("marker", [None, "0:expired", "malformed"])
-async def test_recovery_does_not_wait_on_an_abandoned_stop(
+@pytest.mark.parametrize("marker", [None, "0:expired", "malformed", "clock-ahead"])
+async def test_recovery_waits_for_live_stop_markers_but_not_abandoned_ones(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch, marker: str | None
 ) -> None:
     env = startup_env
@@ -985,7 +986,9 @@ async def test_recovery_does_not_wait_on_an_abandoned_stop(
     entry = _bind(env, session_id)
     labels = {STARTUP_LABEL: "cancelled"}
     if marker is not None:
-        labels[STARTUP_STOPPING_LABEL] = marker
+        labels[STARTUP_STOPPING_LABEL] = (
+            f"{time.time() + 5}:live" if marker == "clock-ahead" else marker
+        )
     env.conv_store.set_labels(session_id, labels)
     startup = env.app.state.startup_inputs
     delivered = AsyncMock()
@@ -993,7 +996,11 @@ async def test_recovery_does_not_wait_on_an_abandoned_stop(
     host = env.conv_store.get_conversation(session_id).host_id
     assert await startup._recover_session(env.app, session_id, _connect_host(env, host))
     await asyncio.sleep(0)
-    delivered.assert_awaited_once_with(env.app, session_id, entry)
+    if marker == "clock-ahead":
+        delivered.assert_not_awaited()
+        assert env.conv_store.get_conversation(session_id).labels[STARTUP_LABEL] == "cancelled"
+    else:
+        delivered.assert_awaited_once_with(env.app, session_id, entry)
 
 
 @pytest.mark.parametrize("origin", [None, "loop"])

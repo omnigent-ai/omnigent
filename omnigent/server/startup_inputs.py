@@ -61,7 +61,7 @@ def _stop_in_progress(conv: Conversation) -> bool:
         started = float(marker.split(":", 1)[0])
     except ValueError:
         return False
-    return 0 <= time.time() - started < _STOPPING_TIMEOUT_S
+    return abs(time.time() - started) < _STOPPING_TIMEOUT_S
 
 
 # Terminal startup state of a launch withdrawn before it ran (a refused or
