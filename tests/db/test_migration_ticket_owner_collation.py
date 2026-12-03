@@ -30,7 +30,14 @@ _ALTER_EXACT = (
 )
 _ALTER_DEFAULT = "ALTER TABLE project_tickets MODIFY owner_id VARCHAR(256) NULL"
 # Pairs that MySQL's case- and accent-insensitive collations treat as equal.
-_OWNERS = ("Pat@x", "pat@x", "José@x", "Jose@x", "straße@x", "strasse@x")
+_OWNERS = (
+    "Pat@example.com",
+    "pat@example.com",
+    "José@example.com",
+    "Jose@example.com",
+    "straße@example.com",
+    "strasse@example.com",
+)
 _DDL = re.compile(r"\s*(CREATE|ALTER|DROP)\b", re.IGNORECASE)
 
 
@@ -183,7 +190,7 @@ def _owner_lane_plan(engine: Engine, project: bytes) -> dict[str, Any]:
                     "AND owner_id = :owner AND stage_id = 'open' "
                     "ORDER BY created_at DESC, id DESC LIMIT 10"
                 ),
-                {"project": project, "owner": "pat@x"},
+                {"project": project, "owner": "pat@example.com"},
             )
             .mappings()
             .one()
@@ -207,7 +214,7 @@ def test_upgrade_makes_owner_ids_exact_on_mysql_and_changes_nothing_elsewhere(
     column_collation, table_collation = _collations(engine)
     assert column_collation == table_collation != _EXACT
     _insert_owners(engine, project)
-    assert _matches(engine, project, "pat@x") == ["Pat@x", "pat@x"]
+    assert _matches(engine, project, "pat@example.com") == ["Pat@example.com", "pat@example.com"]
     assert _groups(engine, project) == [2, 2, 2]
 
     with recorded_statements(engines=[engine]) as statements:
@@ -287,7 +294,7 @@ def test_upgrade_succeeds_on_retry_after_a_failure_that_follows_the_alter(
     assert _get_current_db_revision(engine) == _REVISION
     if engine.dialect.name == "mysql":
         assert _collations(engine)[0] == _EXACT
-        assert _matches(engine, project, "pat@x") == ["pat@x"]
+        assert _matches(engine, project, "pat@example.com") == ["pat@example.com"]
     else:
         assert _shape(engine) == before
 
@@ -322,7 +329,10 @@ def test_downgrade_restores_the_default_collation_and_succeeds_on_retry(
     assert _shape(engine) == before
     if engine.dialect.name == "mysql":
         assert _collations(engine) == original_collations
-        assert _matches(engine, project, "pat@x") == ["Pat@x", "pat@x"]
+        assert _matches(engine, project, "pat@example.com") == [
+            "Pat@example.com",
+            "pat@example.com",
+        ]
         indexes = {index["name"]: index for index in sa.inspect(engine).get_indexes(_TABLE)}
         assert indexes[_INDEX]["column_names"] == _INDEX_COLUMNS
 
@@ -330,4 +340,4 @@ def test_downgrade_restores_the_default_collation_and_succeeds_on_retry(
     _migrate_on_one_connection(engine, _REVISION)
     assert _get_current_db_revision(engine) == _REVISION
     if engine.dialect.name == "mysql":
-        assert _matches(engine, project, "pat@x") == ["pat@x"]
+        assert _matches(engine, project, "pat@example.com") == ["pat@example.com"]

@@ -23,8 +23,10 @@ already has the collation it wants. A retry after an interruption, or after a
 lost version stamp, therefore succeeds.
 
 The downgrade gives the column the table's default collation again, which is
-what it had before this revision. Roll back any code that relies on exact owner
-matching before downgrading.
+what it had before this revision. First disable features that rely on exact owner
+matching, such as Factory, while running a build that knows this revision. Then
+downgrade the database. Only then deploy an older server build: older builds
+refuse databases stamped with an unknown revision.
 """
 
 import sqlalchemy as sa
