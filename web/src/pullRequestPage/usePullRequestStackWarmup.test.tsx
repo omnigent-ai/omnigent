@@ -41,6 +41,8 @@ const host = vi.hoisted(() => ({
   inFlight: 0,
   mostInFlight: 0,
   failing: false,
+  /** PRs whose reads fail while the rest answer. */
+  failingUrls: new Set<string>(),
   /** Answers wait for `release` while set, so a test can act with reads still out. */
   held: false,
   waiting: [] as (() => void)[],
@@ -57,7 +59,8 @@ const host = vi.hoisted(() => ({
           this.waiting.push(resolve);
         });
       }
-      if (this.failing) throw new Error("GitHub could not load the PR. Refresh to retry.");
+      if (this.failing || this.failingUrls.has(url))
+        throw new Error("GitHub could not load the PR. Refresh to retry.");
       return value;
     } finally {
       this.inFlight -= 1;
@@ -65,6 +68,8 @@ const host = vi.hoisted(() => ({
   },
 }));
 const v2 = vi.hoisted(() => ({ on: true }));
+// The read context the hook's view reads with; a test can swap in a session-free one.
+const viewContext = vi.hoisted(() => ({ current: null as unknown }));
 
 vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => v2.on }));
 // The reads keep their real keys, so a read ahead lands where each member's own view looks;
@@ -74,7 +79,7 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => 
   const revisionOf = (number: number) => `base-${number}:head-${number}`;
   return {
     ...real,
-    usePullRequestQueryContext: () => CONTEXT,
+    usePullRequestQueryContext: () => viewContext.current,
     pullRequestInfoQueryOptions: (...args: Parameters<typeof real.pullRequestInfoQueryOptions>) => {
       const options = real.pullRequestInfoQueryOptions(...args);
       const url = args[1]!.prUrl!;
@@ -134,6 +139,18 @@ const pause = (ms: number) =>
     setTimeout(resolve, ms);
   });
 
+// A view with no session of its own: 101 and 102 read through s-a, every other PR through s-b.
+const SESSION_FREE = {
+  id: "scope-free",
+  linkingSessionOf: (url: string) =>
+    ({ id: url === urlOf(101) || url === urlOf(102) ? "s-a" : "s-b" }) as never,
+};
+const SESSION_FREE_CONTEXT = {
+  ...CONTEXT,
+  conversationId: SESSION_FREE.id,
+  sessionFree: SESSION_FREE,
+};
+
 let queryClient: QueryClient;
 const wrapper = ({ children }: { children: ReactNode }) => (
   <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
@@ -146,7 +163,9 @@ beforeEach(() => {
   host.inFlight = 0;
   host.mostInFlight = 0;
   host.failing = false;
+  host.failingUrls = new Set();
   host.held = false;
+  viewContext.current = CONTEXT;
   host.waiting = [];
   v2.on = true;
   resetStackWarmupQueues();
@@ -225,9 +244,13 @@ describe("stackWarmupReads", () => {
   it("needs no request for what's already read and fresh", async () => {
     const [details] = readsFor([101]);
     await Promise.all((await details!.run()).map((read) => read.run()));
+    const sent = host.calls.length;
     const [again] = readsFor([101]);
     expect(again!.settled()).toBe(true);
-    for (const read of await again!.run()) expect(read.settled()).toBe(true);
+    const changes = await again!.run();
+    for (const read of changes) expect(read.settled()).toBe(true);
+    await Promise.all(changes.map((read) => read.run()));
+    expect(host.calls).toHaveLength(sent);
   });
 
   it("looks for a fresh answer without adding anything to the cache", () => {
@@ -237,20 +260,15 @@ describe("stackWarmupReads", () => {
   });
 
   it("holds only the host a session-free view reads the failed member through", async () => {
-    const scope = {
-      id: "scope-free",
-      linkingSessionOf: (url: string) => ({ id: url === urlOf(101) ? "s-a" : "s-b" }) as never,
-    };
-    const context = { ...CONTEXT, conversationId: scope.id, sessionFree: scope };
     host.failing = true;
-    const [failed, other] = stackWarmupReads([urlOf(101), urlOf(102)], { queryClient, context });
+    const [failed] = stackWarmupReads([urlOf(101)], {
+      queryClient,
+      context: SESSION_FREE_CONTEXT,
+    });
     await expect(failed!.run()).rejects.toThrow();
     expect(hostReadAheadHolds.heldUntil("s-a")).not.toBeNull();
     expect(hostReadAheadHolds.heldUntil("s-b")).toBeNull();
-    expect(hostReadAheadHolds.heldUntil(scope.id)).toBeNull();
-    // The held host's reads aren't sent; the other host's still are.
-    expect(failed!.admit!()).toBe(false);
-    expect(other!.admit!()).toBe(true);
+    expect(hostReadAheadHolds.heldUntil(SESSION_FREE.id)).toBeNull();
   });
 
   it("holds reads through the host after one fails, until one answers after the hold", async () => {
@@ -431,9 +449,13 @@ describe("usePullRequestStackWarmup", () => {
   }, 10_000);
 
   it("never cancels the user's own read or Refresh of a member it lets go of", async () => {
-    // The user's view of 100 is open and its Refresh is under way as the read ahead stops.
-    host.held = true;
+    // The user's view of 100 shows cached details, and its Refresh is under way as the read
+    // ahead stops.
     const info = pullRequestInfoQueryOptions(CONTEXT, { prUrl: urlOf(100) });
+    queryClient.setQueryData(info.queryKey, { pr: { url: urlOf(100) } } as never, {
+      updatedAt: Date.now() - 60_000,
+    });
+    host.held = true;
     const userView = new QueryObserver(queryClient, info as never);
     const stopWatching = userView.subscribe(() => {});
     const view = render({ stack: stackOf(3, 101), active: true });
@@ -446,7 +468,8 @@ describe("usePullRequestStackWarmup", () => {
     stopWatching();
     expect(refreshed.status).toBe("success");
     expect(refreshed.error).toBeNull();
-    expect(refreshed.data).toBeDefined();
+    // The host's answer, not the cached details the view showed before.
+    expect((refreshed.data as { pr: { head_sha?: string } }).pr.head_sha).toBe("head-100");
   }, 10_000);
 
   it("stops reading ahead once the window is hidden, letting go of what's waiting", async () => {
@@ -480,6 +503,34 @@ describe("usePullRequestStackWarmup", () => {
     // A PR outside the stack has nothing to move.
     expect(view.result.current(urlOf(200))).toBeNull();
   });
+
+  it("in a session-free view, waits out a host's hold and then reads on, while other hosts go on", async () => {
+    // PR 100 of 100–103: 101 and 102 read through s-a, 103 through s-b; 101's details fail.
+    vi.useFakeTimers();
+    viewContext.current = SESSION_FREE_CONTEXT;
+    host.failingUrls.add(urlOf(101));
+    renderHook(
+      () =>
+        usePullRequestStackWarmup({
+          stack: stackOf(4, 100),
+          conversationId: SESSION_FREE.id,
+          active: true,
+          readable: everyMember,
+        }),
+      { wrapper },
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(calls().sort()).toEqual(["files 103", "info 101", "info 103", "patch 103"]);
+    expect(hostReadAheadHolds.heldUntil("s-a")).not.toBeNull();
+    // Once the hold is over, 102 is read without the view rendering again.
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(
+      calls()
+        .filter((call) => call.endsWith(" 102"))
+        .sort(),
+    ).toEqual(["files 102", "info 102", "patch 102"]);
+    expect(calls().filter((call) => call === "info 101")).toHaveLength(1);
+  }, 10_000);
 
   it("on Changes, moves a member's files and patch ahead of the other members' reads too", async () => {
     // PR 100 of 100–103 opens members on Changes; resting on 103 moves all of its reads ahead.

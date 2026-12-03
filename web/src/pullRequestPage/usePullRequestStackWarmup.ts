@@ -2,6 +2,7 @@
 // so switching members shows them at once without reading anything fresh again.
 
 import {
+  hashKey,
   type Query,
   type QueryClient,
   type QueryKey,
@@ -13,6 +14,11 @@ import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "r
 
 import { readAhead } from "@/hooks/pullRequestReadPriority";
 import { createGitHubCooldowns } from "@/lib/githubCooldown";
+import {
+  clearHostTransportRecovery,
+  hostTransportFailures,
+  isHostTransportError,
+} from "@/lib/hostTransportRecovery";
 import { runInIdleSlices } from "@/lib/idleWork";
 import {
   createSpeculativeSlots,
@@ -31,6 +37,7 @@ import {
   pullRequestChangedFilesQueryOptions,
   pullRequestDiffQueryOptions,
   pullRequestInfoQueryOptions,
+  type PullRequestInfo,
   pullRequestPatchRevision,
   usePullRequestQueryContext,
 } from "@/newPullRequestPage/hooks/usePullRequests";
@@ -98,12 +105,12 @@ export function hostReadAheadPacing(sessionId: string): StackWarmupPacing {
   };
 }
 
-// One queue per viewing session, so its pace counts every read ahead its views make; every
-// queue shares the window's allowance of requests ahead.
+// One queue per session reads go through, so its pace and holds count every read ahead made
+// through that host; every queue shares the window's allowance of requests ahead.
 const queues = new Map<string, StackWarmupQueue>();
 let windowSlots = createSpeculativeSlots();
 
-/** The queue that reads ahead for `sessionId`'s views. */
+/** The queue that reads ahead through `sessionId`'s host. */
 export function stackWarmupQueueFor(sessionId: string): StackWarmupQueue {
   let queue = queues.get(sessionId);
   if (!queue) {
@@ -158,12 +165,24 @@ async function heldOnFailure<T>(
   }
 }
 
+/** The session `url`'s reads go through: in a session-free view, the session that links it. */
+export function stackWarmupHostOf(context: PullRequestQueryContext, url: string): string {
+  return (
+    pullRequestReadSessionOf({
+      conversationId: context.conversationId,
+      prUrl: url,
+      sessionFree: context.sessionFree,
+    }) ??
+    context.conversationId ??
+    ""
+  );
+}
+
 /**
- * The reads ahead for `members`: each one's details, and once they answer, its changed files and
- * patch at the revision they give. Details go first, nearest member first. Each read is only
- * started here; once started it finishes and fills the cache, whatever happens to the view.
- * A failure holds the host of the session the member reads through, and a held host's reads
- * aren't sent.
+ * The reads ahead for `members`, which all read through one host: each one's details, and once
+ * they answer, its changed files and patch at the revision they give. Details go first, nearest
+ * member first. Each read is only started here; once started it finishes and fills the cache,
+ * whatever happens to the view. A failure holds that host's reads ahead.
  */
 export function stackWarmupReads(
   members: string[],
@@ -180,16 +199,13 @@ export function stackWarmupReads(
   },
 ): StackWarmupRead[] {
   const details = (url: string, rank: number): StackWarmupRead => {
-    // A session-free view reads each member through the session that links it.
     const readSession = pullRequestReadSessionOf({
       conversationId: context.conversationId,
       prUrl: url,
       sessionFree: context.sessionFree,
     });
-    const holdKey = readSession ?? context.conversationId ?? "";
-    const admit = {
-      admit: () => (admits?.(url) ?? true) && hostReadAheadHolds.heldUntil(holdKey) === null,
-    };
+    const holdKey = stackWarmupHostOf(context, url);
+    const admit = admits ? { admit: () => admits(url) } : {};
     const send = <Data, Key extends QueryKey>(
       options: QueryObserverOptions<Data, Error, Data, Data, Key> & { queryKey: Key },
     ) =>
@@ -211,17 +227,30 @@ export function stackWarmupReads(
       },
     });
     const options = pullRequestInfoQueryOptions(context, { prUrl: url });
-    // A PR its own view couldn't read now, e.g. offline, is left to that view.
-    const readable = options.enabled !== false;
+    // The details read's recovery episode belongs to the member's own view.
+    const recoveryKey = hashKey(options.queryKey);
+    // A PR its own view couldn't read now, e.g. offline, or is recovering, is left to that view.
+    const leftToItsView = () => options.enabled === false || hostTransportFailures(recoveryKey) > 0;
     return {
       member: url,
       phase: STACK_WARMUP_DETAILS_PHASE,
       rank,
       ...admit,
-      settled: () => !readable || fresh(queryClient, options),
+      settled: () => leftToItsView() || fresh(queryClient, options),
       run: async () => {
-        if (!readable) return [];
-        const { pr } = await send(options);
+        if (leftToItsView()) return [];
+        let answer: PullRequestInfo;
+        try {
+          // One attempt: the host's hold paces any read ahead again.
+          answer = await send({ ...options, retry: false });
+        } catch (error) {
+          // A failure only this read counted leaves the view's episode unstarted.
+          if (isHostTransportError(error) && hostTransportFailures(recoveryKey) === 1) {
+            clearHostTransportRecovery(recoveryKey);
+          }
+          throw error;
+        }
+        const { pr } = answer;
         if (!pr || !readSession) return [];
         const revision = pullRequestPatchRevision(pr);
         return [
@@ -263,10 +292,9 @@ export function usePullRequestStackWarmup({
   );
   // Kept by value, so a new view of the same stack doesn't start the queue over.
   const membersKey = members.join("\n");
-  const queueKey = context.conversationId;
-  const running = enabled && visible && active && !!queueKey && members.length > 0;
-  // This run's queue and owner, while it reads ahead.
-  const reading = useRef<{ queue: StackWarmupQueue; owner: object; members: Set<string> } | null>(
+  const running = enabled && visible && active && !!context.conversationId && members.length > 0;
+  // This run's queues, one per host its members read through, while it reads ahead.
+  const reading = useRef<{ queue: StackWarmupQueue; owner: object; members: Set<string> }[] | null>(
     null,
   );
   // A read asks again as it starts, so a member unlinked since isn't read.
@@ -275,35 +303,35 @@ export function usePullRequestStackWarmup({
     readableNow.current = readable;
   }, [readable]);
   useEffect(() => {
-    if (!running || !queueKey) return;
+    if (!running) return;
     // Each run of this view is its own owner. Letting go starts no new reads: what it asked for
     // and hasn't started goes with it, and what has started finishes and fills the cache.
-    const owner = {};
-    const queue = stackWarmupQueueFor(queueKey);
-    const urls = membersKey.split("\n");
-    const run = { queue, owner, members: new Set(urls) };
-    reading.current = run;
-    queue.submit(
-      owner,
-      stackWarmupReads(urls, {
-        queryClient,
-        context,
-        admits: (url) => readableNow.current(url),
-      }),
-    );
+    const byHost = new Map<string, string[]>();
+    for (const url of membersKey.split("\n")) {
+      const host = stackWarmupHostOf(context, url);
+      byHost.set(host, [...(byHost.get(host) ?? []), url]);
+    }
+    const runs = [...byHost].map(([host, urls]) => {
+      const run = { queue: stackWarmupQueueFor(host), owner: {}, members: new Set(urls) };
+      run.queue.submit(
+        run.owner,
+        stackWarmupReads(urls, { queryClient, context, admits: (url) => readableNow.current(url) }),
+      );
+      return run;
+    });
+    reading.current = runs;
     return () => {
-      if (reading.current === run) reading.current = null;
-      queue.release(owner);
+      if (reading.current === runs) reading.current = null;
+      for (const run of runs) run.queue.release(run.owner);
     };
-  }, [running, membersKey, queueKey, queryClient, context]);
+  }, [running, membersKey, queryClient, context]);
   // Members open on the stack's tab: on Changes their changes go first too, else their details.
   const lastPhase =
     stack?.subtab === "changes" ? STACK_WARMUP_CHANGES_PHASE : STACK_WARMUP_DETAILS_PHASE;
   return useCallback(
     (url: string) => {
-      const run = reading.current;
-      if (!run || !run.members.has(url)) return null;
-      return run.queue.prioritize(run.owner, url, lastPhase);
+      const run = reading.current?.find((each) => each.members.has(url));
+      return run ? run.queue.prioritize(run.owner, url, lastPhase) : null;
     },
     [lastPhase],
   );
