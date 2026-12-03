@@ -3,7 +3,7 @@
 Only the session's owner may call them. The server forwards each call to the
 session's host as a ``host.chrome_profile_setup*`` or ``host.chrome_profile_reset``
 frame; the host runs the setup and its runners show progress from the host's
-state file. A host too old to advertise :data:`CAP_CHROME_PROFILE_SETUP` gets
+state file. A host too old to advertise :data:`CAP_CHROME_PROFILE_SETUP_FLOW` gets
 ``not_supported`` without a frame.
 """
 
@@ -17,7 +17,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from omnigent.host.frames import (
-    CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_FLOW,
     HostChromeProfileResetFrame,
     HostChromeProfileSetupCancelFrame,
     HostChromeProfileSetupFrame,
@@ -97,7 +97,7 @@ def create_chrome_browser_setup_router(
             return _response(
                 "offline", 409, error="This session's host isn't connected to this server."
             )
-        if CAP_CHROME_PROFILE_SETUP not in conn.hello.capabilities:
+        if CAP_CHROME_PROFILE_SETUP_FLOW not in conn.hello.capabilities:
             return _response(
                 "not_supported",
                 409,

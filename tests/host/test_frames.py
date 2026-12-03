@@ -3285,4 +3285,5 @@ def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., obj
 
     frame = frame_factory(frames)
 
+    assert frames.CAP_CHROME_PROFILE_SETUP_FLOW in frames.HOST_CAPABILITIES
     assert frames.decode_host_frame(frames.encode_host_frame(frame)) == frame  # type: ignore[arg-type]
