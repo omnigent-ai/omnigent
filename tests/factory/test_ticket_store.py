@@ -345,6 +345,22 @@ def test_events_take_consecutive_positions_and_count_comments(
         "LIMIT" in statement.upper() and "DESC" in statement.upper()
         for statement in _selects(statements)
     )
+    cursor = store.list_events(project, ticket.id, limit=2).next_cursor
+    assert cursor is not None
+    for boundary in (0, 2, 5, 6):
+        for start_after, cursor_position in ((None, -1), (cursor, 1)):
+            caught_up = _pages(
+                lambda after, start_after=start_after, boundary=boundary: store.list_events(
+                    project,
+                    ticket.id,
+                    after=after if after is not None else start_after,
+                    limit=2,
+                    since_position=boundary,
+                )
+            )
+            assert [event.position for page in caught_up for event in page] == list(
+                range(max(boundary, cursor_position) + 1, 6)
+            )
     latest = store.latest_event(project, ticket.id, "comment")
     assert latest is not None and latest.payload == {"text": "note 4"}
     with pytest.raises(TicketStoreError):

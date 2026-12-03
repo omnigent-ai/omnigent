@@ -6,11 +6,14 @@ import uuid
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
+from starlette.websockets import WebSocket
 
-from omnigent.factory.ticket_updates import MAX_WATCHED_TICKETS, SocketTickets
+from omnigent.factory.ticket_updates import MAX_WATCHED_TICKETS, SocketTickets, socket_tickets
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 
 
 @pytest_asyncio.fixture
@@ -94,3 +97,35 @@ async def test_ticket_watch_caps_and_deduplicates_untrusted_inputs(
         assert [frame async for frame in watcher.frames()] == []
     finally:
         watcher.close()
+
+
+@pytest.mark.parametrize("header", [ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER])
+def test_agent_origin_does_not_activate_ticket_watch(header: str) -> None:
+    runtime = Mock()
+    runtime.may_be_enabled.return_value = True
+    socket = WebSocket(
+        {
+            "type": "websocket",
+            "headers": [(header.lower().encode(), b"test")],
+            "app": SimpleNamespace(state=SimpleNamespace(factory=runtime)),
+        },
+        receive=AsyncMock(),
+        send=AsyncMock(),
+    )
+    assert (
+        socket_tickets(
+            socket,
+            "viewer@example.test",
+            {
+                "tickets": [
+                    {
+                        "project_id": uuid.uuid4().hex,
+                        "ticket_id": uuid.uuid4().hex,
+                    }
+                ]
+            },
+        )
+        is None
+    )
+    runtime.on_ticket_events.assert_not_called()
+    assert all(invocation[0] == "may_be_enabled" for invocation in runtime.mock_calls)

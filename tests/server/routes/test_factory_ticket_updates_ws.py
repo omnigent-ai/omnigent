@@ -15,21 +15,19 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore, TicketChange
 from omnigent.server.auth import LEVEL_READ
 from tests._helpers.statements import recorded_statements
+from tests.server.routes.test_session_updates_ws import _recv_until
 from tests.server.routes.test_session_updates_ws import fast_rescan as fast_rescan
 from tests.server.test_factory_access import AS_ALICE, AS_BOB, _app, _shares
 from tests.server.test_project_access_provider import ALICE
 
 
 def _next_ticket(socket: Any, *, deadline: float | None = None) -> dict[str, Any]:
-    for _ in range(30):
-        frame = socket.receive_json()
-        if deadline is not None:
-            assert time.monotonic() < deadline, (
-                "Ticket notice arrived after the local-wake deadline"
-            )
-        if frame["type"].startswith("ticket_"):
-            return frame
-    pytest.fail("No ticket frame within 30 frames")
+    return _recv_until(
+        socket,
+        {"ticket_activity", "ticket_removed"},
+        max_frames=30,
+        deadline=deadline if deadline is not None else time.monotonic() + 15,
+    )
 
 
 @pytest.fixture
@@ -156,27 +154,6 @@ def test_off_and_no_ticket_watch_do_not_read_factory(
                     assert socket.receive_json() == {"type": "heartbeat"}
         assert not [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
         app.state.factory.close()
-
-
-def test_cursor_catch_up_reads_only_new_events(board: Any) -> None:
-    _app, client, project, ticket = board
-    url = f"/v1/projects/{project}/tickets/{ticket}"
-    initial = client.get(f"{url}/events", headers=AS_ALICE).json()["data"]
-    for text in ("One", "Two", "Three"):
-        assert (
-            client.post(f"{url}/comments", json={"text": text}, headers=AS_ALICE).status_code
-            == 200
-        )
-    params = {"since_position": initial[-1]["position"], "limit": 2}
-    response = client.get(f"{url}/events", params=params, headers=AS_ALICE)
-    assert response.status_code == 200
-    page = response.json()
-    assert [event["payload"]["text"] for event in page["data"]] == ["One", "Two"]
-    params["after"] = page["next_cursor"]
-    final = client.get(f"{url}/events", params=params, headers=AS_ALICE).json()
-    assert [event["payload"]["text"] for event in final["data"]] == ["Three"]
-    assert final["next_cursor"] is None
-    assert client.get(f"{url}/events?since_position=-1", headers=AS_ALICE).status_code == 422
 
 
 @pytest.mark.usefixtures("fast_rescan")
