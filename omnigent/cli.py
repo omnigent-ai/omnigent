@@ -10426,6 +10426,7 @@ def _host_stop_command(explicit_server: str | None) -> str:
 
 def _reset_chrome_browser_command() -> None:
     """Delete the host-owned Chrome's profile for ``omnigent host --reset-chrome-browser``."""
+    from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
     from omnigent.host.chrome_browser_host import (
         ChromeBrowserInUseError,
         reset_chrome_browser_profile,
@@ -10435,7 +10436,10 @@ def _reset_chrome_browser_command() -> None:
     try:
         reset = reset_chrome_browser_profile(data_dir())
     except ChromeBrowserInUseError as exc:
-        raise click.ClickException(str(exc)) from exc
+        # The refusal names its own fix; the stale-host hint would mislead.
+        refusal = click.ClickException(str(exc))
+        setattr(refusal, SUPPRESS_RECOVERY_HINT_ATTR, True)
+        raise refusal from exc
     if reset:
         click.echo("Signed the Chrome browser out: its profile was deleted.")
     else:
