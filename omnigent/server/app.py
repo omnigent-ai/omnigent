@@ -73,6 +73,7 @@ from omnigent.factory.access import FactoryAccess
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.session_ids import UUID_SESSION_IDS
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.factory.tools import FactoryTools
@@ -3027,6 +3028,9 @@ def create_app(
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
             project_store=project_store,
+            session_ids=lambda: (
+                getattr(app.state, "factory_session_ids", None) or UUID_SESSION_IDS
+            ),
             agent_store=agent_store,
             agent_cache=agent_cache,
             artifact_store=artifact_store,

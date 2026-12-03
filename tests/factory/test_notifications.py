@@ -825,6 +825,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     other = _Board(db_uri)
     delivered = asyncio.Event()
     scanned = asyncio.Event()
+    allow_recovery = asyncio.Event()
 
     async def remote(session: Any, text: str, **options: Any) -> bool | None:
         if session.id == responder:
@@ -841,6 +842,8 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     original_pass = receiver.run_pass
 
     async def scan() -> bool:
+        if scanned.is_set():
+            await allow_recovery.wait()
         result = await original_pass()
         scanned.set()
         return result
@@ -853,6 +856,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     assert await writer.run_pass()
     assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
     assert lead not in board.sent.to()
+    allow_recovery.set()
     if recovery == "startup":
         receiver.start(turn_end_enabled=lambda: True)
     try:
