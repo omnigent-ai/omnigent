@@ -49,7 +49,7 @@ function OwnerFactorySwitch({ projectId }: { projectId: string }) {
       </div>
       <p className="text-muted-foreground">
         A ticket board and a team of roles whose sessions run as you. Turning it off hides them and
-        keeps their data.
+        keeps their data. Changes save immediately, independently of the project settings form.
       </p>
       {settings.isError && (
         <Button type="button" size="sm" variant="outline" onClick={() => void settings.refetch()}>

@@ -1014,6 +1014,14 @@ describe("the Factory Team", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: action }));
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
       expect(field()).toHaveAttribute("readonly");
+      if (kind === "mandate") {
+        pick(dialog, "Designer");
+        pick(dialog, "Mandate");
+        expect(field()).toHaveAttribute("readonly");
+        expect(within(field().closest("form")!).getByRole("button")).toBeDisabled();
+        fireEvent.submit(field().closest("form")!);
+        expect(writes(recorded)).toHaveLength(1);
+      }
       if (kind === "role") {
         expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeDisabled();
         expect(within(dialog).getByRole("button", { name: "Delete Designer" })).toBeDisabled();
@@ -1042,6 +1050,9 @@ describe("the Factory Team", () => {
       if (kind === "create") {
         expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("Operator");
         expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+      } else if (kind === "mandate") {
+        expect(within(dialog).getByRole("button", { name: action })).toBeDisabled();
+        expect(writes(recorded)).toHaveLength(1);
       } else {
         expect(within(dialog).getByText(SNAPSHOT_NOTE)).toBeInTheDocument();
       }

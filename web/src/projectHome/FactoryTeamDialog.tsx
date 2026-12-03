@@ -331,6 +331,9 @@ function MandateEditor({
   access: TeamAccess;
 }) {
   const queryClient = useQueryClient();
+  const mutationKey = ["factory", projectId, "mandate-write"];
+  const mutationFilter = { mutationKey, exact: true };
+  const busy = useIsMutating(mutationFilter) > 0;
   const [draft, setDraft] = useState(settings.mandate);
   const [baseline, setBaseline] = useState(settings.mandate);
   if (settings.mandate !== baseline) {
@@ -339,6 +342,7 @@ function MandateEditor({
   }
   const [saved, setSaved] = useState(false);
   const save = useMutation({
+    mutationKey,
     mutationFn: () => updateMandate(projectId, draft),
     onSuccess: (next) => {
       queryClient.setQueryData(factoryKeys.settings(projectId), next);
@@ -348,7 +352,7 @@ function MandateEditor({
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!save.isPending) save.mutate();
+    if (access.canManage && queryClient.isMutating(mutationFilter) === 0) save.mutate();
   }
   return (
     <form onSubmit={submit} className="flex flex-col gap-3">
@@ -362,7 +366,7 @@ function MandateEditor({
           value={draft}
           rows={8}
           maxLength={MANDATE_MAX_CHARS}
-          readOnly={!access.canManage || save.isPending}
+          readOnly={!access.canManage || busy}
           placeholder={access.canManage ? "e.g. Keep the payments service fast and safe." : ""}
           onChange={(event) => {
             setDraft(event.target.value);
@@ -375,8 +379,8 @@ function MandateEditor({
           <Button
             type="submit"
             size="sm"
-            loading={save.isPending}
-            disabled={draft === settings.mandate}
+            loading={busy}
+            disabled={busy || draft === settings.mandate}
           >
             Save mandate
           </Button>
