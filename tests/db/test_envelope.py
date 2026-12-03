@@ -143,6 +143,12 @@ def test_column_type_round_trips_and_bounds_the_stored_size() -> None:
         noise = random.Random(0).randbytes(64).hex()
         conn.execute(table.insert(), {"id": 2, "value": {"a": noise}})
     assert isinstance(caught.value.orig, ValueError)
+    # This value fits in plaintext; only the complete encrypted envelope exceeds the cap.
+    set_envelope_cipher(_OverheadCipher())
+    with pytest.raises(sa.exc.StatementError) as encrypted, engine.begin() as conn:
+        conn.execute(table.insert(), {"id": 3, "value": {"a": [1, 2]}})
+    assert isinstance(encrypted.value.orig, ValueError)
+    assert "exceeds 64 bytes" in str(encrypted.value.orig)
 
 
 def test_differently_bounded_columns_keep_their_own_bound_on_one_engine() -> None:

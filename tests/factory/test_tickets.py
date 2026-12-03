@@ -1332,6 +1332,23 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
             assert view["ask"]["position"] == filed["ask"]["position"]
             assert view["ask"]["responders"] == filed["ask"]["responders"]
 
+    unassigned = tickets.create_ticket(factory, caller, title="Unassigned")
+    seen = []
+    cursor = None
+    for _ in range(2):
+        cipher.calls.clear()
+        page = tickets.list_tickets(factory, caller, limit=1, after=cursor)
+        [view] = page["data"]
+        seen.append(view["id"])
+        expected_labels = filed["labels"] if view["id"] == filed["id"] else unassigned["labels"]
+        assert view["labels"] == expected_labels
+        assert [(operation, workspace) for operation, workspace, _ in cipher.calls] == [
+            ("decrypt", 0)
+        ]
+        cursor = page["next_cursor"]
+        assert (cursor is None) == (len(seen) == 2)
+    assert set(seen) == {filed["id"], unassigned["id"]}
+
 
 @pytest.mark.parametrize("resolved", [False, True])
 def test_damaged_ask_only_blocks_a_ticket_with_an_open_ask(
