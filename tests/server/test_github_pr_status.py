@@ -83,8 +83,10 @@ async def test_open_pr_buckets_check_runs_and_statuses() -> None:
         {"state": "success", "total_count": 3, "statuses": [{"state": "success"}]},
         # An overall failure the returned entries don't show.
         {"state": "failure", "total_count": 1, "statuses": [{"state": "success"}]},
+        # The same, from a response that leaves its total out.
+        {"state": "failure", "statuses": [{"state": "success"}]},
     ],
-    ids=["unread-page", "contradicting-state"],
+    ids=["unread-page", "contradicting-state", "contradicting-state-without-total"],
 )
 async def test_incomplete_commit_statuses_never_read_as_passing(combined: dict[str, Any]) -> None:
     _, fetch = _reader(

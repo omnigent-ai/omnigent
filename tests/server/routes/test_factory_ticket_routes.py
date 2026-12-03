@@ -642,10 +642,10 @@ async def test_outputs_link_a_tickets_pull_requests_once_each(
             if (after := page["next_cursor"]) is None:
                 return found
 
-    # A page holds at most PULL_REQUESTS_MAX links and continues where it stopped; one
-    # that stops at the limit can't know whether older ones exist, so the last is empty.
+    # A page holds at most PULL_REQUESTS_MAX links and continues only when its read found
+    # one more.
     monkeypatch.setattr(tickets, "PULL_REQUESTS_MAX", 1)
-    assert await pages() == [[OTHER_PR], [PR], []]
+    assert await pages() == [[OTHER_PR], [PR]]
     # A page reads a bounded window of outputs, so a link repeated many times doesn't hide
     # an older one: it's on a later page.
     monkeypatch.setattr(tickets, "PULL_REQUESTS_MAX", 20)
@@ -654,8 +654,9 @@ async def test_outputs_link_a_tickets_pull_requests_once_each(
         repeat = {"outputs": _pull_requests(OTHER_PR)}
         _ok(await client.patch(ticket, json=repeat, headers=AS_ALICE))
     assert await pages() == [[OTHER_PR], [OTHER_PR, PR], []]
-    refused = await client.get(links, params={"after": "x"}, headers=AS_ALICE)
-    assert refused.status_code == 400, refused.text
+    for cursor in ("x", "\u00b2"):
+        refused = await client.get(links, params={"after": cursor}, headers=AS_ALICE)
+        assert refused.status_code == 400, (cursor, refused.text)
 
 
 async def test_pull_request_status_reads_as_the_viewer_and_holds_the_board_level(

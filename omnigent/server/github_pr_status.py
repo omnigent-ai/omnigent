@@ -195,10 +195,10 @@ async def _checks(owner: str, repo: str, sha: str, fetch: Fetch) -> tuple[dict[s
         pending += status_pending
         listed_total = int(combined.get("total_count") or 0)
         # A page short of the total, or an overall state its entries don't explain, hides
-        # a status: GitHub reports "pending" for none at all, so only a non-empty one counts.
+        # a status: GitHub reports "pending" for none at all, so only returned entries count.
         overall = combined.get("state")
         partial = partial or listed_total > len(statuses)
-        if listed_total and (
+        if statuses and (
             (overall in _FAILED_STATES and not status_failing)
             or (overall == "pending" and not status_pending)
         ):

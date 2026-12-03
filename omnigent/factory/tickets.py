@@ -1339,13 +1339,18 @@ def pull_requests(
         outputs = factory.tickets.recent_events(
             caller.project.id, ticket.id, OUTPUT_EVENT, before=before, limit=EVENT_PAGE_MAX
         )
-    links, stopped = linked_pull_requests(
-        ((event.position, event.payload) for event in outputs), PULL_REQUESTS_MAX
+    # One link past the limit, from the same read, says whether a later page has any.
+    found = linked_pull_requests(
+        ((event.position, event.payload) for event in outputs), PULL_REQUESTS_MAX + 1
     )
-    if stopped is None and len(outputs) == EVENT_PAGE_MAX:
+    links = found[:PULL_REQUESTS_MAX]
+    stopped: int | None = None
+    if len(found) > PULL_REQUESTS_MAX:
+        stopped = links[-1][1]
+    elif len(outputs) == EVENT_PAGE_MAX:
         stopped = outputs[-1].position
     return {
-        "data": [{"url": url} for url in links],
+        "data": [{"url": url} for url, _ in links],
         "next_cursor": str(stopped) if stopped is not None else None,
     }
 
@@ -1354,7 +1359,7 @@ def _output_position(cursor: str | None) -> int:
     """The event position a pull request page reads before; the newest without a cursor."""
     if cursor is None:
         return TICKET_EVENT_CAP
-    if not cursor.isdigit() or int(cursor) > TICKET_EVENT_CAP:
+    if not (cursor.isascii() and cursor.isdigit()) or int(cursor) > TICKET_EVENT_CAP:
         raise _invalid("Bad pull request cursor")
     return int(cursor)
 
