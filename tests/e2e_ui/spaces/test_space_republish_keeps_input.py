@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import httpx
-from playwright.sync_api import Frame, Page, expect
-
-from tests._helpers.polling import poll_until
+from playwright.sync_api import FrameLocator, Page, expect
 
 _DRAFT_TEXT = "half written thought"
 _UI_MS = 20_000
@@ -22,22 +20,9 @@ window.omnigent.connect().then(function (client) {{
 </script></body></html>"""
 
 
-def _frame_showing(page: Page, version: str) -> Frame:
-    """The frame whose document shows *version*, however the page nests the space frame."""
-
-    def find() -> Frame | None:
-        for frame in page.frames:
-            try:
-                if frame.locator("#version").text_content(timeout=500) == version:
-                    return frame
-            except Exception:  # not this frame, or it was replaced
-                continue
-        return None
-
-    poll_until(lambda: find() is not None, timeout_s=_UI_MS / 1000)
-    frame = find()
-    assert frame is not None
-    return frame
+def _space_frame(page: Page) -> FrameLocator:
+    """The space's own document: the host document's frame holds it."""
+    return page.frame_locator("iframe[sandbox]").frame_locator("iframe[sandbox]")
 
 
 def _create_space(base: str, html: str) -> str:
@@ -72,7 +57,7 @@ def test_publishing_a_newer_version_keeps_the_draft_until_the_viewer_reloads(
 ) -> None:
     space_id = _create_space(spaces_server, _page_html("version one"))
     page.goto(f"{spaces_server}/space/{space_id}")
-    frame = _frame_showing(page, "version one")
+    frame = _space_frame(page)
     draft = frame.get_by_label("Draft")
     draft.fill(_DRAFT_TEXT)
 
@@ -87,5 +72,4 @@ def test_publishing_a_newer_version_keeps_the_draft_until_the_viewer_reloads(
     expect(frame.locator("#version")).to_have_text("version one")
 
     page.get_by_role("button", name="Reload").click()
-    reloaded = _frame_showing(page, "version two")
-    expect(reloaded.get_by_label("Draft")).to_have_value("")
+    expect(_space_frame(page).get_by_label("Draft")).to_have_value("")

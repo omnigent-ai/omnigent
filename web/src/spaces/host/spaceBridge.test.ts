@@ -731,6 +731,21 @@ describe("startSpaceBridge", () => {
       );
     });
 
+    it("does not say an action refused before it was sent may have been applied", async () => {
+      const refused = Object.assign(new BridgeError("UNAVAILABLE", "The session is not running"), {
+        notSent: true,
+      });
+      const requestAction = vi.fn(() => Promise.reject(refused));
+      const { port } = start({ requestAction });
+
+      port.fromFrame(
+        request("r1", "agent.v1.request", { action: "run_card", operationId: "req-1" }),
+      );
+
+      await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: false }));
+      expect(port.responseFor("r1")).not.toHaveProperty("error.mayHaveApplied");
+    });
+
     it("passes the frame's idempotency key to the host, and aborts it when the frame cancels", async () => {
       let signal: AbortSignal | undefined;
       const requestAction = vi.fn((_request: SpaceActionRequest, given: AbortSignal) => {
