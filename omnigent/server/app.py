@@ -191,6 +191,7 @@ from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
 )
+from omnigent.server.slow_requests import SlowRequestLog
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.stores import (
     AgentStore,
@@ -2333,6 +2334,7 @@ def create_app(
     # a running event loop.
     _mcp_pool = ServerMcpPool()
     server_metrics = ServerPerformanceMetrics()
+    slow_request_log = SlowRequestLog()
     server_metrics_otel = ServerMetricsOtelPublisher()
 
     @asynccontextmanager
@@ -3337,6 +3339,13 @@ def create_app(
             )
             set_request_duration_for_access_log(duration_seconds)
             route = request_route_template_for_metrics(request)
+            slow_request_log.observe(
+                request.method,
+                route,
+                duration_seconds,
+                status_code,
+                in_flight=server_metrics.in_flight,
+            )
             # Handler-attached attributes ride the end event. A handler that
             # learns the session id mid-request (create_session, launch_runner —
             # routes with no {session_id} path param) puts it in the bag; the

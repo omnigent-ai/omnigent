@@ -24,7 +24,7 @@ from sqlalchemy.exc import DBAPIError, NoSuchModuleError
 
 if TYPE_CHECKING:
     from alembic.config import Config
-    from sqlalchemy.engine.interfaces import DBAPICursor, ExecutionContext
+    from sqlalchemy.engine.interfaces import DBAPICursor, ExceptionContext, ExecutionContext
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import SingletonThreadPool, StaticPool
 
@@ -35,7 +35,7 @@ from omnigent.db.cockroachdb import (
     _verify_crdb_read_committed,
 )
 from omnigent.db.metrics import record_transaction_retry
-from omnigent.db.query_context import query_name_scope
+from omnigent.db.query_context import current_query_name, query_name_scope
 from omnigent.entities import NewConversationItem
 
 _logger = logging.getLogger(__name__)
@@ -943,6 +943,101 @@ def _record_transaction_write(
         info[_TRANSACTION_WROTE_KEY] = True
 
 
+# Statements at least this slow are logged with their query name, so a slow server
+# shows which query waited. Set to 0 to turn the log off.
+SLOW_STATEMENT_ENV = "OMNIGENT_SLOW_QUERY_LOG_S"
+_DEFAULT_SLOW_STATEMENT_S = 1.0
+# At most one line per query name in this window; the next line counts the rest.
+_SLOW_STATEMENT_INTERVAL_S = 10.0
+_STATEMENT_STARTED_ATTR = "_omnigent_statement_started_at"
+_slow_statement_lock = threading.Lock()
+# Query name -> (when it was last logged, slow statements not logged since).
+_slow_statement_reports: dict[str, tuple[float, int]] = {}
+
+
+def _slow_statement_threshold_s() -> float:
+    raw = os.environ.get(SLOW_STATEMENT_ENV)
+    if raw is None:
+        return _DEFAULT_SLOW_STATEMENT_S
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return _DEFAULT_SLOW_STATEMENT_S
+
+
+_slow_statement_s = _slow_statement_threshold_s()
+
+
+def _note_statement_start(
+    _connection: Connection,
+    _cursor: DBAPICursor,
+    _statement: str,
+    _parameters: object,
+    context: ExecutionContext | None,
+    _executemany: bool,
+) -> None:
+    # Session setup (such as SQLite pragmas) isn't the caller's query.
+    if context is None or context.execution_options.get(_SESSION_SETUP_OPTION):
+        return
+    setattr(context, _STATEMENT_STARTED_ATTR, time.perf_counter())
+
+
+def _note_statement_end(
+    _connection: Connection,
+    _cursor: DBAPICursor,
+    statement: str,
+    _parameters: object,
+    context: ExecutionContext | None,
+    _executemany: bool,
+) -> None:
+    started = getattr(context, _STATEMENT_STARTED_ATTR, None)
+    if started is not None:
+        _report_if_slow(statement, time.perf_counter() - started, failed=False)
+
+
+def _note_statement_failure(context: ExceptionContext) -> None:
+    started = getattr(context.execution_context, _STATEMENT_STARTED_ATTR, None)
+    if started is not None:
+        # A lock or statement timeout fails slowly, and that is what this log is for.
+        _report_if_slow(context.statement or "", time.perf_counter() - started, failed=True)
+
+
+def _report_if_slow(statement: str, elapsed_s: float, *, failed: bool) -> None:
+    if not _slow_statement_s or elapsed_s < _slow_statement_s:
+        return
+    name = current_query_name() or "unnamed"
+    now = time.monotonic()
+    with _slow_statement_lock:
+        last, suppressed = _slow_statement_reports.get(name, (None, 0))
+        if last is not None and now - last < _SLOW_STATEMENT_INTERVAL_S:
+            _slow_statement_reports[name] = (last, suppressed + 1)
+            return
+        _slow_statement_reports[name] = (now, 0)
+    # The statement text has placeholders, never the bound values.
+    _logger.warning(
+        "Slow database statement%s: %.2f s in %s: %s%s",
+        " (failed)" if failed else "",
+        elapsed_s,
+        name,
+        " ".join(statement.split())[:200],
+        f"; {suppressed} more over {_slow_statement_s:g} s since the last report"
+        if suppressed
+        else "",
+    )
+
+
+def _install_slow_statement_log(engine: Engine) -> None:
+    """Time every statement on *engine* and log the slow ones by query name."""
+    if not _slow_statement_s:
+        return
+    with _write_tracking_lock:
+        if event.contains(engine, "before_cursor_execute", _note_statement_start):
+            return
+        event.listen(engine, "before_cursor_execute", _note_statement_start)
+        event.listen(engine, "after_cursor_execute", _note_statement_end)
+        event.listen(engine, "handle_error", _note_statement_failure)
+
+
 def _install_write_tracking(engine: Engine) -> None:
     """Track per transaction whether any executed statement may have written."""
     with _write_tracking_lock:
@@ -1148,6 +1243,7 @@ def make_managed_session_maker(
 
     else:
         _install_write_tracking(engine)
+        _install_slow_statement_log(engine)
         connection_factory = sessionmaker(class_=_ConnectionBoundSession, expire_on_commit=False)
 
         def open_session() -> Session:

@@ -568,6 +568,12 @@ class ServerPerformanceMetrics:
         self._last_snapshot_wall = clock()
         self._last_snapshot_cpu = process_time_fn()
 
+    @property
+    def in_flight(self) -> int:
+        """Requests the server is handling right now."""
+        with self._lock:
+            return self._in_flight
+
     def request_started(self) -> float:
         """
         Record that one HTTP request entered the server.

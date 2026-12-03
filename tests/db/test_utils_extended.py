@@ -911,3 +911,78 @@ class TestTimestampHelpers:
     def test_utc_day_format(self) -> None:
         result = utc_day(now_epoch())
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", result)
+
+
+# ── slow statement log ────────────────────────────────
+
+
+class TestSlowStatementLog:
+    """Statements over the threshold are logged by query name, never with their values."""
+
+    @pytest.fixture
+    def slow_log(self, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Engine:
+        from omnigent.db import utils
+
+        # Every statement counts as slow, without making any statement slow.
+        monkeypatch.setattr(utils, "_slow_statement_s", 1e-9)
+        engine = get_or_create_engine(db_uri)
+        utils._install_slow_statement_log(engine)
+        monkeypatch.setattr(utils, "_slow_statement_reports", {})
+        return engine
+
+    def test_a_slow_statement_is_logged_by_query_name_without_its_values(
+        self, slow_log: Engine, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        managed = make_named_managed_session_maker(slow_log, query_name_prefix="omnigent.test")
+        with caplog.at_level("WARNING", logger="omnigent.db.utils"):
+            with managed("find_user") as session:
+                session.execute(select(SqlUser).where(SqlUser.id == "secret-user-id-value")).all()
+                session.execute(select(SqlUser).where(SqlUser.id == "another")).all()
+
+        slow = [
+            r.getMessage() for r in caplog.records if "Slow database statement" in r.getMessage()
+        ]
+        assert slow, "a statement over the threshold is reported"
+        assert "omnigent.test.find_user" in slow[0] and "SELECT" in slow[0]
+        assert all("secret-user-id-value" not in line for line in slow)
+        # The same query name reports at most once per window.
+        assert len([line for line in slow if "omnigent.test.find_user" in line]) == 1
+
+    def test_a_failing_statement_is_reported_as_failed(
+        self, slow_log: Engine, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        managed = make_named_managed_session_maker(slow_log, query_name_prefix="omnigent.test")
+        with caplog.at_level("WARNING", logger="omnigent.db.utils"):
+            with pytest.raises(OperationalError):
+                with managed("broken_query") as session:
+                    session.execute(text("SELECT * FROM no_such_table"))
+
+        assert any(
+            "Slow database statement (failed)" in r.getMessage()
+            and "omnigent.test.broken_query" in r.getMessage()
+            for r in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"), [(None, 1.0), ("2.5", 2.5), ("0", 0.0), ("x", 1.0)]
+    )
+    def test_the_threshold_comes_from_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: float
+    ) -> None:
+        from omnigent.db import utils
+
+        if raw is None:
+            monkeypatch.delenv(utils.SLOW_STATEMENT_ENV, raising=False)
+        else:
+            monkeypatch.setenv(utils.SLOW_STATEMENT_ENV, raw)
+        assert utils._slow_statement_threshold_s() == expected
+
+    def test_a_zero_threshold_installs_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from omnigent.db import utils
+
+        monkeypatch.setattr(utils, "_slow_statement_s", 0.0)
+        engine = create_plain_engine(f"sqlite:///{tmp_path / 'off.db'}")
+        utils._install_slow_statement_log(engine)
+        assert not event.contains(engine, "before_cursor_execute", utils._note_statement_start)
