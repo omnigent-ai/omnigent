@@ -547,23 +547,23 @@ export const PALETTES: readonly PaletteMeta[] = [
       card: "#eee8d5",
       accent: "#268bd2",
       border: "#c1c5bb",
-      text: "#657b83",
+      text: "#073642",
     },
     dark: {
       bg: "#002b36",
       card: "#073642",
       accent: "#268bd2",
       border: "#304f5c",
-      text: "#839496",
+      text: "#eee8d5",
     },
     tokens: {
       light: paletteTokens({
         background: "#fdf6e3",
         selectionBackground: "rgba(38, 139, 210, 0.15)",
         codeSelection: "rgba(38, 139, 210, 0.16)",
-        // base02: the body text (base00) is too light over the wash.
-        selectionForeground: "#073642",
-        foreground: "#657b83",
+        // base02 rather than base00, which is too light to read on base2 and to
+        // stand above the base01 muted text.
+        foreground: "#073642",
         card: "#eee8d5",
         cardSolid: "#eee8d5",
         primary: "#268bd2",
@@ -588,8 +588,7 @@ export const PALETTES: readonly PaletteMeta[] = [
         selectionBackground: "rgba(38, 139, 210, 0.42)",
         codeSelection: "rgba(38, 139, 210, 0.26)",
         // base2, for the same reason as light mode.
-        selectionForeground: "#eee8d5",
-        foreground: "#839496",
+        foreground: "#eee8d5",
         card: "#073642",
         cardSolid: "#073642",
         popover: "#073642",
@@ -663,7 +662,9 @@ export const PALETTES: readonly PaletteMeta[] = [
         primaryForeground: "#2e3440",
         secondary: "#3b4252",
         muted: "#434c5e",
-        mutedForeground: "#d8dee9",
+        // Between nord4 and nord3: nord4 is too close to the body text to read
+        // as muted, and nord3 is unreadable here.
+        mutedForeground: "#b8c0ce",
         codeBackground: "#3b4252",
         accent: "#434c5e",
         accentForeground: "#88c0d0",
