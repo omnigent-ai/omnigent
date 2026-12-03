@@ -143,7 +143,7 @@ _TOTAL_KEY = b"total"
 _USER_SCOPE_KEY = "factory_user_scope"
 _USER_SCOPE_TTL_DAYS = 30
 _DAY_SECONDS = 86_400
-# Damage is permanent; unavailable key services must propagate or retain the row.
+# Damage is permanent; outages propagate or retry within the queue retention bound.
 _UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError)
 _NOT_DECODED = object()
 QUEUE_UNAVAILABLE_MAX_AGE_SECONDS = 86_400
@@ -955,7 +955,8 @@ class SqlAlchemyBetaFactoryStore:
         if it isn't acked or retried in time. Claims run per workspace, through the due
         index. Items for projects whose gate is closed, or whose payload is corrupt,
         are dropped; items past their attempts become dead letters. If the cipher is
-        unavailable, the item stays unchanged and the claim stops there.
+        unavailable, items younger than 24 hours stay unchanged and stop the claim.
+        Older unavailable items are dropped under the queue retention policy.
         """
         spec, workspace, now = _queue(queue), current_workspace_id(), int(self._clock())
         table, until = SqlBetaFactoryQueue, now + spec.lease_seconds
@@ -980,9 +981,17 @@ class SqlAlchemyBetaFactoryStore:
                 try:
                     payload = _payload(row[3])
                 except EnvelopeCipherUnavailableError as error:
-                    _log_cipher_unavailable(error, row.project_id, f"{queue} queue item {row.id}")
                     if now - row.created_at < QUEUE_UNAVAILABLE_MAX_AGE_SECONDS:
+                        _log_cipher_unavailable(
+                            error, row.project_id, f"{queue} queue item {row.id}"
+                        )
                         break
+                    _logger.warning(
+                        "Expiring unavailable beta queue item %s in workspace %d, project %s",
+                        row.id,
+                        workspace,
+                        row.project_id,
+                    )
                     payload = None
                 except _UNREADABLE as error:
                     _log_skipped(error, row.project_id, f"{queue} queue item {row.id}")
