@@ -54,6 +54,7 @@ import {
   type ChromeBrowserStopReason,
 } from "./chromeBrowserProtocol";
 import {
+  type ChromeBrowserSetupResult,
   cancelChromeBrowserSetup,
   getChromeBrowserSetup,
   resetChromeBrowser,
@@ -69,11 +70,44 @@ const NOTICE_MS = 6_000;
 const WHEEL_LINE_PX = 16;
 /** How often to try attaching again while the host's browser setup runs. */
 const SETUP_RETRY_MS = 2_000;
+/** The host may still report setup running for a moment after its tabs come back. */
+const SETUP_FINISH_POLLS = 5;
+const SETUP_FINISH_POLL_MS = 1_000;
 
-const STATUS_TEXT: Record<Exclude<Status, "live">, string> = {
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/** The host's setup state, asked again while it still says running. */
+async function settledSetup(
+  sessionId: string,
+  pollsLeft: number,
+): Promise<ChromeBrowserSetupResult> {
+  const setup = await getChromeBrowserSetup(sessionId);
+  if (setup.status !== "running" || pollsLeft <= 1) return setup;
+  await delay(SETUP_FINISH_POLL_MS);
+  return settledSetup(sessionId, pollsLeft - 1);
+}
+
+/**
+ * The typed address to reopen after setup, or null when the user has since moved
+ * on: only the sign-in page it bounced to may have come after it.
+ */
+function pageAskedFor(
+  typedUrl: string | null,
+  shownSinceTyped: ReadonlySet<string>,
+  currentUrl: string,
+): string | null {
+  if (typedUrl === null) return null;
+  for (const url of shownSinceTyped) if (url !== currentUrl) return null;
+  return typedUrl;
+}
+
+const STATUS_TEXT: Record<Exclude<Status, "live" | "setting-up">, string> = {
   connecting: "Connecting to the Chrome browser…",
   reconnecting: "Reconnecting to the Chrome browser…",
-  "setting-up": "Browser setup is running on this session's host.",
   "not-configured": "No Chrome browser is set up on this session's host.",
   "owner-only": "Only the session owner can see this browser.",
   offline: "This session isn't running right now.",
@@ -150,8 +184,13 @@ export function ChromeBrowserPane({
   const pendingMoveRef = useRef<ChromeBrowserClientMessage | null>(null);
   const moveFrameRef = useRef<number | null>(null);
   const browserRef = useRef<ChromeBrowserState | null>(null);
-  // A sign-in redirect leaves no trace of the page asked for, so remember what was typed.
+  // A sign-in redirect leaves no trace of the page asked for, so remember what was
+  // typed, and every page shown after it.
   const typedUrlRef = useRef<string | null>(null);
+  const shownSinceTypedRef = useRef(new Set<string>());
+  // The host's last setup completion before this pane started one; undefined when unknown.
+  const setupBaselineRef = useRef<string | null | undefined>(undefined);
+  const cardRef = useRef<HTMLElement | null>(null);
   // The page to reopen once a setup started here succeeds.
   const returnUrlRef = useRef<string | null>(null);
   // Set while the host's setup runs, so the next ready profile can finish it.
@@ -200,17 +239,26 @@ export function ChromeBrowserPane({
     setSetupNotSupported(false);
     setDismissedUrl(null);
     typedUrlRef.current = null;
+    shownSinceTypedRef.current = new Set();
     returnUrlRef.current = null;
+    setupBaselineRef.current = undefined;
     setupSeenRef.current = false;
   }, [conversationId]);
 
   // After the host's setup ends: reopen the page asked for, if it signed the browser in.
   const finishSetup = useCallback(async () => {
     const returnUrl = returnUrlRef.current;
+    const baseline = setupBaselineRef.current;
     returnUrlRef.current = null;
+    setupBaselineRef.current = undefined;
     setSetupError(null);
-    const setup = await getChromeBrowserSetup(conversationId);
-    if (setup.status !== "succeeded") return;
+    // Asks the host, so it holds across a server restart or host reconnect during setup.
+    const setup = await settledSetup(conversationId, SETUP_FINISH_POLLS);
+    const signedIn =
+      setup.status === "idle" &&
+      setup.setupCompletedAt !== undefined &&
+      setup.setupCompletedAt !== baseline;
+    if (!signedIn) return;
     setNotice(
       returnUrl
         ? "The browser is signed in. Opening your page again."
@@ -246,24 +294,24 @@ export function ChromeBrowserPane({
           sendViewport();
         } else if (message.type === "state") {
           browserRef.current = message.state;
+          const shownUrl = message.state.url;
+          if (
+            typedUrlRef.current !== null &&
+            shownUrl !== typedUrlRef.current &&
+            shownUrl !== "" &&
+            shownUrl !== "about:blank"
+          ) {
+            shownSinceTypedRef.current.add(shownUrl);
+          }
           setBrowser(message.state);
           if (!addressEditingRef.current) setAddress(message.state.url);
         } else if (message.type === "profile") {
           setProfile(message.profile);
-          const shown = browserRef.current;
           if (message.profile.status === "setting_up") {
             setupSeenRef.current = true;
           } else if (setupSeenRef.current) {
             setupSeenRef.current = false;
             void finishSetup();
-          } else if (
-            message.profile.status === "ready" &&
-            shown &&
-            !shown.loading &&
-            shown.url !== typedUrlRef.current
-          ) {
-            // The user moved on to a page that opens; the typed one is no longer the goal.
-            typedUrlRef.current = null;
           }
         } else {
           setNotice(message.message);
@@ -272,14 +320,15 @@ export function ChromeBrowserPane({
       socket.addEventListener("close", (event) => {
         if (disposed || socketRef.current !== socket) return;
         socketRef.current = null;
-        if (isSettingUpClose(event.code)) {
-          // Not a failure: the host holds Chrome until setup ends, so keep asking at a steady pace.
+        const stopReason = stopReasonForClose(event.code);
+        // Setup stops the host's Chrome, which drops the stream before attaches get the
+        // setting-up close. Neither is a failure: keep asking at a steady pace.
+        if (isSettingUpClose(event.code) || (setupSeenRef.current && stopReason === null)) {
           setupSeenRef.current = true;
           setStatus("setting-up");
           retryTimer = setTimeout(connect, SETUP_RETRY_MS);
           return;
         }
-        const stopReason = stopReasonForClose(event.code);
         if (stopReason !== null) {
           setStatus(stopReason);
           return;
@@ -328,7 +377,30 @@ export function ChromeBrowserPane({
     return () => clearTimeout(timer);
   }, [notice]);
 
-  const interactive = status === "live" && !viewOnly;
+  // The card over the page while the profile can't open it; not for view-only viewers.
+  const cardProfile: ChromeBrowserProfile | null =
+    status === "setting-up"
+      ? profile.status === "setting_up"
+        ? profile
+        : { status: "setting_up" }
+      : status === "live" &&
+          !viewOnly &&
+          profile.status !== "ready" &&
+          (profile.status === "setting_up" || dismissedUrl !== (browser?.url ?? ""))
+        ? profile
+        : null;
+  // The card hides the page, so input must not reach it.
+  const interactive = status === "live" && !viewOnly && cardProfile === null;
+
+  // Move focus off the hidden page onto the card, unless the user is typing elsewhere.
+  const cardStatus = cardProfile?.status ?? null;
+  useEffect(() => {
+    if (cardStatus === null) return;
+    const focused = document.activeElement;
+    if (focused === null || focused === document.body || focused === canvasRef.current) {
+      cardRef.current?.focus();
+    }
+  }, [cardStatus]);
 
   const pointFor = useCallback((event: { clientX: number; clientY: number }) => {
     const rect = canvasRef.current?.getBoundingClientRect();
@@ -414,13 +486,21 @@ export function ChromeBrowserPane({
     if (!typed) return;
     const url = normalizeTypedUrl(typed);
     typedUrlRef.current = url;
+    shownSinceTypedRef.current = new Set();
     send({ type: "navigate", url });
   };
 
   const startSetup = async () => {
-    returnUrlRef.current = typedUrlRef.current;
+    returnUrlRef.current = pageAskedFor(
+      typedUrlRef.current,
+      shownSinceTypedRef.current,
+      browserRef.current?.url ?? "",
+    );
     setSetupBusy(true);
     setSetupError(null);
+    const before = await getChromeBrowserSetup(conversationId);
+    setupBaselineRef.current =
+      before.status === "error" ? undefined : (before.setupCompletedAt ?? null);
     const result = await startChromeBrowserSetup(conversationId);
     setSetupBusy(false);
     if (result.status === "started") {
@@ -451,6 +531,8 @@ export function ChromeBrowserPane({
     setResetConfirmOpen(false);
     if (result.status === "ok") {
       setDismissedUrl(null);
+      typedUrlRef.current = null;
+      returnUrlRef.current = null;
       setNotice("The browser was signed out and its profile deleted.");
     } else if (result.status === "not_supported") {
       setNotice(SETUP_NOT_SUPPORTED_TEXT);
@@ -462,19 +544,8 @@ export function ChromeBrowserPane({
   const drawn = fitPage(pageSize, stageSize);
   const profileMessage = status === "live" && viewOnly ? profileText(profile) : null;
   const tabs = browser?.tabs ?? [];
-  const cardProfile: ChromeBrowserProfile | null =
-    status === "setting-up"
-      ? profile.status === "setting_up"
-        ? profile
-        : { status: "setting_up" }
-      : status === "live" &&
-          !viewOnly &&
-          profile.status !== "ready" &&
-          (profile.status === "setting_up" || dismissedUrl !== (browser?.url ?? ""))
-        ? profile
-        : null;
   const startedBy = cardProfile?.startedBySession ?? null;
-  const startedHere = startedBy === null || startedBy === conversationId;
+  const startedHere = startedBy === conversationId;
   const startedByLabel = useSessionLabel(startedHere ? null : startedBy, conversationId);
 
   return (
@@ -558,7 +629,7 @@ export function ChromeBrowserPane({
             View only
           </span>
         )}
-        {!readOnly && (
+        {!readOnly && (status === "live" || status === "setting-up") && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button type="button" aria-label="Browser menu" className={TOOLBAR_BUTTON}>
@@ -654,6 +725,7 @@ export function ChromeBrowserPane({
             onStart={() => void startSetup()}
             onDismiss={() => setDismissedUrl(browser?.url ?? "")}
             onCancel={() => void cancelSetup()}
+            focusRef={cardRef}
           />
         )}
         {status !== "live" && status !== "setting-up" && (

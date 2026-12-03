@@ -125,7 +125,8 @@ Setup finishes when a tab in the new work profile reaches `setup_done_pattern`,
 or, without one, when you close the window; either way Chrome must show a
 signed-in account, or setup fails. The host then relaunches
 headless Chrome on that profile and the same port, reopens each session's
-pages, and the tab opens the page you were trying to open. A window with no
+pages. If you typed an address that bounced to the sign-in page, the tab opens
+it again. A window with no
 page change for 10 minutes, or closed without an account, ends setup: Chrome
 comes back as it was, and the tab shows why with **Try again**.
 
@@ -165,7 +166,7 @@ With the host stopped, the same reset runs from the command line:
 omnigent host --reset-chrome-browser
 ```
 
-It refuses while the host's Chrome is running. The tab calls these owner-only
+It refuses while a host on this machine, or its Chrome, is running. The tab calls these owner-only
 server routes, which other clients can call too:
 `POST /v1/sessions/{session_id}/resources/chrome_browser/setup` (and
 `GET .../setup` for the host's current setup state, `.../setup/cancel`,

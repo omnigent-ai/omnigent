@@ -227,7 +227,17 @@ def wipe_profile(profile_dir: Path, state_file: Path) -> None:
 
 
 class ChromeBrowserInUseError(RuntimeError):
-    """A Chrome is running on the host's profile, so it can't be reset offline."""
+    """A host or its Chrome is running on this data folder, so it can't be reset offline."""
+
+
+def _live_host_pid(data_dir: Path) -> int | None:
+    """The pid of a live host using *data_dir*, from its daemon records."""
+    from omnigent.host.daemon_lifecycle import read_daemon_records, record_owner_is_live
+
+    for record in read_daemon_records(data_dir):
+        if record_owner_is_live(record, base_dir=data_dir):
+            return record.pid
+    return None
 
 
 def reset_chrome_browser_profile(data_dir: Path) -> bool:
@@ -238,13 +248,20 @@ def reset_chrome_browser_profile(data_dir: Path) -> bool:
     stop and relaunch its Chrome around the reset.
 
     :param data_dir: The host's data folder, e.g. ``~/.omnigent``.
-    :returns: ``False`` when there is no profile to reset.
-    :raises ChromeBrowserInUseError: A Chrome is running on the profile.
+    :returns: ``False`` when there is no profile or state to reset.
+    :raises ChromeBrowserInUseError: A host, or a Chrome on the profile, is running.
     """
     root = chrome_browser_dir(data_dir)
     profile_dir = root / "profile"
-    if not profile_dir.exists():
+    state_file = state_file_path(data_dir)
+    if not profile_dir.exists() and not state_file.exists():
         return False
+    host_pid = _live_host_pid(data_dir)
+    if host_pid is not None:
+        raise ChromeBrowserInUseError(
+            f"A host is running (pid {host_pid}). Stop it first, or use Reset browser in "
+            "the Chrome browser tab."
+        )
     for pid in {_read_pid(root / "chrome.pid"), _lock_pid(profile_dir)}:
         if pid is None:
             continue
@@ -257,7 +274,7 @@ def reset_chrome_browser_profile(data_dir: Path) -> bool:
                 f"The host's Chrome is running (pid {pid}). Stop the host first, or use "
                 "Reset browser in the Chrome browser tab."
             )
-    wipe_profile(profile_dir, state_file_path(data_dir))
+    wipe_profile(profile_dir, state_file)
     (root / "chrome.pid").unlink(missing_ok=True)
     return True
 

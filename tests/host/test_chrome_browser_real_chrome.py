@@ -5,7 +5,7 @@ binary. Chrome runs headless on a throwaway profile under the test's temporary
 folder, never an everyday Chrome profile::
 
     OMNIGENT_TEST_CHROME_BINARY="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \\
-        python -m pytest tests/host/test_chrome_browser_real_chrome.py
+        uv run --no-sync pytest tests/host/test_chrome_browser_real_chrome.py
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ import pytest
 from omnigent.host.chrome_browser_host import ChromeBrowserHost
 from omnigent.runner.chrome_browser import bridge_chrome_browser_to_websocket
 from omnigent.runner.chrome_browser_state import read_state
+from tests._helpers.chrome_browser import FakeChromeBrowserViewer
 from tests._helpers.polling import poll_until_async
-from tests.runner.test_chrome_browser import _FakeViewer
 
 _BINARY_ENV = "OMNIGENT_TEST_CHROME_BINARY"
 _PAGE_TITLE = "Chrome browser smoke page"
@@ -73,8 +73,8 @@ async def real_chrome(tmp_path: Path) -> AsyncIterator[ChromeBrowserHost]:
 
 async def _attach(
     chrome_host: ChromeBrowserHost, session_id: str
-) -> tuple[_FakeViewer, asyncio.Task[None]]:
-    viewer = _FakeViewer()
+) -> tuple[FakeChromeBrowserViewer, asyncio.Task[None]]:
+    viewer = FakeChromeBrowserViewer()
     bridge = asyncio.create_task(
         bridge_chrome_browser_to_websocket(
             viewer,

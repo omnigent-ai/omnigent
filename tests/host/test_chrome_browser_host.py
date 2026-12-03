@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import signal
 import socket
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,7 @@ from omnigent.host.chrome_browser_host import (
     configure_chrome_browser_host,
     reset_chrome_browser_profile,
 )
+from omnigent.host.daemon_lifecycle import HostDaemonRecord, write_daemon_record
 from omnigent.process_logging import DATA_DIR_ENV_VAR
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
@@ -355,6 +358,36 @@ async def test_an_offline_reset_refuses_while_the_host_chrome_runs(
     assert (host.profile_dir / "Local State").exists()
 
 
+def test_an_offline_reset_refuses_while_a_host_is_running(tmp_path: Path) -> None:
+    # The host can be between Chrome restarts, with no Chrome holding the profile.
+    chrome_host = _signed_in_profile(tmp_path)
+    write_daemon_record(
+        HostDaemonRecord(
+            pid=os.getpid(),
+            target="local",
+            mode="local",
+            server_url=None,
+            log_path=None,
+            started_at=int(time.time()),
+        ),
+        base_dir=tmp_path,
+    )
+
+    with pytest.raises(ChromeBrowserInUseError, match="A host is running"):
+        reset_chrome_browser_profile(tmp_path)
+
+    assert (chrome_host.profile_dir / "Local State").exists()
+
+
+def test_an_offline_reset_clears_state_left_without_a_profile(tmp_path: Path) -> None:
+    chrome_host = _signed_in_profile(tmp_path)
+    shutil.rmtree(chrome_host.profile_dir)
+
+    assert reset_chrome_browser_profile(tmp_path) is True
+
+    assert read_state(chrome_host.state_file).setup_completed_at is None
+
+
 def test_host_reset_chrome_browser_flag_resets_and_exits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -366,3 +399,16 @@ def test_host_reset_chrome_browser_flag_resets_and_exits(
     assert result.exit_code == 0, result.output
     assert "profile was deleted" in result.output
     assert list(chrome_host.profile_dir.iterdir()) == []
+
+
+def test_host_reset_chrome_browser_flag_runs_on_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome_host = _signed_in_profile(tmp_path)
+    monkeypatch.setenv(DATA_DIR_ENV_VAR, str(tmp_path))
+
+    result = CliRunner().invoke(cli_group, ["host", "--reset-chrome-browser", "--chrome-browser"])
+
+    assert result.exit_code == 2
+    assert "run it on its own" in result.output
+    assert (chrome_host.profile_dir / "Local State").exists()

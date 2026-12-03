@@ -13,9 +13,8 @@ export type ChromeBrowserSetupStatus =
   | "ok"
   | "busy"
   | "not_found"
-  | "none"
   | "running"
-  | "succeeded"
+  | "idle"
   | "failed"
   | "error";
 
@@ -24,6 +23,8 @@ export interface ChromeBrowserSetupResult {
   /** Text to show the user when the call did not do what was asked. */
   error?: string;
   startedBySession?: string;
+  /** When the host's profile last finished setup; a newer value means a setup succeeded. */
+  setupCompletedAt?: string;
 }
 
 const UNREACHABLE = "Couldn't reach the server. Try again.";
@@ -56,6 +57,9 @@ async function callSetupRoute(
   if (typeof fields.started_by_session === "string" && fields.started_by_session) {
     result.startedBySession = fields.started_by_session;
   }
+  if (typeof fields.setup_completed_at === "string" && fields.setup_completed_at) {
+    result.setupCompletedAt = fields.setup_completed_at;
+  }
   return result;
 }
 
@@ -64,7 +68,7 @@ export function startChromeBrowserSetup(sessionId: string): Promise<ChromeBrowse
   return callSetupRoute(sessionId, "setup", "POST");
 }
 
-/** The latest setup on the session's host, as the server saw it. */
+/** The host's setup state: `running`, `idle` or `failed`, read from the host. */
 export function getChromeBrowserSetup(sessionId: string): Promise<ChromeBrowserSetupResult> {
   return callSetupRoute(sessionId, "setup", "GET");
 }

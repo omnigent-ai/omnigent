@@ -48,12 +48,18 @@ describe("chromeBrowserSetupApi", () => {
     });
   });
 
-  it("reads who started a running setup", async () => {
-    answer(200, { status: "running", setup_id: "s1", started_by_session: "conv_2" });
+  it("reads who started a running setup, and when the profile last finished one", async () => {
+    answer(200, {
+      status: "running",
+      setup_id: "s1",
+      started_by_session: "conv_2",
+      setup_completed_at: "2026-01-01T00:00:00+00:00",
+    });
 
     expect(await getChromeBrowserSetup("conv_1")).toEqual({
       status: "running",
       startedBySession: "conv_2",
+      setupCompletedAt: "2026-01-01T00:00:00+00:00",
     });
   });
 
