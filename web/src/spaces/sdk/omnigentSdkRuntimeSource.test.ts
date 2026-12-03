@@ -950,6 +950,57 @@ describe("omnigent SDK runtime", () => {
         watch.dispose();
       });
 
+      it("wakes the viewer's watch when the server accepted a request whose response failed", async () => {
+        const watch = client.agent.watch(() => undefined, { intervalMs: 3_000 });
+        await answer([]);
+        expect(progressRequests()).toHaveLength(1);
+
+        const request = client.agent.request("run_card", {});
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "connection lost" },
+        });
+        await expect(request).rejects.toMatchObject({ code: "UNAVAILABLE" });
+        expect(progressRequests()).toHaveLength(2);
+
+        await answer([RUNNING_ITEM]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+        watch.dispose();
+      });
+
+      it("holds the requested cadence for a bounded window after a request, then returns to idle", async () => {
+        const watch = client.agent.watch(() => undefined, { intervalMs: 3_000 });
+        await answer([]);
+        const request = client.agent.request("run_card", {});
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: true,
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        await request;
+        // The action is not visible yet: the requested cadence still holds.
+        await answer([]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+
+        // Past the window, the watch returns to idle. Each poll is answered in turn, 22 polls at 3 s.
+        const polls = Array.from({ length: 22 }, () => 0);
+        await polls.reduce(async (previous) => {
+          await previous;
+          await answer([]);
+          await vi.advanceTimersByTimeAsync(3_000);
+        }, Promise.resolve());
+        await answer([]);
+        const before = progressRequests().length;
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(before);
+        await vi.advanceTimersByTimeAsync(27_000);
+        expect(progressRequests()).toHaveLength(before + 1);
+        watch.dispose();
+      });
+
       it("keeps the requested cadence for an action watched by id until that action settles", async () => {
         const watch = client.agent.watch(() => undefined, { actionIds: ["a1"], intervalMs: 3_000 });
         // An action the answer does not name yet counts as open.

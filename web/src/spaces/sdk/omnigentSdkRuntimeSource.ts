@@ -61,6 +61,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var watches = new Set();
   // Viewer-wide action watches; a request queued from this page wakes each one.
   var actionWakers = new Set();
+  function wakeActionWatches() {
+    Array.from(actionWakers).forEach(function (wake) {
+      wake();
+    });
+  }
   var requestCounter = 0;
   // Pages an earlier frame read, each used by at most one watch and dropped by any write.
   var seeds = [];
@@ -681,6 +686,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   // Action progress is polled at the requested interval only while an action is open. Otherwise it
   // is checked this often, and a request queued from this page brings the fast cadence back at once.
   var IDLE_ACTION_POLL_MS = 30000;
+  // After a request from this page, the requested cadence holds this long even if the first answer shows no action.
+  var ACTION_WAKE_WINDOW_MS = 60000;
   var TERMINAL_ACTION_STATUSES = ['done', 'failed', 'cancelled', 'finished_unreported', 'interrupted'];
   function actionIsSettled(items, actionIds) {
     function settled(item) {
@@ -709,9 +716,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var controller = null;
     // Starts fast: the first answer says whether an action is open.
     var openAction = true;
+    var wakeUntil = 0;
     var snapshot = { status: 'loading', items: [], updatedAt: null, error: null };
     function cadence() {
-      return openAction ? intervalMs : Math.max(intervalMs, IDLE_ACTION_POLL_MS);
+      return openAction || Date.now() < wakeUntil ? intervalMs : Math.max(intervalMs, IDLE_ACTION_POLL_MS);
     }
     function watchedAction(items) {
       if (actionIds.length !== 1) {
@@ -814,6 +822,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (!active) {
         return;
       }
+      wakeUntil = Date.now() + ACTION_WAKE_WINDOW_MS;
       openAction = true;
       handle.refresh();
     }
@@ -1173,14 +1182,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           // A retry passes the failed call's key (error.operationId, or its own
           // idempotencyKey) and gets the first request's receipt, never a second action.
           var operationId = operationIdFrom(options);
-          return call('agent.v1.request', { action: action, params: params || {}, operationId: operationId }, options, operationId).then(function (receipt) {
+          var submitted = call('agent.v1.request', { action: action, params: params || {}, operationId: operationId }, options, operationId);
+          // The server may have recorded the action even when its response fails, so watch either way.
+          submitted.then(wakeActionWatches, wakeActionWatches);
+          return submitted.then(function (receipt) {
             if (!receipt || typeof receipt.actionId !== 'string') {
               return receipt;
             }
             var actionId = receipt.actionId;
-            Array.from(actionWakers).forEach(function (wake) {
-              wake();
-            });
             // The receipt can follow its own action: receipt.watch(listener).
             return Object.freeze(Object.assign({}, receipt, {
               id: actionId,
