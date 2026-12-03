@@ -5,7 +5,7 @@ router. Each route takes its caller from :meth:`BetaGate.project` as a dependenc
 which answers 404, as if Factory weren't there, until Factory is on for the caller
 and the project and the caller can open the project. The router maps the store's
 refusals and never retries one: a cap gives 409 naming the limit, a rate limit
-gives 429 with ``Retry-After``, and a payload that can't be opened right now gives
+gives 429 with ``Retry-After``, and a cipher that can't be reached right now gives
 503. The routes are kept out of the public API reference while Factory is in beta.
 """
 
@@ -18,11 +18,17 @@ from typing import Any
 from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from sqlalchemy.exc import StatementError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
+from omnigent.factory.beta.store import (
+    BetaCapError,
+    BetaRateLimitError,
+    BetaStoreError,
+    cipher_unavailable,
+)
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -137,13 +143,17 @@ class BetaRoute(APIRoute):
                     f"Try again in {retry_after}s",
                     **{"Retry-After": retry_after},
                 )
-            except BetaStoreError as exc:
+            except (BetaStoreError, EnvelopeCipherUnavailableError, StatementError) as exc:
+                if cipher_unavailable(exc):
+                    # Nothing was changed, so the same request works once the cipher is back.
+                    return _refusal(
+                        503, "unavailable", "This can't be done right now. Try again soon"
+                    )
+                if not isinstance(exc, BetaStoreError):
+                    raise
                 raise OmnigentError(
                     "The beta request could not be completed", code=ErrorCode.INVALID_INPUT
                 ) from exc
-            except EnvelopeCipherUnavailableError:
-                # Nothing was changed, so the same request works once the cipher is back.
-                return _refusal(503, "unavailable", "This can't be done right now. Try again soon")
 
         return handle
 

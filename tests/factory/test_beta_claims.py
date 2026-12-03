@@ -13,7 +13,6 @@ import sqlalchemy as sa
 from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import SqlProject, workspace_scope
-from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import cleanup, kinds
 from omnigent.factory.beta import store as beta_store
@@ -23,14 +22,17 @@ from omnigent.factory.beta.store import (
     BetaCapError,
     BetaClaimTakenError,
     BetaStoreError,
+    BetaUnreadableCounterError,
     Claimed,
+    PurgeBatch,
     SqlAlchemyBetaFactoryStore,
+    cipher_unavailable,
     day_of,
     paired_kinds,
 )
 from omnigent.factory.beta.workers import Pacing, run_purge, run_sweep
-from tests.db.test_envelope import _XorCipher
-from tests.factory._beta_helpers import FakeClock, _docs, _statements
+from tests.db.test_envelope import _BatchCipher, _XorCipher
+from tests.factory._beta_helpers import FakeClock, _cipher_down, _docs, _statements
 from tests.factory.conftest import TEST_KEY
 
 pytestmark = pytest.mark.usefixtures("_beta_registry")
@@ -81,10 +83,11 @@ def _counted(db_uri: str, scope: str, kind: str, workspace: int = 0) -> int:
     return 0 if payload is None else payload["n"]
 
 
-def _damage(db_uri: str, scope: str, kind: str) -> None:
-    """Replace the payloads of *scope*'s *kind* documents with bytes no reader can open."""
+def _damage(db_uri: str, scope: str, kind: str, payload: dict[str, Any] | None = None) -> None:
+    """Replace the payloads of *scope*'s *kind* documents with *payload*, or with bytes
+    no reader can open."""
     docs = SqlBetaFactoryDoc
-    damaged = sa.literal(b"\x01\x00not a compression frame", sa.LargeBinary)
+    damaged = payload or sa.literal(b"\x01\x00not a compression frame", sa.LargeBinary)
     with get_or_create_engine(db_uri).begin() as connection:
         changed = connection.execute(
             sa.update(docs)
@@ -107,15 +110,11 @@ def _expiry(db_uri: str, channel: str, workspace: int = 0) -> int | None:
         return connection.execute(stmt).scalar()
 
 
-def _outage(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Encrypt what's written from now on; the returned call makes it unreadable for now."""
-    cipher = _XorCipher()
-    monkeypatch.setattr(envelope, "_cipher", cipher)
-
-    def unavailable(_metadata: dict[str, str], _ciphertext: bytes) -> bytes:
-        raise EnvelopeCipherUnavailableError("the key service is down")
-
-    return lambda patch: patch.setattr(cipher, "decrypt", unavailable)
+def _encrypted(monkeypatch: pytest.MonkeyPatch, cipher: Any = None) -> Any:
+    """Encrypt what's written from now on, with *cipher* or a new one; returns it."""
+    cipher = cipher or _XorCipher()
+    monkeypatch.setitem(envelope._ciphers, "default", cipher)
+    return cipher
 
 
 def _sweep(store: SqlAlchemyBetaFactoryStore) -> int:
@@ -158,11 +157,11 @@ def test_a_failed_write_of_either_document_leaves_neither(
         if failure == "binding-error":
             upsert, calls = SqlAlchemyBetaFactoryStore._upsert, []
 
-            def fail_second(self: SqlAlchemyBetaFactoryStore, *args: Any) -> None:
+            def fail_second(self: SqlAlchemyBetaFactoryStore, *args: Any, **kwargs: Any) -> None:
                 calls.append(args)
                 if len(calls) == 2:
                     raise RuntimeError("the database went away")
-                upsert(self, *args)
+                upsert(self, *args, **kwargs)
 
             patch.setattr(SqlAlchemyBetaFactoryStore, "_upsert", fail_second)
             expected: type[Exception] = RuntimeError
@@ -181,8 +180,8 @@ def test_a_failed_write_of_either_document_leaves_neither(
 def test_a_claim_is_taken_over_only_once_its_holder_is_gone(
     db_uri: str, store: SqlAlchemyBetaFactoryStore
 ) -> None:
-    holder, taker, other, third = (uuid.uuid4().hex for _ in range(4))
-    _live(db_uri, holder, taker, other, third)
+    holder, taker, other, third, vague = (uuid.uuid4().hex for _ in range(5))
+    _live(db_uri, holder, taker, other, third, vague)
     held, taken = uuid.uuid4().hex, uuid.uuid4().hex
     _link(store, holder, held, "C0SHARED")
 
@@ -214,17 +213,32 @@ def test_a_claim_is_taken_over_only_once_its_holder_is_gone(
         assert _link(store, taker, uuid.uuid4().hex, channel) == Claimed(took_over=True)
         assert _claims(store)[channel]["project_id"] == taker
 
+    # A binding that can be read but doesn't say which channel it names may still hold
+    # one, so its claim is kept.
+    _link(store, vague, uuid.uuid4().hex, "C0VAGUE")
+    _damage(db_uri, vague, BINDING, {"v": 1})
+    with pytest.raises(BetaClaimTakenError):
+        _link(store, taker, uuid.uuid4().hex, "C0VAGUE")
+    assert _claims(store)["C0VAGUE"]["project_id"] == vague
 
-def test_a_damaged_claim_is_refused_until_it_expires(
-    db_uri: str, store: SqlAlchemyBetaFactoryStore, clock: FakeClock
+
+@pytest.mark.parametrize("damage", ["undecodable", "malformed", "unsupported-version"])
+def test_a_claim_that_doesn_t_say_who_holds_it_is_refused_until_it_expires(
+    db_uri: str, store: SqlAlchemyBetaFactoryStore, clock: FakeClock, damage: str
 ) -> None:
-    """Nobody can tell who holds a damaged claim, so it's kept from everyone, its
-    holder included, until the purge removes it by its stored expiry day."""
+    """Nobody can tell who holds it, so it's kept from everyone, its holder included,
+    until the purge removes it by its stored expiry day. Its binding is still there."""
     holder, taker = uuid.uuid4().hex, uuid.uuid4().hex
     _live(db_uri, holder, taker)
     binding = uuid.uuid4().hex
     _link(store, holder, binding, "C0DAMAGED")
-    _damage(db_uri, WORKSPACE_SCOPE, CLAIM)
+    payloads = {
+        "undecodable": None,
+        "malformed": {"v": 1},
+        # A later version's claim, which may mean something this code can't read.
+        "unsupported-version": {"v": 2, "project_id": holder, "holder_key": binding},
+    }
+    _damage(db_uri, WORKSPACE_SCOPE, CLAIM, payloads[damage])
 
     for project, key in ((taker, uuid.uuid4().hex), (holder, binding)):
         with pytest.raises(BetaClaimTakenError):
@@ -243,39 +257,159 @@ def test_a_damaged_claim_is_refused_until_it_expires(
     assert _link(store, taker, uuid.uuid4().hex, "C0DAMAGED") == Claimed(took_over=False)
 
 
+@pytest.mark.parametrize("down", ["decrypt", "counter", "encrypt"])
 def test_nothing_is_decided_while_the_cipher_is_unavailable(
     db_uri: str,
     store: SqlAlchemyBetaFactoryStore,
     clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
+    down: str,
 ) -> None:
-    """A takeover, an unlink and the sweep all leave both documents as they are."""
-    fail = _outage(monkeypatch)
+    """A link, an unlink and the sweep leave every document as it is, and each refusal
+    still says the cipher was unavailable, whichever step met the outage."""
+    cipher = _encrypted(monkeypatch)
     holder, taker = uuid.uuid4().hex, uuid.uuid4().hex
     _live(db_uri, holder, taker)
     binding = uuid.uuid4().hex
     _link(store, holder, binding, "C0HELD")
     clock.now += 86_400
-    before = _docs(db_uri, WORKSPACE_SCOPE, _code(CLAIM)), _docs(db_uri, holder, _code(BINDING))
 
+    def stored() -> list[Any]:
+        scopes = ((WORKSPACE_SCOPE, CLAIM), (holder, BINDING), (taker, BINDING))
+        return [_docs(db_uri, scope, _code(kind)) for scope, kind in scopes] + [
+            _counted(db_uri, scope, kind) for scope, kind in scopes
+        ]
+
+    before = stored()
+    attempts = [
+        lambda: _link(store, taker, uuid.uuid4().hex, "C0NEW"),
+        lambda: _unlink(store, holder, binding),
+    ]
+    if down == "decrypt":
+        # Only a failed decrypt stops the lookup of who holds the channel.
+        attempts.append(lambda: _link(store, taker, uuid.uuid4().hex, "C0HELD"))
     with monkeypatch.context() as patch:
-        fail(patch)
-        with pytest.raises(EnvelopeCipherUnavailableError):
-            _link(store, taker, uuid.uuid4().hex, "C0HELD")
-        with pytest.raises(EnvelopeCipherUnavailableError):
-            _unlink(store, holder, binding)
-        assert _sweep(store) == 0
-    assert store.list_docs(taker, BINDING).items == []
-    assert (
-        _docs(db_uri, WORKSPACE_SCOPE, _code(CLAIM)),
-        _docs(db_uri, holder, _code(BINDING)),
-    ) == (before)
+        _cipher_down(patch, cipher, down)
+        for attempt in attempts:
+            with pytest.raises(Exception) as refused:
+                attempt()
+            assert cipher_unavailable(refused.value), refused.value
+        if down == "decrypt":
+            assert _sweep(store) == 0
+    assert stored() == before
 
     # Once the cipher is back, the sweep renews the claim and the unlink goes through.
     assert _sweep(store) == 0
     assert _expiry(db_uri, "C0HELD") == day_of(clock.now) + CLAIM_TTL_DAYS
     assert _unlink(store, holder, binding) == {"v": 1, "channel_id": "C0HELD"}
     assert _claims(store) == {}
+
+
+def test_a_damaged_counter_is_not_mistaken_for_an_outage(
+    db_uri: str, store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    """Only an unreachable cipher is an outage. A counter that's damaged for good is
+    still refused as it was."""
+    _link(store, project, uuid.uuid4().hex, "C0FIRST")
+    docs = SqlBetaFactoryDoc
+    damaged = sa.literal(b"\x01\x00not a compression frame", sa.LargeBinary)
+    with get_or_create_engine(db_uri).begin() as connection:
+        counters = (docs.project_id == WORKSPACE_SCOPE) & (docs.kind == COUNTER_KIND_CODE)
+        assert connection.execute(sa.update(docs).where(counters).values(payload=damaged)).rowcount
+    with pytest.raises(BetaUnreadableCounterError) as refused:
+        _link(store, project, uuid.uuid4().hex, "C0SECOND")
+    assert not cipher_unavailable(refused.value)
+    assert list(_claims(store)) == ["C0FIRST"]
+
+
+def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
+    db_uri: str, store: SqlAlchemyBetaFactoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The walk moves past claims it can't open, so the next workspace's are still checked."""
+    cipher = _encrypted(monkeypatch)
+    gone = uuid.uuid4().hex
+    for workspace in (4, 9):
+        with workspace_scope(workspace):
+            _link(store, gone, uuid.uuid4().hex, "C0GONE")
+    decrypt = cipher.decrypt
+
+    def closed_in_workspace_4(metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        if beta_store.current_workspace_id() == 4:
+            raise RuntimeError("the key service is down")
+        return decrypt(metadata, ciphertext)
+
+    monkeypatch.setattr(cipher, "decrypt", closed_in_workspace_4)
+    _sweep(store)
+    assert _expiry(db_uri, "C0GONE", 4) is not None and _expiry(db_uri, "C0GONE", 9) is None
+
+
+def test_the_sweep_opens_a_page_s_claims_and_their_holders_with_one_cipher_call_each(
+    db_uri: str,
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cipher = _encrypted(monkeypatch, _BatchCipher())
+    project = uuid.uuid4().hex
+    _live(db_uri, project)
+    for channel in ("C0A", "C0B", "C0C"):
+        _link(store, project, uuid.uuid4().hex, channel)
+    clock.now += 86_400
+    cipher.calls.clear()
+
+    assert store.sweep_claims(CLAIM) == PurgeBatch(0, 3, None)
+    assert cipher.calls == [("decrypt", 0, 3), ("decrypt", 0, 3)]
+    assert _expiry(db_uri, "C0A") == day_of(clock.now) + CLAIM_TTL_DAYS
+
+
+def test_a_moved_binding_locks_both_claims_before_any_counter(
+    store: SqlAlchemyBetaFactoryStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sweep locks claims and then their counters. A write that locked a counter
+    first could deadlock against it."""
+    binding = uuid.uuid4().hex
+    _link(store, project, binding, "C0FIRST")
+    order: list[str] = []
+    locked, move = beta_store._locked_payload, SqlAlchemyBetaFactoryStore._move_counter
+
+    def lock(session: Any, pk: Any) -> Any:
+        order.append(pk[-1].right.value.decode())
+        return locked(session, pk)
+
+    def count(self: SqlAlchemyBetaFactoryStore, *args: Any) -> None:
+        order.append("counter")
+        move(self, *args)
+
+    monkeypatch.setattr(beta_store, "_locked_payload", lock)
+    monkeypatch.setattr(SqlAlchemyBetaFactoryStore, "_move_counter", count)
+    assert _link(store, project, binding, "C0SECOND") == Claimed(took_over=False)
+    assert order[:3] == [binding, "C0SECOND", "C0FIRST"]
+    assert set(order[3:]) == {"counter"}
+
+
+def test_a_claim_written_since_it_was_looked_up_is_never_overwritten(
+    db_uri: str, store: SqlAlchemyBetaFactoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lookup that finds no claim locks nothing, so another project's write can commit
+    the claim before this one's. The late write must see it, not replace it."""
+    holder, late = uuid.uuid4().hex, uuid.uuid4().hex
+    _live(db_uri, holder, late)
+    _link(store, holder, uuid.uuid4().hex, "C0RACED")
+    locked, missed = beta_store._locked_payload, []
+
+    def looked_up_too_early(session: Any, pk: Any) -> Any:
+        found = locked(session, pk)
+        if pk[-1].right.value == b"C0RACED" and not missed:
+            missed.append(found)
+            return None
+        return found
+
+    monkeypatch.setattr(beta_store, "_locked_payload", looked_up_too_early)
+    with pytest.raises(BetaClaimTakenError):
+        _link(store, late, uuid.uuid4().hex, "C0RACED")
+    assert len(missed) == 1 and _claims(store)["C0RACED"]["project_id"] == holder
+    assert store.list_docs(late, BINDING).items == []
+    assert _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == 1 and _counted(db_uri, late, BINDING) == 0
 
 
 def test_plain_writes_refuse_a_claim_and_the_kind_that_holds_it(
@@ -334,14 +468,15 @@ def test_paired_writes_are_gated_by_the_project_and_check_their_input(
 def test_the_sweep_renews_held_claims_and_releases_those_whose_holder_is_gone(
     db_uri: str, store: SqlAlchemyBetaFactoryStore, clock: FakeClock
 ) -> None:
-    live, deleted, unbound, moved, damaged = (uuid.uuid4().hex for _ in range(5))
-    _live(db_uri, live, unbound, moved, damaged)
+    live, deleted, unbound, moved, damaged, vague = (uuid.uuid4().hex for _ in range(6))
+    _live(db_uri, live, unbound, moved, damaged, vague)
     for project, channel in (
         (live, "C0LIVE"),
         (deleted, "C0DELETED"),
         (unbound, "C0UNBOUND"),
         (moved, "C0MOVED"),
         (damaged, "C0DAMAGED"),
+        (vague, "C0VAGUE"),
     ):
         _link(store, project, uuid.uuid4().hex, channel)
     docs = SqlBetaFactoryDoc
@@ -355,23 +490,28 @@ def test_the_sweep_renews_held_claims_and_releases_those_whose_holder_is_gone(
             .values(payload={"v": 1, "channel_id": "C0ELSEWHERE"})
         )
     _damage(db_uri, damaged, BINDING)
+    # A binding that can be read but doesn't say which channel it names.
+    _damage(db_uri, vague, BINDING, {"v": 1})
     written = day_of(clock.now) + CLAIM_TTL_DAYS
 
     # The same day, a held claim's expiry is already current, so nothing is written for it.
     # The sweep also clears the deleted project's own rows: its binding and two counters.
     with _statements([store._engine]) as statements:
         assert _sweep(store) == 4 + 3
-    assert list(_claims(store)) == ["C0LIVE"] and _expiry(db_uri, "C0LIVE") == written
-    assert _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == 1
+    assert list(_claims(store)) == ["C0LIVE", "C0VAGUE"]
+    assert _expiry(db_uri, "C0LIVE") == written
+    assert _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == 2
     renewals = [s for s in statements if s.startswith("UPDATE beta_factory_docs SET expires_day")]
     assert renewals == []
 
-    # A day later it's renewed, and it's never released while its binding names it.
+    # A day later it's renewed, and it's never released while its binding names it. The
+    # claim whose binding doesn't say what it names is neither renewed nor released, so
+    # it expires.
     clock.now += 86_400
     assert _sweep(store) == 0
-    assert _expiry(db_uri, "C0LIVE") == written + 1
+    assert _expiry(db_uri, "C0LIVE") == written + 1 and _expiry(db_uri, "C0VAGUE") == written
     clock.now += (CLAIM_TTL_DAYS + 5) * 86_400
-    assert _sweep(store) == 0 and run_purge(store, holder="worker") == 0
+    assert _sweep(store) == 0 and run_purge(store, holder="worker") == 1
     assert list(_claims(store)) == ["C0LIVE"]
 
     # Without the sweep, a claim expires 30 days after its last renewal.
@@ -405,13 +545,21 @@ def test_the_sweep_walks_each_workspace_s_claims_in_pages_and_resumes(
         _link(store, kept, uuid.uuid4().hex, "C9KEPT")
 
     pages: list[tuple[int, str | None]] = []
-    sweep_claims = store.sweep_claims
+    steps: list[str] = []
+    sweep_claims, seek = store.sweep_claims, store.next_claim_workspace
 
     def recorded(claim_kind: str, after: str | None = None) -> Any:
         pages.append((beta_store.current_workspace_id(), after))
+        steps.append("page")
         return sweep_claims(claim_kind, after)
 
+    def sought(claim_kind: str, after: int | None = None) -> Any:
+        found = seek(claim_kind, after)
+        steps.append("seeks ran out" if found[0] is None and found[1] is not None else "seek")
+        return found
+
     monkeypatch.setattr(store, "sweep_claims", recorded)
+    monkeypatch.setattr(store, "next_claim_workspace", sought)
     elapsed = [0.0]
 
     def monotonic() -> float:
@@ -432,9 +580,12 @@ def test_the_sweep_walks_each_workspace_s_claims_in_pages_and_resumes(
             holder="worker",
             pacing=Pacing(budget_seconds=12, slow_batch_seconds=60),
             monotonic=monotonic,
-            sleep=lambda _seconds: None,
+            sleep=lambda _seconds: steps.append("pause"),
         )
     assert runs > 1
+    # A batch of seeks that finds no claims is paced like any other batch.
+    ran_out = [index for index, step in enumerate(steps) if step == "seeks ran out"]
+    assert ran_out and all(steps[index + 1] == "pause" for index in ran_out)
     assert [workspace for workspace, _ in pages] == [0, 0, 4, 9, 9]
     assert [after for _, after in pages] == [None, b"C0B".hex(), None, None, b"C9B".hex()]
     for workspace in channels:

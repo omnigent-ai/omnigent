@@ -5,7 +5,8 @@ names one channel. Each channel is claimed once per workspace by a ``slack_chann
 document that's written and deleted in the same transaction as its link. Deleting the
 project removes its links; the retention sweep then releases their claims, and until it
 does another project can take the channel over, since its holder is gone. Each change
-goes to the project's ``slack_audit`` stream.
+is then added to the project's ``slack_audit`` stream, which, like every beta event
+stream, can lose an entry.
 
 Only the project's owner can see, add or remove its links, or read their audit,
 because messages in a linked channel reach agents that run with the owner's
@@ -26,7 +27,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
     DAY_RANGE_MAX,
@@ -34,6 +34,7 @@ from omnigent.factory.beta.store import (
     BetaClaimTakenError,
     BetaStoreError,
     Event,
+    Page,
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
@@ -90,24 +91,36 @@ def _link_json(binding_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def list_links(store: SqlAlchemyBetaFactoryStore, project_id: str) -> list[dict[str, Any]]:
-    """The project's links, in id order. The kind's cap is smaller than a page, so one
-    page holds them all."""
-    page = store.list_docs(project_id, BINDING_KIND, limit=DOC_KINDS[BINDING_KIND].cap)
-    return [_link_json(doc.key, doc.payload) for doc in page.items]
+def list_links(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    *,
+    after: str | None = None,
+    limit: int = 50,
+) -> Page[dict[str, Any]]:
+    """One page of the project's links, in id order."""
+    page = store.list_docs(project_id, BINDING_KIND, after=after, limit=limit)
+    return Page([_link_json(doc.key, doc.payload) for doc in page.items], page.next_cursor)
 
 
 def _link_for(
     store: SqlAlchemyBetaFactoryStore, project_id: str, channel_id: str
 ) -> dict[str, Any] | None:
-    return next(
-        (link for link in list_links(store, project_id) if link["channel_id"] == channel_id),
-        None,
-    )
+    """The project's link to *channel_id*, looked for on every page of its links, which
+    the kind's cap bounds."""
+    after: str | None = None
+    while True:
+        page = list_links(store, project_id, after=after, limit=PAGE_MAX)
+        for found in page.items:
+            if found["channel_id"] == channel_id:
+                return found
+        after = page.next_cursor
+        if after is None:
+            return None
 
 
 def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **detail: Any) -> None:
-    """Add a link change to the project's audit stream.
+    """Add a link change to the project's audit stream, after the change has committed.
 
     Like every beta event, it can be lost: a refused or failed append is logged, and
     the change it records still stands.
@@ -209,10 +222,17 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         return request.app.state.factory.beta
 
     @router.get(base + "/links")
-    async def get_slack_links(request: Request, caller: BetaCaller = owner) -> dict[str, Any]:
-        """The Slack channels the project is linked to."""
-        links = await asyncio.to_thread(list_links, beta(request), caller.project.id)
-        return {"object": "list", "data": links}
+    async def get_slack_links(
+        request: Request,
+        caller: BetaCaller = owner,
+        after: str | None = Query(None, max_length=64),
+        limit: int = Query(50, ge=1, le=PAGE_MAX),
+    ) -> dict[str, Any]:
+        """One page of the Slack channels the project is linked to, in link id order."""
+        page = await asyncio.to_thread(
+            list_links, beta(request), caller.project.id, after=after, limit=limit
+        )
+        return {"object": "list", "data": page.items, "next_cursor": page.next_cursor}
 
     @router.post(base + "/links")
     async def link_slack_channel(

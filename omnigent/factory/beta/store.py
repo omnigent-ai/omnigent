@@ -53,6 +53,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.beta_factory_models import (
     BETA_FACTORY_DOC_KEY_MAX_BYTES,
+    BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
     SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
@@ -63,7 +64,12 @@ from omnigent.db.db_models import (
     SqlProject,
     current_workspace_id,
 )
-from omnigent.db.envelope import EnvelopeCipherUnavailableError, open_envelope
+from omnigent.db.envelope import (
+    DEFAULT_ENVELOPE_DOMAIN,
+    EnvelopeCipherUnavailableError,
+    open_envelope,
+    open_json_envelope_page,
+)
 from omnigent.db.keyset import keyset_after
 from omnigent.db.preference_rows import (
     insert_preference_row_if_missing,
@@ -509,28 +515,61 @@ def _readable(stored: bytes) -> dict[str, Any]:
         return {}
 
 
+def _open_page(workspace: int, stored: Sequence[bytes]) -> list[dict[str, Any] | None]:
+    """Open a page of *workspace*'s stored payloads with one cipher call.
+
+    :returns: Each payload in order, ``None`` for one that's damaged for good.
+    :raises EnvelopeCipherUnavailableError: When the page can't be opened now, so
+        nothing is known about any of it.
+    """
+    opened = open_json_envelope_page(
+        workspace,
+        stored,
+        max_stored_bytes=BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
+        domain=DEFAULT_ENVELOPE_DOMAIN,
+    )
+    return [
+        value if isinstance(value, dict) and type(value.get("v")) is int else None
+        for value in opened
+    ]
+
+
 #: The payload field of a claim that names the document holding it, next to its ``project_id``.
 CLAIM_HOLDER_KEY = "holder_key"
 #: A claim's ``project_id``: a project's id in bare hex.
 _PROJECT_ID = key_format(ID)
 
 
-def _holder(claim: dict[str, Any]) -> tuple[Any, Any]:
-    """The project and the document key a claim's payload names."""
-    return claim.get("project_id"), claim.get(CLAIM_HOLDER_KEY)
+def _claim_holder(pair: _Pair, claim: dict[str, Any]) -> tuple[str, str] | None:
+    """The project and document key *claim* names, or ``None`` when it can't be told.
 
-
-def _names_holder(pair: _Pair, claim: dict[str, Any]) -> tuple[str, str] | None:
-    """The project and document key *claim* names, or ``None`` when it names neither."""
-    project, key = _holder(claim)
+    A claim that's damaged, malformed or of a version this code doesn't know may
+    still be held. It's never taken over, renewed or released, only left to expire.
+    """
+    project, key = claim.get("project_id"), claim.get(CLAIM_HOLDER_KEY)
     if (
-        isinstance(project, str)
+        claim.get("v") == 1
+        and isinstance(project, str)
         and _PROJECT_ID.matches(project)
         and isinstance(key, str)
         and pair.holder.key.matches(key)
     ):
         return project, key
     return None
+
+
+def cipher_unavailable(error: BaseException) -> bool:
+    """Whether *error* means the cipher couldn't be reached, however the store wrapped it.
+
+    A failed read of a counter arrives as :class:`BetaUnreadableCounterError`, and a
+    failed encryption of a write as SQLAlchemy's ``StatementError``. Nothing was
+    changed, so the same call works once the cipher is back.
+    """
+    if isinstance(error, StatementError):
+        error = error.orig or error
+    if isinstance(error, BetaUnreadableCounterError):
+        error = error.__cause__ or error
+    return isinstance(error, EnvelopeCipherUnavailableError)
 
 
 def _log_skipped(error: Exception, project: str, row: str) -> None:
@@ -840,7 +879,8 @@ class SqlAlchemyBetaFactoryStore:
         payload names this project in bare hex (``project_id``) and this document
         (:data:`CLAIM_HOLDER_KEY`). A claim held for another document is taken over only
         once that holder is gone: its project no longer exists, or its document is
-        missing, damaged for good, or names another claim. A damaged claim is refused
+        missing, damaged for good, or names another claim. A claim that doesn't say who
+        holds it (damaged, malformed, or of a version this code doesn't know) is refused
         until it expires. When this document named a different claim before, that claim
         is released. The project's gate and write rate cover both writes.
 
@@ -870,19 +910,41 @@ class SqlAlchemyBetaFactoryStore:
         claim_pk = _doc_pk(workspace, WORKSPACE_SCOPE, pair.claim.code, raw_target)
 
         def write(session: Session) -> Claimed:
-            # Rows always lock in this order: the document, then its claim.
+            # Rows lock in the sweep's order, so the two can't deadlock: the document,
+            # the claim it asks for, the claim it named before, and only then counters.
             current = _locked_payload(session, holder_pk)
             held = _locked_payload(session, claim_pk)
             took_over = False
-            if held is not None and _holder(held) != (project, key):
-                if not held or self._holds(session, workspace, pair, held, target):
+            holder = None if held is None else _claim_holder(pair, held)
+            if held is not None and holder != (project, key):
+                if holder is None or self._holds(session, workspace, pair, holder, target):
                     raise BetaClaimTakenError(claim_kind)
                 took_over = True
-            self._upsert(session, workspace, WORKSPACE_SCOPE, pair.claim, raw_target, now, claim)
-            self._upsert(session, workspace, project, pair.holder, raw_key, now, payload)
             previous = (current or {}).get(pair.key_field)
             if previous != target:
                 self._release(session, workspace, (project, key), pair, previous, now)
+            # A lookup that found no row locked nothing, so another write may have added
+            # the row since. The insert then fails, and the replayed write sees that row.
+            self._upsert(
+                session,
+                workspace,
+                WORKSPACE_SCOPE,
+                pair.claim,
+                raw_target,
+                now,
+                claim,
+                exists=held is not None,
+            )
+            self._upsert(
+                session,
+                workspace,
+                project,
+                pair.holder,
+                raw_key,
+                now,
+                payload,
+                exists=current is not None,
+            )
             return Claimed(took_over)
 
         try:
@@ -1656,11 +1718,13 @@ class SqlAlchemyBetaFactoryStore:
 
         A claim whose holder still names it has its expiry renewed, at most once a day.
         A claim whose holder is gone is released: its project no longer exists, or its
-        document is missing, damaged for good, or names another claim. A damaged claim
-        is left to expire, and a claim or holder that can't be opened now is left as it
-        is. The page is read by primary key under row locks, skipping claims a write
-        holds, so each decision is about the claim as it is now. Not gated. Callers
-        hold the global sweep lease and run it in the claims' workspace.
+        document is missing, damaged for good, or names another claim. A claim is left
+        to expire when it doesn't say who holds it, or its holder's document doesn't say
+        what it names. The page's claims are opened with one cipher call and their
+        holders with another; when either can't be opened now, the whole page is left
+        as it is. The page is read by primary key under row locks, skipping claims a
+        write holds, so each decision is about the claim as it is now. Not gated.
+        Callers hold the global sweep lease and run it in the claims' workspace.
 
         :param after: The hex key the previous page's cursor returned.
         :returns: The claims released and scanned; ``cursor`` is ``[hex key]`` while the
@@ -1691,28 +1755,42 @@ class SqlAlchemyBetaFactoryStore:
 
         def write(session: Session) -> PurgeBatch:
             rows = list(session.execute(page))
-            named: dict[bytes, tuple[str, str] | None] = {}
-            for row in rows:
-                try:
-                    payload = _payload(row[1])
-                except EnvelopeCipherUnavailableError as error:
-                    _log_cipher_unavailable(error, WORKSPACE_SCOPE, f"{claim_kind} claims")
-                    break
-                except _UNREADABLE as error:
-                    _log_skipped(error, WORKSPACE_SCOPE, f"{claim_kind} claim")
-                    continue
-                named[row.doc_key] = _names_holder(pair, payload)
-            holders = {holder for holder in named.values() if holder is not None}
-            held = self._held_targets(session, workspace, pair, holders)
+            more = len(rows) == DELETE_BATCH
+            cursor = [rows[-1].doc_key.hex()] if more else None
+            try:
+                payloads = _open_page(workspace, [row[1] for row in rows])
+                named = {
+                    row.doc_key: holder
+                    for row, payload in zip(rows, payloads, strict=True)
+                    if (holder := _claim_holder(pair, payload or {})) is not None
+                }
+                held = self._held_targets(session, workspace, pair, set(named.values()))
+            except EnvelopeCipherUnavailableError as error:
+                # The walk still moves past a page it can't open: a workspace whose
+                # payloads stay closed must not hold up the others. The next walk
+                # checks these claims again, well inside their expiry.
+                _logger.warning(
+                    "Left a page of %s claims unchecked while the cipher is unavailable "
+                    "in workspace %d (%s)",
+                    claim_kind,
+                    workspace,
+                    type(error).__name__,
+                )
+                return PurgeBatch(0, len(rows), cursor)
+            if len(named) < len(rows):
+                _logger.warning(
+                    "Left %d %s claims that don't say who holds them to expire in workspace %d",
+                    len(rows) - len(named),
+                    claim_kind,
+                    workspace,
+                )
             renew, released = [], 0
             for row in rows:
-                if row.doc_key not in named:
+                holder = named.get(row.doc_key)
+                if holder is None or holder not in held:
+                    # It can't be told who holds the claim, or what its holder names.
                     continue
-                holder = named[row.doc_key]
-                if holder is not None and holder not in held:
-                    # Its holder can't be opened now.
-                    continue
-                target = None if holder is None else held[holder]
+                target = held[holder]
                 if target == row.doc_key.decode():
                     if row.expires_day != renewed:
                         renew.append(row.doc_key)
@@ -1729,8 +1807,7 @@ class SqlAlchemyBetaFactoryStore:
                 session.execute(
                     update(docs).where(*scope, docs.doc_key.in_(renew)).values(expires_day=renewed)
                 )
-            more = len(rows) == DELETE_BATCH
-            return PurgeBatch(released, len(rows), [rows[-1].doc_key.hex()] if more else None)
+            return PurgeBatch(released, len(rows), cursor)
 
         return self._write("sweep_claims", write)
 
@@ -1755,12 +1832,16 @@ class SqlAlchemyBetaFactoryStore:
         """The claim key each of *holders* (project, document key) names now.
 
         ``None`` means the holder is gone: its project no longer exists, or its document
-        is missing, damaged for good, or names no claim. A holder whose document can't
-        be opened now is left out, since nothing is known about it. Reads the projects
-        in one query and the documents in another, both by primary key.
+        is missing or damaged for good. A holder whose document can be read but names no
+        claim key is left out, since it can't be told what it holds. Reads the projects
+        in one query and the documents in another, both by primary key, and opens the
+        documents with one cipher call.
+
+        :raises EnvelopeCipherUnavailableError: When the documents can't be opened now.
         """
+        targets: dict[tuple[str, str], str | None] = dict.fromkeys(holders)
         if not holders:
-            return {}
+            return targets
         docs = SqlBetaFactoryDoc
         projects = {project for project, _ in holders}
         live = set(
@@ -1771,9 +1852,10 @@ class SqlAlchemyBetaFactoryStore:
             ).scalars()
         )
         wanted = [(project, key.encode()) for project, key in holders if project in live]
-        stored = {}
-        if wanted:
-            found = session.execute(
+        if not wanted:
+            return targets
+        found = list(
+            session.execute(
                 select(docs.project_id, docs.doc_key, _RAW_DOC_PAYLOAD)
                 .with_hint(docs, "FORCE INDEX (PRIMARY)", "mysql")
                 .where(
@@ -1782,35 +1864,28 @@ class SqlAlchemyBetaFactoryStore:
                     tuple_(docs.project_id, docs.doc_key).in_(wanted),
                 )
             )
-            stored = {(row.project_id, row.doc_key.decode()): row[2] for row in found}
-        targets: dict[tuple[str, str], str | None] = {}
-        for holder in holders:
-            if holder not in stored:
-                targets[holder] = None
+        )
+        payloads = _open_page(workspace, [row[2] for row in found])
+        for row, payload in zip(found, payloads, strict=True):
+            if payload is None:
                 continue
-            try:
-                target = _readable(stored[holder]).get(pair.key_field)
-            except EnvelopeCipherUnavailableError as error:
-                _log_cipher_unavailable(error, holder[0], "a claim's holder")
-                continue
-            targets[holder] = target if isinstance(target, str) else None
+            holder, target = (row.project_id, row.doc_key.decode()), payload.get(pair.key_field)
+            if isinstance(target, str) and pair.claim.key.matches(target):
+                targets[holder] = target
+            else:
+                del targets[holder]
         return targets
 
     def _holds(
-        self, session: Session, workspace: int, pair: _Pair, claim: dict[str, Any], target: str
+        self, session: Session, workspace: int, pair: _Pair, holder: tuple[str, str], target: str
     ) -> bool:
-        """Whether *claim*'s holder isn't known to be gone, so it keeps the claim *target*.
+        """Whether *holder* isn't known to be gone, so it keeps the claim *target*.
 
         :raises EnvelopeCipherUnavailableError: When the holder's document can't be
             opened now.
         """
-        holder = _names_holder(pair, claim)
-        if holder is None:
-            return False
         held = self._held_targets(session, workspace, pair, {holder})
-        if holder not in held:
-            raise EnvelopeCipherUnavailableError("a claim's holder can't be opened now")
-        return held[holder] == target
+        return holder not in held or held[holder] == target
 
     def _release(
         self,
@@ -1829,7 +1904,7 @@ class SqlAlchemyBetaFactoryStore:
             return
         pk = _doc_pk(workspace, WORKSPACE_SCOPE, pair.claim.code, target.encode())
         claim = _locked_payload(session, pk)
-        if claim is not None and _holder(claim) == holder:
+        if claim is not None and _claim_holder(pair, claim) == holder:
             session.execute(delete(SqlBetaFactoryDoc).where(*pk))
             self._count(session, workspace, WORKSPACE_SCOPE, pair.claim, -1, now)
 
@@ -1858,16 +1933,24 @@ class SqlAlchemyBetaFactoryStore:
         key: bytes,
         now: int,
         payload: dict[str, Any],
+        *,
+        exists: bool | None = None,
     ) -> None:
-        """Replace *key*'s document without reading its payload, counting a new key."""
+        """Replace *key*'s document without reading its payload, counting a new key.
+
+        :param exists: Whether the caller found the row when it locked it; ``None``
+            looks the row up here.
+        """
         pk = _doc_pk(workspace, project, spec.code, key)
-        found = session.execute(
-            select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
-        ).first()
+        if exists is None:
+            found = session.execute(
+                select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
+            ).first()
+            exists = found is not None
         _require_version(payload)
         expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
         values = {"payload": payload, "updated_at": now, "expires_day": expires}
-        if found is not None:
+        if exists:
             if spec.scope is Scope.USER:
                 self._count(session, workspace, project, spec, 0, now)
             session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))

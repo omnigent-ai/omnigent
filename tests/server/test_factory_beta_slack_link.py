@@ -3,60 +3,47 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.db import envelope
-from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import OmnigentError
 from omnigent.factory.beta import slack_link
+from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.db.test_envelope import _XorCipher
-from tests.factory._beta_helpers import _statements
-from tests.server.test_factory_beta import ALICE, BOB, beta_app
+from tests.factory._beta_helpers import _cipher_down, _statements
+from tests.server.test_factory_beta import ALICE, BOB
+from tests.server.test_factory_beta import make as beta_make
+
+make = beta_make
 
 CHANNEL = "C0FACTORY"
 BOB_HEADERS = {"X-Forwarded-Email": BOB}
 
 
-@pytest_asyncio.fixture
-async def server(
-    runtime_init: None, db_uri: str, tmp_path: Path
-) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient]]:
-    """A server for people, with Factory on; requests come from Alice unless told otherwise."""
-    app = beta_app(db_uri, tmp_path, "factory", people=True)
-    transport = httpx.ASGITransport(app=app)
-    headers = {"X-Forwarded-Email": ALICE}
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://test", headers=headers
-    ) as client:
-        yield app, client
-    app.state.factory.close()
+def _links(project: str) -> str:
+    return f"/v1/projects/{project}/slack/links"
 
 
-async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = True) -> str:
+async def _project(client: httpx.AsyncClient, db_uri: str) -> str:
+    """Another opted-in project of Alice's, next to the one the server was built with."""
     project = (await client.post("/v1/projects", json={"name": uuid.uuid4().hex})).json()["id"]
-    if opted_in:
-        settings = SqlAlchemyFactorySettingsStore(db_uri)
-        settings.update(project, actor_user_id=ALICE, changes={"enabled": True})
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    settings.update(project, actor_user_id=ALICE, changes={"enabled": True})
     return project
 
 
-async def _link(
-    client: httpx.AsyncClient, project: str, channel: str = CHANNEL, **headers: str
-) -> httpx.Response:
-    body = {"channel_id": channel}
-    return await client.post(f"/v1/projects/{project}/slack/links", json=body, headers=headers)
+async def _link(client: httpx.AsyncClient, project: str, channel: str = CHANNEL) -> httpx.Response:
+    return await client.post(_links(project), json={"channel_id": channel})
 
 
 def _claim(app: FastAPI, channel: str = CHANNEL) -> dict[str, Any] | None:
@@ -64,16 +51,29 @@ def _claim(app: FastAPI, channel: str = CHANNEL) -> dict[str, Any] | None:
     return None if doc is None else doc.payload
 
 
+def test_a_link_s_slack_ids_are_tidied_and_checked() -> None:
+    body = SlackLinkBody(channel_id=" c0factory ", team_id="t0team", channel_name="#ops")
+    assert slack_link._cleaned(body) == (CHANNEL, "T0TEAM", "ops")
+    assert slack_link._cleaned(SlackLinkBody(channel_id="G0PRIVATE")) == ("G0PRIVATE", None, None)
+    # A direct message's id, free text, and a team id that isn't one are refused.
+    for bad in (
+        {"channel_id": "D0DIRECT"},
+        {"channel_id": "ops chat"},
+        {"channel_id": CHANNEL, "team_id": "x"},
+    ):
+        with pytest.raises(OmnigentError):
+            slack_link._cleaned(SlackLinkBody(**bad))
+
+
 @pytest.mark.asyncio
 async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
-    server: tuple[FastAPI, httpx.AsyncClient], db_uri: str
+    make: Any, db_uri: str
 ) -> None:
-    app, client = server
-    project = await _project(client, db_uri)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
     entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
     assert entity is not None
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_MANAGE, actor=ALICE)
-    links = f"/v1/projects/{project}/slack/links"
+    links = _links(project)
     for method, path in (
         ("GET", links),
         ("POST", links),
@@ -96,29 +96,38 @@ async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
         "linked_by": ALICE,
         "linked_at": linked["linked_at"],
     }
-    # Linking the same channel again returns the link it has.
+    # Linking the same channel again returns the link it has, and an id that isn't a
+    # channel's is refused.
     assert (await _link(client, project)).json() == linked
-    assert (await client.get(links)).json() == {"object": "list", "data": [linked]}
+    assert (await _link(client, project, "D0DIRECT")).status_code == 400
+    assert (await client.get(links)).json() == {
+        "object": "list",
+        "data": [linked],
+        "next_cursor": None,
+    }
+
+    # The list is paged by link id.
+    second = (await _link(client, project, "C0SECOND")).json()
+    page = (await client.get(links, params={"limit": 1})).json()
+    rest = (await client.get(links, params={"limit": 1, "after": page["next_cursor"]})).json()
+    assert len(page["data"]) == len(rest["data"]) == 1 and rest["next_cursor"] is None
+    assert {link["id"] for link in page["data"] + rest["data"]} == {linked["id"], second["id"]}
+    # The page asked for doesn't change which links a repeated request finds.
+    assert (await _link(client, project, "C0SECOND")).json() == second
+
     assert (await client.delete(f"{links}/{linked['id']}")).json()["deleted"] is True
-    assert (await client.get(links)).json()["data"] == []
+    assert [link["id"] for link in (await client.get(links)).json()["data"]] == [second["id"]]
     assert (await client.delete(f"{links}/{linked['id']}")).status_code == 404
-    # A direct message's id, free text, and a team id that isn't one are refused.
-    for bad in (
-        {"channel_id": "D0DIRECT"},
-        {"channel_id": "ops chat"},
-        {"channel_id": CHANNEL, "team_id": "x"},
-    ):
-        assert (await client.post(links, json=bad)).status_code == 400
 
 
 @pytest.mark.asyncio
 async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
-    server: tuple[FastAPI, httpx.AsyncClient], db_uri: str
+    make: Any, db_uri: str
 ) -> None:
     """Each binding names its channel and each claim its binding, so every way a link
     ends frees the channel for another project."""
-    app, client = server
-    first, second = await _project(client, db_uri), await _project(client, db_uri)
+    app, client, first, _ = await make("factory", opted_in=True, people=True)
+    second = await _project(client, db_uri)
 
     async def linked(project: str) -> str:
         response = await _link(client, project)
@@ -137,37 +146,26 @@ async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
     assert refused.status_code == 409 and first not in refused.text
 
     # Unlinking frees the channel.
-    assert (await client.delete(f"/v1/projects/{first}/slack/links/{binding}")).is_success
+    assert (await client.delete(f"{_links(first)}/{binding}")).is_success
     assert _claim(app) is None
     binding = await linked(second)
-    assert (await client.delete(f"/v1/projects/{second}/slack/links/{binding}")).is_success
+    assert (await client.delete(f"{_links(second)}/{binding}")).is_success
 
     # So does deleting the project: its claim stays for the sweep to release, and
-    # another project takes the channel over meanwhile.
+    # another project takes the channel over meanwhile, which its audit says.
     await linked(first)
     assert (await client.delete(f"/v1/projects/{first}")).is_success
     claim = _claim(app)
     assert claim is not None and claim["project_id"] == first
-    await linked(second)
-
-
-@pytest.mark.asyncio
-async def test_a_channel_whose_project_is_gone_is_taken_over_and_audited(
-    server: tuple[FastAPI, httpx.AsyncClient], db_uri: str
-) -> None:
-    app, client = server
-    gone, taker = await _project(client, db_uri), await _project(client, db_uri)
-    assert (await _link(client, gone)).is_success
-    # Delete the project without its Factory cleanup, as happens when Factory is off for
-    # its owner at the time.
-    assert SqlAlchemyProjectStore(db_uri).delete(gone, user_id=ALICE)
-
-    taken = (await _link(client, taker)).json()["id"]
-    claim = _claim(app)
-    assert claim is not None and claim["project_id"] == taker
-
-    (event,) = (await client.get(f"/v1/projects/{taker}/slack/audit")).json()["data"]
-    assert {key: value for key, value in event.items() if key not in ("id", "created_at")} == {
+    taken = await linked(second)
+    audit = (await client.get(f"/v1/projects/{second}/slack/audit")).json()["data"]
+    assert [(event["action"], event["took_over"]) for event in audit] == [
+        ("linked", False),
+        ("unlinked", False),
+        ("linked", True),
+    ]
+    last = {key: value for key, value in audit[-1].items() if key not in ("id", "created_at")}
+    assert last == {
         "action": "linked",
         "actor": ALICE,
         "binding_id": taken,
@@ -177,41 +175,45 @@ async def test_a_channel_whose_project_is_gone_is_taken_over_and_audited(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("down", ["decrypt", "counter", "encrypt"])
 async def test_links_change_nothing_and_answer_503_while_the_cipher_is_unavailable(
-    server: tuple[FastAPI, httpx.AsyncClient], db_uri: str, monkeypatch: pytest.MonkeyPatch
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, down: str
 ) -> None:
-    app, client = server
+    """Whichever step meets the outage: reading a link, reading a counter, or writing."""
+    app, client, holder, _ = await make("factory", opted_in=True, people=True)
+    taker = await _project(client, db_uri)
+    # Encrypt only what's written from here on, so the outage is met in the link's own
+    # reads and writes and not while the request finds its project.
     cipher = _XorCipher()
-    monkeypatch.setattr(envelope, "_cipher", cipher)
-    holder, taker = await _project(client, db_uri), await _project(client, db_uri)
+    monkeypatch.setitem(envelope._ciphers, "default", cipher)
     binding = (await _link(client, holder)).json()["id"]
+    unlink = f"{_links(holder)}/{binding}"
 
-    def unavailable(_metadata: dict[str, str], _ciphertext: bytes) -> bytes:
-        raise EnvelopeCipherUnavailableError("the key service is down")
-
+    requests = [("POST", _links(taker), {"channel_id": "C0OTHER"}), ("DELETE", unlink, None)]
+    if down == "decrypt":
+        # Only a failed decrypt stops the lookup of who holds the channel.
+        requests.append(("POST", _links(taker), {"channel_id": CHANNEL}))
     with monkeypatch.context() as patch:
-        patch.setattr(cipher, "decrypt", unavailable)
+        _cipher_down(patch, cipher, down)
         responses = [
-            await _link(client, taker),
-            await client.delete(f"/v1/projects/{holder}/slack/links/{binding}"),
+            await client.request(method, path, json=body) for method, path, body in requests
         ]
-    assert [response.status_code for response in responses] == [503, 503]
+    assert [response.status_code for response in responses] == [503] * len(requests)
     assert all(response.json()["error"]["code"] == "unavailable" for response in responses)
     claim = _claim(app)
     assert claim is not None and claim["project_id"] == holder
+    assert _claim(app, "C0OTHER") is None
+    assert (await client.get(_links(taker))).json()["data"] == []
     # The same unlink works once the cipher is back.
-    assert (await client.delete(f"/v1/projects/{holder}/slack/links/{binding}")).is_success
+    assert (await client.delete(unlink)).is_success
     assert _claim(app) is None
 
 
 @pytest.mark.asyncio
-async def test_link_changes_are_audited_oldest_first(
-    server: tuple[FastAPI, httpx.AsyncClient], db_uri: str
-) -> None:
-    _, client = server
-    project = await _project(client, db_uri)
+async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
+    _, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()["id"]
-    await client.delete(f"/v1/projects/{project}/slack/links/{binding}")
+    await client.delete(f"{_links(project)}/{binding}")
     url = f"/v1/projects/{project}/slack/audit"
     pages = [(await client.get(url, params={"limit": 1})).json()]
     pages.append((await client.get(url, params={"after": pages[0]["next_cursor"]})).json())
@@ -229,24 +231,16 @@ async def test_link_changes_are_audited_oldest_first(
     ("features", "opted_in"), [("", True), ("factory", False)], ids=["flag-off", "not-opted-in"]
 )
 async def test_gated_off_link_routes_run_no_beta_statement(
-    runtime_init: None, db_uri: str, tmp_path: Path, features: str, opted_in: bool
+    make: Any, db_uri: str, features: str, opted_in: bool
 ) -> None:
-    app = beta_app(db_uri, tmp_path, features, people=True)
-    transport = httpx.ASGITransport(app=app)
-    headers = {"X-Forwarded-Email": ALICE}
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://test", headers=headers
-    ) as client:
-        project = await _project(client, db_uri, opted_in=opted_in)
-        links = f"/v1/projects/{project}/slack/links"
-        with _statements([get_or_create_engine(db_uri)]) as statements:
-            responses = [
-                await _link(client, project),
-                await client.get(links),
-                await client.delete(f"{links}/{uuid.uuid4().hex}"),
-                await client.get(f"/v1/projects/{project}/slack/audit"),
-            ]
+    app, client, project, _ = await make(features, opted_in=opted_in, people=True)
+    with _statements([get_or_create_engine(db_uri)]) as statements:
+        responses = [
+            await _link(client, project),
+            await client.get(_links(project)),
+            await client.delete(f"{_links(project)}/{uuid.uuid4().hex}"),
+            await client.get(f"/v1/projects/{project}/slack/audit"),
+        ]
     assert [response.status_code for response in responses] == [404] * 4
     assert not any("beta_factory_" in statement for statement in statements)
     assert "beta" not in app.state.factory._stores
-    app.state.factory.close()

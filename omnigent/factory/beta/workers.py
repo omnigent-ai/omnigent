@@ -91,6 +91,10 @@ class _Run:
         self.stopped = self.stopped or self._monotonic() >= self._deadline
         return self.stopped
 
+    def pause(self) -> None:
+        """Wait the pacing interval before more work."""
+        self._sleep(self._pacing.pause_seconds)
+
     def slow(self, started: float) -> bool:
         """Stop the run if a batch or discovery page took too long."""
         if self._monotonic() - started > self._pacing.slow_batch_seconds:
@@ -295,6 +299,7 @@ def _sweep_claims(
                     state["claims_after"] = [name, workspace, None]
                     if run.renew(state) is None:
                         return
+                    run.pause()
                     continue
             if workspace is None:
                 break
