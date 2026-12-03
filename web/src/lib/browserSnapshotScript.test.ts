@@ -4,11 +4,12 @@ import { buildBrowserActionScript } from "../../electron/src/browserActionScript
 
 beforeAll(() => {
   // jsdom lays nothing out: every element gets a box, as rendered ones have, except a
-  // display: contents or zero-width one, which has none (a 0x0 rect, as in a browser). A
-  // test places one with data-x / data-y (viewport coordinates).
+  // display: contents, zero-width or zero-height one, which has none (a 0x0 rect, as in a
+  // browser). A test places one with data-x / data-y (viewport coordinates).
   Element.prototype.getBoundingClientRect = function box(this: Element) {
     const style = getComputedStyle(this);
-    const size = style.display === "contents" || style.width === "0px" ? 0 : 10;
+    const size =
+      style.display === "contents" || style.width === "0px" || style.height === "0px" ? 0 : 10;
     const x = Number(this.getAttribute("data-x") ?? 0);
     const y = Number(this.getAttribute("data-y") ?? 0);
     return {
@@ -103,16 +104,16 @@ describe("the page snapshot", () => {
     const ref = tree.match(/"us-west-2".*\[ref=(\d+)\]/)?.[1];
     const refs = (window as unknown as { __omni_refs__: Map<number, WeakRef<Element>> })
       .__omni_refs__;
-    expect(refs.get(Number(ref))?.deref()?.closest('[title="us-west-2"]')).not.toBeNull();
+    expect(refs.get(Number(ref))?.deref()).toBe(document.querySelector('[title="us-west-2"]'));
   });
 
   it("walks into a box with no size that lets what it holds show, as a popup's portal does", () => {
     // antd mounts its menu, absolutely placed, in a div of no height under body.
     const row = (region: string) =>
-      `<div class="ant-select-item ant-select-item-option" title="${region}">` +
+      `<div class="ant-select-item ant-select-item-option" title="${region}" style="cursor: pointer">` +
       `<div class="ant-select-item-option-content">${region}</div></div>`;
     document.body.innerHTML =
-      '<div style="width: 0"><div class="ant-select-dropdown"><div>' +
+      '<div style="height: 0"><div class="ant-select-dropdown"><div>' +
       '<div role="listbox" style="height: 0; width: 0; overflow: hidden">' +
       '<div aria-label="us-east-1" role="option"></div><div aria-label="us-west-2" role="option"></div></div>' +
       `<div class="ant-select-dropdown-list">${row("us-east-1")}${row("us-west-2")}</div>` +
@@ -121,6 +122,26 @@ describe("the page snapshot", () => {
     expect(snapshot()).toBe(
       ['- option "us-east-1" [ref=1]', '- option "us-west-2" [ref=2]'].join("\n"),
     );
+  });
+
+  it("lists a grouped menu's choices, but not its groups' headings", () => {
+    // The copy holds only the options around the active one; the rest show as clickable.
+    document.body.innerHTML =
+      '<div><div role="listbox" style="height: 0; overflow: hidden">' +
+      '<div role="presentation"></div><div role="option" aria-label="Red"></div></div>' +
+      '<div title="Warm" style="cursor: default">Warm</div>' +
+      '<div title="Red">Red</div>' +
+      '<div title="Cool" style="cursor: default">Cool</div>' +
+      '<div title="Blue" style="cursor: pointer">Blue</div></div>';
+    expect(snapshot()).toBe(['- option "Red" [ref=1]', '- option "Blue" [ref=2]'].join("\n"));
+  });
+
+  it("keeps the role and ref of a control with no size that shows what it holds", () => {
+    document.body.innerHTML =
+      '<a href="/orders" style="height: 0"><span>Orders</span></a>' +
+      '<button style="height: 0"> </button>' +
+      '<button style="height: 0; overflow: hidden">Clipped</button>';
+    expect(snapshot()).toBe('- link "Orders" [ref=1]');
   });
 
   it("doesn't list a menu's choices twice when its shown rows have option roles too", () => {
