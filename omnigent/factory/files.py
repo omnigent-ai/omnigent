@@ -30,6 +30,7 @@ from omnigent.db.db_models import MAX_STORED_VALUE_BYTES
 from omnigent.entities import StoredFile
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.file_folders import FOLDER_KEY, folder_path, register_folder
 from omnigent.factory.instructions import fenced_data
 from omnigent.factory.ticket_store import (
     EVENT_PAGE_MAX,
@@ -179,6 +180,7 @@ def file_view(project_id: str, stored: StoredFile) -> dict[str, Any]:
         "ticket_id": fields.get("ticket_id"),
         "user_id": fields.get("user_id"),
         "session_id": fields.get("session_id"),
+        "folder": fields.get(FOLDER_KEY, ""),
         "created_at": stored.created_at,
         "url": content_path(project_id, stored.id),
     }
@@ -233,12 +235,14 @@ def save_file(
     title: str | None = None,
     description: str | None = None,
     ticket_id: str | None = None,
+    folder: str | None = None,
 ) -> dict[str, Any]:
     """Save a file to the project and, with *ticket_id*, attach it to that ticket.
 
     Every ticket output is written here. An agent's file is an ``artifact`` and a
-    person's an ``upload``. The caller checks the upload's size against
-    :func:`upload_type`'s limit before reading it.
+    person's an ``upload``. With *folder* it goes in that folder, which is registered.
+    The caller checks the upload's size against :func:`upload_type`'s limit before
+    reading it.
     """
     # TODO: Pass the filename, title and description through the secret scan that
     # comments get, redact_log_text_with_hits() in omnigent/process_logging.py, once
@@ -256,6 +260,7 @@ def save_file(
         "description": _optional_text(description, "description", DESCRIPTION_MAX_CHARS),
         "user_id": caller.user_id,
         "session_id": caller.source_session_id,
+        FOLDER_KEY: (folder_path(folder) or None) if folder is not None else None,
     }
     if ticket_id is not None:
         ticket = factory.tickets.get_ticket(caller.project.id, ticket_id)
@@ -288,7 +293,20 @@ def save_file(
         except Exception:
             _logger.warning("Couldn't remove a Factory file that failed to save", exc_info=True)
         raise
+    if FOLDER_KEY in fields:
+        _register_saved_folder(factory, caller, fields[FOLDER_KEY])
     return view
+
+
+def _register_saved_folder(factory: FactoryRuntime, caller: FactoryCaller, path: str) -> None:
+    """Register the folder a file was just saved or moved into.
+
+    The file already names its folder, so a failure is logged rather than undoing it.
+    """
+    try:
+        register_folder(factory, caller, path)
+    except Exception:
+        _logger.warning("Couldn't register a Factory project folder", exc_info=True)
 
 
 def save_text(
@@ -300,7 +318,8 @@ def save_text(
 ) -> dict[str, Any]:
     """Save *text* as a file named *filename*, which must name a text type such as ``.md``.
 
-    :param fields: ``title``, ``description`` and ``ticket_id``, as :func:`save_file` takes.
+    :param fields: ``title``, ``description``, ``ticket_id`` and ``folder``, as
+        :func:`save_file` takes.
     """
     content_type, _limit = upload_type(filename, None)
     if not _is_text_like_attachment(content_type, filename):
@@ -314,16 +333,19 @@ def list_files(
     *,
     kind: str | None = None,
     since: int | None = None,
+    folder: str | None = None,
     after: str | None = None,
     limit: int = FILE_PAGE_DEFAULT,
 ) -> dict[str, Any]:
     """One page of the project's files, newest first.
 
-    *kind* and *since* (epoch seconds) are applied to the page the scope's index
-    returns, so a page may hold fewer files than *limit* while ``next_cursor`` goes on.
+    *kind*, *since* (epoch seconds) and *folder* (``""`` is the top level, not its
+    subfolders) are applied to the page the scope's index returns, so a page may hold
+    fewer files than *limit* while ``next_cursor`` goes on.
     """
     require_level(caller, LEVEL_READ)
     file_store, _artifacts = _stores(factory)
+    in_folder = folder_path(folder) if folder is not None else None
     cursor = parse_id(after) if after else None
     if after and cursor is None:
         raise _invalid("malformed cursor")
@@ -341,7 +363,7 @@ def list_files(
             more = False
             break
         view = file_view(caller.project.id, stored)
-        if kind is None or view["kind"] == kind:
+        if (kind is None or view["kind"] == kind) and in_folder in (None, view["folder"]):
             data.append(view)
     return {"data": data, "next_cursor": page.last_id if more else None}
 
@@ -422,6 +444,45 @@ def is_text(stored: StoredFile) -> bool:
     return _is_text_like_attachment(stored.content_type or "", stored.filename)
 
 
+def _require_agent_artifact(caller: FactoryCaller, stored: StoredFile, action: str) -> None:
+    if caller.source_session_id is not None and _fields(stored).get("kind") != "artifact":
+        raise OmnigentError(
+            f"An agent can {action} only files that agents saved", code=ErrorCode.FORBIDDEN
+        )
+
+
+def move_file(
+    factory: FactoryRuntime, caller: FactoryCaller, file_id: str, folder: str
+) -> dict[str, Any]:
+    """Move a project file into *folder*, ``""`` for the top level (Editor).
+
+    Only the file's folder changes, under its row's lock, and only while it's one of the
+    project's current files. The folder is registered once the file has moved.
+
+    :raises OmnigentError: ``FORBIDDEN`` for an agent moving a file a person uploaded.
+    """
+    require_level(caller, LEVEL_EDIT)
+    file_store, _artifacts = _stores(factory)
+    stored = _scoped_file(factory, caller.project.id, file_id)
+    _require_agent_artifact(caller, stored, "move")
+    path = folder_path(folder)
+    try:
+        moved = file_store.merge_source_metadata(
+            stored.id,
+            files_scope(caller.project.id),
+            _METADATA_KEY,
+            {FOLDER_KEY: path or None},
+            max_bytes=MAX_STORED_VALUE_BYTES,
+        )
+    except ValueError as exc:
+        raise _invalid(str(exc)) from exc
+    if moved is None:
+        raise _file_not_found()
+    if path:
+        _register_saved_folder(factory, caller, path)
+    return file_view(caller.project.id, moved)
+
+
 def delete_file(factory: FactoryRuntime, caller: FactoryCaller, file_id: str) -> None:
     """Delete a project file. Its ticket's ``output`` event stays, as activity does.
 
@@ -429,10 +490,7 @@ def delete_file(factory: FactoryRuntime, caller: FactoryCaller, file_id: str) ->
     """
     require_level(caller, LEVEL_EDIT)
     stored = _scoped_file(factory, caller.project.id, file_id)
-    if caller.source_session_id is not None and _fields(stored).get("kind") != "artifact":
-        raise OmnigentError(
-            "An agent can delete only files that agents saved", code=ErrorCode.FORBIDDEN
-        )
+    _require_agent_artifact(caller, stored, "delete")
     if not _remove(*_stores(factory), stored):
         raise _file_not_found()
 

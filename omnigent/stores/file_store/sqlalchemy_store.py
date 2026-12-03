@@ -269,6 +269,35 @@ class SqlAlchemyFileStore(FileStore):
                 has_more=has_more,
             )
 
+    def merge_source_metadata(
+        self,
+        file_id: str,
+        session_id: str,
+        key: str,
+        changes: dict[str, Any],
+        *,
+        max_bytes: int,
+    ) -> StoredFile | None:
+        """Merge *changes* into a session file's metadata dict. See base class for contract."""
+
+        def write(session: Session) -> StoredFile | None:
+            with query_name_scope("omnigent.file_store.lock_file_by_id"):
+                row = session.get(SqlFile, (current_workspace_id(), file_id), with_for_update=True)
+            if row is None or row.session_id != normalize_uuid(session_id):
+                return None
+            metadata = json.loads(row.source_metadata) if row.source_metadata else {}
+            nested = metadata.get(key)
+            merged = dict(nested) if isinstance(nested, dict) else {}
+            merged.update(changes)
+            metadata[key] = {name: value for name, value in merged.items() if value is not None}
+            encoded = json.dumps(metadata)
+            if len(encoded.encode("utf-8")) > max_bytes:
+                raise ValueError("The file's metadata is too large to store")
+            row.source_metadata = encoded
+            return _to_entity(row)
+
+        return run_write_transaction(self._session_immediate, "merge_file_metadata", write)
+
     def delete(
         self,
         file_id: str,

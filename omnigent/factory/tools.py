@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import files, identities, tickets
+from omnigent.factory import file_comments, file_folders, files, identities, tickets
 from omnigent.factory.access import FactoryCaller, not_found
 from omnigent.factory.identity_routes import (
     REDACT_OWNER_SETTINGS_DESCRIPTION,
@@ -174,6 +174,11 @@ class _ArtifactSave(_Arguments):
         max_length=_ID_MAX_CHARS,
         description="A ticket to attach it to, as one of the ticket's outputs.",
     )
+    folder: str | None = Field(
+        default=None,
+        max_length=file_folders.FOLDER_PATH_MAX_CHARS,
+        description='A folder to keep it in, such as "design/research"; omit for the top level.',
+    )
 
 
 class _ArtifactList(_Arguments):
@@ -189,6 +194,11 @@ class _ArtifactList(_Arguments):
     since: int | None = Field(
         default=None, ge=0, description="Keep files saved at or after this time, in Unix seconds."
     )
+    folder: str | None = Field(
+        default=None,
+        max_length=file_folders.FOLDER_PATH_MAX_CHARS,
+        description='Keep the project\'s files directly in this folder; "" is the top level.',
+    )
     after: str | None = Field(default=None, max_length=_CURSOR_MAX_CHARS)
     limit: int = Field(default=files.ATTACHMENT_PAGE_DEFAULT, ge=1, le=files.FILE_PAGE_MAX)
 
@@ -197,6 +207,29 @@ class _FileView(_Arguments):
     file_id: str = Id
     offset: int = Field(
         default=0, ge=0, description="The character to start from, to read on in a long file."
+    )
+
+
+class _FileComments(_Arguments):
+    action: Literal["list", "reply", "resolve", "reopen"] = Field(
+        description="list reads a page of the file's comments; reply answers one on the same "
+        "text; resolve marks one addressed; reopen marks it open again."
+    )
+    file_id: str = Id
+    comment_id: str | None = Field(
+        default=None, max_length=_ID_MAX_CHARS, description="The comment, except for list."
+    )
+    body: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=file_comments.COMMENT_MAX_CHARS,
+        description="Your reply, for reply.",
+    )
+    after: str | None = Field(default=None, max_length=_CURSOR_MAX_CHARS)
+    limit: int = Field(
+        default=file_comments.COMMENT_PAGE_DEFAULT,
+        ge=1,
+        le=file_comments.MAX_COMMENT_PAGE_SIZE,
     )
 
 
@@ -323,15 +356,24 @@ async def _artifact_save(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         title=arguments.title,
         description=arguments.description,
         ticket_id=arguments.ticket_id,
+        folder=arguments.folder,
     )
-    return {key: saved[key] for key in ("id", "filename", "content_type", "bytes", "ticket_id")}
+    kept = ("id", "filename", "content_type", "bytes", "ticket_id", "folder")
+    return {key: saved[key] for key in kept}
 
 
 async def _artifact_list(call: _Call, arguments: BaseModel) -> _ToolText:
     assert isinstance(arguments, _ArtifactList)
     filters = arguments.model_dump(include={"kind", "since", "after", "limit"})
     if arguments.ticket_id is None:
-        page = await asyncio.to_thread(files.list_files, call.factory, call.caller, **filters)
+        page = await asyncio.to_thread(
+            files.list_files, call.factory, call.caller, folder=arguments.folder, **filters
+        )
+    elif arguments.folder is not None:
+        raise OmnigentError(
+            "folder filters the project's files, not a ticket's attachments",
+            code=ErrorCode.INVALID_INPUT,
+        )
     else:
         page = await asyncio.to_thread(
             files.list_attachments, call.factory, call.caller, arguments.ticket_id, **filters
@@ -355,6 +397,40 @@ async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText:
     found["offset"] = arguments.offset
     found["next_offset"] = end if end < len(text) else None
     return _ToolText(files.fenced(found, text[arguments.offset : end]))
+
+
+async def _file_comments(call: _Call, arguments: BaseModel) -> _ToolText:
+    assert isinstance(arguments, _FileComments)
+    factory, caller, file_id = call.factory, call.caller, arguments.file_id
+    if arguments.action == "list":
+        page = await asyncio.to_thread(
+            file_comments.list_comments,
+            factory,
+            caller,
+            file_id,
+            after=arguments.after,
+            limit=arguments.limit,
+        )
+        return _ToolText(files.fenced(page))
+    if arguments.comment_id is None:
+        raise OmnigentError(f"{arguments.action} needs comment_id", code=ErrorCode.INVALID_INPUT)
+    if arguments.action == "reply":
+        if arguments.body is None:
+            raise OmnigentError("reply needs body", code=ErrorCode.INVALID_INPUT)
+        comment = await asyncio.to_thread(
+            file_comments.reply, factory, caller, file_id, arguments.comment_id, arguments.body
+        )
+    else:
+        status = "addressed" if arguments.action == "resolve" else "draft"
+        comment = await asyncio.to_thread(
+            file_comments.update_comment,
+            factory,
+            caller,
+            file_id,
+            arguments.comment_id,
+            status=status,
+        )
+    return _ToolText(files.fenced(comment))
 
 
 TOOLS: tuple[_Tool, ...] = (
@@ -494,16 +570,17 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "artifact_save",
         "Save a text file you wrote, such as a plan, report or log, to the project's files "
-        "(Editor). With ticket_id it's also attached to that ticket as an output. Text files "
-        f"up to {MAX_TEXT_UPLOAD_BYTES // (1024 * 1024)} MB; returns the file's id." + _SCOPE,
+        "(Editor). With ticket_id it's also attached to that ticket as an output, and with "
+        "folder it's kept in that folder. Text files up to "
+        f"{MAX_TEXT_UPLOAD_BYTES // (1024 * 1024)} MB; returns the file's id." + _SCOPE,
         _ArtifactSave,
         _artifact_save,
     ),
     _Tool(
         "artifact_list",
         "List the project's files, newest first, or with ticket_id that ticket's attachments. "
-        "kind and since filter one bounded page, so a page can hold few files while "
-        "next_cursor goes on." + _SCOPE,
+        "Each file shows its folder. kind, since and folder filter one bounded page, so a "
+        "page can hold few files while next_cursor goes on." + _SCOPE,
         _ArtifactList,
         _artifact_list,
     ),
@@ -514,6 +591,16 @@ TOOLS: tuple[_Tool, ...] = (
         "without their content." + _SCOPE,
         _FileView,
         _file_view,
+    ),
+    _Tool(
+        "file_comments",
+        "Read and answer people's review comments on a project file. list returns a page of "
+        "the file's comments, each with its author, the text it's anchored to, its body and "
+        "status (draft is open); follow next_cursor even past an empty page. reply answers "
+        "one on the same text (Editor), signed as your identity; resolve and reopen change "
+        "its status (Editor). You can't rewrite or delete a comment." + _SCOPE,
+        _FileComments,
+        _file_comments,
     ),
 )
 _BY_NAME = {tool.name: tool for tool in TOOLS}

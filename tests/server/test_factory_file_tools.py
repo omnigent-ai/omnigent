@@ -9,9 +9,13 @@ from typing import Any
 import pytest
 
 from omnigent.factory import files
+from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.tools import FILE_VIEW_MAX_CHARS
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
     _agent_in,
@@ -19,7 +23,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     client_for,  # noqa: F401
 )
 from tests.server.routes.test_factory_routes import BOB, _share
-from tests.server.test_factory_tools import _as, _call, _rpc, _with_tools
+from tests.server.test_factory_tools import _as, _call, _rpc, _session_of, _with_tools
 
 pytestmark = pytest.mark.asyncio
 
@@ -167,3 +171,94 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
     assert not failed and '"text": null' in _fenced(viewed), viewed
     assert saved["id"] in read_keys
     assert image.json()["id"] not in read_keys
+
+
+async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    client._transport.app.state.factory.comment_store = SqlAlchemyCommentStore(db_uri)
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    # The agent works as the Reviewer identity, as an identity session does.
+    session_id = _session_of(agent)[0]
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id}
+    )
+    SqlAlchemyProjectIdentityStore(db_uri).set_active_session(project_id, identity_id, session_id)
+    failed, saved = await _call(
+        client, agent, "artifact_save", filename="plan.md", content="Plan", folder="plans/q1"
+    )
+    assert not failed and saved["folder"] == "plans/q1", saved
+    failed, listed = await _call(
+        client, agent, "artifact_list", parse_json=False, folder="plans/q1"
+    )
+    assert not failed and f'"id": "{saved["id"]}"' in _fenced(listed), listed
+    failed, top = await _call(client, agent, "artifact_list", parse_json=False, folder="")
+    assert not failed and saved["id"] not in top, top
+    failed, refused = await _call(
+        client, agent, "artifact_list", ticket_id="0" * 32, folder="plans"
+    )
+    assert failed and "not a ticket's attachments" in refused, refused
+
+    comments = f"/v1/projects/{project_id}/files/{saved['id']}/comments"
+    asked = await client.post(
+        comments,
+        json={"body": "Cut scope?", "start_index": 0, "end_index": 4, "anchor_content": "Plan"},
+        headers=HEADERS,
+    )
+    assert asked.status_code == 201, asked.text
+    question = asked.json()
+    failed, page = await _call(
+        client, agent, "file_comments", parse_json=False, action="list", file_id=saved["id"]
+    )
+    assert not failed and '"body": "Cut scope?"' in _fenced(page), page
+    failed, answer = await _call(
+        client,
+        agent,
+        "file_comments",
+        parse_json=False,
+        action="reply",
+        file_id=saved["id"],
+        comment_id=question["id"],
+        body="Cut the import step.",
+    )
+    assert not failed, answer
+    reply = json.loads(_fenced(answer))
+    assert reply["created_by"] == "Reviewer (agent)"
+    assert (reply["start_index"], reply["anchor_content"]) == (0, "Plan")
+    for action, status in (("resolve", "addressed"), ("reopen", "draft")):
+        failed, changed = await _call(
+            client,
+            agent,
+            "file_comments",
+            parse_json=False,
+            action=action,
+            file_id=saved["id"],
+            comment_id=question["id"],
+        )
+        assert not failed and json.loads(_fenced(changed))["status"] == status, changed
+    failed, missing = await _call(
+        client, agent, "file_comments", action="resolve", file_id=saved["id"]
+    )
+    assert failed and "needs comment_id" in missing, missing
+
+    # A Viewer's agent reads comments but doesn't answer them.
+    _as(db_uri, agent, BOB)
+    _share(db_uri, project_id, LEVEL_READ)
+    failed, page = await _call(
+        client, agent, "file_comments", parse_json=False, action="list", file_id=saved["id"]
+    )
+    assert not failed, page
+    failed, refused = await _call(
+        client,
+        agent,
+        "file_comments",
+        action="reply",
+        file_id=saved["id"],
+        comment_id=question["id"],
+        body="+1",
+    )
+    assert failed and "Editor" in refused, refused
