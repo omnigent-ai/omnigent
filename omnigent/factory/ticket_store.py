@@ -1445,7 +1445,7 @@ class SqlAlchemyProjectTicketStore:
             return count_project_tickets(session, project_id, limit=limit)
 
     def delete_project_ticket_batch(self, project_id: str) -> dict[str, int]:
-        """Remove at most 5,000 rows, including activity, without decrypting them."""
+        """Remove at most :data:`DELETE_BATCH` rows, including activity, without decryption."""
 
         def write(session: Session) -> dict[str, int]:
             if _lock_project(session, project_id) is None:
@@ -1461,7 +1461,7 @@ class SqlAlchemyProjectTicketStore:
                     .with_for_update()
                 )
             )
-            budget = 5_000
+            budget = DELETE_BATCH
             deleted = 0
             for ticket_id in ids:
                 key = (current_workspace_id(), project_id, ticket_id)
@@ -1476,7 +1476,7 @@ class SqlAlchemyProjectTicketStore:
                 deleted += 1
             return {
                 "deleted": deleted,
-                "removed_rows": 5_000 - budget,
+                "removed_rows": DELETE_BATCH - budget,
                 "remaining": count_project_tickets(session, project_id),
             }
 

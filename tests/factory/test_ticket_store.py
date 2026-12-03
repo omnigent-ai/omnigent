@@ -1333,8 +1333,13 @@ def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
         store.list_tickets(project)
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
 def test_project_cleanup_bounds_rows_and_keeps_other_workspaces(
-    store: SqlAlchemyProjectTicketStore, project: str, db_uri: str
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupted: bool,
 ) -> None:
     SqlAlchemyProjectStore(db_uri).create(project, "Cleanup", PERSON.user_id)
     ticket = _create(store, project, "Large history")
@@ -1353,7 +1358,7 @@ def test_project_cleanup_bounds_rows_and_keeps_other_workspaces(
                     "created_at": 0,
                     "notification_state": 0,
                 }
-                for index in range(5000)
+                for index in range(400)
             ],
         )
     store.link_session(project, ticket.id, uuid.uuid4().hex)
@@ -1361,9 +1366,28 @@ def test_project_cleanup_bounds_rows_and_keeps_other_workspaces(
         SqlAlchemyProjectStore(db_uri).create(project, "Other workspace", PERSON.user_id)
         _create(store, project, "Retained")
     first = store.delete_project_ticket_batch(project)
-    assert first == {"deleted": 0, "removed_rows": 5000, "remaining": 1}
+    assert first == {"deleted": 0, "removed_rows": 200, "remaining": 1}
+    if interrupted:
+        events = _pages(lambda after: store.list_events(project, ticket.id, after=after))
+        links = store.ticket_sessions(project, ticket.id)
+        delete_children = ticket_store._delete_child_batch
+
+        def delete_then_fail(*args: Any, **kwargs: Any) -> int:
+            assert delete_children(*args, **kwargs) == 200
+            raise RuntimeError("interrupted during the second batch")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ticket_store, "_delete_child_batch", delete_then_fail)
+            with pytest.raises(RuntimeError, match="interrupted"):
+                store.delete_project_ticket_batch(project)
+        assert store.get_ticket(project, ticket.id) is not None
+        assert _pages(lambda after: store.list_events(project, ticket.id, after=after)) == events
+        assert store.ticket_sessions(project, ticket.id) == links
     second = store.delete_project_ticket_batch(project)
-    assert second == {"deleted": 1, "removed_rows": 3, "remaining": 0}
+    assert second == {"deleted": 0, "removed_rows": 200, "remaining": 1}
+    assert store.get_ticket(project, ticket.id) is not None
+    third = store.delete_project_ticket_batch(project)
+    assert third == {"deleted": 1, "removed_rows": 3, "remaining": 0}
     assert store.list_events(project, ticket.id).items == []
     assert store.ticket_sessions(project, ticket.id).items == []
     assert store.delete_project_ticket_batch(project) == {
