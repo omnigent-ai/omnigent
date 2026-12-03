@@ -8,7 +8,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("limits automatic loads, allows manual loads, and resets on a scope change", async () => {
+function stubIntersectionObserver() {
   let intersect: () => void = () => {};
   vi.stubGlobal(
     "IntersectionObserver",
@@ -24,6 +24,11 @@ it("limits automatic loads, allows manual loads, and resets on a scope change", 
       disconnect() {}
     },
   );
+  return () => intersect();
+}
+
+it("limits automatic loads, allows manual loads, and resets on a scope change", async () => {
+  const intersect = stubIntersectionObserver();
   const fetchMore = vi.fn().mockResolvedValueOnce({ isError: true }).mockResolvedValue(undefined);
   const root = createRef<HTMLElement>();
   const props = { hasMore: true, isFetching: false, fetchMore, scrollRoot: root };
@@ -73,21 +78,7 @@ it("requires a click when automatic loading is disabled", async () => {
 });
 
 it("applies the hook limit without a supplied budget", async () => {
-  let intersect: () => void = () => {};
-  vi.stubGlobal(
-    "IntersectionObserver",
-    class {
-      constructor(callback: IntersectionObserverCallback) {
-        intersect = () =>
-          callback(
-            [{ isIntersecting: true } as IntersectionObserverEntry],
-            this as unknown as IntersectionObserver,
-          );
-      }
-      observe() {}
-      disconnect() {}
-    },
-  );
+  const intersect = stubIntersectionObserver();
   const fetchMore = vi.fn().mockResolvedValue(undefined);
   const root = createRef<HTMLElement>();
   function Loader({ scope }: { scope: string }) {
@@ -113,21 +104,7 @@ it("applies the hook limit without a supplied budget", async () => {
 it.each(["result", "rejection", "throw"])(
   "pauses unlimited automatic loading after a %s failure by default",
   async (failure) => {
-    let intersect: () => void = () => {};
-    vi.stubGlobal(
-      "IntersectionObserver",
-      class {
-        constructor(callback: IntersectionObserverCallback) {
-          intersect = () =>
-            callback(
-              [{ isIntersecting: true } as IntersectionObserverEntry],
-              this as unknown as IntersectionObserver,
-            );
-        }
-        observe() {}
-        disconnect() {}
-      },
-    );
+    const intersect = stubIntersectionObserver();
     const fetchMore = vi
       .fn()
       .mockImplementationOnce(() => {

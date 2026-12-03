@@ -180,6 +180,7 @@ describe("Factory activity paging", () => {
     intersect();
     await screen.findByText("Comment 2");
     expect(fetchEvents).toHaveBeenCalledTimes(2);
+    expect(observers.some((item) => item.active)).toBe(false);
     fireEvent.scroll(screen.getByTestId("activity-scroller"));
     await waitFor(() => expect(observers.some((item) => item.active)).toBe(true));
     intersect();
@@ -283,15 +284,40 @@ describe("Factory activity paging", () => {
     await screen.findByText("Comment 1");
   });
 
-  it("loads a page when the accessible paging control receives focus", async () => {
-    fetchEvents
-      .mockResolvedValueOnce({ data: [entry(2)], next_cursor: "2:cursor" })
-      .mockResolvedValueOnce({ data: [entry(1)], next_cursor: null });
+  it.each([false, true])("keeps paging focus through completion (retry=%s)", async (failFirst) => {
+    fetchEvents.mockResolvedValueOnce({ data: [entry(2)], next_cursor: "2:cursor" });
+    if (failFirst) fetchEvents.mockRejectedValueOnce(new Error("page unavailable"));
+    let finish!: () => void;
+    fetchEvents.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ data: [entry(1)], next_cursor: null });
+        }),
+    );
     open();
     await screen.findByText("Comment 2");
-    fireEvent.focus(screen.getByRole("button", { name: "Load earlier activity" }));
+    const control = screen.getByRole("button", { name: "Load earlier activity" });
+    act(() => control.focus());
+    expect(document.activeElement).toBe(control);
+    expect(fetchEvents).toHaveBeenCalledTimes(1);
+    fireEvent.click(control);
+    if (failFirst) {
+      expect(await screen.findByRole("button", { name: "Retry" })).toBe(control);
+      expect(document.activeElement).toBe(control);
+      fireEvent.click(control);
+    }
+    await waitFor(() => expect(control).toHaveAttribute("aria-busy", "true"));
+    expect(control).toHaveAttribute("aria-disabled", "true");
+    await act(async () => finish());
     await screen.findByText("Comment 1");
-    expect(fetchEvents).toHaveBeenCalledTimes(2);
+    expect(control).toHaveAttribute("aria-busy", "false");
+    expect(screen.getByRole("button", { name: "All activity loaded" })).toBe(control);
+    expect(control).toHaveAttribute("aria-disabled", "true");
+    expect(document.activeElement).toBe(control);
+    fireEvent.click(control);
+    expect(fetchEvents).toHaveBeenCalledTimes(failFirst ? 3 : 2);
+    act(() => screen.getByRole("link", { name: "Jump to event 2" }).focus());
+    expect(screen.queryByRole("button", { name: "All activity loaded" })).not.toBeInTheDocument();
   });
 
   it("falls back to forward cursors when the server lacks reverse paging", async () => {

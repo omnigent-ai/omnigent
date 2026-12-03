@@ -410,7 +410,7 @@ function TicketActivity({
     if (text.trim()) comment.mutate(text.trim());
   }
   return (
-    <section aria-label="Activity" className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3">
       <FactoryTicketActivity
         projectId={projectId}
         ticketId={ticketId}
@@ -437,6 +437,6 @@ function TicketActivity({
           </Button>
         </form>
       )}
-    </section>
+    </div>
   );
 }

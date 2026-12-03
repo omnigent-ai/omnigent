@@ -208,6 +208,7 @@ function ActivityPageLoader({
   // in view doesn't page through its whole history, and then refresh every page, on its own.
   const budget = useRef<AutoLoadBudget>({ scope: "activity", count: 0 });
   const [scrolls, setScrolls] = useState(0);
+  const [controlFocused, setControlFocused] = useState(false);
   const { sentinelRef, load } = useLoadMoreWhenVisible<HTMLDivElement>({
     hasMore: query.hasNextPage,
     isFetching: query.isFetching,
@@ -239,27 +240,26 @@ function ActivityPageLoader({
     scroller.addEventListener("scroll", allowAnother, { passive: true });
     return () => scroller.removeEventListener("scroll", allowAnother);
   }, [sentinelRef, hasNextPage, failed, programmaticScroll]);
-  if (!query.hasNextPage) return null;
-  if (failed)
-    return (
-      <p role="alert" className="flex items-center gap-2 text-sm text-muted-foreground">
-        Couldn't load {which} activity.
-        <Button variant="link" size="sm" className="h-auto p-0" onClick={() => load(false)}>
-          Retry
-        </Button>
-      </p>
-    );
+  if (!query.hasNextPage && !controlFocused) return null;
   return (
     <div>
       <div ref={sentinelRef} aria-hidden className="h-px" />
-      {/* Keyboard and screen-reader users reach the next page here; focusing it loads one. */}
+      {failed && (
+        <p role="alert" className="text-sm text-muted-foreground">
+          Couldn't load {which} activity.
+        </p>
+      )}
+      {/* Keep the focused control mounted through loading, failure, and the final page. */}
       <button
         type="button"
-        className="sr-only rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        onFocus={() => load(false)}
+        className={`${failed ? "underline underline-offset-2 " : "sr-only "}rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+        aria-disabled={!query.hasNextPage || query.isFetching}
+        aria-busy={query.isFetching}
+        onFocus={() => setControlFocused(true)}
+        onBlur={() => setControlFocused(false)}
         onClick={() => load(false)}
       >
-        Load {which} activity
+        {!query.hasNextPage ? "All activity loaded" : failed ? "Retry" : `Load ${which} activity`}
       </button>
       {query.isFetchingNextPage && (
         <p role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
