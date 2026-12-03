@@ -59,11 +59,13 @@ def test_background_provider_contains_only_entry_outages(phase: str) -> None:
         )
         if phase.endswith("-other"):
             expected = LookupError
-        with workspace_scope(19), pytest.raises(expected) as caught:
-            with background.background_scope(7):
-                assert current_workspace_id() == 7
-                if phase in {"body", "suppress-body"}:
-                    raise failure
+        with workspace_scope(19):
+            with pytest.raises(expected) as caught:
+                with background.background_scope(7):
+                    assert current_workspace_id() == 7
+                    if phase in {"body", "suppress-body"}:
+                        raise failure
+            assert current_workspace_id() == 19
         if phase in {"body", "exit", "suppress-body", "create-other", "enter-other"}:
             assert caught.value is failure
     finally:

@@ -994,6 +994,7 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     phase: str,
 ) -> None:
     from contextlib import contextmanager
+    from contextvars import ContextVar
 
     from omnigent.factory import background
 
@@ -1006,17 +1007,23 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
             board.comment(project, ticket, "Deliver this")
             projects[workspace] = (project, ticket, lead)
     visited = []
+    principal: ContextVar[int | None] = ContextVar("notification_principal", default=None)
+    unavailable = True
 
     @contextmanager
     def scope(workspace):
         assert current_workspace_id() == workspace
-        if workspace == 7 and phase == "enter":
+        if unavailable and workspace == 7 and phase == "enter":
             raise envelope.EnvelopeCipherUnavailableError("private principal details")
-        yield
+        token = principal.set(workspace)
+        try:
+            yield
+        finally:
+            principal.reset(token)
 
     def provider(workspace):
         visited.append(workspace)
-        if workspace == 7 and phase == "create":
+        if unavailable and workspace == 7 and phase == "create":
             raise envelope.EnvelopeCipherUnavailableError("private principal details")
         return scope(workspace)
 
@@ -1024,12 +1031,14 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     read_events = board.factory.tickets.notification_events
 
     def storage(events):
-        if phase == "storage" and current_workspace_id() == 7:
+        assert principal.get() == current_workspace_id()
+        if unavailable and phase == "storage" and current_workspace_id() == 7:
             raise envelope.EnvelopeCipherUnavailableError("private storage details")
         return read_events(events)
 
     monkeypatch.setattr(board.factory.tickets, "notification_events", storage)
     assert await board.worker.run_pass()
+    assert principal.get() is None
     assert {turn.workspace_id for turn in board.sent.turns} == {0, 9}
     assert set(visited) == {0, 7, 9}
     project, ticket, _lead = projects[7]
@@ -1040,6 +1049,7 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
         for event in board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
         if event.workspace_id == 7 and event.ticket_id == ticket and event.kind == "comment"
     )
+    clock = board.worker._clock
     boundary = pending.created_at + notifications.PENDING_MAX_AGE_SECONDS
     monkeypatch.setattr(board.worker, "_clock", lambda: boundary - 1)
     assert await board.worker.run_pass()
@@ -1052,9 +1062,19 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     assert "private principal details" not in caplog.text
     assert "private storage details" not in caplog.text
     assert ("storage unavailable" if phase == "storage" else "workspace 7") in caplog.text
-    monkeypatch.setattr(background, "_provider", None)
+    monkeypatch.setattr(board.worker, "_clock", clock)
+    with workspace_scope(7):
+        board.comment(project, ticket, "Deliver after principal recovery")
+        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_PENDING]
+    assert await board.worker.run_pass()
+    with workspace_scope(7):
+        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_PENDING]
+    unavailable = False
     assert not await board.worker.run_pass()
-    assert {turn.workspace_id for turn in board.sent.turns} == {0, 9}
+    assert principal.get() is None
+    assert {turn.workspace_id for turn in board.sent.turns} == {0, 7, 9}
+    with workspace_scope(7):
+        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_QUEUED]
 
 
 @pytest.mark.asyncio
