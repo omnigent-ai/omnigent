@@ -974,6 +974,12 @@ async def _close_working_copy_snapshots() -> None:
         _logger.warning("Couldn't remove the working-copy snapshot stores", exc_info=True)
 
 
+def _log_capability_discovery_failure(task: asyncio.Task[None]) -> None:
+    """Log an unexpected startup discovery error; the next connection retries it."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _logger.error("Host startup capability discovery failed", exc_info=error)
+
+
 class HostConnectError(Exception):
     """A non-retryable failure while opening the host tunnel.
 
@@ -5169,6 +5175,7 @@ class HostProcess:
                 self._initialize_capabilities(),
                 name="host-capability-discovery",
             )
+            self._capability_init_task.add_done_callback(_log_capability_discovery_failure)
 
     async def _lifecycle_monitor_loop(self) -> None:
         """Self-terminate once this daemon no longer owns its registry record.
