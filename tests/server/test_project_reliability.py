@@ -76,13 +76,42 @@ class FakeInputs:
 class FakeTickets:
     def __init__(self, tickets: list[dict[str, Any]], links: dict[str, list[str]]) -> None:
         self.tickets, self.links = tickets, links
+        self.board_stages: list[dict[str, Any]] = STAGES
         self.notes: list[tuple[str, str]] = []
         self.events_by_ticket: dict[str, list[dict[str, Any]]] = {}
         # Tickets people filed that nobody picked up, as the store finds them.
         self.untriaged_tickets: list[dict[str, Any]] = []
 
-    def list(self, project_id: str, **_: Any) -> dict[str, Any]:
-        return {"stages": STAGES, "data": self.tickets}
+    def stages(self, project_id: str, **_: Any) -> dict[str, Any]:
+        return {"stages": self.board_stages}
+
+    def list(
+        self,
+        project_id: str,
+        *,
+        stage_id: str | None = None,
+        after: str | None = None,
+        limit: int = 50,
+        updated_since: int | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Like the store: oldest first, at most a page of 100, paged with *after*."""
+        order = {ticket["id"]: index for index, ticket in enumerate(self.tickets)}
+        rows = [
+            ticket
+            for ticket in self.tickets
+            if (stage_id is None or ticket["stage_id"] == stage_id)
+            and (updated_since is None or int(ticket.get("updated_at") or 0) >= updated_since)
+            and (after is None or order[ticket["id"]] > order[after])
+        ]
+        page = rows[: min(limit, 100)]
+        return {
+            "stages": self.board_stages,
+            "data": page,
+            "has_more": len(rows) > len(page),
+            "last_id": page[-1]["id"] if page else None,
+            "total": len(rows),
+        }
 
     def untriaged(self, project_id: str, *, before: int, **_: Any) -> list[dict[str, Any]]:
         return [t for t in self.untriaged_tickets if t["created_at"] <= before]
@@ -286,6 +315,44 @@ async def test_a_missed_wake_up_resumes_the_ladder(world: SimpleNamespace) -> No
     assert world.inputs.sent == [] and "was missed" in world.tickets.notes[-1][1]
     await world.loop.check_project("p1", None, now=46 * MINUTE)
     assert [sid for sid, _ in world.inputs.sent] == ["worker"]
+
+
+async def test_the_newest_tickets_on_a_large_board_are_still_woken_and_nudged(world) -> None:
+    from datetime import UTC, datetime
+
+    # More finished tickets than one page of the board, all older than the open work.
+    shipped = [
+        {"id": f"s{number}", "title": f"Shipped {number}", "stage_id": "done", "updated_at": 1}
+        for number in range(120)
+    ]
+    wake_at = datetime.fromtimestamp(10 * MINUTE, UTC).isoformat()
+    newest = {
+        "id": "t2",
+        "title": "Beta",
+        "stage_id": "in_progress",
+        "updated_at": 1,
+        "labels": [{"key": "waiting", "value": f"{wake_at} release is out"}],
+    }
+    world.tickets.tickets[:] = [*shipped, world.tickets.tickets[0], newest]
+    await world.loop.check_project("p1", None, now=11 * MINUTE)
+    # The stalled ticket's worker is nudged, and the newest ticket's wait wakes the lead.
+    assert sorted(sid for sid, _ in world.inputs.sent) == ["lead", "worker"]
+    assert any("release is out" in text for sid, text in world.inputs.sent if sid == "lead")
+    assert newest["labels"] == []
+
+
+async def test_a_change_to_a_finished_ticket_prompts_one_periodic_review(world) -> None:
+    world.tickets.tickets[:] = [
+        {"id": "s1", "title": "Shipped", "stage_id": "done", "updated_at": 1}
+    ]
+    hour = 60 * MINUTE
+    for hours in (0, 5, 10):
+        await world.loop.check_project("p1", None, now=hours * hour)
+    reviews = [sid for sid, text in world.inputs.sent if "Periodic review" in text]
+    assert reviews == ["lead"]  # nothing changed after the first review
+    world.tickets.tickets[0]["updated_at"] = int(time.time()) + 60
+    await world.loop.check_project("p1", None, now=15 * hour)
+    assert [sid for sid, text in world.inputs.sent if "Periodic review" in text] == ["lead"] * 2
 
 
 async def test_an_overlong_wait_asks_the_lead_once(world: SimpleNamespace) -> None:
@@ -554,10 +621,7 @@ DEFAULT_STAGES = [{"id": stage_id, "name": name} for stage_id, name in DEFAULT_S
 
 
 async def test_work_waiting_to_ship_is_not_chased_but_the_lead_is_reminded_once(world) -> None:
-    world.tickets.list = lambda project_id, **_: {
-        "stages": SHIP_STAGES,
-        "data": world.tickets.tickets,
-    }
+    world.tickets.board_stages = SHIP_STAGES
     world.tickets.tickets[0]["stage_id"] = "verified"
 
     def ship_reminders():
@@ -585,10 +649,7 @@ async def test_work_waiting_to_ship_is_not_chased_but_the_lead_is_reminded_once(
 async def test_the_other_working_stages_on_a_longer_board_are_still_chased(
     world, stage_id
 ) -> None:
-    world.tickets.list = lambda project_id, **_: {
-        "stages": SHIP_STAGES,
-        "data": world.tickets.tickets,
-    }
+    world.tickets.board_stages = SHIP_STAGES
     world.tickets.tickets[0]["stage_id"] = stage_id
     await world.loop.check_project("p1", None, now=11 * MINUTE)
     assert [sid for sid, _ in world.inputs.sent] == ["worker"]
@@ -596,10 +657,7 @@ async def test_the_other_working_stages_on_a_longer_board_are_still_chased(
 
 async def test_review_on_the_default_board_is_still_chased(world) -> None:
     assert [stage["id"] for stage in DEFAULT_STAGES][-2] == "review"
-    world.tickets.list = lambda project_id, **_: {
-        "stages": DEFAULT_STAGES,
-        "data": world.tickets.tickets,
-    }
+    world.tickets.board_stages = DEFAULT_STAGES
     world.tickets.tickets[0]["stage_id"] = "review"
     await world.loop.check_project("p1", None, now=11 * MINUTE)
     assert [sid for sid, _ in world.inputs.sent] == ["worker"]

@@ -67,6 +67,7 @@ from omnigent.server.project_router import (
     router_session_id,
     router_session_ids,
 )
+from omnigent.server.project_ticket_pages import board_stages, tickets_in_stages
 from omnigent.server.ticket_review import REVIEWER_NAME
 
 _logger = logging.getLogger(__name__)
@@ -76,6 +77,8 @@ NOTE_PREFIX = "Reliability check"
 _CHECK_SECONDS = float(os.environ.get("OMNIGENT_RELIABILITY_CHECK_SECONDS", "60"))
 _ENABLED = os.environ.get("OMNIGENT_RELIABILITY_LOOP", "1") not in ("0", "false", "off")
 _MID_TURN = ("running", "waiting")
+# Unfinished tickets one pass reads and checks, so a huge board can't stall the loop.
+_BOARD_TICKETS_MAX = 500
 _DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "stall_minutes": 30.0,
@@ -355,6 +358,7 @@ class ProjectState:
     lead: LeadLadder = field(default_factory=LeadLadder)
     started_at: float = field(default_factory=time.time)
     last_review_at: float = 0.0
+    # Wall-clock time of the last periodic review; only tickets changed after it count.
     reviewed_mark: int = 0
     escalated: set[str] = field(default_factory=set)
     # Ticket id -> its running workers' output positions, when they last moved, reported.
@@ -371,6 +375,8 @@ class ProjectState:
     triage_woken: set[str] = field(default_factory=set)
     # The Lead was told the project's Reviewer has no review stage; reset once it has one.
     review_stage_warned: bool = False
+    # The last pass hit the unfinished-ticket cap; logged once each time it starts.
+    board_truncated: bool = False
 
 
 @dataclass
@@ -690,22 +696,31 @@ class ReliabilityLoop:
             state.escalated.clear()
             return
         lead_ok = await self._check_lead(project, state, config, now)
-        board = await asyncio.to_thread(
-            notifications.tickets.list, project.id, user_id=project.user_id, limit=100
-        )
-        stages = board.get("stages", [])
+        stages = await board_stages(notifications.tickets, project)
         if len(stages) < 2:
             return
         await self._check_untriaged(project, state, stages[0]["name"], now)
-        working_ids = set(working_stage_ids(stages))
+        working_ids = working_stage_ids(stages)
         working = {stage["id"]: stage["name"] for stage in stages if stage["id"] in working_ids}
         ship_stage = ship_stage_id(stages, project.config)
         excluded = await router_session_ids(self.app, project)
+        # Later stages first, so a capped read keeps the work nearest to shipping.
+        board = await tickets_in_stages(
+            notifications.tickets, project, working_ids[::-1], cap=_BOARD_TICKETS_MAX
+        )
+        if board.truncated and not state.board_truncated:
+            _logger.warning(
+                "Reliability: project %s has more than %d unfinished tickets; "
+                "each pass checks only %d of them",
+                project.id,
+                _BOARD_TICKETS_MAX,
+                _BOARD_TICKETS_MAX,
+            )
+        state.board_truncated = board.truncated
         seen: set[str] = set()
-        newest = 0
-        for ticket in board.get("data", []):
-            newest = max(newest, int(ticket.get("updated_at") or 0))
-            if ticket.get("stage_id") not in working:
+        for ticket in board.rows:
+            # A ticket that moved stage between two page reads is listed twice.
+            if ticket.get("stage_id") not in working or ticket["id"] in seen:
                 continue
             seen.add(ticket["id"])
             if await self._check_wait(project, state, config, ticket, now):
@@ -738,7 +753,7 @@ class ReliabilityLoop:
         for ticket_id in set(state.tickets) - seen:
             state.tickets.pop(ticket_id, None)
             state.escalated.discard(ticket_id)
-        await self._maybe_review(project, state, config, newest, lead_ok, now)
+        await self._maybe_review(project, state, config, lead_ok, now)
 
     async def _workers(
         self, project: Any, ticket_id: str, excluded: set[Any]
@@ -1745,12 +1760,21 @@ class ReliabilityLoop:
         project: Any,
         state: ProjectState,
         config: Settings,
-        newest: int,
         lead_ok: bool,
         now: float,
     ) -> None:
         last = state.last_review_at or state.started_at
-        if not lead_ok or now - last < config.review_s or newest <= state.reviewed_mark:
+        if not lead_ok or now - last < config.review_s:
+            return
+        # Any ticket counts, finished ones included, so look only when a review is due.
+        changed = await asyncio.to_thread(
+            self._notifications.tickets.list,
+            project.id,
+            user_id=project.user_id,
+            limit=1,
+            updated_since=state.reviewed_mark + 1,
+        )
+        if not changed.get("data"):
             return
         router = await router_session_id(self.app, project)
         if router is None:
@@ -1763,7 +1787,7 @@ class ReliabilityLoop:
             "owner asked? Fix clear drift; otherwise reply in one line.",
             project.user_id,
         )
-        state.last_review_at, state.reviewed_mark = now, newest
+        state.last_review_at, state.reviewed_mark = now, int(time.time())
 
 
 def start(app: Any) -> ReliabilityLoop:

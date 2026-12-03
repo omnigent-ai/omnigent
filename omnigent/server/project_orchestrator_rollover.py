@@ -37,6 +37,7 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.project_ticket import end_stage_ids
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.server.project_ticket_pages import board_stages, tickets_in_stages
 from omnigent.stores.conversation_store import LEAD_PREDECESSOR_LABEL_KEY, LEAD_SUCCESSOR_LABEL_KEY
 from omnigent.util.uuid import normalize_uuid
 
@@ -436,37 +437,24 @@ async def _unfinished_tickets(
     tickets: Any, project: Project
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[tuple[str, int]]]:
     """Every unfinished ticket, closest to done first, with each stage's count in order."""
-    first = await asyncio.to_thread(tickets.list, project.id, user_id=project.user_id, limit=1)
-    stages = first.get("stages", [])
+    stages = await board_stages(tickets, project)
     complete = set(end_stage_ids(stages))
     names = {stage["id"]: stage["name"] for stage in stages}
-    totals: dict[str, int] = {}
-    rows: list[dict[str, Any]] = []
     # Later stages first: those tickets are nearest landing, so a cap never drops them.
-    for stage in reversed(stages):
-        after: str | None = None
-        while True:
-            # Finished stages are only counted, so one row is enough to read the total.
-            page = await asyncio.to_thread(
-                tickets.list,
-                project.id,
-                user_id=project.user_id,
-                stage_id=stage["id"],
-                after=after,
-                limit=1 if stage["id"] in complete else _TICKET_PAGE,
-            )
-            if after is None:
-                totals[stage["id"]] = int(page.get("total", len(page["data"])))
-            if stage["id"] in complete:
-                break
-            rows += page["data"][: _OPEN_TICKETS_MAX - len(rows)]
-            if len(rows) >= _OPEN_TICKETS_MAX or not page.get("has_more"):
-                break
-            after = page.get("last_id")
-            if after is None:
-                break
+    unfinished = await tickets_in_stages(
+        tickets,
+        project,
+        [stage["id"] for stage in reversed(stages) if stage["id"] not in complete],
+        cap=_OPEN_TICKETS_MAX,
+        page_size=_TICKET_PAGE,
+    )
+    # Finished stages are only counted.
+    finished = await tickets_in_stages(
+        tickets, project, [stage["id"] for stage in stages if stage["id"] in complete], cap=0
+    )
+    totals = {**unfinished.totals, **finished.totals}
     counts = [(stage["name"], totals.get(stage["id"], 0)) for stage in stages]
-    return rows, names, counts
+    return unfinished.rows, names, counts
 
 
 async def _live_workers(
