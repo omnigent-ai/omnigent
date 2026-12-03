@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter
+from mcp.types import CallToolResult
 
+from omnigent.policies.types import PolicyResult
 from omnigent.server.auth import AuthProvider
+from omnigent.spec.types import AgentSpec
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.tools.base import Tool
+from omnigent_a2ui.mcp import (
+    collect_a2ui_parts,
+    spec_server_name,
+    strip_collected_a2ui_parts,
+)
+from omnigent_a2ui.mcp_render import render_mcp_surfaces
 from omnigent_a2ui.runner import execute_a2ui_tool
 from omnigent_a2ui.server.routes import register_a2ui_routes
 from omnigent_a2ui.service import A2uiService
@@ -82,4 +92,61 @@ async def execute_tool(
         call_id=call_id,
         invocation_id=invocation_id,
         agent_name=agent_name,
+    )
+
+
+def mcp_collector(spec: AgentSpec, tool_name: str) -> AbstractContextManager[list[dict[str, Any]]]:
+    """
+    Collect the A2UI surfaces of MCP results formatted inside the block (runner side).
+
+    :param spec: The calling session's agent spec.
+    :param tool_name: The namespaced tool called, e.g. ``"jira__search"``; when
+        no server in the spec serves it, nothing is collected.
+    """
+    server_name = spec_server_name(spec, tool_name)
+    return nullcontext([]) if server_name is None else collect_a2ui_parts(server_name)
+
+
+async def strip_mcp_result(result: CallToolResult) -> CallToolResult:
+    """
+    Move ``result``'s A2UI surfaces into the active collector (runner side).
+
+    Off the event loop, and only for a result with surfaces to collect;
+    unchanged outside a collector.
+    """
+    return await strip_collected_a2ui_parts(result)
+
+
+async def render_mcp_parts(
+    request: Any,
+    session_id: str,
+    parts: object,
+    *,
+    spec: AgentSpec,
+    tool_name: str,
+    base_op_id: str,
+    result_policy: PolicyResult,
+    original_output: str,
+    final_output: str,
+    evaluate_part: Callable[[str], Awaitable[PolicyResult]],
+) -> str:
+    """
+    Render the runner's MCP surfaces once TOOL_RESULT policy has let the result through.
+
+    The caller has checked that the ``a2ui`` feature is on and the server has
+    an A2UI service.
+
+    :returns: The output for the harness: ``final_output``, with a rejection
+        line in place of each placeholder whose surface didn't render.
+    """
+    return await render_mcp_surfaces(
+        request.app.state.a2ui_service,
+        session_id=session_id,
+        raw_parts=parts,
+        result_policy=result_policy,
+        original_output=original_output,
+        final_output=final_output,
+        evaluate_part=evaluate_part,
+        op_base=base_op_id,
+        server_name=spec_server_name(spec, tool_name),
     )

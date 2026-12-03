@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable, Coroutine, Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -20,6 +21,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
+from omnigent import a2ui_integration
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.errors import OmnigentError
 from omnigent.llms.summarize import (
@@ -166,7 +168,16 @@ def register_mcp_routes(
                     session_id=session_id,
                     operation_id=operation_id,
                     step=operation_step,
-                    params=cast("_JsonObject", {"method": method, "params": params}),
+                    # The A2UI flag decides whether the result holds surfaces, so a retry
+                    # from a server that can't render them must not reuse one that does.
+                    params=cast(
+                        "_JsonObject",
+                        {
+                            "method": method,
+                            "params": params,
+                            "a2ui": body.get("_omnigent_a2ui") is True,
+                        },
+                    ),
                     run=_run_retained_mcp_execution,
                 )
             except McpExecutionConflict as exc:
@@ -243,6 +254,7 @@ def register_mcp_routes(
                 # drain reporting an empty inbox; this is a no-op once done.
                 await _recover_undrained_subagent_results(session_id)
 
+            a2ui_parts: list[dict[str, Any]] = []
             if "__" in tool_name:
                 if mcp_manager is None:
                     return JSONResponse(
@@ -270,31 +282,41 @@ def register_mcp_routes(
                     )
                 from omnigent.tools.mcp import McpElicitationRequired
 
+                # The server asks for A2UI surfaces only while it can render them.
+                a2ui = (
+                    a2ui_integration.integration() if body.get("_omnigent_a2ui") is True else None
+                )
+                collector = (
+                    a2ui.mcp_collector(spec, tool_name)
+                    if a2ui is not None
+                    else nullcontext(a2ui_parts)
+                )
                 try:
-                    if input_responses is not None:
-                        route = mcp_manager._resolve_tool_route(spec, tool_name)
-                        if route is None:
-                            raise RuntimeError(
-                                f"runner has no live MCP serving tool {tool_name!r}"
+                    with collector as a2ui_parts:
+                        if input_responses is not None:
+                            route = mcp_manager._resolve_tool_route(spec, tool_name)
+                            if route is None:
+                                raise RuntimeError(
+                                    f"runner has no live MCP serving tool {tool_name!r}"
+                                )
+                            owning, bare_tool = route
+                            if owning.connection is None:
+                                raise RuntimeError(
+                                    f"runner has no live MCP serving tool {tool_name!r}"
+                                )
+                            output = await owning.connection.call_tool_with_elicitation(
+                                bare_tool,
+                                arguments,
+                                input_responses=input_responses,
+                                request_state=request_state,
                             )
-                        owning, bare_tool = route
-                        if owning.connection is None:
-                            raise RuntimeError(
-                                f"runner has no live MCP serving tool {tool_name!r}"
+                        else:
+                            output = await mcp_manager.call_tool(
+                                spec,
+                                tool_name,
+                                arguments,
+                                session_id=session_id,
                             )
-                        output = await owning.connection.call_tool_with_elicitation(
-                            bare_tool,
-                            arguments,
-                            input_responses=input_responses,
-                            request_state=request_state,
-                        )
-                    else:
-                        output = await mcp_manager.call_tool(
-                            spec,
-                            tool_name,
-                            arguments,
-                            session_id=session_id,
-                        )
                 except McpElicitationRequired as elicit:
                     return JSONResponse(
                         content={
@@ -386,7 +408,10 @@ def register_mcp_routes(
                             }
                         },
                     )
-            return JSONResponse(content={"result": {"output": output}})
+            call_result: dict[str, Any] = {"output": output}
+            if a2ui_parts:
+                call_result["a2ui_parts"] = a2ui_parts
+            return JSONResponse(content={"result": call_result})
 
         return JSONResponse(
             status_code=200,

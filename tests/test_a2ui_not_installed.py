@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
+from mcp.types import CallToolResult, ImageContent, TextContent
 
 from omnigent import a2ui_integration
 from omnigent.entities.conversation import ConversationItem, parse_item_data
@@ -30,6 +31,10 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.tools import ToolManager
+from omnigent.tools.mcp import _format_call_result
+from tests._helpers.runner_mcp_routes import SESSION as RUNNER_SESSION
+from tests._helpers.runner_mcp_routes import ConnectionBackedMcpManager, Harness
+from tests._image_fixtures import _TINY_PNG_BASE64
 
 pytestmark = pytest.mark.asyncio
 
@@ -108,6 +113,54 @@ async def test_the_snapshot_has_no_open_surfaces(server: httpx.AsyncClient) -> N
     snapshot = await server.get(f"/v1/sessions/{SESSION}")
 
     assert snapshot.json().get("open_surfaces", []) == []
+
+
+async def _execute(result: CallToolResult, *, a2ui_flag: bool) -> Any:
+    runner = Harness(mcp_manager=ConnectionBackedMcpManager(result, "weather"))
+    runner.spec_cache[RUNNER_SESSION] = AgentSpec(spec_version=1)
+    body: dict[str, Any] = {
+        "method": "tools/call",
+        "params": {"name": "weather__forecast", "arguments": {}},
+    }
+    if a2ui_flag:
+        body["_omnigent_a2ui"] = True
+    status, payload = await runner.execute(body)
+    assert status == 200
+    return payload
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        TextContent(type="text", text="plain result"),
+        ImageContent(type="image", data=_TINY_PNG_BASE64, mimeType="image/png"),
+    ],
+    ids=["text", "image"],
+)
+async def test_mcp_tool_output_is_unchanged_without_the_package(
+    monkeypatch: pytest.MonkeyPatch, block: TextContent | ImageContent
+) -> None:
+    result = CallToolResult(content=[block])
+    opened: list[bool] = []
+    real_collector = a2ui_integration.integration().mcp_collector  # type: ignore[union-attr]
+
+    def recording_collector(*args: Any) -> Any:
+        opened.append(True)
+        return real_collector(*args)
+
+    monkeypatch.setattr("omnigent_a2ui.integration.mcp_collector", recording_collector)
+    baseline = await _execute(result, a2ui_flag=False)
+    installed_and_asked = await _execute(result, a2ui_flag=True)
+
+    _hide_package(monkeypatch)
+    try:
+        hidden_and_asked = await _execute(result, a2ui_flag=True)
+    finally:
+        a2ui_integration.available.cache_clear()
+
+    assert baseline == {"result": {"output": _format_call_result(result)}}
+    assert hidden_and_asked == installed_and_asked == baseline
+    assert opened == [True]
 
 
 async def test_persisted_mutation_items_still_parse_and_serialize(without_a2ui: None) -> None:
