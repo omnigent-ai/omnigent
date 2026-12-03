@@ -181,6 +181,8 @@ async def test_reads_go_as_the_viewer_then_publicly_only_when_the_token_cant_see
         seen.append((request.url.path, auth))
         if request.url.path != f"/{PR_PATH}":
             return httpx.Response(500)
+        if auth == "Bearer limited":
+            return httpx.Response(403, headers={"x-ratelimit-remaining": "0"})
         if auth is not None:
             return httpx.Response(answers[auth])
         return httpx.Response(200, json=_pr(state="closed"))
@@ -196,6 +198,10 @@ async def test_reads_go_as_the_viewer_then_publicly_only_when_the_token_cant_see
     seen.clear()
     assert await _one(scope="user:b", token="broken", transport=_github(handler)) is None
     assert seen == [(f"/{PR_PATH}", "Bearer broken")]
+    # Nor is the account's own rate limit.
+    seen.clear()
+    assert await _one(scope="user:d", token="limited", transport=_github(handler)) is None
+    assert seen == [(f"/{PR_PATH}", "Bearer limited")]
 
 
 async def test_a_spent_public_allowance_pauses_public_reads_until_it_resets() -> None:
