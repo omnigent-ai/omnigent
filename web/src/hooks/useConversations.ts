@@ -676,11 +676,16 @@ export async function fetchConversationsPage({
   // Plain list pagination is indexed/fast, so it keeps no timeout.
   const signal = searchQuery ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS) : requestSignal;
   const readMarker = muteReadMarker();
+  // Taken before the request, so a stream report that arrives while it is in flight can
+  // be told apart from the state this response describes.
+  const sinceOrder = currentPendingOrder();
   const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
   // Carries the server's `code`, so a dead cursor stays recognizable as
   // `stale_cursor` instead of an opaque "400 Bad Request".
   if (!res.ok) throw await apiErrorFromResponse(res);
-  const page = (await res.json()) as ConversationsPage;
+  // Every list read (the sidebar, scope windows and their pagination, search) goes through
+  // here, so this is where a stale response is kept from undoing a newer stream report.
+  const page = keepNewerPendingState((await res.json()) as ConversationsPage, sinceOrder);
   // Seed the session→host map from every list row, not just sessions the user
   // has opened (which is all `sessionFromWire` covers). Two payoffs: (1) the
   // modal-host pick (`resolveModalHost`, latched on this query's first settle)
@@ -838,11 +843,7 @@ export function useConversations(
           sortBy,
           signal,
         });
-      const sinceOrder = currentPendingOrder();
-      return keepNewerPendingState(
-        await timeInitialConversationLoad(pageParam, visibility, fetchPage),
-        sinceOrder,
-      );
+      return timeInitialConversationLoad(pageParam, visibility, fetchPage);
     },
 
     initialPageParam: undefined as string | undefined,

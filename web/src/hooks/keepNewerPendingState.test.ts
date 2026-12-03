@@ -1,10 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
+import { describe, expect, it, vi } from "vitest";
+import { authenticatedFetch } from "@/lib/identity";
+import type * as IdentityModule from "@/lib/identity";
 import { currentPendingOrder, noteStreamPendingState } from "@/lib/pendingStateLedger";
 import {
   type Conversation,
   type ConversationsPage,
+  fetchConversationsPage,
   keepNewerPendingState,
 } from "./useConversations";
+
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  authenticatedFetch: vi.fn(),
+}));
 
 function row(id: string, count: number, revision?: number): Conversation {
   return {
@@ -73,5 +82,42 @@ describe("keepNewerPendingState", () => {
 
     const fetched = page([row("sess_legacy", 0)]);
     expect(keepNewerPendingState(fetched, since)).toBe(fetched);
+  });
+
+  it("keeps a stream report that arrived while the list request was in flight", async () => {
+    // The request reads the drained state (count 0, revision 40). A stream report for the
+    // re-asked prompt (count 1, revision 50) arrives before the response does.
+    let respond: ((response: Response) => void) | undefined;
+    vi.mocked(authenticatedFetch).mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          respond = resolve;
+        }),
+    );
+    const request = fetchConversationsPage({
+      queryClient: new QueryClient(),
+      visibility: "mine",
+      limit: 10,
+    });
+    expect(respond).toBeDefined();
+    noteStreamPendingState([
+      { id: "sess_in_flight", pending_elicitations_count: 1, pending_elicitations_revision: 50 },
+    ]);
+    respond!(
+      new Response(
+        JSON.stringify({
+          object: "list",
+          data: [row("sess_in_flight", 0, 40)],
+          first_id: "sess_in_flight",
+          last_id: "sess_in_flight",
+          has_more: false,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const fetched = await request;
+    expect(fetched.data[0]?.pending_elicitations_count).toBe(1);
+    expect(fetched.data[0]?.pending_elicitations_revision).toBe(50);
   });
 });
