@@ -75,6 +75,12 @@ export function readlineListStep(event: ListKeyEvent): ListStep | null {
   return null;
 }
 
+/** Whether an open list must ignore `event`: an IME composition owns it, or it was handled. */
+export function isListEventBlocked(event: Omit<LooseKeyEvent, "preventDefault">): boolean {
+  const normalized = normalizeListEvent(event);
+  return normalized.defaultPrevented || isComposing(normalized);
+}
+
 function asElement(target: EventTarget | null | undefined): Element | null {
   return typeof Element !== "undefined" && target instanceof Element ? target : null;
 }

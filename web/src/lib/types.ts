@@ -15,6 +15,9 @@ import type { ConversationItem } from "./conversationItems";
 import type { McpServerStartup } from "./events";
 import type { MessageContentBlock } from "./blocks";
 
+/** The load state of a session's model catalog, as its readers present it. */
+export type CatalogStatus = "loading" | "error" | "ready";
+
 /** Reference to a conversation, as returned on response objects. */
 export interface ConversationRef {
   id: string;

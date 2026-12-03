@@ -58,8 +58,7 @@ export async function changeSessionModel(
       await store.setCostControlMode("off", ...target);
     }
   } catch {
-    // The model itself applied; a refused follow-up is the picker's silent
-    // no-op too, so neither surface may read the pick as a total failure.
+    // Model already applied; a refused follow-up reports false instead of throwing.
     return false;
   }
   return true;

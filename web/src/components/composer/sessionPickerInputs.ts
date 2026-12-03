@@ -23,8 +23,7 @@ import {
   hostBacksHarnessWithGateway,
   smartRoutingSourceFor,
 } from "@/lib/smartRoutingAvailability";
-import type { NativeModelOption, Session } from "@/lib/types";
-import type { CatalogStatus } from "@/lib/slashArgumentStage";
+import type { CatalogStatus, NativeModelOption, Session } from "@/lib/types";
 import { useChatStore, type ConversationState } from "@/store/chatStore";
 
 /** Server-info as consumers see it: the probe's result, or "loading". */

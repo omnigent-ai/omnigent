@@ -16,6 +16,24 @@ export function resetArgumentHint(filter: string, supportsReset: boolean): strin
   return `↵ ${MODEL_RESET_REFUSAL}`;
 }
 
+/**
+ * Whether Tab may complete *row*'s catalog id into the draft: the id must be
+ * the one Enter would apply unchanged, as a single token the handler reads as
+ * a model name.
+ */
+export function tabCompletesRow(
+  row: ModelPickerRow | undefined,
+): row is Extract<ModelPickerRow, { kind: "catalog" }> {
+  return (
+    row !== undefined &&
+    row.kind === "catalog" &&
+    !row.disabled &&
+    !/\s/.test(row.id) &&
+    !MODEL_RESET_KEYWORDS.includes(row.id.toLowerCase()) &&
+    row.value === row.id
+  );
+}
+
 interface ModelPickerRowBase {
   key: string;
   label: string;

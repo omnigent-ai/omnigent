@@ -87,7 +87,13 @@ import { isIOSShell, onNativeSidebarDrag, setNativeServerSwitcherHidden } from "
 import { type Agent, useSessionAgent, useAgents } from "@/hooks/useAgents";
 import { useFileMentionHarnesses } from "@/lib/agentLabels";
 import { useCanStartSideChat, usePermissions, useSessionOwner } from "@/hooks/usePermissions";
-import type { NativeModelOption, Session, SessionStatus, SkillSummary } from "@/lib/types";
+import type {
+  CatalogStatus,
+  NativeModelOption,
+  Session,
+  SessionStatus,
+  SkillSummary,
+} from "@/lib/types";
 import { usePromptHistory } from "@/hooks/usePromptHistory";
 import { useReplyDraft } from "@/hooks/useReplyDraft";
 import { useModelPickerHotkey } from "@/hooks/useModelPickerHotkey";
@@ -266,7 +272,6 @@ import {
   modelPickerRows,
   resetArgumentHint,
 } from "@/lib/modelPickerRows";
-import type { CatalogStatus } from "@/lib/slashArgumentStage";
 import { changeSessionModel } from "@/components/composer/changeSessionModel";
 import {
   INVENTORY_HARNESS_IDS,

@@ -141,6 +141,19 @@ it("Tab fills only a catalog id Enter would apply unchanged, moves the caret and
   expect(setText).not.toHaveBeenCalled();
   expect(target.setSelectionRange).toHaveBeenCalledTimes(2);
   expect(onChoose).not.toHaveBeenCalled();
+  // A multi-token id would leave the handler's single-token argument, so Tab
+  // only keeps focus.
+  const spaced = stage({
+    rows: [row("two words")],
+    onChoose,
+    targetRef: { current: target as unknown as ComposerTextTarget },
+    setText,
+  });
+  spaced.rerender({ text: "/model two", draftKey: "a" });
+  act(() => void spaced.result.current.handleKey(key("ArrowDown"), intent));
+  expect(spaced.result.current.index).toBe(0);
+  expect(spaced.result.current.handleKey(key("Tab"), intent)).toBe(true);
+  expect(setText).not.toHaveBeenCalled();
 });
 it("Tab is a consumed no-op on a row whose applied value differs from its id", () => {
   const setText = vi.fn();
@@ -165,6 +178,30 @@ it("Enter consumes and reports the checked row so the app can complete it as cur
   expect(onChoose).toHaveBeenCalledWith(
     expect.objectContaining({ kind: "catalog", id: "two", checked: true }),
   );
+});
+it("leaves composing and already-handled keys to the input method", () => {
+  const onChoose = vi.fn();
+  const view = stage({ onChoose });
+  const composing = { nativeEvent: { isComposing: true, keyCode: 229 } };
+  expect(view.result.current.handleKey(key("Enter", composing), intent)).toBe(false);
+  expect(view.result.current.handleKey(key("ArrowDown", composing), intent)).toBe(false);
+  expect(view.result.current.index).toBe(1);
+  expect(onChoose).not.toHaveBeenCalled();
+  expect(view.result.current.handleKey(key("Enter", { defaultPrevented: true }), intent)).toBe(
+    false,
+  );
+  expect(onChoose).not.toHaveBeenCalled();
+});
+it("leaves a reset-keyword filter to the handler until the user navigates onto a row", () => {
+  const onChoose = vi.fn();
+  const view = stage({ rows: [row("default")], onChoose });
+  view.rerender({ text: "/model default", draftKey: "a" });
+  expect(view.result.current.index).toBe(-1);
+  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(false);
+  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
+  expect(view.result.current.index).toBe(0);
+  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(true);
+  expect(onChoose).toHaveBeenCalledWith(expect.objectContaining({ id: "default" }));
 });
 it("Default Tab is a consumed no-op; Escape lasts only until draft or session changes", () => {
   const setText = vi.fn();

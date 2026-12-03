@@ -3241,9 +3241,11 @@ describe("Composer slash-command submit routing", () => {
 
     expect(onSend).not.toHaveBeenCalled();
     expect(ta.value).toBe("");
-    // The config modal is open with the Model control to choose from.
+    // The config modal is open with the Model control to choose from; the
+    // inline choice list stays a CodeMirror-engine feature.
     expect(await screen.findByTestId("composer-agent-config-menu")).toBeTruthy();
     expect(screen.getByTestId("composer-agent-models")).toBeTruthy();
+    expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
   });
 
   it("shows one merged tooltip on the pill, carrying the model connection", async () => {
@@ -11740,20 +11742,6 @@ describe("Composer with the CodeMirror release flag on", () => {
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
       expect(await screen.findByTestId("composer-agent-config-menu")).toBeInTheDocument();
-    });
-    it("keeps the bare /model settings modal on the textarea engine", async () => {
-      const props = composerProps({
-        showModels: true,
-        modelPickerKind: "claude",
-        codexModelOptions: models,
-      });
-      renderComposerWith(props, FALLBACK_SERVER_INFO);
-      const ta = textarea();
-      fireEvent.change(ta, { target: { value: "/model " } });
-      fireEvent.keyDown(ta, { key: "Enter" });
-      expect(ta.value).toBe("");
-      expect(await screen.findByTestId("composer-agent-config-menu")).toBeInTheDocument();
-      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
     });
     it.each([
       { readOnlyReason: "Read-only access" },

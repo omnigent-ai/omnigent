@@ -85,7 +85,7 @@ it("does not report landed follow-ups when the session changes before routing tu
     routingOn: true,
   });
   // Let the model write land and the effort ask start before moving sessions.
-  await Promise.resolve();
+  await vi.waitFor(() => expect(setEffort).toHaveBeenCalled());
   useChatStore.setState({ conversationId: "two" });
   settleEffort();
   await expect(pending).resolves.toBe(false);

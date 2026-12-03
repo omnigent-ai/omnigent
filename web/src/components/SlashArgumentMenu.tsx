@@ -6,7 +6,7 @@ import { MobileMenuGlassSurface } from "@/components/MobileMenuGlassSurface";
 import { COMPOSER_MENU_SURFACE_CLASS } from "@/components/SlashCommandMenu";
 import { CompactShortcutKeys } from "@/components/ui/kbd";
 import type { SlashArgumentStage } from "@/lib/slashArgumentStage";
-import type { ModelPickerRow } from "@/lib/modelPickerRows";
+import { tabCompletesRow, type ModelPickerRow } from "@/lib/modelPickerRows";
 import { cn } from "@/lib/utils";
 
 /** The id of choice `index` in the menu `listId`, for the input's aria-activedescendant. */
@@ -15,8 +15,12 @@ export function slashArgumentOptionId(listId: string, index: number): string {
 }
 
 const ERROR_TEXT = "Couldn’t load the choices.";
-const RETRY_TEXT = `${ERROR_TEXT} Retry`;
 const PENDING_TEXT = "Applying a change…";
+
+/** The Retry row's label, naming the failure it would retry. */
+function retryLabel(errorText: string | null | undefined): string {
+  return `${errorText ?? ERROR_TEXT} Retry`;
+}
 
 function statusLine(
   stage: SlashArgumentStage,
@@ -24,7 +28,7 @@ function statusLine(
   errorText: string | null | undefined,
   typedHint: string | null | undefined,
 ): string {
-  if (stage.status === "error" && stage.retry) return RETRY_TEXT;
+  if (stage.status === "error" && stage.retry) return retryLabel(errorText);
   if (stage.status !== "ready" || stage.options.length === 0)
     return emptyLine(stage, pending, errorText, typedHint);
   return stage.options.length === 1 ? "1 choice" : `${stage.options.length} choices`;
@@ -99,6 +103,7 @@ export function SlashArgumentMenu({
   const enterAction = pending
     ? null
     : enterFooterHint(options[activeIndex], onRetryRow, stage.filter);
+  const tabAction = tabCompletesRow(options[activeIndex]) ? "complete" : null;
   let hint: string | null = null;
   if (pending && (status !== "ready" || showRows)) hint = PENDING_TEXT;
   else if (!pending && stage.filter && activeIndex < 0 && showRows)
@@ -180,7 +185,7 @@ export function SlashArgumentMenu({
             onClick={stage.retry}
           >
             <RotateCwIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-            <span>{RETRY_TEXT}</span>
+            <span>{retryLabel(errorText)}</span>
           </div>
         )}
         {showPlaceholderRow && (
@@ -209,9 +214,11 @@ export function SlashArgumentMenu({
             <CompactShortcutKeys keys={["↵"]} /> {enterAction}
           </span>
         )}
-        <span className="flex items-center gap-1">
-          <CompactShortcutKeys keys={["⇥"]} /> complete
-        </span>
+        {tabAction !== null && (
+          <span className="flex items-center gap-1">
+            <CompactShortcutKeys keys={["⇥"]} /> complete
+          </span>
+        )}
         <span className="flex items-center gap-1">
           <CompactShortcutKeys keys={["esc"]} /> close
         </span>

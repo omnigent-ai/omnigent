@@ -1,6 +1,6 @@
+import type { CatalogStatus } from "@/lib/types";
 import type { ModelPickerRow } from "@/lib/modelPickerRows";
 
-export type CatalogStatus = "loading" | "error" | "ready";
 export interface SlashArgumentStage {
   command: string;
   filter: string;

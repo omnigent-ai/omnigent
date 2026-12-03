@@ -3,13 +3,15 @@
 
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
+import { slashArgumentStage, type SlashArgumentStage } from "@/lib/slashArgumentStage";
+import { MODEL_RESET_KEYWORDS, tabCompletesRow, type ModelPickerRow } from "@/lib/modelPickerRows";
+import type { CatalogStatus } from "@/lib/types";
 import {
-  slashArgumentStage,
-  type CatalogStatus,
-  type SlashArgumentStage,
-} from "@/lib/slashArgumentStage";
-import { MODEL_RESET_KEYWORDS, type ModelPickerRow } from "@/lib/modelPickerRows";
-import { holdReadlineStep, normalizeListEvent, readlineListStep } from "@/lib/listNavigationKeys";
+  holdReadlineStep,
+  isListEventBlocked,
+  normalizeListEvent,
+  readlineListStep,
+} from "@/lib/listNavigationKeys";
 import type { SlashCompletionKeyEvent, SlashCompletionKeyIntent } from "./useSlashCompletion";
 
 export interface UseSlashArgumentStageOptions {
@@ -110,13 +112,14 @@ export function useSlashArgumentStage({
   const [highlight, setHighlight] = useState({ key: "", index: 0 });
   if (highlight.key !== "" && highlight.key !== rowsKey) setHighlight({ key: "", index: 0 });
   // Auto-highlight only what Enter may apply: the checked usable row on an empty
-  // filter, or a usable exact id/label match once something is typed.
+  // filter, or a usable exact id/label match once something is typed. A filter
+  // that reads as a reset keyword stays with the handler below, like Tab does.
   let startIndex = -1;
   if (stage) {
     if (stage.filter === "") {
       const checked = stage.options.findIndex((option) => option.checked && !option.disabled);
       if (checked >= 0) startIndex = checked;
-    } else {
+    } else if (!MODEL_RESET_KEYWORDS.includes(stage.filter.toLowerCase())) {
       const filter = stage.filter.toLowerCase();
       startIndex = stage.options.findIndex(
         (option) =>
@@ -173,6 +176,8 @@ export function useSlashArgumentStage({
     { shouldPreferSendOverCompletion }: SlashCompletionKeyIntent,
   ): boolean {
     if (!open || !stage) return false;
+    // An IME composition owns its keys, and an already-handled event is not ours.
+    if (isListEventBlocked(event)) return false;
     if (event.key === "Escape") {
       event.preventDefault();
       setDismissed({ text, draftKey });
@@ -210,16 +215,7 @@ export function useSlashArgumentStage({
     // otherwise keeps focus instead of jumping out of the draft.
     if (event.key === "Tab" && !event.shiftKey) {
       event.preventDefault();
-      // A reset keyword would reach the handler as a reset, not this row's name.
-      if (
-        option &&
-        !option.disabled &&
-        allowRef.current &&
-        option.kind === "catalog" &&
-        !MODEL_RESET_KEYWORDS.includes(option.id.toLowerCase()) &&
-        option.value === option.id
-      )
-        complete(stage.command, option.id);
+      if (option && allowRef.current && tabCompletesRow(option)) complete(stage.command, option.id);
       return true;
     }
     if (!option) return false;
