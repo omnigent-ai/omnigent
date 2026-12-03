@@ -169,6 +169,10 @@ def test_cold_resume_resumes_history_when_large_item_page_500s(
     stub = stub_bin / "claude"
     stub.write_text(
         "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then\n'
+        "    printf '%s\\n' '2.1.333 (Claude Code)'\n"
+        "    exit 0\n"
+        "fi\n"
         f"{{ printf '%s\\037' \"$@\"; printf '\\n'; }} >> \"{argv_file}\"\n"
         "exec sleep 600\n"
     )
