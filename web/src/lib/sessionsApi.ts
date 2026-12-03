@@ -2009,7 +2009,7 @@ export async function approve(
   sessionId: string,
   elicitationId: string,
   result: ElicitResult,
-): Promise<PostEventResponse> {
+): Promise<ApproveResponse> {
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/elicitations/` +
       `${encodeURIComponent(elicitationId)}/resolve`,
@@ -2019,7 +2019,30 @@ export async function approve(
       body: JSON.stringify(result),
     },
   );
-  return postEventResponseFromWire(
-    await readJsonOrThrow<{ queued: boolean; item_id?: string }>(res),
-  );
+  const wire = await readJsonOrThrow<{
+    queued: boolean;
+    item_id?: string;
+    pending?: boolean;
+    resolution?: { state: "answered" | "closed"; action: string | null; matches: boolean };
+  }>(res);
+  const response = postEventResponseFromWire(wire);
+  // The server sends `pending: false` with a settlement when this prompt was already
+  // settled. `matches` says whether the settling verdict is this same verdict, a retry.
+  if (wire.pending === false && wire.resolution !== undefined) {
+    return { ...response, settled: wire.resolution };
+  }
+  return response;
 }
+
+/** How a prompt the verdict arrived for was already settled, when it was. */
+export interface SettledPrompt {
+  /** `answered` when a verdict settled it; `closed` when it expired or was cancelled. */
+  state: "answered" | "closed";
+  /** The settling verdict's action, or null when closed without one. */
+  action: string | null;
+  /** True when the settling verdict is this one, so the retry succeeded. */
+  matches: boolean;
+}
+
+/** The result of answering a prompt: the usual response, plus its settlement when it was already settled. */
+export type ApproveResponse = PostEventResponse & { settled?: SettledPrompt };

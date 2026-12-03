@@ -40,10 +40,12 @@ Limitations:
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from cachetools import LRUCache
 
@@ -68,12 +70,15 @@ _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered",
 # resolve, including a resolve followed by a re-park inside one stream tick,
 # where the count alone reads the same. Clients key their snapshot on it.
 _revisions: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
-# Elicitation ids this process has seen resolved, so a verdict for one of them
-# is rejected as no longer pending instead of being recorded as a verdict for a
-# question nobody is waiting on. Only positive evidence counts: an id this
-# process never saw keeps the accept-and-tombstone behavior that lets a verdict
-# beat its re-park.
+# Elicitation ids this process has seen resolved. Only positive evidence counts:
+# an id this process never saw keeps the accept-and-tombstone behavior that lets
+# a verdict beat its re-park.
 _resolved_ids: WorkspaceScopedCache[tuple[str, str], bool] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
+# The verdict that settled each seen-resolved prompt: its action and a digest of
+# its content, so a retry of the same verdict can be told from a different one.
+_settling_verdicts: WorkspaceScopedCache[tuple[str, str], tuple[str, str]] = WorkspaceScopedCache(
     lambda: LRUCache(maxsize=4096)
 )
 # The last revision handed out, so revisions are strictly increasing in this
@@ -176,6 +181,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
             _resolved_ids.pop((conversation_id, elicitation_id), None)
+            _settling_verdicts.pop((conversation_id, elicitation_id), None)
             _bump_revision_locked(conversation_id)
             count = len(ids)
         _notify_count_hook(conversation_id, count)
@@ -296,22 +302,78 @@ def revisions_for(conversation_ids: list[str]) -> dict[str, int]:
         return {conv_id: _revisions.get(conv_id, 0) for conv_id in conversation_ids}
 
 
+class Settlement(NamedTuple):
+    """How a prompt this process saw resolved was settled.
+
+    :ivar action: The settling verdict's action (``"accept"``, ``"decline"``,
+        ``"cancel"``), or ``None`` when it was closed without a verdict (the
+        prompt expired, or the runner cancelled it).
+    :ivar digest: :func:`verdict_digest` of the settling verdict, or ``None``.
+    """
+
+    action: str | None
+    digest: str | None
+
+
+def verdict_digest(action: str, content: Any) -> str:
+    """
+    Digest a verdict's action and content, so two verdicts compare equal exactly when they agree.
+
+    :param action: The verdict action, e.g. ``"accept"``.
+    :param content: The verdict's form content, or ``None``.
+    :returns: A hex SHA-256 digest of the canonical JSON of both.
+    """
+    canonical = json.dumps({"action": action, "content": content}, sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def note_verdict(conversation_id: str, elicitation_id: str, action: str, digest: str) -> None:
+    """
+    Record the verdict that is settling a prompt this process still holds as pending.
+
+    Called before the resolution is published, so the verdict that resolves the
+    prompt is the one recorded. A later verdict for the same prompt does not
+    replace it.
+
+    :param conversation_id: Session that owns the prompt.
+    :param elicitation_id: Elicitation correlation id.
+    :param action: The verdict action.
+    :param digest: :func:`verdict_digest` of the verdict.
+    """
+    with _lock:
+        if elicitation_id in _pending.get(conversation_id, {}):
+            _settling_verdicts[(conversation_id, elicitation_id)] = (action, digest)
+
+
+def settlement_for(conversation_id: str, elicitation_id: str) -> Settlement | None:
+    """
+    Return how this process saw a prompt settled, if it did and it has not been parked since.
+
+    A ``None`` answer means nothing: the prompt may still be pending on another
+    replica, or never reached this process.
+
+    :param conversation_id: Conversation/session id that owns the prompt.
+    :param elicitation_id: Elicitation correlation id.
+    :returns: The settlement, or ``None`` when this process has not seen the prompt resolved.
+    """
+    with _lock:
+        if not _resolved_ids.get((conversation_id, elicitation_id), False):
+            return None
+        verdict = _settling_verdicts.get((conversation_id, elicitation_id))
+    if verdict is None:
+        return Settlement(action=None, digest=None)
+    return Settlement(action=verdict[0], digest=verdict[1])
+
+
 def was_resolved(conversation_id: str, elicitation_id: str) -> bool:
     """
     Report whether this process saw the prompt resolved and has not seen it parked since.
 
-    A ``False`` answer means nothing: the prompt may still be pending on
-    another replica, or never reached this process. Callers use only a
-    ``True`` answer, to refuse a verdict for a prompt that is no longer waiting.
-
-    :param conversation_id: Conversation/session id that owns the prompt,
-        e.g. ``"conv_abc123"``.
-    :param elicitation_id: Elicitation correlation id, e.g. ``"elicit_abc123"``.
-    :returns: ``True`` when the resolution was seen here and the prompt has not
-        been parked again since.
+    :param conversation_id: Conversation/session id that owns the prompt.
+    :param elicitation_id: Elicitation correlation id.
+    :returns: ``True`` when :func:`settlement_for` would return a settlement.
     """
-    with _lock:
-        return _resolved_ids.get((conversation_id, elicitation_id), False)
+    return settlement_for(conversation_id, elicitation_id) is not None
 
 
 def count_for(conversation_id: str) -> int:
@@ -326,6 +388,27 @@ def count_for(conversation_id: str) -> int:
     with _lock:
         ids = _pending.get(conversation_id)
         return len(ids) if ids is not None else 0
+
+
+def counts_and_revisions_for(
+    conversation_ids: list[str],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """
+    Read pending counts and revisions in one locked pass, so they describe the same moment.
+
+    Reading them separately could pair a count from before a park with the
+    revision from after it, and a client would keep the old count.
+
+    :param conversation_ids: Conversation/session ids to query.
+    :returns: ``(counts, revisions)``, each mapping every input id to its value.
+    """
+    with _lock:
+        counts = {
+            conv_id: len(_pending[conv_id]) if conv_id in _pending else 0
+            for conv_id in conversation_ids
+        }
+        revisions = {conv_id: _revisions.get(conv_id, 0) for conv_id in conversation_ids}
+    return counts, revisions
 
 
 def counts_for(conversation_ids: list[str]) -> dict[str, int]:
@@ -498,4 +581,5 @@ def reset_for_tests() -> None:
         _native_resolutions.clear()
         _revisions.clear()
         _resolved_ids.clear()
+        _settling_verdicts.clear()
     _observer = None

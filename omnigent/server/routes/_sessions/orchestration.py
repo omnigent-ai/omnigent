@@ -2868,36 +2868,6 @@ async def _resolve_native_delivery(
     return True
 
 
-def _refuse_if_resolved(session_id: str, elicitation_id: object) -> None:
-    """
-    Reject a verdict for a prompt this process has seen resolved.
-
-    A client holds a card from an earlier snapshot, so its verdict can name a
-    prompt that was answered, timed out, or cancelled since. Recording that
-    verdict would answer nothing, and the card would read "Submitted" while
-    the question the session is waiting on stays unanswered. Only a prompt
-    seen resolved here and not parked again is refused. A prompt that is still
-    pending, or never reached this process, keeps the accept-and-tombstone
-    path, so a verdict that arrives before its re-park is still adopted.
-
-    :param session_id: Session that owns the prompt, e.g. ``"conv_abc123"``.
-    :param elicitation_id: Elicitation correlation id from the verdict body.
-    :raises OmnigentError: 409 ``CONFLICT`` when the prompt is no longer pending.
-    """
-    if not isinstance(elicitation_id, str) or not elicitation_id:
-        return
-    if pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is not None:
-        return
-    future = _harness_elicitation_registry.get(elicitation_id)
-    if future is not None and not future.done():
-        return
-    if pending_elicitations.was_resolved(session_id, elicitation_id):
-        raise OmnigentError(
-            "This prompt was already answered or is no longer pending.",
-            code=ErrorCode.CONFLICT,
-        )
-
-
 async def _resolve_elicitation(
     session_id: str,
     data: dict[str, Any],
@@ -2955,7 +2925,16 @@ async def _resolve_elicitation(
     # matches, no resolved event published) rather than 500-ing the
     # client — the runner forward still fires so the runner can reject.
     elicitation_id = data.get("elicitation_id", "")
-    _refuse_if_resolved(session_id, elicitation_id)
+    # Record the verdict that settles a still-pending prompt, so a later retry of
+    # the same verdict can be recognised as already applied (see the resolve route).
+    action = data.get("action")
+    if isinstance(elicitation_id, str) and elicitation_id and isinstance(action, str):
+        pending_elicitations.note_verdict(
+            session_id,
+            elicitation_id,
+            action,
+            pending_elicitations.verdict_digest(action, data.get("content")),
+        )
     content = data.get("content")
     if (
         isinstance(elicitation_id, str)

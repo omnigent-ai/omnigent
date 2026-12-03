@@ -5002,27 +5002,54 @@ describe("chatStore — submitApproval", () => {
     expect(useChatStore.getState().blocks).toHaveLength(0);
   });
 
-  it("keeps the card answered when the server reports the prompt already settled", async () => {
-    // A 409 conflict means the verdict is already recorded (an earlier delivery's response
-    // was lost) or another surface answered it. Rolling back would offer buttons again.
+  it("shows the recorded settlement when the prompt was already answered differently", async () => {
+    // The server answers 202 for a prompt it already settled, with the settlement. The
+    // card must show how it was settled (here: declined elsewhere), not this answer.
     useChatStore.setState({
       conversationId: "conv_abc",
       blocks: [elicitationBlock("elic_settled")],
     });
     fetchMock.mockImplementationOnce(() =>
       mockResponse(
-        { error: { code: "conflict", message: "already answered" } },
-        { ok: false, status: 409 },
+        {
+          queued: false,
+          pending: false,
+          resolution: { state: "answered", action: "decline", matches: false },
+        },
+        { ok: true, status: 202 },
       ),
     );
 
     await useChatStore.getState().submitApproval("elic_settled", "accept");
 
     const block = useChatStore.getState().blocks[0];
-    expect(block?.type).toBe("elicitation");
     if (block?.type !== "elicitation") throw new Error("expected an elicitation block");
     expect(block.status).toBe("responded");
-    expect(block.response).not.toBeNull();
+    expect(block.response?.action).toBe("decline");
+  });
+
+  it("treats a retry of the settling verdict as success", async () => {
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      blocks: [elicitationBlock("elic_retry")],
+    });
+    fetchMock.mockImplementationOnce(() =>
+      mockResponse(
+        {
+          queued: false,
+          pending: false,
+          resolution: { state: "answered", action: "accept", matches: true },
+        },
+        { ok: true, status: 202 },
+      ),
+    );
+
+    await useChatStore.getState().submitApproval("elic_retry", "accept");
+
+    const block = useChatStore.getState().blocks[0];
+    if (block?.type !== "elicitation") throw new Error("expected an elicitation block");
+    expect(block.status).toBe("responded");
+    expect(block.response?.action).toBe("accept");
   });
 
   it("rolls back to 'pending' when the network call fails", async () => {

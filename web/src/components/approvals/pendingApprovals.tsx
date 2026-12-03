@@ -16,7 +16,7 @@ import {
   currentHoldToken,
   observeSessionPendingElicitations,
 } from "@/lib/localElicitationResolutions";
-import { ApiError, approve, getSession } from "@/lib/sessionsApi";
+import { approve, getSession } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 
 /**
@@ -28,11 +28,6 @@ function refetchPendingSnapshot(queryClient: QueryClient, sessionId: string): vo
   void queryClient
     .cancelQueries({ queryKey })
     .then(() => queryClient.invalidateQueries({ queryKey }));
-}
-
-/** Whether the server refused a verdict because the prompt is no longer pending (HTTP 409). */
-function isNoLongerPendingError(error: unknown): boolean {
-  return error instanceof ApiError && error.status === 409;
 }
 
 /** An optimistic verdict, mirroring the chat store's flip until the server drops the prompt. */
@@ -171,17 +166,36 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
         ...(content === undefined ? {} : { content }),
         ...(meta === undefined ? {} : { _meta: meta }),
       }).then(
-        () => {
+        (response) => {
           if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
           pendingSubmissions.current.delete(elicitationId);
           acknowledgeLocalElicitationResolution(elicitationId, holdToken);
           clearAskUserQuestionDraft(elicitationId);
+          const settled = response.settled;
+          if (settled !== undefined && !settled.matches) {
+            // Settled by something other than this answer (another surface, or expiry):
+            // show how it was settled. The refetch below drops the card.
+            setResponded((prev) =>
+              prev[elicitationId] !== verdict
+                ? prev
+                : {
+                    ...prev,
+                    [elicitationId]: {
+                      action:
+                        settled.action === "accept" || settled.action === "decline"
+                          ? settled.action
+                          : "cancel",
+                      attempt,
+                    },
+                  },
+            );
+          }
           void queryClient.invalidateQueries({ queryKey: ["conversations"] });
           // Read the session's prompts again: the answer may have been followed by a
           // re-ask that the list row has not caught up with yet.
           refetchPendingSnapshot(queryClient, item.row.id);
         },
-        (error: unknown) => {
+        () => {
           if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
           pendingSubmissions.current.delete(elicitationId);
           cancelLocalElicitationResolution(elicitationId, holdToken);
@@ -192,11 +206,6 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
             const { [elicitationId]: _respondedVerdict, ...pendingVerdicts } = prev;
             return pendingVerdicts;
           });
-          // A 409 means this prompt is no longer waiting on the user, so the card
-          // must go. Refetch both views to show what the session is waiting on now.
-          if (isNoLongerPendingError(error)) {
-            void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-          }
           refetchPendingSnapshot(queryClient, item.row.id);
         },
       );

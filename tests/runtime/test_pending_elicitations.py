@@ -822,3 +822,56 @@ def test_reset_for_tests_clears_revisions_and_resolution_evidence() -> None:
     pending_elicitations.reset_for_tests()
     assert pending_elicitations.revision_for("conv_z") == 0
     assert not pending_elicitations.was_resolved("conv_z", "elicit_z")
+
+
+def test_settlement_records_the_verdict_that_settled_the_prompt() -> None:
+    """
+    A prompt settled by a verdict reports that verdict's action and digest.
+
+    A later verdict does not replace it.
+    """
+    pending_elicitations.record_publish("conv_s", _elicit_event("elicit_s"))
+    accepted = pending_elicitations.verdict_digest("accept", {"format": "Parquet"})
+    pending_elicitations.note_verdict("conv_s", "elicit_s", "accept", accepted)
+    pending_elicitations.resolve("conv_s", "elicit_s")
+    pending_elicitations.note_verdict(
+        "conv_s", "elicit_s", "decline", pending_elicitations.verdict_digest("decline", None)
+    )
+
+    settled = pending_elicitations.settlement_for("conv_s", "elicit_s")
+    assert settled == pending_elicitations.Settlement(action="accept", digest=accepted)
+
+
+def test_settlement_without_a_verdict_is_closed() -> None:
+    """
+    A prompt resolved without a verdict (it expired or the runner cancelled it) has no action.
+    """
+    pending_elicitations.record_publish("conv_c", _elicit_event("elicit_c"))
+    pending_elicitations.resolve("conv_c", "elicit_c")
+    assert pending_elicitations.settlement_for("conv_c", "elicit_c") == (
+        pending_elicitations.Settlement(action=None, digest=None)
+    )
+
+
+def test_settlement_is_none_for_an_unseen_or_pending_prompt() -> None:
+    pending_elicitations.record_publish("conv_p", _elicit_event("elicit_p"))
+    assert pending_elicitations.settlement_for("conv_p", "elicit_p") is None
+    assert pending_elicitations.settlement_for("conv_p", "elicit_unseen") is None
+
+
+def test_verdict_digest_is_stable_and_sensitive_to_content() -> None:
+    first = pending_elicitations.verdict_digest("accept", {"a": 1, "b": 2})
+    assert first == pending_elicitations.verdict_digest("accept", {"b": 2, "a": 1})
+    assert first != pending_elicitations.verdict_digest("accept", {"a": 1, "b": 3})
+    assert first != pending_elicitations.verdict_digest("decline", {"a": 1, "b": 2})
+
+
+def test_counts_and_revisions_come_from_one_read() -> None:
+    pending_elicitations.record_publish("conv_x", _elicit_event("elicit_x1"))
+    pending_elicitations.record_publish("conv_x", _elicit_event("elicit_x2"))
+    counts, revisions = pending_elicitations.counts_and_revisions_for(["conv_x", "conv_none"])
+    assert counts == {"conv_x": 2, "conv_none": 0}
+    assert revisions == {
+        "conv_x": pending_elicitations.revision_for("conv_x"),
+        "conv_none": 0,
+    }

@@ -171,11 +171,12 @@ async def test_post_resolve_already_resolved_is_idempotent(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    Resolving an already-resolved elicitation returns 409 CONFLICT.
+    Resolving an already-resolved elicitation returns 202 with its settlement.
 
-    A stale card can submit an answer for a prompt that was answered in
-    another tab or has since been re-asked. The server must not report that
-    verdict as recorded, so the client can roll the card back and refetch.
+    A stale card can submit an answer for a prompt that was answered in another
+    tab or has since been re-asked. The response reports how the prompt was settled
+    and whether this verdict is that settlement, so the client can tell a lost
+    response from a different answer.
     """
     from omnigent.runtime import pending_elicitations
 
@@ -193,14 +194,58 @@ async def test_post_resolve_already_resolved_is_idempotent(
         async with asyncio.timeout(5):
             _ = await hook_task
 
-        # Second resolve — the prompt is already answered, so a verdict for it
-        # is refused rather than reported as recorded.
+        # Second resolve with a different verdict: accepted as before, and the response
+        # says the prompt was already settled by a different answer.
         second = await client.post(
             f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
             json={"action": "decline"},
         )
-        assert second.status_code == 409, second.text
-        assert second.json()["error"]["code"] == "conflict", second.text
+        assert second.status_code == 202, second.text
+        assert second.json() == {
+            "queued": False,
+            "pending": False,
+            "resolution": {"state": "answered", "action": "accept", "matches": False},
+        }
+    finally:
+        if not hook_task.done():
+            hook_task.cancel()
+            await asyncio.gather(hook_task, return_exceptions=True)
+        pending_elicitations.reset_for_tests()
+
+
+async def test_post_resolve_identical_retry_reports_the_settlement_matches(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A retry of the verdict that settled a prompt reports ``matches: true``, so a client
+    whose first response was lost treats the retry as success.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    agent = await create_test_agent(client, "test-identical-retry")
+    session_id = await _create_session(client, agent["id"])
+    hook_task, elicitation_id = await _park_permission_hook(client, session_id)
+    try:
+        first = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            json={"action": "accept"},
+        )
+        assert first.status_code == 202, first.text
+        assert first.json() == {"queued": False}
+        async with asyncio.timeout(5):
+            _ = await hook_task
+
+        retry = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            json={"action": "accept"},
+        )
+        assert retry.status_code == 202, retry.text
+        assert retry.json()["pending"] is False
+        assert retry.json()["resolution"] == {
+            "state": "answered",
+            "action": "accept",
+            "matches": True,
+        }
     finally:
         if not hook_task.done():
             hook_task.cancel()

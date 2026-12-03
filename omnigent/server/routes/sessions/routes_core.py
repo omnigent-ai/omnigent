@@ -3378,8 +3378,9 @@ def register_core_routes(
             )
             # In-memory lookup — no I/O, so batching avoids re-acquiring
             # the index's lock per row but otherwise has no DB cost.
-            pending_counts = pending_elicitations.counts_for(conv_ids)
-            pending_revisions = pending_elicitations.revisions_for(conv_ids)
+            pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
+                conv_ids
+            )
             pull_requests = _pull_requests_from_summaries(batch.pull_request_summaries)
             # Settle orphaned running/waiting rows only after stale heartbeats
             # and a missing local cache entry justify a cross-replica probe.
@@ -3646,8 +3647,7 @@ def register_core_routes(
             _pull_requests_for(conv_ids),
         )
         agent_names_by_id, harnesses_by_id = agent_metadata
-        pending_counts = pending_elicitations.counts_for(conv_ids)
-        pending_revisions = pending_elicitations.revisions_for(conv_ids)
+        pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(conv_ids)
         items = [
             _build_session_list_item(
                 conv,

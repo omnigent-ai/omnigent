@@ -4152,26 +4152,36 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     elicitationVerdictsInFlight.add(elicitationId);
     bumpElicitationVerdictRevision(sessionId, elicitationId);
     try {
-      await approveElicitation(targetSessionId, elicitationId, {
+      const response = await approveElicitation(targetSessionId, elicitationId, {
         action,
         ...(content === undefined ? {} : { content }),
         ...(meta === undefined ? {} : { _meta: meta }),
       });
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
       clearAskUserQuestionDraft(elicitationId);
-      if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
+      const settled = response.settled;
+      if (settled !== undefined && !settled.matches) {
+        // The prompt was already settled by something other than this verdict (another
+        // surface, or expiry). Show how it was settled, not this answer.
+        write((s) => ({
+          blocks: s.blocks.map((b) =>
+            b.type === "elicitation" && b.elicitationId === elicitationId
+              ? {
+                  ...b,
+                  status: "responded",
+                  response:
+                    settled.action === null
+                      ? { action: "auto_resolved", reason: "unanswered" }
+                      : { action: settled.action as "accept" | "decline" | "cancel" },
+                }
+              : b,
+          ),
+        }));
+      } else if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
         void recheckAnsweredElicitation(sessionId, elicitationId);
       }
-    } catch (error) {
+    } catch {
       cancelLocalElicitationResolution(elicitationId, holdToken);
-      if (error instanceof ApiError && error.code === "conflict") {
-        // The server already settled this prompt: an earlier delivery of this verdict
-        // was recorded (its response was lost), or another surface answered it. Keep the
-        // card answered, and revive it only if the snapshot shows it still waiting. Rolling
-        // back here would offer buttons for a prompt that is no longer waiting.
-        void recheckAnsweredElicitation(sessionId, elicitationId);
-        return;
-      }
       // Roll back to pending so the user can retry. Surfacing the
       // error is a future affordance — for now, the buttons
       // reappear and the user can try again.

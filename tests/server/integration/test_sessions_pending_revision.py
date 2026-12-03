@@ -94,8 +94,8 @@ async def test_stale_verdict_for_an_answered_prompt_is_refused_after_a_re_ask(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    A card still showing the answered question gets 409 once the session asks again,
-    and the question the session is waiting on stays pending for its own card.
+    A card still showing the answered question is told it was already answered once the
+    session asks again, and the question the session is waiting on stays pending.
     """
     agent = await create_test_agent(client, "test-revision-stale-card")
     session_id = await _create_session(client, agent["id"])
@@ -118,7 +118,10 @@ async def test_stale_verdict_for_an_answered_prompt_is_refused_after_a_re_ask(
             f"/v1/sessions/{session_id}/elicitations/{first_id}/resolve",
             json={"action": "accept", "content": {"format": "Parquet"}},
         )
-        assert stale.status_code == 409, stale.text
+        assert stale.status_code == 202, stale.text
+        assert stale.json()["pending"] is False
+        # The settling answer had no content, so this stale card's answer does not match it.
+        assert stale.json()["resolution"]["matches"] is False
         assert await _snapshot_prompt_ids(client, session_id) == [second_id]
 
         current = await client.post(
