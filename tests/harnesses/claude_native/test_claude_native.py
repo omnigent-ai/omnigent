@@ -401,6 +401,7 @@ def test_claude_terminal_request_launcher_plugin_wraps(tmp_path, monkeypatch) ->
     """
 
     from omnigent.claude_launcher import ClaudeLauncher
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 
     class _IsaacLauncher(ClaudeLauncher):
         def launch(self, command, args):
@@ -410,10 +411,11 @@ def test_claude_terminal_request_launcher_plugin_wraps(tmp_path, monkeypatch) ->
     monkeypatch.setattr(importlib.metadata, "entry_points", lambda *, group: [entry_point])
     monkeypatch.setenv("OMNIGENT_CLAUDE_LAUNCHER", "isaac")
     monkeypatch.chdir(tmp_path)
+    bridge_dir = _test_bridge_dir(tmp_path, monkeypatch)
     body = claude_native._claude_terminal_request(
         ("--resume", "s", "--append-system-prompt", "Review like a staff engineer."),
         command="claude",
-        bridge_dir=_test_bridge_dir(tmp_path, monkeypatch),
+        bridge_dir=bridge_dir,
         append_system_prompt="Claude Code is running in the session terminal.",
     )
     spec = body["spec"]
@@ -421,15 +423,17 @@ def test_claude_terminal_request_launcher_plugin_wraps(tmp_path, monkeypatch) ->
     # Claude's argv is now passed through isaac after the ``--`` separator.
     assert spec["args"][0] == "--"
     assert spec["args"][1:3] == ["--resume", "s"]
-    # Omnigent's prompt joins the caller's flag, so the launch carries the caller's prompt once.
+    # A resumed launch keeps the caller's flag as is; Omnigent's prompt rides SessionStart.
     prompt_values = [
         spec["args"][index + 1]
         for index, arg in enumerate(spec["args"])
         if arg == "--append-system-prompt"
     ]
-    assert prompt_values == [
-        "Claude Code is running in the session terminal.\n\nReview like a staff engineer."
-    ]
+    assert prompt_values == ["Review like a staff engineer."]
+    startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    assert startup_context.read_text(encoding="utf-8") == (
+        "Claude Code is running in the session terminal."
+    )
     # The bridge MCP + hook injection still rides along.
     assert "--mcp-config" in spec["args"]
     assert "--settings" in spec["args"]
