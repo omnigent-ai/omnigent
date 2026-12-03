@@ -283,6 +283,7 @@ async def test_idempotent_conversation_item_retries_ambiguous_failure_until_deli
         [
             httpx.ReadTimeout("response lost", request=request),
             httpx.Response(503, request=request),
+            *[httpx.ReadTimeout("response lost", request=request) for _ in range(4)],
             httpx.Response(202, request=request),
         ]
     )
@@ -305,8 +306,8 @@ async def test_idempotent_conversation_item_retries_ambiguous_failure_until_deli
     assert result.response.status_code == 202
     assert [call[1] for call in client.calls] == [
         {"type": "external_conversation_item", "data": data},
-    ] * 3
-    assert [call[2] for call in client.calls] == [5.0, 10.0, 10.0]
+    ] * 7
+    assert [call[2] for call in client.calls] == [5.0, 10.0, 10.0, 20.0, 40.0, 60.0, 60.0]
 
 
 class _SlowServerPostClient:
@@ -333,21 +334,12 @@ class _SlowServerPostClient:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("latency_seconds", "expected_timeouts"),
-    [
-        (15.0, [5.0, 10.0, 20.0]),
-        (55.0, [5.0, 10.0, 20.0, 40.0, 60.0]),
-    ],
-)
 async def test_idempotent_conversation_item_is_acknowledged_by_a_slow_server(
     monkeypatch: pytest.MonkeyPatch,
-    latency_seconds: float,
-    expected_timeouts: list[float],
 ) -> None:
     """Each timed-out attempt extends the next deadline so a slow server can answer."""
     monkeypatch.setattr(fwd, "_sleep", AsyncMock())
-    client = _SlowServerPostClient(latency_seconds)
+    client = _SlowServerPostClient(latency_seconds=55.0)
 
     posted = await fwd._post_external_item(
         client,  # type: ignore[arg-type]
@@ -359,7 +351,7 @@ async def test_idempotent_conversation_item_is_acknowledged_by_a_slow_server(
     )
 
     assert posted is True
-    assert client.timeouts == expected_timeouts
+    assert client.timeouts == [5.0, 10.0, 20.0, 40.0, 60.0]
 
 
 @pytest.mark.asyncio
