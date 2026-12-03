@@ -209,6 +209,14 @@ describe("itemsToBlocks — flat shape", () => {
     }
   });
 
+  it("carries a message's origin onto its block, so a /loop run can be labelled", () => {
+    const typed = { ...userMessage("resp_user", "check CI"), user_authored: true };
+    expect(itemsToBlocks([{ ...typed, origin: "loop" }])).toMatchObject([
+      { type: "user_message", origin: "loop" },
+    ]);
+    expect(itemsToBlocks([typed])[0]).not.toHaveProperty("origin");
+  });
+
   it("keeps legacy teammate handbacks out of the transcript while preserving user discussion", () => {
     const envelope =
       '<teammate-message teammate_id="reviewer" summary="Review complete">Ready</teammate-message>';
@@ -647,6 +655,45 @@ describe("itemsToBlocks — answered question and plan cards", () => {
     const card = itemsToBlocks(items)[0] as ElicitationBlock;
     expect(card.response?.content).toEqual({
       "Which library should we use?": "whatever you think",
+    });
+  });
+
+  it("keeps a tagged answer whole, including its session marker's quotes", () => {
+    const tagged =
+      'Base it on the fix from [Session: "Fix CI" id=s_ci subagent=no]\n\n' +
+      "[Tagged sessions: read with sys_session_get_history]";
+    const items: ConversationItem[] = [
+      userMessage("resp_1", "Pick for me"),
+      functionCall("resp_1", "c1", "AskUserQuestion", QUESTIONS, "fc_c1", "claude-native-ui"),
+      functionCallOutput(
+        "resp_1",
+        "c1",
+        `Your questions have been answered: "Which library should we use?"="${tagged}", ` +
+          '"Ship the "fast path" too?"="Yes". You can now continue with these answers in mind.',
+      ),
+    ];
+    const card = itemsToBlocks(items)[1] as ElicitationBlock;
+    expect(card.response?.content).toEqual({
+      "Which library should we use?": tagged,
+      'Ship the "fast path" too?': "Yes",
+    });
+  });
+
+  it("keeps an answer with several quotes, when it is the last one", () => {
+    const items: ConversationItem[] = [
+      userMessage("resp_1", "Pick for me"),
+      functionCall("resp_1", "c1", "AskUserQuestion", QUESTIONS, "fc_c1", "claude-native-ui"),
+      functionCallOutput(
+        "resp_1",
+        "c1",
+        'Your questions have been answered: "Which library should we use?"="date-fns", ' +
+          '"Ship the "fast path" too?"="Say "yes", then "ship" it". You can now continue.',
+      ),
+    ];
+    const card = itemsToBlocks(items)[1] as ElicitationBlock;
+    expect(card.response?.content).toEqual({
+      "Which library should we use?": "date-fns",
+      'Ship the "fast path" too?': 'Say "yes", then "ship" it',
     });
   });
 

@@ -103,7 +103,7 @@ export type EngineComposerInput = Omit<ComposerInputProps, "onKeyDown"> & {
 };
 
 /** The engine a ChatComposer renders, for the inputs inside it (the tail and quote blocks). */
-const ComposerEngineContext = createContext<ComposerInputEngine>("textarea");
+export const ComposerEngineContext = createContext<ComposerInputEngine>("textarea");
 
 type ChatComposerInputProps =
   | {
@@ -113,6 +113,7 @@ type ChatComposerInputProps =
       draftKey?: undefined;
       activeInputId?: undefined;
       onActiveInputChange?: undefined;
+      onRenderedEngineChange?: undefined;
     }
   | {
       /** The engine to switch to; the composer hands off once that is safe. */
@@ -126,6 +127,8 @@ type ChatComposerInputProps =
       activeInputId?: string | null;
       /** The active input, on its new engine, after a switch. */
       onActiveInputChange?: (target: ComposerTextTarget) => void;
+      /** The engine rendered, told at mount and in the commit of each switch. */
+      onRenderedEngineChange?: (engine: ComposerInputEngine) => void;
     };
 
 type ChatComposerProps = ChatComposerBaseProps & ChatComposerInputProps;
@@ -174,6 +177,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
     draftKey,
     activeInputId,
     onActiveInputChange,
+    onRenderedEngineChange,
     keyboard,
     slots,
     actions,
@@ -197,7 +201,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
   const renderedEngine = useComposerEngineHandoff(
     engine === "codemirror" && chunkReady ? "codemirror" : "textarea",
     rootRef,
-    { dictating, draftKey, activeInputId, onActiveInputChange },
+    { dictating, draftKey, activeInputId, onActiveInputChange, onRenderedEngineChange },
   );
   const [focusWithin, setFocusWithin] = useState(false);
   const [uncontrolledValue, setUncontrolledValue] = useState(input.defaultValue ?? "");
@@ -257,7 +261,13 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
         data-composer-input-area
         className={cn(
           panel && "flex min-h-0 flex-1 flex-col overflow-y-auto",
-          !panel && slots?.inputPrefix && "max-h-[320px] overflow-y-auto",
+          // A host can lower these caps with CSS variables, as a space's composer popover does
+          // to keep Send in view: under its budget the whole region, padding included, is capped.
+          !panel &&
+            slots?.inputPrefix &&
+            "max-h-[var(--composer-input-max-height,320px)] overflow-y-auto",
+          !panel &&
+            "in-data-[composer-budget]:max-h-(--composer-input-max-height) in-data-[composer-budget]:overflow-y-auto",
         )}
       >
         <ComposerEngineContext.Provider value={renderedEngine}>
@@ -294,7 +304,16 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
         </ComposerEngineContext.Provider>
         {slots?.inputHint}
       </ComposerInputArea>
-      {slots?.attachments}
+      {slots?.attachments && (
+        // One region for every attachment row (files, review comments), which a host can cap as
+        // a whole: a space's composer popover sets `data-composer-budget` and the height.
+        <div
+          data-composer-attachments
+          className="in-data-[composer-budget]:max-h-(--composer-attachments-max-height) in-data-[composer-budget]:overflow-y-auto"
+        >
+          {slots.attachments}
+        </div>
+      )}
       <ComposerActionRow
         ref={actionRowRef}
         data-composer-actions
@@ -512,6 +531,7 @@ export function ComposerEngineInput({
     className,
     mentionTokens,
     commandToken,
+    replyQuotes,
     autoFocus,
     ...rest
   } = input;
@@ -538,6 +558,7 @@ export function ComposerEngineInput({
         heightMode={heightMode}
         mentionTokens={mentionTokens}
         commandToken={commandToken}
+        replyQuotes={replyQuotes}
         autoFocus={autoFocusOnMount}
         onKeyDown={handleKeyDown}
       />
@@ -664,7 +685,7 @@ export const ComposerTextarea = forwardRef<
     <textarea
       ref={ref}
       className={cn(
-        "composer-input-text relative max-h-[180px] w-full resize-none overflow-y-auto border-none bg-transparent p-0 text-ui text-foreground outline-none [scrollbar-width:none] placeholder:text-muted-foreground disabled:opacity-60 md:min-h-[42px] md:select-text [&::-webkit-scrollbar]:hidden",
+        "composer-input-text relative max-h-[min(180px,var(--composer-editor-max-height,180px))] w-full resize-none overflow-y-auto border-none bg-transparent p-0 text-ui text-foreground outline-none [scrollbar-width:none] placeholder:text-muted-foreground disabled:opacity-60 md:min-h-[42px] md:select-text [&::-webkit-scrollbar]:hidden",
         className,
       )}
       {...props}

@@ -22,6 +22,7 @@ import json
 import re
 import threading
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -45,6 +46,7 @@ from omnigent.entities import (
 )
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.bundles import bundle_location
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._host_worktree import (
     WORKTREE_ROOT_LABEL_KEY,
     worktree_root_fingerprint,
@@ -59,6 +61,7 @@ from omnigent.server.scheduled.fire import (
     build_busy_until,
     build_on_fire,
     build_run_now,
+    build_session_busy,
 )
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 from omnigent.server.scheduled.source_session import (
@@ -66,17 +69,24 @@ from omnigent.server.scheduled.source_session import (
     run_prompt_text,
 )
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.session_journal import open_store as open_journal_store
+from omnigent.server.workflows import open_store as open_workflow_store
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    MUTED_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     SessionActivity,
+    muted_label_key,
 )
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.helpers import build_agent_bundle
 
 # The trigger form's saved state; see encodeTriggerPrompt in web/.../triggerTemplates.ts.
@@ -182,6 +192,16 @@ class FakeAgentCache:
 
     def load(self, agent_id: str, bundle_location: str, **_: Any) -> _FakeLoadedAgent:
         return _FakeLoadedAgent(self._harness, self._reasoning_effort, self._permission_mode)
+
+    def load_spec(self, agent_id: str, bundle_location: str, **_: Any) -> Any:
+        from omnigent.spec import AgentSpec, ExecutorSpec
+
+        executor = _FakeExecutor(self._harness, self._reasoning_effort, self._permission_mode)
+        return AgentSpec(
+            spec_version=1,
+            name="assistant",
+            executor=ExecutorSpec(type=executor.type, config=executor.config),
+        )
 
 
 class FakeScheduledTaskStore:
@@ -852,6 +872,17 @@ async def test_active_creates_session_grant_and_run(
     assert len(store.runs) == 1
     assert any("last_run_at" in u for u in store.updates)
     assert any("last_run_conversation_id" in u for u in store.updates)
+
+
+@pytest.mark.parametrize("user_id", [None, "alice@example.com"])
+@pytest.mark.parametrize("notifications", [True, False])
+def test_notifications_off_mutes_each_new_session_for_its_owner(
+    user_id: str | None, notifications: bool
+) -> None:
+    labels = fire_mod._session_labels(_task(user_id=user_id, notifications=notifications))
+
+    muted = {key: value for key, value in labels.items() if key.startswith(MUTED_LABEL_KEY)}
+    assert muted == ({} if notifications else {muted_label_key(user_id): "1"})
 
 
 class _ListLabelSelection:
@@ -2731,15 +2762,22 @@ async def test_run_now_missing_row_is_noop(row) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_now_rechecks_deleted_state_before_session_creation() -> None:
-    store = SequencedScheduledTaskStore([_task(), _task(state="deleted")])
+@pytest.mark.parametrize("retargeted", [False, True])
+async def test_run_now_rechecks_deleted_state_before_session_creation(retargeted) -> None:
+    original = _task(session_mode="continue", session_id="session-original")
+    changed = (
+        _task(session_mode="continue", session_id="session-changed")
+        if retargeted
+        else _task(state="deleted", session_mode="continue", session_id="session-original")
+    )
+    store = SequencedScheduledTaskStore([original, changed])
     conversations = FakeConversationStore()
 
     async def launch(conv, task):
         pytest.fail("a deleted task must not launch a runner")
 
     run_now = build_run_now(_deps(store, conversation_store=conversations), launch_dispatch=launch)
-    assert await run_now(0, "task_1") is True
+    assert await run_now(0, "task_1", authorized_session_id="session-original") is True
     await _drain()
     assert conversations.created == []
     assert store.runs == []
@@ -3026,8 +3064,11 @@ async def _fire_once(deps: FireDeps) -> list[Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("notifications", [True, False])
 @pytest.mark.parametrize("worktree", [False, True])
-async def test_continue_sends_the_prompt_into_the_session(worktree: bool) -> None:
+async def test_continue_sends_the_prompt_into_the_session(
+    worktree: bool, notifications: bool
+) -> None:
     from omnigent.server.routes._host_worktree import (
         WORKTREE_ROOT_LABEL_KEY,
         worktree_root_fingerprint,
@@ -3042,10 +3083,17 @@ async def test_continue_sends_the_prompt_into_the_session(worktree: bool) -> Non
             WORKTREE_ROOT_LABEL_KEY: worktree_root_fingerprint(session.workspace),
             fire_mod.SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY: worktree_root_fingerprint("/repo"),
         }
+    # The session's own mute disagrees with the task's switch, and the run keeps it.
+    if notifications:
+        session.labels = {**session.labels, muted_label_key(None): "1"}
     conv_store = _ExistingConversationStore(session)
     perm = FakePermissionStore()
     store = FakeScheduledTaskStore(
-        rows={"task_1": _continuing_task(base_branch="HEAD" if worktree else None)}
+        rows={
+            "task_1": _continuing_task(
+                base_branch="HEAD" if worktree else None, notifications=notifications
+            )
+        }
     )
 
     launched = await _fire_once(_deps(store, conversation_store=conv_store, permission_store=perm))
@@ -3057,6 +3105,11 @@ async def test_continue_sends_the_prompt_into_the_session(worktree: bool) -> Non
     assert [(run["status"], run["conversation_id"]) for run in store.runs] == [
         ("succeeded", "conv_prev")
     ]
+    written = [
+        *conv_store.label_writes.values(),
+        *(u.get("labels") or {} for u in conv_store.updated),
+    ]
+    assert not any(key.startswith(MUTED_LABEL_KEY) for labels in written for key in labels)
 
 
 @pytest.mark.asyncio
@@ -3447,15 +3500,30 @@ async def test_continue_starts_a_new_session_when_the_old_one_was_deleted() -> N
 
 
 @pytest.mark.asyncio
-async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session() -> None:
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session(scoped) -> None:
     """A reminder belongs to its session: with the session gone, nothing runs elsewhere."""
     conv_store = _ExistingConversationStore()  # conv_prev is gone
     reminder = _continuing_task(
         rrule="FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=12;BYHOUR=23;BYMINUTE=0;BYSECOND=0;COUNT=1"
     )
+    if scoped:
+        reminder = _continuing_task()
     store = FakeScheduledTaskStore(rows={"task_1": reminder})
 
-    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+    if scoped:
+        launched = []
+
+        async def launch(conv, task):
+            launched.append(conv)
+
+        run_now = build_run_now(
+            _deps(store, conversation_store=conv_store), launch_dispatch=launch
+        )
+        assert await run_now(0, "task_1", authorized_session_id=reminder.session_id)
+        await _drain()
+    else:
+        launched = await _fire_once(_deps(store, conversation_store=conv_store))
 
     assert launched == []
     assert conv_store.created == []
@@ -3465,8 +3533,9 @@ async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session() 
         ("failed", "continued_session_missing")
     ]
     # It has no next run, so the hint for recurring tasks would mislead.
-    assert "next run" not in store.runs[0]["error"]
-    assert "set a new reminder" in store.runs[0]["error"]
+    if not scoped:
+        assert "next run" not in store.runs[0]["error"]
+        assert "set a new reminder" in store.runs[0]["error"]
 
 
 @pytest.mark.asyncio
@@ -3701,6 +3770,7 @@ async def test_only_a_sandbox_session_whose_launch_failed_unbound_is_replaced(
 
     assert store.released == ([(task.id, "conv_prev")] if released else [])
     assert continued.session_id == (None if released else "conv_prev")
+    assert deps.conversation_store.deleted == (["conv_prev"] if released else [])
 
 
 @pytest.mark.asyncio
@@ -4318,10 +4388,12 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
         tracker.begin("conv_prev")
     conv_store = _ExistingConversationStore(_continued_session(host_id=None, workspace=None))
     reached: list[str | None] = []
+    unattended_flags: list[bool] = []
 
-    async def _connected(*, conv: Any, **_: Any) -> tuple[object, Any]:
+    async def _connected(*, conv: Any, unattended: bool = False, **_: Any) -> tuple[object, Any]:
         # Stands in for the runner wake path, which this test does not exercise.
         reached.append(conv.host_id)
+        unattended_flags.append(unattended)
         return object(), conv
 
     monkeypatch.setattr(sessions, "ensure_runner_connected", _connected)
@@ -4342,6 +4414,8 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
     await sending
 
     assert reached == [own]
+    # No user waits on an automation's wake, so a failing sandbox backs off.
+    assert unattended_flags == [True]
     fire_mod._send_prompt.assert_awaited_once()
 
 
@@ -4417,7 +4491,9 @@ async def test_random_worktree_is_created_per_new_session(
     )
     monkeypatch.setattr(_host_worktree, "create_worktree_on_host", create)
     for i in range(2):
-        conv = await fire_mod._create_session(deps, task, labels=fire_mod._session_labels(task))
+        conv = await fire_mod._create_session(
+            deps, task, labels=fire_mod._session_labels(task), workflow=None
+        )
         saved = deps.conversation_store.created[-1]
         assert saved["workspace"] == (f"/repo-worktrees/run-{i}/src" if enabled else source)
         assert saved["git_branch"] == (f"run-{i}" if enabled else None)
@@ -4485,6 +4561,7 @@ async def test_random_worktree_rolls_back_when_session_creation_fails(
             deps,
             _task(base_branch="HEAD", model_override="custom" if failure == "update" else None),
             labels=fire_mod._session_labels(_task()),
+            workflow=None,
         )
     assert deps.conversation_store.deleted == ([] if failure == "create" else ["conv_1"])
     assert remove.await_count == 1
@@ -4603,7 +4680,7 @@ async def test_cancelled_session_creation_waits_for_writes_before_cleanup(
     )
     task = _task(base_branch="HEAD")
     pending = asyncio.create_task(
-        fire_mod._create_session(deps, task, labels=fire_mod._session_labels(task))
+        fire_mod._create_session(deps, task, labels=fire_mod._session_labels(task), workflow=None)
     )
     try:
         await asyncio.wait_for(entered.wait(), 5)
@@ -4768,20 +4845,66 @@ def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() 
 
 
 @pytest.mark.asyncio
-async def test_a_run_starts_from_a_copy_of_the_source_session() -> None:
+@pytest.mark.parametrize(
+    ("role", "mode", "harness", "spec_mode", "refused"),
+    [
+        (False, None, "claude-native", None, False),
+        (False, "bypassPermissions", "claude-native", None, False),
+        (True, None, "claude-native", None, False),
+        (True, "default", "claude-native", None, False),
+        (True, "bypassPermissions", "claude-native", None, True),
+        (True, "default", "claude-native", "bypassPermissions", True),
+        (True, None, "cursor-native", None, True),
+        (True, "ask", "cursor-native", None, False),
+        (True, "read-only", "codex-native", None, False),
+    ],
+)
+async def test_a_run_starts_from_a_copy_of_the_source_session(
+    role: bool,
+    mode: str | None,
+    harness: str,
+    spec_mode: str | None,
+    refused: bool,
+) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if role else {}
+    conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+        id=conversation_id, agent_id="ag_1", labels=labels
+    )
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(source_session_id="conv_source", permission_mode=mode)}
+    )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
         launched.append(conv)
 
-    on_fire = build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)
+    on_fire = build_on_fire(
+        _deps(
+            store,
+            conversation_store=conv_store,
+            agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash")}),
+            agent_cache=FakeAgentCache(harness, permission_mode=spec_mode),
+        ),
+        launch_dispatch=_launch,
+    )
     await on_fire(0, "task_1")
     await _drain()
 
     assert conv_store.created == []
+    if refused:
+        assert conv_store.forked == [] and conv_store.host_bindings == [] and launched == []
+        assert [(run["status"], run["error_code"]) for run in store.runs] == [
+            ("failed", "permission_mode_not_allowed")
+        ]
+        return
     (fork,) = conv_store.forked
+    if role:
+        assert fork["extra_labels"][ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+        assert fork["override_terminal_launch_args"] == role_permission_args(harness, mode)
     assert (fork["source_id"], fork["agent_id"]) == ("conv_source", "ag_1")
     assert fork["title"].startswith("nightly (")
     # The run rebuilds its native transcript from its own copy, never another session's file.
@@ -5175,6 +5298,381 @@ async def test_a_deleted_source_session_fails_the_run_and_pauses_the_task() -> N
     assert {"id": "task_1", "state": "paused"} in store.updates
 
 
+_WORKFLOW_STEPS = [
+    {"id": "explore", "name": "Explore"},
+    {"id": "fix", "name": "Fix", "depends_on": ["explore"]},
+]
+
+
+def _workflows_on(enabled: bool = True) -> SimpleNamespace:
+    """An ``app.state`` whose server enables workflows, or disables them."""
+    features = "workflows" if enabled else "-workflows"
+    return SimpleNamespace(feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}))
+
+
+def _workflow_prompt(workflow_id: str) -> str:
+    return f'/workflow Run the saved workflow "Triage" (ID {workflow_id}).\n\nOnly bugs'
+
+
+_SQL_HOST_ID = "a" * 32
+
+
+def _sql_agent() -> FakeAgentStore:
+    """An agent store whose one agent has an ID the SQL conversation store accepts."""
+    agent_id = generate_agent_id()
+    return FakeAgentStore({agent_id: _FakeAgent(agent_id)})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execution_target", ["connected_host", "managed_sandbox"])
+async def test_each_run_of_a_workflow_automation_starts_as_a_run_of_the_workflow(
+    db_uri: str, execution_target: str
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    workflow = open_workflow_store(conversations).create(
+        user_id=None, name="Triage", description="Triage the queue", steps=_WORKFLOW_STEPS
+    )
+    journal = open_journal_store(conversations)
+    assert journal is not None
+    agents = _sql_agent()
+    store = FakeScheduledTaskStore(
+        rows={
+            "task_1": _task(
+                prompt=_workflow_prompt(workflow.id),
+                execution_target=execution_target,
+                agent_id=next(iter(agents.agents)),
+                host_id=_SQL_HOST_ID,
+            )
+        }
+    )
+    plans_at_launch: list[Any] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        plans_at_launch.append(journal.current_workflow_run(conv.id))
+
+    deps = _deps(
+        store,
+        agent_store=agents,
+        conversation_store=conversations,
+        host_registry=FakeHostRegistry({_SQL_HOST_ID}),
+        sandbox_config=_FakeSandboxConfig(),
+        app_state=_workflows_on(),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+    await build_run_now(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    # Each run, scheduled or run now, has its own session, which started as a run of the
+    # workflow before its prompt went in.
+    assert [run["status"] for run in store.runs] == ["running", "running"]
+    assert len({plan.conversation_id for plan in plans_at_launch}) == 2
+    for run, plan in zip(store.runs, plans_at_launch, strict=True):
+        session = conversations.get_conversation(plan.conversation_id)
+        assert session is not None
+        assert plan.workflow_id == workflow.id
+        assert (plan.content["name"], plan.content["source"]) == ("Triage", "workflow")
+        assert plan.content["steps"] == workflow.steps
+        assert plan.scheduled_task_run_id == session.labels[SCHEDULED_TASK_RUN_LABEL_KEY]
+        assert session.labels[SCHEDULED_TASK_RUN_LABEL_KEY] == run["run_id"]
+    # The workflow's page lists both runs.
+    listed = journal.list_workflow_runs(workflow.id, limit=10, before=None)
+    assert {plan.conversation_id for plan in listed.plans} == {
+        plan.conversation_id for plan in plans_at_launch
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_rewritten_without_its_stored_workflow_runs_as_written(
+    db_uri: str,
+) -> None:
+    """A server that doesn't store workflows rewrote the prompt, so it runs no workflow."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    workflow = open_workflow_store(conversations).create(
+        user_id=None, name="Triage", description="Triage the queue", steps=_WORKFLOW_STEPS
+    )
+    journal = open_journal_store(conversations)
+    assert journal is not None
+    agents = _sql_agent()
+    store = FakeScheduledTaskStore(
+        rows={
+            "task_1": _task(
+                prompt="Summarize overnight activity",
+                workflow_id=workflow.id,
+                agent_id=next(iter(agents.agents)),
+                host_id=_SQL_HOST_ID,
+            )
+        }
+    )
+    plans_at_launch: list[Any] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        plans_at_launch.append(journal.current_workflow_run(conv.id))
+
+    deps = _deps(
+        store,
+        agent_store=agents,
+        conversation_store=conversations,
+        host_registry=FakeHostRegistry({_SQL_HOST_ID}),
+        sandbox_config=_FakeSandboxConfig(),
+        app_state=_workflows_on(),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    assert [run["status"] for run in store.runs] == ["running"]
+    assert plans_at_launch == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("problem", "error_code", "paused"),
+    [
+        ("deleted", "workflow_missing", True),
+        ("disabled", "workflows_disabled", False),
+        ("draft", "workflow_invalid", False),
+        ("plan_write", "workflow_plan_failed", False),
+    ],
+)
+async def test_a_workflow_automation_that_cannot_start_its_workflow_fails_its_run(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str,
+    error_code: str,
+    paused: bool,
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    workflows = open_workflow_store(conversations)
+    assert workflows is not None
+    workflow = workflows.create(
+        user_id=None,
+        name="Triage",
+        description="Triage the queue",
+        steps=[] if problem == "draft" else _WORKFLOW_STEPS,
+    )
+    if problem == "deleted":
+        assert workflows.delete(workflow.id, user_id=None)
+    if problem == "plan_write":
+        journal = open_journal_store(conversations)
+
+        def refuse_append(*args: Any, **kwargs: Any) -> None:
+            # A storage failure the journal doesn't translate into its own errors.
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(journal, "append", refuse_append)
+    agents = _sql_agent()
+    store = FakeScheduledTaskStore(
+        rows={
+            "task_1": _task(
+                prompt=_workflow_prompt(workflow.id),
+                agent_id=next(iter(agents.agents)),
+                host_id=_SQL_HOST_ID,
+            )
+        }
+    )
+    launched: list[Any] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        launched.append(conv)
+
+    deps = _deps(
+        store,
+        agent_store=agents,
+        conversation_store=conversations,
+        host_registry=FakeHostRegistry({_SQL_HOST_ID}),
+        app_state=_workflows_on(problem != "disabled"),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    (run,) = store.runs
+    assert (run["status"], run.get("error_code")) == ("failed", error_code)
+    # The run's failure shows the owner no storage internals.
+    assert "database is locked" not in run["error"]
+    assert launched == []
+    # No session is left behind: none started, or the one whose plan failed is gone.
+    assert conversations.list_conversations(limit=10).data == []
+    assert ({"id": "task_1", "state": "paused"} in store.updates) is paused
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_automation_stops_once_its_shared_workflow_is_unshared(
+    db_uri: str,
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for user_id in ("alice@example.com", "bob@example.com"):
+        permissions.ensure_user(user_id)
+    workflows = open_workflow_store(conversations)
+    assert workflows is not None
+    workflow = workflows.create(
+        user_id="alice@example.com",
+        name="Triage",
+        description="Triage the queue",
+        steps=_WORKFLOW_STEPS,
+    )
+    permissions.grant_for_workflow("bob@example.com", workflow.id, LEVEL_READ)
+    journal = open_journal_store(conversations)
+    assert journal is not None
+    agents = _sql_agent()
+    store = FakeScheduledTaskStore(
+        rows={
+            "task_1": _task(
+                prompt=_workflow_prompt(workflow.id),
+                user_id="bob@example.com",
+                agent_id=next(iter(agents.agents)),
+                host_id=_SQL_HOST_ID,
+            )
+        }
+    )
+    plans_at_launch: list[Any] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        plans_at_launch.append(journal.current_workflow_run(conv.id))
+
+    deps = _deps(
+        store,
+        agent_store=agents,
+        conversation_store=conversations,
+        host_registry=FakeHostRegistry({_SQL_HOST_ID}),
+        permission_store=permissions,
+        app_state=_workflows_on(),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+    assert permissions.revoke_for_workflow("bob@example.com", workflow.id)
+    await build_run_now(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    # Bob ran Alice's shared workflow until she stopped sharing it.
+    shared_run, unshared_run = store.runs
+    assert shared_run["status"] == "running"
+    (plan,) = plans_at_launch
+    assert plan.workflow_id == workflow.id
+    assert (unshared_run["status"], unshared_run.get("error_code")) == (
+        "failed",
+        "workflow_missing",
+    )
+    assert {"id": "task_1", "state": "paused"} in store.updates
+
+
+@pytest.mark.asyncio
+async def test_an_automation_saved_continuing_a_session_runs_its_workflow_prompt_as_before(
+    db_uri: str,
+) -> None:
+    """Its replacement session starts without the workflow, even one since deleted."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    workflows = open_workflow_store(conversations)
+    assert workflows is not None
+    workflow = workflows.create(
+        user_id=None, name="Triage", description="Triage the queue", steps=_WORKFLOW_STEPS
+    )
+    assert workflows.delete(workflow.id, user_id=None)
+    agents = _sql_agent()
+    # The session it continued was deleted, so this run replaces it.
+    deleted_session = uuid.uuid4().hex
+    store = FakeScheduledTaskStore(
+        rows={
+            "task_1": _task(
+                prompt=_workflow_prompt(workflow.id),
+                agent_id=next(iter(agents.agents)),
+                host_id=_SQL_HOST_ID,
+                session_mode="continue",
+                session_id=deleted_session,
+            )
+        }
+    )
+    launched: list[Any] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        launched.append(conv)
+
+    deps = _deps(
+        store,
+        agent_store=agents,
+        conversation_store=conversations,
+        host_registry=FakeHostRegistry({_SQL_HOST_ID}),
+        app_state=_workflows_on(),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    (run,) = store.runs
+    (session,) = launched
+    assert (run["status"], run.get("error_code")) == ("running", None)
+    assert session.id != deleted_session
+    assert open_journal_store(conversations).current_workflow_run(session.id) is None
+    assert not [update for update in store.updates if update.get("state") == "paused"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_copied_from_its_source_session_starts_as_a_run_of_the_workflow(
+    db_uri: str,
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    workflow = open_workflow_store(conversations).create(
+        user_id=None, name="Triage", description="Triage the queue", steps=_WORKFLOW_STEPS
+    )
+    agents = _sql_agent()
+    agent_id = next(iter(agents.agents))
+    source = conversations.create_conversation(
+        agent_id=agent_id, host_id=_SQL_HOST_ID, workspace="/repo"
+    )
+    conversations.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_1",
+                data=MessageData(role=role, content=[{"type": part, "text": text}], agent=agent),
+            )
+            for role, part, text, agent in (
+                ("user", "input_text", "triage the queue", None),
+                ("assistant", "output_text", "two new issues", "claude-sdk"),
+            )
+        ],
+    )
+    store = FakeScheduledTaskStore(
+        rows={
+            "task_1": _task(
+                prompt=_workflow_prompt(workflow.id),
+                agent_id=agent_id,
+                host_id=_SQL_HOST_ID,
+                source_session_id=source.id,
+            )
+        }
+    )
+    journal = open_journal_store(conversations)
+    assert journal is not None
+    plans_at_launch: list[Any] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        plans_at_launch.append(journal.current_workflow_run(conv.id))
+
+    deps = _deps(
+        store,
+        agent_store=agents,
+        conversation_store=conversations,
+        host_registry=FakeHostRegistry({_SQL_HOST_ID}),
+        app_state=_workflows_on(),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    (run,) = store.runs
+    (plan,) = plans_at_launch
+    assert run["status"] == "running"
+    # The run's own copy, not the source, starts as the workflow run.
+    assert plan.conversation_id != source.id
+    copy = conversations.get_conversation(plan.conversation_id)
+    assert copy is not None and copy.labels[FORK_SOURCE_LABEL_KEY] == source.id
+    assert (plan.workflow_id, plan.scheduled_task_run_id) == (workflow.id, run["run_id"])
+    assert plan.content["steps"] == workflow.steps
+    assert journal.current_workflow_run(source.id) is None
+
+
 def test_a_run_on_another_agent_leaves_off_the_copys_mcp_picks() -> None:
     labels = {"omnigent.mcp_service.jira": "1", "omnigent.ui": "terminal"}
 
@@ -5253,6 +5751,43 @@ async def test_a_busy_session_is_checked_again_later(
         next_run_at=due,
     )
     assert await check(task, due) == (None if wait_seconds is None else due + wait_seconds)
+
+
+@pytest.mark.parametrize(
+    ("session_mode", "live_status", "pending", "busy"),
+    [
+        pytest.param("new", "running", None, False, id="new-session-each-run"),
+        pytest.param("continue", "running", None, True, id="turn-in-progress"),
+        pytest.param("continue", "idle", 1, True, id="waiting-on-approval"),
+        pytest.param("continue", "idle", 0, False, id="idle"),
+        pytest.param("continue", None, None, False, id="session-gone"),
+    ],
+)
+async def test_a_continued_session_is_busy_while_it_works_or_waits_on_its_owner(
+    session_mode, live_status, pending, busy
+) -> None:
+    now = 1_800_003_600
+    session_id = "sess_overlap_check"
+    activity = (
+        {}
+        if live_status is None
+        else {
+            session_id: SessionActivity(
+                now - 60,
+                live_status=live_status,
+                pending_elicitation_count=pending,
+                runner_id="runner_overlap_check",
+            )
+        }
+    )
+    conversation_store = Mock(get_session_activity=Mock(return_value=activity))
+    check = build_session_busy(_deps(Mock(), conversation_store=conversation_store))
+    task = _task(
+        session_mode=session_mode,
+        session_id=session_id if session_mode == "continue" else None,
+        next_run_at=now,
+    )
+    assert await check(task) is busy
 
 
 async def test_a_trigger_without_a_session_yet_polls_now() -> None:
@@ -5342,3 +5877,24 @@ async def test_an_idle_session_is_polled_two_quiet_minutes_after_its_last_change
     check = _busy_until_check("idle", due - 5 * 60, updated_at=due - seconds_since_change)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
     assert await check(task, due) == (None if wait_seconds is None else due + wait_seconds)
+
+
+def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
+    """A /loop tick is the prompt itself, labelled for the transcript; an agent's stays hidden."""
+    loop = _task(
+        kind="timer", name="Loop: check CI", prompt="check CI", rrule="FREQ=SECONDLY;INTERVAL=300"
+    )
+    assert fire_mod._task_event(loop).data == {
+        "role": "user",
+        "origin": "loop",
+        "content": [{"type": "input_text", "text": "check CI"}],
+    }
+    wake = "[System: timer task_1 fired]\nnote: 'check CI'"
+    agent = _task(
+        kind="timer", name="Timer: check CI", prompt=wake, rrule="FREQ=SECONDLY;INTERVAL=300"
+    )
+    assert fire_mod._task_event(agent).data == {
+        "role": "user",
+        "is_meta": True,
+        "content": [{"type": "input_text", "text": wake}],
+    }

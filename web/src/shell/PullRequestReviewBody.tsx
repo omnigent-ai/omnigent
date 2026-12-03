@@ -9,7 +9,10 @@ import {
   reviewSuggestionSource,
   type ReviewThread,
 } from "@/lib/pullRequestReviewThreads";
-import { PULL_REQUEST_MARKDOWN_COMPONENTS } from "./PullRequestDetails";
+import {
+  PULL_REQUEST_MARKDOWN_COMPONENTS,
+  PULL_REQUEST_MARKDOWN_REMARK_PLUGINS,
+} from "./PullRequestDetails";
 
 interface ReviewCodeContext {
   thread: ReviewThread;
@@ -18,7 +21,7 @@ interface ReviewCodeContext {
 
 const ReviewCode = createContext<ReviewCodeContext | null>(null);
 
-function ReviewCodeBlock({ children }: ComponentProps<"pre">) {
+function ReviewCodeBlock({ children, ...props }: ComponentProps<"pre">) {
   const context = useContext(ReviewCode);
   if (
     !context ||
@@ -26,7 +29,7 @@ function ReviewCodeBlock({ children }: ComponentProps<"pre">) {
     children.props.className !== "language-suggestion" ||
     (children.props.children != null && typeof children.props.children !== "string")
   )
-    return <ChatCodeBlockPre>{children}</ChatCodeBlockPre>;
+    return <ChatCodeBlockPre {...props}>{children}</ChatCodeBlockPre>;
 
   // Markdown adds one terminating newline to fenced code, including an empty suggestion.
   const replacement = (children.props.children ?? "").replace(/\r?\n$/, "");
@@ -95,6 +98,7 @@ export function PullRequestReviewBody({
         mode="static"
         allowGitHubAttachmentImages
         components={REVIEW_MARKDOWN_COMPONENTS}
+        remarkPlugins={PULL_REQUEST_MARKDOWN_REMARK_PLUGINS}
       >
         {body}
       </MessageResponse>

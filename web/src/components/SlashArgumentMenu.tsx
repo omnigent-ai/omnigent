@@ -57,7 +57,10 @@ export function SlashArgumentMenu({
   const { options, status } = stage;
   const showRows = options.length > 0;
   return (
-    <div data-testid="slash-argument-menu" className={COMPOSER_MENU_SURFACE_CLASS}>
+    <div
+      data-testid="slash-argument-menu"
+      className={cn(COMPOSER_MENU_SURFACE_CLASS, "bottom-full mb-2 overflow-hidden")}
+    >
       <MobileMenuGlassSurface />
       <div className="flex items-baseline gap-1.5 px-2 py-1 text-xs leading-4 text-muted-foreground">
         <span className="font-medium text-brand-accent">{stage.command}</span>

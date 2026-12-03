@@ -60,10 +60,11 @@ import {
   beginMuteSave,
   clearSessionMuteState,
   hasMuteEntries,
-  isConversationMuted,
+  isSessionMuted,
   muteReadMarker,
   MUTED_LABEL_KEY,
   reconcileMuteLabel,
+  setMutedProjects,
   settleMuteSave,
 } from "@/lib/sessionMute";
 import {
@@ -81,6 +82,7 @@ import {
   deleteProject as apiDeleteProject,
   getProject as apiGetProject,
   listProjects as apiListProjects,
+  ProjectMembersNotMovedError,
   type ProjectConfig,
   renameProject as apiRenameProject,
   updateProjectConfig as apiUpdateProjectConfig,
@@ -94,6 +96,7 @@ import { isSessionWorking } from "./useSessionState";
 
 export const CONNECTED_STREAM_REFETCH_INTERVAL_MS = 60_000;
 export const DISCONNECTED_STREAM_REFETCH_INTERVAL_MS = 45_000;
+export const PROJECTS_REFETCH_INTERVAL_MS = 60_000;
 
 /**
  * Client-side deadline for a *search* page fetch (`?search_query=`). Content
@@ -2383,7 +2386,7 @@ export function useSetConversationMuted() {
       return (await res.json()) as { labels?: Record<string, string> };
     },
     onMutate: ({ id, muted }) => {
-      const previous = isConversationMuted({
+      const previous = isSessionMuted({
         id,
         labels: findCachedConversationRow(queryClient, id)?.labels,
       });
@@ -2440,6 +2443,8 @@ export interface ProjectSummary {
   /** Chosen emoji icon (a unicode grapheme), or null/absent for the default
       folder glyph. Sourced from the project's `config.icon`. */
   icon?: string | null;
+  /** Whether the viewer muted every session in the project (`config.muted`). */
+  muted?: boolean;
 }
 
 /**
@@ -2456,8 +2461,21 @@ export function useProjects({ enabled = true }: { enabled?: boolean } = {}) {
       return (await res.json()) as ProjectSummary[];
     },
     staleTime: 30_000,
+    // A `projects_changed` push reaches only the updates streams on the replica
+    // that handled the write, so this poll picks up projects made elsewhere.
+    refetchInterval: PROJECTS_REFETCH_INTERVAL_MS,
     enabled,
   });
+}
+
+/** Feed the viewer's muted projects to the mute store every mute check reads. */
+export function useSyncMutedProjects(): void {
+  const { data } = useProjects();
+  const viewerId = useViewerId();
+  useEffect(() => {
+    // Mounted at the app root, so an unexpected reply must not throw.
+    if (Array.isArray(data)) setMutedProjects(data, viewerId);
+  }, [data, viewerId]);
 }
 
 /**
@@ -3221,7 +3239,13 @@ export function useRenameProject() {
       // omni_project label; re-file each onto project_id and clear that label so
       // the rename is coherent for both membership representations and nothing
       // is left behind in an oldName folder.
-      const members = await fetchAllProjectSessions(oldName);
+      // The name is saved by now, so callers can tell this failure from a refused rename.
+      const membersNotMoved = (error: unknown): never => {
+        throw new ProjectMembersNotMovedError(
+          error instanceof Error ? error.message : String(error),
+        );
+      };
+      const members = await fetchAllProjectSessions(oldName).catch(membersNotMoved);
       await Promise.all(
         members
           .filter(
@@ -3241,13 +3265,14 @@ export function useRenameProject() {
             // otherwise report success while leaving members behind.
             if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
           }),
-      );
+      ).catch(membersNotMoved);
       // Return the resolved id so a caller promoting a label-only folder can
       // target the just-created row for a follow-up write instead of passing
       // the stale `null` and re-creating it (which 409s on the duplicate name).
       return projectId;
     },
-    onSuccess: () => {
+    // A failed re-file can follow a successful rename, so refetch either way.
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
@@ -3305,7 +3330,12 @@ export function useUpdateProjectConfig() {
       // config to `{}` and drop the saved defaults on that first visit.
       queryClient.setQueryData<ProjectSummary[]>(["projects"], (prev) => {
         if (!prev) return prev;
-        const summary = { id: project.id, name: project.name, icon: project.config?.icon };
+        const summary = {
+          id: project.id,
+          name: project.name,
+          icon: project.config?.icon,
+          muted: project.config?.muted === true,
+        };
         return prev.some((p) => p.name === project.name)
           ? prev.map((p) => (p.name === project.name ? summary : p))
           : [...prev, summary];

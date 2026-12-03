@@ -4,10 +4,10 @@ import {
   PULL_REQUEST_REF,
   PULL_REQUEST_REF_HREF_PREFIX,
   gitHubPullRequestUrl,
+  linkedPullRequestUrl,
   parsePullRequestRefHref,
   pullRequestRefUrl,
   remarkPullRequestRefs,
-  sessionPullRequestRepo,
   splitPullRequestRefs,
 } from "./pullRequestRefs";
 
@@ -67,6 +67,12 @@ describe("splitPullRequestRefs", () => {
     ["omnigent-ai/omnigent#9882", [`${PULL_REQUEST_REF_HREF_PREFIX}omnigent-ai/omnigent/9882`]],
     ["octocat/hello-world#5", [`${PULL_REQUEST_REF_HREF_PREFIX}octocat/hello-world/5`]],
     ["octo-org/.github#12", [`${PULL_REQUEST_REF_HREF_PREFIX}octo-org/.github/12`]],
+    // A managed user's login is the user's name, `_`, and the enterprise's short code.
+    ["name_corp/app#12", [`${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/12`]],
+    ["octo-user_acme/app#2", [`${PULL_REQUEST_REF_HREF_PREFIX}octo-user_acme/app/2`]],
+    ["See name_corp/app#12.", [`${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/12`]],
+    // Accepted: a name with one `_` reads the same as a managed user's login.
+    ["my_pkg/utils#12", [`${PULL_REQUEST_REF_HREF_PREFIX}my_pkg/utils/12`]],
     // Accepted: an all-digit hex color reads the same as a PR number.
     ["#123456", [`${PULL_REQUEST_REF_HREF_PREFIX}123456`]],
     ["Fixed in #1234", [`${PULL_REQUEST_REF_HREF_PREFIX}1234`]],
@@ -90,12 +96,46 @@ describe("splitPullRequestRefs", () => {
     ["#1234,#5678", [`${PULL_REQUEST_REF_HREF_PREFIX}1234`, `${PULL_REQUEST_REF_HREF_PREFIX}5678`]],
     ["#4242, then", [`${PULL_REQUEST_REF_HREF_PREFIX}4242`]],
     ["#4242.\nNext", [`${PULL_REQUEST_REF_HREF_PREFIX}4242`]],
+    // Any bare number parks; it links only to a PR the session links.
+    [
+      "See #1 and #123.",
+      [`${PULL_REQUEST_REF_HREF_PREFIX}1`, `${PULL_REQUEST_REF_HREF_PREFIX}123`],
+    ],
+    // After a PR word the number alone links, and a plural word starts a list.
+    ["PR 10010284 merged earlier today", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-10010284`]],
+    [
+      "Open PRs 10010747 and 10010666 still need review",
+      [`${PULL_REQUEST_REF_HREF_PREFIX}pr-10010747`, `${PULL_REQUEST_REF_HREF_PREFIX}pr-10010666`],
+    ],
+    ...["PRs 12, 34 and 56", "PRs 12, 34, & 56", "pull requests 12, 34, and 56"].map(
+      (text): [string, string[]] => [
+        text,
+        ["12", "34", "56"].map((number) => `${PULL_REQUEST_REF_HREF_PREFIX}pr-${number}`),
+      ],
+    ),
+    ["pr 12", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`]],
+    ["Pull Request 12", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`]],
+    ["(PR 1234)", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-1234`]],
+    ["Merged PR 1234.", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-1234`]],
+    // A singular word names one PR: the year is text.
+    ["PR 12, 2024", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`]],
+    [
+      "PRs 12 and #34",
+      [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`, `${PULL_REQUEST_REF_HREF_PREFIX}34`],
+    ],
+    // A list doesn't run on past a line break.
+    ["PRs 1,\n2", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-1`]],
+    // An owner that starts like the word form is still an explicit reference.
+    ["pr-team/app#12", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-team/app/12`]],
+    [
+      "PR 12 and name_corp/app#34",
+      [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`, `${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/34`],
+    ],
   ])("links %j", (text, hrefs) => {
     expect(refHrefs(text)).toEqual(hrefs);
   });
 
   it.each([
-    "#123",
     "#0123",
     "#fff",
     "#123abc",
@@ -120,6 +160,21 @@ describe("splitPullRequestRefs", () => {
     "feature/login#12",
     "docs/README#3",
     "acme-/app#12",
+    // A managed user's login has one `_`, between a name and a short code.
+    "acme_/app#12",
+    "_acme/app#12",
+    "a_b_c/app#1",
+    "a__b/c#1",
+    "acme-_corp/app#12",
+    // Emails and paths through an underscored name stay text.
+    "name_corp@example.com#12",
+    "name_corp@example.com/app#12",
+    "src/name_corp/app#12",
+    "./name_corp/app#12",
+    "~/name_corp/app#12",
+    "C:\\name_corp\\app#12",
+    "name_corp/app.md#12",
+    "github.com/name_corp/app#12",
     "naïve/app#12",
     "résumé#1234",
     "docs/说明#1234",
@@ -133,8 +188,30 @@ describe("splitPullRequestRefs", () => {
     "Read #4242.json",
     "acme/app#12.txt",
     "cache/build.tsbuildinfo#1234",
+    "PR 1.5",
+    "PR 1,234",
+    "PR 12/7",
+    "PR 12abc",
+    // Unspaced, it reads as an identifier rather than prose.
+    "PR1234",
+    "APR 12",
+    "SPR 12",
+    "PR S 12",
+    "PR 12#3",
+    "PR 12.json",
+    "PR 12-3",
+    "PR 12\u201413",
+    "PR 12\u201313",
+    // A line break ends the sentence the word was in.
+    "the last PR\n12 tests failed",
+    "pull\nrequest 5",
   ])("leaves %j as text", (text) => {
     expect(splitPullRequestRefs(text)).toEqual([{ type: "text", value: text }]);
+  });
+
+  it("doesn't hang on a long run of PR lists", () => {
+    const text = "PRs 1, ".repeat(20_000);
+    expect(splitPullRequestRefs(text).filter((node) => node.type === "link")).toHaveLength(20_000);
   });
 
   it("keeps the boundary check free of lookbehind, which Safari < 16.4 can't parse", () => {
@@ -273,6 +350,8 @@ describe("remarkPullRequestRefs", () => {
   it.each([
     ["an escaped hash and reference", "a &#35;1234 \\#2345 #5678", "a #1234 #2345 #5678", ["5678"]],
     ["a numeric reference", "a &#1234; #5678", "a \u04d2 #5678", ["5678"]],
+    // A PR word's number holds no `#`, so the hashes after it still map one to one.
+    ["a PR word between hashes", "\\#1 PR 5 \\#6 #7", "#1 PR 5 #6 #7", ["pr-5", "7"]],
     // A source that doesn't account for every `#` links nothing.
     ["a misread source", "a b c", "a #1234", []],
     // Neither does a node the source can't place.
@@ -318,12 +397,34 @@ describe("parsePullRequestRefHref", () => {
       repo: "acme/app",
       number: "12",
     });
+    expect(parsePullRequestRefHref(`${PULL_REQUEST_REF_HREF_PREFIX}12`)).toEqual({
+      repo: null,
+      number: "12",
+    });
+    expect(parsePullRequestRefHref(`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`)).toEqual({
+      repo: null,
+      number: "12",
+      afterWord: true,
+    });
+    expect(parsePullRequestRefHref(`${PULL_REQUEST_REF_HREF_PREFIX}pr-team/app/12`)).toEqual({
+      repo: "pr-team/app",
+      number: "12",
+    });
+    expect(parsePullRequestRefHref(`${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/12`)).toEqual({
+      repo: "name_corp/app",
+      number: "12",
+    });
     for (const href of [
       undefined,
       "#omnigent-file",
-      `${PULL_REQUEST_REF_HREF_PREFIX}12`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}012`,
       `${PULL_REQUEST_REF_HREF_PREFIX}a/b/c/12`,
       `${PULL_REQUEST_REF_HREF_PREFIX}a/../12`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}pr-012`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}pr-`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}name_/app/12`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}_name/app/12`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}a_b_c/app/12`,
       "https://github.com/acme/app/pull/12",
       // A hand-written fragment can't forge a parked reference.
       "#omnigent-pr-1234",
@@ -336,6 +437,9 @@ describe("parsePullRequestRefHref", () => {
 describe("gitHubPullRequestUrl", () => {
   it("builds a github.com pull URL only from well-formed parts", () => {
     expect(gitHubPullRequestUrl("acme/app", "12")).toBe("https://github.com/acme/app/pull/12");
+    expect(gitHubPullRequestUrl("name_corp/app", "12")).toBe(
+      "https://github.com/name_corp/app/pull/12",
+    );
     const malformed = ["a/b?x", "../x", "a/..", "a/b/c", "javascript:alert(1)", "a/b#c", "a b/c"];
     for (const repo of malformed) {
       expect(gitHubPullRequestUrl(repo, "12")).toBeNull();
@@ -344,84 +448,248 @@ describe("gitHubPullRequestUrl", () => {
   });
 });
 
-describe("sessionPullRequestRepo", () => {
-  it("resolves bare references against the workspace's repo, not the tracked PR's", () => {
-    const tracked = info({
-      repo: { name_with_owner: "owner/other", host: "github.com" },
-      selected_pr_url: "https://github.com/owner/other/pull/3",
-      workspace_repo: { name_with_owner: "owner/app", host: "github.com" },
+/** A PR the session links, as its PR info lists it. */
+function linked(url: string, relationship: "created" | "attached" | "inferred" = "attached") {
+  const [, repository, number] = url.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?:[/?#]|$)/)!;
+  return { url, host: "github.com", repository, number: Number(number), relationship };
+}
+
+describe("linkedPullRequestUrl", () => {
+  it("links a bare number to the session's linked PR with it, in whichever repo", () => {
+    const session = info({
+      prs: [
+        linked("https://github.com/acme/app/pull/4242"),
+        linked("https://github.com/other/lib/pull/14971", "created"),
+        // A managed user's repository.
+        linked("https://github.com/name_corp/app/pull/12"),
+      ],
     });
-    expect(sessionPullRequestRepo(tracked, null)).toBe("owner/app");
-    expect(pullRequestRefUrl({ repo: null, number: "1234" }, tracked)).toBe(
-      "https://github.com/owner/app/pull/1234",
+    expect(pullRequestRefUrl({ repo: null, number: "4242" }, session)).toBe(
+      "https://github.com/acme/app/pull/4242",
+    );
+    // Not the workspace's repo: the link names where the PR actually is.
+    expect(pullRequestRefUrl({ repo: null, number: "14971" }, session)).toBe(
+      "https://github.com/other/lib/pull/14971",
+    );
+    expect(pullRequestRefUrl({ repo: null, number: "12" }, session)).toBe(
+      "https://github.com/name_corp/app/pull/12",
     );
   });
 
-  it("links nothing in an Enterprise workspace, even one tracking a github.com PR", () => {
-    const tracked = info({
-      provider: "github",
-      repo: { name_with_owner: "owner/other", host: "github.com" },
-      pr: { url: "https://github.com/owner/other/pull/3" } as PullRequestInfo["pr"],
-      selected_pr_url: "https://github.com/owner/other/pull/3",
-      workspace_repo: { name_with_owner: "owner/ws", host: "ghe.example.com" },
+  it("leaves a bare number the session doesn't link as text, whatever the workspace's repo", () => {
+    const session = info({ prs: [linked("https://github.com/acme/app/pull/4242")] });
+    expect(pullRequestRefUrl({ repo: null, number: "4243" }, session)).toBeNull();
+    expect(pullRequestRefUrl({ repo: null, number: "4242" }, info())).toBeNull();
+    expect(pullRequestRefUrl({ repo: null, number: "4242" }, undefined)).toBeNull();
+  });
+
+  it("leaves a number two linked repos share as text, since either could be meant", () => {
+    const session = info({
+      prs: [
+        linked("https://github.com/acme/app/pull/12"),
+        linked("https://github.com/other/lib/pull/12"),
+      ],
     });
-    expect(sessionPullRequestRepo(tracked, "org/main")).toBeNull();
-    expect(pullRequestRefUrl({ repo: null, number: "1234" }, tracked)).toBeNull();
-    expect(pullRequestRefUrl({ repo: "octocat/hello-world", number: "5" }, tracked)).toBeNull();
-  });
-
-  it("leaves text when the workspace's repo isn't reported, as from an older server", () => {
-    const older = info({ workspace_repo: undefined });
-    expect(sessionPullRequestRepo(older, "org/main")).toBeNull();
-    expect(pullRequestRefUrl({ repo: null, number: "4242" }, older)).toBeNull();
-    expect(pullRequestRefUrl({ repo: "o/r", number: "1" }, older)).toBeNull();
-    const hostless = info({ workspace_repo: { name_with_owner: "corp/app" } });
-    expect(sessionPullRequestRepo(hostless, "org/main")).toBeNull();
-    expect(sessionPullRequestRepo(undefined, "org/main")).toBeNull();
-  });
-
-  it("ignores signed-in accounts, which don't name the remote's host", () => {
-    const signedIn = info({
-      workspace_repo: { name_with_owner: "corp/app" },
-      auth: {
-        authenticated: true,
-        hint: null,
-        cli: null,
-        accounts: [{ login: "me", active: true, state: "success", host: "github.com" }],
-        selected_account: "me",
-      },
+    expect(linkedPullRequestUrl(session, "12")).toBeNull();
+    // The same PR listed twice, in another letter case, is still one PR.
+    const twice = info({
+      prs: [
+        linked("https://github.com/Acme/App/pull/12"),
+        linked("https://github.com/acme/app/pull/12", "inferred"),
+      ],
     });
-    expect(sessionPullRequestRepo(signedIn, "org/main")).toBeNull();
+    expect(linkedPullRequestUrl(twice, "12")).toBe("https://github.com/Acme/App/pull/12");
   });
 
-  it("falls back only when the workspace's repo is unnamed", () => {
-    const unnamed = { name_with_owner: null, host: "github.com" };
-    expect(sessionPullRequestRepo(info({ workspace_repo: unnamed }), "org/main")).toBe("org/main");
-    expect(sessionPullRequestRepo(info({ workspace_repo: unnamed }), null)).toBeNull();
-    expect(
-      sessionPullRequestRepo(
-        info({ workspace_repo: { name_with_owner: "a/b?x", host: "github.com" } }),
-        "org/main",
-      ),
-    ).toBeNull();
+  it("counts one PR however its stored link ends: a trailing slash, a query or a fragment", () => {
+    const session = info({
+      prs: [
+        linked("https://github.com/acme/app/pull/12"),
+        linked("https://github.com/acme/app/pull/12/", "inferred"),
+        linked("https://github.com/acme/app/pull/12?tab=files", "attached"),
+        linked("https://github.com/acme/app/pull/12#discussion_r1", "created"),
+      ],
+    });
+    expect(linkedPullRequestUrl(session, "12")).toBe("https://github.com/acme/app/pull/12");
   });
 
-  it("links nothing for a workspace on another forge", () => {
-    const gitlab = info({
+  it("links only providers whose #N names a pull request", () => {
+    const gitlab = {
+      url: "https://gitlab.example.com/acme/app/-/merge_requests/12",
+      host: "gitlab.example.com",
+      repository: "acme/app",
+      number: 12,
+      relationship: "attached" as const,
       provider: "gitlab",
-      workspace_repo: { name_with_owner: "acme/app", host: "gitlab.com" },
-    });
-    expect(sessionPullRequestRepo(gitlab, "org/main")).toBeNull();
-    expect(pullRequestRefUrl({ repo: "other/lib", number: "5" }, gitlab, null)).toBeNull();
+      provider_display: {
+        id: "gitlab",
+        display_name: "GitLab",
+        request_name: "merge request",
+        number_prefix: "!",
+      },
+    };
+    // On GitLab `#12` is an issue; the merge request is `!12`.
+    expect(linkedPullRequestUrl(info({ prs: [gitlab] }), "12")).toBeNull();
+    const azure = {
+      ...gitlab,
+      url: "https://dev.azure.example.com/acme/app/_git/app/pullrequest/12",
+      provider: "azure_devops",
+      provider_display: { ...gitlab.provider_display, id: "azure_devops" },
+    };
+    expect(linkedPullRequestUrl(info({ prs: [azure] }), "12")).toBeNull();
+    // A provider without its display copy can't say what `#N` means there.
+    const { provider_display: _display, ...bare } = gitlab;
+    expect(linkedPullRequestUrl(info({ prs: [bare] }), "12")).toBeNull();
+    const hashed = {
+      ...gitlab,
+      url: "https://code.example.com/acme/app/pulls/12",
+      provider: "forge",
+      provider_display: { ...gitlab.provider_display, id: "forge", number_prefix: "#" },
+    };
+    expect(linkedPullRequestUrl(info({ prs: [hashed] }), "12")).toBe(hashed.url);
+    // A GitHub PR with the same number beside a GitLab one is the only `#12`.
+    const github = linked("https://github.com/acme/app/pull/12");
+    expect(linkedPullRequestUrl(info({ prs: [gitlab, github] }), "12")).toBe(github.url);
+  });
+
+  it("links a linked PR on any code host by its stored URL, and nothing that isn't a web URL", () => {
+    const enterprise = {
+      url: "https://ghe.example.com/acme/app/pull/7",
+      host: "ghe.example.com",
+      repository: "acme/app",
+      number: 7,
+      relationship: "attached" as const,
+    };
+    expect(linkedPullRequestUrl(info({ prs: [enterprise] }), "7")).toBe(enterprise.url);
+    const scripted = { ...enterprise, url: "javascript:alert(1)" };
+    expect(linkedPullRequestUrl(info({ prs: [scripted] }), "7")).toBeNull();
+    expect(linkedPullRequestUrl(info({ prs: [enterprise] }), "07")).toBeNull();
   });
 });
 
 describe("pullRequestRefUrl", () => {
   it("links an explicit repo regardless of the workspace's, but only on github.com", () => {
     const ref = { repo: "other/lib", number: "5" };
-    expect(pullRequestRefUrl(ref, info(), null)).toBe("https://github.com/other/lib/pull/5");
-    expect(pullRequestRefUrl(ref, undefined, null)).toBeNull();
+    expect(pullRequestRefUrl(ref, info())).toBe("https://github.com/other/lib/pull/5");
+    expect(pullRequestRefUrl(ref, undefined)).toBeNull();
     const ghe = { name_with_owner: "acme/app", host: "ghe.example.com" };
-    expect(pullRequestRefUrl(ref, info({ workspace_repo: ghe }), null)).toBeNull();
+    expect(pullRequestRefUrl(ref, info({ workspace_repo: ghe }))).toBeNull();
+    const gitlab = info({
+      provider: "gitlab",
+      workspace_repo: { name_with_owner: "acme/app", host: "gitlab.com" },
+    });
+    expect(pullRequestRefUrl(ref, gitlab)).toBeNull();
+  });
+});
+
+describe("pullRequestRefUrl after a PR word", () => {
+  // Their number ranges: 7302 to 29208, and 5000898 to 20003594.
+  const app = linked("https://github.com/acme/app/pull/14604");
+  const lib = {
+    url: "https://ghe.example.com/other/lib/pull/10001797",
+    host: "ghe.example.com",
+    repository: "other/lib",
+    number: 10001797,
+    relationship: "attached" as const,
+  };
+  const word = (number: string) => ({ repo: null, number, afterWord: true });
+
+  it("links a PR word's number to the one linked repo whose numbers it falls near", () => {
+    const session = info({ prs: [app, lib] });
+    expect(pullRequestRefUrl(word("10010284"), session)).toBe(
+      "https://ghe.example.com/other/lib/pull/10010284",
+    );
+    expect(pullRequestRefUrl(word("15000"), session)).toBe(
+      "https://github.com/acme/app/pull/15000",
+    );
+    expect(pullRequestRefUrl(word("2024"), session)).toBeNull();
+    expect(pullRequestRefUrl(word("6000000"), info({ prs: [app] }))).toBeNull();
+    // `#15000` still links only a PR the session links.
+    expect(pullRequestRefUrl({ repo: null, number: "15000" }, session)).toBeNull();
+    expect(pullRequestRefUrl(word("15000"), undefined)).toBeNull();
+  });
+
+  it("leaves a number two repos' ranges cover as text, unless a linked PR has it", () => {
+    const session = info({ prs: [app, linked("https://github.com/other/app/pull/20000")] });
+    expect(pullRequestRefUrl(word("15000"), session)).toBeNull();
+    expect(pullRequestRefUrl(word("14604"), session)).toBe(app.url);
+  });
+
+  it("builds a link only from a stored `/pull/<n>` link, and only for providers that use #N", () => {
+    const stored = linked("https://github.com/acme/app/pull/14604/?tab=files");
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [stored] }))).toBe(
+      "https://github.com/acme/app/pull/15000",
+    );
+    const forge = {
+      ...lib,
+      url: "https://code.example.com/acme/app/pulls/14604",
+      host: "code.example.com",
+      number: 14604,
+    };
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [forge] }))).toBeNull();
+    // A repo whose links can't be built from still makes the number ambiguous.
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [app, forge] }))).toBeNull();
+    // A linked PR whose number isn't the one its link ends in gives no pattern.
+    const mismatched = { ...app, url: "https://github.com/acme/app/pull/14605" };
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [mismatched] }))).toBeNull();
+  });
+
+  it("covers half the lowest to twice the highest linked number, exactly", () => {
+    const session = info({ prs: [linked("https://github.com/acme/app/pull/101")] });
+    expect(pullRequestRefUrl(word("50"), session)).toBeNull();
+    expect(pullRequestRefUrl(word("51"), session)).toBe("https://github.com/acme/app/pull/51");
+    expect(pullRequestRefUrl(word("202"), session)).toBe("https://github.com/acme/app/pull/202");
+    expect(pullRequestRefUrl(word("203"), session)).toBeNull();
+  });
+
+  it("counts one repo once, whatever its links' scheme or subpage", () => {
+    const session = info({
+      prs: [
+        linked("https://github.com/acme/app/pull/14000"),
+        {
+          ...linked("https://github.com/acme/app/pull/14604/files"),
+          url: "http://github.com/acme/app/pull/14604/files",
+        },
+      ],
+    });
+    expect(pullRequestRefUrl(word("15000"), session)).toBe(
+      "https://github.com/acme/app/pull/15000",
+    );
+  });
+
+  it("weighs PRs of every provider, but builds a link only for one that writes #N", () => {
+    const display = (id: string) => ({
+      id,
+      display_name: id,
+      request_name: "pull request",
+      number_prefix: "!",
+    });
+    const azure = {
+      url: "https://dev.azure.example.com/acme/proj/_git/app/pullrequest/14700",
+      host: "dev.azure.example.com",
+      repository: "acme/proj/app",
+      number: 14700,
+      relationship: "attached" as const,
+      provider: "azure_devops",
+      provider_display: display("azure_devops"),
+    };
+    const withAzure = info({ prs: [app, azure] });
+    // The word names a pull request, so the session's own PR 14700 is meant.
+    expect(pullRequestRefUrl(word("14700"), withAzure)).toBe(azure.url);
+    expect(pullRequestRefUrl(word("15000"), withAzure)).toBeNull();
+    // On that provider `#14700` is a work item.
+    expect(pullRequestRefUrl({ repo: null, number: "14700" }, withAzure)).toBeNull();
+    const gitlab = {
+      ...azure,
+      url: "https://gitlab.example.com/acme/app/-/merge_requests/14700",
+      host: "gitlab.example.com",
+      repository: "acme/app",
+      provider: "gitlab",
+      provider_display: display("gitlab"),
+    };
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [app, gitlab] }))).toBeNull();
+    // Shaped like a GitHub link, but its provider's PR numbers aren't written `#N`.
+    const hashless = { ...gitlab, url: "https://gitlab.example.com/acme/app/pull/14700" };
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [hashless] }))).toBeNull();
   });
 });
