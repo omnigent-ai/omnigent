@@ -46,6 +46,8 @@ class _FakeChrome:
         self.targets = [_PAGE] if targets is None else targets
         self.commands: list[dict[str, Any]] = []
         self.refused: set[str] = set()
+        # Tabs that answer Target.attachToTarget the way a policy-blocked page does.
+        self.refused_targets: set[str] = set()
         self._outbox: asyncio.Queue[str] = asyncio.Queue()
 
     def _result(self, method: str) -> dict[str, Any]:
@@ -67,6 +69,11 @@ class _FakeChrome:
         reply: dict[str, Any] = {"id": command["id"]}
         if command["method"] in self.refused:
             reply["error"] = {"message": "Not attached to an active page"}
+        elif (
+            command["method"] == "Target.attachToTarget"
+            and command["params"]["targetId"] in self.refused_targets
+        ):
+            reply["error"] = {"message": "Not allowed"}
         else:
             reply["result"] = self._result(command["method"])
         self._outbox.put_nowait(json.dumps(reply))
@@ -323,6 +330,105 @@ async def test_session_opens_a_blank_page_when_chrome_has_none() -> None:
 
     assert chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
     assert chrome.sent("Target.attachToTarget") == [{"targetId": "created-1", "flatten": True}]
+    await _finish(viewer, task)
+
+
+_EXTENSION_NEW_TAB = {
+    "targetId": "new-tab",
+    "type": "page",
+    "title": "New Tab",
+    "url": "chrome://newtab/",
+}
+
+
+def _attached_targets(chrome: _FakeChrome) -> list[str]:
+    return [call["targetId"] for call in chrome.sent("Target.attachToTarget")]
+
+
+async def test_a_tab_chrome_refuses_is_skipped_and_left_out_of_the_picker() -> None:
+    chrome = _FakeChrome(targets=[_EXTENSION_NEW_TAB, _PAGE])
+    chrome.refused_targets = {"new-tab"}
+    viewer, task = await _start(chrome)
+
+    assert _attached_targets(chrome) == ["new-tab", "page-1"]
+    state = viewer.of_type("state")[-1]
+    assert state["tab_id"] == "page-1"
+    assert [tab["id"] for tab in state["tabs"]] == ["page-1"]
+    await _finish(viewer, task)
+
+
+async def test_only_refused_tabs_open_a_blank_page() -> None:
+    chrome = _FakeChrome(targets=[_EXTENSION_NEW_TAB])
+    chrome.refused_targets = {"new-tab"}
+    viewer, task = await _start(chrome)
+
+    assert chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
+    assert _attached_targets(chrome) == ["new-tab", "created-1"]
+    assert viewer.of_type("state")[-1]["tab_id"] == "created-1"
+    await _finish(viewer, task)
+
+
+async def test_a_refused_tab_returns_once_it_shows_another_page() -> None:
+    chrome = _FakeChrome(targets=[_EXTENSION_NEW_TAB, _PAGE])
+    chrome.refused_targets = {"new-tab"}
+    viewer, task = await _start(chrome)
+
+    # Still on the refused page: it stays hidden.
+    chrome.emit("Target.targetInfoChanged", {"targetInfo": _EXTENSION_NEW_TAB}, in_page=False)
+    await _settle()
+    assert [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]] == ["page-1"]
+
+    navigated = {**_EXTENSION_NEW_TAB, "title": "Docs", "url": "https://example.org/"}
+    chrome.emit("Target.targetInfoChanged", {"targetInfo": navigated}, in_page=False)
+    await _settle()
+    assert [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]] == ["page-1", "new-tab"]
+
+    chrome.refused_targets = set()
+    viewer.say(type="select_tab", id="new-tab")
+    await _settle()
+    assert _attached_targets(chrome) == ["new-tab", "page-1", "new-tab"]
+    assert viewer.of_type("state")[-1]["tab_id"] == "new-tab"
+    await _finish(viewer, task)
+
+
+async def test_selecting_a_tab_chrome_refuses_keeps_the_current_one() -> None:
+    other = {"targetId": "page-2", "type": "page", "title": "Docs", "url": "https://example.org/"}
+    chrome = _FakeChrome(targets=[_PAGE, other])
+    viewer, task = await _start(chrome)
+
+    chrome.refused_targets = {"page-2"}
+    viewer.say(type="select_tab", id="page-2")
+    await _settle()
+
+    assert not task.done()
+    assert chrome.sent("Target.detachFromTarget") == []
+    assert viewer.of_type("notice") == [
+        {"type": "notice", "message": "Chrome doesn't allow showing that tab."}
+    ]
+    state = viewer.of_type("state")[-1]
+    assert state["tab_id"] == "page-1"
+    assert [tab["id"] for tab in state["tabs"]] == ["page-1"]
+    await _finish(viewer, task)
+
+
+async def test_resizing_restarts_the_screencast_at_the_new_size() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    assert len(chrome.sent("Page.startScreencast")) == 1
+
+    viewer.say(type="resize", width=900, height=600)
+    await _settle()
+    # The same size again changes nothing.
+    viewer.say(type="resize", width=900, height=600)
+    await _settle()
+
+    methods = [command["method"] for command in chrome.commands]
+    resize_at = methods.index("Emulation.setDeviceMetricsOverride")
+    assert methods[resize_at:] == [
+        "Emulation.setDeviceMetricsOverride",
+        "Page.stopScreencast",
+        "Page.startScreencast",
+    ]
     await _finish(viewer, task)
 
 

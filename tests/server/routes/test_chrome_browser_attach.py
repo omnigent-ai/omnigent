@@ -11,9 +11,13 @@ from starlette.websockets import WebSocketDisconnect
 
 from omnigent.runner.chrome_browser import WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED
 from omnigent.runtime import _globals, set_runner_ws_factory
-from omnigent.server._runner_ws_tunnel import make_tunnel_ws_factory
+from omnigent.server._runner_ws_tunnel import RunnerUnavailableWSError, make_tunnel_ws_factory
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
-from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
+from omnigent.server.routes.chrome_browser_attach import (
+    WS_CLOSE_CHROME_BROWSER_OWNER_ONLY,
+    WS_CLOSE_CHROME_BROWSER_RUNNER_OFFLINE,
+    create_chrome_browser_attach_router,
+)
 from tests.server.routes.test_terminal_attach import (
     _FakeRunnerWSConn,
     _FakeRunnerWSFactory,
@@ -24,6 +28,7 @@ from tests.server.routes.test_terminal_attach import (
 _ATTACH_PATH = "/v1/sessions/conv_alice/resources/chrome_browser/attach"
 _OWNER = {"X-Forwarded-Email": "owner@example.com"}
 _READER = {"X-Forwarded-Email": "reader@example.com"}
+_STRANGER = {"X-Forwarded-Email": "stranger@example.com"}
 
 
 @pytest.fixture(autouse=True)
@@ -67,20 +72,46 @@ def test_owner_attach_relays_frames_both_ways() -> None:
     assert conn.received == ['{"type":"reload"}']
 
 
-def test_reader_may_watch_but_not_drive() -> None:
+@pytest.mark.parametrize("headers", [_READER, _STRANGER, {}])
+@pytest.mark.parametrize("query", ["", "?read_only=true"])
+def test_only_the_owner_may_attach(headers: dict[str, str], query: str) -> None:
     factory = _FakeRunnerWSFactory(_FakeRunnerWSConn(outgoing=[b"frame"]))
     set_runner_ws_factory(factory)
-    client = TestClient(_app_with_permissions())
 
-    with pytest.raises(WebSocketDisconnect) as rejected:
-        with client.websocket_connect(_ATTACH_PATH, headers=_READER):
-            pass
-    assert rejected.value.code == 1008
+    with TestClient(_app_with_permissions()).websocket_connect(
+        f"{_ATTACH_PATH}{query}", headers=headers
+    ) as ws:
+        with pytest.raises(WebSocketDisconnect) as refused:
+            ws.receive_bytes()
+
+    assert refused.value.code == WS_CLOSE_CHROME_BROWSER_OWNER_ONLY
+    assert refused.value.reason == "only the session owner can see this browser"
     assert factory.calls == []
 
-    with client.websocket_connect(f"{_ATTACH_PATH}?read_only=true", headers=_READER) as ws:
+
+def test_owner_may_attach_read_only() -> None:
+    factory = _FakeRunnerWSFactory(_FakeRunnerWSConn(outgoing=[b"frame"]))
+    set_runner_ws_factory(factory)
+
+    with TestClient(_app_with_permissions()).websocket_connect(
+        f"{_ATTACH_PATH}?read_only=true", headers=_OWNER
+    ) as ws:
         assert ws.receive_bytes() == b"frame"
     assert factory.calls == [f"{_ATTACH_PATH}?read_only=true"]
+
+
+def test_an_offline_runner_closes_with_its_own_code() -> None:
+    def offline_factory(path: str) -> None:
+        raise RunnerUnavailableWSError("runner is offline")
+
+    set_runner_ws_factory(offline_factory)
+
+    with TestClient(_app_with_permissions()).websocket_connect(_ATTACH_PATH, headers=_OWNER) as ws:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_bytes()
+
+    assert closed.value.code == WS_CLOSE_CHROME_BROWSER_RUNNER_OFFLINE
+    assert closed.value.reason == "session runner is not connected"
 
 
 def test_runner_close_code_reaches_the_viewer() -> None:

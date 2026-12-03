@@ -7,7 +7,7 @@ import contextlib
 import logging
 from typing import Final
 
-from fastapi import APIRouter, Query, WebSocket
+from fastapi import APIRouter, Query, WebSocket, WebSocketException
 
 from omnigent.debug_logging import set_current_user_id
 from omnigent.runtime import get_runner_ws_factory
@@ -28,7 +28,9 @@ from omnigent.terminals.ws_common import WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_WRONG
 
 _logger = logging.getLogger(__name__)
 
-_WS_CLOSE_TRY_AGAIN_LATER: Final[int] = 1013
+# Application close codes the web pane shows a fixed message for.
+WS_CLOSE_CHROME_BROWSER_OWNER_ONLY: Final[int] = 4403
+WS_CLOSE_CHROME_BROWSER_RUNNER_OFFLINE: Final[int] = 4503
 
 
 def create_chrome_browser_attach_router(
@@ -40,9 +42,8 @@ def create_chrome_browser_attach_router(
     """
     Build the router exposing the Chrome browser attach WebSocket route.
 
-    Access follows terminal attach: a viewer that can type into the page drives
-    a browser on the owner's host, so it needs owner access, and a read-only
-    viewer needs read access.
+    Only the session's owner may attach, even read-only: the host has one Chrome,
+    so a viewer would also see pages from the owner's other sessions.
 
     :param auth_provider: Authenticates the WebSocket handshake.
     :param permission_store: Session permission store; ``None`` disables checks.
@@ -64,14 +65,23 @@ def create_chrome_browser_attach_router(
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
         :param read_only: Show the page without accepting input.
         """
-        user_id = await _authorize_terminal_attach(
-            websocket,
-            session_id=session_id,
-            read_only=read_only,
-            auth_provider=auth_provider,
-            permission_store=permission_store,
-            conversation_store=conversation_store,
-        )
+        try:
+            user_id = await _authorize_terminal_attach(
+                websocket,
+                session_id=session_id,
+                read_only=False,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            )
+        except WebSocketException:
+            # Accepted first so the browser receives the code instead of a failed handshake.
+            await websocket.accept()
+            await websocket.close(
+                code=WS_CLOSE_CHROME_BROWSER_OWNER_ONLY,
+                reason="only the session owner can see this browser",
+            )
+            return
         set_current_user_id(user_id)
         await websocket.accept()
 
@@ -97,7 +107,8 @@ def create_chrome_browser_attach_router(
             return
         except RunnerUnavailableWSError:
             await websocket.close(
-                code=_WS_CLOSE_TRY_AGAIN_LATER, reason="session runner is not connected"
+                code=WS_CLOSE_CHROME_BROWSER_RUNNER_OFFLINE,
+                reason="session runner is not connected",
             )
             return
         except RunnerRuntimeSupportWSError as exc:
