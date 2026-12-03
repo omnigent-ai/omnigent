@@ -345,3 +345,77 @@ async def test_request_phase_policies_check_a_timers_wake(
     assert reason is not None and reason in (finished.error or "")
     assert ("no one can approve this wake" in (finished.error or "")) is (action == "ask")
     assert len(denials) == 1 and reason in str(denials[0])
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        ("allow", None),
+        ("deny", "All input is blocked by request-phase policy."),
+        ("ask", "Every message needs approval."),
+        ("error", None),
+    ],
+)
+async def test_request_phase_policies_check_a_users_synthetic_input(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    reason: str | None,
+) -> None:
+    """A user's input posted for them later, e.g. an A2UI action, meets the same policies."""
+    from omnigent.server.routes import sessions
+
+    arguments: dict[str, object] = {
+        "action": "allow" if action == "error" else action,
+        "on_phases": ["request"],
+    }
+    if reason is not None:
+        arguments["reason"] = reason
+    agent = await create_test_agent(
+        client,
+        guardrails={
+            "policies": {
+                "check_input": {
+                    "type": "function",
+                    "on": ["request"],
+                    "function": {"path": _MAKE_FIXED, "arguments": arguments},
+                },
+            },
+        },
+    )
+    session_id = await _create_session(client, agent["id"])
+    if action == "error":
+        from omnigent.server.routes._sessions import orchestration
+
+        evaluation_error = AsyncMock(side_effect=RuntimeError("evaluator unavailable"))
+        monkeypatch.setattr(orchestration, "_evaluate_input_policy", evaluation_error)
+
+    async def check() -> None:
+        await sessions.check_synthetic_input_policy(
+            session_id,
+            "alice submitted Booking form",
+            created_by="alice@example.com",
+            conversation_store=SqlAlchemyConversationStore(db_uri),
+            agent_store=SqlAlchemyAgentStore(db_uri),
+            runner_router=None,
+        )
+
+    def denials() -> list[object]:
+        items = SqlAlchemyConversationStore(db_uri).list_items(session_id).data
+        return [item for item in items if "[Denied by policy:" in str(item.data)]
+
+    if action == "allow":
+        await check()
+        assert denials() == []
+    elif action == "error":
+        # A policy that can't be checked leaves the input to retry, so nothing is recorded.
+        with pytest.raises(sessions.SyntheticInputUnchecked):
+            await check()
+        assert denials() == []
+    else:
+        # No one waits on the input, so an ASK refuses it as a DENY does.
+        with pytest.raises(sessions.SyntheticMessageRefused, match=reason):
+            await check()
+        [denial] = denials()
+        assert reason is not None and reason in str(denial)
