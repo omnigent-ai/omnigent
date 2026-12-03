@@ -200,6 +200,8 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   `tests/e2e_ui/shells/test_new_shell.py::test_new_shell_accepts_typed_command`.
   A program's terminal queries get exactly one reply:
   `tests/e2e_ui/shells/test_new_shell.py::test_shell_program_gets_one_reply_to_a_cursor_position_query`.
+  A custom agent declaring no terminals opens its owner's host shell from the + menu and
+  Control+`: `tests/e2e_ui/shells/test_custom_agent_new_shell.py::test_custom_agent_session_offers_the_host_shell`.
   Closing a shell has no e2e coverage: close its tab, confirm, and expect the
   tab to disappear.
 - **`sandboxed-claude-inference`:**
@@ -220,7 +222,8 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   tab menu, and drags a shell's tab over a split and over a lone chat, where it previews and
   opens beside them.
 - **`agent-terminal-view`, `user-shell`, `split-panes`, keyboard:** no e2e
-  coverage; component tests `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
+  coverage beyond Control+` in a custom-agent session (above); component tests
+  `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
   `web/src/hooks/useNewShellHotkey.test.tsx`,
   `web/src/hooks/useTerminalSplitHotkey.test.tsx`,
   `web/src/hooks/usePaneCycleHotkey.test.tsx`,

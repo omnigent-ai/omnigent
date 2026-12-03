@@ -1111,12 +1111,13 @@ def agent_host_shells_for_request(
     runner_router: RunnerRouter | None,
 ) -> list[str]:
     """Return the host shells an agent declaring no terminals may open; none on older hosts."""
+    shells = host_interactive_shells_for_request(
+        host_id, host_registry=host_registry, runner_router=runner_router
+    )
     conn = host_registry.get(host_id)
     if conn is None or CAP_AGENT_HOST_SHELLS not in conn.hello.capabilities:
         return []
-    return host_interactive_shells_for_request(
-        host_id, host_registry=host_registry, runner_router=runner_router
-    )
+    return shells
 
 
 def set_server_host_registry(host_registry: HostRegistry | None) -> None:
