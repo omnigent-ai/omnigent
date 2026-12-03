@@ -27,6 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, get_envelope_cipher
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import redaction
@@ -93,7 +94,7 @@ COMMENT_MAX_CHARS = 2_000
 LABELS_MAX = 20
 LABEL_KEY_MAX_CHARS = 64
 LABEL_VALUE_MAX_CHARS = 256
-INVOLVEMENT_MAX_CHARS = 400
+INVOLVEMENT_MAX_CHARS = 500
 #: Longest ticket summary a comment for the human leaves on the card.
 LATEST_UPDATE_MAX_CHARS = 300
 AUDIENCES = ("human", "agents")
@@ -1087,6 +1088,8 @@ def _view_roles(project: Project, names: dict[str, str]) -> Roles:
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
     """A ticket, with its open ask and when it finished (see :func:`completed_at`)."""
     require_level(caller, LEVEL_READ)
+    if get_envelope_cipher(domain=FACTORY_ENVELOPE_DOMAIN) is None:
+        return _with_ask(factory, caller, _found(factory, caller, ticket_id))
     ticket, names, latest = factory.tickets.get_ticket_with_context(caller.project.id, ticket_id)
     if ticket is None:
         raise _ticket_not_found()
@@ -1132,10 +1135,16 @@ def list_tickets(
             factory, caller, completed_since, stage_id=stage_id, after=after, limit=limit
         )
     with _store_errors():
-        page, names = factory.tickets.list_tickets_with_roles(
-            caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
-        )
-    roles = _view_roles(caller.project, names)
+        if get_envelope_cipher(domain=FACTORY_ENVELOPE_DOMAIN) is None:
+            page = factory.tickets.list_tickets(
+                caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
+            )
+            roles = _roles_for(factory, caller.project, [ticket.labels for ticket in page.items])
+        else:
+            page, names = factory.tickets.list_tickets_with_roles(
+                caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
+            )
+            roles = _view_roles(caller.project, names)
     return {
         "data": [ticket_view(ticket, roles) for ticket in page.items],
         "next_cursor": page.next_cursor,

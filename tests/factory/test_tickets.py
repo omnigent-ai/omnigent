@@ -1258,18 +1258,22 @@ def test_redaction_preserves_the_recipient_at_the_question_length_limit(
     assert "token=[REDACTED]" in updated["ask"]["question"]
 
 
-def test_involvement_reserves_cipher_budget_but_keeps_legacy_values_readable(
+def test_involvement_keeps_existing_limit_with_cipher_overhead(
     factory: FactoryRuntime,
     project: Project,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _OverheadCipher
+
     ticket = _file(factory, project)
     session_id = uuid.uuid4().hex
     caller = _as(project)
-    tickets.link_session(factory, caller, ticket, session_id, involvement="x" * 400)
+    monkeypatch.setitem(envelope._ciphers, "factory", _OverheadCipher())
+    tickets.link_session(factory, caller, ticket, session_id, involvement="x" * 500)
     with pytest.raises(OmnigentError) as caught:
-        tickets.link_session(factory, caller, ticket, session_id, involvement="x" * 401)
+        tickets.link_session(factory, caller, ticket, session_id, involvement="x" * 501)
     assert caught.value.code == ErrorCode.INVALID_INPUT
-    factory.tickets.link_session(project.id, ticket, session_id, involvement="x" * 500)
     assert tickets.list_sessions(factory, caller, ticket)["data"][0]["involvement"] == "x" * 500
 
 
