@@ -4,7 +4,8 @@ Integration tests for the per-session pending revision and stale verdicts.
 A session that asks again soon after an answer keeps its pending count at 1,
 so a count-only key cannot tell the re-asked prompt from the answered one. The
 revision on each list row changes on every park and resolve, and a verdict for
-a prompt already answered is refused with 409 rather than reported as recorded.
+a prompt already settled is answered with 202 and reports that settlement, so a
+stale card can tell that the prompt was answered before its verdict.
 """
 
 from __future__ import annotations
@@ -90,7 +91,7 @@ async def test_re_ask_after_answer_changes_the_row_revision_with_the_count_uncha
         await _release(tasks)
 
 
-async def test_stale_verdict_for_an_answered_prompt_is_refused_after_a_re_ask(
+async def test_stale_verdict_reports_the_settlement_after_a_re_ask(
     client: httpx.AsyncClient,
 ) -> None:
     """

@@ -2036,8 +2036,11 @@ export async function approve(
 
 /** How a prompt the verdict arrived for was already settled, when it was. */
 export interface SettledPrompt {
-  /** `answered` when a verdict settled it; `closed` when it expired or was cancelled. */
-  state: "answered" | "closed";
+  /**
+   * `answered` when a verdict settled it; `closed` when it expired, was timed out, or was
+   * cancelled; `confirmed` when a native terminal confirmed a delivery whose outcome is unknown.
+   */
+  state: "answered" | "closed" | "confirmed";
   /** The settling verdict's action, or null when closed without one. */
   action: string | null;
   /** True when the settling verdict is this one, so the retry succeeded. */

@@ -172,9 +172,8 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
           acknowledgeLocalElicitationResolution(elicitationId, holdToken);
           clearAskUserQuestionDraft(elicitationId);
           const settled = response.settled;
-          if (settled !== undefined && !settled.matches) {
-            // Settled by something other than this answer (another surface, or expiry):
-            // show how it was settled. The refetch below drops the card.
+          if (settled?.state === "answered" && !settled.matches && settled.action !== null) {
+            // Answered differently by something else: show that answer until the refetch drops the card.
             setResponded((prev) =>
               prev[elicitationId] !== verdict
                 ? prev

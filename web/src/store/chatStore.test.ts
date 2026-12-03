@@ -5052,6 +5052,68 @@ describe("chatStore — submitApproval", () => {
     expect(block.response?.action).toBe("accept");
   });
 
+  it("shows a confirmed native outcome neutrally rather than as expired", async () => {
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      blocks: [elicitationBlock("elic_native")],
+    });
+    fetchMock.mockImplementationOnce(() =>
+      mockResponse(
+        {
+          queued: false,
+          pending: false,
+          resolution: { state: "confirmed", action: null, matches: false },
+        },
+        { ok: true, status: 202 },
+      ),
+    );
+
+    await useChatStore.getState().submitApproval("elic_native", "accept");
+
+    const block = useChatStore.getState().blocks[0];
+    if (block?.type !== "elicitation") throw new Error("expected an elicitation block");
+    expect(block.status).toBe("responded");
+    expect(block.response).toEqual({ action: "auto_resolved" });
+  });
+
+  it("does not write a settlement onto a replacement request with the same id", async () => {
+    // The delayed response belongs to the first request; the card now shows a second request
+    // that reused the id. The settlement must not mark that second request answered.
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      blocks: [elicitationBlock("elic_reused")],
+    });
+    let respond: ((response: Response) => void) | null = null;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          respond = resolve;
+        }),
+    );
+
+    const submitting = useChatStore.getState().submitApproval("elic_reused", "accept");
+    await tick();
+    useChatStore.setState({
+      blocks: [{ ...elicitationBlock("elic_reused"), status: "pending", response: null }],
+    });
+    respond!(
+      mockResponse(
+        {
+          queued: false,
+          pending: false,
+          resolution: { state: "answered", action: "decline", matches: false },
+        },
+        { ok: true, status: 202 },
+      ),
+    );
+    await submitting;
+
+    const block = useChatStore.getState().blocks[0];
+    if (block?.type !== "elicitation") throw new Error("expected an elicitation block");
+    expect(block.status).toBe("pending");
+    expect(block.response).toBeNull();
+  });
+
   it("rolls back to 'pending' when the network call fails", async () => {
     useChatStore.setState({
       conversationId: "conv_abc",

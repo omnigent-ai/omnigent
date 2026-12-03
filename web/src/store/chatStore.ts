@@ -4160,26 +4160,28 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
       clearAskUserQuestionDraft(elicitationId);
       const settled = response.settled;
+      const recheck = elicitationRechecksAfterVerdict.delete(elicitationId);
       if (settled !== undefined && !settled.matches) {
-        // The prompt was already settled by something other than this verdict (another
-        // surface, or expiry). Show how it was settled, not this answer.
+        // The prompt was settled by something other than this verdict. Show how it was
+        // settled, but only on the card this submission still owns: a replacement request
+        // with the same id, or a newer answer, must not be overwritten by this response.
+        const recorded: ElicitationBlock["response"] =
+          settled.state === "answered" && settled.action !== null
+            ? { action: settled.action as "accept" | "decline" | "cancel" }
+            : settled.state === "closed" && settled.action === null
+              ? { action: "auto_resolved", reason: "unanswered" }
+              : { action: "auto_resolved" };
         write((s) => ({
           blocks: s.blocks.map((b) =>
-            b.type === "elicitation" && b.elicitationId === elicitationId
-              ? {
-                  ...b,
-                  status: "responded",
-                  response:
-                    settled.action === null
-                      ? { action: "auto_resolved", reason: "unanswered" }
-                      : { action: settled.action as "accept" | "decline" | "cancel" },
-                }
+            b.type === "elicitation" &&
+            b.elicitationId === elicitationId &&
+            b.response === responseValue
+              ? { ...b, status: "responded", response: recorded }
               : b,
           ),
         }));
-      } else if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
-        void recheckAnsweredElicitation(sessionId, elicitationId);
       }
+      if (recheck) void recheckAnsweredElicitation(sessionId, elicitationId);
     } catch {
       cancelLocalElicitationResolution(elicitationId, holdToken);
       // Roll back to pending so the user can retry. Surfacing the

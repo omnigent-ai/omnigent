@@ -148,8 +148,10 @@ def register_elicitations_routes(
             "queued": False,
             "pending": False,
             "resolution": {
-                # Closed without an answer: it expired, was cancelled, or the runner timed it out.
-                "state": "closed" if settlement.action in (None, "cancel") else "answered",
+                # "answered": a verdict settled it. "closed": it expired, was cancelled, or
+                # the runner timed it out. "confirmed": a native terminal confirmed a delivery
+                # whose outcome is not known here.
+                "state": settlement.state,
                 "action": settlement.action,
                 "matches": settlement.digest is not None
                 and settlement.digest

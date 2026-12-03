@@ -839,7 +839,9 @@ def test_settlement_records_the_verdict_that_settled_the_prompt() -> None:
     )
 
     settled = pending_elicitations.settlement_for("conv_s", "elicit_s")
-    assert settled == pending_elicitations.Settlement(action="accept", digest=accepted)
+    assert settled == pending_elicitations.Settlement(
+        state="answered", action="accept", digest=accepted
+    )
 
 
 def test_settlement_without_a_verdict_is_closed() -> None:
@@ -849,7 +851,35 @@ def test_settlement_without_a_verdict_is_closed() -> None:
     pending_elicitations.record_publish("conv_c", _elicit_event("elicit_c"))
     pending_elicitations.resolve("conv_c", "elicit_c")
     assert pending_elicitations.settlement_for("conv_c", "elicit_c") == (
-        pending_elicitations.Settlement(action=None, digest=None)
+        pending_elicitations.Settlement(state="closed", action=None, digest=None)
+    )
+
+
+def test_native_confirmation_without_an_outcome_is_confirmed_not_closed() -> None:
+    """
+    A native terminal confirms a delivery without reporting the answer it gave; that is not expiry.
+    """
+    native = _elicit_event("elicit_n")
+    native["params"] = {"native_delivery": {"state": "sending", "attempt": "a1"}}
+    pending_elicitations.record_publish("conv_n", native)
+    pending_elicitations.record_publish(
+        "conv_n", {"type": "response.elicitation_resolved", "elicitation_id": "elicit_n"}
+    )
+    assert pending_elicitations.settlement_for("conv_n", "elicit_n") == (
+        pending_elicitations.Settlement(state="confirmed", action=None, digest=None)
+    )
+
+
+def test_ignored_verdict_leaves_no_settlement_until_one_takes_effect() -> None:
+    """
+    A verdict noted for a prompt that is still pending is the settlement only once the prompt
+    resolves; a prompt resolved later by a terminal shows its own settlement.
+    """
+    pending_elicitations.record_publish("conv_i", _elicit_event("elicit_i"))
+    assert pending_elicitations.settlement_for("conv_i", "elicit_i") is None
+    pending_elicitations.resolve("conv_i", "elicit_i")
+    assert pending_elicitations.settlement_for("conv_i", "elicit_i") == (
+        pending_elicitations.Settlement(state="closed", action=None, digest=None)
     )
 
 

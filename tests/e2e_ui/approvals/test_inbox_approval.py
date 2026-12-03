@@ -39,13 +39,9 @@ _AGENT_TURN_TIMEOUT_MS = 120_000
 # Re-park stress knobs (test_reused_elicitation_id_requires_approval_only_for_new_request).
 # Several cycles, so the regression is exercised more than once.
 _REPARK_CYCLES = 3
-# The session-list WS (``/v1/sessions/updates``) re-reads and diffs each watched
-# session every 4s (``_SESSION_UPDATES_RESCAN_INTERVAL_S``). A re-park can land
-# inside one of those ticks: the count reads the same, and the pending revision
-# is what tells the Inbox the prompt changed. The tests therefore re-park right
-# after the drain, with no settle delay that would let a rescan hide the bounce.
-# Inbox-surface and clear assertions ride the WS patch (≤4s rescan) plus a
-# snapshot refetch, so allow well past that without masking a real hang.
+# Re-park without a settle delay so a rescan cannot hide the constant-count transition.
+# Inbox-surface and clear assertions ride the WS patch (≤4s rescan) plus a snapshot
+# refetch, so allow well past that without masking a real hang.
 _REPARK_TIMEOUT_MS = 30_000
 # Keep this bound below the minute-long list reconciliation, so a pass means the
 # stream delivered the re-asked prompt.

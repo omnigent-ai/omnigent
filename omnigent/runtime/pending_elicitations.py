@@ -305,12 +305,14 @@ def revisions_for(conversation_ids: list[str]) -> dict[str, int]:
 class Settlement(NamedTuple):
     """How a prompt this process saw resolved was settled.
 
-    :ivar action: The settling verdict's action (``"accept"``, ``"decline"``,
-        ``"cancel"``), or ``None`` when it was closed without a verdict (the
-        prompt expired, or the runner cancelled it).
+    :ivar state: ``"answered"`` when a verdict settled it; ``"closed"`` when it expired,
+        was timed out by the runner, or was cancelled; ``"confirmed"`` when a native
+        terminal confirmed a delivery whose outcome this process does not know.
+    :ivar action: The settling verdict's action, or ``None`` when no verdict is known.
     :ivar digest: :func:`verdict_digest` of the settling verdict, or ``None``.
     """
 
+    state: Literal["answered", "closed", "confirmed"]
     action: str | None
     digest: str | None
 
@@ -356,13 +358,18 @@ def settlement_for(conversation_id: str, elicitation_id: str) -> Settlement | No
     :param elicitation_id: Elicitation correlation id.
     :returns: The settlement, or ``None`` when this process has not seen the prompt resolved.
     """
+    key = (conversation_id, elicitation_id)
     with _lock:
-        if not _resolved_ids.get((conversation_id, elicitation_id), False):
+        if not _resolved_ids.get(key, False):
             return None
-        verdict = _settling_verdicts.get((conversation_id, elicitation_id))
-    if verdict is None:
-        return Settlement(action=None, digest=None)
-    return Settlement(action=verdict[0], digest=verdict[1])
+        verdict = _settling_verdicts.get(key)
+        native = _native_resolutions.get(key)
+    if verdict is not None:
+        action, digest = verdict
+        return Settlement("closed" if action == "cancel" else "answered", action, digest)
+    if native == "confirmed":
+        return Settlement("confirmed", None, None)
+    return Settlement("closed", None, None)
 
 
 def was_resolved(conversation_id: str, elicitation_id: str) -> bool:
