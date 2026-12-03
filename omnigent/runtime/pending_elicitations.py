@@ -317,15 +317,28 @@ class Settlement(NamedTuple):
     digest: str | None
 
 
-def verdict_digest(action: str, content: Any) -> str:
+def verdict_digest(action: str, content: Any, meta: Any = None) -> str:
     """
-    Digest a verdict's action and content, so two verdicts compare equal exactly when they agree.
+    Digest a verdict's meaning, so two verdicts compare equal exactly when they agree.
+
+    The meaning is the action, the form content, and the metadata that changes the
+    outcome (``persist``, for example: one-time versus session-wide approval). The
+    per-attempt delivery marker is left out, since a retry of the same verdict carries
+    a new one.
 
     :param action: The verdict action, e.g. ``"accept"``.
     :param content: The verdict's form content, or ``None``.
-    :returns: A hex SHA-256 digest of the canonical JSON of both.
+    :param meta: The verdict's ``_meta``, or ``None``.
+    :returns: A hex SHA-256 digest of the canonical JSON of the meaning.
     """
-    canonical = json.dumps({"action": action, "content": content}, sort_keys=True, default=str)
+    semantic_meta = None
+    if isinstance(meta, dict):
+        semantic_meta = {k: v for k, v in meta.items() if k != "native_delivery_attempt"} or None
+    canonical = json.dumps(
+        {"action": action, "content": content, "meta": semantic_meta},
+        sort_keys=True,
+        default=str,
+    )
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 

@@ -2023,7 +2023,7 @@ export async function approve(
     queued: boolean;
     item_id?: string;
     pending?: boolean;
-    resolution?: { state: "answered" | "closed"; action: string | null; matches: boolean };
+    resolution?: SettledPrompt;
   }>(res);
   const response = postEventResponseFromWire(wire);
   // The server sends `pending: false` with a settlement when this prompt was already

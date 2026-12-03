@@ -905,3 +905,11 @@ def test_counts_and_revisions_come_from_one_read() -> None:
         "conv_x": pending_elicitations.revision_for("conv_x"),
         "conv_none": 0,
     }
+
+
+def test_verdict_digest_distinguishes_persistence_and_ignores_the_attempt_marker() -> None:
+    one_time = pending_elicitations.verdict_digest("accept", None, None)
+    assert one_time != pending_elicitations.verdict_digest("accept", None, {"persist": "session"})
+    assert one_time == pending_elicitations.verdict_digest(
+        "accept", None, {"native_delivery_attempt": "a2"}
+    )

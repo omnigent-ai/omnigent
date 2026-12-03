@@ -155,7 +155,11 @@ def register_elicitations_routes(
                 "action": settlement.action,
                 "matches": settlement.digest is not None
                 and settlement.digest
-                == pending_elicitations.verdict_digest(body.action, _resolve_data.get("content")),
+                == pending_elicitations.verdict_digest(
+                    body.action,
+                    _resolve_data.get("content"),
+                    _resolve_data.get("_meta", _resolve_data.get("meta")),
+                ),
             },
         }
 

@@ -3066,7 +3066,9 @@ async def _resolve_elicitation(
                 session_id,
                 elicitation_id,
                 action,
-                pending_elicitations.verdict_digest(action, data.get("content")),
+                pending_elicitations.verdict_digest(
+                    action, data.get("content"), data.get("_meta", data.get("meta"))
+                ),
             )
         _publish_elicitation_resolved(session_id, elicitation_id, action=data.get("action"))
         if conversation_store is not None:

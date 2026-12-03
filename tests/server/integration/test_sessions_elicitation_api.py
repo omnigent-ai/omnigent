@@ -253,6 +253,40 @@ async def test_post_resolve_identical_retry_reports_the_settlement_matches(
         pending_elicitations.reset_for_tests()
 
 
+async def test_post_resolve_different_persistence_is_not_a_matching_retry(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    An "always allow" retry of a one-time approval is not the same verdict: it reports
+    ``matches: false``, so the client does not show a persistent approval that was never saved.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    agent = await create_test_agent(client, "test-persistence-retry")
+    session_id = await _create_session(client, agent["id"])
+    hook_task, elicitation_id = await _park_permission_hook(client, session_id)
+    try:
+        first = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            json={"action": "accept"},
+        )
+        assert first.status_code == 202, first.text
+        async with asyncio.timeout(5):
+            _ = await hook_task
+
+        retry = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            json={"action": "accept", "_meta": {"persist": "session"}},
+        )
+        assert retry.status_code == 202, retry.text
+        assert retry.json()["resolution"]["matches"] is False
+    finally:
+        if not hook_task.done():
+            hook_task.cancel()
+            await asyncio.gather(hook_task, return_exceptions=True)
+        pending_elicitations.reset_for_tests()
+
+
 async def test_post_resolve_nonexistent_elicitation_on_valid_session(
     client: httpx.AsyncClient,
 ) -> None:

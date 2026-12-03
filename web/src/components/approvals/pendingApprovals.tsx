@@ -16,7 +16,7 @@ import {
   currentHoldToken,
   observeSessionPendingElicitations,
 } from "@/lib/localElicitationResolutions";
-import { approve, getSession } from "@/lib/sessionsApi";
+import { approve, getSession, type SettledPrompt } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 
 /**
@@ -30,9 +30,31 @@ function refetchPendingSnapshot(queryClient: QueryClient, sessionId: string): vo
     .then(() => queryClient.invalidateQueries({ queryKey }));
 }
 
+/**
+ * The verdict to show on a card whose answer the server reported as settled differently.
+ *
+ * Shows what settled the prompt, never the answer this card submitted: `answered` shows
+ * the recorded action, `closed` shows cancelled or expired, and `confirmed` (a native
+ * terminal's outcome unknown here) shows neutrally as resolved elsewhere.
+ */
+export function verdictForSettledPrompt(settled: SettledPrompt, attempt?: string): ApprovalVerdict {
+  if (settled.state === "answered" && settled.action !== null) {
+    return { action: settled.action as ApprovalVerdict["action"], attempt };
+  }
+  if (settled.state === "closed" && settled.action === "cancel") {
+    return { action: "cancel", attempt };
+  }
+  if (settled.state === "closed") {
+    return { action: "auto_resolved", reason: "unanswered", attempt };
+  }
+  return { action: "auto_resolved", attempt };
+}
+
 /** An optimistic verdict, mirroring the chat store's flip until the server drops the prompt. */
 export interface ApprovalVerdict {
-  action: "accept" | "decline" | "cancel";
+  action: "accept" | "decline" | "cancel" | "auto_resolved";
+  /** Set with `auto_resolved`: `unanswered` means the prompt expired before anyone answered. */
+  reason?: "unanswered";
   content?: Record<string, unknown>;
   _meta?: Record<string, unknown>;
   attempt?: string;
@@ -172,21 +194,13 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
           acknowledgeLocalElicitationResolution(elicitationId, holdToken);
           clearAskUserQuestionDraft(elicitationId);
           const settled = response.settled;
-          if (settled?.state === "answered" && !settled.matches && settled.action !== null) {
-            // Answered differently by something else: show that answer until the refetch drops the card.
+          if (settled !== undefined && !settled.matches) {
+            // Settled by something other than this answer: never show the submitted answer.
+            // The refetch below drops the card.
             setResponded((prev) =>
               prev[elicitationId] !== verdict
                 ? prev
-                : {
-                    ...prev,
-                    [elicitationId]: {
-                      action:
-                        settled.action === "accept" || settled.action === "decline"
-                          ? settled.action
-                          : "cancel",
-                      attempt,
-                    },
-                  },
+                : { ...prev, [elicitationId]: verdictForSettledPrompt(settled, attempt) },
             );
           }
           void queryClient.invalidateQueries({ queryKey: ["conversations"] });
@@ -236,7 +250,7 @@ export function PendingApprovalCard({
       requestedSchema={item.elicitation.requestedSchema}
       url={item.elicitation.url}
       nativeDelivery={
-        verdict && item.elicitation.nativeDelivery
+        verdict && verdict.action !== "auto_resolved" && item.elicitation.nativeDelivery
           ? {
               ...item.elicitation.nativeDelivery,
               state: "sending",
