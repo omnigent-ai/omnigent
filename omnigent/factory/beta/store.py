@@ -19,8 +19,13 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
   so with N pods a day can reach N times its cap.
 - **Queue:** claims lease due items through ``FOR UPDATE SKIP LOCKED``; items that
   run out of attempts become dead-letter documents that expire like any other.
+- **Claims:** a workspace-wide claim (``DocKind.held_by``) and the project document
+  that holds it are written and deleted in one transaction. A claim is taken over
+  only once its holder is gone, and nothing is decided while the cipher is
+  unavailable.
 - **Retention:** ``omnigent.factory.beta.workers`` runs the purge and the
-  deleted-project sweep here, in leased, paced batches.
+  deleted-project sweep here, in leased, paced batches. The sweep also renews each
+  held claim's expiry and releases a claim whose holder is gone.
 """
 
 from __future__ import annotations
@@ -80,6 +85,7 @@ from omnigent.factory.beta.kinds import (
     REVISION,
     DocKind,
     EventStream,
+    HeldBy,
     Scope,
     WorkQueue,
     key_format,
@@ -232,6 +238,17 @@ class BetaValueTooLargeError(BetaStoreError):
     """A key or payload exceeds its column's stored-size limit."""
 
 
+class BetaClaimTakenError(BetaStoreError):
+    """Another document, which isn't known to be gone, holds the claim a write asked for.
+
+    :param kind: The claim's kind.
+    """
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(f"another document holds this {kind}")
+        self.kind = kind
+
+
 @dataclass(frozen=True)
 class Page(Generic[_ItemT]):
     """One keyset page; pass ``next_cursor`` back as ``after``, ``None`` on the last."""
@@ -258,6 +275,16 @@ class Event:
     id: str
     payload: dict[str, Any]
     created_at: int
+
+
+@dataclass(frozen=True)
+class Claimed:
+    """What :meth:`SqlAlchemyBetaFactoryStore.put_with_claim` did with its claim.
+
+    :param took_over: It replaced the claim of a holder that was gone.
+    """
+
+    took_over: bool
 
 
 @dataclass(frozen=True)
@@ -342,6 +369,55 @@ def _doc_kind(name: str, scope_id: str) -> DocKind:
     return spec
 
 
+@dataclass(frozen=True)
+class _Pair:
+    """A workspace-wide claim kind, the project kind whose documents hold it, and the
+    holder's payload field that names each claim's key."""
+
+    holder: DocKind
+    claim: DocKind
+    key_field: str
+
+
+def claim_kinds() -> list[str]:
+    """The registry's claim kinds (those with ``held_by``), in name order."""
+    return sorted(name for name, kind in DOC_KINDS.items() if kind.held_by is not None)
+
+
+def paired_kinds() -> frozenset[str]:
+    """Every claim kind and the kind that holds it.
+
+    Only the paired writes change these documents, so neither a claim nor its holder
+    is written or deleted without the other.
+    """
+    return frozenset(
+        name for claim in claim_kinds() for name in (claim, _held_by(DOC_KINDS[claim]).kind)
+    )
+
+
+def _held_by(claim: DocKind) -> HeldBy:
+    if claim.held_by is None:
+        raise BetaStoreError(f"kind {claim.code} isn't a claim")
+    return claim.held_by
+
+
+def _refuse_paired(kind: str) -> None:
+    """Refuse a plain write or delete of a claim or of the kind that holds it."""
+    if kind in paired_kinds():
+        raise BetaStoreError(
+            f"{kind} documents are written and deleted only together with the documents "
+            "they're paired with"
+        )
+
+
+def _pair(kind: str, project: str, claim_kind: str) -> _Pair:
+    """*kind* under *project*, with the workspace-wide *claim_kind* its documents hold."""
+    holder, claim = _doc_kind(kind, project), _doc_kind(claim_kind, WORKSPACE_SCOPE)
+    if claim.held_by is None or claim.held_by.kind != kind:
+        raise BetaStoreError(f"{claim_kind} documents aren't held by {kind} documents")
+    return _Pair(holder, claim, claim.held_by.key_field)
+
+
 def _limit_name(code: int) -> str:
     names = [name for name, kind in DOC_KINDS.items() if kind.code == code]
     return names[0] if names else "dead_letter"
@@ -419,6 +495,44 @@ def _opened(stored: bytes) -> dict[str, Any] | None:
         return None
 
 
+def _readable(stored: bytes) -> dict[str, Any]:
+    """The stored payload, or ``{}`` when it's damaged for good.
+
+    :raises EnvelopeCipherUnavailableError: When it's encrypted and can't be opened now,
+        so nothing is known about it yet.
+    """
+    try:
+        return _payload(stored)
+    except EnvelopeCipherUnavailableError:
+        raise
+    except _UNREADABLE:
+        return {}
+
+
+#: The payload field of a claim that names the document holding it, next to its ``project_id``.
+CLAIM_HOLDER_KEY = "holder_key"
+#: A claim's ``project_id``: a project's id in bare hex.
+_PROJECT_ID = key_format(ID)
+
+
+def _holder(claim: dict[str, Any]) -> tuple[Any, Any]:
+    """The project and the document key a claim's payload names."""
+    return claim.get("project_id"), claim.get(CLAIM_HOLDER_KEY)
+
+
+def _names_holder(pair: _Pair, claim: dict[str, Any]) -> tuple[str, str] | None:
+    """The project and document key *claim* names, or ``None`` when it names neither."""
+    project, key = _holder(claim)
+    if (
+        isinstance(project, str)
+        and _PROJECT_ID.matches(project)
+        and isinstance(key, str)
+        and pair.holder.key.matches(key)
+    ):
+        return project, key
+    return None
+
+
 def _log_skipped(error: Exception, project: str, row: str) -> None:
     # Log only the error's type, since its message can quote bytes of the payload.
     _logger.warning(
@@ -478,9 +592,10 @@ def _doc_pk(workspace: int, project: str, code: int, key: bytes) -> tuple[Any, .
     )
 
 
+_RAW_DOC_PAYLOAD = type_coerce(SqlBetaFactoryDoc.payload, LargeBinary)
 _DOC_COLUMNS = (
     SqlBetaFactoryDoc.doc_key,
-    type_coerce(SqlBetaFactoryDoc.payload, LargeBinary),
+    _RAW_DOC_PAYLOAD,
     SqlBetaFactoryDoc.updated_at,
     SqlBetaFactoryDoc.expires_day,
 )
@@ -491,6 +606,15 @@ _EVENT_COLUMNS = (
     type_coerce(SqlBetaFactoryEvent.payload, LargeBinary),
     SqlBetaFactoryEvent.created_at,
 )
+
+
+def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | None:
+    """Lock a document's row; its payload (``{}`` when damaged), or ``None`` when missing.
+
+    :raises EnvelopeCipherUnavailableError: When the payload can't be opened now.
+    """
+    row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk).with_for_update()).first()
+    return None if row is None else _readable(row[0])
 
 
 class SqlAlchemyBetaFactoryStore:
@@ -595,7 +719,8 @@ class SqlAlchemyBetaFactoryStore:
     def put_doc(self, project_id: str, kind: str, key: str, payload: dict[str, Any]) -> bool:
         """Write a document, replacing one with the same key; ``False`` when gated off.
 
-        A new key counts toward its kind's cap and :data:`PROJECT_DOC_CAP`.
+        A new key counts toward its kind's cap and :data:`PROJECT_DOC_CAP`. A claim, or
+        a kind that holds one, is refused; :meth:`put_with_claim` writes those.
 
         :raises BetaRateLimitError: When this pod's rate for (project, kind) is spent.
         :raises BetaCapError: When a new key would pass a cap. Don't retry it in a loop.
@@ -604,16 +729,12 @@ class SqlAlchemyBetaFactoryStore:
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         raw_key = _key(spec, key)
+        _refuse_paired(kind)
         _require_version(payload)
         if not self._gate(project):
             return False
         workspace = current_workspace_id()
-        bucket = ("doc", workspace, project, spec.code)
-        if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
-            raise BetaRateLimitError(
-                f"too many {kind} writes for this project or scope",
-                retry_after_seconds=_retry_after(spec.writes_per_second),
-            )
+        self._take_write(workspace, project, kind, spec)
         now = int(self._clock())
 
         def write(session: Session) -> None:
@@ -682,13 +803,15 @@ class SqlAlchemyBetaFactoryStore:
         return Page(docs, page[-1].doc_key.hex() if len(rows) > limit else None)
 
     def delete_doc(self, project_id: str, kind: str, key: str) -> bool:
-        """Delete a document, freeing its place under the caps.
+        """Delete a document, freeing its place under the caps. A claim, or a kind that
+        holds one, is refused; :meth:`delete_with_claim` deletes those.
 
         :returns: Whether it existed; ``False`` when gated off.
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         raw_key = _key(spec, key)
+        _refuse_paired(kind)
         if not self._gate(project):
             return False
         workspace = current_workspace_id()
@@ -704,6 +827,105 @@ class SqlAlchemyBetaFactoryStore:
             return True
 
         return self._write("delete_doc", write)
+
+    # ── Documents that hold a workspace-wide claim ──────────────────────────
+
+    def put_with_claim(
+        self, project_id: str, kind: str, key: str, payload: dict[str, Any], *, claim_kind: str
+    ) -> Claimed | None:
+        """Write a project's *kind* document and the workspace-wide *claim_kind* claim
+        its payload names, in one transaction: both are written, or neither is.
+
+        The claim's key is the payload field that ``DocKind.held_by`` names. The claim's
+        payload names this project in bare hex (``project_id``) and this document
+        (:data:`CLAIM_HOLDER_KEY`). A claim held for another document is taken over only
+        once that holder is gone: its project no longer exists, or its document is
+        missing, damaged for good, or names another claim. A damaged claim is refused
+        until it expires. When this document named a different claim before, that claim
+        is released. The project's gate and write rate cover both writes.
+
+        :returns: Whether the claim was taken over; ``None`` when gated off.
+        :raises BetaClaimTakenError: When a holder that isn't known to be gone has the claim.
+        :raises EnvelopeCipherUnavailableError: When a payload the decision needs can't
+            be opened now. Nothing is written.
+        :raises BetaRateLimitError: When this pod's rate for (project, kind) is spent.
+        :raises BetaCapError: When the document or its claim would pass a cap.
+        :raises BetaValueTooLargeError: When a key or stored payload is too large.
+        """
+        project = _project(project_id)
+        pair = _pair(kind, project, claim_kind)
+        raw_key = _key(pair.holder, key)
+        _require_version(payload)
+        target = payload.get(pair.key_field)
+        if not isinstance(target, str):
+            raise BetaStoreError(f"a {kind} payload names its {claim_kind} in {pair.key_field}")
+        raw_target = _key(pair.claim, target)
+        if not self._gate(project):
+            return None
+        workspace = current_workspace_id()
+        self._take_write(workspace, project, kind, pair.holder)
+        now = int(self._clock())
+        claim = {"v": 1, "project_id": project, CLAIM_HOLDER_KEY: key}
+        holder_pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
+        claim_pk = _doc_pk(workspace, WORKSPACE_SCOPE, pair.claim.code, raw_target)
+
+        def write(session: Session) -> Claimed:
+            # Rows always lock in this order: the document, then its claim.
+            current = _locked_payload(session, holder_pk)
+            held = _locked_payload(session, claim_pk)
+            took_over = False
+            if held is not None and _holder(held) != (project, key):
+                if not held or self._holds(session, workspace, pair, held, target):
+                    raise BetaClaimTakenError(claim_kind)
+                took_over = True
+            self._upsert(session, workspace, WORKSPACE_SCOPE, pair.claim, raw_target, now, claim)
+            self._upsert(session, workspace, project, pair.holder, raw_key, now, payload)
+            previous = (current or {}).get(pair.key_field)
+            if previous != target:
+                self._release(session, workspace, (project, key), pair, previous, now)
+            return Claimed(took_over)
+
+        try:
+            return self._write("put_doc_with_claim", write)
+        except BetaCapError as exc:
+            _logger.warning("Refused a beta document over its cap: %s", exc)
+            raise
+
+    def delete_with_claim(
+        self, project_id: str, kind: str, key: str, *, claim_kind: str
+    ) -> dict[str, Any] | None:
+        """Delete a project's *kind* document and, in the same transaction, the
+        workspace-wide *claim_kind* claim its payload names, while that claim still
+        names this document.
+
+        A damaged document is deleted without its claim, which the retention sweep
+        then releases.
+
+        :returns: The deleted document's payload (``{}`` when it was damaged), or
+            ``None`` when there was none or the gate is closed.
+        :raises EnvelopeCipherUnavailableError: When the document or its claim can't be
+            opened now. Nothing is deleted.
+        """
+        project = _project(project_id)
+        pair = _pair(kind, project, claim_kind)
+        raw_key = _key(pair.holder, key)
+        if not self._gate(project):
+            return None
+        workspace, now = current_workspace_id(), int(self._clock())
+        pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
+
+        def write(session: Session) -> dict[str, Any] | None:
+            current = _locked_payload(session, pk)
+            if current is None:
+                return None
+            self._release(
+                session, workspace, (project, key), pair, current.get(pair.key_field), now
+            )
+            session.execute(delete(SqlBetaFactoryDoc).where(*pk))
+            self._count(session, workspace, project, pair.holder, -1, now)
+            return current
+
+        return self._write("delete_doc_with_claim", write)
 
     # ── Events ──────────────────────────────────────────────────────────────
 
@@ -814,7 +1036,8 @@ class SqlAlchemyBetaFactoryStore:
 
         Not gated: it runs when the project is deleted. Events go first, then
         documents, with the counters last. Callers loop, pacing, until it returns 0.
-        Queue rows are removed by the bounded queue sweep after project deletion.
+        Queue rows are removed by the bounded queue sweep after project deletion, and
+        the workspace-wide claims the project's documents held by the claim sweep.
         Callers go through ``omnigent.factory.beta.cleanup``.
 
         :raises BetaStoreError: For a reserved scope, which no project delete removes.
@@ -1384,7 +1607,231 @@ class SqlAlchemyBetaFactoryStore:
         state.update(queue_after=result.cursor, queue_complete=result.cursor is None)
         return result
 
+    def next_claim_workspace(
+        self, claim_kind: str, after: int | None = None
+    ) -> tuple[int | None, int | None]:
+        """Find the next workspace, after *after*, that holds *claim_kind* claims.
+
+        Reads keys only, one primary-key seek per workspace it passes, at most
+        :data:`SWEEP_PAGE_MAX` per call. Not gated.
+
+        :returns: ``(workspace, workspace)`` for the workspace found; ``(None, last)``
+            when the seeks ran out at workspace *last*, to pass back as *after*; and
+            ``(None, None)`` once no workspace is left.
+        """
+        docs, code = SqlBetaFactoryDoc, _doc_kind(claim_kind, WORKSPACE_SCOPE).code
+        columns = (docs.workspace_id, docs.project_id, docs.kind)
+        seek = (
+            select(*columns)
+            .prefix_with(_HINT, dialect="mysql")
+            .with_hint(docs, "FORCE INDEX (PRIMARY)", "mysql")
+            .order_by(*columns)
+            .limit(1)
+        )
+        dialect = self._engine.dialect.name
+        with self._session("find_claim_workspace") as session:
+            if after is None:
+                first = session.execute(seek).first()
+                if first is None:
+                    return None, None
+                candidate = first.workspace_id
+            else:
+                candidate = after + 1
+            for _ in range(SWEEP_PAGE_MAX):
+                # The workspace's scope id sorts before every project's and user's.
+                at_or_after = keyset_after(
+                    dialect, columns, (candidate, WORKSPACE_SCOPE, code), inclusive=True
+                )
+                row = session.execute(seek.where(at_or_after)).first()
+                if row is None:
+                    return None, None
+                if tuple(row) == (candidate, WORKSPACE_SCOPE, code):
+                    return candidate, candidate
+                # A later workspace's first row may sort after where its claims would be.
+                candidate = candidate + 1 if row.workspace_id == candidate else row.workspace_id
+        return None, candidate - 1
+
+    def sweep_claims(self, claim_kind: str, after: str | None = None) -> PurgeBatch:
+        """Check one page of the workspace in scope's *claim_kind* claims against their holders.
+
+        A claim whose holder still names it has its expiry renewed, at most once a day.
+        A claim whose holder is gone is released: its project no longer exists, or its
+        document is missing, damaged for good, or names another claim. A damaged claim
+        is left to expire, and a claim or holder that can't be opened now is left as it
+        is. The page is read by primary key under row locks, skipping claims a write
+        holds, so each decision is about the claim as it is now. Not gated. Callers
+        hold the global sweep lease and run it in the claims' workspace.
+
+        :param after: The hex key the previous page's cursor returned.
+        :returns: The claims released and scanned; ``cursor`` is ``[hex key]`` while the
+            workspace has more claims.
+        """
+        claim = _doc_kind(claim_kind, WORKSPACE_SCOPE)
+        pair = _Pair(DOC_KINDS[_held_by(claim).kind], claim, _held_by(claim).key_field)
+        docs, workspace, now = SqlBetaFactoryDoc, current_workspace_id(), int(self._clock())
+        scope = (
+            docs.workspace_id == workspace,
+            docs.project_id == WORKSPACE_SCOPE,
+            docs.kind == claim.code,
+        )
+        page = (
+            select(docs.doc_key, _RAW_DOC_PAYLOAD, docs.expires_day)
+            .with_hint(docs, "FORCE INDEX (PRIMARY)", "mysql")
+            .where(*scope)
+            .order_by(docs.doc_key)
+            .limit(DELETE_BATCH)
+            .with_for_update(skip_locked=True)
+        )
+        if after is not None:
+            try:
+                page = page.where(docs.doc_key > bytes.fromhex(after))
+            except ValueError as exc:
+                raise BetaStoreError("malformed cursor") from exc
+        renewed = day_of(now) + (claim.ttl_days or 0)
+
+        def write(session: Session) -> PurgeBatch:
+            rows = list(session.execute(page))
+            named: dict[bytes, tuple[str, str] | None] = {}
+            for row in rows:
+                try:
+                    payload = _payload(row[1])
+                except EnvelopeCipherUnavailableError as error:
+                    _log_cipher_unavailable(error, WORKSPACE_SCOPE, f"{claim_kind} claims")
+                    break
+                except _UNREADABLE as error:
+                    _log_skipped(error, WORKSPACE_SCOPE, f"{claim_kind} claim")
+                    continue
+                named[row.doc_key] = _names_holder(pair, payload)
+            holders = {holder for holder in named.values() if holder is not None}
+            held = self._held_targets(session, workspace, pair, holders)
+            renew, released = [], 0
+            for row in rows:
+                if row.doc_key not in named:
+                    continue
+                holder = named[row.doc_key]
+                if holder is not None and holder not in held:
+                    # Its holder can't be opened now.
+                    continue
+                target = None if holder is None else held[holder]
+                if target == row.doc_key.decode():
+                    if row.expires_day != renewed:
+                        renew.append(row.doc_key)
+                    continue
+                try:
+                    # A damaged counter must not stop the rest of the page.
+                    with session.begin_nested():
+                        session.execute(delete(docs).where(*scope, docs.doc_key == row.doc_key))
+                        self._count(session, workspace, WORKSPACE_SCOPE, claim, -1, now)
+                except BetaUnreadableCounterError:
+                    continue
+                released += 1
+            if renew:
+                session.execute(
+                    update(docs).where(*scope, docs.doc_key.in_(renew)).values(expires_day=renewed)
+                )
+            more = len(rows) == DELETE_BATCH
+            return PurgeBatch(released, len(rows), [rows[-1].doc_key.hex()] if more else None)
+
+        return self._write("sweep_claims", write)
+
     # ── Internals ───────────────────────────────────────────────────────────
+
+    def _take_write(self, workspace: int, scope_id: str, kind: str, spec: DocKind) -> None:
+        """Spend one of this pod's write tokens for (scope, kind).
+
+        :raises BetaRateLimitError: When none is left.
+        """
+        bucket = ("doc", workspace, scope_id, spec.code)
+        if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
+            raise BetaRateLimitError(
+                f"too many {kind} writes for this project or scope",
+                retry_after_seconds=_retry_after(spec.writes_per_second),
+            )
+
+    @staticmethod
+    def _held_targets(
+        session: Session, workspace: int, pair: _Pair, holders: set[tuple[str, str]]
+    ) -> dict[tuple[str, str], str | None]:
+        """The claim key each of *holders* (project, document key) names now.
+
+        ``None`` means the holder is gone: its project no longer exists, or its document
+        is missing, damaged for good, or names no claim. A holder whose document can't
+        be opened now is left out, since nothing is known about it. Reads the projects
+        in one query and the documents in another, both by primary key.
+        """
+        if not holders:
+            return {}
+        docs = SqlBetaFactoryDoc
+        projects = {project for project, _ in holders}
+        live = set(
+            session.execute(
+                select(SqlProject.id).where(
+                    SqlProject.workspace_id == workspace, SqlProject.id.in_(projects)
+                )
+            ).scalars()
+        )
+        wanted = [(project, key.encode()) for project, key in holders if project in live]
+        stored = {}
+        if wanted:
+            found = session.execute(
+                select(docs.project_id, docs.doc_key, _RAW_DOC_PAYLOAD)
+                .with_hint(docs, "FORCE INDEX (PRIMARY)", "mysql")
+                .where(
+                    docs.workspace_id == workspace,
+                    docs.kind == pair.holder.code,
+                    tuple_(docs.project_id, docs.doc_key).in_(wanted),
+                )
+            )
+            stored = {(row.project_id, row.doc_key.decode()): row[2] for row in found}
+        targets: dict[tuple[str, str], str | None] = {}
+        for holder in holders:
+            if holder not in stored:
+                targets[holder] = None
+                continue
+            try:
+                target = _readable(stored[holder]).get(pair.key_field)
+            except EnvelopeCipherUnavailableError as error:
+                _log_cipher_unavailable(error, holder[0], "a claim's holder")
+                continue
+            targets[holder] = target if isinstance(target, str) else None
+        return targets
+
+    def _holds(
+        self, session: Session, workspace: int, pair: _Pair, claim: dict[str, Any], target: str
+    ) -> bool:
+        """Whether *claim*'s holder isn't known to be gone, so it keeps the claim *target*.
+
+        :raises EnvelopeCipherUnavailableError: When the holder's document can't be
+            opened now.
+        """
+        holder = _names_holder(pair, claim)
+        if holder is None:
+            return False
+        held = self._held_targets(session, workspace, pair, {holder})
+        if holder not in held:
+            raise EnvelopeCipherUnavailableError("a claim's holder can't be opened now")
+        return held[holder] == target
+
+    def _release(
+        self,
+        session: Session,
+        workspace: int,
+        holder: tuple[str, str],
+        pair: _Pair,
+        target: Any,
+        now: int,
+    ) -> None:
+        """Delete the claim *target* while it names *holder*, freeing its place under the caps.
+
+        :raises EnvelopeCipherUnavailableError: When the claim can't be opened now.
+        """
+        if not isinstance(target, str) or not pair.claim.key.matches(target):
+            return
+        pk = _doc_pk(workspace, WORKSPACE_SCOPE, pair.claim.code, target.encode())
+        claim = _locked_payload(session, pk)
+        if claim is not None and _holder(claim) == holder:
+            session.execute(delete(SqlBetaFactoryDoc).where(*pk))
+            self._count(session, workspace, WORKSPACE_SCOPE, pair.claim, -1, now)
 
     def _doc(self, project: str, kind: str, row: Any) -> Doc | None:
         try:

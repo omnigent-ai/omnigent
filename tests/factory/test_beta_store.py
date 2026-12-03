@@ -49,6 +49,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
     is_reserved_scope,
+    paired_kinds,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from tests._helpers.statements import recorded_statements
@@ -457,6 +458,12 @@ def test_every_kind_refuses_free_text_keys_on_writes_and_reads(
     text = "Q4 revenue goal"
     for name, kind in kinds.DOC_KINDS.items():
         scope = scopes[kind.scope]
+        if name in paired_kinds():
+            # Only the paired writes change these; reads take the same keys.
+            with pytest.raises(BetaStoreError, match="has the form"):
+                store.get_doc(scope, name, text)
+            assert store.get_doc(scope, name, kind.key.example()) is None
+            continue
         for call in (
             partial(store.put_doc, scope, name, text, {"v": 1}),
             partial(store.get_doc, scope, name, text),
