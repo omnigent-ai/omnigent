@@ -28,6 +28,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
+import { create } from "zustand";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -2502,6 +2503,20 @@ export { isComposerReadOnly };
 
 // Requests outlive a Composer when the user switches to the terminal view.
 const pendingLoopCommands = new Map<string, symbol>();
+interface LoopCommandFeedback {
+  hint: string;
+  restoreDraft?: string;
+}
+const useLoopCommandFeedback = create<ReadonlyMap<string, LoopCommandFeedback>>(() => new Map());
+
+function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedback): void {
+  useLoopCommandFeedback.setState((previous) => {
+    const next = new Map(previous);
+    if (feedback) next.set(sessionId, feedback);
+    else next.delete(sessionId);
+    return next;
+  }, true);
+}
 
 /**
  * Pill above the composer tallying running background tasks (a dev server, a
@@ -3242,19 +3257,25 @@ function ComposerImpl(
     composerServerInfo.session_loop_creation === true;
   const handlesLoopCommand = (args: string) =>
     showLoop && (loopCreationEnabled || parseLoopCommand(args).kind === "stop");
-  // The /loop handler settles after the user may have switched sessions or typed again.
-  const composerSessionIdRef = useRef(composerSessionId);
-  // A /loop failure may land after the chat surface unmounted (the terminal view).
-  const composerMountedRef = useRef(true);
+  const loopFeedback = useLoopCommandFeedback((feedback) =>
+    composerSessionId === null ? undefined : feedback.get(composerSessionId),
+  );
+  // A pending request may finish after another Composer has taken over this session.
   useEffect(() => {
-    composerMountedRef.current = true;
-    return () => {
-      composerMountedRef.current = false;
-    };
-  }, []);
-  composerSessionIdRef.current = composerSessionId;
-  const draftRef = useRef(value);
-  draftRef.current = value;
+    if (!loopFeedback || composerSessionId === null || settledConversationId !== composerSessionId)
+      return;
+    if (useLoopCommandFeedback.getState().get(composerSessionId) !== loopFeedback) return;
+    setLoopCommandFeedback(composerSessionId);
+    setCommandError(loopFeedback.hint);
+    if (
+      loopFeedback.restoreDraft !== undefined &&
+      valueRef.current === "" &&
+      filesRef.current.length === 0
+    ) {
+      dirtyRef.current = true;
+      setValue(loopFeedback.restoreDraft);
+    }
+  }, [loopFeedback, composerSessionId, settledConversationId, setValue]);
   const [rewindPickerOpen, setRewindPickerOpen] = useState(false);
   // /btw is a Claude Code CLI built-in (side chat), so offer it only on
   // claude-native sessions. Selected/typed, it sends as plaintext to the
@@ -3827,6 +3848,7 @@ function ComposerImpl(
         const loopSessionId = composerSessionId;
         // Validation feedback also supersedes any older command's reply.
         pendingLoopCommands.delete(loopSessionId);
+        setLoopCommandFeedback(loopSessionId);
         const command = parseLoopCommand(arg);
         if (command.kind === "error") {
           setCommandError(command.message);
@@ -3840,9 +3862,8 @@ function ComposerImpl(
         pendingLoopCommands.set(loopSessionId, commandToken);
         const isCurrentCommand = () => pendingLoopCommands.get(loopSessionId) === commandToken;
         // Late replies must not overwrite a newer loop command's result.
-        const report = (hint: string) => {
-          if (isCurrentCommand() && composerSessionIdRef.current === loopSessionId)
-            setCommandError(hint);
+        const report = (hint: string, restoreDraft?: string) => {
+          if (isCurrentCommand()) setLoopCommandFeedback(loopSessionId, { hint, restoreDraft });
         };
         void runSessionTimerMutation(loopSessionId, async () => {
           if (command.kind === "stop") {
@@ -3901,17 +3922,12 @@ function ComposerImpl(
           })
           .catch((err: unknown) => {
             if (!isCurrentCommand()) return;
-            // Give the command back to fix: into the composer while it still shows this
-            // session, else into the session's saved draft, unless something newer is there.
-            if (composerMountedRef.current && composerSessionIdRef.current === loopSessionId) {
-              if (draftRef.current === "") setValue(typed);
-            } else {
-              const saved = getSessionDraft(loopSessionId);
-              if (!saved?.text && !saved?.files.length) {
-                setSessionDraft(loopSessionId, { text: typed, files: [] });
-              }
+            // Keep the draft available even while the session has no mounted composer.
+            const saved = getSessionDraft(loopSessionId);
+            if (!saved?.text && !saved?.files.length) {
+              setSessionDraft(loopSessionId, { text: typed, files: [] });
             }
-            report(err instanceof Error ? err.message : "Loop failed");
+            report(err instanceof Error ? err.message : "Loop failed", typed);
           })
           .finally(() => {
             if (isCurrentCommand()) pendingLoopCommands.delete(loopSessionId);

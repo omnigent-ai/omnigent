@@ -2330,17 +2330,30 @@ describe("Composer slash-command menu", () => {
     ).toBeVisible();
   });
 
-  it("/loop gives a failed command back to the session's draft after the composer unmounted", async () => {
-    const { setTimer } = renderLoopComposer("claude-sdk", savesTimers);
-    const pending = deferred<never>();
-    setTimer.mockImplementationOnce(() => pending.promise);
-    submitLoop("/loop 5m check CI");
-    await waitFor(() => expect(setTimer).toHaveBeenCalledOnce());
-    // Switching to the terminal view unmounts the chat surface, composer included.
-    cleanup();
-    pending.reject(new Error("This session is archived, so it can't take timers"));
-    await waitFor(() => expect(getSessionDraft("conv_test")?.text).toBe("/loop 5m check CI"));
-  });
+  it.each([
+    ["before", "This session is archived, so it can't take timers"],
+    ["after", "This session is archived, so it can't take timers"],
+    ["before", "The loop's status is unknown. It may be running. Use /loop stop, then re-arm it."],
+    ["after", "The loop's status is unknown. It may be running. Use /loop stop, then re-arm it."],
+  ])(
+    "/loop restores its draft and warning when chat remounts %s refusal: %s",
+    async (remount, reason) => {
+      const { setTimer, sendPrompt } = renderLoopComposer("claude-sdk", savesTimers);
+      const pending = deferred<never>();
+      setTimer.mockImplementationOnce(() => pending.promise);
+      submitLoop("/loop 5m check CI");
+      await waitFor(() => expect(setTimer).toHaveBeenCalledOnce());
+      // Switching to the terminal view unmounts the chat surface, composer included.
+      cleanup();
+      if (remount === "before") renderSessionComposer("claude-sdk", savesTimers);
+      await act(async () => pending.reject(new Error(reason)));
+      expect(getSessionDraft("conv_test")?.text).toBe("/loop 5m check CI");
+      if (remount === "after") renderSessionComposer("claude-sdk", savesTimers);
+      expect(await screen.findByText(reason)).toBeVisible();
+      expect(textarea()).toHaveValue("/loop 5m check CI");
+      expect(sendPrompt).not.toHaveBeenCalled();
+    },
+  );
 
   it("/loop stop shows the error and gives the command back when the stop fails", async () => {
     const { stopLoop } = renderLoopComposer("claude-sdk", savesTimers);
@@ -2350,17 +2363,25 @@ describe("Composer slash-command menu", () => {
     expect(textarea()).toHaveValue("/loop stop");
   });
 
-  it("/loop keeps newer input when a failure lands after the user typed again", async () => {
-    const { setTimer } = renderLoopComposer("claude-sdk", savesTimers);
-    const pending = deferred<never>();
-    setTimer.mockImplementationOnce(() => pending.promise);
-    submitLoop("/loop 5m check CI");
-    await waitFor(() => expect(setTimer).toHaveBeenCalledOnce());
-    fireEvent.change(textarea(), { target: { value: "something else" } });
-    pending.reject(new Error("This session is archived, so it can't take timers"));
-    expect(await screen.findByText(/archived/)).toBeVisible();
-    expect(textarea()).toHaveValue("something else");
-  });
+  it.each([false, true])(
+    "/loop keeps newer input when a failure lands (remount: %s)",
+    async (remount) => {
+      const { setTimer } = renderLoopComposer("claude-sdk", savesTimers);
+      const pending = deferred<never>();
+      setTimer.mockImplementationOnce(() => pending.promise);
+      submitLoop("/loop 5m check CI");
+      await waitFor(() => expect(setTimer).toHaveBeenCalledOnce());
+      if (remount) {
+        cleanup();
+        renderSessionComposer("claude-sdk", savesTimers);
+      }
+      fireEvent.change(textarea(), { target: { value: "something else" } });
+      pending.reject(new Error("This session is archived, so it can't take timers"));
+      expect(await screen.findByText(/archived/)).toBeVisible();
+      expect(textarea()).toHaveValue("something else");
+      expect(getSessionDraft("conv_test")?.text).toBe("something else");
+    },
+  );
 
   it("/loop gives a failed command back to its own session's draft after switching away", async () => {
     const { setTimer } = renderLoopComposer("claude-sdk", savesTimers);
