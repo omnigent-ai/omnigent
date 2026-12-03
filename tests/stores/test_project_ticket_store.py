@@ -887,7 +887,9 @@ def test_several_end_stages_finish_tickets_and_keep_outcomes_out_of_the_document
         {"id": "cancelled", "name": "Cancelled", "is_complete": True, "outcome": "cancelled"},
     ]
     saved = tickets.update_stages(project.id, UpdateTicketStages(stages=stages), actor)
-    assert [(stage["id"], stage["is_complete"], stage["outcome"]) for stage in saved["stages"]] == [
+    assert [
+        (stage["id"], stage["is_complete"], stage["outcome"]) for stage in saved["stages"]
+    ] == [
         ("open", False, None),
         ("review", False, None),
         ("merged", True, "done"),
@@ -929,7 +931,11 @@ def test_several_end_stages_finish_tickets_and_keep_outcomes_out_of_the_document
     single = tickets.update_stages(
         project.id,
         UpdateTicketStages(
-            stages=[stages[0], stages[1], {"id": "cancelled", "name": "Done", "is_complete": True, "outcome": "done"}],
+            stages=[
+                stages[0],
+                stages[1],
+                {"id": "cancelled", "name": "Done", "is_complete": True, "outcome": "done"},
+            ],
             moves={"merged": "cancelled"},
         ),
         actor,
@@ -1359,6 +1365,7 @@ def test_concurrent_single_label_changes_both_survive(board):
 
 def test_label_changes_are_validated():
     import pytest
+
     with pytest.raises(ValidationError, match="not both"):
         UpdateTicket(labels=[], add_labels=[{"key": "a"}])
     with pytest.raises(ValidationError, match="both added and removed"):

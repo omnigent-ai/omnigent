@@ -268,7 +268,12 @@ async def test_list_is_compact_by_default_and_get_can_skip_description_and_stage
     }
     assert len(row["latest_update"]) == 160 and row["latest_update"].endswith("…")
     assert listed["stages"][0] == {"id": "open", "name": "Open", "is_complete": False}
-    assert listed["stages"][-1] == {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"}
+    assert listed["stages"][-1] == {
+        "id": "done",
+        "name": "Done",
+        "is_complete": True,
+        "outcome": "done",
+    }
     assert listed["initial_stage_id"] == "open" and listed["last_id"] == TICKET
     assert "description" not in detail["ticket"]
     assert detail["ticket"]["agent_guidance"] == "G"

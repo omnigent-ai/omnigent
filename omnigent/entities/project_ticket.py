@@ -111,6 +111,7 @@ class TicketStages(BaseModel):
     initial_stage_id: TicketStageId | None = Field(
         default=None, description="Derived from the first stage; supplied values are ignored."
     )
+
     @model_validator(mode="after")
     def validate_stages(self) -> TicketStages:
         if len({stage.id for stage in self.stages}) != len(self.stages):
@@ -318,7 +319,7 @@ def configured_review_stage(config: Mapping[str, Any] | None) -> str | None:
 
 
 def review_stage_id(
-    stages: Sequence[Mapping[str, Any]], config: Mapping[str, Any] | None = None
+    stages: Sequence[StageLike], config: Mapping[str, Any] | None = None
 ) -> str | None:
     """The stage that hands tickets to the project's Reviewer, or ``None`` without one.
 
@@ -326,17 +327,16 @@ def review_stage_id(
     (config ``review.stage``), a ``code_review`` stage, then the first stage with ID
     ``review`` or the word "review" in its name, like "Agent review".
     """
-    working = set(working_stage_ids(stages))
-    between = [stage for stage in stages if str(stage.get("id")) in working]
-    ids = [str(stage.get("id")) for stage in between]
+    ids = working_stage_ids(stages)
     configured = configured_review_stage(config)
     if configured in ids:
         return configured
     if DEFAULT_REVIEW_STAGE_ID in ids:
         return DEFAULT_REVIEW_STAGE_ID
-    for stage in between:
-        if stage.get("id") == "review" or _REVIEW_NAME.search(str(stage.get("name") or "")):
-            return str(stage["id"])
+    names = {str(_stage_field(stage, "id")): _stage_field(stage, "name") for stage in stages}
+    for stage_id in ids:
+        if stage_id == "review" or _REVIEW_NAME.search(str(names.get(stage_id) or "")):
+            return stage_id
     return None
 
 

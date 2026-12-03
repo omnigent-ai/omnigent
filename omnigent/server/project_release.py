@@ -279,9 +279,7 @@ def verified_stage_ids(stages: list[dict[str, Any]]) -> set[str]:
         start = names.index("verified")
     else:
         start = ids.index(last_active) if last_active is not None else 0
-    return {
-        stage["id"] for stage in stages[start:] if stage.get("outcome") != "cancelled"
-    }
+    return {stage["id"] for stage in stages[start:] if stage.get("outcome") != "cancelled"}
 
 
 def _label_shas(labels: Any) -> set[str]:

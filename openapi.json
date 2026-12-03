@@ -19570,7 +19570,7 @@
           },
           "is_complete": {
             "default": false,
-            "description": "Derived from the final stage's position.",
+            "description": "True for an end stage: moving a ticket there finishes it. End stages come after every other stage. When no stage sets it, the last stage is the end stage.",
             "title": "Is Complete",
             "type": "boolean"
           },
@@ -19579,6 +19579,22 @@
             "minLength": 1,
             "title": "Name",
             "type": "string"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "enum": [
+                  "done",
+                  "cancelled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "An end stage's outcome: done counts as delivered, cancelled is finished but not delivered. Omitted on an end stage means done; always null on other stages.",
+            "title": "Outcome"
           }
         },
         "required": [
@@ -20772,7 +20788,7 @@
                 "type": "null"
               }
             ],
-            "description": "Pin the stage that hands tickets to the project's Reviewer, one between the first and the last. null unpins it, and omitting it keeps the current pin. Unpinned, it is a `code_review` stage, else one with ID `review` or \"review\" in its name.",
+            "description": "Pin the stage that hands tickets to the project's Reviewer: an active stage other than the first, never an end stage. null unpins it, and omitting it keeps the current pin. Unpinned, it is a `code_review` stage, else one with ID `review` or \"review\" in its name.",
             "title": "Pinned Review Stage Id"
           },
           "review_stage_id": {
