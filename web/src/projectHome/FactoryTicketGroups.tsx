@@ -4,6 +4,7 @@
 
 import { useCallback, useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import {
+  hashKey,
   keepPreviousData,
   useInfiniteQuery,
   useQuery,
@@ -30,6 +31,7 @@ import {
   listTicketLanes,
   TICKET_COUNTS_MAX_LANES,
   type FactoryStage,
+  type IdentityPage,
   type StageCount,
   type Ticket,
   type TicketGroup,
@@ -101,6 +103,13 @@ function uniqueLanes(lanes: TicketGroupLane[]): TicketGroupLane[] {
     seen.add(lane.value);
     return true;
   });
+}
+
+/** What assignee lanes show of the project's roles: which exist, their names and retirement. */
+function laneRoles(page: IdentityPage | undefined): string | null {
+  if (!page) return null;
+  const roles = page.data.map((role) => [role.id, role.name, role.retired !== null] as const);
+  return JSON.stringify(roles.toSorted(([left], [right]) => left.localeCompare(right)));
 }
 
 /** A lane's counts from a counts response, joined on its exact value. */
@@ -232,6 +241,23 @@ export function FactoryTicketGroups({
   }, [refused, projectId, queryClient]);
   useReportRefusal(lanePages.error, onRefused);
   useReportRefusal(sharedCounts.error, onRefused);
+  // Assignee lanes carry role names and retirement, which Team edits change through the
+  // project's identities. The first read only records them; a change refreshes the lanes once.
+  useEffect(() => {
+    if (group !== "assignee") return;
+    const identitiesKey = factoryKeys.identities(projectId);
+    const identities = hashKey(identitiesKey);
+    let shown = laneRoles(queryClient.getQueryData<IdentityPage>(identitiesKey));
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" || event.action.type !== "success") return;
+      if (event.query.queryHash !== identities) return;
+      const next = laneRoles(event.query.state.data as IdentityPage | undefined);
+      if (shown !== null && next !== shown) {
+        void queryClient.invalidateQueries({ queryKey: [...groupKey(projectId, group), "lanes"] });
+      }
+      shown = next;
+    });
+  }, [group, projectId, queryClient]);
   const columns: CSSProperties = {
     gridTemplateColumns: `repeat(${stages.length}, minmax(13rem, 1fr))`,
   };
