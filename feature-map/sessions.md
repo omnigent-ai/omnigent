@@ -413,7 +413,7 @@ the header menu), and each place is a separate entry point.
   shows the spaces linked to it as tabs, and **New → Space** adds one; with it
   off none of this appears. A tab can fill the screen, leaving only the space
   and its **Open session** button. Opening a space from inside the app (the
-  Space page, its pin under **Space** in the sidebar, an in-app link) fills the
+  Space page, its pin under **Spaces** in the sidebar, an in-app link) fills the
   screen and leaves the sidebar as it was; loading a space's link fresh fills
   the screen with the sidebar collapsed. A space action that needs a session
   keeps the space full screen: it goes to the linked session, or opens the
@@ -421,7 +421,7 @@ the header menu), and each place is a separate entry point.
   linked to the space and gets the action. On a phone, the session header's menu
   lists each linked space by name; choosing one opens it in a drawer over the
   session, and **Close** shows the session again. New spaces start on the
-  Space page's **New** button (also at `/space/new`): describe one and press
+  Spaces page's **New** button (also at `/space/new`): describe one and press
   **Build**, or open a template's **Preview** and press **Use template**; Blank
   is made in one click. Hill climber starts with a target chosen from scanned
   sessions or entered directly, evaluates feasibility and proposes a plan. The
@@ -458,7 +458,7 @@ the header menu), and each place is a separate entry point.
   defaults, never the original's data. A space that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
   that navigated itself stops with **Reload space**, after which it asks again.
-  The Space page lists the viewer's spaces and, with sharing, a **Shared with you** section
+  The Spaces page lists the viewer's spaces and, with sharing, a **Shared with you** section
   (where the server can't list shares, the shared spaces the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
   **Delete space**, as the viewer's access allows. Closing a space's tab takes it out
@@ -1724,7 +1724,7 @@ its discoverability.
   `web/src/spaces/ui/SpaceRailTabs.test.tsx` covers the tabs, New → Space and
   full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
   By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
-  from the Space page, open it from the sidebar pin (sidebar stays) and from its
+  from the Spaces page, open it from the sidebar pin (sidebar stays) and from its
   copied link in a new tab (sidebar collapses). The templates' own buttons send
   actions to the space's session the same way: Data story's **Find stories in my
   work** (before a story exists) and **Refresh data**; `web/src/spaces/templates/*.test.ts`
