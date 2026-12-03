@@ -275,13 +275,17 @@ def test_a_factory_project_needs_the_flag_and_the_opt_in(db_uri: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("residual_shares", [0, 200, 201])
+@pytest.mark.parametrize(
+    ("residual_shares", "external_provider"),
+    [(0, False), (200, False), (201, False), (200, True), (201, True)],
+)
 async def test_a_large_board_is_removed_over_retries_before_its_project(
     client_for: Any,
     db_uri: str,
     beta_doc_kind: str,
     monkeypatch: pytest.MonkeyPatch,
     residual_shares: int,
+    external_provider: bool,
 ) -> None:
     monkeypatch.setattr(runtime_module, "PROJECT_DELETE_MAX_BATCHES", 1)
     app, client = client_for("factory")
@@ -302,6 +306,7 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
                     for index in range(residual_shares - 1)
                 ],
             )
+    if external_provider:
         # A supported provider change leaves grants from the former SQL provider.
         monkeypatch.setattr(app.state.factory, "_access_provider", DefaultProjectAccessProvider())
     tickets = SqlAlchemyProjectTicketStore(db_uri)

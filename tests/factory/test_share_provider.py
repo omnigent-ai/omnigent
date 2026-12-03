@@ -206,6 +206,10 @@ def test_listings_page_by_key_and_skip_grants_that_dont_apply(
         provider.shared_with_me(VIEWER, after=None, limit=0)
 
     monkeypatch.setattr(share_provider, "DELETE_BATCH", 2)
+    with pytest.raises(OmnigentError) as retry:
+        provider.on_project_deleted(project)
+    assert retry.value.code == ErrorCode.CONFLICT
+    assert len(provider.grants(project, after=None, limit=10).items) == 1
     provider.on_project_deleted(project)
     assert provider.grants(project, after=None, limit=10).items == []
     assert provider.level(shared[1], VIEWER) == LEVEL_READ
