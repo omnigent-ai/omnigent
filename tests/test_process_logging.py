@@ -1474,6 +1474,11 @@ def test_stdio_hardening_tolerates_reconfigure_failure(
         ("token=x " + "gh" + "p_" + "A" * 20, 16, ("labeled_secret",)),
         ("gh" + "p_" + "A" * 20 + " token=x", 11, ("github_token",)),
         ("Bearer token=abc", 100, ("labeled_secret", "bearer_token")),
+        ('token="x"', 7, ()),
+        ('token="x"', 8, ("labeled_secret",)),
+        ("token='x'", 7, ()),
+        ("token='x'", 8, ("labeled_secret",)),
+        ("gh" + "p_" + "A" * 20 + " " + "a " * 141 + 'token="x"', 300, ("github_token",)),
     ],
 )
 def test_redaction_prefix_hits_follow_the_final_output(

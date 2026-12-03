@@ -204,11 +204,19 @@ def _redact_with_provenance(
         else:
             # All replacement functions preserve group 1, when present, as a prefix.
             prefix = len(match.group(1)) if match.lastindex else 0
+            suffix = 0
+            if replacement is _replace_named_secret:
+                value = match.group(2)
+                if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+                    prefix += 1
+                    suffix = 1
             attributed.extend(provenance[match.start() : match.start() + prefix])
             bits = rule_bit
-            for previous in provenance[match.start() + prefix : match.end()]:
+            for previous in provenance[match.start() + prefix : match.end() - suffix]:
                 bits |= previous
-            attributed.extend([bits] * (len(replaced) - prefix))
+            attributed.extend([bits] * (len(replaced) - prefix - suffix))
+            if suffix:
+                attributed.extend(provenance[match.end() - suffix : match.end()])
         cursor = match.end()
     parts.append(text[cursor:])
     attributed.extend(provenance[cursor:])
