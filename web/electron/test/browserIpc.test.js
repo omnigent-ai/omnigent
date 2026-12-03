@@ -682,8 +682,14 @@ describe("browser IPC local files", () => {
     });
     const navigated = [];
     const checked = [];
+    let generation = 0;
     Object.assign(ctx.registry, {
       openLocalFile,
+      // A newer navigation supersedes an older one, as in the real registry.
+      beginAgentNavigation: () => {
+        const mine = ++generation;
+        return () => generation === mine;
+      },
       displayUrl: (_id, url) => (url.startsWith("omnigent-local://grant1/") ? FILE : url),
       checkAgentNavigation: async (_id, url) => {
         checked.push(url);
@@ -773,6 +779,43 @@ describe("browser IPC local files", () => {
     });
     assert.equal((await ctx.navigate(FILE, { agent: true })).ok, true);
     assert.deepEqual(prompts, ["agent"]);
+  });
+
+  it("gives the agent one error for every file that doesn't open", async () => {
+    const results = [
+      { ok: false, error: "File not found: /work/secret.html" },
+      { ok: false, cancelled: true, error: "Opening the local file was cancelled." },
+    ];
+    const ctx = localSetup({ openLocalFile: async () => results.shift() });
+    const generic = {
+      ok: false,
+      created: false,
+      error: "The local file couldn't be opened in the Browser pane.",
+    };
+    assert.deepEqual(await ctx.navigate(FILE, { agent: true }), generic);
+    assert.deepEqual(await ctx.navigate(FILE, { agent: true }), generic);
+  });
+
+  it("opens nothing when a newer navigation replaces the request during the prompt", async () => {
+    let stillWanted;
+    let replace;
+    const ctx = localSetup({
+      openLocalFile: async (_id, _url, confirm, opts) => {
+        await confirm({ filePath: "/work/site/index.html" });
+        stillWanted = opts.isCurrent();
+        return stillWanted ? { ok: true, url: PAGE } : { ok: false, cancelled: true, error: "x" };
+      },
+      confirmLocalFile: async () => {
+        await replace();
+        return true;
+      },
+    });
+    replace = () => ctx.navigate("https://example.com/");
+    const result = await ctx.navigate(FILE);
+    assert.equal(result.ok, false);
+    assert.equal(result.superseded, true);
+    assert.equal(stillWanted, false, "the registry is told before it records a grant");
+    assert.deepEqual(ctx.navigated, ["https://example.com/"]);
   });
 
   it("leaves web URLs to the URL policy without asking about files", async () => {

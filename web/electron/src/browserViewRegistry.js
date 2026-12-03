@@ -169,9 +169,11 @@ function createBrowserViewRegistry({
    * @param {string} conversationId
    * @param {string} fileUrl
    * @param {(grant: { filePath: string, root: string, scope: string }) => Promise<boolean>} confirm
+   * @param {{ isCurrent?: () => boolean }} [opts] whether the request still wants the file
+   *   once the user answers; a superseded request records no grant
    * @returns {Promise<{ ok: true, url: string } | { ok: false, error: string, cancelled?: true }>}
    */
-  async function openLocalFile(conversationId, fileUrl, confirm) {
+  async function openLocalFile(conversationId, fileUrl, confirm, { isCurrent = () => true } = {}) {
     const inspected = await localFiles.inspect(fileUrl);
     if (!inspected.ok) return inspected;
     const partition = partitionOf(conversationId);
@@ -189,7 +191,7 @@ function createBrowserViewRegistry({
       } finally {
         localFilePromptOpen = false;
       }
-      if (!approved) {
+      if (!approved || !isCurrent()) {
         return { ok: false, cancelled: true, error: "Opening the local file was cancelled." };
       }
       grant =

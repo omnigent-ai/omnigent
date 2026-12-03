@@ -43,11 +43,16 @@ describe("normalizeTypedUrl", () => {
     expect(normalizeTypedUrl("/Users/me/Q3 #1?.html")).toBe("file:///Users/me/Q3%20%231%3F.html");
     expect(normalizeTypedUrl("/Users/me/100%.html")).toBe("file:///Users/me/100%25.html");
     expect(normalizeTypedUrl("C:\\docs\\a#b.pdf")).toBe("file:///C:/docs/a%23b.pdf");
+    expect(normalizeTypedUrl("/Users/me/a\\b%5C.html")).toBe("file:///Users/me/a%5Cb%255C.html");
   });
 
   it("turns a Windows network path into a file URL with its server", () => {
     expect(normalizeTypedUrl("\\\\fileserver\\share\\guide.pdf")).toBe(
       "file://fileserver/share/guide.pdf",
+    );
+    // A server name a URL can't hold is never dropped in favor of a local path.
+    expect(normalizeTypedUrl("\\\\file server\\share\\guide.pdf")).toBe(
+      "\\\\file server\\share\\guide.pdf",
     );
   });
 

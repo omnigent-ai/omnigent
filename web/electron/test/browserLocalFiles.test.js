@@ -39,6 +39,12 @@ before(() => {
   write("home/top.html");
   write("above-home.html");
   write("site/.draft.html");
+  write("home/Downloads/saved.html");
+  write("tmp/scratch.html");
+  write("work/.private/index.html");
+  write("work/.private/data.json");
+  write("work/empty/notes.txt");
+  fs.symlinkSync(path.join(base, "work/.private"), path.join(base, "work/visible"));
   fs.symlinkSync(path.join(base, "home"), path.join(base, "home-link"));
   fs.symlinkSync(path.join(base, "outside/secret.html"), path.join(base, "site/escape.html"));
   fs.symlinkSync(path.join(base, "site/about.html"), path.join(base, "site/alias.html"));
@@ -53,6 +59,7 @@ function grants() {
   return createLocalFileGrants({
     randomId: () => `grant${++next}`,
     homeDir: () => path.join(base, "home"),
+    tempDir: () => path.join(base, "tmp"),
   });
 }
 
@@ -88,8 +95,27 @@ describe("browserLocalFiles — address checks", () => {
     assert.equal((await linkedHome.inspect(fileUrl("home/top.html"))).scope, "file");
   });
 
-  it("refuses a hidden HTML file", async () => {
-    assert.match((await grants().inspect(fileUrl("site/.draft.html"))).error, /Hidden files/);
+  it("grants only the file for a page in Downloads or the temp folder", async () => {
+    assert.equal((await grants().inspect(fileUrl("home/Downloads/saved.html"))).scope, "file");
+    assert.equal((await grants().inspect(fileUrl("tmp/scratch.html"))).scope, "file");
+  });
+
+  it("refuses hidden files and pages in hidden folders, even through a symlink", async () => {
+    const local = grants();
+    const hidden = ["site/.draft.html", "work/.private/index.html", "work/visible/index.html"];
+    const results = await Promise.all(hidden.map((relative) => local.inspect(fileUrl(relative))));
+    results.forEach((result, index) =>
+      assert.match(result.error, /Hidden files and folders/, hidden[index]),
+    );
+  });
+
+  it("opens a folder's index page", async () => {
+    const local = grants();
+    assert.equal(
+      (await local.inspect(fileUrl("site/docs"))).filePath,
+      path.join(base, "site/docs/index.html"),
+    );
+    assert.match((await local.inspect(fileUrl("work/empty"))).error, /File not found/);
   });
 
   it("refuses other hosts, other file types and missing files", async () => {
@@ -100,7 +126,6 @@ describe("browserLocalFiles — address checks", () => {
     );
     assert.match((await local.inspect(fileUrl("site/notes.txt"))).error, /Only HTML and PDF/);
     assert.match((await local.inspect(fileUrl("site/missing.html"))).error, /File not found/);
-    assert.match((await local.inspect(fileUrl("site"))).error, /Only HTML and PDF/);
     assert.equal(
       (await local.inspect("file://localhost" + new URL(fileUrl("guide.pdf")).pathname)).ok,
       true,
@@ -199,6 +224,8 @@ describe("browserLocalFiles — serving a grant", () => {
       false,
     );
     assert.equal(local.find("p1", path.join(base, "site/index.html")), null);
+    assert.equal(local.displayUrl("p1", pageUrl), fileUrl("guide.pdf"));
+    assert.equal(local.displayUrl("p1", `omnigent-local://${grant.id}/home/top.html`), null);
   });
 
   it("finds a covering grant, and maps page URLs back to file URLs", async () => {
@@ -221,6 +248,12 @@ describe("browserLocalFiles — serving a grant", () => {
       `omnigent-local://${grant.id}/index.html?q=1#top`,
     );
     assert.equal(local.displayUrl("p1", at("bad%E0%A4%A.html")), null);
+    assert.equal(local.displayUrl("p1", at("css%2F..%2F..%2Foutside%2Fsecret.html")), null);
+    assert.equal(local.displayUrl("p1", at(".env")), null);
+    // A folder address the bar shows opens that folder's index page again.
+    const folder = local.displayUrl("p1", at("docs/"));
+    assert.equal(folder, `${fileUrl("site/docs")}/`);
+    assert.equal((await local.inspect(folder)).filePath, path.join(base, "site/docs/index.html"));
     assert.equal(local.displayUrl("p1", "https://example.com/"), null);
     assert.equal(local.displayUrl("p2", at("about.html")), null);
   });

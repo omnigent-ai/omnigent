@@ -41,7 +41,10 @@ function grantIdOf(url) {
 /** True if `child` is `parent` or inside it. */
 function isWithin(parent, child) {
   const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return (
+    relative === "" ||
+    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
 }
 
 /** True if any path segment below `root` is hidden, like `.git` or `.env`. */
@@ -82,13 +85,15 @@ function buildLocalFilePrompt({ filePath, root, scope, requestedBy = "user" }) {
  * Per-partition grants for local files the user approved.
  *
  * @param {{ randomId?: () => string, realpath?: (p: string) => Promise<string>,
- *           stat?: (p: string) => Promise<import('node:fs').Stats>, homeDir?: () => string }} [deps]
+ *           stat?: (p: string) => Promise<import('node:fs').Stats>, homeDir?: () => string,
+ *           tempDir?: () => string }} [deps]
  */
 function createLocalFileGrants({
   randomId = () => randomBytes(16).toString("hex"),
   realpath = (filePath) => fs.promises.realpath(filePath),
   stat = (filePath) => fs.promises.stat(filePath),
   homeDir = () => os.homedir(),
+  tempDir = () => os.tmpdir(),
 } = {}) {
   const byPartition = new Map(); // partition -> Map<grantId, { id, root, file, scope }>
 
@@ -113,8 +118,24 @@ function createLocalFileGrants({
     return `${LOCAL_FILE_SCHEME}://${grant.id}/${encoded}${search}${hash}`;
   }
 
+  const canonical = (dir) => realpath(dir).catch(() => path.resolve(dir));
+
+  // Folders whose pages get only their own file: home and the folders where
+  // downloads and scratch files pile up. Folders above them count too.
+  async function sharedFolders() {
+    const home = homeDir();
+    return Promise.all(
+      [
+        home,
+        tempDir(),
+        ...["Desktop", "Documents", "Downloads"].map((name) => path.join(home, name)),
+      ].map(canonical),
+    );
+  }
+
   /**
-   * Check a typed `file:` URL: it must name an HTML or PDF file on this computer.
+   * Check a typed `file:` URL: it must name an HTML or PDF file on this computer,
+   * or a folder with an `index.html`.
    *
    * @returns {Promise<{ ok: true, filePath: string, root: string, scope: "folder" | "file" }
    *   | { ok: false, error: string }>}
@@ -131,23 +152,27 @@ function createLocalFileGrants({
     } catch {
       return { ok: false, error: `Not a valid file address: ${fileUrl}` };
     }
-    if (!OPENABLE_EXTENSIONS.has(path.extname(requested).toLowerCase())) {
-      return { ok: false, error: "Only HTML and PDF files open in the Browser pane." };
-    }
     let filePath;
     try {
       filePath = await realpath(requested);
+      // A folder opens its index page, so a folder address shown in the bar opens again.
+      if ((await stat(filePath)).isDirectory()) {
+        filePath = await realpath(path.join(filePath, "index.html"));
+      }
       if (!(await stat(filePath)).isFile()) throw new Error("not a file");
     } catch {
       return { ok: false, error: `File not found: ${requested}` };
     }
-    if (path.basename(filePath).startsWith(".")) {
-      return { ok: false, error: "Hidden files can't open in the Browser pane." };
+    if (!OPENABLE_EXTENSIONS.has(path.extname(filePath).toLowerCase())) {
+      return { ok: false, error: "Only HTML and PDF files open in the Browser pane." };
+    }
+    if (hasHiddenSegment(path.parse(filePath).root, filePath)) {
+      return { ok: false, error: "Hidden files and folders can't open in the Browser pane." };
     }
     const folder = path.dirname(filePath);
-    const home = await realpath(homeDir()).catch(() => path.resolve(homeDir()));
-    // A page in the home folder, a folder above it, or a drive root would expose all of it.
-    const broad = folder === path.parse(folder).root || isWithin(folder, home);
+    const broad =
+      folder === path.parse(folder).root ||
+      (await sharedFolders()).some((shared) => isWithin(folder, shared));
     const html = HTML_EXTENSIONS.has(path.extname(filePath).toLowerCase());
     return { ok: true, filePath, root: folder, scope: html && !broad ? "folder" : "file" };
   }
@@ -185,7 +210,10 @@ function createLocalFileGrants({
     } catch {
       return null;
     }
-    return pathToFileURL(path.join(grant.root, relative)).href + search + hash;
+    const target = path.join(grant.root, relative);
+    // Show a file address only for what the grant can serve.
+    if (relative.includes("\0") || !covers(grant, target)) return null;
+    return pathToFileURL(target).href + search + hash;
   }
 
   /**

@@ -128,11 +128,13 @@ async function askToImportChromeCookies({ host, scope, profileName, cookieCount,
   return response === 1;
 }
 
+const AGENT_LOCAL_FILE_ERROR = "The local file couldn't be opened in the Browser pane.";
+
 /**
  * Ask, in a native dialog the page can't draw over, before a local file opens in a pane.
  *
  * @param {{ filePath: string, root: string, scope: "folder" | "file",
- *           parentWindow?: object | null }} request
+ *           requestedBy?: "user" | "agent", parentWindow?: object | null }} request
  * @returns {Promise<boolean>}
  */
 async function askToOpenLocalFile({ parentWindow, ...grant }) {
@@ -547,14 +549,22 @@ function registerBrowserIpc({
     if (!isCurrent()) return cancelled;
     if (isFileUrl(url)) {
       // Main asks the user; a renderer's request alone never opens a file.
-      const local = await g.registry.openLocalFile(conversationId, url, (grant) =>
-        confirmLocalFile({
-          ...grant,
-          requestedBy: purpose,
-          parentWindow: getWindowForEvent(event),
-        }),
+      const local = await g.registry.openLocalFile(
+        conversationId,
+        url,
+        (grant) =>
+          confirmLocalFile({
+            ...grant,
+            requestedBy: purpose,
+            parentWindow: getWindowForEvent(event),
+          }),
+        { isCurrent },
       );
       if (!isCurrent()) return cancelled;
+      // The agent learns only that the file didn't open, not whether it exists.
+      if (!local.ok && purpose === "agent") {
+        return { ok: false, created: false, error: AGENT_LOCAL_FILE_ERROR };
+      }
       if (!local.ok) {
         return {
           ok: false,

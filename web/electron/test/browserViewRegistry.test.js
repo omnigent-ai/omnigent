@@ -9,7 +9,7 @@
 // never mount its placeholder, and never call setActive — the pane would stay
 // invisible (the bug this test guards against).
 
-const { describe, it, beforeEach } = require("node:test");
+const { describe, it, beforeEach, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
 
 const { createBrowserViewRegistry, agentPartition } = require("../src/browserViewRegistry");
@@ -1707,12 +1707,14 @@ describe("browserViewRegistry — local files", () => {
     fs.writeFileSync(path.join(site, "index.html"), "<p>home</p>");
     fs.writeFileSync(path.join(site, "about.html"), "<p>about</p>");
   });
+  afterEach(() => fs.rmSync(site, { recursive: true, force: true }));
 
   function localRegistry() {
     let next = 0;
     const localFiles = createLocalFileGrants({
       randomId: () => `grant${++next}`,
       homeDir: () => path.join(os.tmpdir(), "registry-local-home"),
+      tempDir: () => path.join(os.tmpdir(), "registry-local-temp"),
     });
     return makeEventCapturingRegistry({ localFiles });
   }
@@ -1791,6 +1793,24 @@ describe("browserViewRegistry — local files", () => {
       throw new Error("dialog failed");
     });
     assert.equal(failed.cancelled, true);
+  });
+
+  it("records no grant when the request is superseded while the user answers", async () => {
+    const { registry } = localRegistry();
+    let current = true;
+    const late = await registry.openLocalFile(
+      "conv",
+      fileUrl("index.html"),
+      async () => {
+        current = false;
+        return true;
+      },
+      { isCurrent: () => current },
+    );
+    assert.equal(late.cancelled, true);
+    let asked = 0;
+    await registry.openLocalFile("conv", fileUrl("index.html"), async () => ++asked > 0);
+    assert.equal(asked, 1, "the late approval granted nothing");
   });
 
   it("returns the file check's error without asking", async () => {
