@@ -3,9 +3,15 @@
 Revision ID: d8f2a6c913b0
 Revises: 7a1d9c4e82b6
 
-Document caps use counter rows, so no query needs this index. Apply this schema
-change independently of service deployments. Downgrade restores the index and
-preserves every document in both directions.
+Document caps use counter rows, and no query or index hint on main uses this
+index. Factory request paths read beta tables only when the factory flag is on;
+it is off by default. Retention cleanup keeps its expiry index.
+
+Apply this schema change separately from service and UI releases. Older servers
+reject a database stamped with a revision they do not know. To roll back, prevent
+newer servers from reapplying this migration, use a build that knows this revision
+to downgrade to 7a1d9c4e82b6, then deploy the older build. Downgrade restores the
+index, and both directions preserve every document.
 """
 
 from __future__ import annotations
@@ -53,12 +59,10 @@ def upgrade() -> None:
     _publish_schema_changes()
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
-        with op.get_context().autocommit_block():
-            index = _postgres_index()
-            if index is not None:
-                op.drop_index(
-                    _INDEX, table_name=_TABLE, schema=index[1], postgresql_concurrently=True
-                )
+        # Callers may own the transaction, so do not enter an autocommit block.
+        index = _postgres_index()
+        if index is not None:
+            op.drop_index(_INDEX, table_name=_TABLE, schema=index[1], if_exists=True)
     elif sa.inspect(bind).has_index(_TABLE, _INDEX):
         op.drop_index(_INDEX, table_name=_TABLE)
         _publish_schema_changes()
@@ -69,14 +73,12 @@ def downgrade() -> None:
     _publish_schema_changes()
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
-        with op.get_context().autocommit_block():
-            index = _postgres_index()
-            if index is not None and not index[0]:
-                op.drop_index(
-                    _INDEX, table_name=_TABLE, schema=index[1], postgresql_concurrently=True
-                )
-            if index is None or not index[0]:
-                op.create_index(_INDEX, _TABLE, _COLUMNS, postgresql_concurrently=True)
+        # Rebuild within the caller's transaction, including an invalid leftover.
+        index = _postgres_index()
+        if index is not None and not index[0]:
+            op.drop_index(_INDEX, table_name=_TABLE, schema=index[1])
+        if index is None or not index[0]:
+            op.create_index(_INDEX, _TABLE, _COLUMNS)
     elif not sa.inspect(bind).has_index(_TABLE, _INDEX):
         op.create_index(_INDEX, _TABLE, _COLUMNS)
         _publish_schema_changes()

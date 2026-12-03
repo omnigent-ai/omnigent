@@ -369,6 +369,18 @@ def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
                 sa.text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"),
                 {"name": f"public.{index}"},
             ).scalar_one_or_none() is (None if removes_index else True)
+        if removes_index:
+            indexes = sa.inspect(engine).get_indexes(table)
+            assert {entry["name"]: entry["column_names"] for entry in indexes} == {
+                "ix_beta_factory_docs_expiry": [
+                    "expires_day",
+                    "workspace_id",
+                    "project_id",
+                    "kind",
+                    "doc_key",
+                ]
+            }
+            assert not any(entry["unique"] for entry in indexes)
         assert sa.inspect(engine).has_index("unrelated", index, schema="migration_shadow")
         _migrate(db_uri, shadow_engine, command.downgrade, previous)
         assert sa.inspect(engine).has_index(table, index, schema="public") is retain_index
