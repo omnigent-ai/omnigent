@@ -274,8 +274,13 @@ it(
       await typeAddress(pageUrl);
       step("Omnigent asks before opening it; this time, Cancel");
       await answer(false);
-      const cancelled = window.getByText("Opening the local file was cancelled.", { exact: true });
-      await cancelled.waitFor();
+      // A declined prompt is silent: no error shows and no local page loads.
+      await pause(2_000);
+      assert.equal(
+        await window.getByText("Opening the local file was cancelled.", { exact: true }).count(),
+        0,
+        "a declined file shows no error",
+      );
       assert.equal(await localView(), null, "a cancelled file opens nothing");
       const [firstPrompt] = await prompts();
       assert.equal(firstPrompt.message, 'Open "index.html" in the Browser pane?');

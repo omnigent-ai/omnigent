@@ -789,23 +789,23 @@ describe("browser IPC local files", () => {
     assert.deepEqual(prompts, ["agent"]);
   });
 
-  it("refuses an agent's file from a session on another host, without asking", async () => {
+  it("shows the user why a file wasn't opened, without navigating", async () => {
     const ctx = localSetup({
-      agentContext: { hostIsThisMachine: false },
-      openLocalFile: async () =>
-        assert.fail("a remote session's agent must not reach the file check"),
-      confirmLocalFile: async () => assert.fail("a remote session's agent must not prompt"),
+      openLocalFile: async () => ({ ok: false, error: "File not found: /work/site/missing.html" }),
+      confirmLocalFile: async () => assert.fail("a missing file is not asked about"),
     });
-    assert.deepEqual(await ctx.navigate(FILE, { agent: true }), {
+    assert.deepEqual(await ctx.navigate(FILE), {
       ok: false,
       created: false,
-      error: "The local file couldn't be opened in the Browser pane.",
+      error: "File not found: /work/site/missing.html",
     });
     assert.deepEqual(ctx.navigated, []);
   });
 
-  // A tunneled localhost preview reaches its own host, not this disk, so its agent gets no file.
+  // A file path resolves on this computer, so only a session on this machine reaches one. A
+  // tunneled localhost preview reaches its own host, not this disk.
   for (const [label, agentContext] of [
+    ["another host", { hostIsThisMachine: false }],
     ["an SSH preview", { hostIsSshPreview: true }],
     ["a trusted remote host", { hostIsTrustedRemotePreview: true }],
   ]) {
@@ -813,8 +813,8 @@ describe("browser IPC local files", () => {
       const ctx = localSetup({
         agentContext,
         openLocalFile: async () =>
-          assert.fail("a tunneled session's agent must not reach the file check"),
-        confirmLocalFile: async () => assert.fail("a tunneled session's agent must not prompt"),
+          assert.fail("a session off this computer must not reach the file check"),
+        confirmLocalFile: async () => assert.fail("a session off this computer must not prompt"),
       });
       assert.deepEqual(await ctx.navigate(FILE, { agent: true }), {
         ok: false,

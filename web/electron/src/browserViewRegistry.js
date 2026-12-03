@@ -168,12 +168,13 @@ function createBrowserViewRegistry({
   });
 
   // One confirmation per window (this registry), so a page or agent can't stack prompts.
-  // { partition, filePath, answer: Promise<boolean> } while the user is being asked.
+  // { partition, filePath, answer, retried } while the user is being asked. `retried` is set
+  // when a retry for the same file joins, since that retry has superseded the request.
   let pendingLocalFile = null;
 
   // Holds the window's one prompt until it answers; a failed prompt counts as a refusal.
   function askLocalFile(partition, inspected, confirm) {
-    const prompt = { partition, filePath: inspected.filePath, answer: null };
+    const prompt = { partition, filePath: inspected.filePath, answer: null, retried: false };
     pendingLocalFile = prompt;
     prompt.answer = (async () => {
       try {
@@ -195,8 +196,8 @@ function createBrowserViewRegistry({
    * @param {string} fileUrl
    * @param {(grant: { filePath: string, root: string, scope: string }) => Promise<boolean>} confirm
    * @param {{ isCurrent?: () => boolean }} [opts] whether the request still wants the file
-   *   once the user answers. An approval is recorded either way, so a retry that superseded
-   *   this request opens without asking again.
+   *   once the user answers. An answer to a request replaced by another navigation grants
+   *   nothing; one replaced by a retry for this file is kept, so the retry opens without asking.
    * @returns {Promise<{ ok: true, url: string } | { ok: false, error: string, cancelled?: true }>}
    */
   async function openLocalFile(conversationId, fileUrl, confirm, { isCurrent = () => true } = {}) {
@@ -213,7 +214,10 @@ function createBrowserViewRegistry({
       // A retry for the file being asked about joins that prompt rather than asking again.
       if (!pending && !isCurrent()) return LOCAL_FILE_CANCELLED;
       const prompt = pending ?? askLocalFile(partition, inspected, confirm);
+      if (sameFile) prompt.retried = true;
       if (!(await prompt.answer)) return LOCAL_FILE_CANCELLED;
+      // Only the answer a same-file retry is waiting on outlives the request it replaced.
+      if (!isCurrent() && !prompt.retried) return LOCAL_FILE_CANCELLED;
       grant =
         localFiles.find(partition, inspected.filePath) ?? localFiles.add(partition, inspected);
     }

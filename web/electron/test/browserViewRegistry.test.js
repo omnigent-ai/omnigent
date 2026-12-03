@@ -1716,7 +1716,7 @@ describe("browserViewRegistry — local files", () => {
       homeDir: () => path.join(os.tmpdir(), "registry-local-home"),
       tempDir: () => path.join(os.tmpdir(), "registry-local-temp"),
     });
-    return makeEventCapturingRegistry({ localFiles });
+    return { ...makeEventCapturingRegistry({ localFiles }), localFiles };
   }
   const fileUrl = (name) => pathToFileURL(path.join(site, name)).href;
 
@@ -1781,7 +1781,9 @@ describe("browserViewRegistry — local files", () => {
     });
     await asked;
     assert.deepEqual(
-      await registry.openLocalFile("conv", fileUrl("about.html"), async () => true),
+      await registry.openLocalFile("conv", fileUrl("about.html"), async () =>
+        assert.fail("a second prompt must not open"),
+      ),
       {
         ok: false,
         error: "Another local file is waiting for your answer.",
@@ -1795,7 +1797,7 @@ describe("browserViewRegistry — local files", () => {
     assert.equal(failed.cancelled, true);
   });
 
-  it("keeps the approval of a request superseded while the user answers", async () => {
+  it("grants nothing for an answer to a request replaced by another navigation", async () => {
     const { registry } = localRegistry();
     let current = true;
     const late = await registry.openLocalFile(
@@ -1809,15 +1811,16 @@ describe("browserViewRegistry — local files", () => {
     );
     assert.equal(late.cancelled, true, "the superseded request itself opens nothing");
     let asked = 0;
-    assert.deepEqual(
-      await registry.openLocalFile("conv", fileUrl("index.html"), async () => ++asked > 0),
-      { ok: true, url: "omnigent-local://grant1/index.html" },
-    );
-    assert.equal(asked, 0, "the approval already covers the file");
+    const next = await registry.openLocalFile("conv", fileUrl("index.html"), async () => {
+      asked += 1;
+      return true;
+    });
+    assert.deepEqual(next, { ok: true, url: "omnigent-local://grant1/index.html" });
+    assert.equal(asked, 1, "the next request asks again, so the replaced answer granted nothing");
   });
 
   it("lets a retry for the file being asked about join the open prompt", async () => {
-    const { registry } = localRegistry();
+    const { registry, localFiles } = localRegistry();
     let answer;
     let asking;
     const asked = new Promise((resolve) => {
@@ -1840,8 +1843,23 @@ describe("browserViewRegistry — local files", () => {
     await asked;
     // The agent's retry arrives while the dialog is open and supersedes the first request.
     current = false;
+    // The user answers only once the retry has checked the file, so the retry is at the prompt.
+    let checked;
+    const inspected = new Promise((resolve) => {
+      checked = resolve;
+    });
+    const inspect = localFiles.inspect;
+    localFiles.inspect = async (url) => {
+      const result = await inspect(url);
+      checked();
+      return result;
+    };
     const retry = registry.openLocalFile("conv", fileUrl("index.html"), async () => {
       assert.fail("the retry must wait for the open prompt, not ask again");
+    });
+    await inspected;
+    await new Promise((resolve) => {
+      setImmediate(resolve);
     });
     answer(true);
     assert.equal((await first).cancelled, true);
@@ -1855,28 +1873,6 @@ describe("browserViewRegistry — local files", () => {
       ).ok,
       true,
     );
-  });
-
-  it("still refuses a different file while one is waiting for an answer", async () => {
-    const { registry } = localRegistry();
-    let answer;
-    let asking;
-    const asked = new Promise((resolve) => {
-      asking = resolve;
-    });
-    const first = registry.openLocalFile("conv", fileUrl("index.html"), () => {
-      asking();
-      return new Promise((resolve) => {
-        answer = resolve;
-      });
-    });
-    await asked;
-    const other = await registry.openLocalFile("conv", fileUrl("about.html"), async () =>
-      assert.fail("a second prompt must not open"),
-    );
-    assert.equal(other.error, "Another local file is waiting for your answer.");
-    answer(false);
-    assert.equal((await first).cancelled, true);
   });
 
   it("doesn't ask when the request is superseded before the prompt", async () => {
@@ -1915,14 +1911,14 @@ describe("browserViewRegistry — local files", () => {
       /can't show files from this computer/,
     );
     // A tunneled localhost preview doesn't reach this computer's files either.
-    for (const tunneled of [
-      { agentRequested: true, hostIsSshPreview: true, sourceHostId: "host-1" },
-      { agentRequested: true, hostIsTrustedRemotePreview: true },
-    ]) {
-      assert.match(
-        (await registry.checkAgentNavigation("conv", url, tunneled)).error,
-        /can't show files from this computer/,
-      );
+    const tunneled = await Promise.all(
+      [
+        { agentRequested: true, hostIsSshPreview: true, sourceHostId: "host-1" },
+        { agentRequested: true, hostIsTrustedRemotePreview: true },
+      ].map((context) => registry.checkAgentNavigation("conv", url, context)),
+    );
+    for (const verdict of tunneled) {
+      assert.match(verdict.error, /can't show files from this computer/);
     }
     assert.deepEqual(
       await registry.checkAgentNavigation("conv", url, movedAgent, { requestedBy: "user" }),
