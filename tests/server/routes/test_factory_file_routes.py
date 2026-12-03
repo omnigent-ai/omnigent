@@ -217,6 +217,12 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
     listed = _ok(await client.get(attachments, headers=AS_ALICE))
     assert [item["file"]["id"] for item in listed["data"]] == [second["id"], first["id"]]
     assert listed["data"][0]["user_id"] == ALICE
+    with recorded_statements(db_uri) as statements:
+        filtered = _ok(
+            await client.get(attachments, params={"kind": "artifact"}, headers=AS_ALICE)
+        )
+    assert filtered["data"] == []
+    assert not any("FROM files" in statement for statement in statements)
     paged = _ok(await client.get(attachments, params={"limit": 1}, headers=AS_ALICE))
     after = _ok(
         await client.get(
@@ -332,6 +338,38 @@ async def test_project_delete_removes_its_files_in_batches(
     for item in saved:
         assert file_store.get(item["id"]) is None and not _blobs(app).exists(item["id"])
     assert file_store.get(kept["id"]) is not None and _blobs(app).exists(kept["id"])
+
+
+async def test_project_delete_cleans_committed_batches_after_a_later_failure(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, app, project_id = board
+    saved = [
+        _created(await _upload(client, f"/v1/projects/{project_id}/files", f"note{index}.md"))
+        for index in range(2)
+    ]
+    file_store = app.state.factory.file_store
+    original_delete = file_store.delete_session_files_batch
+    calls = 0
+
+    def fail_second_batch(scope: str, *, limit: int) -> tuple[int, list[str]]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("batch unavailable")
+        return original_delete(scope, limit=limit)
+
+    monkeypatch.setattr(files, "FILE_DELETE_BATCH", 1)
+    with monkeypatch.context() as failure:
+        failure.setattr(file_store, "delete_session_files_batch", fail_second_batch)
+        with pytest.raises(RuntimeError, match="batch unavailable"):
+            files.delete_project_files(file_store, _blobs(app), project_id, max_batches=3)
+    assert file_store.get(saved[0]["id"]) is None
+    assert not _blobs(app).exists(saved[0]["id"])
+    assert file_store.get(saved[1]["id"]) is not None
+    assert _blobs(app).exists(saved[1]["id"])
+    assert files.delete_project_files(file_store, _blobs(app), project_id, max_batches=3)
+    assert not _blobs(app).exists(saved[1]["id"])
 
 
 async def test_ticket_delete_removes_the_files_in_its_outputs(board: Any, db_uri: str) -> None:

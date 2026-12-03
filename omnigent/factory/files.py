@@ -376,10 +376,10 @@ def list_attachments(
             cursor = None
             break
         output = dict(event.payload)
-        file_id = parse_id(output.get("file_id"))
-        stored = file_store.get(file_id, session_id=scope) if file_id else None
         if kind is not None and output.get("kind") != kind:
             continue
+        file_id = parse_id(output.get("file_id"))
+        stored = file_store.get(file_id, session_id=scope) if file_id else None
         data.append(
             {
                 "event_id": event.id,
@@ -466,18 +466,22 @@ def delete_project_files(
     scope = files_scope(project_id)
     blob_keys: set[str] = set()
     finished = False
-    for _ in range(max_batches):
-        deleted, batch_keys = file_store.delete_session_files_batch(scope, limit=FILE_DELETE_BATCH)
-        blob_keys.update(batch_keys)
-        if deleted < FILE_DELETE_BATCH:
-            finished = True
-            break
-    for blob_key in sorted(blob_keys):
-        try:
-            if file_store.is_blob_key_orphaned(blob_key):
-                artifact_store.delete(blob_key)
-        except Exception as exc:  # noqa: BLE001
-            _logger.warning(
-                "Couldn't delete a Factory project file's bytes: %s", type(exc).__name__
+    try:
+        for _ in range(max_batches):
+            deleted, batch_keys = file_store.delete_session_files_batch(
+                scope, limit=FILE_DELETE_BATCH
             )
+            blob_keys.update(batch_keys)
+            if deleted < FILE_DELETE_BATCH:
+                finished = True
+                break
+    finally:
+        for blob_key in sorted(blob_keys):
+            try:
+                if file_store.is_blob_key_orphaned(blob_key):
+                    artifact_store.delete(blob_key)
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning(
+                    "Couldn't delete a Factory project file's bytes: %s", type(exc).__name__
+                )
     return finished
