@@ -2,12 +2,8 @@
 // (InlineTerminalsSection, TerminalsPanel, and MainTerminalView's
 // strip on native-wrapper sessions).
 //
-// Gated on the session agent's reported terminals
-// (`useSessionAgent().terminals`, the same list the server enforces on
-// POST /resources/terminals): the button renders ONLY when it is
-// non-empty. That is the spec's declared `terminals:`, or the host's
-// installed shells for a native wrapper or, for the session owner, an
-// agent declaring none.
+// Renders only when `useSessionAgent().terminals` (server-enforced) is non-empty:
+// declared terminals, or host shells for native wrappers and owners of agents declaring none.
 //
 // Behavior by declared-terminal shape:
 //   - One declared name → creates it directly on click.
@@ -16,8 +12,8 @@
 //     (see `native_shell_terminal_spec`). Renders a SPLIT button:
 //     clicking the primary opens the default (`declared[0]`, the user's
 //     `$SHELL`), and a caret opens a picker of all installed shells.
-//   - SDK agent with several names → distinct-purpose terminals with no
-//     "default", so a plain dropdown to pick which one to launch.
+//   - Other agents with several names → distinct-purpose terminals, or host
+//     shells for an agent declaring none; a plain dropdown to pick one.
 
 import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import {

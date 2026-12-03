@@ -103,6 +103,7 @@ from omnigent.server.routes._host_launch import host_absent_error, resolve_host_
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._sessions.common import (
     _logger,
+    agent_host_shells_for_request,
     get_server_runner_router,
     host_interactive_shells_for_request,
     set_server_runner_router,
@@ -1804,10 +1805,11 @@ def register_resources_routes(
         access: the requested ``terminal`` must be one of the names
         declared in the agent spec's ``terminals:`` block. A native
         wrapper, or an agent declaring no terminals when the caller owns
-        the session, offers the host's installed shells instead. Native
-        harness bootstrap requests (marked ``ensure_native_terminal``
-        or ``bridge_inject_dir`` — the ``omnigent claude`` / ``codex``
-        wrappers launching the session's own CLI terminal) are exempt:
+        the session on a host that supports it, offers the host's
+        installed shells instead. Native harness bootstrap requests
+        (marked ``ensure_native_terminal`` or ``bridge_inject_dir`` —
+        the ``omnigent claude`` / ``codex`` wrappers launching the
+        session's own CLI terminal) are exempt:
         they launch undeclared names via the runner's
         synthesize-from-body path and predate the gate. The markers
         are client-controlled, so the exemption is narrowed to the
@@ -1836,22 +1838,21 @@ def register_resources_routes(
         if not is_native_bootstrap:
             spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
             declared = list(spec.terminals or {}) if spec is not None else []
-            if (
-                spec is not None
-                and conv.host_id is not None
-                and host_registry is not None
-                and (
-                    native_coding_agent_for_agent_name(spec.name) is not None
-                    or (not declared and await _caller_owns_session(session_id, request))
-                )
-            ):
-                reported = host_interactive_shells_for_request(
-                    conv.host_id,
-                    host_registry=host_registry,
-                    runner_router=runner_router or get_server_runner_router(),
-                )
-                if reported:
-                    declared = reported
+            if spec is not None and conv.host_id is not None and host_registry is not None:
+                is_native = native_coding_agent_for_agent_name(spec.name) is not None
+                if is_native or (not declared and await _caller_owns_session(session_id, request)):
+                    host_shells = (
+                        host_interactive_shells_for_request
+                        if is_native
+                        else agent_host_shells_for_request
+                    )
+                    reported = host_shells(
+                        conv.host_id,
+                        host_registry=host_registry,
+                        runner_router=runner_router or get_server_runner_router(),
+                    )
+                    if reported:
+                        declared = reported
             if body.get("terminal") not in declared:
                 raise OmnigentError(
                     (

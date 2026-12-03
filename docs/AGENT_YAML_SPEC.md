@@ -1343,8 +1343,8 @@ policy. Keep `allow_sandbox_override: false` unless you intend to let the
 launcher weaken the sandbox at launch time.
 
 An agent that declares no `terminals:` still lets the session owner open the
-host's installed shells from the web UI when the session runs on a host. Those
-shells use the agent's `os_env` (including its sandbox) and are not exposed to
+host's installed shells from the web UI when the session runs on a host whose
+version supports it. Those shells use the agent's `os_env` (including its sandbox) and are not exposed to
 the agent as `sys_terminal_*` tools. Declaring `terminals:` replaces them with
 the declared set and grants the agent those tools.
 

@@ -91,6 +91,10 @@ with their own terminal retain the switcher.
 
 - Open a new shell from the workspace rail on desktop, or from the header menu
   on a phone.
+- In a session of an agent that declares no terminals, such as one made with
+  Create custom agent, the session owner gets the host's installed shells as
+  the rail's + menu Shell items and from Control+`. This needs a host-bound
+  session whose host runs a version with this support; collaborators get none.
 - In a sandboxed Claude SDK session, use that shell or an agent-launched
   terminal to run the Claude CLI; model access is available without entering a
   credential in the shell.

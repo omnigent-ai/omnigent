@@ -428,10 +428,10 @@ class AgentObject(BaseModel):
         agents with terminal access) and offers these names as
         the launchable choices. A native wrapper on a host, or an
         agent declaring no terminals when the caller owns a
-        host-bound session, reports the host's installed shells
-        instead, e.g. ``["zsh", "bash"]``. Empty list otherwise
-        when the spec declares no terminals, or when the bundle
-        cannot be loaded.
+        session on a host that supports it, reports the host's
+        installed shells instead, e.g. ``["zsh", "bash"]``. Empty
+        list otherwise when the spec declares no terminals, or
+        when the bundle cannot be loaded.
     :param builtin: Whether this is a server-*seeded* built-in
         agent (deterministic, name-derived id) as opposed to an
         operator/user-registered template (random id, e.g. via

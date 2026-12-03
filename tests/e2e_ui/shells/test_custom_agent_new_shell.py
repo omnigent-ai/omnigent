@@ -1,9 +1,8 @@
 """E2E: a custom agent's session can open a host shell from the Workspace rail.
 
-A real host reports ``bash``. A Claude Code session offers it as "Shell (bash)" in the
-rail's "+" ("Open new") menu; a session for an agent made with "Create custom agent"
-on the same host should offer the same shell, from the menu and from Control+`.
-Only the model is mocked.
+A real host reports ``bash``. A session for an agent made with "Create custom agent"
+on that host offers it as "Shell (bash)" in the rail's "+" ("Open new") menu and
+opens another from Control+`. Only the model is mocked.
 """
 
 from __future__ import annotations
@@ -28,6 +27,7 @@ _REPLY = "Ready."
 _SESSION_URL = re.compile(r"/c/(?!temp:)[^/?#]+$")
 _ASSISTANT = '[data-testid="message-bubble"][data-role="assistant"]'
 _BASH_TAB = re.compile(r"^Close bash · u-")
+_SHELL_ITEM = re.compile(r"^Shell \(bash\)")
 
 
 @pytest.fixture
@@ -90,14 +90,6 @@ def _start_from_landing(page: Page, base_url: str, workspace: Path, choose_agent
     return page.url.rsplit("/", 1)[-1]
 
 
-def _choose_claude_code(page: Page, picker) -> None:
-    picker.click()
-    page.get_by_role("menuitem", name="Claude Code", exact=True).click()
-    if picker.get_attribute("aria-expanded") == "true":
-        page.keyboard.press("Escape")
-    expect(page.locator("[data-radix-popper-content-wrapper]")).to_have_count(0)
-
-
 def _create_custom_agent(page: Page, picker) -> None:
     picker.click()
     page.get_by_test_id("new-chat-landing-custom-agents").click()
@@ -141,53 +133,38 @@ def test_custom_agent_session_offers_the_host_shell(
     bash_host: tuple[str, Path],
     mock_llm_server_url: str,
 ) -> None:
-    """Both sessions offer "Shell (bash)"; the custom agent's also opens one from Control+`."""
+    """The custom agent's session opens connected bash shells from the menu and Control+`."""
     base_url, workspace = bash_host
     set_fallback_mock_llm(mock_llm_server_url, _MODEL, _REPLY)
     page: Page = request.getfixturevalue("page")
     rail = page.get_by_role("complementary", name="Workspace")
-    created: list[str] = []
+    session_id = ""
     try:
-        claude_session = _start_from_landing(page, base_url, workspace, _choose_claude_code)
-        created.append(claude_session)
+        session_id = _start_from_landing(page, base_url, workspace, _create_custom_agent)
+        _wait_until_idle_after_reply(page, base_url, session_id)
         open_right_rail(page)
-        rail.get_by_role("button", name="Open new").click()
-        shell_item = page.get_by_role("menuitem", name=re.compile(r"^Shell \(bash\)"))
-        expect(shell_item).to_be_visible()
-        page.wait_for_timeout(2_000)
-        shell_item.click()
-        expect(rail.get_by_role("button", name=_BASH_TAB)).to_be_visible(timeout=60_000)
-        expect(rail.get_by_test_id("terminal-view").last).to_have_attribute(
-            "data-state", "connected", timeout=30_000
-        )
-        page.wait_for_timeout(2_000)
-        print(f"Claude Code session {claude_session}: {_session_facts(base_url, claude_session)}")
-
-        custom_session = _start_from_landing(page, base_url, workspace, _create_custom_agent)
-        created.append(custom_session)
-        _wait_until_idle_after_reply(page, base_url, custom_session)
-        open_right_rail(page)
-        problems: list[str] = []
         open_new = rail.get_by_role("button", name="Open new")
-        menu_items: list[str] = []
-        if open_new.count():
-            open_new.click()
-            menu = page.get_by_role("menu")
-            expect(menu).to_be_visible()
-            menu_items = [item.inner_text() for item in menu.get_by_role("menuitem").all()]
-            page.wait_for_timeout(2_500)
-            page.keyboard.press("Escape")
-        if not any(item.startswith("Shell") for item in menu_items):
-            problems.append(f"the Open new menu offers no Shell item (items={menu_items})")
+        expect(open_new).to_be_visible(timeout=30_000)
+        open_new.click()
+        shell_item = page.get_by_role("menuitem", name=_SHELL_ITEM)
+        expect(shell_item).to_be_visible(timeout=30_000)
+        shell_item.click()
+        bash_tabs = rail.get_by_role("button", name=_BASH_TAB)
+        expect(bash_tabs).to_have_count(1, timeout=60_000)
+        first_view = rail.get_by_test_id("terminal-view").last
+        expect(first_view).to_have_attribute("data-state", "connected", timeout=30_000)
+        first_id = first_view.get_attribute("data-terminal-id")
 
         page.get_by_role("textbox", name="Message the agent").focus()
         page.keyboard.press("Control+Backquote")
-        page.wait_for_timeout(10_000)
-        if rail.get_by_role("button", name=_BASH_TAB).count() == 0:
-            problems.append("Control+` opened no shell tab after 10 s")
-        facts = _session_facts(base_url, custom_session)
-        print(f"custom agent session {custom_session}: {facts}")
-        assert not problems, "; ".join(problems) + f"; {facts}"
+        expect(bash_tabs).to_have_count(2, timeout=60_000)
+        second_view = rail.locator(
+            f'[data-testid="terminal-view"]:not([data-terminal-id="{first_id}"])'
+        ).last
+        expect(second_view).to_have_attribute("data-state", "connected", timeout=30_000)
+    except AssertionError as error:
+        facts = _session_facts(base_url, session_id) if session_id else "no session"
+        raise AssertionError(f"{error}; {facts}") from error
     finally:
-        for session_id in created:
+        if session_id:
             httpx.delete(f"{base_url}/v1/sessions/{session_id}", timeout=10.0)

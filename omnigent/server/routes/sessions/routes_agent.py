@@ -87,6 +87,7 @@ from omnigent.server.routes._content_type import (
 from omnigent.server.routes._sessions.common import (
     _TURN_ACTOR_LABEL,
     _logger,
+    agent_host_shells_for_request,
     get_server_runner_router,
     host_interactive_shells_for_request,
     set_server_runner_router,
@@ -230,7 +231,7 @@ def register_agent_routes(
             and result.harness is not None
             and caller_is_owner
         ):
-            result.terminals = host_interactive_shells_for_request(
+            result.terminals = agent_host_shells_for_request(
                 conv.host_id,
                 host_registry=host_registry,
                 runner_router=runner_router or get_server_runner_router(),

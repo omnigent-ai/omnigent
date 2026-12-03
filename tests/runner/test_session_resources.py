@@ -29,7 +29,7 @@ from omnigent.entities.session_resources import (
 )
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.os_env import EditEntry, OpResult, OSEnvironment, create_os_environment
-from omnigent.inner.terminal import TerminalInstance
+from omnigent.inner.terminal import TerminalInstance, build_terminal_os_env_spec
 from omnigent.runner import create_runner_app
 from omnigent.runner import resource_registry as resource_registry_mod
 from omnigent.runner.resource_registry import (
@@ -1512,6 +1512,7 @@ async def test_create_terminal_launches_host_shell_for_agent_without_terminals(
         os_env=OSEnvSpec(
             type="caller_process",
             cwd=str(workspace),
+            fork=True,
             sandbox=OSEnvSandboxSpec(type="darwin_seatbelt"),
         ),
     )
@@ -1552,6 +1553,12 @@ async def test_create_terminal_launches_host_shell_for_agent_without_terminals(
     assert launch.args == []
     assert launch.os_env is None
     assert resource_registry.parent_os_envs == [agent.os_env]
+    launched_os_env = build_terminal_os_env_spec(
+        launch, parent_os_env_spec=resource_registry.parent_os_envs[0]
+    )
+    assert launched_os_env.fork is True
+    assert launched_os_env.sandbox is not None
+    assert launched_os_env.sandbox.type == "darwin_seatbelt"
     assert not agent.terminals
 
 

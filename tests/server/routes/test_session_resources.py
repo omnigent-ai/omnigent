@@ -1756,20 +1756,28 @@ async def test_create_terminal_rejects_shell_absent_from_native_host(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("level", "host_bound", "terminal", "allowed"),
+    ("level", "host_bound", "capabilities", "terminal", "allowed"),
     [
-        (LEVEL_OWNER, True, "zsh", True),
-        (LEVEL_OWNER, True, "fish", False),
-        (LEVEL_OWNER, False, "bash", False),
-        (LEVEL_EDIT, True, "zsh", False),
+        (LEVEL_OWNER, True, HOST_CAPABILITIES, "zsh", True),
+        (LEVEL_OWNER, True, HOST_CAPABILITIES, "fish", False),
+        (LEVEL_OWNER, True, [], "zsh", False),
+        (LEVEL_OWNER, False, HOST_CAPABILITIES, "bash", False),
+        (LEVEL_EDIT, True, HOST_CAPABILITIES, "zsh", False),
     ],
-    ids=["owner", "shell-not-on-host", "not-host-bound", "edit-collaborator"],
+    ids=[
+        "owner",
+        "shell-not-on-host",
+        "host-without-capability",
+        "not-host-bound",
+        "edit-collaborator",
+    ],
 )
 async def test_create_terminal_offers_host_shells_to_owner_when_agent_declares_none(
     runner_globals_reset: None,
     monkeypatch: pytest.MonkeyPatch,
     level: int,
     host_bound: bool,
+    capabilities: list[str],
     terminal: str,
     allowed: bool,
 ) -> None:
@@ -1798,6 +1806,7 @@ async def test_create_terminal_offers_host_shells_to_owner_when_agent_declares_n
             version="0.1.0-test",
             frame_protocol_version=1,
             name="shells",
+            capabilities=capabilities,
             interactive_shells=["zsh", "bash"],
         ),
         owner=None,
