@@ -1016,10 +1016,14 @@ describe("kpi keeper failed checks", () => {
     await page.load({ watches: { w1: CHECKING } });
     page.deliverActions([FAILED_CHECK]);
     await waitFor(() => expect(button("Check again")).toBeDefined());
+    typeInto("#ctx-eval", "Use the dashboard panel");
     button("Check again")?.click();
     await waitFor(() => expect(page.requests).toHaveLength(1));
     expect(page.requests[0].action).toBe("evaluate_watch");
-    expect(page.requests[0].params).toMatchObject({ watch_id: "w1" });
+    expect(page.requests[0].params).toMatchObject({
+      watch_id: "w1",
+      context: "Use the dashboard panel",
+    });
   });
 
   it("tells the agent what to leave behind when a check, revision or start fails", () => {

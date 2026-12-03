@@ -2075,7 +2075,6 @@ describe("hill climber failed actions", () => {
     await waitFor(() => expect(button("Evaluate again")).toBeDefined());
     expect(document.body.textContent).not.toContain("The agent is evaluating");
     // Another editor may be evaluating the same target: the page does not offer deletion here.
-    // Another editor may be evaluating the same target: the page does not offer deletion here.
     expect(button("Pick a different target")).toBeUndefined();
     expect(page.deletions).toEqual([]);
     expect(page.requests).toHaveLength(0);
@@ -2103,10 +2102,14 @@ describe("hill climber failed actions", () => {
     await page.load({ climbs: { c1: EVALUATING } });
     page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
     await waitFor(() => expect(button("Evaluate again")).toBeDefined());
+    typeInto("#ctx-eval", "Use the staging bench");
     button("Evaluate again")?.click();
     await waitFor(() => expect(page.requests).toHaveLength(1));
     expect(page.requests[0].action).toBe("evaluate_climb");
-    expect(page.requests[0].params).toMatchObject({ climb_id: "c1" });
+    expect(page.requests[0].params).toMatchObject({
+      climb_id: "c1",
+      context: "Use the staging bench",
+    });
   });
 
   it("waits for the evaluation's status before offering retry or discard", async () => {

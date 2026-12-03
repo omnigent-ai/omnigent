@@ -623,7 +623,8 @@ export const SPACE_INTERACTION_HELPERS = `
       let receipt;
       try {
         receipt = await client.agent.request(name, params, idem ? { idempotencyKey: idem } : undefined);
-        actions.set(receipt.actionId, { id: receipt.actionId, status: "pending", action: name, params, summary: null, sessionIds: [] });
+        // Stamped with the send time, so this request sorts after any older outcome until the watch replaces it.
+        actions.set(receipt.actionId, { id: receipt.actionId, status: "pending", action: name, params, summary: null, sessionIds: [], requestedAt: new Date().toISOString() });
         track(receipt.actionId);
         if (pending) pending.delete(key);
         if (preStart) { unresolvedTargets.delete(key); unresolvedRequests.delete(key); }

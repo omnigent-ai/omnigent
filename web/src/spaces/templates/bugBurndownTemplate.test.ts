@@ -1034,10 +1034,14 @@ describe("bug burndown failed checks", () => {
       summary: "The tracker returned HTTP 503.",
     });
     await waitFor(() => expect(button("Check again")).toBeDefined());
+    type("context", "Use the staging tracker");
     button("Check again")?.click();
     await waitFor(() => expect(page.requests).toHaveLength(1));
     expect(page.requests[0].action).toBe("evaluate_queue");
-    expect(page.requests[0].params).toMatchObject({ queue_id: "q1" });
+    expect(page.requests[0].params).toMatchObject({
+      queue_id: "q1",
+      context: "Use the staging tracker",
+    });
   });
 
   it("tells the agent what to leave behind when a check, revision or start fails", () => {

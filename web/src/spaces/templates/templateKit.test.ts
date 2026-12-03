@@ -1458,4 +1458,12 @@ describe("latest action", () => {
     tools.mergeActions([row("only", "2026-12-02T10:01:00Z", "failed")]);
     expect(tools.latestAction(["revise"])).toBeNull();
   });
+
+  it("sorts a request this page just sent after an older failure", async () => {
+    const { tools, actions } = actionHarness(() => Promise.resolve({ actionId: "receipt-1" }));
+    tools.mergeActions([row("old", "2000-01-01T00:00:00Z", "failed")]);
+    await tools.act("eval", "evaluate", { climb_id: "c1" }, undefined, undefined, false, undefined);
+    expect(actions.get("receipt-1")?.requestedAt).toBeTruthy();
+    expect(tools.latestAction(["evaluate"])?.id).toBe("receipt-1");
+  });
 });

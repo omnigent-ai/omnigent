@@ -1129,8 +1129,7 @@ const PAGE_SCRIPT = `
     }
     return stopChecks.get(key) === "stopped";
   }
-  // A check that stopped before a verdict: no action is open, so the person can check again or drop
-  // this KPI.
+  // A completed check without a verdict can be requested again.
   function checkStalledCard(w) {
     const ctxId = "ctx-eval";
     const again = () => act("eval", "evaluate_watch", (drafts[ctxId] || "").trim() ? { watch_id: w.id, context: drafts[ctxId].trim() } : { watch_id: w.id }, undefined, undefined, false, preStartBinding("eval", w));

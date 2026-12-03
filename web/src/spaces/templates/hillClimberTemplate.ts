@@ -1143,8 +1143,7 @@ const PAGE_SCRIPT = `
     }
     return stopChecks.get(key) === "stopped";
   }
-  // An evaluation that stopped before a verdict: no action is open, so the person can run it again
-  // or drop this target.
+  // A completed evaluation without a verdict can be requested again.
   function evaluationStalledCard(c) {
     const ctxId = "ctx-eval";
     const again = () => act("eval", "evaluate_climb", (drafts[ctxId] || "").trim() ? { climb_id: c.id, context: drafts[ctxId].trim() } : { climb_id: c.id }, undefined, undefined, false, preStartBinding("eval", c));
