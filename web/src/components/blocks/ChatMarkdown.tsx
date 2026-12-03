@@ -63,6 +63,12 @@ import {
 } from "@/shell/FileViewerContext";
 import { resolveChatFilePath, useWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
 import { showToast } from "@/components/ui/toast";
+import {
+  parseTicketReferenceTitle,
+  remarkTicketReferences,
+  useTicketReferencesEnabled,
+} from "@/lib/ticketReferences";
+import { TicketReferenceLink } from "@/projectHome/TicketReferenceLink";
 
 // Streamdown hands each component override the source hast node alongside the
 // element's own props. Overrides here spread their props onto a DOM element, so
@@ -661,6 +667,14 @@ function FileMentionPill({
 
 /** Links rendered as mention pills when their title carries the mention sentinel. */
 function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  const ticketNumber = parseTicketReferenceTitle(props.title);
+  if (ticketNumber !== null) {
+    return (
+      <TicketReferenceLink number={ticketNumber} className={STREAMDOWN_LINK_CLASS}>
+        {props.children}
+      </TicketReferenceLink>
+    );
+  }
   const target = parseMentionPillTitle(props.title);
   if (!target) return <WorkspaceFileLink {...props} />;
   if (target.kind === "person") return <PersonMentionPill name={target.name} />;
@@ -875,19 +889,22 @@ export function FilePathAwareMessageResponse({
   ...props
 }: React.ComponentProps<typeof MessageResponse> & { breaks?: boolean; literalHtml?: boolean }) {
   const components = FILE_PATH_AWARE_COMPONENTS;
+  const ticketReferences = useTicketReferencesEnabled();
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
-  // neither option set we pass `undefined` so Streamdown uses its defaults unchanged.
+  // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
+  // Ticket numbers link after GFM has turned bare URLs into links.
   const remarkPlugins = useMemo(
     () =>
-      breaks || literalHtml
+      breaks || literalHtml || ticketReferences
         ? [
             ...Object.values(defaultRemarkPlugins),
             ...(literalHtml ? [remarkHtmlAsText] : []),
             ...(breaks ? [remarkBreaks] : []),
+            ...(ticketReferences ? [remarkTicketReferences] : []),
           ]
         : undefined,
-    [breaks, literalHtml],
+    [breaks, literalHtml, ticketReferences],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few

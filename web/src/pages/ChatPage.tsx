@@ -253,6 +253,7 @@ import {
 import { FileMentionMenu } from "@/components/FileMentionMenu";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
+import { TicketReferencesContext } from "@/lib/ticketReferences";
 import {
   useWorkspaceAllFiles,
   useWorkspaceDirectory,
@@ -1296,7 +1297,10 @@ export function ChatPage() {
 
   return (
     <SessionOwnerContext.Provider value={sessionOwner}>
-      <SessionLayout mainAgent={mainAgent} />
+      {/* A project session's messages link ticket numbers; other chats leave them as text. */}
+      <TicketReferencesContext.Provider value={!!newSessionProjectId}>
+        <SessionLayout mainAgent={mainAgent} />
+      </TicketReferencesContext.Provider>
       <ReconnectSessionDialog
         open={dialogOpen}
         onOpenChange={setDialogOpen}

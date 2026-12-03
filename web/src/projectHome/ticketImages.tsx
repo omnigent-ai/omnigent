@@ -12,6 +12,7 @@ import { ComposerAttachments } from "@/components/ComposerAttachments";
 import { SessionImage } from "@/components/SessionImage";
 import { Button } from "@/components/ui/button";
 import { clipboardFiles } from "@/lib/attachments";
+import { TicketReferencesContext } from "@/lib/ticketReferences";
 import { authenticatedFetch } from "@/lib/identity";
 import { readVideoResponse } from "@/lib/videoFetch";
 import { uploadTicketImage } from "@/lib/projectTicketsApi";
@@ -126,8 +127,19 @@ export function TicketVideo({
   );
 }
 
-/** Ticket markdown with uploaded images rendered through the authenticated image path. */
-export function TicketMarkdown({ children, className }: { children: string; className?: string }) {
+/**
+ * Ticket markdown with uploaded images rendered through the authenticated image path,
+ * and its ticket numbers, such as `T-856`, linked to their tickets.
+ */
+export function TicketMarkdown(props: { children: string; className?: string }) {
+  return (
+    <TicketReferencesContext.Provider value>
+      <TicketMarkdownBody {...props} />
+    </TicketReferencesContext.Provider>
+  );
+}
+
+function TicketMarkdownBody({ children, className }: { children: string; className?: string }) {
   const viewer = useProjectContentViewer();
   const segments = splitTicketImages(children);
   if (segments.length === 1 && segments[0].kind === "markdown")
