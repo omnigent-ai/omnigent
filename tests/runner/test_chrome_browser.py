@@ -361,6 +361,8 @@ async def test_only_refused_tabs_open_a_blank_page() -> None:
     chrome = _FakeChrome(targets=[_EXTENSION_NEW_TAB])
     chrome.refused_targets = {"new-tab"}
     viewer, task = await _start(chrome)
+    # The refused attach and the new tab take more round trips than one settle.
+    await _settle()
 
     assert chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
     assert _attached_targets(chrome) == ["new-tab", "created-1"]
