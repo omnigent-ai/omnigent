@@ -1,0 +1,287 @@
+"""The data change sequence: which collections moved since a cursor, per scope."""
+
+from __future__ import annotations
+
+import pytest
+
+import omnigent.spaces.changes as changes_module
+from omnigent.spaces.changes import ChangeLog
+from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
+from omnigent.spaces.service import SpaceService, SpaceViewer
+from omnigent.stores.space_store import Conflict
+from omnigent.stores.space_store.local import LocalSpaceStore
+from tests.spaces.conftest import READ, Fixture, person
+from tests.spaces.test_space_viewer_scope import call, publish
+
+CATALOG_PROGRESS = {
+    "catalog": {"type": "object", "properties": {"title": {"type": "string"}}},
+    "progress": {"type": "object", "properties": {"state": {"type": "string"}}},
+}
+
+
+def changes(service: SpaceService, app: dict, since: str | None = None) -> dict:
+    params = {} if since is None else {"since": since}
+    return service.rpc(app["id"], app["published_revision"], "data.v1.changes", params)
+
+
+def advance(service: SpaceService, app: dict, since: str | None = None) -> dict:
+    """The changes since *since*, following ``more`` until the reader is caught up."""
+    answer = changes(service, app, since)
+    while answer["more"]:
+        answer = changes(service, app, answer["cursor"])
+    return answer
+
+
+def test_without_a_cursor_the_answer_is_a_resync_with_a_cursor(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+
+    answer = changes(owner, app)
+
+    assert answer["resync"] is True
+    assert answer["changed"] == []
+    assert answer["cursor"].startswith("c1.")
+
+
+def _version(service: SpaceService, app: dict, record_id: str = "c1") -> str:
+    return service.rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.get",
+        {"collection": "catalog", "id": record_id},
+    )["version"]
+
+
+def test_a_create_moves_its_collection(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    start = changes(owner, app)["cursor"]
+
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+
+    assert advance(owner, app, start)["changed"] == ["catalog"]
+
+
+def test_a_replace_moves_its_collection(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    start = changes(owner, app)["cursor"]
+
+    call(
+        owner,
+        app,
+        "replace",
+        "catalog",
+        id="c1",
+        value={"title": "B"},
+        if_version=_version(owner, app),
+        operation_id="o2",
+    )
+
+    assert advance(owner, app, start)["changed"] == ["catalog"]
+
+
+def test_a_delete_moves_its_collection(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    start = changes(owner, app)["cursor"]
+
+    call(
+        owner,
+        app,
+        "delete",
+        "catalog",
+        id="c1",
+        if_version=_version(owner, app),
+        operation_id="o2",
+    )
+
+    assert advance(owner, app, start)["changed"] == ["catalog"]
+
+
+def test_reads_leave_nothing_to_read(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    before = changes(owner, app)["cursor"]
+
+    call(owner, app, "list", "catalog", limit=10)
+    call(owner, app, "get", "catalog", id="c1")
+
+    assert advance(owner, app, before)["changed"] == []
+
+
+def test_a_refused_write_is_not_a_change_but_the_sequence_still_answers(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    stale = _version(owner, app)
+    call(
+        owner,
+        app,
+        "replace",
+        "catalog",
+        id="c1",
+        value={"title": "B"},
+        if_version=stale,
+        operation_id="o2",
+    )
+    before = changes(owner, app)["cursor"]
+
+    with pytest.raises(Conflict):
+        call(
+            owner,
+            app,
+            "replace",
+            "catalog",
+            id="c1",
+            value={"title": "C"},
+            if_version=stale,
+            operation_id="o3",
+        )
+
+    # The refused write may leave a note behind; a reader sees at most one extra re-read.
+    assert advance(owner, app, before)["changed"] in ([], ["catalog"])
+
+
+def test_a_guarded_write_moves_the_collection_it_writes(spaces: Fixture) -> None:
+    rules = [
+        {"name": "one_per_title", "kind": "unique", "collection": "catalog", "fields": ["title"]}
+    ]
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS, constraints=rules)
+    before = changes(owner, app)["cursor"]
+
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+
+    assert advance(owner, app, before)["changed"] == ["catalog"]
+
+
+def test_scopes_do_not_leak_between_shared_and_viewer_collections(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish(owner)  # progress is a viewer collection, catalog is shared
+    spaces.access.share(app, 2, READ)
+    reader = spaces.service(2)
+    owner_start = changes(owner, app)["cursor"]
+    reader_start = changes(reader, app)["cursor"]
+
+    call(reader, app, "create", "progress", id="p1", value={"state": "started"}, operation_id="r1")
+    # The reader's own progress is in the reader's files, so the owner's answer omits it.
+    assert advance(owner, app, owner_start)["changed"] == []
+    assert advance(reader, app, reader_start)["changed"] == ["progress"]
+
+    owner_mid = changes(owner, app)["cursor"]
+    reader_mid = changes(reader, app)["cursor"]
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    # Shared data reaches every reader, and only its shared name.
+    assert advance(reader, app, reader_mid)["changed"] == ["catalog"]
+    assert advance(owner, app, owner_mid)["changed"] == ["catalog"]
+
+
+def test_a_reader_far_behind_is_told_to_resync(spaces: Fixture, monkeypatch) -> None:
+    monkeypatch.setattr(changes_module, "CHANGE_RETENTION", 3)
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    old = changes(owner, app)["cursor"]
+    for number in range(4):
+        call(
+            owner,
+            app,
+            "create",
+            "catalog",
+            id=f"c{number}",
+            value={"title": "A"},
+            operation_id=f"o{number}",
+        )
+
+    answer = changes(owner, app, old)
+
+    assert answer["resync"] is True
+    assert answer["changed"] == []
+    # The resync cursor is the current end, so the next read is quiet.
+    assert changes(owner, app, answer["cursor"])["changed"] == []
+
+
+def test_a_long_backlog_is_read_one_page_at_a_time(spaces: Fixture, monkeypatch) -> None:
+    monkeypatch.setattr(changes_module, "CHANGE_PAGE", 2)
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    start = changes(owner, app)["cursor"]
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    call(owner, app, "create", "progress", id="p1", value={"state": "a"}, operation_id="o2")
+    call(owner, app, "create", "catalog", id="c2", value={"title": "B"}, operation_id="o3")
+
+    first = changes(owner, app, start)
+    assert first["more"] is True
+    rest = advance(owner, app, first["cursor"])
+    assert rest["more"] is False
+    assert rest["changed"] == ["catalog"]
+
+
+def test_a_cursor_from_another_space_is_answered_with_resync(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    other = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    foreign = changes(owner, other)["cursor"]
+
+    assert changes(owner, app, foreign)["resync"] is True
+    assert changes(owner, app, "not-a-cursor")["resync"] is True
+
+
+def test_a_second_replica_over_the_same_store_sees_the_write(spaces: Fixture) -> None:
+    writer = spaces.service(1)
+    app = publish(writer, scopes={}, collections=CATALOG_PROGRESS)
+    second = SpaceService(LocalSpaceStore(str(spaces.root)), spaces.access, SpaceViewer(person(1)))
+    start = changes(second, app)["cursor"]
+
+    call(writer, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+
+    assert advance(second, app, start)["changed"] == ["catalog"]
+
+
+def test_a_write_that_crashes_after_its_note_leaves_a_harmless_extra_change(
+    spaces: Fixture,
+) -> None:
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    start = changes(owner, app)["cursor"]
+
+    def crash_on_record_commit(path: str) -> None:
+        if path.startswith("data/catalog/") and path.endswith("00000001.json"):
+            raise RuntimeError("simulated crash before the record commits")
+
+    spaces.store.before_create = crash_on_record_commit
+    with pytest.raises(RuntimeError):
+        call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    spaces.store.before_create = None
+
+    # The note survived the crash, so a reader is not left believing nothing moved.
+    assert advance(owner, app, start)["changed"] == ["catalog"]
+    assert call(owner, app, "get", "catalog", id="c1") is None
+
+
+def test_notes_are_numbered_in_order_and_the_end_is_found(tmp_path) -> None:
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    space = store.create("alice@example.com", "Board")
+    files = store.space_files(space.id)
+    log = ChangeLog(files, "data")
+
+    for collection in ("catalog", "progress", "catalog"):
+        log.note(collection)
+
+    assert log.end() == 3
+    assert log.read(0).collections == frozenset({"catalog", "progress"})
+    assert log.read(3).collections == frozenset()
+
+
+def test_tracking_is_opt_in_so_other_roots_keep_no_change_log(tmp_path) -> None:
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    space = store.create("alice@example.com", "Board")
+    files = store.space_files(space.id)
+    untracked = ImmutableDocumentStore(files, "state", limits=StoreLimits())
+
+    untracked.create("settings", "current", {"a": 1}, "o1", "alice@example.com")
+
+    assert ChangeLog(files, "state").end() == 0

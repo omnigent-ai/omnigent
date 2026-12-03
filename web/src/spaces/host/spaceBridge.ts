@@ -444,6 +444,15 @@ export function toRpcParams(
         collection: requireString(params, "collection", id),
         id: requireString(params, "id", id),
       };
+    case "data.v1.changes": {
+      requireKeys(params, [], ["since"]);
+      const result: { since?: string } = {};
+      if (params.since !== undefined) {
+        // The cursor is an opaque server token.
+        result.since = requireString(params, "since", 256);
+      }
+      return result;
+    }
     case "data.v1.list": {
       requireKeys(params, ["collection"], ["limit", "cursor"]);
       const result: { collection: string; limit?: number; cursor?: string } = {
@@ -546,6 +555,24 @@ export function toSdkResult(method: SpaceMethod, result: unknown): unknown {
   switch (method) {
     case "data.v1.get":
       return result === null || result === undefined ? null : toSdkDocument(result);
+    case "data.v1.changes": {
+      if (
+        !isRecord(result) ||
+        typeof result.cursor !== "string" ||
+        !Array.isArray(result.changed) ||
+        !result.changed.every((name) => typeof name === "string") ||
+        typeof result.resync !== "boolean" ||
+        typeof result.more !== "boolean"
+      ) {
+        throw new BridgeError("INTERNAL", "The server returned a malformed change check");
+      }
+      return {
+        cursor: result.cursor,
+        changed: result.changed as string[],
+        resync: result.resync,
+        more: result.more,
+      };
+    }
     case "data.v1.list": {
       if (!isRecord(result) || !Array.isArray(result.items)) {
         throw new BridgeError("INTERNAL", "The server returned a malformed page");

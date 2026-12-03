@@ -174,6 +174,60 @@ function lastRequestId(hostPort: FakePort): string {
   return last.id;
 }
 
+interface ChangeAnswer {
+  cursor: string;
+  changed: string[];
+  resync: boolean;
+  more: boolean;
+}
+const RESYNC_ANSWER: ChangeAnswer = {
+  cursor: "c1.app-1.0.0.0",
+  changed: [],
+  resync: true,
+  more: false,
+};
+
+function methodOf(message: unknown): unknown {
+  return typeof message === "object" && message !== null && "method" in message
+    ? message.method
+    : undefined;
+}
+
+function requestsWithMethod(hostPort: FakePort, method: string): Record<string, unknown>[] {
+  return (hostPort.peer?.posted ?? []).filter(
+    (message): message is Record<string, unknown> => methodOf(message) === method,
+  );
+}
+
+/** Answers the change check a watch's first read waits for; "unsupported" plays a host without the feed. */
+async function answerChangeCheck(
+  hostPort: FakePort,
+  answer: ChangeAnswer | "unsupported" = RESYNC_ANSWER,
+) {
+  if (
+    lastFrameMessage(hostPort) === undefined ||
+    methodOf(lastFrameMessage(hostPort)) !== "data.v1.changes"
+  ) {
+    throw new Error("The frame has not sent a change check");
+  }
+  const id = lastRequestId(hostPort);
+  respond(
+    hostPort,
+    answer === "unsupported"
+      ? { id, ok: false, error: { code: "UNSUPPORTED", message: "No change feed." } }
+      : { id, ok: true, result: answer },
+  );
+  await vi.advanceTimersByTimeAsync(0);
+}
+
+/** Answers every list read the frame has sent so far with an empty page. */
+async function answerListReads(hostPort: FakePort) {
+  for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
+    respond(hostPort, { id: request.id, ok: true, result: { items: [], nextCursor: null } });
+  }
+  await vi.advanceTimersByTimeAsync(0);
+}
+
 // The injected SDK source is evaluated and fed host messages; each case asserts what it computes.
 describe("omnigent SDK runtime", () => {
   it("removes WebRTC, which the frame's CSP does not cover, before the space's script runs", () => {
@@ -611,6 +665,7 @@ describe("omnigent SDK runtime", () => {
       client.data
         .collection("cards")
         .watch((snapshot) => snapshots.push(snapshot), { intervalMs: 10 });
+      await answerChangeCheck(hostPort, "unsupported");
       respond(hostPort, {
         id: lastRequestId(hostPort),
         ok: true,
@@ -629,6 +684,7 @@ describe("omnigent SDK runtime", () => {
       const watch = client.data
         .collection("cards")
         .watch((snapshot) => snapshots.push(snapshot), { intervalMs: 1_000 });
+      await answerChangeCheck(hostPort, "unsupported");
       const failPoll = async (advanceMs: number) => {
         await vi.advanceTimersByTimeAsync(advanceMs);
         respond(hostPort, {
@@ -656,6 +712,7 @@ describe("omnigent SDK runtime", () => {
 
     it("marks watch reads so the host can tell them from one-shot reads", async () => {
       client.data.collection("cards").watch(() => undefined);
+      await answerChangeCheck(hostPort);
       expect(lastFrameMessage(hostPort)).toMatchObject({ method: "data.v1.list", watch: true });
       void client.data
         .collection("cards")
@@ -685,6 +742,7 @@ describe("omnigent SDK runtime", () => {
 
       it("shows it as a cached live snapshot, then replaces it with the fresh read", async () => {
         client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+        await answerChangeCheck(hostPort);
         respond(hostPort, {
           id: lastRequestId(hostPort),
           ok: true,
@@ -707,6 +765,7 @@ describe("omnigent SDK runtime", () => {
 
       it("does not show the cached items as valid when the fresh read fails", async () => {
         client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+        await answerChangeCheck(hostPort);
         respond(hostPort, {
           id: lastRequestId(hostPort),
           ok: false,
@@ -801,6 +860,117 @@ describe("omnigent SDK runtime", () => {
         expect(snapshots.map((snapshot) => snapshot.items.length)).toEqual([0, 0, 1]);
         expect(snapshots.map((snapshot) => snapshot.cached)).toEqual([undefined, undefined, true]);
         expect(snapshots.slice(0, 2).every((snapshot) => !("cached" in snapshot))).toBe(true);
+      });
+    });
+
+    describe("change feed", () => {
+      it("holds the first read until the change check, sent with no cursor, has answered", async () => {
+        client.data.collection("cards").watch(() => undefined);
+
+        expect(lastFrameMessage(hostPort)).toMatchObject({ method: "data.v1.changes", params: {} });
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(0);
+        await answerChangeCheck(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+      });
+
+      it("re-reads only the collections a change check names", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        client.data.collection("notes").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const reads = requestsWithMethod(hostPort, "data.v1.list").length;
+
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.1.0",
+          changed: ["cards"],
+        });
+
+        const lists = requestsWithMethod(hostPort, "data.v1.list");
+        expect(lists).toHaveLength(reads + 1);
+        expect(lists[lists.length - 1]).toMatchObject({ params: { collection: "cards" } });
+      });
+
+      it("sends the cursor of the last answer with the next check", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, cursor: "c1.app-1.4.0" });
+
+        await vi.advanceTimersByTimeAsync(3_000);
+
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "data.v1.changes",
+          params: { since: "c1.app-1.4.0" },
+        });
+      });
+
+      it("re-reads every watch on a resync", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        client.data.collection("notes").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, RESYNC_ANSWER);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(4);
+      });
+
+      it("checks again at once while the answer says more follows", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, more: true });
+
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(2);
+      });
+
+      it("reads each watch at the safety interval while the feed is live", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+
+        await vi.advanceTimersByTimeAsync(59_000);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+      });
+
+      it("keeps each watch on its own interval when the host predates the feed", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort, "unsupported");
+        await answerListReads(hostPort);
+
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(1);
+      });
+
+      it("stops checking once its last watch is disposed", async () => {
+        const watch = client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        watch.dispose();
+        const checks = requestsWithMethod(hostPort, "data.v1.changes").length;
+
+        await vi.advanceTimersByTimeAsync(60_000);
+
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks);
+      });
+
+      it("checks every 15 s, not 3 s, while the tab is hidden", async () => {
+        const hiddenClient = await connected(
+          loadRuntime({ document: { visibilityState: "hidden" } as Document }),
+        );
+        hiddenClient.client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hiddenClient.hostPort);
+
+        await vi.advanceTimersByTimeAsync(14_999);
+        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.changes")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.changes")).toHaveLength(2);
       });
     });
 

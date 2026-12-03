@@ -440,6 +440,106 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return null;
   }
 
+  // One change check per frame, shared by its collection watches. A watch re-reads when its own
+  // collection moved, and otherwise only at the safety interval. Until the first answer, watches
+  // hold their first read, so that read follows the cursor it is compared with.
+  var CHANGE_CHECK_MS = 3000;
+  var CHANGE_SAFETY_MS = 60000;
+  var changeFeed = { state: 'idle', cursor: null, timer: null, controller: null, failures: 0, generation: 0 };
+  var feedWatchers = new Set();
+
+  function scheduleChangeCheck(delay) {
+    clearTimeout(changeFeed.timer);
+    changeFeed.timer = null;
+    if (feedWatchers.size === 0 || changeFeed.state === 'unsupported') {
+      return;
+    }
+    var hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    changeFeed.timer = setTimeout(checkChanges, hidden ? Math.min(delay * 5, LIMITS.maxWatchIntervalMs) : delay);
+  }
+
+  // Re-reads the watches that are waiting for their first read, and those whose collection moved.
+  function releaseWatches(changed, resync) {
+    feedWatchers.forEach(function (record) {
+      if (record.deferred || resync || (changed && changed.indexOf(record.collection) !== -1)) {
+        record.deferred = false;
+        record.poll();
+      }
+    });
+  }
+
+  function checkChanges() {
+    changeFeed.timer = null;
+    if (changeFeed.controller !== null || feedWatchers.size === 0 || changeFeed.state === 'unsupported') {
+      return;
+    }
+    var generation = changeFeed.generation;
+    var controller = new AbortController();
+    changeFeed.controller = controller;
+    var params = changeFeed.cursor === null ? {} : { since: changeFeed.cursor };
+    call('data.v1.changes', params, { signal: controller.signal }).then(
+      function (answer) {
+        if (generation !== changeFeed.generation) {
+          return;
+        }
+        changeFeed.controller = null;
+        changeFeed.failures = 0;
+        changeFeed.state = 'live';
+        changeFeed.cursor = answer.cursor;
+        releaseWatches(answer.changed, answer.resync);
+        scheduleChangeCheck(answer.more ? 0 : CHANGE_CHECK_MS);
+      },
+      function (error) {
+        if (generation !== changeFeed.generation) {
+          return;
+        }
+        changeFeed.controller = null;
+        if (error && (error.code === 'DISPOSED' || error.code === 'CANCELLED')) {
+          return;
+        }
+        if (error && error.code === 'UNSUPPORTED') {
+          // The host or server predates the change feed: watches keep their own intervals.
+          changeFeed.state = 'unsupported';
+          releaseWatches(null, false);
+          return;
+        }
+        changeFeed.failures += 1;
+        changeFeed.state = 'failing';
+        releaseWatches(null, false);
+        scheduleChangeCheck(Math.min(CHANGE_CHECK_MS * Math.pow(2, changeFeed.failures), LIMITS.maxWatchBackoffMs));
+      }
+    );
+  }
+
+  function startWatchRead(record) {
+    feedWatchers.add(record);
+    if (changeFeed.state === 'idle') {
+      changeFeed.state = 'unknown';
+      checkChanges();
+    }
+    if (changeFeed.state === 'unknown') {
+      record.deferred = true;
+    } else {
+      record.poll();
+    }
+  }
+
+  function stopChangeFeedIfIdle() {
+    if (feedWatchers.size > 0) {
+      return;
+    }
+    clearTimeout(changeFeed.timer);
+    changeFeed.timer = null;
+    if (changeFeed.controller !== null) {
+      changeFeed.controller.abort();
+      changeFeed.controller = null;
+    }
+    changeFeed.generation += 1;
+    if (changeFeed.state !== 'unsupported') {
+      changeFeed.state = 'idle';
+    }
+  }
+
   function makeCollection(name) {
     requireString(name, 'Collection name');
     var collection = {
@@ -511,6 +611,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var failures = 0;
         var timer = null;
         var controller = null;
+        var inFlight = false;
+        var dirty = false;
         var snapshot = { status: 'loading', items: [], nextCursor: null, updatedAt: null, error: null };
         // A page an earlier frame of this app read with the same arguments shows at once, live
         // and marked cached, until this watch's own first read replaces or discards it.
@@ -532,16 +634,27 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           if (!active) {
             return;
           }
+          clearTimeout(timer);
           var hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
           timer = setTimeout(poll, hidden ? Math.min(delay * 5, LIMITS.maxWatchIntervalMs) : delay);
+        }
+        // While the change feed answers, the watch reads on a change, and otherwise at the safety interval.
+        function watchIntervalMs() {
+          return changeFeed.state === 'live' ? Math.max(intervalMs, CHANGE_SAFETY_MS) : intervalMs;
         }
         function poll() {
           if (!active) {
             return;
           }
+          if (inFlight) {
+            dirty = true;
+            return;
+          }
+          inFlight = true;
           controller = new AbortController();
           call('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, undefined, true).then(
             function (page) {
+              inFlight = false;
               if (!active) {
                 return;
               }
@@ -554,9 +667,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                 error: null,
               };
               emit();
-              schedule(intervalMs);
+              if (dirty) {
+                dirty = false;
+                poll();
+              } else {
+                schedule(watchIntervalMs());
+              }
             },
             function (error) {
+              inFlight = false;
               if (!active || (error && (error.code === 'DISPOSED' || error.code === 'CANCELLED'))) {
                 return;
               }
@@ -574,12 +693,23 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                 error: error instanceof OmnigentError ? error : new OmnigentError('INTERNAL', String(error)),
               };
               emit();
-              if (!terminal) {
+              if (dirty) {
+                dirty = false;
+                poll();
+              } else if (!terminal) {
                 schedule(Math.min(intervalMs * Math.pow(2, failures), LIMITS.maxWatchBackoffMs));
               }
             }
           );
         }
+        var record = {
+          collection: name,
+          deferred: false,
+          poll: function () {
+            clearTimeout(timer);
+            poll();
+          },
+        };
         var handle = {
           dispose: function () {
             if (!active) {
@@ -591,11 +721,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               controller.abort();
             }
             watches.delete(handle);
+            feedWatchers.delete(record);
+            stopChangeFeedIfIdle();
           },
         };
         watches.add(handle);
         emit();
-        poll();
+        startWatchRead(record);
         return Object.freeze(handle);
       },
     };

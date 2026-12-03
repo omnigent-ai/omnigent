@@ -113,6 +113,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 
+from omnigent.spaces.changes import ChangeLog
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
@@ -150,6 +151,8 @@ _DELETE: Final = "delete"
 _PURGE: Final = "purge"
 _KINDS: Final = frozenset({_CREATE, _REPLACE, _DELETE, _PURGE})
 _GONE: Final = frozenset({_DELETE, _PURGE})
+# The revision kinds that change what list and get return.
+_CHANGING: Final = frozenset({_CREATE, _REPLACE, _DELETE})
 
 _IDENTIFIER_RE: Final = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _OPERATION_ID_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -475,11 +478,14 @@ class ImmutableDocumentStore:
         *,
         limits: StoreLimits = DEFAULT_LIMITS,
         clock: Callable[[], datetime] | None = None,
+        track_changes: bool = False,
     ) -> None:
         self._files = files
         self._root = _normalize_root(root_path)
         self._limits = limits
         self._clock = clock or (lambda: datetime.now(UTC))
+        # Set for the roots a space's data is read and written through (see changes.py).
+        self._changes = ChangeLog(files, self._root) if track_changes else None
 
     @property
     def limits(self) -> StoreLimits:
@@ -1015,6 +1021,10 @@ class ImmutableDocumentStore:
         if kind not in _GONE:
             body["value"] = copy.deepcopy(value)
         body["digest"] = compute_envelope_digest(body)
+        if self._changes is not None and kind in _CHANGING:
+            # Noted before the revision commits: a crash in between leaves an entry for a
+            # write that never landed, which costs one extra read.
+            self._changes.note(ref.collection)
         if head is None:
             # Listed in the collection's order before it exists: an entry whose record never
             # got this first revision names no record and pages skip it.
