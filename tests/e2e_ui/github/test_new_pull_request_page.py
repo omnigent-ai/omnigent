@@ -4,8 +4,9 @@ The page reads only through the workspace API, so this runs its own server, with
 ``workspace_api_server_access``, ``workspace_sidebar_v2`` and ``pull_requests_v2`` on, and a
 real host whose ``gh`` is the stand-in in ``_pull_request_page_gh.py``. A draft PR's list row
 marks it ready through the host, and the list's Link a PR button and ⌘K open the link picker,
-which links a pasted PR through the host. With ``pull_requests_v2`` off, the same host's session
-shows the classic page in the tabs sidebar.
+which links a pasted PR through the host. A PR link in the chat opens a menu that shows the PR
+in a sidebar tab. With ``pull_requests_v2`` off, the same host's session shows the classic page
+in the tabs sidebar.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ class PullRequestSession:
     base_url: str
     session_id: str
     gh_binary: Path
+    agent_name: str
 
 
 @contextmanager
@@ -98,9 +100,10 @@ def _pull_request_stack(
         agents = client.get("/v1/agents", params={"limit": 100})
         agents.raise_for_status()
         # An SDK agent needs no CLI on the host, and no turn runs here.
-        agent_id = next(
-            agent["id"] for agent in agents.json()["data"] if agent.get("harness") == "claude-sdk"
+        agent = next(
+            agent for agent in agents.json()["data"] if agent.get("harness") == "claude-sdk"
         )
+        agent_id = agent["id"]
         created = client.post(
             "/v1/sessions",
             json={"agent_id": agent_id, "host_id": stack.host_id, "workspace": str(workspace)},
@@ -113,7 +116,7 @@ def _pull_request_stack(
                 json={"url": _PR_URL, "action": "attach"},
             )
             response.raise_for_status()
-        yield PullRequestSession(stack.base_url, session_id, binary)
+        yield PullRequestSession(stack.base_url, session_id, binary, agent["name"])
 
 
 @pytest.fixture
@@ -238,6 +241,61 @@ def test_link_a_pr_and_the_command_palette_open_the_link_picker(
     expect(picker).to_have_count(0, timeout=30_000)
     expect(_row_in_group(sidebar, "Open")).to_be_visible(timeout=60_000)
     _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_chat_pull_request_link_opens_its_menu(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """Right-clicking the agent's PR link opens the chat's menu, which shows the PR in a tab."""
+    session = pull_request_session
+    reply = httpx.post(
+        f"{session.base_url}/v1/sessions/{session.session_id}/events",
+        json={
+            "type": "external_assistant_message",
+            "data": {"agent": session.agent_name, "text": f"I opened [the fix]({_PR_URL})."},
+        },
+        timeout=10.0,
+        trust_env=False,
+    )
+    reply.raise_for_status()
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(f"{session.base_url}/c/{session.session_id}")
+    link = page.get_by_role("link", name="the fix")
+    expect(link).to_be_visible(timeout=60_000)
+    link.click(button="right")
+    menu = page.get_by_test_id("chat-pull-request-link-menu")
+    expect(menu).to_be_visible(timeout=30_000)
+    # The session links this PR already, so linking it again is offered greyed out, with why.
+    link_item = menu.get_by_role("menuitem", name=re.compile(r"^Link to this session"))
+    expect(link_item).to_have_attribute("aria-disabled", "true", timeout=30_000)
+    expect(link_item).to_have_accessible_description("Already linked to this session.")
+    expect(menu.get_by_role("menuitem", name="Open on GitHub", exact=True)).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Copy GitHub link", exact=True)).to_be_visible()
+    # Shift+F10 opens the same menu from the keyboard.
+    page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    link.focus()
+    page.keyboard.press("Shift+F10")
+    expect(menu).to_be_visible(timeout=10_000)
+    # Focus starts on the greyed-out Link item, whose reason shows as a tooltip: Escape closes
+    # the tooltip, then the menu, and focus returns to the link.
+    expect(
+        page.get_by_role("tooltip").filter(has_text="Already linked to this session.")
+    ).to_be_visible(timeout=10_000)
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("tooltip")).to_have_count(0)
+    expect(menu).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    expect(link).to_be_focused()
+    link.click(button="right")
+    expect(menu).to_be_visible(timeout=10_000)
+    menu.get_by_role("menuitem", name="Open in workspace sidebar", exact=True).click()
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.locator(".pr-page-header[data-sections]")).to_be_visible(timeout=60_000)
+    expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
+        timeout=60_000
+    )
 
 
 def test_the_classic_page_shows_with_pull_requests_v2_off(

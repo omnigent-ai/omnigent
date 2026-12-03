@@ -10,6 +10,8 @@ import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { PaneLoading } from "@/components/PageLoading";
 import { GridSessionsProvider, useGridSessions } from "@/grid/GridSessionsContext";
 import { GridWorkspace } from "@/grid/GridWorkspace";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { PullRequestLinkHost } from "@/shell/pullRequestLinks/PullRequestLinkHost";
 import {
   LazyFileActionHost,
   LazyGoToFileHost,
@@ -636,6 +638,8 @@ function AppShellImpl() {
   // With tabs enabled, links, pages and shells open there. The session ref stays null
   // until a new session has its real id: there are no tabs to open in before that.
   const tabsSidebar = useTabsSidebar();
+  // Pull Requests v2 shows each pull request in its own sidebar tab, and gives chat PR links a menu.
+  const pullRequestsV2 = usePullRequestsV2();
   const floatingPanes = useFloatingPanes();
   const floatingPanesShown = useFloatingPanesShown();
   const panesView = usePanesView();
@@ -3234,6 +3238,7 @@ function AppShellImpl() {
         : undefined,
     [canShare, shareableFilePath, serverConversationId],
   );
+  const showsPullRequestTabs = pullRequestsV2 && !!serverConversationId;
   const fileViewerContextValue = useMemo(
     () => ({
       openFile: openFileViewer,
@@ -3241,6 +3246,7 @@ function AppShellImpl() {
       guardFileNavigation,
       openGithubTab,
       showPullRequests,
+      showsPullRequestTabs,
       openFolder: showFilesPanel ? openFolderInFiles : undefined,
       isChangedPath,
       conversationId,
@@ -3254,6 +3260,7 @@ function AppShellImpl() {
       guardFileNavigation,
       openGithubTab,
       showPullRequests,
+      showsPullRequestTabs,
       showFilesPanel,
       openFolderInFiles,
       isChangedPath,
@@ -3538,6 +3545,8 @@ function AppShellImpl() {
           </Suspense>
         </RenderErrorBoundary>
       )}
+      {/* Runs links asked for from chat PR link menus, even after the menu closes. */}
+      {pullRequestsV2 && <PullRequestLinkHost />}
       {/* Mounted only for a tabs sidebar session, so without the flag nothing runs. */}
       {tabsSidebar && serverConversationId && (
         <Suspense fallback={null}>

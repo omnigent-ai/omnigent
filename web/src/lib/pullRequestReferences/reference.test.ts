@@ -7,6 +7,7 @@ import {
   referenceFromLinkOnAnyHost,
   referenceFromShorthand,
   referenceFromUrl,
+  sessionGithubHosts,
   sessionReferenceContext,
 } from "./reference";
 
@@ -84,6 +85,35 @@ describe("referenceFromUrl", () => {
     expect(referenceFromUrl("https://github.com/acme/app/issues/12", page)).toBeNull();
     expect(referenceFromUrl("https://example.com/acme/app/pull/12", page)).toBeNull();
     expect(referenceFromUrl("#section", page)).toBeNull();
+  });
+});
+
+describe("sessionGithubHosts", () => {
+  it("lists each host the session's GitHub PRs are on, once", () => {
+    expect(
+      sessionGithubHosts([
+        { url: "https://github.com/acme/app/pull/1", host: "github.com", provider: "github" },
+        { url: "https://git.example.com/acme/app/pull/2", host: "git.example.com" },
+        {
+          url: "https://git.example.com/acme/app/pull/3",
+          host: "git.example.com",
+          provider: "github",
+        },
+      ]),
+    ).toEqual(["github.com", "git.example.com"]);
+  });
+
+  it("leaves out hosts of other providers' PRs and PRs with no host", () => {
+    expect(
+      sessionGithubHosts([
+        {
+          url: "https://gitlab.example.com/acme/app/-/merge_requests/1",
+          host: "gitlab.example.com",
+          provider: "gitlab",
+        },
+        { url: "https://git.example.com/acme/app/pull/2", host: null },
+      ]),
+    ).toEqual([]);
   });
 });
 
