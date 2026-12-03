@@ -13,7 +13,10 @@ import pytest_asyncio
 import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlPreference
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db.preference_rows import upsert_preference_row
+from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
+from omnigent.factory import seen as seen_module
+from omnigent.factory.seen import SEEN_MARKERS_MAX, SeenState, seen_key
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -50,7 +53,20 @@ def _ok(response: Any) -> Any:
     return response.json()
 
 
-async def test_people_mark_what_they_have_read(board: Any, db_uri: str) -> None:
+def _fill_markers(db_uri: str, user_id: str, project_id: str, seen_at: int) -> None:
+    """Store the most markers *user_id* can have on the board, all for other tickets."""
+    others = SeenState(seen={f"{i:032x}": (0, seen_at) for i in range(SEEN_MARKERS_MAX)})
+    write = make_named_managed_session_maker(get_or_create_engine(db_uri), query_name_prefix="t")
+    with write("seed_seen") as session:
+        upsert_preference_row(
+            session, user_id=user_id, key=seen_key(project_id), value=others.serialized()
+        )
+        session.commit()
+
+
+async def test_people_mark_what_they_have_read(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     client, project_id, url = board
     _share(db_uri, project_id, LEVEL_EDIT)
     ticket = _ok(await client.post(url, json={"title": "Read me"}, headers=AS_ALICE))["id"]
@@ -75,6 +91,16 @@ async def test_people_mark_what_they_have_read(board: Any, db_uri: str) -> None:
         f"{url}/{uuid.uuid4().hex}/seen", json={"position": 0}, headers=AS_BOB
     )
     assert missing.status_code == 404
+    # With the most markers stored, all as new as the one being written or newer, the
+    # mark still keeps its own marker and answers with it.
+    now = 1_800_000_000
+    monkeypatch.setattr(seen_module, "now_epoch", lambda: now)
+    for others_at in (now, now + 1000):
+        _fill_markers(db_uri, BOB, project_id, others_at)
+        marked = _ok(await client.post(seen, json={"position": 1}, headers=AS_BOB))
+        assert marked == {"ticket_id": ticket, "seen_position": 1}
+        [state] = _ok(await client.get(read_state, headers=AS_BOB))["data"]
+        assert (state["unread"], state["seen_position"]) == (False, 1)
 
 
 async def test_deleting_the_project_removes_everyones_read_state(

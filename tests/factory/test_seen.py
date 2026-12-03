@@ -81,6 +81,15 @@ def test_markers_keep_their_bounds() -> None:
     assert state.floor == NOW + 9
     assert state.is_read(_ticket(0), 99, NOW + 9)
     assert not state.is_read(_ticket(0), 1, NOW + 10)
+    # The marker just written stays when the others are as new, or newer after the
+    # clock went back; the oldest of the others goes instead.
+    new = _ticket(SEEN_MARKERS_MAX)
+    for others_at in (NOW, NOW + 1000):
+        state = SeenState(seen={_ticket(i): (1, others_at) for i in range(SEEN_MARKERS_MAX)})
+        state.mark(new, 3, NOW)
+        state.fit(NOW, keep=new)
+        assert len(state.seen) == SEEN_MARKERS_MAX and state.seen[new] == (3, NOW)
+        assert state.floor == others_at
 
 
 def test_the_value_fits_its_size_by_dropping_oldest_markers(
@@ -94,6 +103,11 @@ def test_the_value_fits_its_size_by_dropping_oldest_markers(
     state.fit(NOW)
     assert len(state.seen) < 10
     assert state.floor == NOW + 9 - len(state.seen)
+    assert len(state.serialized().encode()) <= bound
+    # The size bound spares the kept marker too, even as the oldest.
+    state.mark(_ticket(0), 1, NOW)
+    state.fit(NOW, keep=_ticket(0))
+    assert _ticket(0) in state.seen
     assert len(state.serialized().encode()) <= bound
 
 

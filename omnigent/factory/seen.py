@@ -3,7 +3,8 @@
 Version 1 stores up to SEEN_MARKERS_MAX read markers and a floor timestamp. Tickets
 without a marker count as read when their update time is at or below the floor.
 Old cc and asks fields are ignored when loading a row. Writes lock the row and
-bound the serialized value by dropping its oldest markers first.
+bound the serialized value by dropping its oldest markers first, never the one the
+write just made.
 """
 
 from __future__ import annotations
@@ -106,16 +107,23 @@ class SeenState:
         previous = self.seen.get(ticket_id, (-1, 0))[0]
         self.seen[ticket_id] = (max(previous, position), now)
 
-    def fit(self, _now: int) -> None:
-        """Bound the number of markers and the serialized value size."""
-        newest_first = sorted(self.seen.items(), key=lambda item: item[1][1], reverse=True)
-        self._drop_markers(newest_first[SEEN_MARKERS_MAX:])
-        while len(self.serialized().encode()) > SEEN_VALUE_MAX_BYTES:
-            if self.seen:
-                oldest = min(self.seen.items(), key=lambda item: item[1][1])
-                self._drop_markers([oldest])
-            else:
+    def fit(self, _now: int, *, keep: str | None = None) -> None:
+        """Bound the number of markers and the serialized value size.
+
+        Drops the oldest markers first, but never *keep*'s. A marker just written isn't
+        always the newest, since times can tie or the clock can go back, and keeping
+        it lets the write's caller always read it back.
+        """
+        oldest_first = sorted(
+            (item for item in self.seen.items() if item[0] != keep),
+            key=lambda item: item[1][1],
+        )
+        excess = max(len(self.seen) - SEEN_MARKERS_MAX, 0)
+        self._drop_markers(oldest_first[:excess])
+        for item in oldest_first[excess:]:
+            if len(self.serialized().encode()) <= SEEN_VALUE_MAX_BYTES:
                 break
+            self._drop_markers([item])
 
     def _drop_markers(self, markers: Iterable[tuple[str, tuple[int, int]]]) -> None:
         for ticket, (_position, seen_at) in markers:
@@ -183,9 +191,18 @@ class SqlAlchemyFactorySeenStore:
         return [(key.removeprefix(SEEN_KEY_PREFIX), SeenState.parse(value)) for key, value in rows]
 
     def update(
-        self, user_id: str, project_id: str, change: Callable[[SeenState, int], None]
+        self,
+        user_id: str,
+        project_id: str,
+        change: Callable[[SeenState, int], None],
+        *,
+        keep: str | None = None,
     ) -> SeenState:
-        """Apply *change* to *user_id*'s row for the board under its lock, then bound it."""
+        """Apply *change* to *user_id*'s row for the board under its lock, then bound it.
+
+        :param keep: A ticket whose marker the bound must not drop, usually the one
+            *change* marks.
+        """
         key = seen_key(project_id)
 
         def write(session: Session) -> SeenState:
@@ -197,7 +214,7 @@ class SqlAlchemyFactorySeenStore:
             state = SeenState.parse(row.value)
             now = now_epoch()
             change(state, now)
-            state.fit(now)
+            state.fit(now, keep=keep)
             row.value = state.serialized()
             return state
 

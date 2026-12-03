@@ -39,6 +39,7 @@ def mark_seen(
         _reader(caller),
         caller.project.id,
         lambda state, now: state.mark(ticket.id, seen_to, now),
+        keep=ticket.id,
     )
     return {"ticket_id": ticket.id, "seen_position": state.seen[ticket.id][0]}
 
