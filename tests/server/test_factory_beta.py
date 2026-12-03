@@ -879,6 +879,8 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
     ProjectMemory(app.state.factory.beta, other).write("/project/foreign", "foreign private text")
     listed = (await _rpc(client, session_id, "tools/list")).json()["result"]["tools"]
     assert {tool["name"] for tool in listed} == {
+        "kpis_get",
+        "kpis_set",
         "mandate_propose",
         "memory_read",
         "memory_write",
@@ -886,7 +888,11 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
         "memory_list",
         "memory_search",
     }
-    assert {tool.min_level for tool in tools.TOOLS.values()} == {LEVEL_READ, LEVEL_EDIT}
+    assert {tool.min_level for tool in tools.TOOLS.values()} == {
+        LEVEL_READ,
+        LEVEL_EDIT,
+        LEVEL_MANAGE,
+    }
 
     async def call(operation: str, **arguments: Any) -> dict[str, Any]:
         result = await _rpc(
