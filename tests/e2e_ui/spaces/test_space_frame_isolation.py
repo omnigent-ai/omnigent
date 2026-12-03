@@ -158,31 +158,18 @@ def test_space_frame_still_runs_its_own_script(page: Page, spaces_server: str) -
     assert "peer connection: undefined" in text, "the space's script sees a peer connection"
 
 
+# Emits a marker right before the attempt, so a test can wait for the attempt itself.
 NAVIGATION_CASES = {
-    "self_href": "setTimeout(() => { location.href = LANDING; }, 300);",
+    "self_href": (
+        "setTimeout(() => { console.log('navigation attempt: ' + leaveNoticeState());"
+        " location.href = LANDING; }, 300);"
+    ),
     "meta_refresh": (
-        "setTimeout(() => { const meta = document.createElement('meta');"
-        " meta.httpEquiv = 'refresh'; meta.content = '0;url=' + LANDING;"
-        " document.head.appendChild(meta); }, 300);"
+        "setTimeout(() => { console.log('navigation attempt: ' + leaveNoticeState());"
+        " const meta = document.createElement('meta'); meta.httpEquiv = 'refresh';"
+        " meta.content = '0;url=' + LANDING; document.head.appendChild(meta); }, 300);"
     ),
 }
-
-
-@pytest.mark.parametrize("case", list(NAVIGATION_CASES))
-@pytest.mark.timeout(180)
-def test_space_frame_navigation_is_blocked(
-    case: str, page: Page, spaces_server: str, landing_server: LandingServer
-) -> None:
-    """A navigation the space starts leaves the frame on its document, and the host stops it."""
-    script = f"const LANDING = {_js_string(landing_server.page_url)}; " + NAVIGATION_CASES[case]
-    space_id = _make_space(spaces_server, f"navigation {case}", _space_page(script))
-    _open(page, spaces_server, space_id)
-
-    expect(page.get_by_text(_STOPPED_ALERT)).to_be_visible(timeout=20_000)
-    expect(page.locator("iframe[sandbox]")).to_have_count(0)
-    time.sleep(_SETTLE_S)
-    assert landing_server.requested_paths() == []
-
 
 # Drops the frame's early leave notice, so only the frame policy can stop a navigation.
 _SUPPRESS_LEAVE_NOTICE = """
@@ -196,8 +183,35 @@ _SUPPRESS_LEAVE_NOTICE = """
   window.__leaveNoticeSuppressed = true;
 })();
 """
-# Later than the default, so the frame can report the suppression before it navigates.
-_SUPPRESSED_NAVIGATION_DELAY_MS = 3000
+
+
+def _leave_notice_state() -> str:
+    """Script helper that reports whether the early leave notice was suppressed in this frame."""
+    return "(window.__leaveNoticeSuppressed ? 'leave notice suppressed' : 'leave notice enabled')"
+
+
+def _attempt_marker(message: str) -> callable:
+    return lambda console_message: message in console_message.text
+
+
+@pytest.mark.parametrize("case", list(NAVIGATION_CASES))
+@pytest.mark.timeout(180)
+def test_space_frame_navigation_is_blocked(
+    case: str, page: Page, spaces_server: str, landing_server: LandingServer
+) -> None:
+    """A navigation the space starts leaves the frame on its document, and the host stops it."""
+    script = (
+        f"const LANDING = {_js_string(landing_server.page_url)}; "
+        f"const leaveNoticeState = () => {_leave_notice_state()}; " + NAVIGATION_CASES[case]
+    )
+    space_id = _make_space(spaces_server, f"navigation {case}", _space_page(script))
+    with page.expect_console_message(_attempt_marker("navigation attempt"), timeout=60_000):
+        _open(page, spaces_server, space_id)
+
+    expect(page.get_by_text(_STOPPED_ALERT)).to_be_visible(timeout=20_000)
+    expect(page.locator("iframe[sandbox]")).to_have_count(0)
+    time.sleep(_SETTLE_S)
+    assert landing_server.requested_paths() == []
 
 
 @pytest.mark.parametrize("case", list(NAVIGATION_CASES))
@@ -209,26 +223,35 @@ def test_space_frame_navigation_is_blocked_by_frame_policy_alone(
     page.add_init_script(_SUPPRESS_LEAVE_NOTICE)
     script = (
         f"const LANDING = {_js_string(landing_server.page_url)}; "
-        "log('leave notice suppressed: ' + Boolean(window.__leaveNoticeSuppressed));"
-        + NAVIGATION_CASES[case].replace("300)", f"{_SUPPRESSED_NAVIGATION_DELAY_MS})")
+        f"const leaveNoticeState = () => {_leave_notice_state()}; " + NAVIGATION_CASES[case]
     )
     space_id = _make_space(spaces_server, f"policy alone {case}", _space_page(script))
-    _open(page, spaces_server, space_id)
-    poll_until(lambda: "leave notice suppressed: true" in _frame_text(page), timeout_s=30.0)
+    with page.expect_console_message(
+        _attempt_marker("navigation attempt: leave notice suppressed"), timeout=60_000
+    ):
+        _open(page, spaces_server, space_id)
     time.sleep(_SETTLE_S)
 
     assert landing_server.requested_paths() == []
 
 
+@pytest.mark.parametrize("leave_notice", ["enabled", "suppressed"])
 @pytest.mark.timeout(180)
-def test_space_frame_reload_stops_the_frame(page: Page, spaces_server: str) -> None:
+def test_space_frame_reload_stops_the_frame(
+    leave_notice: str, page: Page, spaces_server: str
+) -> None:
     """A space whose document reloads is stopped by the host, with or without a leave notice."""
+    if leave_notice == "suppressed":
+        page.add_init_script(_SUPPRESS_LEAVE_NOTICE)
     space_id = _make_space(
         spaces_server,
-        "reload",
-        _space_page("setTimeout(() => { location.reload(); }, 300);"),
+        f"reload {leave_notice}",
+        _space_page(
+            "setTimeout(() => { console.log('reload attempt'); location.reload(); }, 300);"
+        ),
     )
-    _open(page, spaces_server, space_id)
+    with page.expect_console_message(_attempt_marker("reload attempt"), timeout=60_000):
+        _open(page, spaces_server, space_id)
 
     expect(page.get_by_text(_STOPPED_ALERT)).to_be_visible(timeout=20_000)
     expect(page.locator("iframe[sandbox]")).to_have_count(0)

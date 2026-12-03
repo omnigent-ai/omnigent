@@ -130,6 +130,12 @@ export function buildSpaceFrameDocument(html: string, bootstrapScript: string): 
   return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><script>${bootstrapScript}</script>\n${body}`;
 }
 
+/**
+ * The space frame's accessible name. It stays fixed: the host document is memoized on the
+ * space's content, and a changed title in it would reload the frame.
+ */
+const SPACE_CONTENT_TITLE = "Space content";
+
 /** Sizes the host document so the space frame fills it, with no gap around it. */
 const SPACE_HOST_DOCUMENT_STYLE =
   "html,body{margin:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}";
@@ -173,14 +179,13 @@ function escapeAttribute(value: string): string {
 export function buildSpaceHostDocument(
   spaceDocument: string,
   mount: { frameId: string; nonce: string },
-  title: string,
 ): string {
   return (
     `<!DOCTYPE html><html><head><meta charset="utf-8">` +
     `<meta http-equiv="Content-Security-Policy" content="frame-src 'none'">` +
     `<style>${SPACE_HOST_DOCUMENT_STYLE}</style></head>` +
     `<body data-frame-id="${escapeAttribute(mount.frameId)}" data-nonce="${escapeAttribute(mount.nonce)}">` +
-    `<iframe id="space" title="${escapeAttribute(title)}" sandbox="${SPACE_FRAME_SANDBOX}" allow="" referrerpolicy="no-referrer" ` +
+    `<iframe id="space" title="${SPACE_CONTENT_TITLE}" sandbox="${SPACE_FRAME_SANDBOX}" allow="" referrerpolicy="no-referrer" ` +
     `srcdoc="${escapeAttribute(spaceDocument)}"></iframe>` +
     `<script>${SPACE_RELAY_SCRIPT}</script></body></html>`
   );
@@ -400,10 +405,9 @@ export function SpaceFrame({
     () => buildSpaceFrameDocument(content.html, buildOmnigentSdkBootstrapScript(mount)),
     [content.html, mount],
   );
-  const title = `Space: ${app.name}`;
   const hostDocument = useMemo(
-    () => buildSpaceHostDocument(htmlContent, mount, title),
-    [htmlContent, mount, title],
+    () => buildSpaceHostDocument(htmlContent, mount),
+    [htmlContent, mount],
   );
 
   // Actions and navigation need a gesture inside the space (see `spaceGestureGate`).
@@ -960,6 +964,7 @@ export function SpaceFrame({
     [],
   );
 
+  const title = `Space: ${app.name}`;
   return (
     <div className="relative flex min-h-[480px] flex-1 flex-col">
       {sessionId !== undefined && !preview && (

@@ -134,27 +134,19 @@ afterEach(() => {
 
 describe("buildSpaceHostDocument", () => {
   it("embeds the space document in a sandboxed frame under a frame-src policy", () => {
-    const hostDocument = buildSpaceHostDocument(
-      "<p>Hi</p>",
-      { frameId: "frame-1", nonce: "n-1" },
-      "Space: Team board",
-    );
+    const hostDocument = buildSpaceHostDocument("<p>Hi</p>", { frameId: "frame-1", nonce: "n-1" });
 
     expect(hostDocument).toContain(`content="frame-src 'none'"`);
     expect(hostDocument).toContain('data-frame-id="frame-1"');
     expect(hostDocument).toContain('data-nonce="n-1"');
     expect(hostDocument).toContain('sandbox="allow-scripts"');
-    expect(hostDocument).toContain('title="Space: Team board"');
+    expect(hostDocument).toContain('title="Space content"');
     expect(hostDocument).toContain('srcdoc="&lt;p&gt;Hi&lt;/p&gt;"');
   });
 
   /** Runs the host document's relay with stub windows and returns the handles the tests drive. */
   function runRelay() {
-    const hostDocument = buildSpaceHostDocument(
-      "<p>Hi</p>",
-      { frameId: "frame-1", nonce: "n-1" },
-      "Space: Team board",
-    );
+    const hostDocument = buildSpaceHostDocument("<p>Hi</p>", { frameId: "frame-1", nonce: "n-1" });
     const relayScript = /<script>([\s\S]*?)<\/script>/.exec(hostDocument)?.[1] ?? "";
     const spaceLoadListeners: (() => void)[] = [];
     const spaceWindow = { postMessage: vi.fn() };
@@ -1366,6 +1358,31 @@ describe("SpaceFrame", () => {
     // The old document's hello can't take over the new mount.
     greet(frame().contentWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...first });
     expect(posted).not.toHaveBeenCalled();
+  });
+
+  it("does not reload its document when the space is renamed", () => {
+    const view = renderFrame();
+    const frame = view.frame();
+    const srcDocBefore = frame.getAttribute("srcdoc");
+
+    view.rerender(
+      <CapabilitiesProvider info="loading">
+        <MemoryRouter>
+          <SpaceFrame
+            app={{ ...APP, name: "Renamed board" }}
+            content={CONTENT}
+            onRevisionChanged={() => {}}
+          />
+        </MemoryRouter>
+      </CapabilitiesProvider>,
+    );
+
+    // Changing srcdoc reloads the document, and a reload counts as leaving the page.
+    expect(view.frame().getAttribute("srcdoc")).toBe(srcDocBefore);
+    expect(view.frame().getAttribute("title")).toBe("Space: Renamed board");
+    expect(
+      screen.queryByText("This space tried to leave its page, so Omnigent stopped it"),
+    ).toBeNull();
   });
 
   describe("Reply on a selection", () => {
