@@ -721,16 +721,24 @@ async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
     assert role["agent_id"] == agent_id and role["session_overrides"] == {}
     if legacy:
         store = SqlAlchemyProjectIdentityStore(db_uri)
+        identity_key = (
+            SqlProjectIdentity.workspace_id == current_workspace_id(),
+            SqlProjectIdentity.project_id == project_id,
+            SqlProjectIdentity.id == role["id"],
+        )
         with store._engine.begin() as connection:
             connection.execute(
                 sa.update(SqlProjectIdentity)
-                .where(
-                    SqlProjectIdentity.workspace_id == current_workspace_id(),
-                    SqlProjectIdentity.project_id == project_id,
-                    SqlProjectIdentity.id == role["id"],
-                )
+                .where(*identity_key)
                 .values(agent_id=None, session_overrides=json.dumps({"agent_id": agent_id}))
             )
+            stored_agent, overrides = connection.execute(
+                sa.select(SqlProjectIdentity.agent_id, SqlProjectIdentity.session_overrides).where(
+                    *identity_key
+                )
+            ).one()
+            assert stored_agent is None
+            assert json.loads(overrides) == {"agent_id": agent_id}
     project = app.state.factory.project(project_id)
     start = app.state.factory.identity_session_fields(project, role["id"], explicit=set())
     assert start.fields["agent_id"] == agent_id
