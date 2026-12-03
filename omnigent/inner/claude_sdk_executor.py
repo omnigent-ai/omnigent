@@ -107,6 +107,7 @@ from .executor import (
     ExecutorError,
     ExecutorEvent,
     ExecutorRuntimeConnection,
+    ExecutorUsage,
     LiveMcpHarnessNotRunning,
     LiveMcpReconnectRefused,
     LiveMcpServerStatus,
@@ -1174,15 +1175,34 @@ class _ClaudeClientState:
     # The current retry round: the model step (message id) it began in and the loop
     # time its backoff ends. Calls of that step, or denied before then, join it.
     safety_check_round_step: str | None = None
+    # The call that opened the round, to learn its step if the hook ran first.
+    safety_check_round_call: str | None = None
     safety_check_backoff_until: float = 0.0
-    # Tool calls of this query still awaiting a result: model step and ``_tool_call_key``.
-    safety_check_calls: dict[str, tuple[str | None, str]] = field(default_factory=dict)
+    # Model step (message id) of each tool call of this query still awaiting a result.
+    safety_check_calls: dict[str, str | None] = field(default_factory=dict)
     # Keys of calls denied because the safety check was unavailable.
     safety_check_denied_keys: set[str] = field(default_factory=set)
     # Calls already granted a retry; a repeat denial of one never joins a round.
     safety_check_retried_ids: set[str] = field(default_factory=set)
     # Why the query was stopped after the safety-check retries ran out.
     safety_check_failure: str | None = None
+
+
+def _safety_check_error(
+    failure: str,
+    usage: ExecutorUsage | None,
+    runtime_connection: ExecutorRuntimeConnection | None,
+) -> ExecutorError:
+    """The turn's error once safety-check retries ran out and its query was stopped."""
+    return ExecutorError(
+        message=failure,
+        usage=usage,
+        code=CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE,
+        title=CLAUDE_SAFETY_CHECK_UNAVAILABLE_TITLE,
+        remediation='Send another message, such as "continue", to retry the call.',
+        runtime_connection=runtime_connection,
+        preserve_session=True,
+    )
 
 
 def _tool_call_key(tool_name: str, tool_input: object) -> str:
@@ -3202,7 +3222,7 @@ class ClaudeSDKExecutor(Executor):
         )
 
     async def _prepare_managed_cli(
-        self, options: SdkOptions, relay_tools: list[ToolSpec] | None
+        self, options: SdkOptions, relay_tools: list[ToolSpec] | None, session_key: str
     ) -> tuple[_ManagedMcpRelay | None, str | None]:
         """Point a new CLI's managed relay entry at its own relay, or at nothing.
 
@@ -3216,11 +3236,12 @@ class ClaudeSDKExecutor(Executor):
         from omnigent.harnesses.claude_native.bridge import MANAGED_MCP_RELAY_ENV_NAMES
 
         relay = None
-        if relay_tools is not None and self._tool_executor is not None:
+        tool_executor = self._query_tool_executor(session_key, [options])
+        if relay_tools is not None and tool_executor is not None:
             consents = _RelayConsents()
             relay = _ManagedMcpRelay(
                 relay_tools,
-                self._consented_relay_executor(self._tool_executor, consents),
+                self._consented_relay_executor(tool_executor, consents),
                 asyncio.get_running_loop(),
             )
             options.env.update(relay.env)
@@ -3784,7 +3805,7 @@ class ClaudeSDKExecutor(Executor):
             state.safety_check_denied_keys.add(
                 _tool_call_key(tool_name, payload.get("tool_input"))
             )
-            step = state.safety_check_calls.get(tool_use_id or "", (None, ""))[0]
+            step = state.safety_check_calls.get(tool_use_id or "")
             loop = asyncio.get_running_loop()
             if tool_use_id not in state.safety_check_retried_ids and (
                 loop.time() < state.safety_check_backoff_until
@@ -3801,6 +3822,7 @@ class ClaudeSDKExecutor(Executor):
                 delay = min(policy.compute_backoff_delay(retry_index=attempt), max_delay)
                 state.safety_check_backoff_until = loop.time() + delay
                 state.safety_check_round_step = step
+                state.safety_check_round_call = tool_use_id
                 logger.warning(
                     "Auto-mode safety check unavailable for %s; retry %d/%d in %.1fs "
                     "(session %s): %s",
@@ -3830,10 +3852,44 @@ class ClaudeSDKExecutor(Executor):
                 state.safety_check_retried_ids.add(tool_use_id)
             return {"hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": True}}
 
+        async def refill_after_run(
+            payload: object, _tool_use_id: str | None, _context: object
+        ) -> _JsonObject:
+            # Post-tool hooks fire only for calls that ran, whatever their result.
+            if not isinstance(payload, dict):
+                return {}
+            state = self._clients.get(session_key)
+            if state is None or getattr(state.client, "options", options) is not options:
+                return {}
+            key = _tool_call_key(str(payload.get("tool_name") or ""), payload.get("tool_input"))
+            if key in state.safety_check_denied_keys:
+                # The check approved a call it could not judge before.
+                state.safety_check_denied_keys.discard(key)
+                state.safety_check_retries = 0
+            return {}
+
+        async def refuse_after_stop(
+            _payload: object, _tool_use_id: str | None, _context: object
+        ) -> _JsonObject:
+            # Stopping the query is asynchronous; no tool may start in the meantime.
+            state = self._clients.get(session_key)
+            if state is None or state.safety_check_failure is None:
+                return {}
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": state.safety_check_failure,
+                }
+            }
+
         hooks = dict(getattr(options, "hooks", None) or {})
         hooks.setdefault("PermissionDenied", []).append(
             hook_matcher(timeout=hook_timeout, hooks=[retry_unavailable_check])
         )
+        hooks.setdefault("PreToolUse", []).append(hook_matcher(hooks=[refuse_after_stop]))
+        for event in ("PostToolUse", "PostToolUseFailure"):
+            hooks.setdefault(event, []).append(hook_matcher(hooks=[refill_after_run]))
         options.hooks = hooks
 
     def _stop_query_for_safety_check(
@@ -3843,12 +3899,13 @@ class ClaudeSDKExecutor(Executor):
         if state.safety_check_failure is not None:
             return
         retries = self._retry_policy.max_retries
-        state.safety_check_failure = (
+        failure = (
             f"Claude Code's auto-mode safety check was still unavailable after {retries} "
             f"{'retry' if retries == 1 else 'retries'}, so {tool_name} did not run. "
             "The check is temporarily unavailable (for example, rate limited); "
             "read-only Omnigent tools need the same check."
         )
+        state.safety_check_failure = failure
         # Release sibling calls still waiting out a backoff.
         state.interrupt_requested.set()
 
@@ -3857,16 +3914,53 @@ class ClaudeSDKExecutor(Executor):
                 await asyncio.wait_for(
                     state.client.interrupt(), timeout=_INTERRUPT_TIMEOUT_SECONDS
                 )
-            except Exception as exc:  # noqa: BLE001 — the turn still ends with the explanation
+            except Exception as exc:  # noqa: BLE001 — fall back to closing the session
                 logger.warning(
                     "Claude SDK interrupt after safety-check retries failed for session %s: %s",
                     session_key,
                     exc,
                 )
+                if state.safety_check_failure is not failure:
+                    # The stopped query already ended and a new one started.
+                    return
+                # As in ``interrupt_session``: a query that may still run is dropped,
+                # and the next turn replays history in a fresh client.
+                try:
+                    await self.close_session(session_key, expected_client=state.client)
+                except Exception as close_exc:  # noqa: BLE001 — best-effort cleanup
+                    logger.warning(
+                        "Claude SDK close after safety-check retries failed for session %s: %s",
+                        session_key,
+                        close_exc,
+                    )
 
         task = asyncio.get_running_loop().create_task(interrupt())
         self._cancel_close_tasks.add(task)
         task.add_done_callback(self._cancel_close_tasks.discard)
+
+    def _query_tool_executor(
+        self, session_key: str, built_options: list[SdkOptions]
+    ) -> ToolExecutor | None:
+        """The tool executor for the CLI built with ``built_options[0]``, guarded.
+
+        Stopping a query after the safety-check retries run out is asynchronous, so a
+        call the CLI starts in the meantime, or after its session was closed, must
+        not run.
+        """
+        tool_executor = self._tool_executor
+        if tool_executor is None:
+            return None
+
+        async def run_tool(name: str, arguments: ToolArgs) -> ToolResult:
+            options = built_options[0]
+            state = self._clients.get(session_key)
+            if state is None or getattr(state.client, "options", options) is not options:
+                return {"error": "This Claude Code session has ended.", "blocked": True}
+            if state.safety_check_failure is not None:
+                return {"error": state.safety_check_failure, "blocked": True}
+            return await tool_executor(name, arguments)
+
+        return run_tool
 
     def _install_subagent_router_hook(
         self,
@@ -4376,6 +4470,8 @@ class ClaudeSDKExecutor(Executor):
         # ``McpServerConfig`` union is opaque to us — we pass through
         # whatever ``create_sdk_mcp_server`` returns.
         mcp_servers: dict[str, Any] = {}  # type: ignore[explicit-any]
+        # Filled once the options exist; the tool guard reads it.
+        built_options: list[SdkOptions] = []
         # Tools a new client's CLI reaches through the managed relay entry instead.
         managed_relay_tools: list[ToolSpec] | None = None
         omnigent_tools_reachable = bool(tools)
@@ -4392,7 +4488,9 @@ class ClaudeSDKExecutor(Executor):
             mcp_servers[_OMNIGENT_MCP_SERVER_NAME] = sdk.create_sdk_mcp_server(
                 name=_OMNIGENT_MCP_SERVER_NAME,
                 version="1.0.0",
-                tools=_build_mcp_tools(tools, self._tool_executor),
+                tools=_build_mcp_tools(
+                    tools, self._query_tool_executor(session_key, built_options)
+                ),
             )
         if omnigent_tools_reachable:
             system_prompt = _augment_system_prompt_for_omnigent_mcp_tools(
@@ -4606,6 +4704,7 @@ class ClaudeSDKExecutor(Executor):
             # (their default is "omitted").
             options_kwargs["thinking"] = {"type": "adaptive", "display": "summarized"}
         options = sdk.ClaudeAgentOptions(**options_kwargs)
+        built_options.append(options)
         if self._cli_path:
             options.cli_path = self._cli_path
         if model:
@@ -4707,7 +4806,7 @@ class ClaudeSDKExecutor(Executor):
         # Freeze the full turn environment before a new contained CLI starts.
         if (managed_mcp or brokered) and session_key not in self._clients:
             mcp_relay, cli_launcher = await self._prepare_managed_cli(
-                options, managed_relay_tools if managed_mcp else None
+                options, managed_relay_tools if managed_mcp else None, session_key
             )
         try:
             client_state = await self._get_or_create_client_state(
@@ -4782,6 +4881,7 @@ class ClaudeSDKExecutor(Executor):
             client_state.interrupt_requested.clear()
             client_state.safety_check_retries = 0
             client_state.safety_check_round_step = None
+            client_state.safety_check_round_call = None
             client_state.safety_check_backoff_until = 0.0
             client_state.safety_check_calls.clear()
             client_state.safety_check_denied_keys.clear()
@@ -4932,10 +5032,9 @@ class ClaudeSDKExecutor(Executor):
                             for block in assistant_msg.content:
                                 if isinstance(block, sdk.ToolUseBlock):
                                     tool_use = cast(_ToolUseBlockObj, block)
-                                    client_state.safety_check_calls[tool_use.id] = (
-                                        step_id,
-                                        _tool_call_key(tool_use.name, tool_use.input),
-                                    )
+                                    client_state.safety_check_calls[tool_use.id] = step_id
+                                    if tool_use.id == client_state.safety_check_round_call:
+                                        client_state.safety_check_round_step = step_id
                         # Capture the concrete model the SDK used (the resolved
                         # config ``model`` is None when the spec pins none).
                         _am_model = concrete_reported_model(getattr(assistant_msg, "model", None))
@@ -5030,26 +5129,10 @@ class ClaudeSDKExecutor(Executor):
                                         result_block.tool_use_id,
                                         ("unknown", time.monotonic()),
                                     )
-                                    tracked_call = (
+                                    if client_state is not None:
                                         client_state.safety_check_calls.pop(
                                             result_block.tool_use_id, None
                                         )
-                                        if client_state is not None
-                                        else None
-                                    )
-                                    if (
-                                        client_state is not None
-                                        and tracked_call is not None
-                                        and not result_block.is_error
-                                        and tracked_call[1]
-                                        in client_state.safety_check_denied_keys
-                                    ):
-                                        # The check approved a call it could not judge
-                                        # before; a later outage gets a fresh budget.
-                                        client_state.safety_check_denied_keys.discard(
-                                            tracked_call[1]
-                                        )
-                                        client_state.safety_check_retries = 0
                                     duration_ms = (time.monotonic() - start) * 1000
                                     classification = classify_tool_result(
                                         result_block.content,
@@ -5248,6 +5331,21 @@ class ClaudeSDKExecutor(Executor):
             raise
         except Exception as exc:  # noqa: BLE001 — top-level executor error boundary; records crash and surfaces to caller
             self._pending_framework_context.pop(session_key, None)
+            if (
+                client_state is not None
+                and client_state.safety_check_failure is not None
+                and self._clients.get(session_key) is not client_state
+            ):
+                # The stream broke because the stopped query's session was closed.
+                logger.warning("Claude SDK stream ended after a safety-check stop: %s", exc)
+                yield _safety_check_error(
+                    client_state.safety_check_failure,
+                    turn_usage
+                    if turn_usage is not None
+                    else _usage_from_observed_call(last_call_usage, observed_model or model),
+                    runtime_connection,
+                )
+                return
             if client_state is not None and self._clients.get(session_key) is client_state:
                 self._crashed_sessions[session_key] = str(exc)
             await self._close_live_client(session_key, expected_client=client)
@@ -5317,14 +5415,8 @@ class ClaudeSDKExecutor(Executor):
         ):
             if compaction_occurred:
                 self._evict_client_on_cancel(session_key, expected_client=client)
-            yield ExecutorError(
-                message=client_state.safety_check_failure,
-                usage=turn_usage,
-                code=CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE,
-                title=CLAUDE_SAFETY_CHECK_UNAVAILABLE_TITLE,
-                remediation='Send another message, such as "continue", to retry the call.',
-                runtime_connection=runtime_connection,
-                preserve_session=True,
+            yield _safety_check_error(
+                client_state.safety_check_failure, turn_usage, runtime_connection
             )
             return
 
