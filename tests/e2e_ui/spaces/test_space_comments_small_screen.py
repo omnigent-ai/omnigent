@@ -57,23 +57,38 @@ def spaces_server(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> 
         yield base_url
 
 
+def _where_was_i_ids(base: str) -> set[str]:
+    items = httpx.get(f"{base}/v1/spaces", timeout=10.0).json().get("items", [])
+    return {s["id"] for s in items if s.get("name") == "Where was I?"}
+
+
 def _create_where_was_i(page: Page, base: str) -> str:
-    """Make the space from its template, as a viewer would, and return its ID."""
+    """Make the space from its template, as a viewer would, and return its new ID.
+
+    The server is shared by the module's tests, so only a space that did not exist before counts.
+    """
+    existing = _where_was_i_ids(base)
     page.goto(f"{base}/space")
     page.get_by_test_id("new-space-button").click()
     page.get_by_role("button", name="Where was I?").click()
     page.get_by_role("button", name="Use template").click()
 
-    def space_id() -> str | None:
-        items = httpx.get(f"{base}/v1/spaces", timeout=10.0).json().get("items", [])
-        return next((s["id"] for s in items if s.get("name") == "Where was I?"), None)
+    def new_space_id() -> str | None:
+        fresh = _where_was_i_ids(base) - existing
+        return next(iter(fresh), None)
 
-    poll_until(lambda: space_id() is not None, timeout_s=30.0)
-    return str(space_id())
+    poll_until(lambda: new_space_id() is not None, timeout_s=30.0)
+    return str(new_space_id())
+
+
+def _published(base: str, space_id: str) -> bool:
+    items = httpx.get(f"{base}/v1/spaces", timeout=10.0).json().get("items", [])
+    return any(s["id"] == space_id and s.get("published_revision") for s in items)
 
 
 def _open_space(page: Page, base: str) -> Locator:
     space_id = _create_where_was_i(page, base)
+    poll_until(lambda: _published(base, space_id), timeout_s=60.0)
     page.goto(f"{base}/space/{space_id}")
     frame = page.locator(_FRAME)
     expect(frame).to_be_visible(timeout=_UI_MS)
