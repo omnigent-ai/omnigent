@@ -47,8 +47,10 @@ describe("askShell", () => {
     controller.abort();
     await expect(first).rejects.toMatchObject({ name: "AbortError" });
     expect(shell.cancelWorkspaceRequest).toHaveBeenCalledWith({ requestId });
-    // The late answer changes nothing.
+    // The late answer changes nothing: no second cancel, and the read stays given up.
     shell.finish(await answered());
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    expect(shell.cancelWorkspaceRequest).toHaveBeenCalledTimes(1);
 
     const second = askShell(REQUEST, new AbortController().signal);
     await vi.waitFor(() => expect(shell.workspaceRequest).toHaveBeenCalledTimes(2));
@@ -57,6 +59,28 @@ describe("askShell", () => {
     const secondId = shell.workspaceRequest.mock.lastCall![0].requestId;
     expect(secondId).toBeDefined();
     expect(secondId).not.toBe(requestId);
+  });
+
+  it("asks nothing when the page gave up before the request, or while the shell's features load", async () => {
+    const shell = holdingShell(["cancel_requests"]);
+    const before = new AbortController();
+    before.abort();
+    await expect(askShell(REQUEST, before.signal)).rejects.toMatchObject({ name: "AbortError" });
+
+    const loading = new AbortController();
+    const pending = askShell(REQUEST, loading.signal);
+    loading.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(shell.workspaceRequest).not.toHaveBeenCalled();
+    expect(shell.cancelWorkspaceRequest).not.toHaveBeenCalled();
+  });
+
+  it("sends a request without a signal as it is, with no ID to cancel it by", async () => {
+    const shell = holdingShell(["cancel_requests"]);
+    const answer = askShell(REQUEST, undefined);
+    await vi.waitFor(() => expect(shell.workspaceRequest).toHaveBeenCalledWith(REQUEST));
+    shell.finish(await answered());
+    await expect(answer).resolves.toMatchObject({ ok: true, route: "workspace-helper" });
   });
 
   it.each([

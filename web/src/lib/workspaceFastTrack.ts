@@ -20,36 +20,28 @@ const CANCEL_REQUESTS_CAPABILITY = "cancel_requests";
 /** A shell capability: it reports a session's branch, push target and remotes. */
 const REPOSITORY_CONTEXT_CAPABILITY = "repository_context";
 
-interface ShellFastTrack {
-  supported: boolean;
-  capabilities: readonly string[];
-}
+let shellFastTrack: Promise<readonly string[]> | null = null;
 
-let shellFastTrack: Promise<ShellFastTrack> | null = null;
-
-function shellFastTrackFeatures(): Promise<ShellFastTrack> {
-  if (!hasWorkspaceFastTrackBridge()) {
-    return Promise.resolve({ supported: false, capabilities: [] });
-  }
+/** What this shell's fast track can do; nothing where it has none. */
+function shellFastTrackCapabilities(): Promise<readonly string[]> {
+  if (!hasWorkspaceFastTrackBridge()) return Promise.resolve([]);
   shellFastTrack ??= getDesktopFeatures().then((features) => {
-    const supported = features?.workspaceFastTrack === true;
     const listed = features?.workspaceFastTrackCapabilities;
     // The first fast-track shells list no capabilities.
-    const capabilities = supported && Array.isArray(listed) ? listed : [];
-    return { supported, capabilities };
+    return features?.workspaceFastTrack === true && Array.isArray(listed) ? listed : [];
   });
   return shellFastTrack;
 }
 
 /** Whether this shell reports a session's repository context; older shells and Intel Macs don't. */
 export async function shellServesRepositoryContext(): Promise<boolean> {
-  return (await shellFastTrackFeatures()).capabilities.includes(REPOSITORY_CONTEXT_CAPABILITY);
+  return (await shellFastTrackCapabilities()).includes(REPOSITORY_CONTEXT_CAPABILITY);
 }
 
 /** Whether this shell cancels requests by ID: it lists the capability and has the method. */
 async function shellCancelsRequests(): Promise<boolean> {
   if (!hasCancelWorkspaceRequestBridge()) return false;
-  return (await shellFastTrackFeatures()).capabilities.includes(CANCEL_REQUESTS_CAPABILITY);
+  return (await shellFastTrackCapabilities()).includes(CANCEL_REQUESTS_CAPABILITY);
 }
 
 function abortError(signal: AbortSignal): unknown {
