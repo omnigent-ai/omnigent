@@ -54,6 +54,7 @@ from omnigent.factory.assignees import (
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
+    retired_identities,
     reviewer_identity,
 )
 from omnigent.factory.project_settings import factory_settings
@@ -92,7 +93,7 @@ COMMENT_MAX_CHARS = 2_000
 LABELS_MAX = 20
 LABEL_KEY_MAX_CHARS = 64
 LABEL_VALUE_MAX_CHARS = 256
-INVOLVEMENT_MAX_CHARS = 500
+INVOLVEMENT_MAX_CHARS = 400
 #: Longest ticket summary a comment for the human leaves on the card.
 LATEST_UPDATE_MAX_CHARS = 300
 AUDIENCES = ("human", "agents")
@@ -1079,10 +1080,31 @@ def _completion(
         before, page = events[-1].position, COMPLETION_PAGE
 
 
+def _view_roles(project: Project, names: dict[str, str]) -> Roles:
+    return Roles(names, frozenset(retired_identities(factory_settings(project.config))))
+
+
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
     """A ticket, with its open ask and when it finished (see :func:`completed_at`)."""
     require_level(caller, LEVEL_READ)
-    return _with_ask(factory, caller, _found(factory, caller, ticket_id))
+    ticket, names, latest = factory.tickets.get_ticket_with_context(caller.project.id, ticket_id)
+    if ticket is None:
+        raise _ticket_not_found()
+    ask = (
+        open_ask(
+            ticket.labels,
+            latest,
+            requested_by=ticket.requested_by,
+            owner=caller.project.user_id,
+        )
+        if needs_human(ticket.labels) is not None
+        else None
+    )
+    return {
+        **ticket_view(ticket, _view_roles(caller.project, names)),
+        "ask": ask.view() if ask is not None else None,
+        "completed_at": completed_at(factory, ticket, _stages(caller.project)),
+    }
 
 
 def list_tickets(
@@ -1110,10 +1132,10 @@ def list_tickets(
             factory, caller, completed_since, stage_id=stage_id, after=after, limit=limit
         )
     with _store_errors():
-        page = factory.tickets.list_tickets(
+        page, names = factory.tickets.list_tickets_with_roles(
             caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
         )
-    roles = _roles_for(factory, caller.project, [ticket.labels for ticket in page.items])
+    roles = _view_roles(caller.project, names)
     return {
         "data": [ticket_view(ticket, roles) for ticket in page.items],
         "next_cursor": page.next_cursor,

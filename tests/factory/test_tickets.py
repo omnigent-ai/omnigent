@@ -1256,3 +1256,54 @@ def test_redaction_preserves_the_recipient_at_the_question_length_limit(
     assert updated["ask"]["responders"] == [PEER]
     assert "token=x" not in _stored(factory, project, updated["id"])
     assert "token=[REDACTED]" in updated["ask"]["question"]
+
+
+def test_involvement_reserves_cipher_budget_but_keeps_legacy_values_readable(
+    factory: FactoryRuntime,
+    project: Project,
+) -> None:
+    ticket = _file(factory, project)
+    session_id = uuid.uuid4().hex
+    caller = _as(project)
+    tickets.link_session(factory, caller, ticket, session_id, involvement="x" * 400)
+    with pytest.raises(OmnigentError) as caught:
+        tickets.link_session(factory, caller, ticket, session_id, involvement="x" * 401)
+    assert caught.value.code == ErrorCode.INVALID_INPUT
+    factory.tickets.link_session(project.id, ticket, session_id, involvement="x" * 500)
+    assert tickets.list_sessions(factory, caller, ticket)["data"][0]["involvement"] == "x" * 500
+
+
+def test_ticket_views_batch_fields_role_names_and_latest_ask(
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    role = factory.identities.create_identity(project.id, name="Builder", actor_user_id=OWNER)
+    caller = _as(project)
+    filed = tickets.create_ticket(
+        factory,
+        caller,
+        title="Assigned",
+        labels=[
+            {"key": "assignee", "value": role.name},
+            {"key": "needs-human", "value": "Proceed?"},
+        ],
+    )
+    for read in (
+        lambda: tickets.get_ticket(factory, caller, filed["id"]),
+        lambda: tickets.list_tickets(factory, caller),
+    ):
+        cipher.calls.clear()
+        result = read()
+        view = result["data"][0] if "data" in result else result
+        assert any(label["value"] == "Builder" for label in view["labels"])
+        assert [(operation, workspace) for operation, workspace, _count in cipher.calls] == [
+            ("decrypt", 0)
+        ]
+        if "ask" in view:
+            assert view["ask"] is not None

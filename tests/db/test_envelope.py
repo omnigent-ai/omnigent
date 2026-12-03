@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import string
 from collections.abc import Iterator
@@ -472,3 +473,123 @@ def test_single_value_cipher_fallback_preserves_damage_slots(
     else:
         with pytest.raises(EnvelopeCipherUnavailableError):
             envelope.open_json_envelope_page(workspace, stored, **bounds)
+
+
+class _OverheadCipher:
+    def encrypt(self, plaintext: bytes) -> tuple[dict[str, str], bytes]:
+        # Empty metadata and the envelope header use six bytes of the budget.
+        return {}, b"x" * (envelope.ENVELOPE_CIPHER_OVERHEAD_MAX - 6) + plaintext
+
+    def decrypt(self, metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        assert metadata == {}
+        return ciphertext[envelope.ENVELOPE_CIPHER_OVERHEAD_MAX - 6 :]
+
+
+@pytest.mark.parametrize(
+    "table_name,column_name",
+    [
+        ("project_tickets", "title"),
+        ("project_tickets", "description"),
+        ("project_tickets", "tags"),
+        ("project_tickets", "latest_update"),
+        ("project_ticket_events", "payload"),
+        ("project_ticket_sessions", "involvement"),
+        ("project_identities", "name"),
+        ("project_identities", "instructions"),
+        ("beta_factory_docs", "payload"),
+        ("beta_factory_events", "payload"),
+        ("beta_factory_queue", "payload"),
+    ],
+)
+def test_factory_column_capacity_includes_cipher_overhead(
+    table_name: str,
+    column_name: str,
+) -> None:
+    from omnigent.db import beta_factory_models, db_models
+    from omnigent.factory import identity_store, tickets
+
+    models = [
+        db_models.SqlProjectTicket,
+        db_models.SqlProjectTicketEvent,
+        db_models.SqlProjectTicketSession,
+        db_models.SqlProjectIdentity,
+        beta_factory_models.SqlBetaFactoryDoc,
+        beta_factory_models.SqlBetaFactoryEvent,
+        beta_factory_models.SqlBetaFactoryQueue,
+    ]
+    rng = random.Random(1)
+
+    def text(length: int) -> str:
+        return "".join(chr(rng.randrange(0x10000, 0x110000)) for _ in range(length))
+
+    values = {
+        ("project_tickets", "title"): text(tickets.TITLE_MAX_CHARS),
+        ("project_tickets", "description"): text(tickets.DESCRIPTION_MAX_CHARS),
+        # Label collections are byte-bounded: all 20 labels at their character limits
+        # do not fit even without encryption. Cover one maximal label here.
+        ("project_tickets", "tags"): [
+            {
+                "key": text(tickets.LABEL_KEY_MAX_CHARS),
+                "value": text(tickets.LABEL_VALUE_MAX_CHARS),
+            }
+        ],
+        ("project_tickets", "latest_update"): text(tickets.LATEST_UPDATE_MAX_CHARS),
+        ("project_ticket_events", "payload"): {"text": text(tickets.COMMENT_MAX_CHARS)},
+        ("project_ticket_sessions", "involvement"): text(tickets.INVOLVEMENT_MAX_CHARS),
+        ("project_identities", "name"): text(identity_store.IDENTITY_NAME_MAX_CHARS),
+        ("project_identities", "instructions"): text(
+            identity_store.IDENTITY_INSTRUCTIONS_MAX_BYTES // 4
+        ),
+    }
+    columns = {
+        (model.__tablename__, col.name): col.type
+        for model in models
+        for col in model.__table__.columns
+        if isinstance(col.type, EnvelopedJSON | EnvelopedText)
+    }
+    for key, column in columns.items():
+        if key[0].startswith("beta_factory_"):
+            # Arbitrary versioned beta documents have a stored-byte cap, not a char cap.
+            budget = column.max_stored_bytes - envelope.ENVELOPE_CIPHER_OVERHEAD_MAX - 32
+            values[key] = {"v": 1, "text": text(budget // 4)}
+    assert columns.keys() == values.keys(), "every Factory envelope column needs a capacity case"
+    column, value = columns[table_name, column_name], values[table_name, column_name]
+    assert column.domain == envelope.FACTORY_ENVELOPE_DOMAIN
+    set_envelope_cipher(_OverheadCipher(), domain=envelope.FACTORY_ENVELOPE_DOMAIN)
+    stored = column.process_bind_param(value, sqlite.dialect())
+    assert stored is not None and len(stored) <= column.max_stored_bytes
+    raw = (
+        value
+        if isinstance(column, EnvelopedText)
+        else json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    )
+    assert len(stored) == len(encode(raw)) + envelope.ENVELOPE_CIPHER_OVERHEAD_MAX
+    assert column.process_result_value(stored, sqlite.dialect()) == value
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("operation", ["encrypt", "decrypt"])
+def test_cipher_workspace_errors_are_never_reclassified(
+    monkeypatch: pytest.MonkeyPatch,
+    batched: bool,
+    operation: str,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id
+
+    cipher = _BatchCipher() if batched else _XorCipher()
+    set_envelope_cipher(cipher)
+    workspace = current_workspace_id()
+    bounds = {"max_stored_bytes": 1024, "domain": "default"}
+    stored = envelope.seal_envelopes(workspace, ["value"], **bounds)
+    failure = envelope.EnvelopeWorkspaceError("wrong workspace")
+
+    def mismatch(*_args):
+        raise failure
+
+    monkeypatch.setattr(cipher, operation + ("_many" if batched else ""), mismatch)
+    with pytest.raises(envelope.EnvelopeWorkspaceError) as caught:
+        if operation == "encrypt":
+            envelope.seal_envelopes(workspace, ["value"], **bounds)
+        else:
+            envelope.open_envelopes(workspace, stored, **bounds)
+    assert caught.value is failure
