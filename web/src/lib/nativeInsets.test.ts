@@ -50,17 +50,27 @@ describe("initNativeInsets", () => {
     expect(safeAreaVars()).toEqual(["", "", "", ""]);
   });
 
-  it("stops both subscriptions on unsubscribe", () => {
+  it("stops both subscriptions and clears the variables on cleanup", () => {
     const stopBars = vi.fn();
     const stopSafeArea = vi.fn();
     vi.stubGlobal("omnigentNative", {
       kind: "ios",
-      onNativeInsets: () => stopBars,
-      onSafeAreaInsets: () => stopSafeArea,
+      onNativeInsets: (callback: (insets: NativeInsets) => void) => {
+        callback({ topBar: 44, bottomBar: 60 });
+        return stopBars;
+      },
+      onSafeAreaInsets: (callback: (insets: NativeSafeAreaInsets) => void) => {
+        callback({ top: 50, right: 0, bottom: 34, left: 0 });
+        return stopSafeArea;
+      },
     });
 
     initNativeInsets()();
     expect(stopBars).toHaveBeenCalledOnce();
     expect(stopSafeArea).toHaveBeenCalledOnce();
+    const style = document.documentElement.style;
+    expect(style.getPropertyValue("--omnigent-native-top-bar")).toBe("");
+    expect(style.getPropertyValue("--omnigent-native-bottom-bar")).toBe("");
+    expect(safeAreaVars()).toEqual(["", "", "", ""]);
   });
 });

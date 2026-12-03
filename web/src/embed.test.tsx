@@ -278,19 +278,16 @@ describe("iOS shell safe area", () => {
       },
     });
     const style = document.documentElement.style;
-    try {
-      const { unmount } = render(
-        <MemoryRouter>
-          <OmnigentApp fetcher={fetcher} />
-        </MemoryRouter>,
-      );
-      expect(style.getPropertyValue("--omnigent-ios-safe-area-top")).toBe("50px");
-      expect(style.getPropertyValue("--omnigent-ios-safe-area-bottom")).toBe("34px");
-      unmount();
-      expect(unsubscribe).toHaveBeenCalledOnce();
-    } finally {
-      document.documentElement.removeAttribute("style");
-    }
+    const { unmount } = render(
+      <MemoryRouter>
+        <OmnigentApp fetcher={fetcher} />
+      </MemoryRouter>,
+    );
+    expect(style.getPropertyValue("--omnigent-ios-safe-area-top")).toBe("50px");
+    expect(style.getPropertyValue("--omnigent-ios-safe-area-bottom")).toBe("34px");
+    unmount();
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(style.getPropertyValue("--omnigent-ios-safe-area-top")).toBe("");
   });
 });
 

@@ -16,9 +16,11 @@
 
 import { onNativeInsets, onNativeSafeAreaInsets } from "@/lib/nativeBridge";
 
+const SAFE_AREA_SIDES = ["top", "right", "bottom", "left"] as const;
+
 /**
  * Start mirroring native bar footprints into the inset CSS variables. Call once
- * at app startup. Returns an unsubscribe (a no-op outside the iOS shell).
+ * at app startup. Returns a cleanup that unsubscribes and clears the variables.
  */
 export function initNativeInsets(): () => void {
   const root = document.documentElement.style;
@@ -27,12 +29,15 @@ export function initNativeInsets(): () => void {
     root.setProperty("--omnigent-native-bottom-bar", `${bottomBar}px`);
   });
   const stopSafeArea = onNativeSafeAreaInsets((insets) => {
-    for (const side of ["top", "right", "bottom", "left"] as const) {
+    for (const side of SAFE_AREA_SIDES) {
       root.setProperty(`--omnigent-ios-safe-area-${side}`, `${insets[side]}px`);
     }
   });
   return () => {
     stopBars();
     stopSafeArea();
+    root.removeProperty("--omnigent-native-top-bar");
+    root.removeProperty("--omnigent-native-bottom-bar");
+    for (const side of SAFE_AREA_SIDES) root.removeProperty(`--omnigent-ios-safe-area-${side}`);
   };
 }
