@@ -27,6 +27,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
+from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopeDecodeError, get_envelope_cipher
+from omnigent.db.envelope_rows import record_unreadable_row
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import redaction
@@ -54,6 +57,7 @@ from omnigent.factory.assignees import (
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
+    retired_identities,
     reviewer_identity,
 )
 from omnigent.factory.project_settings import factory_settings
@@ -1079,10 +1083,51 @@ def _completion(
         before, page = events[-1].position, COMPLETION_PAGE
 
 
+def _view_roles(
+    project: Project,
+    names: dict[str, str | EnvelopeDecodeError],
+    label_lists: Sequence[Sequence[Mapping[str, Any]]],
+) -> Roles:
+    if not any(names_a_role(labels) for labels in label_lists):
+        return Roles()
+    decoded: dict[str, str] = {}
+    for identity_id, name in names.items():
+        if isinstance(name, EnvelopeDecodeError):
+            record_unreadable_row(
+                SqlProjectIdentity, (current_workspace_id(), project.id, identity_id)
+            )
+            raise name
+        decoded[identity_id] = name
+    return Roles(decoded, frozenset(retired_identities(factory_settings(project.config))))
+
+
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
     """A ticket, with its open ask and when it finished (see :func:`completed_at`)."""
     require_level(caller, LEVEL_READ)
-    return _with_ask(factory, caller, _found(factory, caller, ticket_id))
+    if get_envelope_cipher(domain=FACTORY_ENVELOPE_DOMAIN) is None:
+        return _with_ask(factory, caller, _found(factory, caller, ticket_id))
+    ticket, names, latest = factory.tickets.get_ticket_with_context(caller.project.id, ticket_id)
+    if ticket is None:
+        raise _ticket_not_found()
+    if isinstance(latest, EnvelopeDecodeError):
+        if needs_human(ticket.labels) is not None:
+            raise latest
+        latest = None
+    ask = (
+        open_ask(
+            ticket.labels,
+            latest,
+            requested_by=ticket.requested_by,
+            owner=caller.project.user_id,
+        )
+        if needs_human(ticket.labels) is not None
+        else None
+    )
+    return {
+        **ticket_view(ticket, _view_roles(caller.project, names, [ticket.labels])),
+        "ask": ask.view() if ask is not None else None,
+        "completed_at": completed_at(factory, ticket, _stages(caller.project)),
+    }
 
 
 def list_tickets(
@@ -1110,10 +1155,16 @@ def list_tickets(
             factory, caller, completed_since, stage_id=stage_id, after=after, limit=limit
         )
     with _store_errors():
-        page = factory.tickets.list_tickets(
-            caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
-        )
-    roles = _roles_for(factory, caller.project, [ticket.labels for ticket in page.items])
+        if get_envelope_cipher(domain=FACTORY_ENVELOPE_DOMAIN) is None:
+            page = factory.tickets.list_tickets(
+                caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
+            )
+            roles = _roles_for(factory, caller.project, [ticket.labels for ticket in page.items])
+        else:
+            page, names = factory.tickets.list_tickets_with_roles(
+                caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
+            )
+            roles = _view_roles(caller.project, names, [ticket.labels for ticket in page.items])
     return {
         "data": [ticket_view(ticket, roles) for ticket in page.items],
         "next_cursor": page.next_cursor,

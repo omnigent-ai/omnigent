@@ -26,6 +26,15 @@ _logger = logging.getLogger(__name__)
 UNREADABLE_ROWS: Counter[str] = Counter()
 
 
+def record_unreadable_row(model: type[Any], identity: tuple[Any, ...] | None) -> None:
+    """Record a blocking row decode failure without exposing stored content."""
+    mapper = inspect(model)
+    assert mapper is not None
+    table = mapper.local_table.name
+    UNREADABLE_ROWS[table] += 1
+    _logger.error("Unreadable stored content in %s at %s", table, identity)
+
+
 def _columns(model: type[Any]) -> list[Any]:
     return [
         prop
@@ -44,6 +53,16 @@ def envelope_row_query(statement: Any, model: type[Any]) -> Any:
 
 def open_envelope_rows(results: Sequence[Any], model: type[_Row]) -> list[_Row]:
     """Open one result page per domain and reject wrong-workspace or damaged rows."""
+    rows, _ = open_envelope_rows_with_values(results, model, [])
+    return rows
+
+
+def open_envelope_rows_with_values(
+    results: Sequence[Any],
+    model: type[_Row],
+    extra_values: Sequence[tuple[bytes | memoryview, EnvelopedJSON | EnvelopedText]],
+) -> tuple[list[_Row], list[Any | EnvelopeDecodeError]]:
+    """Open rows and related view values in one call; retain extra damage slots."""
     workspace = current_workspace_id()
     columns = _columns(model)
     targets: list[tuple[Any, str]] = []
@@ -60,17 +79,13 @@ def open_envelope_rows(results: Sequence[Any], model: type[_Row]) -> list[_Row]:
             else:
                 targets.append((row, prop.key))
                 values.append((stored, prop.columns[0].type))
-    decoded = open_envelope_values(workspace, values)
-    for (row, name), value in zip(targets, decoded, strict=True):
+    decoded = open_envelope_values(workspace, [*values, *extra_values])
+    for (row, name), value in zip(targets, decoded[: len(values)], strict=True):
         if isinstance(value, EnvelopeDecodeError):
-            mapper = inspect(model)
-            assert mapper is not None
-            table = mapper.local_table.name
-            UNREADABLE_ROWS[table] += 1
-            _logger.error("Unreadable stored content in %s at %s", table, inspect(row).identity)
+            record_unreadable_row(model, inspect(row).identity)
             raise value
         set_committed_value(row, name, value)
-    return rows
+    return rows, decoded[len(values) :]
 
 
 def select_envelope_rows(session: Session, statement: Any, model: type[_Row]) -> list[_Row]:

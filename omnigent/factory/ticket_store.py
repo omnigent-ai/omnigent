@@ -10,28 +10,38 @@ what an event means); those belong to the Factory module.
 from __future__ import annotations
 
 import heapq
+import logging
 import re
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar, cast
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import LargeBinary, delete, func, select, type_coerce, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session, defer
+from sqlalchemy.orm.attributes import set_committed_value
 
 from omnigent.db.db_models import (
     SqlProject,
+    SqlProjectIdentity,
     SqlProjectTicket,
     SqlProjectTicketEvent,
     SqlProjectTicketSession,
     current_workspace_id,
 )
-from omnigent.db.envelope import EnvelopeSizeError
+from omnigent.db.envelope import (
+    EnvelopeDecodeError,
+    EnvelopedJSON,
+    EnvelopedText,
+    EnvelopeSizeError,
+)
 from omnigent.db.envelope_rows import (
+    envelope_row_query,
     flush_envelope_rows,
     get_envelope_row,
+    open_envelope_rows_with_values,
     select_envelope_rows,
 )
 from omnigent.db.keyset import keyset_after
@@ -97,6 +107,7 @@ DELETE_BATCH = 200
 
 _ItemT = TypeVar("_ItemT")
 _T = TypeVar("_T")
+_logger = logging.getLogger(__name__)
 
 
 class TicketStoreError(ValueError):
@@ -492,6 +503,92 @@ class SqlAlchemyProjectTicketStore:
             )
             return {ticket_id: position - 1 for ticket_id, position in rows}
 
+    def get_ticket_with_context(
+        self,
+        project_id: str,
+        ticket_id: str,
+    ) -> tuple[
+        Ticket | None,
+        dict[str, str | EnvelopeDecodeError],
+        TicketEvent | EnvelopeDecodeError | None,
+    ]:
+        """Read a ticket, role names and its latest ask through one cipher batch."""
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return None, {}, None
+        query = select(SqlProjectTicket).where(
+            SqlProjectTicket.workspace_id == key[0],
+            SqlProjectTicket.project_id == key[1],
+            SqlProjectTicket.id == key[2],
+        )
+        with self._session("select_ticket_view") as session:
+            rows, names, latest = self._open_project_page(session, query, key[1], ask_key=key)
+            return (_ticket(rows[0]) if rows else None), names, latest
+
+    def _open_project_page(
+        self,
+        session: Session,
+        query: Any,
+        project_id: str,
+        *,
+        ask_key: tuple[int, str, str] | None = None,
+    ) -> tuple[
+        list[SqlProjectTicket],
+        dict[str, str | EnvelopeDecodeError],
+        TicketEvent | EnvelopeDecodeError | None,
+    ]:
+        from omnigent.factory.identity_store import IDENTITY_MAX_COUNT
+
+        raw = list(session.execute(envelope_row_query(query, SqlProjectTicket)))
+        if not raw:
+            return [], {}, None
+        identity = SqlProjectIdentity
+        names = list(
+            session.execute(
+                select(identity.id, type_coerce(identity.name, LargeBinary))
+                .where(
+                    identity.workspace_id == current_workspace_id(),
+                    identity.project_id == project_id,
+                )
+                .order_by(identity.id)
+                .limit(IDENTITY_MAX_COUNT + 1)
+            )
+        )
+        name_type = identity.__table__.c.name.type
+        payload_type = SqlProjectTicketEvent.__table__.c.payload.type
+        assert isinstance(name_type, EnvelopedText) and isinstance(payload_type, EnvelopedJSON)
+        extras: list[tuple[bytes | memoryview, EnvelopedJSON | EnvelopedText]] = [
+            (row[1], name_type) for row in names
+        ]
+        ask_rows = (
+            list(
+                session.execute(
+                    envelope_row_query(
+                        _latest_event_query(ask_key, "ask"),
+                        SqlProjectTicketEvent,
+                    )
+                )
+            )
+            if ask_key is not None
+            else []
+        )
+        extras.extend((row[1], payload_type) for row in ask_rows)
+        rows, opened = open_envelope_rows_with_values(raw, SqlProjectTicket, extras)
+        role_names: dict[str, str | EnvelopeDecodeError] = {}
+        for row, name in zip(names, opened[: len(names)], strict=True):
+            assert isinstance(name, str | EnvelopeDecodeError)
+            role_names[row[0]] = name
+        latest: TicketEvent | EnvelopeDecodeError | None = None
+        if ask_rows and isinstance(opened[-1], EnvelopeDecodeError):
+            latest = opened[-1]
+        elif ask_rows and not isinstance(opened[-1], dict):
+            latest = EnvelopeDecodeError("ask payload must be an object")
+        elif ask_rows:
+            event = ask_rows[0][0]
+            set_committed_value(event, "payload", opened[-1])
+            latest = _event(event, self._session_ids)
+        return rows, role_names, latest
+
     def list_tickets(
         self,
         project_id: str,
@@ -500,6 +597,35 @@ class SqlAlchemyProjectTicketStore:
         after: str | None = None,
         limit: int = 50,
     ) -> Page[Ticket]:
+        """A bounded ticket page without the role names needed by a user-facing view."""
+        return self._list_tickets(project_id, stage_id=stage_id, after=after, limit=limit)[0]
+
+    def list_tickets_with_roles(
+        self,
+        project_id: str,
+        *,
+        stage_id: str | None = None,
+        after: str | None = None,
+        limit: int = 50,
+    ) -> tuple[Page[Ticket], dict[str, str | EnvelopeDecodeError]]:
+        """Open a board page and role names through one cipher batch."""
+        return self._list_tickets(
+            project_id,
+            stage_id=stage_id,
+            after=after,
+            limit=limit,
+            include_roles=True,
+        )
+
+    def _list_tickets(
+        self,
+        project_id: str,
+        *,
+        stage_id: str | None = None,
+        after: str | None = None,
+        limit: int = 50,
+        include_roles: bool = False,
+    ) -> tuple[Page[Ticket], dict[str, str | EnvelopeDecodeError]]:
         """A project's tickets newest first, optionally in one stage.
 
         Served by ``ix_project_tickets_stage`` or ``ix_project_tickets_created``.
@@ -525,11 +651,15 @@ class SqlAlchemyProjectTicketStore:
         stmt = stmt.order_by(SqlProjectTicket.created_at.desc(), SqlProjectTicket.id.desc()).limit(
             limit + 1
         )
+        names: dict[str, str | EnvelopeDecodeError] = {}
         with self._session("list_tickets") as session:
-            rows = select_envelope_rows(session, stmt, SqlProjectTicket)
+            if include_roles:
+                rows, names, _ = self._open_project_page(session, stmt, project_id)
+            else:
+                rows = select_envelope_rows(session, stmt, SqlProjectTicket)
         tickets = [_ticket(row) for row in rows[:limit]]
         next_cursor = ticket_cursor(tickets[-1]) if len(rows) > limit and tickets else None
-        return Page(tickets, next_cursor)
+        return Page(tickets, next_cursor), names
 
     def stage_counts(
         self, project_id: str, stage_ids: Sequence[str], *, cap: int
