@@ -161,6 +161,16 @@ function respond(hostPort: FakePort, response: Record<string, unknown>): void {
   hostPort.postMessage({ v: 1, kind: "response", ...response });
 }
 
+function progressRequestsOn(port: FakePort): unknown[] {
+  return (port.peer?.posted ?? []).filter(
+    (message) =>
+      typeof message === "object" &&
+      message !== null &&
+      "method" in message &&
+      message.method === "agent.v1.progress",
+  );
+}
+
 function lastFrameMessage(hostPort: FakePort): unknown {
   const sent = hostPort.peer?.posted ?? [];
   return sent[sent.length - 1];
@@ -889,14 +899,7 @@ describe("omnigent SDK runtime", () => {
     });
 
     describe("cadence while no action is open", () => {
-      const progressRequests = () =>
-        (hostPort.peer?.posted ?? []).filter(
-          (message) =>
-            typeof message === "object" &&
-            message !== null &&
-            "method" in message &&
-            message.method === "agent.v1.progress",
-        );
+      const progressRequests = () => progressRequestsOn(hostPort);
       const answer = async (items: unknown[]) => {
         respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items } });
         await vi.advanceTimersByTimeAsync(0);
@@ -968,14 +971,7 @@ describe("omnigent SDK runtime", () => {
         });
         const { client: hiddenClient, hostPort: hiddenPort } = await connected(hidden);
         const watch = hiddenClient.agent.watch(() => undefined, { intervalMs: 3_000 });
-        const hiddenProgress = () =>
-          (hiddenPort.peer?.posted ?? []).filter(
-            (message) =>
-              typeof message === "object" &&
-              message !== null &&
-              "method" in message &&
-              message.method === "agent.v1.progress",
-          );
+        const hiddenProgress = () => progressRequestsOn(hiddenPort);
         respond(hiddenPort, { id: lastRequestId(hiddenPort), ok: true, result: { items: [] } });
         await vi.advanceTimersByTimeAsync(0);
         // Idle 30 s, multiplied by the hidden-tab factor of 5.
