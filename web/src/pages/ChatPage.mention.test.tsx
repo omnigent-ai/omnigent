@@ -179,6 +179,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { ATTACHMENT_SIZE_LIMITS_MB } from "@/lib/attachments";
 import { BubbleView } from "@/components/chat/chatBubbleParts";
+import { PEER_SESSION_MESSAGES_STORAGE_KEY } from "@/lib/peerSessionMessagePreferences";
 
 function composerProps(overrides: Partial<Parameters<typeof Composer>[0]> = {}) {
   return {
@@ -240,21 +241,20 @@ function pasteOf({ text, files = [] }: { text?: string; files?: File[] }) {
 // A sent message tagging a session and a file, as the transcript's user bubble shows it.
 const SENT_MESSAGE = `Ask [Session: "Fix CI" id=s_fix subagent=no] and [Attached: readme.md].\n\n${SESSION_MENTION_HINT}`;
 
-/** The sent message's user bubble, which shows its pills. */
-function sentMessageBubble() {
+/** A user bubble holding `text`, which shows the pills in it. */
+function sentMessageBubble(text = SENT_MESSAGE, itemId = "user_sent") {
   return (
     <QueryClientProvider client={new QueryClient()}>
       <BubbleView
-        bubble={{
-          kind: "user",
-          itemId: "user_sent",
-          content: [{ type: "input_text", text: SENT_MESSAGE }],
-        }}
+        bubble={{ kind: "user", itemId, content: [{ type: "input_text", text }] }}
         isLastAssistant={false}
       />
     </QueryClientProvider>
   );
 }
+
+// The same pills in a message another session sent, which the transcript shows collapsed by default.
+const AGENT_SENT_MESSAGE = `[Message from session s_src]\nAsk [Session: "Fix CI" id=s_fix subagent=no] and [Attached: readme.md].`;
 
 /** Selects the sent message's text and copies it, returning what the clipboard then holds. */
 function copySentMessage(): string {
@@ -2006,11 +2006,34 @@ describe("Composer pasted chips", () => {
     const copied = copySentMessage();
 
     paste({ text: copied });
+    expect(tokens()).toEqual(["@Fix CI", "@readme.md"]);
+
+    // The composer's own cut records its chips, so the text it removes pastes back as chips.
+    const drafted = valueOf();
+    act(() => composerTargetOf(composerInput())!.setSelectionRange(0, drafted.length));
+    fireEvent.cut(composerInput(), { clipboardData: { setData: vi.fn(), clearData: vi.fn() } });
+    expect(valueOf()).toBe("");
+    paste({ text: drafted });
 
     expect(tokens()).toEqual(["@Fix CI", "@readme.md"]);
     fireEvent.submit(composerInput().closest("form")!);
     expect(onSend.mock.calls[0]![0]).toBe(
       `Ask [Session: "Fix CI" id=s_fix subagent=no] and [Attached: readme.md].\n\n${SESSION_MENTION_HINT}`,
     );
+  });
+
+  it("pastes the pills of a message another session sent as plain text", async () => {
+    localStorage.setItem(PEER_SESSION_MESSAGES_STORAGE_KEY, "show");
+    await renderCodeMirrorComposer(
+      vi.fn(),
+      {},
+      sentMessageBubble(AGENT_SENT_MESSAGE, "user_origin"),
+    );
+    const copied = copySentMessage();
+
+    paste({ text: copied });
+
+    expect(tokens()).toEqual([]);
+    expect(valueOf()).toBe(copied);
   });
 });

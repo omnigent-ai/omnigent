@@ -43,7 +43,7 @@ import type {} from "@tiptap/extension-table";
 import type {} from "@tiptap/extension-list";
 import { TableMap, cellAround, colCount, findTable, isInTable } from "@tiptap/pm/tables";
 import { cn } from "@/lib/utils";
-import { clearMentionCopy } from "@/lib/mentionCopy";
+import { writeClipboardText } from "@/lib/clipboard";
 
 export function ToolbarBtn({
   children,
@@ -277,10 +277,8 @@ export function ToolbarPlugin({
   const handleCopy = useCallback(() => {
     const md = getMarkdown();
     if (!navigator?.clipboard?.writeText) return;
-    navigator.clipboard
-      .writeText(md)
+    writeClipboardText(md)
       .then(() => {
-        clearMentionCopy();
         setIsCopied(true);
         window.clearTimeout(copyTimeoutRef.current);
         copyTimeoutRef.current = window.setTimeout(() => setIsCopied(false), 2000);

@@ -12,7 +12,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { toggleCodeBlockWordWrap, useCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
-import { clearMentionCopy } from "@/lib/mentionCopy";
+import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 
 /** Diff colors for added and removed line counts, as in the changed-files diffstat. */
@@ -108,8 +108,7 @@ export function CopyTextButton({ text, label, caption }: CopyTextButtonProps) {
     }
 
     try {
-      await navigator.clipboard.writeText(text);
-      clearMentionCopy();
+      await writeClipboardText(text);
     } catch {
       return;
     }

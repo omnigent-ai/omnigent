@@ -60,14 +60,18 @@ function listenForCopies(): void {
   }
 }
 
-// \s covers CRLF and NBSP, so both are ignored when a paste is compared with its copy.
-const nonSpace = (text: string) => text.replace(/\s/g, "");
+// Only line endings and NBSP are normalized, as the clipboard may rewrite them. Any other difference,
+// whitespace included, means the copy changed, and restoring its chips would insert stale text.
+const normalizeCopy = (text: string) => text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
 
-/** The latest copy when `pastedPlain` has the same non-whitespace characters, else null. */
+/** The latest copy when `pastedPlain` equals it after normalizing, else null. */
 export function matchMentionCopy(pastedPlain: string): MentionCopyRecord | null {
   if (latestCopy === null) return null;
-  return nonSpace(pastedPlain) === nonSpace(latestCopy.copiedText) ? latestCopy : null;
+  return normalizeCopy(pastedPlain) === normalizeCopy(latestCopy.copiedText) ? latestCopy : null;
 }
+
+// \s covers CRLF and NBSP; used only to map DOM label positions to browser text.
+const nonSpace = (text: string) => text.replace(/\s/g, "");
 
 /** Index just past the first `count` non-whitespace characters of `text`, from `from`. */
 function skipNonSpace(text: string, from: number, count: number): number {

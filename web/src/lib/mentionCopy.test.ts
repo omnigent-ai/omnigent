@@ -1,6 +1,6 @@
 import { fireEvent } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { copyText } from "@/lib/clipboard";
+import { copyRichText, copyText } from "@/lib/clipboard";
 import {
   matchMentionCopy,
   recordTranscriptMentionCopy,
@@ -204,6 +204,14 @@ describe("transcriptMentionCopy", () => {
   });
 });
 
+// Stands in for the browser's ClipboardItem, which jsdom does not provide.
+class FakeClipboardItem {
+  items: Record<string, Blob>;
+  constructor(items: Record<string, Blob>) {
+    this.items = items;
+  }
+}
+
 describe("copy events", () => {
   /** A sent message whose own copy records its pill, as the bubble's copy handler does. */
   function sentMessageCopied() {
@@ -232,17 +240,25 @@ describe("copy events", () => {
     expect(matchMentionCopy("Ask @README.md")).toBeNull();
   });
 
-  it("clears the record when a programmatic copy writes the same text", async () => {
+  it.each([
+    ["copyText", (text: string) => copyText(text), "writeText"],
+    ["copyRichText", (text: string) => copyRichText({ html: `<p>${text}</p>`, text }), "write"],
+  ])("clears the record when %s writes the same text", async (_helper, copy, method) => {
     fireEvent.copy(sentMessageCopied());
-    const writeText = vi.fn(async () => {});
-    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const write = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { [method]: write },
+      configurable: true,
+    });
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
     try {
-      await copyText("Ask @README.md");
+      await copy("Ask @README.md");
     } finally {
       Reflect.deleteProperty(navigator, "clipboard");
+      vi.unstubAllGlobals();
     }
 
-    expect(writeText).toHaveBeenCalledWith("Ask @README.md");
+    expect(write).toHaveBeenCalled();
     expect(matchMentionCopy("Ask @README.md")).toBeNull();
   });
 
@@ -260,23 +276,44 @@ describe("copy events", () => {
 
 describe("matchMentionCopy", () => {
   const record: MentionCopyRecord = {
-    copiedText: "Ask \n@Planning session\n to review",
+    copiedText: "Ask\n@Planning\u00a0session\nto review",
     text: "Ask @Planning session to review",
     chips: [{ start: 4, end: 21, marker: PLANNING }],
   };
 
-  it("matches a paste whose non-whitespace characters equal the copy's", () => {
+  it("matches a paste that differs only in line endings or NBSP", () => {
     rememberMentionCopy(record);
 
-    expect(matchMentionCopy("Ask @Planning session to review")).toBe(record);
-    expect(matchMentionCopy("Ask\r\n@Planning session\r\nto review")).toBe(record);
-    expect(matchMentionCopy("Ask\u00a0@Planning\u00a0session to review")).toBe(record);
+    expect(matchMentionCopy("Ask\n@Planning\u00a0session\nto review")).toBe(record);
+    expect(matchMentionCopy("Ask\r\n@Planning\u00a0session\r\nto review")).toBe(record);
+    expect(matchMentionCopy("Ask\n@Planning session\nto review")).toBe(record);
+  });
+
+  it("rejects a paste whose whitespace differs at all", () => {
+    rememberMentionCopy(record);
+
+    expect(matchMentionCopy("Ask @Planning session to review")).toBeNull();
+    expect(matchMentionCopy("Ask\n@Planning  session\nto review")).toBeNull();
+    expect(matchMentionCopy("Ask\n@Planning session\n to review")).toBeNull();
   });
 
   it("rejects a paste that differs in a non-whitespace character", () => {
     rememberMentionCopy(record);
 
-    expect(matchMentionCopy("Ask @Planning session to review!")).toBeNull();
+    expect(matchMentionCopy("Ask\n@Planning session\nto review!")).toBeNull();
+  });
+
+  it("rejects a paste that drops a space from a copied command", () => {
+    rememberMentionCopy({ copiedText: "echo a b", text: "echo a b", chips: [] });
+
+    expect(matchMentionCopy("echo ab")).toBeNull();
+  });
+
+  it("rejects a re-indented multi-line paste, and matches the same lines with CRLF", () => {
+    rememberMentionCopy({ copiedText: "def f():\n    return 1", text: "", chips: [] });
+
+    expect(matchMentionCopy("def f():\n        return 1")).toBeNull();
+    expect(matchMentionCopy("def f():\r\n    return 1")).not.toBeNull();
   });
 
   it("keeps only the latest copy", () => {

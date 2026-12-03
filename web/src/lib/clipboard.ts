@@ -42,11 +42,19 @@ export async function copyRichText({ html, text }: RichTextPayload): Promise<voi
   throw new Error("Clipboard API not available");
 }
 
+/**
+ * Writes `text` with the async clipboard API, then drops any mention copy it replaces, since a
+ * programmatic write fires no copy event. Rejects when the API refuses the write.
+ */
+export async function writeClipboardText(text: string): Promise<void> {
+  await navigator.clipboard.writeText(text);
+  clearMentionCopy();
+}
+
 async function writeTextWithClipboardApi(text: string): Promise<boolean> {
   if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return false;
   try {
-    await navigator.clipboard.writeText(text);
-    clearMentionCopy();
+    await writeClipboardText(text);
     return true;
   } catch {
     // Async clipboard can be unavailable at runtime, e.g. permission denied or

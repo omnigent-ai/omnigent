@@ -723,6 +723,11 @@ describe("mention copy", () => {
     text: large,
     chips: [{ start: 0, end: 10, marker: marker("readme.md") }],
   };
+  const spacedRecord: MentionCopyRecord = {
+    copiedText: "Ask @readme.md to run echo a b",
+    text: "Ask @readme.md to run echo a b",
+    chips: [{ start: 4, end: 14, marker: marker("readme.md") }],
+  };
   const withFile = {
     ...clipboardOf(draft),
     items: [{ kind: "file", getAsFile: () => png("shot.png") }],
@@ -739,6 +744,12 @@ describe("mention copy", () => {
     ["the paste is large text", {}, largeRecord, clipboardOf(large)],
     ["the paste carries a file", {}, draftRecord, withFile],
     ["the paste is not the copied text", {}, draftRecord, clipboardOf("Read @readme.md!")],
+    [
+      "the paste drops a space from the copied command",
+      {},
+      spacedRecord,
+      clipboardOf("Ask @readme.md to run echo ab"),
+    ],
   ])("leaves the paste plain when %s", (_why, options, record, clipboard) => {
     rememberMentionCopy(record);
     const { input, result } = destination("", options);
@@ -893,40 +904,38 @@ describe("mention copy", () => {
     expect(matchMentionCopy("@Plan.png")).toBeNull();
   });
 
-  it("clears an earlier copy when a reply draft is copied", () => {
+  it.each<[string, Partial<MentionBrowserParams>, { from: number; to: number } | null]>([
+    ["a reply draft is copied", { hasReplyQuotes: true }, { from: 0, to: draft.length }],
+    ["a copy has no single range", {}, null],
+    [
+      "the draft has no taggable kind",
+      { fileMentionsEnabled: false, sessionMentionsEnabled: false },
+      { from: 0, to: draft.length },
+    ],
+  ])("clears an earlier copy when %s", (_why, options, range) => {
     copyDraft({ files: [readme], sessions: [] });
     expect(matchMentionCopy(draft)).not.toBeNull();
-    const { result } = destination(
-      draft,
-      { hasReplyQuotes: true },
-      { files: [readme], sessions: [] },
-    );
+    const { result } = destination(draft, options, { files: [readme], sessions: [] });
 
-    act(() => result.current.mentionCopy.recordCopy(draft, { from: 0, to: draft.length }));
+    act(() => result.current.mentionCopy.recordCopy(draft, range));
 
     expect(matchMentionCopy(draft)).toBeNull();
   });
 
-  it("clears an earlier copy when a copy has no single range", () => {
-    copyDraft({ files: [readme], sessions: [] });
-    const { result } = destination(draft);
+  it("leaves the paste plain, and the tags unchanged, when the input refuses the insert", () => {
+    copyDraft({ files: [readme], sessions: [fixSession] });
+    const input = createFakeComposerSurface("", { locked: true });
+    const { result } = renderOnInput(input, {
+      fileMentionsEnabled: true,
+      sessionMentionsEnabled: true,
+    });
 
-    act(() => result.current.mentionCopy.recordCopy(draft, null));
+    let restored = true;
+    act(() => void (restored = result.current.mentionCopy.restorePaste(clipboardOf(draft), input)));
 
-    expect(matchMentionCopy(draft)).toBeNull();
-  });
-
-  it("clears an earlier copy when the draft has no taggable kind", () => {
-    copyDraft({ files: [readme], sessions: [] });
-    const { result } = destination(
-      draft,
-      { fileMentionsEnabled: false, sessionMentionsEnabled: false },
-      { files: [readme], sessions: [] },
-    );
-
-    act(() => result.current.mentionCopy.recordCopy(draft, { from: 0, to: draft.length }));
-
-    expect(matchMentionCopy(draft)).toBeNull();
+    expect(restored).toBe(false);
+    expect(input.value).toBe("");
+    expect(result.current.mentionTokens).toEqual([]);
   });
 
   it("does not duplicate a tag when two copies restore before a render", () => {
