@@ -526,6 +526,23 @@ def test_compute_reads_only_what_the_kpis_need() -> None:
     assert set(compute_metrics(["spend_usd"], lazy)) == {"spend_usd"}
 
 
+def test_time_to_ship_keeps_a_measured_zero_and_is_empty_without_samples() -> None:
+    """A ticket finished the moment it was filed measures 0 h; no shipped ticket is no value."""
+    created = NOW - 10 * HOUR
+    spend = SimpleNamespace(spend=lambda project, period: MemberTotals(total=0))
+    instant = {
+        "a": [_entry("open", created, created=True), _entry("merged", created, complete=True)],
+        "b": [_entry("open", created, created=True), _entry("merged", created, complete=True)],
+    }
+    metrics = ["time_to_merged_median_hours", "time_to_merged_p90_hours"]
+    values = compute_metrics(metrics, _inputs(spend, None, lambda: instant))
+    assert values["time_to_merged_median_hours"] == MetricValue(0.0, sample_size=2)
+    assert values["time_to_merged_p90_hours"] == MetricValue(0.0, sample_size=2)
+    unshipped = {"a": [_entry("open", created, created=True)]}
+    values = compute_metrics(metrics, _inputs(spend, None, lambda: unshipped))
+    assert values["time_to_merged_median_hours"] == MetricValue(None, sample_size=0)
+
+
 def test_trend_covers_seven_full_days_and_today() -> None:
     """The target check uses the 7 full days ending yesterday; today is shown separately."""
     today = _epoch("2026-03-10T00:00:00")

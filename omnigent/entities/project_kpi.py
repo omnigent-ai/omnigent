@@ -79,7 +79,7 @@ KPI_METRICS: tuple[KpiMetric, ...] = (
     ),
     KpiMetric(
         id="time_to_merged_median_hours",
-        label="Time to merged (median)",
+        label="Time to ship (median)",
         unit="hours",
         description=(
             "Median hours from a ticket's creation to its latest move into a done end "
@@ -88,7 +88,7 @@ KPI_METRICS: tuple[KpiMetric, ...] = (
     ),
     KpiMetric(
         id="time_to_merged_p90_hours",
-        label="Time to merged (p90)",
+        label="Time to ship (p90)",
         unit="hours",
         description=(
             "90th-percentile (nearest-rank) hours from a ticket's creation to its latest "

@@ -135,7 +135,7 @@ function ByProjectTable({ projects }: { projects: ProjectTelemetry[] }) {
                 "Messages to roles",
                 "Roles by the Lead",
                 "Shipped",
-                "Median to merged",
+                "Median time to ship",
                 "Stalled",
               ].map((label, index) => (
                 <th

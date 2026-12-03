@@ -315,7 +315,7 @@ export function InsightsPanels({ numbers }: { numbers: InsightsNumbers }) {
                   : null,
                 {
                   value: formatTelemetryNumber(shipping.time_to_merged_median_hours, " h"),
-                  label: "Median to merge",
+                  label: "Median time to ship",
                 },
                 {
                   value: formatTelemetryNumber(shipping.review_rounds_per_shipped_ticket),

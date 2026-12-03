@@ -164,6 +164,30 @@ describe("InsightsPanels caveats", () => {
   });
 });
 
+describe("InsightsPanels time to ship", () => {
+  function timeToShipCell(hours: number | null) {
+    const base = project("Alpha");
+    const numbers = insightsNumbers({
+      ...base,
+      throughput: { ...base.throughput, merged_prs: 0, time_to_merged_median_hours: hours },
+    });
+    render(<InsightsPanels numbers={numbers} />);
+    const shipping = within(screen.getByRole("region", { name: "Shipping" }));
+    expect(shipping.queryByText("Median to merge")).toBeNull();
+    return shipping.getByText("Median time to ship").closest('[data-testid="insights-cell"]');
+  }
+
+  it("shows a measured zero as 0 h, even with no merged PRs", () => {
+    expect(timeToShipCell(0)).toHaveTextContent("0 h");
+  });
+
+  it("shows a dash only when no ticket shipped", () => {
+    const cell = timeToShipCell(null);
+    expect(cell).toHaveTextContent("—");
+    expect(cell).not.toHaveTextContent("0 h");
+  });
+});
+
 describe("totalInsights", () => {
   it("adds counts across projects and leaves out medians and rates", () => {
     const totals = totalInsights([project("Alpha"), project("Beta")]);
