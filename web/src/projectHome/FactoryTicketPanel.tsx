@@ -31,6 +31,8 @@ import {
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { Link } from "@/lib/routing";
+import { ApiError } from "@/lib/sessionsApi";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
@@ -56,11 +58,7 @@ export function FactoryTicketPanel({
   stages: FactoryStage[];
   canEdit: boolean;
 } & TicketPanelLayoutProps) {
-  const ticketQuery = useQuery({
-    queryKey: factoryKeys.ticket(projectId, ticketId),
-    queryFn: () => getTicket(projectId, ticketId),
-  });
-  const ticket = ticketQuery.data;
+  const client = useQueryClient();
   const editor = useTicketEditor(projectId, ticketId);
   const {
     formId,
@@ -74,14 +72,53 @@ export function FactoryTicketPanel({
     changeStage,
     writePending,
   } = editor;
+  const removalRevision = useRef(0);
+  const ticketKey = `${projectId}:${ticketId}`;
+  const [removedKey, setRemovedKey] = useState<string | null>(null);
+  const unavailable = removedKey === ticketKey;
+  useEffect(() => {
+    return sessionUpdatesSocket.subscribe((frame) => {
+      if (
+        frame.type === "ticket_removed" &&
+        frame.project_id === projectId &&
+        frame.ticket_id === ticketId
+      ) {
+        removalRevision.current += 1;
+        setRemovedKey(`${projectId}:${ticketId}`);
+        setEditing(false);
+        setTitle("");
+        setDescription("");
+        // Details can still be loading before activity subscribes.
+        client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
+      }
+    });
+  }, [projectId, ticketId, client, setEditing, setTitle, setDescription]);
+  const ticketQuery = useQuery({
+    queryKey: factoryKeys.ticket(projectId, ticketId),
+    queryFn: () => getTicket(projectId, ticketId),
+    enabled: !unavailable,
+  });
+  const accessLost =
+    ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
+  const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
   if (!ticket) {
     return (
       <FactoryTicketLayout title="Ticket" {...layout}>
         {() =>
-          ticketQuery.isError ? (
+          ticketQuery.isError || unavailable ? (
             <div role="alert" className="flex flex-col items-start gap-2 text-sm">
               <span className="text-muted-foreground">Couldn’t load this ticket.</span>
-              <Button variant="outline" size="sm" onClick={() => void ticketQuery.refetch()}>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const revision = removalRevision.current;
+                  void ticketQuery.refetch().then((result) => {
+                    if (result.isSuccess && removalRevision.current === revision)
+                      setRemovedKey((current) => (current === ticketKey ? null : current));
+                  });
+                }}
+              >
                 Try again
               </Button>
             </div>

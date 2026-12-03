@@ -276,10 +276,21 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
   const queryClient = useQueryClient();
   useEffect(() => {
     if (lastPosition === undefined) return;
+    const laneKey = [...factoryKeys.board(projectId), "lane"];
     markTicketSeen(projectId, ticketId, lastPosition)
-      .then(({ seen_position }) => {
+      .then(async ({ seen_position }) => {
+        // A stale lane response must not restore a marker the server acknowledged.
+        const interrupted = queryClient
+          .getQueryCache()
+          .findAll({ queryKey: laneKey, predicate: (query) => query.state.fetchStatus !== "idle" })
+          .map((query) => ({ query, meta: query.state.fetchMeta }));
+        const interruptedKeys = new Set(interrupted.map(({ query }) => query.queryHash));
+        await queryClient.cancelQueries({
+          queryKey: laneKey,
+          predicate: (query) => interruptedKeys.has(query.queryHash),
+        });
         queryClient.setQueriesData<InfiniteData<LanePage>>(
-          { queryKey: [...factoryKeys.board(projectId), "lane"] },
+          { queryKey: laneKey },
           (data) =>
             data && {
               ...data,
@@ -295,6 +306,13 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
               })),
             },
         );
+        for (const { query, meta } of interrupted) {
+          if (query.isActive()) {
+            void query
+              .fetch(undefined, { meta: meta ?? undefined, cancelRefetch: false })
+              .catch(() => undefined);
+          }
+        }
       })
       // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
       .catch(() => undefined);
