@@ -33,10 +33,10 @@ from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.asks import (
     ASK_EVENT,
     ASK_MEMBERS_MAX,
-    ASK_QUESTION_MAX_CHARS,
     Ask,
     answers,
     needs_human,
+    normalize_question,
     open_ask,
     raises_ask,
     route_ask,
@@ -597,9 +597,7 @@ def _settle(
             roles=reads.role_names,
         )
         stored_question = comment if comment is not None else needs_human(after)
-        ask = replace(
-            ask, question=(stored_question or "").strip()[:ASK_QUESTION_MAX_CHARS] or None
-        )
+        ask = replace(ask, question=normalize_question(stored_question))
         return _Settled(after, raised=ask, previous=current)
     acted = current is not None and answers(caller, current)
     if explicit or not acted:

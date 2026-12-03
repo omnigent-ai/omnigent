@@ -107,7 +107,8 @@ class Ask:
         )
 
 
-def _question(question: str | None) -> str | None:
+def normalize_question(question: str | None) -> str | None:
+    """Trim an ask question to its stored limit, using None for empty text."""
     text = (question or "").strip()
     return text[:ASK_QUESTION_MAX_CHARS] or None
 
@@ -129,7 +130,7 @@ def route_ask(
     :param roles: The project's role names, which an ``@`` mention of names a role.
     """
     pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner)
-    text = _question(question)
+    text = normalize_question(question)
     # The owner is a member at MANAGE, so leads this list too.
     managers = [user for user, level in members.items() if level >= LEVEL_MANAGE]
     # On a feature only owed product-ok, an agent's question that isn't about it is a question.

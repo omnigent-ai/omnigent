@@ -895,6 +895,8 @@ def test_a_failed_scan_redacts_all_of_an_agents_text(
     project: Project,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    scan = tickets.redact_log_text_with_hits
+
     def broken_scan(_text: str) -> tuple[str, tuple[str, ...]]:
         raise RuntimeError("scanner unavailable")
 
@@ -917,6 +919,23 @@ def test_a_failed_scan_redacts_all_of_an_agents_text(
     with pytest.raises(OmnigentError, match="too short"):
         tickets.update_ticket(factory, writer, ticket, stage_id="done", comment=FINAL, final=True)
     assert _stored(factory, project, ticket) == before
+
+    def broken_summary_scan(text: str, *, hit_prefix_chars: int | None = None):
+        if hit_prefix_chars is not None:
+            raise RuntimeError("summary scanner unavailable")
+        return scan(text)
+
+    monkeypatch.setattr(tickets, "redact_log_text_with_hits", broken_summary_scan)
+    posted = tickets.comment_on_ticket(
+        factory, writer, ticket, text=f"Deploy notes {SECRET}", audience="human"
+    )
+    assert posted["comment"]["payload"] == {
+        "text": "Deploy notes [REDACTED]",
+        "audience": "human",
+        "redacted": _audit("comment") + _audit("latest_update", rule=failed),
+    }
+    assert posted["ticket"]["latest_update"] == "Deploy notes [REDACTED]"
+    assert SECRET not in _stored(factory, project, ticket)
 
 
 @pytest.mark.parametrize("source", ["comment", "created_label", "updated_label"])
