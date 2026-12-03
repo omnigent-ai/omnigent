@@ -287,7 +287,9 @@ function FactoryTicketBoard({
                   tickets={results.filter((ticket) => ticket.stage_id === stage.id)}
                   unread={[]}
                   selectedTicketId={selectedTicketId}
-                  emptyLabel="No matching tickets"
+                  emptyLabel={
+                    search.hasNextPage ? "No matching tickets yet" : "No matching tickets"
+                  }
                 />
               )}
               {search.isPending && (

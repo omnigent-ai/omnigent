@@ -256,7 +256,6 @@ function factoryRequests(recorded: Recorded[]): string[] {
 async function openTicketCard() {
   const lane = await screen.findByRole("region", { name: "Open" });
   const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
-  expect(card).toHaveTextContent("Unread");
   fireEvent.click(card);
   return screen.findByTestId("factory-ticket-panel");
 }
@@ -368,6 +367,9 @@ describe("Factory ticket board levels", () => {
   it("shows a Viewer the board and the ticket read-only, and marks what they read", async () => {
     const recorded = serve({ owned: false, level: LEVEL_READ });
     renderHome(true);
+    expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
+      "Unread",
+    );
     const panel = await openTicketCard();
     expect(await within(panel).findByText("Seen on staging too.")).toBeInTheDocument();
     expect(within(panel).getByText("It loops after sign-in.")).toBeInTheDocument();
@@ -531,7 +533,14 @@ describe("Factory ticket board levels", () => {
         method === "POST" && (path.endsWith("/comments") || path.endsWith("/tickets"))
           ? [
               403,
-              { error: { code: "forbidden", message: "This needs Editor access to the project" } },
+              {
+                error: {
+                  code: "forbidden",
+                  message: path.endsWith("/tickets")
+                    ? "Ticket creation was refused"
+                    : "This needs Editor access to the project",
+                },
+              },
             ]
           : method === "PATCH"
             ? [
@@ -556,7 +565,9 @@ describe("Factory ticket board levels", () => {
       target: { value: "Keep this creation draft" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
-    await screen.findByRole("alert");
+    expect(
+      await within(screen.getByRole("dialog", { name: "New ticket" })).findByRole("alert"),
+    ).toHaveTextContent("You can't do this: Ticket creation was refused");
     expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Refused ticket");
     expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(
       "Keep this creation draft",
@@ -578,7 +589,15 @@ describe("Factory ticket board levels", () => {
       target: { value: "Keep my description" },
     });
     fireEvent.click(within(panel).getByRole("button", { name: "Save" }));
+    expect(
+      await within(panel).findByText("Not saved: This ticket has reached its activity limit"),
+    ).toHaveAttribute("role", "alert");
     await waitFor(() => expect(within(panel).getByRole("button", { name: "Save" })).toBeEnabled());
+    expect(recorded).toContainEqual({
+      method: "PATCH",
+      path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+      body: { title: "Keep my edit", description: "Keep my description" },
+    });
     expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue("Keep my edit");
     expect(within(panel).getByRole("textbox", { name: "Description" })).toHaveValue(
       "Keep my description",
@@ -714,6 +733,14 @@ describe("Factory board cursor and draft handling", () => {
     });
     await waitFor(() => expect(screen.queryByRole("button", { name: "New session" })).toBeNull());
     expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t load this project’s board.",
+    );
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "New session" })).toBeInTheDocument();
+    expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("finds a shared project beyond the first page", async () => {
@@ -978,10 +1005,11 @@ describe("Factory board cursor and draft handling", () => {
           return new Promise<Reply>((resolve) => {
             complete = resolve;
           });
-        if (url.searchParams.has("after") && moreFailed) return [500, {}];
+        if (!url.searchParams.has("after")) return [200, { data: [], next_cursor: "search-start" }];
+        if (url.searchParams.get("after") === "search-next" && moreFailed) return [500, {}];
         return [
           200,
-          url.searchParams.has("after")
+          url.searchParams.get("after") === "search-next"
             ? {
                 data: [ticket({ id: NEW_TICKET_ID, title: "Other login redirect" })],
                 next_cursor: null,
@@ -1013,7 +1041,11 @@ describe("Factory board cursor and draft handling", () => {
     failed = false;
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     const more = await screen.findByRole("button", { name: "Search more tickets" });
-    expect(screen.getByText("1+ matching tickets")).toBeInTheDocument();
+    expect(screen.getByText("0+ matching tickets")).toBeInTheDocument();
+    expect(screen.getAllByText("No matching tickets yet")).toHaveLength(2);
+    expect(screen.queryByText("No matching tickets")).toBeNull();
+    fireEvent.click(more);
+    expect(await screen.findByText("1+ matching tickets")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Hidden login redirect/ })).toBeNull();
     act(() => useProjectComposerStore.getState().setOpen(true));
     expect(more.parentElement).toHaveStyle({ paddingBottom: "10rem" });
@@ -1026,6 +1058,10 @@ describe("Factory board cursor and draft handling", () => {
     moreFailed = false;
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("link", { name: /Other login redirect/ })).toBeInTheDocument();
+    expect(screen.queryByText("No matching tickets yet")).toBeNull();
+    expect(
+      within(screen.getByRole("region", { name: "Done" })).getByText("No matching tickets"),
+    ).toBeInTheDocument();
     expect(recorded.map((request) => request.path)).toContain(
       `/v1/projects/${PROJECT_ID}/tickets/search?q=login+redirect&after=search-next`,
     );
