@@ -22,7 +22,7 @@ from omnigent.factory.beta.memory import (
 )
 from omnigent.factory.beta.store import BetaCapError, BetaStoreError, SqlAlchemyBetaFactoryStore
 from tests._helpers.statements import recorded_statements
-from tests.factory._beta_helpers import FakeClock
+from tests.factory._beta_helpers import FakeClock, record_doc_reads
 
 
 @pytest.mark.parametrize(
@@ -89,16 +89,19 @@ def test_utf8_text_limit_and_unreadable_versions(
         memory.write("/project/limit", text + "é")
     assert error.value.cap == MAX_TEXT_BYTES
     assert memory.read("/project/limit")["text"] == text
-    for index, payload in enumerate(
-        [
-            {"v": 2, "path": "/project/future", "text": "skip"},
-            {"v": 1, "path": "/project/bad", "text": 42},
-            {"v": 1, "path": "/project/wrong-hash", "text": "skip"},
-        ]
-    ):
-        store.put_doc(project, "memory", f"{index:032x}", payload)
+    # Each payload but the last is stored under its path's real key, so only its version
+    # or its text can make it unreadable. The last is refused for its key alone.
+    unreadable = [
+        {"v": 2, "path": "/project/future", "text": "skip"},
+        {"v": 1, "path": "/project/bad", "text": 42},
+    ]
+    for payload in unreadable:
+        store.put_doc(project, "memory", memory_key(payload["path"]), payload)
+    store.put_doc(project, "memory", "0" * 32, {"v": 1, "path": "/project/wrong", "text": "skip"})
     assert len(memory.list_entries(MemoryList())["entries"]) == 1
     assert memory.search(MemorySearch(query="skip"))["hits"] == []
+    for payload in unreadable:
+        assert memory.read(payload["path"]) is None
 
 
 def test_search_and_list_scan_pages_and_keep_snippets_bounded(
@@ -123,14 +126,7 @@ def test_search_and_list_scan_pages_and_keep_snippets_bounded(
     clock.now += 1
     memory.write("/project/sparse/note", "the only sparse note")
     total = len(area) + 2
-    reads: list[int] = []
-    original = store.list_docs
-
-    def record(*args: Any, **kwargs: Any) -> Any:
-        reads.append(kwargs["limit"])
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(store, "list_docs", record)
+    reads = record_doc_reads(store, monkeypatch)
 
     def walk(
         request: Callable[[str | None], dict[str, Any]], results: str, size: int
@@ -144,8 +140,8 @@ def test_search_and_list_scan_pages_and_keep_snippets_bounded(
             with recorded_statements(engines=[store._engine]) as statements:
                 page = request(token)
             selects = [statement for statement in statements if "SELECT" in statement]
-            assert sum(reads) <= size * SCAN_FACTOR and max(reads) <= SCAN_PAGE
-            assert len(selects) == len(reads) <= math.ceil(size * SCAN_FACTOR / SCAN_PAGE)
+            assert sum(reads) <= size * SCAN_FACTOR and max(reads) <= SCAN_PAGE + 1
+            assert len(selects) == len(reads) <= math.ceil(size * SCAN_FACTOR / (SCAN_PAGE + 1))
             assert all("LIMIT" in statement for statement in selects)
             assert len(page[results]) <= size
             found += page[results]
@@ -179,13 +175,15 @@ def test_search_and_list_scan_pages_and_keep_snippets_bounded(
     )
     assert len(hits) == len(rare) and {hit["path"] for hit in hits} == rare
     # A term that's nowhere: each request reads only its own budget and continues
-    # where the previous one stopped, so the walk ends after one pass.
+    # where the previous one stopped, so the walk ends after one pass. The last row
+    # of each budget only shows that more follow, so each request checks nine new entries.
     hits, requests, empty = walk(
         lambda token: memory.search(MemorySearch(query="no match", limit=1, page_token=token)),
         "hits",
         1,
     )
-    assert hits == [] and requests == math.ceil(total / SCAN_FACTOR) and empty == requests - 1
+    assert hits == [] and requests == math.ceil(total / (SCAN_FACTOR - 1))
+    assert empty == requests - 1
     # A sparse prefix: empty pages still return a token, and the one entry is found once.
     entries, requests, empty = walk(
         lambda token: memory.list_entries(
@@ -230,6 +228,39 @@ def test_search_and_list_scan_pages_and_keep_snippets_bounded(
     for malformed in ["not-a-cursor", list_token[:-2], "g" + list_token[1:]]:
         with pytest.raises(BetaStoreError, match="Malformed memory page token"):
             memory.list_entries(MemoryList(path_prefix="/project/area", page_token=malformed))
+
+
+def test_requests_count_the_row_read_past_each_page(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    memory = ProjectMemory(store, project)
+    paths = [f"/project/note/{index}" for index in range(12)]
+    for path in paths:
+        clock.now += 1
+        memory.write(path, "saved")
+    reads = record_doc_reads(store, monkeypatch)
+    # A one-result request for something that's nowhere fetches ten rows: nine entries,
+    # and one more that only shows another page follows.
+    searched = memory.search(MemorySearch(query="absent", limit=1))
+    listed = memory.list_entries(MemoryList(path_prefix="/project/absent", page_size=1))
+    assert searched["hits"] == listed["entries"] == []
+    assert searched["next_page_token"] and listed["next_page_token"]
+    assert reads == [SCAN_FACTOR, SCAN_FACTOR]
+    # The tenth entry in key order was fetched but not checked, so the next request
+    # starts with it and finds it.
+    tenth = sorted(paths, key=memory_key)[SCAN_FACTOR - 1]
+    clock.now += 1
+    memory.write(tenth, "the needle")
+    reads.clear()
+    first = memory.search(MemorySearch(query="needle", limit=1))
+    assert first["hits"] == [] and reads == [SCAN_FACTOR]
+    second = memory.search(
+        MemorySearch(query="needle", limit=1, page_token=first["next_page_token"])
+    )
+    assert [hit["path"] for hit in second["hits"]] == [tenth]
 
 
 def test_closed_gate_runs_no_beta_statement(

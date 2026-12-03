@@ -5,7 +5,7 @@ Paths follow the project layout: /project/... is shared, and
 only their truncated SHA-256 digests are indexed. Listing and search therefore
 filter pages of entries in the application rather than querying paths in SQL. Each
 request reads a number of entries proportional to the results it may return, and
-returns a page token to continue from the last entry it read.
+returns a page token to continue after the last entry it checked.
 """
 
 from __future__ import annotations
@@ -32,20 +32,16 @@ from omnigent.factory.beta.store import (
 MAX_PATH_BYTES = 512
 MAX_TEXT_BYTES = 16 * 1024
 MAX_HITS = 50
-#: The most entries that one store call reads. The store reads one more row to see whether
-#: another page follows, so each SQL LIMIT stays at 100.
+#: The most entries that one store call returns. The store reads one more row to see
+#: whether another page follows, so each SQL LIMIT stays at 100.
 SCAN_PAGE = 99
-#: How many stored entries a list or search request may read for each result it may
-#: return. Filters run after the read, because only path digests are indexed, so
-#: without this bound a sparse prefix or a rare term would read the whole project.
-#: With 10, a filter that matches at least a tenth of the entries usually fills its
-#: page in one request, and the largest page of 50 reads at most 500 entries in six
-#: store calls. A sparser filter returns a shorter page, possibly an empty one, with a
-#: page token to continue.
+#: How many stored rows a list or search request may read for each result it may
+#: return. Filters run after reading, because only path digests are indexed, so a
+#: request that uses up this budget may return a short or empty page with a page token.
 SCAN_FACTOR = 10
 SNIPPET_CHARS = 240
 #: A page token is a 16-character digest of the request's filters, followed by the
-#: store cursor of the last entry read.
+#: store cursor of the last entry checked.
 MAX_TOKEN_CHARS = 80
 _TOKEN = re.compile(r"([0-9a-f]{16})((?:[0-9a-f]{2}){32})")
 _ROLE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
@@ -261,13 +257,13 @@ class ProjectMemory:
         size: int,
         pick: Callable[[dict[str, str]], dict[str, str] | None],
     ) -> tuple[list[dict[str, str]], str | None]:
-        """Read entries in key order after *token*, at most ``size * SCAN_FACTOR`` of them.
+        """Read entries in key order after *token*, at most ``size * SCAN_FACTOR`` rows.
 
         :param digest: The digest of the request's filters, from :func:`_filter_digest`.
         :param token: The previous page's token, or ``None`` for the first page.
         :param size: The most results to return.
         :param pick: The result for a readable entry, or ``None`` to skip the entry.
-        :returns: The results, and a token that continues after the last entry read,
+        :returns: The results, and a token that continues after the last entry checked,
             or ``None`` when no entries are left. A request that reads its whole
             budget returns the results it found, possibly none, and a token.
         :raises BetaStoreError: When *token* is malformed or was issued for other filters.
@@ -283,8 +279,10 @@ class ProjectMemory:
         results: list[dict[str, str]] = []
         budget = size * SCAN_FACTOR
         while True:
-            limit = min(SCAN_PAGE, budget)
-            budget -= limit
+            # The store reads one row past the limit to see whether another page follows,
+            # so each call uses its limit plus one row of the budget.
+            limit = min(SCAN_PAGE, budget - 1)
+            budget -= limit + 1
             page = self.store.list_docs(self.project_id, "memory", after=after, limit=limit)
             for doc in page.items:
                 entry = _entry(doc)
@@ -297,6 +295,8 @@ class ProjectMemory:
                     return results, (digest + doc.key.encode().hex()) if more else None
             if page.next_cursor is None:
                 return results, None
-            if budget == 0:
+            if budget < 2:
+                # No budget is left for an entry and the row after it. The next request
+                # starts after the last entry returned, with the row read past this page.
                 return results, digest + page.next_cursor
             after = page.next_cursor
