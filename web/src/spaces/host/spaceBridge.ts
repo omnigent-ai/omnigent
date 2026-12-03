@@ -609,6 +609,11 @@ function isRevisionChange(error: SpaceApiError): boolean {
   );
 }
 
+/** A delivery that failed after the message may have reached its session (`notSent` is false). */
+function isDeliveryUncertain(error: unknown): boolean {
+  return error instanceof BridgeError && (error as { notSent?: unknown }).notSent === false;
+}
+
 /** The server answers 503 with reason "busy" when a change was refused before it wrote anything. */
 function isRefusedBeforeWrite(error: SpaceApiError): boolean {
   return isRecord(error.details) && error.details.reason === "busy";
@@ -622,9 +627,14 @@ export function toWireError(error: unknown, options: { mutating?: boolean } = {}
   const outcomeUnknown =
     options.mutating === true &&
     (error instanceof TypeError ||
-      (error instanceof SpaceApiError && error.status >= 500 && !isRefusedBeforeWrite(error)));
+      (error instanceof SpaceApiError && error.status >= 500 && !isRefusedBeforeWrite(error)) ||
+      isDeliveryUncertain(error));
   if (error instanceof BridgeError) {
-    return { code: error.code, message: error.message };
+    return {
+      code: error.code,
+      message: error.message,
+      ...(outcomeUnknown ? { mayHaveApplied: true } : {}),
+    };
   }
   if (error instanceof SpaceApiError) {
     let code: SpaceWireError["code"];

@@ -709,6 +709,28 @@ describe("startSpaceBridge", () => {
       expect(requestAction).not.toHaveBeenCalled();
     });
 
+    it("says an action whose delivery failed after it was queued may have been applied", async () => {
+      const uncertain = Object.assign(
+        new BridgeError("UNAVAILABLE", "The session stopped answering"),
+        {
+          notSent: false,
+        },
+      );
+      const requestAction = vi.fn(() => Promise.reject(uncertain));
+      const { port } = start({ requestAction });
+
+      port.fromFrame(
+        request("r1", "agent.v1.request", { action: "run_card", operationId: "req-1" }),
+      );
+
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "UNAVAILABLE", mayHaveApplied: true },
+        }),
+      );
+    });
+
     it("passes the frame's idempotency key to the host, and aborts it when the frame cancels", async () => {
       let signal: AbortSignal | undefined;
       const requestAction = vi.fn((_request: SpaceActionRequest, given: AbortSignal) => {
