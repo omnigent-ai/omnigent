@@ -66,7 +66,7 @@ async def start_identity_session(
         or settings the session can't start with.
     """
     # Only the project's user and their own agents: a Manager's agents act as that Manager,
-    # and a capped turn acts for someone else.
+    # and a capped session works for someone else.
     if not caller.is_owner:
         raise OmnigentError(
             "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN

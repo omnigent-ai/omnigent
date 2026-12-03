@@ -352,7 +352,7 @@ def _fenced_json(result: dict[str, Any]) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_beta_tools_act_at_the_turns_level_cap(
+async def test_beta_tools_act_at_the_sessions_level_cap(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     edit = BetaTool("Edit", {}, lambda _call: "edited", min_level=LEVEL_EDIT)
@@ -360,8 +360,8 @@ async def test_beta_tools_act_at_the_turns_level_cap(
     _, client, _, session_id = await make("factory", opted_in=True)
     conversations = SqlAlchemyConversationStore(db_uri)
     params = {"name": "sample_edit", "arguments": {}}
-    # The cap lowers the session user's level and never raises it; one that can't be
-    # read refuses the call.
+    # The session's cap, written here as creating a capped session writes it, lowers the
+    # user's level and never raises it; one that can't be read refuses the call.
     for cap, refusal in (
         (None, None),
         (str(LEVEL_EDIT), None),

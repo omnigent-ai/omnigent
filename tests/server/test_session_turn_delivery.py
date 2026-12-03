@@ -1,5 +1,5 @@
 """Server-written turns on sessions without a managed host: saved once, delivered in order,
-with the session access projects confer and the level cap they were saved with."""
+with the session access projects confer."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from starlette.datastructures import Headers
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.server.auth import LEVEL_EDIT
@@ -355,74 +354,3 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
     # The turn is the member's own, with the session access their project gives them.
     levels = {session.id: LEVEL_EDIT} if projects else {}
     assert seen == [("editor@example.com", levels)]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["queued", "resumed", "restarted"])
-async def test_a_saved_turn_keeps_its_level_cap_until_it_is_delivered(
-    db_uri: str, recovery: str
-) -> None:
-    conversations = SqlAlchemyConversationStore(db_uri)
-    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
-    inputs = ManagedStartupInputs(conversations, HostRegistry())
-    sent: list[tuple[str, int | None]] = []
-    release = asyncio.Event()
-
-    async def dispatch(
-        context: StartupInputContext, session_id: str, event: SessionEventInput
-    ) -> dict[str, bool | str]:
-        assert await context.claim(conversations, session_id)
-        text = event.data["content"][0]["text"]
-        if text == "Ahead":
-            await release.wait()
-        sent.append((text, context.level_cap))
-        return {"queued": True}
-
-    here = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
-    away = SimpleNamespace(state=SimpleNamespace(tunnel_registry={}))
-    try:
-        if recovery == "queued":
-            # It waits behind another turn, then goes with its cap.
-            inputs.dispatch = dispatch
-            for text, stable_id, cap in (
-                ("Ahead", "a" * 32, None),
-                ("Capped", "b" * 32, LEVEL_EDIT),
-                ("After", "c" * 32, None),
-            ):
-                assert await deliver_turn(
-                    here, inputs, session, text, user_id=None, stable_id=stable_id, level_cap=cap
-                )
-            release.set()
-        else:
-            # Saved while the runner is away, then delivered once it's back, by this
-            # server or by one started since.
-            event = SessionEventInput(
-                type="message",
-                data={"role": "user", "content": [{"type": "input_text", "text": "Capped"}]},
-            )
-            await inputs.enqueue(
-                session.id,
-                event,
-                user_id=None,
-                headers=Headers(),
-                first=False,
-                automatic="ticket_update",
-                level_cap=LEVEL_EDIT,
-            )
-            assert not await inputs.deliver_pending(away, session.id)
-            [saved] = conversations.list_pending_inputs(session.id)
-            assert isinstance(saved.data, MessageData) and saved.data.startup_options is not None
-            assert saved.data.startup_options.level_cap == LEVEL_EDIT
-            if recovery == "restarted":
-                await inputs.shutdown()
-                inputs = ManagedStartupInputs(conversations, HostRegistry())
-            inputs.dispatch = dispatch
-            inputs.runner_changed(here, RUNNER)
-        await poll_until_async(lambda: ("Capped", LEVEL_EDIT) in sent, timeout_s=5)
-        await _settled(inputs)
-    finally:
-        await inputs.shutdown()
-    expected = [("Capped", LEVEL_EDIT)]
-    if recovery == "queued":
-        expected = [("Ahead", None), *expected, ("After", None)]
-    assert sent == expected

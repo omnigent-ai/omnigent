@@ -872,7 +872,8 @@ async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
 
     started = await call("identity_session", EDITOR, identity_id=builder.id)
     assert started["isError"] and "Only the project owner" in started["result"]["output"]
-    # Nor can a turn capped at Editor on the owner's behalf.
+    # Nor can a session capped at Editor that works on the owner's behalf: the tool
+    # gateway passes the session's cap with the turn's actor.
     capped = {"run_as": OWNER, "level_cap": str(LEVEL_EDIT)}
     started = await tools.call(
         session,

@@ -105,10 +105,11 @@ CANDIDATES_PER_PASS = 100
 CANDIDATE_CURSORS_MAX = 1000
 
 
-#: The levels a turn can be capped to. There is no Manager cap: some owner rules compare
-#: user ids, so a turn capped at Manager on the owner's behalf would still pass them.
+#: The levels a session or a turn can be capped to. There is no Manager cap: some owner
+#: rules compare user ids, so a session capped at Manager on the owner's behalf would
+#: still pass them.
 LEVEL_CAPS = (LEVEL_READ, LEVEL_EDIT)
-#: The key under which a tool call's actor carries its turn's cap, as a level number.
+#: The key under which a tool call's actor carries its session's cap, as a level number.
 LEVEL_CAP_ACTOR_KEY = "level_cap"
 
 
@@ -120,7 +121,9 @@ class TurnActor:
         it runs as; ``None`` on a single-user server.
     :param level_cap: The most the turn may do in the project, one of :data:`LEVEL_CAPS`,
         such as ``LEVEL_EDIT`` for a message from someone outside it; ``None`` leaves the
-        user's own level. A capped turn is never its project's owner.
+        user's own level. A capped turn is never its project's owner. It is delivered
+        only to a session whose own cap is the same or lower (see
+        :func:`session_takes_capped_turn`), and the session's cap is what the tools apply.
     """
 
     user_id: str | None
@@ -140,20 +143,36 @@ def read_level_cap(written: str) -> int:
     """The level cap that *written*, a level number as text, names.
 
     :raises OmnigentError: ``FORBIDDEN`` unless it names one of :data:`LEVEL_CAPS`, so a
-        damaged cap never lets a turn act at its user's own level instead.
+        damaged cap never lets a session act at its user's own level instead.
     """
     cap = next((level for level in LEVEL_CAPS if written == str(level)), None)
     if cap is None:
         raise OmnigentError(
-            "This turn's access level can't be read, so it can't use the project's tools",
+            "This session's access level can't be read, so it can't use the project's tools",
             code=ErrorCode.FORBIDDEN,
         )
     return cap
 
 
+def session_takes_capped_turn(session_cap: str | None, turn_cap: int) -> bool:
+    """Whether a session whose own level cap is written as *session_cap* may take a turn
+    capped at *turn_cap*.
+
+    It may only when its cap can be read and is the same as the turn's or lower, so the
+    turn's tool calls never act above the turn's cap. A session without a cap, such as
+    the owner's Lead, takes no capped turn.
+    """
+    if session_cap is None:
+        return False
+    try:
+        return read_level_cap(session_cap) <= turn_cap
+    except OmnigentError:
+        return False
+
+
 def tool_turn(user_id: str | None, actor: Mapping[str, str] | None) -> TurnActor:
     """The turn a tool call acts for: *user_id*, capped at the level that the call's
-    *actor* carries under :data:`LEVEL_CAP_ACTOR_KEY`.
+    *actor* carries under :data:`LEVEL_CAP_ACTOR_KEY`, which is its session's cap.
 
     :raises OmnigentError: ``FORBIDDEN`` for a cap :func:`read_level_cap` can't read.
     """

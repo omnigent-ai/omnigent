@@ -4,7 +4,7 @@ A feature adds its tools to :data:`TOOLS`. The runtime registers
 :class:`BetaToolProvider` once, and only when some feature listed a tool, so a
 server without beta tools offers sessions none. A tool runs on a worker thread in
 the caller's context, only while the session's project is a Factory project, at the
-turn's level: the user's own, lowered to the turn's level cap when it has one. A
+turn's level: the user's own, lowered to the session's level cap when it has one. A
 store refusal comes back as a tool error and is never retried: a cap names its
 limit, and a rate limit says when to try again.
 """

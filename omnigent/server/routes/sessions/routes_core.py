@@ -369,7 +369,8 @@ ClearSessionIntoFreshSession = Callable[
     [Request, Conversation, Callable[[], Awaitable[None]]], Awaitable[str]
 ]
 # Creates a top-level session from a server-built body, as ``POST /v1/sessions`` does
-# for a person's request: ``(request, user_id, body, *, identity_source=None)``.
+# for a person's request: ``(request, user_id, body, *, identity_source=None,
+# level_cap=None)``.
 PersonSessionCreate = Callable[..., Awaitable[SessionResponse]]
 _SESSION_LIST_BATCH_SIZE = 1000
 # Wider re-reads one session-list page may spend making room for dropped side
@@ -2042,6 +2043,7 @@ def register_core_routes(
         launching_task: ScheduledTask | None,
         identity_source: str | None = None,
         propagate_identity_race: bool = False,
+        level_cap: int | None = None,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -2051,6 +2053,8 @@ def register_core_routes(
 
         :param identity_source: The verified agent session a server route starts a
             project identity's session for.
+        :param level_cap: The most the session may ever do in its project, set only by
+            the server.
         """
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
         # A create that stops before it is seeded leaves no session. Only a child
@@ -2088,6 +2092,7 @@ def register_core_routes(
                     and not launching_task.notifications,
                     on_persisted=unreturned.persisted,
                     identity_source_session_id=identity_source,
+                    level_cap=level_cap,
                 )
                 # Notify the runner about the new session so it can resolve
                 # the spec and cache sub_agent_name before the first turn.
@@ -2311,12 +2316,18 @@ def register_core_routes(
         body: SessionCreateInput,
         *,
         identity_source: str | None = None,
+        level_cap: int | None = None,
     ) -> SessionResponse:
         """Create a top-level session from *body* for *user_id*'s own request.
 
         It takes no creator's placement or mode. A runner's request is refused unless
         the caller verified its source session and passes it as *identity_source*,
         to start a project identity's session with only that identity's settings.
+
+        :param level_cap: The most the session may ever do in its project, below
+            *user_id*'s own level, such as ``LEVEL_EDIT`` for a session that works for
+            people outside the project. Only server code passes it: no request field
+            sets it, and nothing changes it once the session exists.
         """
         if request_from_agent(request) and identity_source is None:
             raise OmnigentError(
@@ -2333,6 +2344,7 @@ def register_core_routes(
                 launching_task=None,
                 identity_source=identity_source,
                 propagate_identity_race=True,
+                level_cap=level_cap,
             ),
             name="create-session",
         )

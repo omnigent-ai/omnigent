@@ -231,6 +231,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _SUBAGENT_FORWARD_RECONNECT_WAIT_S,
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
+    _TURN_LEVEL_CAP_LABEL,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -13275,6 +13276,7 @@ async def _create_session_from_existing_agent(
         Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
     ) = None,
     identity_source_session_id: str | None = None,
+    level_cap: int | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -13321,6 +13323,10 @@ async def _create_session_from_existing_agent(
         function leaves that cleanup to it.
     :param identity_source_session_id: The verified agent session a server route
         starts a project identity's session for, when it isn't the creator above.
+    :param level_cap: The most the session may ever do in its project, below
+        *user_id*'s own level, such as ``LEVEL_EDIT``. Only server code passes it. It is
+        written as a server-internal label when the session is stored, and nothing
+        changes that label afterwards.
     :returns: The newly created session snapshot, its conversation row, and
         the request body after project defaults were applied.
     :raises OmnigentError: 404 if no agent matches ``body.agent_id``;
@@ -13435,6 +13441,13 @@ async def _create_session_from_existing_agent(
     _reject_reserved_cost_control_label_seed(body.labels)
     _reject_server_reserved_label_seed(body.labels, at_creation=True)
     _scope_muted_label_seed(body.labels, user_id)
+    if level_cap is not None:
+        from omnigent.factory.notifications import LEVEL_CAPS
+
+        if level_cap not in LEVEL_CAPS:
+            raise OmnigentError(
+                "A session can be capped only at Viewer or Editor", code=ErrorCode.INVALID_INPUT
+            )
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
     apply_browser_agent_tools_creation_labels(body.labels, request.headers)
@@ -14239,6 +14252,10 @@ async def _create_session_from_existing_agent(
     # racing the create must never return the row without it.
     if body.host_type == "managed" and body.requested_host_id is not None:
         initial_labels[REQUESTED_HOST_ID_LABEL_KEY] = body.requested_host_id
+    # The cap is stored with the row itself, so no read of the session ever finds it
+    # without its cap, and no turn ever runs without it.
+    if level_cap is not None:
+        initial_labels[_TURN_LEVEL_CAP_LABEL] = str(level_cap)
 
     snapshot_kwargs: dict[str, Any] = (
         {"inference_snapshot": inference_snapshot} if inference_snapshot is not None else {}

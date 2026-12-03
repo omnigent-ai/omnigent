@@ -72,7 +72,11 @@ from omnigent.extensions.registry import plugin_state as load_extension_plugin_s
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.instructions import FactoryInstructionsProvider
-from omnigent.factory.notifications import LEVEL_CAPS, FactoryNotifications, TurnActor
+from omnigent.factory.notifications import (
+    FactoryNotifications,
+    TurnActor,
+    session_takes_capped_turn,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_ids import UUID_SESSION_IDS
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -151,6 +155,7 @@ from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -2867,17 +2872,24 @@ def create_app(
         stable_id: str,
         automatic: str | None,
     ) -> bool | None:
-        """Save a Factory turn that acts as *actor*, with its level cap; the tools read
-        their level at each call."""
+        """Save a Factory turn that acts as *actor*; the tools read their level at each call.
+
+        A capped turn goes only to a session created with the same cap or a lower one,
+        since the tools apply the session's cap, not the turn's.
+        """
         if factory_inputs is None:
             return False
-        if actor.level_cap is not None and actor.level_cap not in LEVEL_CAPS:
-            _logger.warning(
-                "Not delivering a Factory turn with level cap %r to session %s",
-                actor.level_cap,
-                session.id,
-            )
-            return False
+        if actor.level_cap is not None:
+            session_cap = session.labels.get(_TURN_LEVEL_CAP_LABEL)
+            if not session_takes_capped_turn(session_cap, actor.level_cap):
+                _logger.warning(
+                    "Not delivering a Factory turn capped at level %r to session %s, "
+                    "whose own level cap is %r",
+                    actor.level_cap,
+                    session.id,
+                    session_cap,
+                )
+                return False
         return await deliver_turn(
             app,
             factory_inputs,
@@ -2886,7 +2898,6 @@ def create_app(
             user_id=actor.user_id,
             stable_id=stable_id,
             automatic=automatic,
-            level_cap=actor.level_cap,
         )
 
     # How the outbox worker hands a session a turn, kept so tests can deliver one the same way.

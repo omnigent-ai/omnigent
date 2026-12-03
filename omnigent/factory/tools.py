@@ -7,8 +7,8 @@ Factory session, asks its runner for every call, and passes the turn's actor.
 
 Each call works on the calling session's project, as the turn's user (``run_as``)
 acting through an agent: the calling session is its one verified source, recorded on
-any activity it causes. A turn capped below its user's level (``level_cap``) acts at
-the cap, and never as the project's owner. Tools call the same service functions as
+any activity it causes. A session created with a level cap below its user's level acts
+at the cap, and never as the project's owner. Tools call the same service functions as
 the board's routes, in process, so every level and rule is the service's own. A side
 chat of a role's session (the Lead or an identity) keeps the role's persona but not
 its authority, so it reads and comments but makes no coordination writes.
@@ -459,8 +459,8 @@ class FactoryTools:
         As on the board's routes, the project must be active, which needs the owner's
         Factory flag, and the user needs a level on it. The user's own flag isn't
         checked: it limits only who creates factories, so a grantee whose flag is off
-        still works on a shared factory at their level. A turn's level cap lowers that
-        level, and a cap that can't be read refuses the call.
+        still works on a shared factory at their level. The session's level cap lowers
+        that level, and a cap that can't be read refuses the call.
         """
         turn = tool_turn((actor or {}).get("run_as") or None, actor)
         factory = self._factory

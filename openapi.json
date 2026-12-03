@@ -15789,18 +15789,6 @@
             "title": "Background Titles Enabled",
             "type": "boolean"
           },
-          "level_cap": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Level Cap"
-          },
           "model_override": {
             "anyOf": [
               {

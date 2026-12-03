@@ -863,8 +863,9 @@ _pending_policy_ask_writes: WorkspaceScopedCache[str, _PendingPolicyAskWrites] =
 
 
 _TURN_ACTOR_LABEL = "omnigent.turn_actor"
-# The level cap of the session's latest turn capped below its user's level, as a level
-# number. Tools lower the turn actor's level to it; only the server writes it.
+# The most a session may do in its project, below its user's own level, as a level
+# number. The server writes it when it creates the session, and nothing changes or
+# removes it afterwards. Tools lower the turn actor's level to it.
 _TURN_LEVEL_CAP_LABEL = "omnigent.turn_level_cap"
 
 

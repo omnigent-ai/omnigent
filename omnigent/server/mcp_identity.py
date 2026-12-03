@@ -22,8 +22,9 @@ def runner_authorized(request: Request, conversation: Conversation) -> bool:
 def mcp_policy_actor(
     request: Request, conversation: Conversation, caller: str | None
 ) -> dict[str, str] | None:
-    """Use the recorded turn actor, and the turn's level cap, only for a server-authorized
-    runner. The cap is passed as written, so the tools refuse one they can't read."""
+    """Use the recorded turn actor, and the session's level cap, only for a
+    server-authorized runner. The cap is passed as written, so the tools refuse one they
+    can't read."""
     if runner_authorized(request, conversation):
         actor = _build_actor(conversation.labels.get(_TURN_ACTOR_LABEL) or caller)
         cap = conversation.labels.get(_TURN_LEVEL_CAP_LABEL)
