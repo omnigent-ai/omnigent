@@ -524,6 +524,51 @@ describe("a space beside a session", () => {
     expect(getSpaceContent).toHaveBeenCalledTimes(2);
   });
 
+  it("replaces a used page, and its input, when write access is revoked", async () => {
+    const writer = spaceFixture({
+      id: "board",
+      permissions: { read: true, write_data: true, publish: false, manage: false },
+    });
+    vi.mocked(getSpaceContent)
+      .mockResolvedValueOnce({
+        revision_id: "rev-1",
+        html: "<p>board</p>",
+        sdk_version: SPACE_SDK_VERSION,
+        capabilities: ["data.read", "data.write"],
+      })
+      .mockResolvedValueOnce({
+        revision_id: "rev-1",
+        html: "<p>board</p>",
+        sdk_version: SPACE_SDK_VERSION,
+        capabilities: ["data.read"],
+      });
+    const view = renderWithSpaces(
+      <SpaceView
+        space={writer}
+        sessionId="conv_1"
+        onReloadSpace={vi.fn()}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />,
+    );
+    await waitFor(() =>
+      expect(frameProps?.content.capabilities).toEqual(["data.read", "data.write"]),
+    );
+    const input = await useFrame();
+
+    view.rerender(
+      <SpaceView
+        space={{ ...writer, permissions: { ...writer.permissions, write_data: false } }}
+        sessionId="conv_1"
+        onReloadSpace={vi.fn()}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />,
+    );
+    await waitFor(() => expect(frameProps?.content.capabilities).toEqual(["data.read"]));
+    expect(screen.getByLabelText("Frame input")).not.toBe(input);
+  });
+
   it("explains a page written for a newer SDK", async () => {
     vi.mocked(getSpaceContent).mockResolvedValue({
       revision_id: "rev-1",
